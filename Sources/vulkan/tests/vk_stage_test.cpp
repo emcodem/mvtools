@@ -7,6 +7,7 @@
 #include "../../../splatfps/core/splat_config.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -87,7 +88,11 @@ int main(int argc, char **argv)
   for (int k = 0; k < 4; k++)
   {
     std::vector<uint16_t> fr(fbytes / 2);
+#ifdef _WIN32
     _fseeki64(f, (long long)(f0 - 1 + k) * fbytes, SEEK_SET);
+#else
+    fseeko(f, (off_t)(f0 - 1 + k) * fbytes, SEEK_SET);
+#endif
     if (std::fread(fr.data(), 2, fr.size(), f) != fr.size())
       return 1;
     y[k].resize(ny);
