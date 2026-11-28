@@ -52,4 +52,14 @@ namespace mvc_slang_search
   // vectors, bad flag and ticket (offsets in a); glob: the level's global vector (2 ints); freq: glob_tail's scratch
   void search_fix16(int bytes, bool wf, cudaStream_t st, const FixArgs &a, const void *src0, const void *const refs[16], int *pay,
     int *glob, int *freq);
+
+  // the MAnalyse helper kernels k_pay_init_s / k_pay_out_s (MVC_SLANG=search_aux): grid-stride loops over n words
+  bool on_search_aux();
+  struct PayHeaderArg
+  {
+    int words, nl;
+    int pos[12], val[12];
+  };
+  void pay_init(cudaStream_t st, int groups, int *pay, int n, const PayHeaderArg &h, int *glob);
+  void pay_out(cudaStream_t st, int groups, int *host, int *pay, int n);
 }

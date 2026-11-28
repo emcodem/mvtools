@@ -5801,7 +5801,15 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         ph.val[l] = nbx[l] * nby[l] * 3 + 1;
       }
       const int n_init = (int)(pay_alloc / sizeof(int));
-      k_pay_init<<<(n_init + 255) / 256 < 128 ? (n_init + 255) / 256 : 128, 256, 0, st>>>(d_pay, n_init, ph, d_glob);
+      if (mvc_slang_search::on_search_aux())
+      {
+        static_assert(sizeof(PayHeader) == sizeof(mvc_slang_search::PayHeaderArg) && MVCUDA_MAX_LEVELS == 12, "PayHeader");
+        mvc_slang_search::PayHeaderArg h;
+        std::memcpy(&h, &ph, sizeof h);
+        mvc_slang_search::pay_init(st, (n_init + 255) / 256 < 128 ? (n_init + 255) / 256 : 128, d_pay, n_init, h, d_glob);
+      }
+      else
+        k_pay_init<<<(n_init + 255) / 256 < 128 ? (n_init + 255) / 256 : 128, 256, 0, st>>>(d_pay, n_init, ph, d_glob);
       AN_CHECK(cudaGetLastError());
     }
     bool wave_gen = false;
@@ -6183,7 +6191,10 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
     else if (h_stage)
     {
       const int n = (int)(pay_alloc / sizeof(int));
-      k_pay_out<<<(n + 255) / 256 < 64 ? (n + 255) / 256 : 64, 256, 0, st>>>(h_stage, d_pay, n);
+      if (mvc_slang_search::on_search_aux())
+        mvc_slang_search::pay_out(st, (n + 255) / 256 < 64 ? (n + 255) / 256 : 64, h_stage, d_pay, n);
+      else
+        k_pay_out<<<(n + 255) / 256 < 64 ? (n + 255) / 256 : 64, 256, 0, st>>>(h_stage, d_pay, n);
       AN_CHECK(cudaGetLastError());
     }
     else
