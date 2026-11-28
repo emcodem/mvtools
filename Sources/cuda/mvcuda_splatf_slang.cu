@@ -1,6 +1,6 @@
 // Host launchers of the SplatFps fast-variant kernels written in Slang (Sources/slang/splat_fast.slang; see
 // mvcuda_splat_slang.h), written against the mvg launch layer; MVC_SLANG=splat_rest switches them on. Also the shared
-// device copies of small constant tables (dev_table).
+// device copies of small constant tables of all Slang modules (mvcuda_slang_table.h).
 #include "mvcuda_splat_slang.h"
 
 #ifdef MVC_SLANG

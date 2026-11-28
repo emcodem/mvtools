@@ -8,6 +8,8 @@
 
 #include <cuda_runtime.h>
 
+#include "mvcuda_slang_table.h"
+
 #include <cstddef>
 
 namespace mvc_slang
@@ -36,10 +38,6 @@ namespace mvc_slang
   struct BlendArgs { int sc, off_x, off_y; float elo, einv; };
   struct LfArgs { float strength, dead, range, elo, erange, egain; };
   struct CodeFmt { int W, H, cw, ch, bits, sub_w, sub_h, centre; };
-
-  // a device copy of a small constant table (filter taps, block maps), kept for the process lifetime and shared by
-  // equal contents; nullptr when out of memory
-  const void *dev_table(const void *host, size_t bytes);
 }
 
 // the launchers of one variant (nullable buffers: null = absent); false: not launched (the caller runs its own kernel)
@@ -112,4 +110,41 @@ namespace mvc_slang_f
 namespace mvc_slang_x
 {
   MVC_SLANG_SPLAT_DECLS
+}
+
+// the phase-correlation kernels (Sources/slang/splat_pcorr.slang, MVC_SLANG=splat_pc), used by both variants; the hand
+// kernels' arguments (complex buffers as void *, fftp::Plan as 34 ints); false: not launched, the caller runs its own
+// kernel. Element offsets (npo, nco, rco, vo, ho, g2o) for sub-ranges that are not 256-byte aligned.
+namespace mvc_slang_pc
+{
+  bool on();
+  bool sepfir(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, const float *taps, int tn, int vertical,
+    float *out);
+  bool sub(dim3 g, dim3 b, cudaStream_t st, const float *x, const float *y, size_t n, float *out);
+  bool fft(dim3 g, dim3 b, cudaStream_t st, bool fwd, void *x, int S, int cols, int L, const void *plan, const void *tw,
+    float fct);
+  bool mean(dim3 g, dim3 b, cudaStream_t st, const float *pic, int pw, int S, int fx, int fy, int nx, const float *win,
+    float sw, float *mean);
+  bool fill(dim3 g, dim3 b, cudaStream_t st, const float *pic, int pw, int S, int fx, int fy, int nx, int nb,
+    const float *win, const float *mean, void *out);
+  bool unpack(dim3 g, dim3 b, cudaStream_t st, const void *Z, int S, int nb, size_t n, float *R, float *I);
+  bool median(dim3 g, dim3 b, cudaStream_t st, const float *R, const float *I, int S, float *N);
+  bool cross(dim3 g, dim3 b, cudaStream_t st, const float *Rp, const float *Ip, const float *Np, int npo,
+    const float *Rc, const float *Ic, const float *Nc, int nco, int rco, int S, int nb, size_t n, float k2, void *X);
+  bool split(dim3 g, dim3 b, cudaStream_t st, const void *X, int S, int nb, size_t n, float *surf);
+  bool peaks_part(dim3 g, dim3 b, cudaStream_t st, int K, const float *C, int S, void *part);
+  bool peaks_merge(dim3 g, dim3 b, cudaStream_t st, int K, const void *part, int nchunk, int S, int npk, int nb,
+    float ratio, float *vec, int vo, float *h0, int ho);
+  bool cands(dim3 g, dim3 b, cudaStream_t st, const float *bv, const void *b2p, size_t b2p_bytes, int nbc,
+    const float *glob, const float *glob2, int g2o, int w, int h, float *cands);
+  bool wp_rows(dim3 g, dim3 b, cudaStream_t st, const float *x, const float *y, int W, int H, const float *wx,
+    const float *wy, float *rows);
+  bool wp_mean_fin(dim3 g, dim3 b, cudaStream_t st, const float *rows, int H, float *mean);
+  bool wpm_init(dim3 g, dim3 b, cudaStream_t st, unsigned *state, unsigned *ghist, size_t SS);
+  bool wpm_hist(dim3 g, dim3 b, cudaStream_t st, const float *R, const float *I, size_t SS, int shift, unsigned mask,
+    const unsigned *state, unsigned *ghist);
+  bool wpm_select(dim3 g, dim3 b, cudaStream_t st, unsigned *ghist, int shift, unsigned *state, float *N);
+  bool wp_fill(dim3 g, dim3 b, cudaStream_t st, const float *x, const float *y, int W, int H, int T, const float *wx,
+    const float *wy, const float *mean, void *X);
+  bool wp_glob(dim3 g, dim3 b, cudaStream_t st, const float *vec, const float *h0, int replace, float *wp, float *glob);
 }

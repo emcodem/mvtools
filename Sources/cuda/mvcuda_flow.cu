@@ -13,6 +13,7 @@
 // The same device functions can materialise the full-size arrays for the golden-data tests (dbg slots in the header).
 
 #include "mvcuda_internal.h"
+#include "mvcuda_flow_slang.h"
 
 #include <cuda_runtime.h>
 
@@ -121,10 +122,7 @@ namespace
   }
 
   // ---- stage 1: small vector fields ----------------------------------------------------------------------------------
-  struct SmallArgs
-  {
-    int blk_x, blk_y, blk_xp, blk_yp, lx, ly, distinct;
-  };
+  using SmallArgs = mvc_slang_flow::SmallArgs; // blk_x, blk_y, blk_xp, blk_yp, lx, ly, distinct
 
   __device__ __forceinline__ void small_value(const int *vec, const SmallArgs &a, int cx, int cy, int &vx, int &vy)
   {
@@ -439,19 +437,31 @@ static int flow_dev(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, con
     if (cudaMemcpyAsync(d_vecs, stage, vecs_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess)
       return -2;
     const int *d_vec[4];
+    const bool sl = mvc_slang_flow::on(); // the Slang kernels (MVC_SLANG=flow)
     for (int k = 0; k < 4; k++)
     {
       d_vec[k] = d_vecs + k * (vec_bytes / sizeof(int));
-      k_small<<<gridn, tb, 0, st>>>(d_vec[k], sa, d_svx[0][k], d_svy[0][k], d_svx[1][k], d_svy[1][k]);
+      if (sl)
+        mvc_slang_flow::small(gridn, tb, st, d_tmp, d_vec[k], sa, d_svx[0][k], d_svy[0][k], d_svx[1][k], d_svy[1][k]);
+      else
+        k_small<<<gridn, tb, 0, st>>>(d_vec[k], sa, d_svx[0][k], d_svy[0][k], d_svx[1][k], d_svy[1][k]);
     }
     // occlusion masks: B (vectors of the left frame) with time 256 - t, F (right frame) with t
     for (int m = 0; m < 2; m++)
     {
       const int vecidx = m == 0 ? 0 : 1;
       const int tt = m == 0 ? 256 - fp->time256 : fp->time256;
-      k_occ_zero<<<gridn, tb, 0, st>>>(d_acc, nb);
-      k_occ<<<gridb, tb, 0, st>>>(d_vec[vecidx], sa, d_acc, tt, fp->blk_step_x, fp->blk_step_y, fp->occ_norm);
-      k_occ_pack<<<gridn, tb, 0, st>>>(d_acc, sa, d_smask[m]);
+      if (sl)
+        mvc_slang_flow::occ_zero(gridn, tb, st, d_acc, nb);
+      else
+        k_occ_zero<<<gridn, tb, 0, st>>>(d_acc, nb);
+      if (!sl || !mvc_slang_flow::occ(gridb, tb, st, d_tmp, d_vec[vecidx], sa, d_acc, tt, fp->blk_step_x,
+            fp->blk_step_y, fp->occ_norm))
+        k_occ<<<gridb, tb, 0, st>>>(d_vec[vecidx], sa, d_acc, tt, fp->blk_step_x, fp->blk_step_y, fp->occ_norm);
+      if (sl)
+        mvc_slang_flow::occ_pack(gridn, tb, st, d_acc, sa, d_tmp, d_smask[m]);
+      else
+        k_occ_pack<<<gridn, tb, 0, st>>>(d_acc, sa, d_smask[m]);
     }
 
     FlowArgs fa = {};
@@ -493,6 +503,41 @@ static int flow_dev(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, con
     {
       const dim3 blk(32, 8), grd((fa.w[p] + 31) / 32, (fa.h[p] + 7) / 8, 1);
       fa.plane = p;
+      if (sl)
+      {
+        const int kind = fa.kind[p];
+        mvc_slang_flow::FlowLaunch fl;
+        fl.pel = fa.pel;
+        fl.lp = fa.lp;
+        fl.time256 = fa.time256;
+        fl.w = fa.w[p];
+        fl.h = fa.h[p];
+        fl.hp = fa.hp[p];
+        fl.vp = fa.vp[p];
+        fl.ew = fa.ew[p];
+        fl.new_w = fa.geo[kind].new_w;
+        fl.new_h = fa.geo[kind].new_h;
+        fl.old_w = fa.geo[kind].old_w;
+        fl.old_h = fa.geo[kind].old_h;
+        fl.real_w = fa.real_w[kind];
+        fl.real_h = fa.real_h[kind];
+        for (int i = 0; i < MVCUDA_MAX_SUB; i++)
+        {
+          fl.left[i] = fa.left[p][i];
+          fl.right[i] = fa.right[p][i];
+        }
+        for (int k = 0; k < 4; k++)
+        {
+          fl.svx[k] = fa.svx[kind][k];
+          fl.svy[k] = fa.svy[kind][k];
+        }
+        fl.smask[0] = fa.smask[0];
+        fl.smask[1] = fa.smask[1];
+        fl.tmp = d_tmp;
+        fl.dst = fa.dst[p];
+        if (mvc_slang_flow::flow(grd, blk, st, (int)sizeof(pix), fl))
+          continue;
+      }
       k_flow<<<grd, blk, 0, st>>>(fa);
     }
     if (cudaGetLastError() != cudaSuccess)
@@ -536,14 +581,22 @@ static int flow_dev(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, con
           if (dbg[base + slot_vx[k]])
           {
             cudaMemsetAsync(d_full, 0, full_el * sizeof(short), st);
-            k_mat_vec<<<grd, blk, 0, st>>>(d_svx[kind][k], ma, d_full, true);
+            if (sl)
+              mvc_slang_flow::mat_vec(grd, blk, st, d_tmp, d_svx[kind][k], ma.geo.new_w, ma.geo.new_h, ma.geo.old_w,
+                ma.geo.old_h, ma.real_w, ma.real_h, ma.lp, ma.pitch, d_full, true);
+            else
+              k_mat_vec<<<grd, blk, 0, st>>>(d_svx[kind][k], ma, d_full, true);
             cudaMemcpyAsync(dbg[base + slot_vx[k]], d_full, full_el * sizeof(short), cudaMemcpyDeviceToHost, st);
             cudaStreamSynchronize(st);
           }
           if (dbg[base + slot_vy[k]])
           {
             cudaMemsetAsync(d_full, 0, full_el * sizeof(short), st);
-            k_mat_vec<<<grd, blk, 0, st>>>(d_svy[kind][k], ma, d_full, false);
+            if (sl)
+              mvc_slang_flow::mat_vec(grd, blk, st, d_tmp, d_svy[kind][k], ma.geo.new_w, ma.geo.new_h, ma.geo.old_w,
+                ma.geo.old_h, ma.real_w, ma.real_h, ma.lp, ma.pitch, d_full, false);
+            else
+              k_mat_vec<<<grd, blk, 0, st>>>(d_svy[kind][k], ma, d_full, false);
             cudaMemcpyAsync(dbg[base + slot_vy[k]], d_full, full_el * sizeof(short), cudaMemcpyDeviceToHost, st);
             cudaStreamSynchronize(st);
           }
@@ -552,7 +605,11 @@ static int flow_dev(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, con
           if (dbg[base + 4 + m])
           {
             cudaMemsetAsync(d_fullm, 0, full_el, st);
-            k_mat_mask<<<grd, blk, 0, st>>>(d_smask[m], ma, d_fullm);
+            if (sl)
+              mvc_slang_flow::mat_mask(grd, blk, st, d_tmp, d_smask[m], ma.geo.new_w, ma.geo.new_h, ma.geo.old_w,
+                ma.geo.old_h, ma.real_w, ma.real_h, ma.lp, ma.pitch, d_fullm);
+            else
+              k_mat_mask<<<grd, blk, 0, st>>>(d_smask[m], ma, d_fullm);
             cudaMemcpyAsync(dbg[base + 4 + m], d_fullm, full_el, cudaMemcpyDeviceToHost, st);
             cudaStreamSynchronize(st);
           }

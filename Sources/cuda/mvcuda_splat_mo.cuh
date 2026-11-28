@@ -49,6 +49,12 @@ namespace SPLAT_NS
   static unsigned nblk(size_t n) { return (unsigned)((n + 255) / 256); }
 
 #ifdef SPLAT_EXACT
+  // the Slang kernels of the phase correlation (MVC_SLANG=splat_pc): PC_TRY(launch) hand launch
+#ifdef MVC_SLANG
+#define PC_TRY(call) if (mvc_slang_pc::on() && (call)) {} else
+#else
+#define PC_TRY(call)
+#endif
   // ---- phase correlation -------------------------------------------------------------------------------------------
   // block grids of the stages: splat::pcorr_grid (shared with the CPU)
   using splat::PcorrGrid;
@@ -282,8 +288,11 @@ namespace SPLAT_NS
     // L lines per block, about 1024 samples: a radix-8 pass has 128 work items, one per thread
     const int L = std::max(1, std::min(S, 1024 / S)), thr = 128;
     const size_t sm = 2 * (size_t)L * S * sizeof(fftp::cpx<T>);
-    k_fft<fwd, T><<<dim3(S / L, tiles), thr, sm, st>>>(x, S, 0, L, p, tw, fct);
-    k_fft<fwd, T><<<dim3(S / L, tiles), thr, sm, st>>>(x, S, 1, L, p, tw, fct);
+    static_assert(sizeof(fftp::Plan) == 34 * sizeof(int), "fftp::Plan is not 34 ints");
+    PC_TRY(mvc_slang_pc::fft(dim3(S / L, tiles), thr, st, fwd, x, S, 0, L, &p, tw, (float)fct))
+      k_fft<fwd, T><<<dim3(S / L, tiles), thr, sm, st>>>(x, S, 0, L, p, tw, fct);
+    PC_TRY(mvc_slang_pc::fft(dim3(S / L, tiles), thr, st, fwd, x, S, 1, L, &p, tw, (float)fct))
+      k_fft<fwd, T><<<dim3(S / L, tiles), thr, sm, st>>>(x, S, 1, L, p, tw, fct);
   }
 
 
@@ -556,23 +565,32 @@ namespace SPLAT_NS
     h0[b] = hh0;
   }
 
-  static void pc_peaks_dev(cudaStream_t st, const float *C, int S, int npk, int nb, float ratio, PeakEnt *part, float *vec,
-    float *h0)
+  // vec / h0: the outputs at element offsets vo / ho
+  static void pc_peaks_dev(cudaStream_t st, const float *C, int S, int npk, int nb, float ratio, PeakEnt *part,
+    float *vec0, int vo, float *h00, int ho)
   {
+    float *vec = vec0 + vo, *h0 = h00 + ho;
     const unsigned nc = peak_chunks(S);
     switch (npk)
     {
     case 1:
-      k_pc_peaks_part<1><<<dim3(nc, nb), PEAK_THREADS, 0, st>>>(C, S, part);
-      k_pc_peaks_merge<1><<<nb, MERGE_THREADS, 0, st>>>(part, (int)nc, S, npk, nb, ratio, vec, h0);
+      PC_TRY(mvc_slang_pc::peaks_part(dim3(nc, nb), PEAK_THREADS, st, 1, C, S, part))
+        k_pc_peaks_part<1><<<dim3(nc, nb), PEAK_THREADS, 0, st>>>(C, S, part);
+      PC_TRY(mvc_slang_pc::peaks_merge(nb, MERGE_THREADS, st, 1, part, (int)nc, S, npk, nb, ratio, vec0, vo, h00, ho))
+        k_pc_peaks_merge<1><<<nb, MERGE_THREADS, 0, st>>>(part, (int)nc, S, npk, nb, ratio, vec, h0);
       break;
     case 2:
-      k_pc_peaks_part<2><<<dim3(nc, nb), PEAK_THREADS, 0, st>>>(C, S, part);
-      k_pc_peaks_merge<2><<<nb, MERGE_THREADS, 0, st>>>(part, (int)nc, S, npk, nb, ratio, vec, h0);
+      PC_TRY(mvc_slang_pc::peaks_part(dim3(nc, nb), PEAK_THREADS, st, 2, C, S, part))
+        k_pc_peaks_part<2><<<dim3(nc, nb), PEAK_THREADS, 0, st>>>(C, S, part);
+      PC_TRY(mvc_slang_pc::peaks_merge(nb, MERGE_THREADS, st, 2, part, (int)nc, S, npk, nb, ratio, vec0, vo, h00, ho))
+        k_pc_peaks_merge<2><<<nb, MERGE_THREADS, 0, st>>>(part, (int)nc, S, npk, nb, ratio, vec, h0);
       break;
     default:
-      k_pc_peaks_part<splat::CFG_MAX_PEAKS><<<dim3(nc, nb), PEAK_THREADS, 0, st>>>(C, S, part);
-      k_pc_peaks_merge<splat::CFG_MAX_PEAKS><<<nb, MERGE_THREADS, 0, st>>>(part, (int)nc, S, npk, nb, ratio, vec, h0);
+      static_assert(splat::CFG_MAX_PEAKS == 4, "the Slang peak kernels have lists of 1, 2 and 4");
+      PC_TRY(mvc_slang_pc::peaks_part(dim3(nc, nb), PEAK_THREADS, st, 4, C, S, part))
+        k_pc_peaks_part<splat::CFG_MAX_PEAKS><<<dim3(nc, nb), PEAK_THREADS, 0, st>>>(C, S, part);
+      PC_TRY(mvc_slang_pc::peaks_merge(nb, MERGE_THREADS, st, 4, part, (int)nc, S, npk, nb, ratio, vec0, vo, h00, ho))
+        k_pc_peaks_merge<splat::CFG_MAX_PEAKS><<<nb, MERGE_THREADS, 0, st>>>(part, (int)nc, S, npk, nb, ratio, vec, h0);
       break;
     }
   }
@@ -935,27 +953,37 @@ namespace SPLAT_NS
     const dim3 blk(32, 8);
     const int T = Z.T;
     const size_t TT = (size_t)T * T;
-    k_wp_rows<<<dim3((h + 31) / 32, 2), 32, 0, st>>>(hpa, hpb, w, h, Z.wx, Z.wy, Z.rows);
-    k_wp_mean_fin<<<1, 32, 0, st>>>(Z.rows, h, Z.mean);
-    k_wp_fill<<<grid(T, T, 1, blk), blk, 0, st>>>(hpa, hpb, w, h, T, Z.wx, Z.wy, Z.mean, Z.X);
+    PC_TRY(mvc_slang_pc::wp_rows(dim3((h + 31) / 32, 2), 32, st, hpa, hpb, w, h, Z.wx, Z.wy, Z.rows))
+      k_wp_rows<<<dim3((h + 31) / 32, 2), 32, 0, st>>>(hpa, hpb, w, h, Z.wx, Z.wy, Z.rows);
+    PC_TRY(mvc_slang_pc::wp_mean_fin(1, 32, st, Z.rows, h, Z.mean))
+      k_wp_mean_fin<<<1, 32, 0, st>>>(Z.rows, h, Z.mean);
+    PC_TRY(mvc_slang_pc::wp_fill(grid(T, T, 1, blk), blk, st, hpa, hpb, w, h, T, Z.wx, Z.wy, Z.mean, Z.X))
+      k_wp_fill<<<grid(T, T, 1, blk), blk, 0, st>>>(hpa, hpb, w, h, T, Z.wx, Z.wy, Z.mean, Z.X);
     fft2_dev<true, float>(st, Z.X, T, 1, Z.pf, Z.tw, 1.0f);
-    k_pc_unpack<<<nblk(TT), 256, 0, st>>>(Z.X, T, 2, TT, Z.R, Z.I);
+    PC_TRY(mvc_slang_pc::unpack(nblk(TT), 256, st, Z.X, T, 2, TT, Z.R, Z.I))
+      k_pc_unpack<<<nblk(TT), 256, 0, st>>>(Z.X, T, 2, TT, Z.R, Z.I);
     {
       const unsigned nch = (unsigned)((TT - 1 + WPM_CHUNK - 1) / WPM_CHUNK);
-      k_wpm_init<<<1, 256, 0, st>>>(Z.mstate, Z.ghist, TT);
+      PC_TRY(mvc_slang_pc::wpm_init(1, 256, st, Z.mstate, Z.ghist, TT))
+        k_wpm_init<<<1, 256, 0, st>>>(Z.mstate, Z.ghist, TT);
       unsigned mask = 0;
       for (int shift = 24; shift >= 0; shift -= 8)
       {
-        k_wpm_hist<<<dim3(nch, 2), 256, 0, st>>>(Z.R, Z.I, TT, shift, mask, Z.mstate, Z.ghist);
-        k_wpm_select<<<2, 256, 0, st>>>(Z.ghist, shift, Z.mstate, Z.N);
+        PC_TRY(mvc_slang_pc::wpm_hist(dim3(nch, 2), 256, st, Z.R, Z.I, TT, shift, mask, Z.mstate, Z.ghist))
+          k_wpm_hist<<<dim3(nch, 2), 256, 0, st>>>(Z.R, Z.I, TT, shift, mask, Z.mstate, Z.ghist);
+        PC_TRY(mvc_slang_pc::wpm_select(2, 256, st, Z.ghist, shift, Z.mstate, Z.N))
+          k_wpm_select<<<2, 256, 0, st>>>(Z.ghist, shift, Z.mstate, Z.N);
         mask |= 255u << shift;
       }
     }
-    k_pc_cross<<<nblk(TT), 256, 0, st>>>(Z.R, Z.I, Z.N, Z.R + TT, Z.I + TT, Z.N + 1, T, 1, TT,
-      cfg.noise_weight * cfg.noise_weight, Z.X);
+    PC_TRY(mvc_slang_pc::cross(nblk(TT), 256, st, Z.R, Z.I, Z.N, 0, Z.R, Z.I, Z.N, 1, (int)TT, T, 1, TT,
+      cfg.noise_weight * cfg.noise_weight, Z.X))
+      k_pc_cross<<<nblk(TT), 256, 0, st>>>(Z.R, Z.I, Z.N, Z.R + TT, Z.I + TT, Z.N + 1, T, 1, TT,
+        cfg.noise_weight * cfg.noise_weight, Z.X);
     fft2_dev<false, float>(st, Z.X, T, 1, Z.pf, Z.tw, 1.0f / (float)T);
-    k_pc_split<<<nblk(TT), 256, 0, st>>>(Z.X, T, 1, TT, Z.surf);
-    pc_peaks_dev(st, Z.surf, T, 1, 1, cfg.peak_ratio, Z.part, Z.vec, Z.h0);
+    PC_TRY(mvc_slang_pc::split(nblk(TT), 256, st, Z.X, T, 1, TT, Z.surf))
+      k_pc_split<<<nblk(TT), 256, 0, st>>>(Z.X, T, 1, TT, Z.surf);
+    pc_peaks_dev(st, Z.surf, T, 1, 1, cfg.peak_ratio, Z.part, Z.vec, 0, Z.h0, 0);
   }
 
   static void pcorr_ingest_dev(cudaStream_t st, const splat::Config &cfg, const PcorrConst &K, PcorrTmp &T, const float *B,
@@ -966,9 +994,12 @@ namespace SPLAT_NS
     {
       Taps g;
       g.n = splat::gauss_taps(cfg.highpass_sigma, g.h);
-      k_sepfir_zp<<<grid(w, h, 1, blk), blk, 0, st>>>(B, w, h, g, 1, T.s0);
-      k_sepfir_zp<<<grid(w, h, 1, blk), blk, 0, st>>>(T.s0, w, h, g, 0, T.s1);
-      k_sub<<<nblk((size_t)w * h), 256, 0, st>>>(B, T.s1, (size_t)w * h, P.hp);
+      PC_TRY(mvc_slang_pc::sepfir(grid(w, h, 1, blk), blk, st, B, w, h, g.h, g.n, 1, T.s0))
+        k_sepfir_zp<<<grid(w, h, 1, blk), blk, 0, st>>>(B, w, h, g, 1, T.s0);
+      PC_TRY(mvc_slang_pc::sepfir(grid(w, h, 1, blk), blk, st, T.s0, w, h, g.h, g.n, 0, T.s1))
+        k_sepfir_zp<<<grid(w, h, 1, blk), blk, 0, st>>>(T.s0, w, h, g, 0, T.s1);
+      PC_TRY(mvc_slang_pc::sub(nblk((size_t)w * h), 256, st, B, T.s1, (size_t)w * h, P.hp))
+        k_sub<<<nblk((size_t)w * h), 256, 0, st>>>(B, T.s1, (size_t)w * h, P.hp);
     }
     else
       cudaMemcpyAsync(P.hp, B, sizeof(float) * w * h, cudaMemcpyDeviceToDevice, st);
@@ -979,11 +1010,15 @@ namespace SPLAT_NS
       const PcorrGrid g = splat::pcorr_grid(cfg, k, w, h);
       const int S = g.S, nb = g.nx * g.ny, nt = (nb + 1) / 2;
       const size_t n = (size_t)nt * S * S;
-      k_pc_mean<<<nb, std::min(S, 128), sizeof(float) * S, st>>>(P.hp, w, S, g.fx, g.fy, g.nx, K.win[k], K.wsum[k], T.mean);
-      k_pc_fill<<<grid(S, S, nt, blk), blk, 0, st>>>(P.hp, w, S, g.fx, g.fy, g.nx, nb, K.win[k], T.mean, T.X);
+      PC_TRY(mvc_slang_pc::mean(nb, std::min(S, 128), st, P.hp, w, S, g.fx, g.fy, g.nx, K.win[k], K.wsum[k], T.mean))
+        k_pc_mean<<<nb, std::min(S, 128), sizeof(float) * S, st>>>(P.hp, w, S, g.fx, g.fy, g.nx, K.win[k], K.wsum[k], T.mean);
+      PC_TRY(mvc_slang_pc::fill(grid(S, S, nt, blk), blk, st, P.hp, w, S, g.fx, g.fy, g.nx, nb, K.win[k], T.mean, T.X))
+        k_pc_fill<<<grid(S, S, nt, blk), blk, 0, st>>>(P.hp, w, S, g.fx, g.fy, g.nx, nb, K.win[k], T.mean, T.X);
       fft2_dev<true, float>(st, T.X, S, nt, K.pf[k], K.twf[k], 1.0f);
-      k_pc_unpack<<<nblk(n), 256, 0, st>>>(T.X, S, nb, n, P.R[k], P.I[k]);
-      k_pc_median<<<nb, S >= 64 ? 1024 : 256, 0, st>>>(P.R[k], P.I[k], S, P.N[k]);
+      PC_TRY(mvc_slang_pc::unpack(nblk(n), 256, st, T.X, S, nb, n, P.R[k], P.I[k]))
+        k_pc_unpack<<<nblk(n), 256, 0, st>>>(T.X, S, nb, n, P.R[k], P.I[k]);
+      PC_TRY(mvc_slang_pc::median(nb, S >= 64 ? 1024 : 256, st, P.R[k], P.I[k], S, P.N[k]))
+        k_pc_median<<<nb, S >= 64 ? 1024 : 256, 0, st>>>(P.R[k], P.I[k], S, P.N[k]);
     }
   }
 
@@ -993,7 +1028,7 @@ namespace SPLAT_NS
   {
     const dim3 blk(32, 8);
     const float k2 = cfg.noise_weight * cfg.noise_weight;
-    B2P g;
+    B2P g = {}; // (zeroed: the Slang path keys its device copy by the contents)
     PcVotes V;
     int gi = 0, off = 0, c = 0, nv = 0;
     for (int k = 0; k < splat::CFG_NSTAGE; k++)
@@ -1005,10 +1040,13 @@ namespace SPLAT_NS
       const PcorrGrid pg = splat::pcorr_grid(cfg, k, w, h);
       const int S = pg.S, nb = pg.nx * pg.ny, nt = (nb + 1) / 2, npk = pg.npk;
       const size_t n = (size_t)nt * S * S;
-      k_pc_cross<<<nblk(n), 256, 0, st>>>(a.R[k], a.I[k], a.N[k], b.R[k], b.I[k], b.N[k], S, nb, n, k2, T.X);
+      PC_TRY(mvc_slang_pc::cross(nblk(n), 256, st, a.R[k], a.I[k], a.N[k], 0, b.R[k], b.I[k], b.N[k], 0, 0, S, nb, n, k2,
+        T.X))
+        k_pc_cross<<<nblk(n), 256, 0, st>>>(a.R[k], a.I[k], a.N[k], b.R[k], b.I[k], b.N[k], S, nb, n, k2, T.X);
       fft2_dev<false, float>(st, T.X, S, nt, K.pf[k], K.twf[k], 1.0f / (float)S);
-      k_pc_split<<<nblk(n), 256, 0, st>>>(T.X, S, nb, n, T.surf);
-      pc_peaks_dev(st, T.surf, S, npk, nb, cfg.peak_ratio, T.part, T.bv + off, T.h0 + nv);
+      PC_TRY(mvc_slang_pc::split(nblk(n), 256, st, T.X, S, nb, n, T.surf))
+        k_pc_split<<<nblk(n), 256, 0, st>>>(T.X, S, nb, n, T.surf);
+      pc_peaks_dev(st, T.surf, S, npk, nb, cfg.peak_ratio, T.part, T.bv, off, T.h0, nv);
       for (int p = 0; p < npk; p++, gi++)
       {
         g.S[gi] = S;
@@ -1038,11 +1076,14 @@ namespace SPLAT_NS
       k_pc_glob<<<1, PC_GLOB_THREADS, 0, st>>>(T.vkey, T.vsum, nv, glob);
     }
     if (whole)
-      k_wp_glob<<<1, 1, 0, st>>>(Z->vec, Z->h0, cfg.global_candidate == 2, Z->wp, glob);
+      PC_TRY(mvc_slang_pc::wp_glob(1, 1, st, Z->vec, Z->h0, cfg.global_candidate == 2, Z->wp, glob))
+        k_wp_glob<<<1, 1, 0, st>>>(Z->vec, Z->h0, cfg.global_candidate == 2, Z->wp, glob);
     g.nc = c + splat::pcorr_has_global(cfg);
     // the global fields: the vote (or the whole-picture vector for 2), then for 3 the whole-picture vector (the vote
     // again when the picture is too large)
-    k_pc_cands<<<grid(w, h, 1, blk), blk, 0, st>>>(T.bv, g, c, glob, whole ? Z->wp : glob + 3, w, h, cands);
+    PC_TRY(mvc_slang_pc::cands(grid(w, h, 1, blk), blk, st, T.bv, &g, sizeof g, c, glob, whole ? Z->wp : glob,
+      whole ? 0 : 3, w, h, cands))
+      k_pc_cands<<<grid(w, h, 1, blk), blk, 0, st>>>(T.bv, g, c, glob, whole ? Z->wp : glob + 3, w, h, cands);
   }
 
   struct PcorrState
@@ -1095,7 +1136,8 @@ namespace SPLAT_NS
     if (!s->whole)
       return 0;
     whole_dev(st, s->cfg, s->Z, s->pic[a].hp, s->pic[b].hp, s->w, s->h);
-    k_wp_glob<<<1, 1, 0, st>>>(s->Z.vec, s->Z.h0, 0, s->Z.wp, nullptr);
+    PC_TRY(mvc_slang_pc::wp_glob(1, 1, st, s->Z.vec, s->Z.h0, 0, s->Z.wp, nullptr))
+      k_wp_glob<<<1, 1, 0, st>>>(s->Z.vec, s->Z.h0, 0, s->Z.wp, nullptr);
     *surface = s->Z.surf;
     *wp = s->Z.wp;
     return s->Z.T;
