@@ -1459,7 +1459,8 @@ namespace SPLAT_NS
     int h, const float *vecs, int n, bool neg, float *out)
   {
     const dim3 blk(32, 8);
-    k_dfd<<<grid(w, h, 1, blk), blk, 0, st>>>(cur, other, w, h, vecs, n, neg ? -1.0f : 1.0f, R.d, R.t0);
+    SPL_TRY(mvc_sl::dfd(grid(w, h, 1, blk), blk, st, cur, other, w, h, vecs, n, neg ? -1.0f : 1.0f, R.d, R.t0))
+      k_dfd<<<grid(w, h, 1, blk), blk, 0, st>>>(cur, other, w, h, vecs, n, neg ? -1.0f : 1.0f, R.d, R.t0);
     box_sum(st, R.t0, R.t1, R.t0, w, h, n, cfg.error_box, 1, -1.0f);
 #ifndef SPLAT_EXACT
     const int r = (cfg.refine_box - 1) / 2;
@@ -1482,10 +1483,12 @@ namespace SPLAT_NS
       return;
     }
 #endif
-    k_terms<<<grid(w, h, n, blk), blk, 0, st>>>(cur, vecs, R.d, R.t0, w, h, neg ? 1 : 0, cfg.refine_reg,
+    SPL_TRY(mvc_sl::terms(grid(w, h, n, blk), blk, st, cur, vecs, R.d, R.t0, w, h, neg ? 1 : 0, cfg.refine_reg, cfg.refine_err_scale, R.T))
+      k_terms<<<grid(w, h, n, blk), blk, 0, st>>>(cur, vecs, R.d, R.t0, w, h, neg ? 1 : 0, cfg.refine_reg,
       cfg.refine_err_scale, R.T);
     box_sum(st, R.T, R.T2, R.T, w, h, 5 * n, cfg.refine_box, 0, -1.0f);
-    k_solve<<<grid(w, h, n, blk), blk, 0, st>>>(R.T, w, h, out);
+    SPL_TRY(mvc_sl::solve(grid(w, h, n, blk), blk, st, R.T, w, h, out))
+      k_solve<<<grid(w, h, n, blk), blk, 0, st>>>(R.T, w, h, out);
   }
 
   // ---- match errors for a set (n candidates + the zero vector) -----------------------------------------------------
@@ -1493,9 +1496,11 @@ namespace SPLAT_NS
     int h, const float *vecs, int n, float *errs)
   {
     const dim3 blk(32, 8);
-    k_absdfd<<<grid(w, h, 1, blk), blk, 0, st>>>(cur, other, w, h, vecs, n, R.T);
+    SPL_TRY(mvc_sl::absdfd(grid(w, h, 1, blk), blk, st, cur, other, w, h, vecs, n, R.T))
+      k_absdfd<<<grid(w, h, 1, blk), blk, 0, st>>>(cur, other, w, h, vecs, n, R.T);
     box_sum(st, R.T, R.T2, R.T, w, h, n + 1, cfg.error_box, 1, -1.0f);
-    k_oppmin<<<grid(w, h, 1, blk), blk, 0, st>>>(R.T, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist, cfg.error_edge_mode,
+    SPL_TRY(mvc_sl::oppmin(grid(w, h, 1, blk), blk, st, R.T, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist, cfg.error_edge_mode, errs))
+      k_oppmin<<<grid(w, h, 1, blk), blk, 0, st>>>(R.T, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist, cfg.error_edge_mode,
       errs);
   }
 
@@ -1687,11 +1692,14 @@ namespace SPLAT_NS
     cudaMemcpyAsync(dv, fwd, sizeof(float) * 2 * np, cudaMemcpyDeviceToDevice, st);
     cudaMemcpyAsync(dv + 2 * np, bwd, sizeof(float) * 2 * np, cudaMemcpyDeviceToDevice, st);
     const float h0 = splat::bits_to_float(splat::DISORDER_SMOOTH_BITS[0]), h1 = splat::bits_to_float(splat::DISORDER_SMOOTH_BITS[1]);
-    k_g3<<<grid(w, h, 4, blk), blk, 0, st>>>(dv, w, h, 0, h0, h1, sm0);
-    k_g3<<<grid(w, h, 4, blk), blk, 0, st>>>(sm0, w, h, 1, h0, h1, sm1);
+    SPL_TRY(mvc_sl::g3(grid(w, h, 4, blk), blk, st, dv, w, h, 0, h0, h1, sm0))
+      k_g3<<<grid(w, h, 4, blk), blk, 0, st>>>(dv, w, h, 0, h0, h1, sm0);
+    SPL_TRY(mvc_sl::g3(grid(w, h, 4, blk), blk, st, sm0, w, h, 1, h0, h1, sm1))
+      k_g3<<<grid(w, h, 4, blk), blk, 0, st>>>(sm0, w, h, 1, h0, h1, sm1);
     // disorder and its box sums (2 planes each) in the space of the first smoothing, no longer needed
     float *dd = sm0, *dch = sm0 + 2 * np;
-    k_lf_d<<<grid(w, h, 2, blk), blk, 0, st>>>(dv, sm1, w, h, lf_args(cfg), fwd + 2 * np, bwd + 2 * np, dd);
+    SPL_TRY(mvc_sl::lf_d(grid(w, h, 2, blk), blk, st, dv, sm1, w, h, lf_args(cfg), fwd + 2 * np, bwd + 2 * np, dd))
+      k_lf_d<<<grid(w, h, 2, blk), blk, 0, st>>>(dv, sm1, w, h, lf_args(cfg), fwd + 2 * np, bwd + 2 * np, dd);
     box_sum(st, dd, dch, dd, w, h, 2, cfg.fallback_box, 1, cfg.fallback_cap);
     cudaMemcpyAsync(fwd + 3 * np, dd, sizeof(float) * np, cudaMemcpyDeviceToDevice, st);
     cudaMemcpyAsync(bwd + 3 * np, dd + np, sizeof(float) * np, cudaMemcpyDeviceToDevice, st);
@@ -1735,7 +1743,8 @@ namespace SPLAT_NS
       else if (toward_b)
         cudaMemcpyAsync(F.rb, cb, sizeof(float) * 2 * np * n, cudaMemcpyDeviceToDevice, st);
       else
-        k_neg<<<nblk(2 * np * n), 256, 0, st>>>(cb, 2 * np * n, F.rb);
+        SPL_TRY(mvc_sl::neg(nblk(2 * np * n), 256, st, cb, 2 * np * n, F.rb))
+          k_neg<<<nblk(2 * np * n), 256, 0, st>>>(cb, 2 * np * n, F.rb);
       errors_dev(st, cfg, F.R, cur, prv, w, h, F.rb, n, F.eb);
     }
 #ifndef SPLAT_EXACT
@@ -1928,8 +1937,10 @@ namespace SPLAT_NS
     for (int fir = 0; fir < 2; fir++)
     {
       const Taps t = taps_of_cfg(cfg, fir);
-      k_me_h<<<grid(mw, H, 1, blk), blk, 0, st>>>(y, W, H, t, tmp, mw, cfg.pad_x, cfg.scale);
-      k_me_v<<<grid(mw, mh, 1, blk), blk, 0, st>>>(tmp, mw, H, t, fir ? b : a, mh, cfg.pad_y, cfg.scale);
+      SPL_TRYB(mvc_sl::me_h(grid(mw, H, 1, blk), blk, st, y, W, H, t.h, t.n, tmp, mw, cfg.pad_x, cfg.scale))
+        k_me_h<<<grid(mw, H, 1, blk), blk, 0, st>>>(y, W, H, t, tmp, mw, cfg.pad_x, cfg.scale);
+      SPL_TRYB(mvc_sl::me_v(grid(mw, mh, 1, blk), blk, st, tmp, mw, H, t.h, t.n, fir ? b : a, mh, cfg.pad_y, cfg.scale))
+        k_me_v<<<grid(mw, mh, 1, blk), blk, 0, st>>>(tmp, mw, H, t, fir ? b : a, mh, cfg.pad_y, cfg.scale);
     }
   }
 

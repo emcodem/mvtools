@@ -351,3 +351,17 @@ public uint funnel_r(uint lo, uint hi, uint n)
         return s == 0 ? lo : ((lo >> s) | (hi << (32 - s)));
     }
 }
+
+// ---- exact math (appended) -----------------------------------------------------------------------------------------
+// exp rounded to float from the double-precision exp on CUDA (the exact CPU paths compute (float)exp((double)x));
+// other backends have no fp64 everywhere: the float exp there (not bit-identical with the CPU)
+public float exp_exact(float x)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "((float)exp((double)($0)))";
+    default:
+        return exp(x);
+    }
+}

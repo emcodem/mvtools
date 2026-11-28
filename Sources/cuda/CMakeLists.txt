@@ -57,6 +57,8 @@ endif()
 # SplatFps exact variant: float arithmetic in source order (no a * b + c contraction), bit-identical with the CPU
 # reference in splatfps/core
 set_source_files_properties(mvcuda_splat_exact.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
+# the same for the Slang versions of the exact kernels (their launchers include the generated source)
+set_source_files_properties(mvcuda_splatx_slang.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
 
 # Release: the device code runs on compute capability 6.0 and newer (cp.async / acquire-release paths for 8.0+ / 7.0+,
 # fallbacks below, mvcuda_internal.h MVC_ARCH_BELOW). Built with CUDA 12 only (12.8+ for 12.0, 12.9 recommended; the
