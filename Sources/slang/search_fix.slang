@@ -24,6 +24,11 @@ struct FixArgs
     int vec_off;    // this level's vector triples in pay
     int coarse_off; // the coarser level's vector triples in pay (interp_head)
     int bad_off;    // pay[bad_off]: bad-vector flag, pay[bad_off + 1]: ticket of glob_tail
+    // wavefront form (meander=false, one group per block row) only:
+    int prog_off;    // pay[prog_off + row]: finished blocks of each row of this level (release / acquire)
+    int rticket_off; // pay[rticket_off]: next block row to hand out
+    int rowbad_off;  // pay[rowbad_off + row]: blocks of each row that took the wide "bad vector" search
+    int bad_range;   // MAnalyse badrange (> 0 UMH, < 0 exhaustive rings, 0 none)
 };
 
 // the sub-pel planes of the reference luma as 4-byte / 8-byte words (a struct with a plain field first: the CUDA
@@ -342,7 +347,7 @@ uint src_word<T : IInteger, let PB : int>(FixArgs a, StructuredBuffer<T> src0, S
 
 // one of the three vectors of block bx of row blky (ln 0..8: own, up, bottom-right / up-right; x, y, sad); p3 = the
 // third predictor's block index or -1
-int fetch_pred(FixArgs a, RWStructuredBuffer<int> pay, int blky, int bx, int ln, bool is_top, int p3)
+int fetch_pred<let WF : int>(FixArgs a, RWStructuredBuffer<int> pay, int blky, int bx, int ln, bool is_top, int p3)
 {
     int v = 0;
     if (ln < 9)
@@ -356,7 +361,7 @@ int fetch_pred(FixArgs a, RWStructuredBuffer<int> pay, int blky, int bx, int ln,
         else
             src = p3;
         if (src >= 0)
-            v = pay[a.vec_off + 3 * src + e];
+            v = WF != 0 ? ld_cg(pay, a.vec_off + 3 * src + e) : pay[a.vec_off + 3 * src + e];
     }
     return v;
 }
@@ -375,9 +380,216 @@ int p3_index(FixArgs a, int blky, int bx, int dir, bool is_top, bool is_bottom)
 
 int pen(int p, int s) { return mul_shr8(p, s); }
 
-// the rows of one slice, by the whole group
+// WF: the calling wave waits until the row above has finished the blocks that block bx reads (every lane polls the
+// same counter, one request per wave); seen: the progress last read by this thread
+void wf_wait<let WF : int>(FixArgs a, RWStructuredBuffer<int> pay, int blky, int bx, int lag, bool is_top,
+    inout int seen)
+{
+    if (WF != 0 && !is_top)
+    {
+        const int need = bx + lag < a.n_blk_x ? bx + lag : a.n_blk_x;
+        seen = wait_at_least(pay, a.prog_off + blky - 1, need, seen);
+    }
+}
+
+// ---- the wide "bad vector" search of the wavefront form, run by all threads of the group. Written without local
+// arrays (the candidate lists are in shared memory): a stack frame would slow every launch.
+static const int BAD_MAX = 160; // largest batch (MAX_BATCH)
+groupshared int s_bxs[BAD_MAX], s_bys[BAD_MAX], s_bsl[BAD_MAX];
+groupshared int s_bcnt;
+// radius-2 hexagon of Hex2Search (repeated entries avoid a modulo), its direction table, UMH's hex grid
+static const int BHX[8] = { -1, -2, -1, 1, 2, 1, -1, -2 };
+static const int BHY[8] = { -2, 0, 2, 2, 0, -2, -2, 0 };
+static const int BM6[8] = { 5, 0, 1, 2, 3, 4, 5, 0 };
+static const int BH4X[16] = { -4, -4, -4, -4, -4, 4, 4, 4, 4, 4, 2, 0, -2, -2, 0, 2 };
+static const int BH4Y[16] = { 2, 1, 0, -1, -2, -2, -1, 0, 1, 2, 3, 4, 3, -3, -4, -3 };
+
+// the search state (identical in every thread) and the block's constants
+struct BadState
+{
+    int bx, by, min_cost, best_sad;
+    int n; // candidates in the shared list
+};
+struct BadCtx
+{
+    int x0, y0, dx_min, dx_max, dy_min, dy_max, pred_x, pred_y, nlambda, sbase;
+};
+
+bool bad_ok(BadCtx c, int x, int y) { return x >= c.dx_min && y >= c.dy_min && x < c.dx_max && y < c.dy_max; }
+
+// one batch of the shared list: one candidate per wave into s_bsl, then folded in every thread in the CPU order with
+// the semantics of CheckMV / CheckMVdir (direction = vbase + index). Barriers before the evaluation (the list, written
+// by thread 0) and after the fold (the next batch overwrites the tables).
 [ForceInline]
-void fix_body<T : IInteger, let PB : int>(FixArgs a, int tid, int slice, StructuredBuffer<T> src0,
+void bad_run<let PB : int>(FixArgs a, RefTab32 rw32, RefTab64 rw64, BadCtx c, inout BadState st, int tid, int mode,
+    int n, int vbase, inout int dir)
+{
+    const int warp = tid >> 5, lane = tid & 31;
+    GroupMemoryBarrierWithGroupSync();
+    for (int k = warp; k < n; k += 8)
+    {
+        const int cx = s_bxs[k], cy = s_bys[k];
+        if (bad_ok(c, cx, cy))
+        {
+            const int sl = eval16<PB>(a, rw32, rw64, c.sbase, c.x0, c.y0, cx, cy, lane);
+            if (lane == 0)
+                s_bsl[k] = sl;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (int k = 0; k < n; k++)
+    {
+        const int cx = s_bxs[k], cy = s_bys[k];
+        if (!bad_ok(c, cx, cy))
+            continue;
+        const int dxp = c.pred_x - cx, dyp = c.pred_y - cy;
+        const int dist = int(uint(dxp * dxp) + uint(dyp * dyp));
+        int cost = int(uint(c.nlambda) * uint(dist)) >> (16 - a.bits);
+        if (cost >= st.min_cost)
+            continue;
+        const int sl = s_bsl[k];
+        cost += sl + mul_shr8(a.pnew, sl);
+        if (cost >= st.min_cost)
+            continue;
+        if (mode != M_CHECKDIR)
+        {
+            st.bx = cx;
+            st.by = cy;
+        }
+        st.min_cost = cost;
+        st.best_sad = sl;
+        if (mode != M_CHECK)
+            dir = vbase + k;
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+[ForceInline]
+void bad_flush<let PB : int>(FixArgs a, RefTab32 rw32, RefTab64 rw64, BadCtx c, inout BadState st, int tid)
+{
+    if (st.n != 0)
+    {
+        int dummy = 0;
+        bad_run<PB>(a, rw32, rw64, c, st, tid, M_CHECK, st.n, 0, dummy);
+    }
+    st.n = 0;
+}
+
+[ForceInline]
+void bad_add<let PB : int>(FixArgs a, RefTab32 rw32, RefTab64 rw64, BadCtx c, inout BadState st, int tid, int x, int y)
+{
+    if (tid == 0) // published by bad_run's first barrier
+    {
+        s_bxs[st.n] = x;
+        s_bys[st.n] = y;
+    }
+    st.n++;
+    if (st.n == BAD_MAX)
+        bad_flush<PB>(a, rw32, rw64, c, st, tid);
+}
+
+// ExpandingSearch(r, s, mvx, mvy) in the CPU order, one batch
+[ForceInline]
+void bad_ring<let PB : int>(FixArgs a, RefTab32 rw32, RefTab64 rw64, BadCtx c, inout BadState st, int tid, int r,
+    int s, int mvx, int mvy)
+{
+    for (int i = -r + s; i < r; i += s)
+    {
+        bad_add<PB>(a, rw32, rw64, c, st, tid, mvx + i, mvy - r);
+        bad_add<PB>(a, rw32, rw64, c, st, tid, mvx + i, mvy + r);
+    }
+    for (int j = -r + s; j < r; j += s)
+    {
+        bad_add<PB>(a, rw32, rw64, c, st, tid, mvx - r, mvy + j);
+        bad_add<PB>(a, rw32, rw64, c, st, tid, mvx + r, mvy + j);
+    }
+    bad_add<PB>(a, rw32, rw64, c, st, tid, mvx - r, mvy - r);
+    bad_add<PB>(a, rw32, rw64, c, st, tid, mvx - r, mvy + r);
+    bad_add<PB>(a, rw32, rw64, c, st, tid, mvx + r, mvy - r);
+    bad_add<PB>(a, rw32, rw64, c, st, tid, mvx + r, mvy + r);
+    bad_flush<PB>(a, rw32, rw64, c, st, tid);
+}
+
+// PseudoEPZSearch's wide search for a "bad" block: UMHSearch(badrange * pel) around (0, 0) for badrange > 0
+// (CrossSearch, the hex grid rings, Hex2Search with its closing ExpandingSearch(1, 1)), ExpandingSearch rings around
+// (0, 0) until a good vector is found for badrange < 0, then the small sub-pel rings around the result
+[ForceInline]
+void fix_bad_search<let PB : int>(FixArgs a, RefTab32 rw32, RefTab64 rw64, BadCtx c, inout BadState st, int tid)
+{
+    const int found = st.best_sad;
+    const int range = a.bad_range * a.pel; // badrange * nPel (negative for the exhaustive variant)
+    if (a.bad_range > 0)
+    {
+        for (int i = 1; i < range; i += 2)
+        {
+            bad_add<PB>(a, rw32, rw64, c, st, tid, -i, 0);
+            bad_add<PB>(a, rw32, rw64, c, st, tid, i, 0);
+        }
+        for (int j = 1; j < range; j += 2)
+        {
+            bad_add<PB>(a, rw32, rw64, c, st, tid, 0, j);
+            bad_add<PB>(a, rw32, rw64, c, st, tid, 0, -j);
+        }
+        int i = 1;
+        do
+        {
+            for (int j = 0; j < 16; j++)
+                bad_add<PB>(a, rw32, rw64, c, st, tid, BH4X[j] * i, BH4Y[j] * i);
+        } while (++i <= range / 4);
+        bad_flush<PB>(a, rw32, rw64, c, st, tid);
+        // Hex2Search(range)
+        int bmx = st.bx, bmy = st.by;
+        if (range > 1)
+        {
+            int dir = -2;
+            bad_add<PB>(a, rw32, rw64, c, st, tid, bmx - 2, bmy);
+            bad_add<PB>(a, rw32, rw64, c, st, tid, bmx - 1, bmy + 2);
+            bad_add<PB>(a, rw32, rw64, c, st, tid, bmx + 1, bmy + 2);
+            bad_add<PB>(a, rw32, rw64, c, st, tid, bmx + 2, bmy);
+            bad_add<PB>(a, rw32, rw64, c, st, tid, bmx + 1, bmy - 2);
+            bad_add<PB>(a, rw32, rw64, c, st, tid, bmx - 1, bmy - 2);
+            bad_run<PB>(a, rw32, rw64, c, st, tid, M_CHECKDIR, 6, 0, dir);
+            st.n = 0;
+            if (dir != -2)
+            {
+                bmx += BHX[dir + 1];
+                bmy += BHY[dir + 1];
+                for (int k = 1; k < range / 2 && bad_ok(c, bmx, bmy); k++)
+                {
+                    const int odir = BM6[dir + 1];
+                    dir = -2;
+                    for (int q = 0; q < 3; q++)
+                        bad_add<PB>(a, rw32, rw64, c, st, tid, bmx + BHX[odir + q], bmy + BHY[odir + q]);
+                    bad_run<PB>(a, rw32, rw64, c, st, tid, M_CHECKDIR, 3, odir - 1, dir);
+                    st.n = 0;
+                    if (dir == -2)
+                        break;
+                    bmx += BHX[dir + 1];
+                    bmy += BHY[dir + 1];
+                }
+            }
+            st.bx = bmx;
+            st.by = bmy;
+        }
+        bad_ring<PB>(a, rw32, rw64, c, st, tid, 1, 1, bmx, bmy);
+    }
+    else if (a.bad_range < 0)
+    {
+        for (int i = 1; i < -range; i += a.pel)
+        {
+            bad_ring<PB>(a, rw32, rw64, c, st, tid, i, a.pel, 0, 0);
+            if (st.best_sad < found / 4)
+                break; // a rather good vector is found
+        }
+    }
+    const int mvx = st.bx, mvy = st.by; // refine in a small area
+    for (int i = 1; i < a.pel; i++)
+        bad_ring<PB>(a, rw32, rw64, c, st, tid, i, 1, mvx, mvy);
+}
+
+// the rows of one slice (WF: one block row), by the whole group
+[ForceInline]
+void fix_body<T : IInteger, let PB : int, let WF : int>(FixArgs a, int tid, int slice, StructuredBuffer<T> src0,
     StructuredBuffer<uint> src0w, RefTab32 rw32, RefTab64 rw64,
     RWStructuredBuffer<int> pay, RWStructuredBuffer<int> glob)
 {
@@ -390,7 +602,9 @@ void fix_body<T : IInteger, let PB : int>(FixArgs a, int tid, int slice, Structu
     const int h_scaled = a.hpad0 >> a.log_scale, v_scaled = a.vpad0 >> a.log_scale;
     const int ring_radius = a.search_type == S_EXHAUSTIVE ? a.radius : 1;
     const int ring_n = 4 * ring_radius * (ring_radius + 1);
-    const int glob_x = glob[0] * a.pel, glob_y = glob[1] * a.pel;
+    // written before this kernel (k_glob_interp or the coarser level's glob_tail): WF reads it from L2
+    const int glob_x = (WF != 0 ? ld_cg(glob, 0) : glob[0]) * a.pel;
+    const int glob_y = (WF != 0 ? ld_cg(glob, 1) : glob[1]) * a.pel;
 
     if (tid == 0)
     {
@@ -415,20 +629,35 @@ void fix_body<T : IInteger, let PB : int>(FixArgs a, int tid, int slice, Structu
     }
     // the interpolated predictions of this slice's rows (a slice reads no other slice's vectors of this level);
     // published by the first row barrier below
+    // (WF: also the row below, the bottom-right predictors of this row, past L1)
+    const int ip_end = (WF != 0 && end < a.n_blk_y) ? end + 1 : end;
     if (a.interp_head != 0)
-        for (int i = beg * a.n_blk_x + tid; i < end * a.n_blk_x; i += THREADS)
+        for (int i = beg * a.n_blk_x + tid; i < ip_end * a.n_blk_x; i += THREADS)
         {
             const Vec v = interp_pred(a, pay, i);
-            pay[a.vec_off + 3 * i + 0] = v.x;
-            pay[a.vec_off + 3 * i + 1] = v.y;
-            pay[a.vec_off + 3 * i + 2] = v.sad;
+            if (WF != 0 && i >= end * a.n_blk_x)
+            {
+                st_cg(pay, a.vec_off + 3 * i + 0, v.x);
+                st_cg(pay, a.vec_off + 3 * i + 1, v.y);
+                st_cg(pay, a.vec_off + 3 * i + 2, v.sad);
+            }
+            else
+            {
+                pay[a.vec_off + 3 * i + 0] = v.x;
+                pay[a.vec_off + 3 * i + 1] = v.y;
+                pay[a.vec_off + 3 * i + 2] = v.sad;
+            }
         }
 
     for (int blky = beg; blky < end; blky++)
     {
         const int dir = (blky % 2 == 0 || a.meander == 0) ? 1 : -1;
         const int start = (dir == 1) ? 0 : a.n_blk_x - 1;
-        const bool is_top = blky == beg, is_bottom = blky == end - 1;
+        const bool is_top = WF != 0 ? blky == 0 : blky == beg;
+        const bool is_bottom = WF != 0 ? blky == a.n_blk_y - 1 : blky == end - 1;
+        const int lag = (a.smallest != 0 || is_bottom) ? 2 : 1; // WF: blocks of the row above that block x needs, beyond x
+        int row_bad = 0;                                        // WF: blocks of this row that took the wide search
+        int seen = 0;                                           // WF: progress of the row above as last read
         // the previous row's last vector (thread 0's store) is read below as the up predictor, and the previous row's
         // last reads of s_nl and of both source buffers are done
         GroupMemoryBarrierWithGroupSync();
@@ -447,10 +676,12 @@ void fix_body<T : IInteger, let PB : int>(FixArgs a, int tid, int slice, Structu
         // wave 7 loads the predictors of block it + 2 into nxt_reg during the phase A of block it and stores them into
         // f_nxt during the phase A of block it + 1, so it never waits for the loads
         int nxt_reg = 0;
+        if (warp == 0)
+            wf_wait<WF>(a, pay, blky, start, lag, is_top, seen);
         if (warp == 0 && lane < 9)
-            f_nxt[lane] = fetch_pred(a, pay, blky, start, lane, is_top, p3_index(a, blky, start, dir, is_top, is_bottom));
-        if (warp == 7 && a.n_blk_x > 1)
-            nxt_reg = fetch_pred(a, pay, blky, start + dir, lane, is_top,
+            f_nxt[lane] = fetch_pred<WF>(a, pay, blky, start, lane, is_top, p3_index(a, blky, start, dir, is_top, is_bottom));
+        if (WF == 0 && warp == 7 && a.n_blk_x > 1)
+            nxt_reg = fetch_pred<WF>(a, pay, blky, start + dir, lane, is_top,
                 p3_index(a, blky, start + dir, dir, is_top, is_bottom));
         if (tid < BW)
             s_src[tid] = src_word<T, PB>(a, src0, src0w, tid, start, blky);
@@ -519,14 +750,14 @@ void fix_body<T : IInteger, let PB : int>(FixArgs a, int tid, int slice, Structu
             // after it
             if (warp == 7)
             {
-                if (has_next)
+                if (WF == 0 && has_next)
                 {
                     if (lane < 9)
                         f_nxt[((it + 1) & 1) * 9 + lane] = nxt_reg;
                     if (it + 2 < a.n_blk_x)
                     {
                         const int bx2 = start + (it + 2) * dir;
-                        nxt_reg = fetch_pred(a, pay, blky, bx2, lane, is_top, p3_index(a, blky, bx2, dir, is_top, is_bottom));
+                        nxt_reg = fetch_pred<WF>(a, pay, blky, bx2, lane, is_top, p3_index(a, blky, bx2, dir, is_top, is_bottom));
                     }
                 }
             }
@@ -657,6 +888,16 @@ void fix_body<T : IInteger, let PB : int>(FixArgs a, int tid, int slice, Structu
             }
             if (has_next && tid < BW)
                 s_src[((it + 1) & 1) * BW + tid] = stage;
+            // WF: wave 7 (its ring candidates done) waits for the row above and fetches the next block's predictors;
+            // this barrier publishes them (the previous reader of that buffer was the block before this one)
+            if (WF != 0 && warp == 7 && has_next)
+            {
+                const int bxn = start + (it + 1) * dir;
+                wf_wait<WF>(a, pay, blky, bxn, lag, is_top, seen);
+                if (lane < 9)
+                    f_nxt[((it + 1) & 1) * 9 + lane] = fetch_pred<WF>(a, pay, blky, bxn, lane, is_top,
+                        p3_index(a, blky, bxn, dir, is_top, is_bottom));
+            }
             GroupMemoryBarrierWithGroupSync();
 
             // ---- fold the ring in every wave (one lane per candidate, first smallest cost below the minimum); the
@@ -696,9 +937,55 @@ void fix_body<T : IInteger, let PB : int>(FixArgs a, int tid, int slice, Structu
                     best_sad = wsad;
                 }
             }
-            if (tid == 0)
+            // WF: bad vector (PseudoEPZSearch): the threshold grows with badcount, the number of earlier bad blocks in
+            // raster order (one slice). Only a block above badSAD can be bad; it waits until the rows above are
+            // finished (rows finish in order), so their counts are known, and decides exactly as the CPU does.
+            if (WF != 0 && idx > 1 && best_sad > a.bad_sad)
             {
-                if (idx > 1 + beg * a.n_blk_x && best_sad > a.bad_sad)
+                if (tid == 0)
+                {
+                    int cnt = row_bad;
+                    if (blky > 0)
+                    {
+                        wait_at_least(pay, a.prog_off + blky - 1, a.n_blk_x, 0);
+                        for (int r = 0; r < blky; r++)
+                            cnt += ld_cg(pay, a.rowbad_off + r);
+                    }
+                    s_bcnt = cnt;
+                }
+                GroupMemoryBarrierWithGroupSync();
+                const int badcount = s_bcnt;
+                if (best_sad > a.bad_sad + a.bad_sad * badcount / 16) // BADCOUNT_LIMIT
+                {
+                    row_bad++;
+                    BadState st;
+                    st.bx = best_x;
+                    st.by = best_y;
+                    st.min_cost = min_cost;
+                    st.best_sad = best_sad;
+                    st.n = 0;
+                    BadCtx bc;
+                    bc.x0 = x0;
+                    bc.y0 = y0;
+                    bc.dx_min = dx_min;
+                    bc.dx_max = dx_max;
+                    bc.dy_min = dy_min;
+                    bc.dy_max = dy_max;
+                    bc.pred_x = pred.x;
+                    bc.pred_y = pred.y;
+                    bc.nlambda = nlambda;
+                    bc.sbase = sbase;
+                    fix_bad_search<PB>(a, rw32, rw64, bc, st, tid);
+                    best_x = st.bx;
+                    best_y = st.by;
+                    min_cost = st.min_cost;
+                    best_sad = st.best_sad;
+                }
+                GroupMemoryBarrierWithGroupSync(); // s_bcnt
+            }
+            if (tid == (WF != 0 ? 32 : 0))
+            {
+                if (WF == 0 && idx > 1 + beg * a.n_blk_x && best_sad > a.bad_sad)
                 {
                     int o;
                     InterlockedExchange(pay[a.bad_off], 1, o);
@@ -706,6 +993,12 @@ void fix_body<T : IInteger, let PB : int>(FixArgs a, int tid, int slice, Structu
                 pay[a.vec_off + 3 * idx + 0] = best_x;
                 pay[a.vec_off + 3 * idx + 1] = best_y;
                 pay[a.vec_off + 3 * idx + 2] = best_sad;
+                if (WF != 0)
+                {
+                    if (it == a.n_blk_x - 1)
+                        pay[a.rowbad_off + blky] = row_bad; // published by the release below (the row's last one)
+                    st_release(pay, a.prog_off + blky, it + 1); // orders the vector stores above before the counter
+                }
             }
             prev_x = best_x;
             prev_y = best_y;
@@ -715,15 +1008,30 @@ void fix_body<T : IInteger, let PB : int>(FixArgs a, int tid, int slice, Structu
 }
 
 [ForceInline]
-void fix_kernel<T : IInteger, let PB : int>(int tid, int slice, FixArgs a, StructuredBuffer<T> src0,
+void fix_kernel<T : IInteger, let PB : int, let WF : int>(int tid, int slice, FixArgs a, StructuredBuffer<T> src0,
     StructuredBuffer<uint> src0w, RefTab32 rw32, RefTab64 rw64,
     RWStructuredBuffer<int> pay, RWStructuredBuffer<int> glob, RWStructuredBuffer<int> freq)
 {
-    fix_body<T, PB>(a, tid, slice, src0, src0w, rw32, rw64, pay, glob);
+    if (WF != 0)
+    {
+        // rows handed out in order by a ticket: a row only waits for a row whose group is already running
+        if (tid == 0)
+        {
+            int t;
+            InterlockedAdd(pay[a.rticket_off], 1, t);
+            s_last = t;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        slice = s_last;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    fix_body<T, PB, WF>(a, tid, slice, src0, src0w, rw32, rw64, pay, glob);
     // the global vector of the next finer level by the group that finishes last: every group has read glob at its
     // start, and thread 0 wrote all of its group's vectors (fenced before the ticket)
     if (a.glob_tail != 0)
     {
+        if (WF != 0 && tid == 32)
+            device_fence(); // WF: thread 32 wrote the vectors
         GroupMemoryBarrierWithGroupSync();
         if (tid == 0)
         {
@@ -751,7 +1059,7 @@ void k_sfix16_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
     uniform RefTab64 rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
     uniform RWStructuredBuffer<int> freq)
 {
-    fix_kernel<uint8_t, 1>(int(gtid.x), int(gid.x), a, src0, src0w, rw32, rw64, pay, glob, freq);
+    fix_kernel<uint8_t, 1, 0>(int(gtid.x), int(gid.x), a, src0, src0w, rw32, rw64, pay, glob, freq);
 }
 
 [shader("compute")]
@@ -761,5 +1069,26 @@ void k_sfix16_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
     uniform RefTab32 rw32, uniform RefTab64 rw64, uniform RWStructuredBuffer<int> pay,
     uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
 {
-    fix_kernel<uint16_t, 2>(int(gtid.x), int(gid.x), a, src0, src0w, rw32, rw64, pay, glob, freq);
+    fix_kernel<uint16_t, 2, 0>(int(gtid.x), int(gid.x), a, src0, src0w, rw32, rw64, pay, glob, freq);
+}
+
+// wavefront form (meander=false, one slice): one group per block row of the level (grid = n_blk_y), rows by ticket
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sfix16w_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform StructuredBuffer<uint8_t> src0, uniform StructuredBuffer<uint> src0w, uniform RefTab32 rw32,
+    uniform RefTab64 rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
+    uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint8_t, 1, 1>(int(gtid.x), int(gid.x), a, src0, src0w, rw32, rw64, pay, glob, freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sfix16w_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform StructuredBuffer<uint16_t> src0, uniform StructuredBuffer<uint> src0w, uniform RefTab32 rw32,
+    uniform RefTab64 rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
+    uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint16_t, 2, 1>(int(gtid.x), int(gid.x), a, src0, src0w, rw32, rw64, pay, glob, freq);
 }

@@ -19,10 +19,10 @@ namespace mvc_slang_search
   // the Slang structs RefTab32 / RefTab64: a plain field, then the 16 buffers in order
   template <class P> struct Table16 { int n; const P *p[16]; };
 
-  void search_fix16(int bytes, cudaStream_t st, const FixArgs &fa, const void *src0, const void *const refs[16], int *pay,
+  void search_fix16(int bytes, bool wf, cudaStream_t st, const FixArgs &fa, const void *src0, const void *const refs[16], int *pay,
     int *glob, int *freq)
   {
-    static_assert(sizeof(FixArgs) == 35 * sizeof(int), "FixArgs must match the Slang struct");
+    static_assert(sizeof(FixArgs) == 39 * sizeof(int), "FixArgs must match the Slang struct");
     Table16<unsigned> t32 = {};
     Table16<uint2> t64 = {};
     t32.n = t64.n = 16;
@@ -39,13 +39,15 @@ namespace mvc_slang_search
       a.ro("src0", (const uint16_t *)src0);
     a.ro("src0w", (const unsigned *)src0).val("rw32", t32).val("rw64", t64).rw("pay", pay).rw("glob", glob)
       .rw("freq", freq);
-    mvg::dispatch(bytes == 1 ? MVG_KERNEL(k_sfix16_u8) : MVG_KERNEL(k_sfix16_u16), dim3(fa.n_slices), dim3(256), st, a);
+    const mvg::Kernel k = wf ? (bytes == 1 ? MVG_KERNEL(k_sfix16w_u8) : MVG_KERNEL(k_sfix16w_u16))
+                             : (bytes == 1 ? MVG_KERNEL(k_sfix16_u8) : MVG_KERNEL(k_sfix16_u16));
+    mvg::dispatch(k, dim3(fa.n_slices), dim3(256), st, a);
   }
 }
 #else
 namespace mvc_slang_search
 {
   bool on_search() { return false; }
-  void search_fix16(int, cudaStream_t, const FixArgs &, const void *, const void *const[16], int *, int *, int *) {}
+  void search_fix16(int, bool, cudaStream_t, const FixArgs &, const void *, const void *const[16], int *, int *, int *) {}
 }
 #endif

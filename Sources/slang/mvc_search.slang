@@ -540,3 +540,51 @@ public Vec clip_mv(int dx_min, int dx_max, int dy_min, int dy_max, int x, int y,
     v.sad = sad;
     return v;
 }
+
+// store that bypasses L1 (CUDA __stcg): values another group of the same dispatch reads with ld_cg
+public void st_cg(RWStructuredBuffer<int> b, int i, int v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__stcg(&(($0)[$1]), $2)";
+    default:
+        b[i] = v;
+    }
+}
+
+// acquire load / release store of a progress counter that other groups of the same dispatch poll / publish
+public int ld_acquire(RWStructuredBuffer<int> b, int i)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "mvc_ld_acquire(&(($0)[$1]))";
+    default:
+        int v;
+        InterlockedOr(b[i], 0, v);
+        DeviceMemoryBarrier();
+        return v;
+    }
+}
+
+public void st_release(RWStructuredBuffer<int> b, int i, int v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "mvc_st_release(&(($0)[$1]), $2)";
+    default:
+        DeviceMemoryBarrier();
+        int o;
+        InterlockedExchange(b[i], v, o);
+    }
+}
+
+// waits until b[i] >= need (acquire loads) and returns the value read; seen: a value read before or 0
+public int wait_at_least(RWStructuredBuffer<int> b, int i, int need, int seen)
+{
+    while (seen < need)
+        seen = ld_acquire(b, i);
+    return seen;
+}

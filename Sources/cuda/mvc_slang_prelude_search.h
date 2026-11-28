@@ -49,3 +49,28 @@ __device__ __forceinline__ int mvc_calc_nlambda(int lambda_level, int lsad, int 
   const double factor = __ddiv_rn((double)lsad, (double)(lsad + (pred_sad >> 1)));
   return (int)__dmul_rn(__dmul_rn((double)nlambda, factor), factor);
 }
+
+// acquire load / release store of a progress counter (7.0+), else a volatile access plus a fence (the pre-7.0 pattern;
+// the data published this way is read with ld.global.cg, never from a stale L1 line)
+__device__ __forceinline__ int mvc_ld_acquire(const int *p)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+  const int v = *(const volatile int *)p;
+  __threadfence();
+  return v;
+#else
+  int v;
+  asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+#endif
+}
+
+__device__ __forceinline__ void mvc_st_release(int *p, int v)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+  __threadfence();
+  *(volatile int *)p = v;
+#else
+  asm volatile("st.release.gpu.global.s32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#endif
+}

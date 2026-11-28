@@ -43,11 +43,13 @@ namespace mvc_slang_search
     int bad_sad, n_slices, search_type, async_src;
     int interp_head, glob_tail, c_blk_x, c_blk_y;
     int vec_off, coarse_off, bad_off; // element offsets into pay (bad flag at bad_off, glob_tail ticket at bad_off + 1)
+    int prog_off, rticket_off, rowbad_off, bad_range; // wavefront form only (offsets into pay)
   };
 
-  // k_sfix16_u8 / k_sfix16_u16 (bytes = 1 / 2): one group of 256 threads per slice (grid = n_slices). src0: the luma
+  // k_sfix16_u8 / k_sfix16_u16 (bytes = 1 / 2; wf: the wavefront forms k_sfix16w_*): one group of 256 threads per
+  // slice (grid = n_slices; wf: n_slices = block rows). src0: the luma
   // plane of the source; refs: the luma sub-pel planes of the reference (unused entries null); pay: vectors, coarse
   // vectors, bad flag and ticket (offsets in a); glob: the level's global vector (2 ints); freq: glob_tail's scratch
-  void search_fix16(int bytes, cudaStream_t st, const FixArgs &a, const void *src0, const void *const refs[16], int *pay,
+  void search_fix16(int bytes, bool wf, cudaStream_t st, const FixArgs &a, const void *src0, const void *const refs[16], int *pay,
     int *glob, int *freq);
 }

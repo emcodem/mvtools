@@ -6043,21 +6043,9 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         else
         {
           // the fixed-batch plans without trymany: the leaner kernel (same result); MVCUDA_SEARCH_FIX=0: k_search
-          if (fix_level && wf)
+          if (fix_level && fix_eval_id(a) == 1 && mvc_slang_search::on_search() && a.ticket == a.bad_flag + 1)
           {
-            switch (fix_eval_id(a))
-            {
-            case 1: k_search_fix<1, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
-            case 2: k_search_fix<2, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
-            case 3: k_search_fix<3, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
-            case 4: k_search_fix<4, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
-            case 5: k_search_fix<5, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
-            default: k_search_fix<0, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
-            }
-          }
-          else if (fix_level && fix_eval_id(a) == 1 && mvc_slang_search::on_search() && a.ticket == a.bad_flag + 1)
-          {
-            // the Slang form of k_search_fix<1> (MVC_SLANG=search)
+            // the Slang form of k_search_fix<1, wf> (MVC_SLANG=search)
             mvc_slang_search::FixArgs fa = {};
             fa.n_blk_x = a.n_blk_x; fa.n_blk_y = a.n_blk_y; fa.pel = a.pel; fa.log_pel = a.log_pel;
             fa.log_scale = a.log_scale; fa.smallest = a.smallest; fa.bs_x = a.bs_x; fa.bs_y = a.bs_y;
@@ -6070,8 +6058,27 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
             fa.vec_off = (int)(a.vec - d_pay);
             fa.coarse_off = a.interp_head ? (int)(a.coarse - d_pay) : 0;
             fa.bad_off = (int)(a.bad_flag - d_pay);
-            mvc_slang_search::search_fix16((int)sizeof(pix), st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
+            if (wf)
+            {
+              fa.prog_off = (int)(a.prog - d_pay);
+              fa.rticket_off = (int)(a.rticket - d_pay);
+              fa.rowbad_off = (int)(a.rowbad - d_pay);
+              fa.bad_range = a.bad_range;
+            }
+            mvc_slang_search::search_fix16((int)sizeof(pix), wf, st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
               const_cast<int *>(a.glob), a.freq);
+          }
+          else if (fix_level && wf)
+          {
+            switch (fix_eval_id(a))
+            {
+            case 1: k_search_fix<1, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
+            case 2: k_search_fix<2, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
+            case 3: k_search_fix<3, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
+            case 4: k_search_fix<4, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
+            case 5: k_search_fix<5, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
+            default: k_search_fix<0, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
+            }
           }
           else if (fix_level)
           {
