@@ -1,0 +1,1554 @@
+// SplatFps kernels of both variants (picture build, ME pictures, match errors, refinement, local fallback, input /
+// output conversion), as text that splat_fast.slang (SPLAT_EXACT 0, entry names k_<name>_f) and splat_exact.slang
+// (SPLAT_EXACT 1, k_<name>_x) #include after `import mvc_common;`. It is named mvc_* so the build does not compile it on
+// its own and rebuilds both files when it changes.
+//
+// Same arithmetic, the same order of float operations and the same launch shapes as the CUDA kernels of the same names
+// (Sources/cuda/mvcuda_splat.cuh, mvcuda_splat_me.cuh, mvcuda_splat_mo.cuh, mvcuda_splat_ctx.cuh). Exact variant:
+// float operations in source order, compiled without a * b + c contraction (the launcher's translation unit), exp
+// through double on CUDA, IEEE division and square root: bit-identical with the exact CPU path. Fast variant:
+// contraction, the single-precision exp, atomic splats in any order.
+// Planes are float32 with packed rows; a sub-range of a buffer is the buffer plus an element offset.
+
+#ifndef SPLAT_EXACT
+#error "define SPLAT_EXACT (0 or 1) and KN(name) before including mvc_splat_kernels.slang"
+#endif
+
+static const bool EX = SPLAT_EXACT != 0;
+
+float exp_ref(float x)
+{
+    if (EX)
+        return exp_exact(x);
+    return fast_exp(x);
+}
+
+// edge-clamped sample (x, y) of the w x h plane at element offset o
+float ldc(StructuredBuffer<float> p, int o, int w, int h, int x, int y)
+{
+    return p[o + clampi(y, 0, h - 1) * w + clampi(x, 0, w - 1)];
+}
+
+// pyramid expand weights and the sample range (splat_const.h)
+static const float EA0 = 0.5625f, EA1 = 0.09375f, EA2 = 0.015625f;
+static const float EB0 = 0.375f, EB1 = 0.0f, EB2 = 0.0625f, EB3 = 0.0f;
+static const float EC0 = 0.25f, EC1 = 0.0f, EC2 = 0.0f;
+static const float VMIN = -128.0f, VMAX = 127.0f;
+
+// ---- pyramid -------------------------------------------------------------------------------------------------------
+// picture W x H -> internal grid GW x GH with an edge-repeat border of px / py (3 planes along z)
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_pad)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> src, uniform int W, uniform int H,
+    uniform RWStructuredBuffer<float> dst, uniform int GW, uniform int GH, uniform int px, uniform int py)
+{
+    const int x = int(t.x), y = int(t.y), c = int(gz.z);
+    if (x >= GW || y >= GH)
+        return;
+    dst[c * GW * GH + y * GW + x] = ldc(src, c * W * H, W, H, x - px, y - py);
+}
+
+// pyramid reduce taps (centre, distance 1, 2, 3)
+struct RTaps { float d0, d1, d2, d3; };
+
+float dn_tap(RTaps D, float g0, float gm1, float gp1, float gm2, float gp2, float gm3, float gp3)
+{
+    float r = D.d0 * g0;
+    r = r + D.d1 * (gm1 + gp1);
+    r = r + D.d2 * (gm2 + gp2);
+    r = r + D.d3 * (gm3 + gp3);
+    return r;
+}
+
+// vertical pass: src w x h -> dst w x oh (even rows)
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_reduce_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> src, uniform int w, uniform int h,
+    uniform RWStructuredBuffer<float> dst, uniform int oh, uniform RTaps D)
+{
+    const int x = int(t.x), j = int(t.y), c = int(gz.z);
+    if (x >= w || j >= oh)
+        return;
+    const int s = c * w * h, y = 2 * j, o = c * w * oh + j * w + x;
+    if (y >= 3 && y + 3 <= h - 1)
+    {
+        const int p = s + y * w + x; // all taps inside: no clamps
+        dst[o] = dn_tap(D, src[p], src[p - w], src[p + w], src[p - 2 * w], src[p + 2 * w], src[p - 3 * w], src[p + 3 * w]);
+        return;
+    }
+    dst[o] = dn_tap(D, ldc(src, s, w, h, x, y), ldc(src, s, w, h, x, y - 1), ldc(src, s, w, h, x, y + 1),
+        ldc(src, s, w, h, x, y - 2), ldc(src, s, w, h, x, y + 2), ldc(src, s, w, h, x, y - 3), ldc(src, s, w, h, x, y + 3));
+}
+
+// the vertical pass of two pyramids with different taps from the same level: each source sample read once
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_reduce_v2)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> src, uniform int w, uniform int h,
+    uniform RWStructuredBuffer<float> dst, uniform RWStructuredBuffer<float> dst2, uniform int oh, uniform RTaps D,
+    uniform RTaps D2)
+{
+    const int x = int(t.x), j = int(t.y), c = int(gz.z);
+    if (x >= w || j >= oh)
+        return;
+    const int s = c * w * h, y = 2 * j, oi = c * w * oh + j * w + x;
+    float g0, gm1, gp1, gm2, gp2, gm3, gp3;
+    if (y >= 3 && y + 3 <= h - 1)
+    {
+        const int p = s + y * w + x;
+        g0 = src[p]; gm1 = src[p - w]; gp1 = src[p + w]; gm2 = src[p - 2 * w]; gp2 = src[p + 2 * w];
+        gm3 = src[p - 3 * w]; gp3 = src[p + 3 * w];
+    }
+    else
+    {
+        g0 = ldc(src, s, w, h, x, y); gm1 = ldc(src, s, w, h, x, y - 1); gp1 = ldc(src, s, w, h, x, y + 1);
+        gm2 = ldc(src, s, w, h, x, y - 2); gp2 = ldc(src, s, w, h, x, y + 2); gm3 = ldc(src, s, w, h, x, y - 3);
+        gp3 = ldc(src, s, w, h, x, y + 3);
+    }
+    dst[oi] = dn_tap(D, g0, gm1, gp1, gm2, gp2, gm3, gp3);
+    dst2[oi] = dn_tap(D2, g0, gm1, gp1, gm2, gp2, gm3, gp3);
+}
+
+// horizontal pass: src w x oh -> dst ow x oh (even columns)
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_reduce_h)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> src, uniform int w, uniform int oh,
+    uniform RWStructuredBuffer<float> dst, uniform int ow, uniform RTaps D)
+{
+    const int i = int(t.x), y = int(t.y), c = int(gz.z);
+    if (i >= ow || y >= oh)
+        return;
+    const int s = c * w * oh, x = 2 * i, o = c * ow * oh + y * ow + i;
+    if (x >= 3 && x + 3 <= w - 1)
+    {
+        const int p = s + y * w + x;
+        dst[o] = dn_tap(D, src[p], src[p - 1], src[p + 1], src[p - 2], src[p + 2], src[p - 3], src[p + 3]);
+        return;
+    }
+    dst[o] = dn_tap(D, ldc(src, s, w, oh, x, y), ldc(src, s, w, oh, x - 1, y), ldc(src, s, w, oh, x + 1, y),
+        ldc(src, s, w, oh, x - 2, y), ldc(src, s, w, oh, x + 2, y), ldc(src, s, w, oh, x - 3, y), ldc(src, s, w, oh, x + 3, y));
+}
+
+// sample (X, Y) of the 2x up-sampling of the lw x lh plane at offset o (edge clamp): pyramid expand, one 2-D kernel per
+// output phase, in the exact path's order
+float up_at(StructuredBuffer<float> l, int o, int lw, int lh, int X, int Y)
+{
+    const int x = X >> 1, y = Y >> 1;
+    const float c = ldc(l, o, lw, lh, x, y), n = ldc(l, o, lw, lh, x, y - 1), wst = ldc(l, o, lw, lh, x - 1, y),
+                e = ldc(l, o, lw, lh, x + 1, y), s = ldc(l, o, lw, lh, x, y + 1);
+    const float nw = ldc(l, o, lw, lh, x - 1, y - 1), ne = ldc(l, o, lw, lh, x + 1, y - 1),
+                sw = ldc(l, o, lw, lh, x - 1, y + 1), se = ldc(l, o, lw, lh, x + 1, y + 1);
+    float r;
+    if ((Y & 1) == 0 && (X & 1) == 0)
+    {
+        r = EA0 * c;
+        r = r + EA1 * (((n + wst) + e) + s);
+        r = r + EA2 * (((nw + ne) + sw) + se);
+    }
+    else if ((Y & 1) == 0)
+    {
+        r = EB0 * (c + e);
+        r = r + EB1 * (wst + ldc(l, o, lw, lh, x + 2, y));
+        r = r + EB2 * (((n + ne) + s) + se);
+        r = r + EB3 * (((nw + ldc(l, o, lw, lh, x + 2, y - 1)) + sw) + ldc(l, o, lw, lh, x + 2, y + 1));
+    }
+    else if ((X & 1) == 0)
+    {
+        r = EB0 * (c + s);
+        r = r + EB1 * (n + ldc(l, o, lw, lh, x, y + 2));
+        r = r + EB2 * (((wst + e) + sw) + se);
+        r = r + EB3 * (((nw + ne) + ldc(l, o, lw, lh, x - 1, y + 2)) + ldc(l, o, lw, lh, x + 1, y + 2));
+    }
+    else
+    {
+        r = EC0 * (((c + e) + s) + se);
+        r = r + EC1 * (((((((n + ne) + ldc(l, o, lw, lh, x, y + 2)) + ldc(l, o, lw, lh, x + 1, y + 2)) + wst) +
+                         ldc(l, o, lw, lh, x + 2, y)) + sw) + ldc(l, o, lw, lh, x + 2, y + 1));
+        r = r + EC2 * (((nw + ldc(l, o, lw, lh, x + 2, y - 1)) + ldc(l, o, lw, lh, x - 1, y + 2)) +
+                       ldc(l, o, lw, lh, x + 2, y + 2));
+    }
+    return r;
+}
+
+// Fast variant of up_at for a 32 x 8 thread block covering 32 x 16 outputs (each thread rows y and y + 8): the expand
+// kernel is separable, taps (1/8, 3/4, 1/8) around an even output sample and (1/2, 1/2) at an odd one; each output
+// reads its 3 x 3 low samples from a group-shared tile the block loads once (edge clamp). Tiles are flat arrays of
+// UPT_N floats, tile k of an array at k * UPT_N.
+static const int UP_BW = 32, UP_TH = 8, UP_BH = 16;
+static const int UPT_W = UP_BW / 2 + 2, UPT_H = UP_BH / 2 + 2, UPT_N = UPT_W * UPT_H;
+static const float UP_E0 = 0.75f, UP_E1 = 0.125f, UP_O = 0.5f;
+
+void up_tile_load<let N : int>(__ref groupshared float tl[N], int tb, StructuredBuffer<float> l, int o, int lw, int lh,
+    int gx, int gy, int tid)
+{
+    const int bx = gx * (UP_BW / 2) - 1, by = gy * (UP_BH / 2) - 1;
+    for (int k = tid; k < UPT_N; k += UP_BW * UP_TH)
+    {
+        const int ty = k / UPT_W, tx = k - ty * UPT_W;
+        tl[tb + k] = l[o + clampi(by + ty, 0, lh - 1) * lw + clampi(bx + tx, 0, lw - 1)];
+    }
+}
+
+float up_tile_at<let N : int>(__ref groupshared float tl[N], int tb, int tx, int ty, int u)
+{
+    const int cx = (tx >> 1) + 1, cy = (ty >> 1) + 1 + u * (UP_TH / 2);
+    const bool ox = (tx & 1) != 0, oy = (ty & 1) != 0;
+    const float x0 = ox ? 0.0f : UP_E1, x1 = ox ? UP_O : UP_E0, x2 = ox ? UP_O : UP_E1;
+    const float y0 = oy ? 0.0f : UP_E1, y1 = oy ? UP_O : UP_E0, y2 = oy ? UP_O : UP_E1;
+    const int r0 = tb + (cy - 1) * UPT_W + cx, r1 = r0 + UPT_W, r2 = r1 + UPT_W;
+    const float a = x0 * tl[r0 - 1] + x1 * tl[r0] + x2 * tl[r0 + 1];
+    const float b = x0 * tl[r1 - 1] + x1 * tl[r1] + x2 * tl[r1 + 1];
+    const float cc = x0 * tl[r2 - 1] + x1 * tl[r2] + x2 * tl[r2 + 1];
+    return y0 * a + y1 * b + y2 * cc;
+}
+
+// Laplacian band = low - up(low1), low1 the next coarser low-pass level; fast: block 32 x 8 over 32 x 16 samples
+groupshared float bd_t[UPT_N];
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_band)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> low, uniform int w,
+    uniform int h, uniform StructuredBuffer<float> low1, uniform int lw, uniform int lh, uniform RWStructuredBuffer<float> band)
+{
+    const int c = int(gid.z), x = int(gid.x) * 32 + int(gt.x);
+    if (EX)
+    {
+        const int y = int(gid.y) * 8 + int(gt.y);
+        if (x >= w || y >= h)
+            return;
+        const int i = c * w * h + y * w + x;
+        band[i] = low[i] - up_at(low1, c * lw * lh, lw, lh, x, y);
+        return;
+    }
+    up_tile_load(bd_t, 0, low1, c * lw * lh, lw, lh, int(gid.x), int(gid.y), int(gt.y) * 32 + int(gt.x));
+    GroupMemoryBarrierWithGroupSync();
+    if (x >= w)
+        return;
+    [ForceUnroll]
+    for (int u = 0; u < 2; u++)
+    {
+        const int yy = int(gid.y) * UP_BH + int(gt.y) + u * UP_TH;
+        if (yy < h)
+        {
+            const int i = c * w * h + yy * w + x;
+            band[i] = low[i] - up_tile_at(bd_t, 0, int(gt.x), int(gt.y), u);
+        }
+    }
+}
+
+// the bands of two pyramids of the same picture at the same level: each sample of low read once
+groupshared float bd2_t[2 * UPT_N];
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_band2)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> low, uniform int w,
+    uniform int h, uniform StructuredBuffer<float> low1, uniform StructuredBuffer<float> low1b, uniform int lw,
+    uniform int lh, uniform RWStructuredBuffer<float> band, uniform RWStructuredBuffer<float> bandb)
+{
+    const int c = int(gid.z), x = int(gid.x) * 32 + int(gt.x), cl = c * lw * lh;
+    if (EX)
+    {
+        const int y = int(gid.y) * 8 + int(gt.y);
+        if (x >= w || y >= h)
+            return;
+        const int i = c * w * h + y * w + x;
+        const float v = low[i];
+        band[i] = v - up_at(low1, cl, lw, lh, x, y);
+        bandb[i] = v - up_at(low1b, cl, lw, lh, x, y);
+        return;
+    }
+    const int tid = int(gt.y) * 32 + int(gt.x);
+    up_tile_load(bd2_t, 0, low1, cl, lw, lh, int(gid.x), int(gid.y), tid);
+    up_tile_load(bd2_t, UPT_N, low1b, cl, lw, lh, int(gid.x), int(gid.y), tid);
+    GroupMemoryBarrierWithGroupSync();
+    if (x >= w)
+        return;
+    [ForceUnroll]
+    for (int u = 0; u < 2; u++)
+    {
+        const int yy = int(gid.y) * UP_BH + int(gt.y) + u * UP_TH;
+        if (yy < h)
+        {
+            const int i = c * w * h + yy * w + x;
+            const float v = low[i];
+            band[i] = v - up_tile_at(bd2_t, 0, int(gt.x), int(gt.y), u);
+            bandb[i] = v - up_tile_at(bd2_t, UPT_N, int(gt.x), int(gt.y), u);
+        }
+    }
+}
+
+// ---- fields --------------------------------------------------------------------------------------------------------
+// projection field of one side at ME resolution (vectors scaled to the output time, splat weight, fallback weight)
+struct PrepArgs
+{
+    int xb, yb;
+    float err_scale, min_w, gain;
+    int edge;
+    float edge_margin;
+};
+
+// 1 when the fallback weight of ME cell (x, y) with vector (vx, vy) is kept (splat::fallback_edge_keep_at)
+float fallback_edge_keep_at(int xb, int yb, float m, int x, int y, float vx, float vy, int w, int h)
+{
+    const float xl = float(xb) + m, xr = float(w - 1 - xb) - m;
+    const float yt = float(yb) + m, yb2 = float(h - 1 - yb) - m;
+    const float px = float(x) + vx, py = float(y) + vy;
+    return (px < xl || px > xr || py < yt || py > yb2) ? 0.0f : 1.0f;
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_splat_prep)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> F, uniform int mw, uniform int mh,
+    uniform float d, uniform int n_side, uniform PrepArgs a, uniform RWStructuredBuffer<float> G)
+{
+    const int x = int(t.x), y = int(t.y);
+    if (x >= mw || y >= mh)
+        return;
+    const int n = mw * mh, i = y * mw + x;
+    const float g = n_side != 0 ? 1.0f - d : d;
+    const float pr = 1.0f - g;
+    const int sx = min(max(x, a.xb), mw - 1 - a.xb), sy = min(max(y, a.yb), mh - 1 - a.yb);
+    const int s = sy * mw + sx;
+    G[i] = F[s] * g;
+    G[n + i] = F[n + s] * g;
+    const float m = max(a.min_w, a.err_scale > 0.0f ? exp_ref(-F[2 * n + s] / a.err_scale) : 1.0f);
+    G[2 * n + i] = (a.gain * m) * pr;
+    const float keep = a.edge != 0 ? fallback_edge_keep_at(a.xb, a.yb, a.edge_margin, sx, sy, F[s], F[n + s], mw, mh) : 1.0f;
+    G[3 * n + i] = F[3 * n + s] * pr * keep;
+}
+
+// 3x3 [1 2 1] reduction (edge clamp), vectors / 2
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_field_reduce2)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> F, uniform int w, uniform int h,
+    uniform RWStructuredBuffer<float> o, uniform int ow, uniform int oh)
+{
+    const int i = int(t.x), j = int(t.y), c = int(gz.z);
+    if (i >= ow || j >= oh)
+        return;
+    const int s = c * w * h, y = 2 * j, x = 2 * i;
+    float r = 0.0625f * (((ldc(F, s, w, h, x - 1, y - 1) + ldc(F, s, w, h, x + 1, y - 1)) + ldc(F, s, w, h, x - 1, y + 1)) +
+                         ldc(F, s, w, h, x + 1, y + 1));
+    r = r + 0.125f * (((ldc(F, s, w, h, x, y - 1) + ldc(F, s, w, h, x - 1, y)) + ldc(F, s, w, h, x + 1, y)) +
+                      ldc(F, s, w, h, x, y + 1));
+    r = r + 0.25f * ldc(F, s, w, h, x, y);
+    if (c < 2)
+        r = r / 2.0f;
+    o[c * ow * oh + j * ow + i] = r;
+}
+
+// the scalar part of a level field (its buffer is a separate parameter): the ME-resolution projection field read with
+// a stride (stride > 0, sh = log2 of the ME scale) or the level's own coarse field (stride 0); vectors up to `still`
+// long stay in place
+struct LevelField
+{
+    int gw, gh;
+    int stride;
+    int sh;
+    float still;
+};
+
+struct SideSample { float vx, vy, mc, st; bool zero; }
+
+SideSample side_at(StructuredBuffer<float> G, LevelField f, int x, int y)
+{
+    float v[4];
+    float is = 1.0f;
+    if (f.stride != 0)
+    {
+        const int X = x * f.stride, Y = y * f.stride, sh = f.sh, msk = (1 << sh) - 1;
+        const float fs = float(1 << sh), ifs = pow2_recip(sh);
+        const int ix = X >> sh, iy = Y >> sh;
+        const int c0 = clampi(ix, 0, f.gw - 1), c1 = clampi(ix + 1, 0, f.gw - 1);
+        const int r0 = clampi(iy, 0, f.gh - 1) * f.gw, r1 = clampi(iy + 1, 0, f.gh - 1) * f.gw;
+        const float tx = float(X & msk) * ifs, ty = float(Y & msk) * ifs;
+        const int n = f.gw * f.gh;
+        [ForceUnroll]
+        for (int c = 0; c < 4; c++)
+        {
+            const int p = c * n;
+            float a = G[p + r0 + c0], b = G[p + r0 + c1], cc = G[p + r1 + c0], e = G[p + r1 + c1];
+            if (c < 2)
+            {
+                a = a * fs; b = b * fs; cc = cc * fs; e = e * fs;
+            }
+            const float l6 = a * (1.0f - tx) + b * tx;
+            const float l18 = cc * (1.0f - tx) + e * tx;
+            v[c] = l6 * (1.0f - ty) + l18 * ty;
+        }
+        is = pow2_recip(int(firstbitlow(uint(f.stride))));
+    }
+    else
+    {
+        const int n = f.gw * f.gh, i = min(y, f.gh - 1) * f.gw + min(x, f.gw - 1);
+        [ForceUnroll]
+        for (int c = 0; c < 4; c++)
+            v[c] = G[c * n + i];
+    }
+    SideSample r;
+    r.vx = v[0] * is;
+    r.vy = v[1] * is;
+    r.mc = v[2];
+    r.st = v[3];
+    if (EX)
+        r.zero = sqrt(r.vx * r.vx + r.vy * r.vy) <= f.still;
+    else
+        r.zero = f.still >= 0.0f && r.vx * r.vx + r.vy * r.vy <= f.still * f.still;
+    if (r.zero)
+        r.st = r.st + r.mc;
+    return r;
+}
+
+// ---- one level -----------------------------------------------------------------------------------------------------
+// accumulator: 4 planes (3 channels, weight) of (w + 1) x (h + 1) cells, or (vec != 0, fast variant) cells of 4
+// interleaved floats. k_inplace writes the in-place part P st_P + N st_N (plane layout)
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_inplace)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N,
+    uniform int w, uniform int h, uniform StructuredBuffer<float> Gp, uniform LevelField fp,
+    uniform StructuredBuffer<float> Gn, uniform LevelField fn, uniform RWStructuredBuffer<float> acc)
+{
+    const int x = int(t.x), y = int(t.y);
+    if (x >= w || y >= h)
+        return;
+    const int aw = w + 1, ah = h + 1;
+    const int an = aw * ah, ai = y * aw + x, n = w * h, i = y * w + x;
+    const SideSample a = side_at(Gp, fp, x, y), b = side_at(Gn, fn, x, y);
+    [ForceUnroll]
+    for (int c = 0; c < 3; c++)
+        acc[c * an + ai] = P[c * n + i] * a.st + N[c * n + i] * b.st;
+    acc[3 * an + ai] = a.st + b.st;
+}
+
+#if !SPLAT_EXACT
+// bilinear forward splats of one side (z: 0 = P, 1 = N) with scalar atomics into the plane layout (fast variant where
+// the vector accumulation is not available); k_inplace wrote the in-place parts
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_splat_s)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N,
+    uniform int w, uniform int h, uniform StructuredBuffer<float> Gp, uniform LevelField fp,
+    uniform StructuredBuffer<float> Gn, uniform LevelField fn, uniform RWStructuredBuffer<float> acc)
+{
+    const int x = int(t.x), y = int(t.y), side = int(gz.z);
+    if (x >= w || y >= h)
+        return;
+    const StructuredBuffer<float> G = side != 0 ? Gn : Gp;
+    const LevelField f = side != 0 ? fn : fp;
+    const StructuredBuffer<float> pic = side != 0 ? N : P;
+    const SideSample s = side_at(G, f, x, y);
+    const int aw = w + 1, ah = h + 1;
+    const int an = aw * ah, n = w * h, i = y * w + x;
+    if (s.zero)
+        return;
+    const float px = float(x) + s.vx, py = float(y) + s.vy;
+    if (!(px >= 0.0f && px <= float(w - 1) && py >= 0.0f && py <= float(h - 1)))
+        return;
+    const float ix = floor(px), iy = floor(py);
+    const float fx = px - ix, fy = py - iy;
+    const float wa[4] = { (1.0f - fx) * (1.0f - fy), fx * (1.0f - fy), (1.0f - fx) * fy, fx * fy };
+    const int base = int(iy) * aw + int(ix);
+    const int off[4] = { 0, 1, aw, aw + 1 };
+    float lt[3];
+    [ForceUnroll]
+    for (int c = 0; c < 3; c++)
+        lt[c] = pic[c * n + i] * s.mc;
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+    {
+        [ForceUnroll]
+        for (int c = 0; c < 3; c++)
+            atomic_addf(acc, uint(c * an + base + off[k]), lt[c] * wa[k]);
+        atomic_addf(acc, uint(3 * an + base + off[k]), wa[k] * s.mc);
+    }
+}
+#endif
+
+#if SPLAT_EXACT
+// Ordered splats (exact variant): one pass per side and corner; k_keys gives every source pixel its target cell (none
+// = `none`), a stable radix sort groups them by cell keeping the raster order, k_ordered adds each cell's group in that
+// order
+struct Splat { float lt0, lt1, lt2, wt; int cell; bool ok; };
+
+Splat splat_of(StructuredBuffer<float> pic, int w, int h, StructuredBuffer<float> G, LevelField f, int x, int y, int corner)
+{
+    Splat r = {};
+    r.ok = false;
+    const SideSample t = side_at(G, f, x, y);
+    if (t.zero)
+        return r;
+    const float px = float(x) + t.vx, py = float(y) + t.vy;
+    if (!(px >= 0.0f && px <= float(w - 1) && py >= 0.0f && py <= float(h - 1)))
+        return r;
+    const float ix = floor(px), iy = floor(py);
+    const float fx = px - ix, fy = py - iy;
+    float a;
+    int ox = 0, oy = 0;
+    if (corner == 0)
+        a = (1.0f - fx) * (1.0f - fy);
+    else if (corner == 1)
+    {
+        a = fx * (1.0f - fy);
+        ox = 1;
+    }
+    else if (corner == 2)
+    {
+        a = (1.0f - fx) * fy;
+        oy = 1;
+    }
+    else
+    {
+        a = fx * fy;
+        ox = 1;
+        oy = 1;
+    }
+    const int n = w * h, i = y * w + x;
+    r.lt0 = (pic[i] * t.mc) * a;
+    r.lt1 = (pic[n + i] * t.mc) * a;
+    r.lt2 = (pic[2 * n + i] * t.mc) * a;
+    r.wt = a * t.mc;
+    r.cell = (int(iy) + oy) * (w + 1) + int(ix) + ox;
+    r.ok = true;
+    return r;
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_keys)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> pic, uniform int w, uniform int h,
+    uniform StructuredBuffer<float> G, uniform LevelField f, uniform int corner, uniform uint none,
+    uniform RWStructuredBuffer<uint> key, uniform RWStructuredBuffer<uint> idx)
+{
+    const int x = int(t.x), y = int(t.y);
+    if (x >= w || y >= h)
+        return;
+    const Splat s = splat_of(pic, w, h, G, f, x, y, corner);
+    const int i = y * w + x;
+    key[i] = s.ok ? uint(s.cell) : none;
+    idx[i] = uint(i);
+}
+
+// one thread per sorted position; the first of each cell's group adds the whole group in order
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void KN(k_ordered)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> pic, uniform int w, uniform int h,
+    uniform StructuredBuffer<float> G, uniform LevelField f, uniform int corner, uniform uint none,
+    uniform StructuredBuffer<uint> key, uniform StructuredBuffer<uint> idx, uniform RWStructuredBuffer<float> acc)
+{
+    const int n = w * h;
+    const int j = int(t.x);
+    if (j >= n)
+        return;
+    const uint k = key[j];
+    if (k == none || (j > 0 && key[j - 1] == k))
+        return;
+    const int an = (w + 1) * (h + 1), ki = int(k);
+    float s0 = acc[ki], s1 = acc[an + ki], s2 = acc[2 * an + ki], s3 = acc[3 * an + ki];
+    for (int q = j; q < n && key[q] == k; q++)
+    {
+        const uint src = idx[q];
+        const Splat s = splat_of(pic, w, h, G, f, int(src % uint(w)), int(src / uint(w)), corner);
+        s0 = s0 + s.lt0;
+        s1 = s1 + s.lt1;
+        s2 = s2 + s.lt2;
+        s3 = s3 + s.wt;
+    }
+    acc[ki] = s0; acc[an + ki] = s1; acc[2 * an + ki] = s2; acc[3 * an + ki] = s3;
+}
+#endif
+
+// one accumulator cell (3 channels, weight): planes, or interleaved cells read as one float4
+interface IAcc { float4 cell(int ai, int an); }
+struct AccPlanes : IAcc
+{
+    StructuredBuffer<float> b;
+    float4 cell(int ai, int an) { return float4(b[ai], b[an + ai], b[2 * an + ai], b[3 * an + ai]); }
+}
+struct AccCells : IAcc
+{
+    StructuredBuffer<float4> b;
+    float4 cell(int ai, int an) { return b[ai]; }
+}
+
+// normalisation (or cross-fade where nothing landed) plus the reconstruction step: out = built + up(coarser out);
+// has_c == 0 at the coarsest level; clamp at the finest; hole: total weight below this. Exact: one channel per z,
+// block 32 x 8 per sample; fast: block 32 x 8 over 32 x 16 samples, all 3 channels per thread.
+// out: ow x oh planes holding sample (ox + x', oy + y') at (x', y')
+// (entry points k_norm: plane accumulator, k_norm_v: interleaved cells)
+groupshared float nm_t[3 * UPT_N];
+// HASC: a coarser level exists (the body is instantiated for both, as the hand kernel's compiler versions it)
+void norm_body2<A : IAcc, let HASC : bool>(uint3 gt, uint3 gid, A acc, StructuredBuffer<float> P,
+    StructuredBuffer<float> N, int w, int h, float d, StructuredBuffer<float> coarser, int cw, int ch,
+    int clamp, float hole, RWStructuredBuffer<float> outp, int ow, int oh, int ox, int oy)
+{
+    const int x = int(gid.x) * 32 + int(gt.x), c = int(gid.z);
+    const int aw = w + 1, ah = h + 1;
+    const int an = aw * ah, n = w * h;
+    if (EX)
+    {
+        const int y = int(gid.y) * 8 + int(gt.y);
+        if (x >= w || y >= h || x < ox || x >= ox + ow || y < oy || y >= oy + oh)
+            return;
+        const int ai = y * aw + x, i = y * w + x;
+        const float4 cell = acc.cell(ai, an);
+        const float av[3] = { cell.x, cell.y, cell.z };
+        const float sw = cell.w;
+        float b = sw < hole ? P[c * n + i] * (1.0f - d) + N[c * n + i] * d : av[c] / sw;
+        if (HASC)
+        {
+            b = b + up_at(coarser, c * cw * ch, cw, ch, x, y);
+            if (clamp != 0)
+                b = min(max(b, VMIN), VMAX);
+        }
+        outp[c * ow * oh + (y - oy) * ow + (x - ox)] = b;
+        return;
+    }
+    const int cn = cw * ch, on = ow * oh;
+    if (HASC)
+    {
+        const int tid = int(gt.y) * 32 + int(gt.x);
+        [ForceUnroll]
+        for (int k = 0; k < 3; k++)
+            up_tile_load(nm_t, k * UPT_N, coarser, k * cn, cw, ch, int(gid.x), int(gid.y), tid);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    // the output window lies inside the level (ox + ow <= w, oy + oh <= h)
+    if (uint(x - ox) >= uint(ow))
+        return;
+    [ForceUnroll]
+    for (int u = 0; u < 2; u++)
+    {
+        const int y = int(gid.y) * UP_BH + int(gt.y) + u * UP_TH;
+        if (uint(y - oy) < uint(oh))
+        {
+            const int ai = y * aw + x, i = y * w + x;
+            const float4 A = acc.cell(ai, an);
+            const float av[3] = { A.x, A.y, A.z };
+            const int o = (y - oy) * ow + (x - ox);
+            [ForceUnroll]
+            for (int k = 0; k < 3; k++)
+            {
+                float b = A.w < hole ? P[k * n + i] * (1.0f - d) + N[k * n + i] * d : fast_div(av[k], A.w);
+                if (HASC)
+                {
+                    b = b + up_tile_at(nm_t, k * UPT_N, int(gt.x), int(gt.y), u);
+                    if (clamp != 0)
+                        b = min(max(b, VMIN), VMAX);
+                }
+                outp[k * on + o] = b;
+            }
+        }
+    }
+}
+
+void norm_body<A : IAcc>(uint3 gt, uint3 gid, A acc, StructuredBuffer<float> P, StructuredBuffer<float> N, int w, int h,
+    float d, StructuredBuffer<float> coarser, int has_c, int cw, int ch, int clamp, float hole,
+    RWStructuredBuffer<float> outp, int ow, int oh, int ox, int oy)
+{
+    if (has_c != 0) // uniform over the launch
+        norm_body2<A, true>(gt, gid, acc, P, N, w, h, d, coarser, cw, ch, clamp, hole, outp, ow, oh, ox, oy);
+    else
+        norm_body2<A, false>(gt, gid, acc, P, N, w, h, d, coarser, cw, ch, clamp, hole, outp, ow, oh, ox, oy);
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_norm)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> acc,
+    uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h, uniform float d,
+    uniform StructuredBuffer<float> coarser, uniform int has_c, uniform int cw, uniform int ch, uniform int clamp,
+    uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh, uniform int ox,
+    uniform int oy)
+{
+    AccPlanes ac = { acc };
+    norm_body(gt, gid, ac, P, N, w, h, d, coarser, has_c, cw, ch, clamp, hole, outp, ow, oh, ox, oy);
+}
+
+#if !SPLAT_EXACT
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_norm_v)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float4> acc,
+    uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h, uniform float d,
+    uniform StructuredBuffer<float> coarser, uniform int has_c, uniform int cw, uniform int ch, uniform int clamp,
+    uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh, uniform int ox,
+    uniform int oy)
+{
+    AccCells ac = { acc };
+    norm_body(gt, gid, ac, P, N, w, h, d, coarser, has_c, cw, ch, clamp, hole, outp, ow, oh, ox, oy);
+}
+#endif
+
+// ---- two-build blend -----------------------------------------------------------------------------------------------
+float max_ref(float a, float b) { return a < b ? b : a; } // std::max
+
+// error map on the ME grid: e = (3 x 3 sum of max(errP, errN), edge clamp, dy outer, dx inner) / 9
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_blend_err)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> fP, uniform StructuredBuffer<float> fN,
+    uniform int mw, uniform int mh, uniform RWStructuredBuffer<float> e)
+{
+    const int x = int(t.x), y = int(t.y);
+    if (x >= mw || y >= mh)
+        return;
+    const int n2 = 2 * mw * mh;
+    float s = 0.0f;
+    [ForceUnroll]
+    for (int dy = -1; dy <= 1; dy++)
+        [ForceUnroll]
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            const int k = n2 + clampi(y + dy, 0, mh - 1) * mw + clampi(x + dx, 0, mw - 1);
+            s = s + max_ref(fP[k], fN[k]);
+        }
+    e[y * mw + x] = s / 9.0f;
+}
+
+struct BlendArgs { int sc, off_x, off_y; float elo, einv; };
+
+float clampf_ref(float v, float lo, float hi) // std::min(std::max(v, lo), hi)
+{
+    const float m = v < lo ? lo : v;
+    return hi < m ? hi : m;
+}
+
+// the mix weight at output sample (x, y): smoothstep of the bilinear error map
+float blend_weight(StructuredBuffer<float> e, int mw, int mh, BlendArgs a, int x, int y)
+{
+    const float my = clampf_ref((float(y + a.off_y) + 0.5f) / float(a.sc) - 0.5f, 0.0f, float(mh - 1));
+    const int ya = int(my), yb = min(ya + 1, mh - 1);
+    const float fy = my - float(ya);
+    const float mx = clampf_ref((float(x + a.off_x) + 0.5f) / float(a.sc) - 0.5f, 0.0f, float(mw - 1));
+    const int xa = int(mx), xb = min(xa + 1, mw - 1);
+    const float fx = mx - float(xa);
+    const int r0 = ya * mw, r1 = yb * mw;
+    const float ev = (1.0f - fy) * ((1.0f - fx) * e[r0 + xa] + fx * e[r0 + xb]) +
+                     fy * ((1.0f - fx) * e[r1 + xa] + fx * e[r1 + xb]);
+    float t = (ev - a.elo) * a.einv;
+    t = clampf_ref(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// the mix, in place on main (3 planes W x H): out = w main + (1 - w) second
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_blend_mix)(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<float> mainp,
+    uniform StructuredBuffer<float> second, uniform int W, uniform int H, uniform StructuredBuffer<float> e,
+    uniform int mw, uniform int mh, uniform BlendArgs a)
+{
+    const int x = int(t.x), y = int(t.y);
+    if (x >= W || y >= H)
+        return;
+    const float w = blend_weight(e, mw, mh, a, x, y);
+    const int n = W * H, i = y * W + x;
+    [ForceUnroll]
+    for (int c = 0; c < 3; c++)
+    {
+        const float av = mainp[c * n + i];
+        mainp[c * n + i] = w * av + (1.0f - w) * second[c * n + i];
+    }
+}
+
+#if !SPLAT_EXACT
+// the finest level of both builds and the mix in one pass (fast variant): each build's normalisation plus
+// reconstruction (clamped), then w main + (1 - w) second. Block 32 x 8 over 32 x 16 samples; out W x H at (ox, oy).
+// (entry points k_norm_mix: plane accumulators, k_norm_mix_v: interleaved cells)
+groupshared float nmx_t[6 * UPT_N];
+void norm_mix_body<A : IAcc>(uint3 gt, uint3 gid, A acc, StructuredBuffer<float> P,
+    StructuredBuffer<float> N, StructuredBuffer<float> coarser, A acc2, StructuredBuffer<float> P2,
+    StructuredBuffer<float> N2, StructuredBuffer<float> coarser2, int w, int h, float d, int cw, int ch, float hole,
+    RWStructuredBuffer<float> outp, int ow, int oh, int ox, int oy, StructuredBuffer<float> e, int mw, int mh,
+    BlendArgs a)
+{
+    const int x = int(gid.x) * 32 + int(gt.x);
+    const int aw = w + 1, ah = h + 1;
+    const int an = aw * ah, n = w * h, cn = cw * ch, on = ow * oh;
+    const int tid = int(gt.y) * 32 + int(gt.x);
+    [ForceUnroll]
+    for (int c = 0; c < 3; c++)
+    {
+        up_tile_load(nmx_t, c * UPT_N, coarser, c * cn, cw, ch, int(gid.x), int(gid.y), tid);
+        up_tile_load(nmx_t, (3 + c) * UPT_N, coarser2, c * cn, cw, ch, int(gid.x), int(gid.y), tid);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (uint(x - ox) >= uint(ow))
+        return;
+    const float mx = clampf_ref((float(x - ox + a.off_x) + 0.5f) / float(a.sc) - 0.5f, 0.0f, float(mw - 1));
+    const int xa = int(mx), xb = min(xa + 1, mw - 1);
+    const float fx = mx - float(xa);
+    [ForceUnroll]
+    for (int u = 0; u < 2; u++)
+    {
+        const int y = int(gid.y) * UP_BH + int(gt.y) + u * UP_TH;
+        if (uint(y - oy) < uint(oh))
+        {
+            const int ai = y * aw + x, i = y * w + x;
+            const float my = clampf_ref((float(y - oy + a.off_y) + 0.5f) / float(a.sc) - 0.5f, 0.0f, float(mh - 1));
+            const int ya = int(my), yb = min(ya + 1, mh - 1);
+            const float fy = my - float(ya);
+            const int r0 = ya * mw, r1 = yb * mw;
+            const float ev = (1.0f - fy) * ((1.0f - fx) * e[r0 + xa] + fx * e[r0 + xb]) +
+                             fy * ((1.0f - fx) * e[r1 + xa] + fx * e[r1 + xb]);
+            float tt = (ev - a.elo) * a.einv;
+            tt = clampf_ref(tt, 0.0f, 1.0f);
+            const float wm = tt * tt * (3.0f - 2.0f * tt);
+            const float4 A = acc.cell(ai, an), A2 = acc2.cell(ai, an);
+            const float av[3] = { A.x, A.y, A.z }, av2[3] = { A2.x, A2.y, A2.z };
+            const int o = (y - oy) * ow + (x - ox);
+            [ForceUnroll]
+            for (int c = 0; c < 3; c++)
+            {
+                float b = A.w < hole ? P[c * n + i] * (1.0f - d) + N[c * n + i] * d : fast_div(av[c], A.w);
+                b = min(max(b + up_tile_at(nmx_t, c * UPT_N, int(gt.x), int(gt.y), u), VMIN), VMAX);
+                float b2 = A2.w < hole ? P2[c * n + i] * (1.0f - d) + N2[c * n + i] * d : fast_div(av2[c], A2.w);
+                b2 = min(max(b2 + up_tile_at(nmx_t, (3 + c) * UPT_N, int(gt.x), int(gt.y), u), VMIN), VMAX);
+                outp[c * on + o] = wm * b + (1.0f - wm) * b2;
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_norm_mix)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> acc,
+    uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform StructuredBuffer<float> coarser,
+    uniform StructuredBuffer<float> acc2, uniform StructuredBuffer<float> P2, uniform StructuredBuffer<float> N2,
+    uniform StructuredBuffer<float> coarser2, uniform int w, uniform int h, uniform float d, uniform int cw,
+    uniform int ch, uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh,
+    uniform int ox, uniform int oy, uniform StructuredBuffer<float> e, uniform int mw, uniform int mh, uniform BlendArgs a)
+{
+    AccPlanes ac = { acc }, ac2 = { acc2 };
+    norm_mix_body(gt, gid, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, outp, ow, oh, ox, oy, e, mw,
+        mh, a);
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_norm_mix_v)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float4> acc,
+    uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform StructuredBuffer<float> coarser,
+    uniform StructuredBuffer<float4> acc2, uniform StructuredBuffer<float> P2, uniform StructuredBuffer<float> N2,
+    uniform StructuredBuffer<float> coarser2, uniform int w, uniform int h, uniform float d, uniform int cw,
+    uniform int ch, uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh,
+    uniform int ox, uniform int oy, uniform StructuredBuffer<float> e, uniform int mw, uniform int mh, uniform BlendArgs a)
+{
+    AccCells ac = { acc }, ac2 = { acc2 };
+    norm_mix_body(gt, gid, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, outp, ow, oh, ox, oy, e, mw,
+        mh, a);
+}
+#endif
+
+// ---- ME pictures: every sc-th sample of the symmetric FIR (taps: centre first, n of them in a buffer, read into
+// group-shared memory once per block), horizontal pass (overscan px) then vertical (py)
+// (entry points k_me_h / k_me_v: taps as plain values, up to ME_PLAIN_TAPS; k_me_hb / k_me_vb: from a buffer)
+static const int ME_MAX_TAPS = 64, ME_PLAIN_TAPS = 56;
+struct MeTaps { float h[ME_PLAIN_TAPS]; };
+interface ITaps { float at(int i); }
+groupshared float me_taps[ME_MAX_TAPS];
+struct TapsShared : ITaps
+{
+    float at(int i) { return me_taps[i]; }
+}
+void me_taps_load(StructuredBuffer<float> taps, int tn, uint3 gt)
+{
+    const int tid = int(gt.y) * 32 + int(gt.x);
+    if (tid < tn)
+        me_taps[tid] = taps[tid];
+    GroupMemoryBarrierWithGroupSync();
+}
+
+void me_h_body<T : ITaps>(uint3 t, StructuredBuffer<float> y, int W, int H, T tp, int tn, RWStructuredBuffer<float> outp,
+    int mw, int px, int sc)
+{
+    const int j = int(t.x), row = int(t.y);
+    if (j >= mw || row >= H)
+        return;
+    const int s = row * W;
+    const int pos = j * sc - px;
+    float acc;
+    if (pos - (tn - 1) >= 0 && pos + (tn - 1) <= W - 1)
+    {
+        const int c = s + pos;
+        acc = tp.at(0) * y[c];
+        for (int i = 1; i < tn; i++)
+            acc = acc + tp.at(i) * (y[c - i] + y[c + i]);
+    }
+    else
+    {
+        acc = tp.at(0) * y[s + clampi(pos, 0, W - 1)];
+        for (int i = 1; i < tn; i++)
+            acc = acc + tp.at(i) * (y[s + clampi(pos - i, 0, W - 1)] + y[s + clampi(pos + i, 0, W - 1)]);
+    }
+    outp[row * mw + j] = acc;
+}
+
+void me_v_body<T : ITaps>(uint3 t, StructuredBuffer<float> inp, int mw, int H, T tp, int tn,
+    RWStructuredBuffer<float> outp, int mh, int py, int sc)
+{
+    const int x = int(t.x), j = int(t.y);
+    if (x >= mw || j >= mh)
+        return;
+    const int pos = j * sc - py;
+    float acc;
+    if (pos - (tn - 1) >= 0 && pos + (tn - 1) <= H - 1)
+    {
+        const int c = pos * mw + x;
+        acc = tp.at(0) * inp[c];
+        for (int i = 1; i < tn; i++)
+            acc = acc + tp.at(i) * (inp[c - i * mw] + inp[c + i * mw]);
+    }
+    else
+    {
+        acc = tp.at(0) * inp[clampi(pos, 0, H - 1) * mw + x];
+        for (int i = 1; i < tn; i++)
+            acc = acc + tp.at(i) * (inp[clampi(pos - i, 0, H - 1) * mw + x] + inp[clampi(pos + i, 0, H - 1) * mw + x]);
+    }
+    outp[j * mw + x] = acc;
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_me_h)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> y, uniform int W, uniform int H,
+    uniform MeTaps taps, uniform int tn, uniform RWStructuredBuffer<float> outp, uniform int mw, uniform int px,
+    uniform int sc)
+{
+    // the taps indexed straight from the parameter (a copy into a local struct would go to local memory)
+    const int j = int(t.x), row = int(t.y);
+    if (j >= mw || row >= H)
+        return;
+    const int s = row * W;
+    const int pos = j * sc - px;
+    float acc;
+    if (pos - (tn - 1) >= 0 && pos + (tn - 1) <= W - 1)
+    {
+        const int c = s + pos;
+        acc = taps.h[0] * y[c];
+        for (int i = 1; i < tn; i++)
+            acc = acc + taps.h[i] * (y[c - i] + y[c + i]);
+    }
+    else
+    {
+        acc = taps.h[0] * y[s + clampi(pos, 0, W - 1)];
+        for (int i = 1; i < tn; i++)
+            acc = acc + taps.h[i] * (y[s + clampi(pos - i, 0, W - 1)] + y[s + clampi(pos + i, 0, W - 1)]);
+    }
+    outp[row * mw + j] = acc;
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_me_hb)(uint3 t : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uniform StructuredBuffer<float> y,
+    uniform int W, uniform int H, uniform StructuredBuffer<float> taps, uniform int tn,
+    uniform RWStructuredBuffer<float> outp, uniform int mw, uniform int px, uniform int sc)
+{
+    me_taps_load(taps, tn, gt);
+    TapsShared tp = {};
+    me_h_body(t, y, W, H, tp, tn, outp, mw, px, sc);
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_me_v)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> inp, uniform int mw, uniform int H,
+    uniform MeTaps taps, uniform int tn, uniform RWStructuredBuffer<float> outp, uniform int mh, uniform int py,
+    uniform int sc)
+{
+    const int x = int(t.x), j = int(t.y);
+    if (x >= mw || j >= mh)
+        return;
+    const int pos = j * sc - py;
+    float acc;
+    if (pos - (tn - 1) >= 0 && pos + (tn - 1) <= H - 1)
+    {
+        const int c = pos * mw + x;
+        acc = taps.h[0] * inp[c];
+        for (int i = 1; i < tn; i++)
+            acc = acc + taps.h[i] * (inp[c - i * mw] + inp[c + i * mw]);
+    }
+    else
+    {
+        acc = taps.h[0] * inp[clampi(pos, 0, H - 1) * mw + x];
+        for (int i = 1; i < tn; i++)
+            acc = acc + taps.h[i] * (inp[clampi(pos - i, 0, H - 1) * mw + x] + inp[clampi(pos + i, 0, H - 1) * mw + x]);
+    }
+    outp[j * mw + x] = acc;
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_me_vb)(uint3 t : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uniform StructuredBuffer<float> inp,
+    uniform int mw, uniform int H, uniform StructuredBuffer<float> taps, uniform int tn,
+    uniform RWStructuredBuffer<float> outp, uniform int mh, uniform int py, uniform int sc)
+{
+    me_taps_load(taps, tn, gt);
+    TapsShared tp = {};
+    me_v_body(t, inp, mw, H, tp, tn, outp, mh, py, sc);
+}
+
+// ---- match errors --------------------------------------------------------------------------------------------------
+// bilinear sample of the w x h plane at (x, y) with edge clamp
+float tex_bilinear(StructuredBuffer<float> img, int w, int h, float x, float y)
+{
+    const float i0f = floor(x), j0f = floor(y);
+    const float a = x - i0f, b = y - j0f;
+    const int i0 = int(i0f), j0 = int(j0f);
+    float t00, t10, t01, t11;
+    if (uint(i0) < uint(w - 1) && uint(j0) < uint(h - 1))
+    {
+        const int p = j0 * w + i0;
+        t00 = img[p];
+        t10 = img[p + 1];
+        t01 = img[p + w];
+        t11 = img[p + w + 1];
+    }
+    else
+    {
+        const int xa = clampi(i0, 0, w - 1), xb = clampi(i0 + 1, 0, w - 1);
+        const int ra = clampi(j0, 0, h - 1) * w, rb = clampi(j0 + 1, 0, h - 1) * w;
+        t00 = img[ra + xa];
+        t10 = img[ra + xb];
+        t01 = img[rb + xa];
+        t11 = img[rb + xb];
+    }
+    float r = ((1.0f - a) * (1.0f - b)) * t00;
+    r = r + (a * (1.0f - b)) * t10;
+    r = r + ((1.0f - a) * b) * t01;
+    r = r + (a * b) * t11;
+    return r;
+}
+
+// |dfd| of every candidate (vecs: n x (vx, vy) planes) and of the zero vector (plane n); one thread per pixel
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_absdfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> other,
+    uniform int w, uniform int h, uniform StructuredBuffer<float> vecs, uniform int n, uniform RWStructuredBuffer<float> outp)
+{
+    const int x = int(t.x), y = int(t.y);
+    if (x >= w || y >= h)
+        return;
+    const int np = w * h, i = y * w + x;
+    const float cv = cur[i], fx = float(x), fy = float(y);
+    for (int c = 0; c < n; c++)
+        outp[c * np + i] = abs(cv - tex_bilinear(other, w, h, fx + vecs[2 * c * np + i], fy + vecs[(2 * c + 1) * np + i]));
+    outp[n * np + i] = abs(cv - tex_bilinear(other, w, h, fx + 0.0f, fy + 0.0f));
+}
+
+#if SPLAT_EXACT
+// zero-padded box: vertical sums (rows y - r .. y + r in order), then horizontal sums; planes along z
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_box_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp, uniform int w, uniform int h,
+    uniform int size, uniform RWStructuredBuffer<float> outp)
+{
+    const int x = int(t.x), y = int(t.y);
+    if (x >= w || y >= h)
+        return;
+    const int off = int(gz.z) * w * h;
+    const int r = (size - 1) / 2;
+    const int y0 = y - r;
+    float s = (y0 < 0 || y0 >= h) ? 0.0f : inp[off + y0 * w + x];
+    for (int i = 1; i < size; i++)
+    {
+        const int yy = y0 + i;
+        s = s + ((yy < 0 || yy >= h) ? 0.0f : inp[off + yy * w + x]);
+    }
+    outp[off + y * w + x] = s;
+}
+
+// max_val < 0: no cap
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_box_h)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp, uniform int w, uniform int h,
+    uniform int size, uniform int average, uniform float max_val, uniform RWStructuredBuffer<float> outp)
+{
+    const int x = int(t.x), y = int(t.y);
+    if (x >= w || y >= h)
+        return;
+    const int off = int(gz.z) * w * h + y * w;
+    const int r = (size - 1) / 2;
+    const int x0 = x - r;
+    float s = (x0 < 0 || x0 >= w) ? 0.0f : inp[off + x0];
+    for (int i = 1; i < size; i++)
+    {
+        const int xx = x0 + i;
+        s = s + ((xx < 0 || xx >= w) ? 0.0f : inp[off + xx]);
+    }
+    if (average != 0)
+        s = s / float(size * size);
+    if (max_val >= 0.0f)
+        s = min(max_val, s);
+    outp[off + x] = s;
+}
+#else
+// sliding vertical box sums (fast variant): thread = (column x, segment of BOX_SEG_V rows); planes along z
+static const int BOX_SEG_V = 4;
+[shader("compute")]
+[numthreads(32, 4, 1)]
+void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp, uniform int w, uniform int h,
+    uniform int size, uniform RWStructuredBuffer<float> outp)
+{
+    const int x = int(t.x), y0 = int(t.y) * BOX_SEG_V;
+    if (x >= w || y0 >= h)
+        return;
+    const int off = int(gz.z) * w * h + x;
+    const int r = (size - 1) / 2, y1 = min(y0 + BOX_SEG_V, h);
+    int o = off + y0 * w;
+    if (y0 - r >= 0 && y1 + r <= h)
+    {
+        // the whole window inside the picture: no checks
+        int p = off + (y0 - r) * w;
+        float s = 0.0f;
+        for (int i = 0; i <= 2 * r; i++, p += w)
+            s += inp[p];
+        outp[o] = s;
+        int q = off + (y0 - r) * w; // the row that leaves
+        [ForceUnroll]
+        for (int k = 1; k < BOX_SEG_V; k++)
+        {
+            if (y0 + k < y1)
+            {
+                o += w;
+                s += inp[p] - inp[q];
+                outp[o] = s;
+                p += w;
+                q += w;
+            }
+        }
+        return;
+    }
+    float s = 0.0f;
+    for (int i = -r; i <= r; i++)
+    {
+        const int yy = y0 + i;
+        s += (yy < 0 || yy >= h) ? 0.0f : inp[off + yy * w];
+    }
+    outp[o] = s;
+    for (int y = y0 + 1; y < y1; y++)
+    {
+        o += w;
+        const int ya = y + r, yb = y - r - 1;
+        s += ((ya < 0 || ya >= h) ? 0.0f : inp[off + ya * w]) - ((yb < 0 || yb >= h) ? 0.0f : inp[off + yb * w]);
+        outp[o] = s;
+    }
+}
+#endif
+
+// edge-aware error filter, mode 0: (1 - wq) e + wq / 2 (min of e D px left / right + min of e D px up / down); mode 1:
+// (1 - wq) e + wq min of e at the four diagonal shifts; one thread per pixel, all nplanes planes
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_oppmin)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> e, uniform int w, uniform int h,
+    uniform int nplanes, uniform float wq, uniform int D, uniform int mode, uniform RWStructuredBuffer<float> outp)
+{
+    const int x = int(t.x), y = int(t.y);
+    if (x >= w || y >= h)
+        return;
+    const int np = w * h;
+    const int xl = max(x - D, 0), xr = min(x + D, w - 1), ry = y * w, ru = max(y - D, 0) * w, rd = min(y + D, h - 1) * w;
+    const float half = wq * 0.5f, keep = 1.0f - wq;
+    for (int z = 0; z < nplanes; z++)
+    {
+        const int p = z * np;
+        if (mode == 1)
+        {
+            const float m = min(min(e[p + ru + xl], e[p + ru + xr]), min(e[p + rd + xl], e[p + rd + xr]));
+            outp[p + ry + x] = keep * e[p + ry + x] + wq * m;
+            continue;
+        }
+        const float l = e[p + ry + xl], r = e[p + ry + xr], u = e[p + ru + x], dd = e[p + rd + x];
+        outp[p + ry + x] = keep * e[p + ry + x] + half * (min(l, r) + min(u, dd));
+    }
+}
+
+// ---- local fallback --------------------------------------------------------------------------------------------------
+// 3-tap Gaussian, edge repeat, along one direction; planes along z
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_g3)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp, uniform int w, uniform int h,
+    uniform int horizontal, uniform float h0, uniform float h1, uniform RWStructuredBuffer<float> outp)
+{
+    const int x = int(t.x), y = int(t.y);
+    if (x >= w || y >= h)
+        return;
+    const int p = int(gz.z) * w * h;
+    const float pair = horizontal != 0 ? ldc(inp, p, w, h, x - 1, y) + ldc(inp, p, w, h, x + 1, y)
+                                       : ldc(inp, p, w, h, x, y - 1) + ldc(inp, p, w, h, x, y + 1);
+    const float acc = h0 * inp[p + y * w + x];
+    outp[p + y * w + x] = acc + h1 * pair;
+}
+
+// inconsistency weight of field z: out = strength * clamp((|v - sm| - dead) / range, 0, 1), plus the error term from
+// e0 / e1 (bit z of has_e: that field has an error plane)
+struct LfArgs { float strength, dead, range, elo, erange, egain; };
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_lf_d)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> v, uniform StructuredBuffer<float> sm,
+    uniform int w, uniform int h, uniform LfArgs a, uniform StructuredBuffer<float> e0, uniform StructuredBuffer<float> e1,
+    uniform int has_e, uniform RWStructuredBuffer<float> outp)
+{
+    const int x = int(t.x), y = int(t.y);
+    if (x >= w || y >= h)
+        return;
+    const int np = w * h, i = y * w + x, f = int(gz.z);
+    const float ex = v[2 * f * np + i] - sm[2 * f * np + i], ey = v[(2 * f + 1) * np + i] - sm[(2 * f + 1) * np + i];
+    const float dist = sqrt(ex * ex + ey * ey);
+    float r = a.strength * min(max((dist - a.dead) / a.range, 0.0f), 1.0f);
+    const StructuredBuffer<float> e = f == 0 ? e0 : e1;
+    if (((has_e >> f) & 1) != 0 && a.egain > 0.0f)
+        r = r + a.egain * min(max((e[i] - a.elo) / a.erange, 0.0f), 1.0f);
+    outp[f * np + i] = r;
+}
+
+// ---- refinement ----------------------------------------------------------------------------------------------------
+// signed difference d = cur - other(x + s v) of every candidate; ad = |d|
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_dfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> other,
+    uniform int w, uniform int h, uniform StructuredBuffer<float> vecs, uniform int n, uniform float s,
+    uniform RWStructuredBuffer<float> d, uniform RWStructuredBuffer<float> ad)
+{
+    const int x = int(t.x), y = int(t.y);
+    if (x >= w || y >= h)
+        return;
+    const int np = w * h, i = y * w + x;
+    const float cv = cur[i], fx = float(x), fy = float(y);
+    for (int c = 0; c < n; c++)
+    {
+        const float r = cv - tex_bilinear(other, w, h, fx + s * vecs[2 * c * np + i], fy + s * vecs[(2 * c + 1) * np + i]);
+        d[c * np + i] = r;
+        ad[c * np + i] = abs(r);
+    }
+}
+
+// weighted Lucas-Kanade terms of candidate z: T[(5 c + k) planes] = b1, b2, a, c, bxy
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_terms)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> vecs,
+    uniform StructuredBuffer<float> d, uniform StructuredBuffer<float> err, uniform int w, uniform int h, uniform int neg,
+    uniform float eps, uniform float wscale, uniform RWStructuredBuffer<float> T)
+{
+    const int x = int(t.x), y = int(t.y), c = int(gz.z);
+    if (x >= w || y >= h)
+        return;
+    const int np = w * h, i = y * w + x;
+    const float gx = (cur[y * w + min(x + 1, w - 1)] - cur[y * w + max(x - 1, 0)]) / 2.0f;
+    const float gy = (cur[min(y + 1, h - 1) * w + x] - cur[max(y - 1, 0) * w + x]) / 2.0f;
+    const float ixx = gx * gx, iyy = gy * gy, ixy = gx * gy;
+    const float wt = exp_ref(-err[c * np + i] / wscale);
+    float vx = vecs[2 * c * np + i], vy = vecs[(2 * c + 1) * np + i];
+    if (neg != 0)
+    {
+        vx = -vx;
+        vy = -vy;
+    }
+    const float dd = d[c * np + i];
+    float b1 = ixx * vx + ixy * vy;
+    b1 = b1 + gx * dd;
+    float b2 = ixy * vx + iyy * vy;
+    b2 = b2 + gy * dd;
+    const int o = 5 * c * np + i;
+    T[o] = b1 * wt;
+    T[o + np] = b2 * wt;
+    T[o + 2 * np] = (ixx + eps) * wt;
+    T[o + 3 * np] = (iyy + eps) * wt;
+    T[o + 4 * np] = ixy * wt;
+}
+
+// per pixel: solve [a bxy; bxy c] v = [b1 b2] (Cramer's rule) on the box sums -> refined vector of candidate z
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_solve)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> Bs, uniform int w, uniform int h,
+    uniform RWStructuredBuffer<float> outp)
+{
+    const int x = int(t.x), y = int(t.y), c = int(gz.z);
+    if (x >= w || y >= h)
+        return;
+    const int np = w * h, i = y * w + x;
+    const int s = 5 * c * np + i;
+    const float b1 = Bs[s], b2 = Bs[s + np], a = Bs[s + 2 * np], cc = Bs[s + 3 * np], bxy = Bs[s + 4 * np];
+    const float det = a * cc - bxy * bxy;
+    outp[2 * c * np + i] = (cc * b1 - bxy * b2) / det;
+    outp[(2 * c + 1) * np + i] = (a * b2 - bxy * b1) / det;
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void KN(k_neg)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> inp, uniform int n,
+    uniform RWStructuredBuffer<float> outp)
+{
+    const int i = int(t.x);
+    if (i < n)
+        outp[i] = -inp[i];
+}
+
+// ---- input / output conversion (codes <-> 4:4:4 samples) -----------------------------------------------------------
+// the code planes of one picture (Y W x H, then U, V cw x ch, packed)
+struct CodeFmt { int W, H, cw, ch, bits, sub_w, sub_h, centre; };
+
+// the half-band taps (splat_const.h CHROMA_HB) as their float bit patterns
+static const float HB0 = asfloat(0x3f21af4bu), HB1 = asfloat(0xbe4958cfu), HB2 = asfloat(0x3dd17cc6u),
+                   HB3 = asfloat(0xbd6d4236u), HB4 = asfloat(0x3d01502eu), HB5 = asfloat(0xbc6f9e95u),
+                   HB6 = asfloat(0x3b74eb3cu);
+static const float C420_0 = 0.9375f, C420_1 = 0.15625f, C420_2 = -0.09375f;
+
+// value = (code - 2^(b-1)) / 2^(b-8)
+float to_val(int code, int bits)
+{
+    const float mid = float(1 << (bits - 1)), inv = pow2_recip(bits - 8);
+    return (float(code) - mid) * inv;
+}
+
+// read access to the code planes of one sample type
+interface ICodes { int ld(int i); }
+struct Codes8 : ICodes
+{
+    StructuredBuffer<uint8_t> b;
+    int ld(int i) { return int(b[i]); }
+}
+struct Codes16 : ICodes
+{
+    StructuredBuffer<uint16_t> b;
+    int ld(int i) { return int(b[i]); }
+}
+
+// chroma sample (j, y) at the 4:2:2 stage (full height): the code itself, or the vertical 4:2:0 interpolation; s =
+// element offset of the chroma plane
+float chroma422<C : ICodes>(C codes, int s, CodeFmt f, int j, int y)
+{
+    if (f.sub_h == 0)
+        return to_val(codes.ld(s + y * f.cw + j), f.bits);
+    const int r = y >> 1, tt = (y & 1) != 0 ? min(r + 1, f.ch - 1) : max(r - 1, 0),
+              aa = (y & 1) != 0 ? max(r - 1, 0) : min(r + 1, f.ch - 1);
+    float acc = C420_0 * to_val(codes.ld(s + r * f.cw + j), f.bits);
+    acc = acc + C420_1 * to_val(codes.ld(s + tt * f.cw + j), f.bits);
+    acc = acc + C420_2 * to_val(codes.ld(s + aa * f.cw + j), f.bits);
+    return acc;
+}
+
+// block 32 x 8; chroma with horizontal subsampling: thread x = input sample j makes outputs 2 j and 2 j + 1 from the
+// block's 4:2:2-stage samples, converted once into group-shared memory (edge clamp); has_pad: also into the padded grid
+// (GW x GH per plane, picture at px, py)
+static const int S0_BW = 32, S0_TH = 8, S0_L = 6, S0_R = 7;
+static const int S0_SPAN = S0_BW + S0_L + S0_R;
+struct PadArgs { int GW, GH, px, py; };
+
+void s0_put(RWStructuredBuffer<float> outp, RWStructuredBuffer<float> pad, int has_pad, PadArgs po, int c, int W, int NP,
+    int row, int xx, float v)
+{
+    outp[c * NP + row * W + xx] = v;
+    if (has_pad != 0)
+        pad[c * po.GW * po.GH + (row + po.py) * po.GW + xx + po.px] = v;
+}
+
+groupshared float s0_cs[S0_TH * S0_SPAN];
+void s0_body<C : ICodes>(uint3 gt, uint3 gid, C codes, CodeFmt f,
+    RWStructuredBuffer<float> outp, RWStructuredBuffer<float> pad, int has_pad, PadArgs po)
+{
+    const int W = f.W, H = f.H;
+    const int x = int(gid.x) * 32 + int(gt.x), row = int(gid.y) * 8 + int(gt.y), c = int(gid.z);
+    const int NP = W * H;
+    if (c == 0)
+    {
+        if (x < W && row < H)
+            s0_put(outp, pad, has_pad, po, c, W, NP, row, x, to_val(codes.ld(row * W + x), f.bits));
+        return;
+    }
+    const int s = NP + (c - 1) * f.cw * f.ch;
+    if (f.sub_w == 0)
+    {
+        if (x < W && row < H)
+            s0_put(outp, pad, has_pad, po, c, W, NP, row, x, chroma422(codes, s, f, x, row));
+        return;
+    }
+    const int w2 = f.cw, jb = int(gid.x) * S0_BW;
+    if (jb >= w2)
+        return; // the whole block
+    const bool row_ok = row < H;
+    const int ty = int(gt.y);
+    for (int k = int(gt.x); k < S0_SPAN; k += S0_BW)
+        s0_cs[ty * S0_SPAN + k] = row_ok ? chroma422(codes, s, f, clampi(jb - S0_L + k, 0, w2 - 1), row) : 0.0f;
+    GroupMemoryBarrierWithGroupSync();
+    const int j = x;
+    if (j >= w2 || !row_ok)
+        return;
+    const int cr = ty * S0_SPAN + j - jb + S0_L; // s0_cs[cr + k] = sample clamp(j + k)
+    const bool odd_out = 2 * j + 1 < W;
+    if (f.centre != 0)
+    {
+        const float c0 = s0_cs[cr], l = s0_cs[cr - 1], rr = s0_cs[cr + 1];
+        float a = C420_0 * c0;
+        a = a + C420_1 * l;
+        a = a + C420_2 * rr;
+        s0_put(outp, pad, has_pad, po, c, W, NP, row, 2 * j, a);
+        if (odd_out)
+        {
+            float b = C420_0 * c0;
+            b = b + C420_1 * rr;
+            b = b + C420_2 * l;
+            s0_put(outp, pad, has_pad, po, c, W, NP, row, 2 * j + 1, b);
+        }
+        return;
+    }
+    s0_put(outp, pad, has_pad, po, c, W, NP, row, 2 * j, s0_cs[cr]);
+    if (!odd_out)
+        return;
+    const float HB[7] = { HB0, HB1, HB2, HB3, HB4, HB5, HB6 };
+    float acc = 0.0f;
+    [ForceUnroll]
+    for (int k = 0; k < 7; k++)
+    {
+        const float sum = s0_cs[cr - k] + s0_cs[cr + 1 + k];
+        acc = acc + HB[k] * sum;
+    }
+    s0_put(outp, pad, has_pad, po, c, W, NP, row, 2 * j + 1, acc);
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_s0_u8)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<uint8_t> codes,
+    uniform CodeFmt f, uniform RWStructuredBuffer<float> outp, uniform RWStructuredBuffer<float> pad, uniform int has_pad,
+    uniform PadArgs po)
+{
+    Codes8 cs = { codes };
+    s0_body(gt, gid, cs, f, outp, pad, has_pad, po);
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_s0_u16)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<uint16_t> codes,
+    uniform CodeFmt f, uniform RWStructuredBuffer<float> outp, uniform RWStructuredBuffer<float> pad, uniform int has_pad,
+    uniform PadArgs po)
+{
+    Codes16 cs = { codes };
+    s0_body(gt, gid, cs, f, outp, pad, has_pad, po);
+}
+
+// the border of a padded grid whose interior k_s0 wrote: each border sample repeats the nearest picture sample; one
+// thread per border sample (the py rows above and below, then the px columns left and right), 3 planes along y
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void KN(k_pad_border)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform RWStructuredBuffer<float> pad, uniform PadArgs po,
+    uniform int W, uniform int H)
+{
+    const int q = int(t.x), rows = 2 * po.GW * po.py;
+    if (q >= rows + 2 * po.px * H)
+        return;
+    int X, Y;
+    if (q < rows)
+    {
+        const int r = q / po.GW;
+        X = q - r * po.GW;
+        Y = r < po.py ? r : H + r;
+    }
+    else
+    {
+        const int s2 = q - rows;
+        const int r = s2 / (2 * po.px), k = s2 - r * 2 * po.px;
+        Y = po.py + r;
+        X = k < po.px ? k : W + k;
+    }
+    const int x = X - po.px, y = Y - po.py;
+    const int p = int(gz.y) * po.GW * po.GH;
+    pad[p + Y * po.GW + X] = pad[p + (clampi(y, 0, H - 1) + po.py) * po.GW + clampi(x, 0, W - 1) + po.px];
+}
+
+// 4:4:4 samples -> codes: 2^(b-1) + round(v 2^(b-8)), clamped, round half up; chroma: even samples (left siting) or the
+// half-band pairs around 2 x + 1/2 (centre siting); 4:2:0 also the half-band pairs down the column
+int to_code(float v, int bits)
+{
+    const float t = v * float(1 << (bits - 8)) + 0.5f;
+    const int c = (1 << (bits - 1)) + int(floor(t)), top = (1 << bits) - 1;
+    return c < 0 ? 0 : (c > top ? top : c);
+}
+
+// the 4:2:2-stage sample at full-resolution column X of row `row` of the plane at offset s
+float s11_col(StructuredBuffer<float> inp, int s, CodeFmt f, int row, int X)
+{
+    if (f.sub_h == 0)
+        return inp[s + row * f.W + X];
+    const float HB[7] = { HB0, HB1, HB2, HB3, HB4, HB5, HB6 };
+    float acc = 0.0f;
+    [ForceUnroll]
+    for (int k = 0; k < 7; k++)
+        acc = acc + HB[k] * (inp[s + max(2 * row - k, 0) * f.W + X] + inp[s + min(2 * row + 1 + k, f.H - 1) * f.W + X]);
+    return acc;
+}
+
+// CENTRE: chroma with horizontal subsampling and centre siting (entry points k_s11c_*), else k_s11_*: separate entry
+// points keep the common path's code small
+int s11_value<let CENTRE : bool>(uint3 t, int c, StructuredBuffer<float> inp, CodeFmt f, out int oi)
+{
+    const int W = f.W, H = f.H;
+    const int x = int(t.x), row = int(t.y);
+    const int NP = W * H;
+    if (c == 0)
+    {
+        oi = row * W + x;
+        return to_code(inp[row * W + x], f.bits);
+    }
+    const int s = c * NP;
+    const int xs = x << f.sub_w;
+    float v;
+    if (CENTRE)
+    {
+        const float HB[7] = { HB0, HB1, HB2, HB3, HB4, HB5, HB6 };
+        float acc = 0.0f;
+        [ForceUnroll]
+        for (int k = 0; k < 7; k++)
+            acc = acc + HB[k] * (s11_col(inp, s, f, row, max(xs - k, 0)) + s11_col(inp, s, f, row, min(xs + 1 + k, W - 1)));
+        v = acc;
+    }
+    else
+        v = s11_col(inp, s, f, row, xs);
+    oi = NP + (c - 1) * f.cw * f.ch + row * f.cw + x;
+    return to_code(v, f.bits);
+}
+
+void s11_body<let CENTRE : bool, C : ICodesOut>(uint3 t, uint3 gz, StructuredBuffer<float> inp, CodeFmt f, C codes)
+{
+    const int c = int(gz.z), w = c != 0 ? f.cw : f.W, h = c != 0 ? f.ch : f.H;
+    if (int(t.x) >= w || int(t.y) >= h)
+        return;
+    int oi;
+    const int v = s11_value<CENTRE>(t, c, inp, f, oi);
+    codes.st(oi, v);
+}
+
+interface ICodesOut { void st(int i, int v); }
+struct CodesOut8 : ICodesOut
+{
+    RWStructuredBuffer<uint8_t> b;
+    void st(int i, int v) { b[i] = uint8_t(v); }
+}
+struct CodesOut16 : ICodesOut
+{
+    RWStructuredBuffer<uint16_t> b;
+    void st(int i, int v) { b[i] = uint16_t(v); }
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_s11_u8)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp,
+    uniform CodeFmt f, uniform RWStructuredBuffer<uint8_t> codes)
+{
+    CodesOut8 o = { codes };
+    s11_body<false>(t, gz, inp, f, o);
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_s11_u16)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp,
+    uniform CodeFmt f, uniform RWStructuredBuffer<uint16_t> codes)
+{
+    CodesOut16 o = { codes };
+    s11_body<false>(t, gz, inp, f, o);
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_s11c_u8)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp,
+    uniform CodeFmt f, uniform RWStructuredBuffer<uint8_t> codes)
+{
+    CodesOut8 o = { codes };
+    s11_body<true>(t, gz, inp, f, o);
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_s11c_u16)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp,
+    uniform CodeFmt f, uniform RWStructuredBuffer<uint16_t> codes)
+{
+    CodesOut16 o = { codes };
+    s11_body<true>(t, gz, inp, f, o);
+}

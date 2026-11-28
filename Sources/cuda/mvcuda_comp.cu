@@ -17,6 +17,7 @@
 // One thread per output sample sums the (at most 2 x 2) blocks covering it; the sum is integer, so the order does not matter.
 
 #include "mvcuda_internal.h"
+#include "mvcuda_comp_slang.h"
 #include "mvcuda_vec4.cuh"
 
 #include <cstdint>
@@ -495,17 +496,74 @@ namespace
     }
     const dim3 grid((max_w + 4 * BLK_NT - 1) / (4 * BLK_NT), max_h, f.planes);
     const int nbx = g->n_blk_x, nby = g->n_blk_y;
+    // the Slang kernels (MVC_SLANG=comp): frames as single buffers with plane offsets, the sub-pel planes of every
+    // reference in the same layout (else the hand kernel runs)
+    mvc_slang_comp::BlocksLaunch bl = {};
+    bool sl = mvc_slang_comp::on();
+    if (sl)
+    {
+      bl.mode = MODE;
+      bl.L = L;
+      bl.pel = g->pel;
+      bl.esize = bps;
+      bl.w = fs->w[0];
+      bl.h = fs->h[0];
+      bl.lx = lx;
+      bl.ly = ly;
+      bl.pof1 = f.planes == 3 ? (int)(((const uint8_t *)fs->plane[1] - (const uint8_t *)fs->plane[0]) / bps) : 0;
+      bl.pof2 = f.planes == 3 ? (int)(((const uint8_t *)fs->plane[2] - (const uint8_t *)fs->plane[0]) / bps) : 0;
+      bl.blk_x = g->blk_x;
+      bl.blk_y = g->blk_y;
+      bl.lstep_x = pl.lstep_x;
+      bl.lstep_y = pl.lstep_y;
+      bl.wbl = wbl;
+      bl.hbl = hbl;
+      bl.hpad = g->hpad;
+      bl.vpad = g->vpad;
+      bl.win0 = (int)(bbytes / sizeof(short));
+      bl.win1 = (int)(bbytes / sizeof(short) + wl);
+      bl.active = plane_mask & ((1 << f.planes) - 1);
+      bl.maxv = pl.maxv;
+      bl.nbx = nbx;
+      bl.nby = nby;
+      bl.ov = ov;
+      bl.planes = f.planes;
+      bl.src = fs->plane[0];
+      bl.fill = ff->plane[0];
+      bl.up = d_up;
+      bl.dst = dst->plane[0];
+      for (int r = 0; r < nref; r++)
+      {
+        bl.ref[r] = fr[r]->plane[0];
+        if (fr[r]->pitch[0] != (size_t)fr[r]->w[0] * bps || (f.planes == 3 && (fr[r]->plane[1] != (const uint8_t *)fr[r]->plane[0] + (size_t)bl.pof1 * bps
+            || fr[r]->plane[2] != (const uint8_t *)fr[r]->plane[0] + (size_t)bl.pof2 * bps)))
+          sl = false;
+        if (sp[r])
+        {
+          bl.sub[r] = sp[r]->buf;
+          for (int p = 0; p < f.planes; p++)
+            for (int s = 0; s < 3; s++)
+            {
+              const int o = (int)((sp[r]->sub[p][s] - (const uint8_t *)sp[r]->buf) / bps);
+              if (r == 0)
+                bl.sof[3 * p + s] = o;
+              else if (o != bl.sof[3 * p + s])
+                sl = false;
+            }
+        }
+      }
+    }
     if (bps == 2)
     {
       if (g->pel == 2)
-        mvc::pipe_submit([=](cudaStream_t s) { k_blocks<uint16_t, MODE, 2><<<grid, BLK_NT, 0, s>>>(pl, d_blocks, nbx, nby, ov, L); });
+        mvc::pipe_submit([=](cudaStream_t s) { if (!(sl && mvc_slang_comp::blocks(grid, BLK_NT, s, bl))) k_blocks<uint16_t, MODE, 2><<<grid, BLK_NT, 0, s>>>(pl, d_blocks, nbx, nby, ov, L); });
       else
-        mvc::pipe_submit([=](cudaStream_t s) { k_blocks<uint16_t, MODE, 1><<<grid, BLK_NT, 0, s>>>(pl, d_blocks, nbx, nby, ov, L); });
+        mvc::pipe_submit([=](cudaStream_t s) { if (!(sl && mvc_slang_comp::blocks(grid, BLK_NT, s, bl))) k_blocks<uint16_t, MODE, 1><<<grid, BLK_NT, 0, s>>>(pl, d_blocks, nbx, nby, ov, L); });
     }
     else if (g->pel == 2)
-      mvc::pipe_submit([=](cudaStream_t s) { k_blocks<uint8_t, MODE, 2><<<grid, BLK_NT, 0, s>>>(pl, d_blocks, nbx, nby, ov, L); });
+      mvc::pipe_submit([=](cudaStream_t s) { if (!(sl && mvc_slang_comp::blocks(grid, BLK_NT, s, bl))) k_blocks<uint8_t, MODE, 2><<<grid, BLK_NT, 0, s>>>(pl, d_blocks, nbx, nby, ov, L); });
     else
-      mvc::pipe_submit([=](cudaStream_t s) { k_blocks<uint8_t, MODE, 1><<<grid, BLK_NT, 0, s>>>(pl, d_blocks, nbx, nby, ov, L); });
+      mvc::pipe_submit([=](cudaStream_t s) { if (!(sl && mvc_slang_comp::blocks(grid, BLK_NT, s, bl))) k_blocks<uint8_t, MODE, 1><<<grid, BLK_NT, 0, s>>>(pl, d_blocks, nbx, nby, ov, L); });
     mvc::up_free(d_up, up_bytes); // reused once the pipeline stream has passed this point
     mvc::frame_put(dst, producer, frame, *out);
     return 0;
@@ -570,10 +628,31 @@ namespace mvc
       }
     }
     const dim3 grid((max_ew + SUBPEL_NT - 1) / SUBPEL_NT, max_eh, fr->f.planes);
+    // the Slang kernel (MVC_SLANG=comp_subpel): the frame as one buffer with plane offsets, the 9 planes in s->buf
+    mvc_slang_comp::SubpelLaunch spl = {};
+    const bool sl = mvc_slang_comp::on_subpel();
+    if (sl)
+    {
+      spl.esize = bps;
+      spl.w = fr->w[0];
+      spl.h = fr->h[0];
+      spl.lx = log2i(fr->f.x_ratio_uv);
+      spl.ly = log2i(fr->f.y_ratio_uv);
+      spl.pof1 = fr->f.planes == 3 ? (int)(((const uint8_t *)fr->plane[1] - (const uint8_t *)fr->plane[0]) / bps) : 0;
+      spl.pof2 = fr->f.planes == 3 ? (int)(((const uint8_t *)fr->plane[2] - (const uint8_t *)fr->plane[0]) / bps) : 0;
+      spl.hpad = hpad;
+      spl.vpad = vpad;
+      spl.maxv = b.maxv;
+      for (int p = 0; p < fr->f.planes; p++)
+        for (int k = 0; k < 3; k++)
+          spl.sof[3 * p + k] = (int)(off[p][k] / bps);
+      spl.src = fr->plane[0];
+      spl.dst = s->buf;
+    }
     if (bps == 2)
-      pipe_submit([=](cudaStream_t st) { k_subpel<uint16_t><<<grid, SUBPEL_NT, 0, st>>>(b); });
+      pipe_submit([=](cudaStream_t st) { if (!(sl && mvc_slang_comp::subpel(grid, SUBPEL_NT, st, spl))) k_subpel<uint16_t><<<grid, SUBPEL_NT, 0, st>>>(b); });
     else
-      pipe_submit([=](cudaStream_t st) { k_subpel<uint8_t><<<grid, SUBPEL_NT, 0, st>>>(b); });
+      pipe_submit([=](cudaStream_t st) { if (!(sl && mvc_slang_comp::subpel(grid, SUBPEL_NT, st, spl))) k_subpel<uint8_t><<<grid, SUBPEL_NT, 0, st>>>(b); });
     fr->subpel = s;
     frame_account_extra(*fr, total);
     return s;

@@ -35,7 +35,23 @@ namespace SPLAT_NS
   constexpr int MAXL = splat::CFG_MAX_LEVELS + 1;
   // pyramid filters (splat_const.h) as scalars, so device code can use them
   // pyramid reduce taps (centre, distance 1, 2, 3), from splat::Config::pyr_reduce
-  struct RTaps { float d0, d1, d2, d3; };
+  using RTaps = mvc_slang::RTaps;
+  // the Slang kernels of this variant (mvcuda_splat_slang.h): SPL_TRY(launch) hand-kernel launch; runs the Slang launch
+  // instead when the variant's Slang kernels are switched on (SPL_TRYB: a launcher that can refuse)
+#ifdef SPLAT_EXACT
+  namespace mvc_sl = ::mvc_slang_x;
+#else
+  namespace mvc_sl = ::mvc_slang_f;
+#endif
+#ifndef SPL_TRY
+#ifdef MVC_SLANG
+#define SPL_TRY(call) if (mvc_sl::on()) { call; } else
+#define SPL_TRYB(call) if (mvc_sl::on() && (call)) {} else
+#else
+#define SPL_TRY(call)
+#define SPL_TRYB(call)
+#endif
+#endif
   constexpr float EA0 = splat::PYR_EXPAND_A[0], EA1 = splat::PYR_EXPAND_A[1], EA2 = splat::PYR_EXPAND_A[2];
   constexpr float EB0 = splat::PYR_EXPAND_B[0], EB1 = splat::PYR_EXPAND_B[1], EB2 = splat::PYR_EXPAND_B[2],
     EB3 = splat::PYR_EXPAND_B[3];
@@ -294,7 +310,7 @@ namespace SPLAT_NS
   // weight * pr. The border xb x yb ME pixels (the padding area) takes the nearest cell inside the picture. edge: the
   // fallback weight is dropped where the cell's own vector carries it out of the picture (splat::fallback_edge_keep_at,
   // margin edge_margin).
-  struct PrepArgs { int xb, yb; float err_scale, min_w, gain; int edge; float edge_margin; };
+  using PrepArgs = mvc_slang::PrepArgs; // xb, yb, err_scale, min_w, gain, edge, edge_margin
   __global__ void k_splat_prep(const float *F, int mw, int mh, float d, int n_side, PrepArgs a, float *G)
   {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -346,6 +362,8 @@ namespace SPLAT_NS
     int sh;          // log2 of the ME scale (stride > 0)
     float still;     // vectors up to this long stay in place
   };
+
+  static mvc_slang::Field slang_field(const LevelField &f) { return { f.G, f.gw, f.gh, f.stride, f.sh, f.still }; }
 
   // one side's field at a band sample: vector in the level's pixels, splat weight mc, in-place weight st, zero flag
   struct SideSample { float vx, vy, mc, st; bool zero; };
@@ -684,6 +702,7 @@ namespace SPLAT_NS
 #endif
   }
 #ifdef SPLAT_EXACT
+#define SPL_VEC 0
   constexpr int NORM_Z = 3;
 #else
   constexpr int NORM_Z = 1;
@@ -779,7 +798,7 @@ namespace SPLAT_NS
 
   // the mix, in place on main (3 planes W x H): w = smoothstep of the bilinear error at the pixel, out = w main +
   // (1 - w) second
-  struct BlendArgs { int sc, off_x, off_y; float elo, einv; };
+  using BlendArgs = mvc_slang::BlendArgs; // sc, off_x, off_y, elo, einv
   static BlendArgs blend_args(const splat::Config &c)
   {
     return { c.scale, c.pad_x, c.pad_y, (float)c.blend_err_lo, (float)(1.0 / (c.blend_err_hi - c.blend_err_lo)) };
@@ -1029,17 +1048,21 @@ namespace SPLAT_NS
     const RTaps rt = { cfg.pyr_reduce[0], cfg.pyr_reduce[1], cfg.pyr_reduce[2], cfg.pyr_reduce[3] };
     const dim3 blk(32, 8), blk_up = up_cover();
     if (!padded)
-      k_pad<<<grid(S.GW, S.GH, 3, blk), blk, 0, st>>>(P, S.W, S.H, low[0], S.GW, S.GH, cfg.pad_x, cfg.pad_y);
+      SPL_TRY(mvc_sl::pad(grid(S.GW, S.GH, 3, blk), blk, st, P, S.W, S.H, low[0], S.GW, S.GH, cfg.pad_x, cfg.pad_y))
+        k_pad<<<grid(S.GW, S.GH, 3, blk), blk, 0, st>>>(P, S.W, S.H, low[0], S.GW, S.GH, cfg.pad_x, cfg.pad_y);
     for (int i = 0; i < L; i++)
     {
       const bool have = i == 0 && v0;
       const float *v = have ? v0 : S.tmp;
       if (!have)
-        k_reduce_v<<<grid(lw[i], lh[i + 1], 3, blk), blk, 0, st>>>(low[i], lw[i], lh[i], S.tmp, lh[i + 1], rt);
-      k_reduce_h<<<grid(lw[i + 1], lh[i + 1], 3, blk), blk, 0, st>>>(v, lw[i], lh[i + 1], low[i + 1], lw[i + 1], rt);
+        SPL_TRY(mvc_sl::reduce_v(grid(lw[i], lh[i + 1], 3, blk), blk, st, low[i], lw[i], lh[i], S.tmp, lh[i + 1], rt))
+          k_reduce_v<<<grid(lw[i], lh[i + 1], 3, blk), blk, 0, st>>>(low[i], lw[i], lh[i], S.tmp, lh[i + 1], rt);
+      SPL_TRY(mvc_sl::reduce_h(grid(lw[i + 1], lh[i + 1], 3, blk), blk, st, v, lw[i], lh[i + 1], low[i + 1], lw[i + 1], rt))
+        k_reduce_h<<<grid(lw[i + 1], lh[i + 1], 3, blk), blk, 0, st>>>(v, lw[i], lh[i + 1], low[i + 1], lw[i + 1], rt);
     }
     for (int i = band0 ? 0 : 1; i < L; i++)
-      k_band<<<grid(lw[i], lh[i], 3, blk_up), blk, 0, st>>>(low[i], lw[i], lh[i], low[i + 1], lw[i + 1], lh[i + 1], band[i]);
+      SPL_TRY(mvc_sl::band(grid(lw[i], lh[i], 3, blk_up), blk, st, low[i], lw[i], lh[i], low[i + 1], lw[i + 1], lh[i + 1], band[i]))
+        k_band<<<grid(lw[i], lh[i], 3, blk_up), blk, 0, st>>>(low[i], lw[i], lh[i], low[i + 1], lw[i + 1], lh[i + 1], band[i]);
   }
 
 #ifndef SPLAT_EXACT
@@ -1056,14 +1079,18 @@ namespace SPLAT_NS
     return v == 1;
   }
 
-  static mvc_slang::Field slang_field(const LevelField &f) { return { f.G, f.gw, f.gh, f.stride, f.sh, f.still }; }
+  // accumulator layout of k_norm / k_norm_mix: 1 interleaved cells (vector accumulation), 0 planes
+#define SPL_VEC (splat_vec_acc() ? 1 : 0)
 
-  // k_splat, or its Slang version (vector accumulation only)
+  // k_splat, or its Slang version (vector accumulation; k_splat_s with planes)
   static void run_splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h,
     const LevelField &fp, const LevelField &fn, float *acc)
   {
     if ((mvc_slang::mask() & mvc_slang::SPLAT) && splat_vec_acc())
       mvc_slang::splat(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc);
+    else if (!splat_vec_acc())
+      SPL_TRY(mvc_sl::splat_s(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc))
+        k_splat<<<g, b, 0, st>>>(P, N, w, h, fp, fn, acc);
     else
       k_splat<<<g, b, 0, st>>>(P, N, w, h, fp, fn, acc);
   }
@@ -1086,7 +1113,8 @@ namespace SPLAT_NS
     const dim3 blk(32, 8);
     const float *me[2] = { fwdP, bwdN };
     for (int s = 0; s < 2; s++)
-      k_splat_prep<<<grid(MW, MH, 1, blk), blk, 0, st>>>(me[s], MW, MH, d, s, pa, S.proj[s]);
+      SPL_TRY(mvc_sl::splat_prep(grid(MW, MH, 1, blk), blk, st, me[s], MW, MH, d, s, pa, S.proj[s]))
+        k_splat_prep<<<grid(MW, MH, 1, blk), blk, 0, st>>>(me[s], MW, MH, d, s, pa, S.proj[s]);
     const int log2max = sh;
     const float *cur[2] = { nullptr, nullptr };
     size_t ri = 0;
@@ -1108,7 +1136,8 @@ namespace SPLAT_NS
         {
           const float *from = cur[s] ? cur[s] : S.proj[s];
           float *o = S.red[s][ri];
-          k_field_reduce2<<<grid(ow, oh, 4, blk), blk, 0, st>>>(from, cw, chh, o, ow, oh);
+          SPL_TRY(mvc_sl::field_reduce2(grid(ow, oh, 4, blk), blk, st, from, cw, chh, o, ow, oh))
+            k_field_reduce2<<<grid(ow, oh, 4, blk), blk, 0, st>>>(from, cw, chh, o, ow, oh);
           cur[s] = o;
         }
         cw = ow;
@@ -1146,7 +1175,8 @@ namespace SPLAT_NS
       const int w = lw[i], h = lh[i];
 #ifdef SPLAT_EXACT
       cudaMemsetAsync(S.acc, 0, sizeof(float) * 4 * (w + 1) * (h + 1), st);
-      k_inplace<<<grid(w, h, 1, blk), blk, 0, st>>>(band[0][i], band[1][i], w, h, lf[0][i], lf[1][i], S.acc);
+      SPL_TRY(mvc_sl::inplace(grid(w, h, 1, blk), blk, st, band[0][i], band[1][i], w, h, slang_field(lf[0][i]), slang_field(lf[1][i]), S.acc))
+        k_inplace<<<grid(w, h, 1, blk), blk, 0, st>>>(band[0][i], band[1][i], w, h, lf[0][i], lf[1][i], S.acc);
       {
         const size_t n = (size_t)w * h;
         const unsigned none = (unsigned)((size_t)(w + 1) * (h + 1));
@@ -1156,13 +1186,15 @@ namespace SPLAT_NS
         for (int side = 0; side < 2; side++)
           for (int corner = 0; corner < 4; corner++)
           {
-            k_keys<<<grid(w, h, 1, blk), blk, 0, st>>>(band[side][i], w, h, lf[side][i], corner, none, S.keys[0],
+            SPL_TRY(mvc_sl::keys(grid(w, h, 1, blk), blk, st, band[side][i], w, h, slang_field(lf[side][i]), corner, none, S.keys[0], S.idxs[0]))
+              k_keys<<<grid(w, h, 1, blk), blk, 0, st>>>(band[side][i], w, h, lf[side][i], corner, none, S.keys[0],
               S.idxs[0]);
             size_t tb = S.sort_bytes;
             if (cub::DeviceRadixSort::SortPairs(S.sort_tmp, tb, S.keys[0], S.keys[1], S.idxs[0], S.idxs[1], (int)n, 0,
                   bits, st) != cudaSuccess)
               return -2;
-            k_ordered<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(band[side][i], w, h, lf[side][i], corner, none,
+            SPL_TRY(mvc_sl::ordered((unsigned)((n + 255) / 256), 256, st, band[side][i], w, h, slang_field(lf[side][i]), corner, none, S.keys[1], S.idxs[1], S.acc))
+              k_ordered<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(band[side][i], w, h, lf[side][i], corner, none,
               S.keys[1], S.idxs[1], S.acc);
           }
       }
@@ -1170,17 +1202,20 @@ namespace SPLAT_NS
       // with vector accumulation k_splat adds the in-place parts too (side by side, into a zeroed accumulator)
       cudaMemsetAsync(S.acc, 0, sizeof(float) * 4 * (w + 1) * (h + 1), st);
       if (!splat_vec_acc())
-        k_inplace<<<grid(w, h, 1, blk), blk, 0, st>>>(band[0][i], band[1][i], w, h, lf[0][i], lf[1][i], S.acc);
+        SPL_TRY(mvc_sl::inplace(grid(w, h, 1, blk), blk, st, band[0][i], band[1][i], w, h, slang_field(lf[0][i]), slang_field(lf[1][i]), S.acc))
+          k_inplace<<<grid(w, h, 1, blk), blk, 0, st>>>(band[0][i], band[1][i], w, h, lf[0][i], lf[1][i], S.acc);
       run_splat(grid(w, h, 2, blk), blk, st, band[0][i], band[1][i], w, h, lf[0][i], lf[1][i], S.acc);
 #endif
       // the finest level goes straight into dout without the border (W x H at pad_x, pad_y)
       if (i == 0)
-        k_norm<<<grid(w, h, NORM_Z, blk_up), blk, 0, st>>>(S.acc, band[0][i], band[1][i], w, h, d, prev, pw, ph, 1,
+        SPL_TRY(mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, SPL_VEC, band[0][i], band[1][i], w, h, d, prev, pw, ph, 1, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y))
+          k_norm<<<grid(w, h, NORM_Z, blk_up), blk, 0, st>>>(S.acc, band[0][i], band[1][i], w, h, d, prev, pw, ph, 1,
           cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y);
       else
       {
         float *o = S.rec[i & 1];
-        k_norm<<<grid(w, h, NORM_Z, blk_up), blk, 0, st>>>(S.acc, band[0][i], band[1][i], w, h, d, prev, pw, ph, 0,
+        SPL_TRY(mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, SPL_VEC, band[0][i], band[1][i], w, h, d, prev, pw, ph, 0, cfg.hole_weight, o, w, h, 0, 0))
+          k_norm<<<grid(w, h, NORM_Z, blk_up), blk, 0, st>>>(S.acc, band[0][i], band[1][i], w, h, d, prev, pw, ph, 0,
           cfg.hole_weight, o, w, h, 0, 0);
         prev = o;
         pw = w;
@@ -1196,8 +1231,10 @@ namespace SPLAT_NS
     float *e, float *main, const float *second, int W, int H)
   {
     const dim3 blk(32, 8);
-    k_blend_err<<<grid(MW, MH, 1, blk), blk, 0, st>>>(fwdP, bwdN, MW, MH, e);
-    k_blend_mix<<<grid(W, H, 1, blk), blk, 0, st>>>(main, second, W, H, e, MW, MH, blend_args(cfg));
+    SPL_TRY(mvc_sl::blend_err(grid(MW, MH, 1, blk), blk, st, fwdP, bwdN, MW, MH, e))
+      k_blend_err<<<grid(MW, MH, 1, blk), blk, 0, st>>>(fwdP, bwdN, MW, MH, e);
+    SPL_TRY(mvc_sl::blend_mix(grid(W, H, 1, blk), blk, st, main, second, W, H, e, MW, MH, blend_args(cfg)))
+      k_blend_mix<<<grid(W, H, 1, blk), blk, 0, st>>>(main, second, W, H, e, MW, MH, blend_args(cfg));
   }
 
 #ifndef SPLAT_EXACT
@@ -1247,7 +1284,8 @@ namespace SPLAT_NS
     }
     LevelField lf[2][MAXL + 1];
     level_fields(st, S, fwdP, bwdN, d, lf);
-    k_blend_err<<<grid(S.MW, S.MH, 1, blk), blk, 0, st>>>(fwdP, bwdN, S.MW, S.MH, e);
+    SPL_TRY(mvc_sl::blend_err(grid(S.MW, S.MH, 1, blk), blk, st, fwdP, bwdN, S.MW, S.MH, e))
+      k_blend_err<<<grid(S.MW, S.MH, 1, blk), blk, 0, st>>>(fwdP, bwdN, S.MW, S.MH, e);
     const BlendArgs ba = blend_args(cfg);
     const float *prev[2] = { nullptr, nullptr };
     int pw = 0, ph = 0;
@@ -1263,15 +1301,18 @@ namespace SPLAT_NS
       cudaMemsetAsync(S2.acc, 0, abytes, st);
       run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc);
       if (i == 0)
-        k_norm_mix<<<grid(w, h, 1, blk_up), blk, 0, st>>>(S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc,
+        SPL_TRY(mvc_sl::norm_mix(grid(w, h, 1, blk_up), blk, st, S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc, band[1][0][i], band[1][1][i], prev[1], SPL_VEC, w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e, S.MW, S.MH, ba))
+          k_norm_mix<<<grid(w, h, 1, blk_up), blk, 0, st>>>(S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc,
           band[1][0][i], band[1][1][i], prev[1], w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e,
           S.MW, S.MH, ba);
       else
       {
         float *o = S.rec[i & 1], *o2 = S2.rec[i & 1];
-        k_norm<<<grid(w, h, NORM_Z, blk_up), blk, 0, st>>>(S.acc, band[0][0][i], band[0][1][i], w, h, d, prev[0], pw, ph, 0,
+        SPL_TRY(mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, SPL_VEC, band[0][0][i], band[0][1][i], w, h, d, prev[0], pw, ph, 0, cfg.hole_weight, o, w, h, 0, 0))
+          k_norm<<<grid(w, h, NORM_Z, blk_up), blk, 0, st>>>(S.acc, band[0][0][i], band[0][1][i], w, h, d, prev[0], pw, ph, 0,
           cfg.hole_weight, o, w, h, 0, 0);
-        k_norm<<<grid(w, h, NORM_Z, blk_up), blk, 0, st>>>(S2.acc, band[1][0][i], band[1][1][i], w, h, d, prev[1], pw, ph, 0,
+        SPL_TRY(mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S2.acc, SPL_VEC, band[1][0][i], band[1][1][i], w, h, d, prev[1], pw, ph, 0, S2.cfg.hole_weight, o2, w, h, 0, 0))
+          k_norm<<<grid(w, h, NORM_Z, blk_up), blk, 0, st>>>(S2.acc, band[1][0][i], band[1][1][i], w, h, d, prev[1], pw, ph, 0,
           S2.cfg.hole_weight, o2, w, h, 0, 0);
         prev[0] = o;
         prev[1] = o2;
@@ -1388,8 +1429,10 @@ namespace SPLAT_NS
     if (R.B.failed)
       return -2;
     const dim3 blk(32, 8);
-    k_reduce_v<<<grid(w, oh, 1, blk), blk, 0, R.lease.s>>>(s, w, h, tmp, oh, rt);
-    k_reduce_h<<<grid(ow, oh, 1, blk), blk, 0, R.lease.s>>>(tmp, w, oh, o, ow, rt);
+    SPL_TRY(mvc_sl::reduce_v(grid(w, oh, 1, blk), blk, R.lease.s, s, w, h, tmp, oh, rt))
+      k_reduce_v<<<grid(w, oh, 1, blk), blk, 0, R.lease.s>>>(s, w, h, tmp, oh, rt);
+    SPL_TRY(mvc_sl::reduce_h(grid(ow, oh, 1, blk), blk, R.lease.s, tmp, w, oh, o, ow, rt))
+      k_reduce_h<<<grid(ow, oh, 1, blk), blk, 0, R.lease.s>>>(tmp, w, oh, o, ow, rt);
     return R.down(dst, o, (size_t)ow * oh);
   }
 
@@ -1403,7 +1446,8 @@ namespace SPLAT_NS
     if (R.B.failed)
       return -2;
     const dim3 blk(32, 8);
-    k_splat_prep<<<grid(w, h, 1, blk), blk, 0, R.lease.s>>>(f, w, h, d, n_side, prep_args(cfg), g);
+    SPL_TRY(mvc_sl::splat_prep(grid(w, h, 1, blk), blk, R.lease.s, f, w, h, d, n_side, prep_args(cfg), g))
+      k_splat_prep<<<grid(w, h, 1, blk), blk, 0, R.lease.s>>>(f, w, h, d, n_side, prep_args(cfg), g);
     return R.down(G, g, n);
   }
 
@@ -1417,7 +1461,8 @@ namespace SPLAT_NS
     if (R.B.failed)
       return -2;
     const dim3 blk(32, 8);
-    k_blend_err<<<grid(MW, MH, 1, blk), blk, 0, R.lease.s>>>(a, b, MW, MH, o);
+    SPL_TRY(mvc_sl::blend_err(grid(MW, MH, 1, blk), blk, R.lease.s, a, b, MW, MH, o))
+      k_blend_err<<<grid(MW, MH, 1, blk), blk, 0, R.lease.s>>>(a, b, MW, MH, o);
     return R.down(e, o, n);
   }
 
@@ -1431,7 +1476,8 @@ namespace SPLAT_NS
     if (R.B.failed)
       return -2;
     const dim3 blk(32, 8);
-    k_blend_mix<<<grid(W, H, 1, blk), blk, 0, R.lease.s>>>(m, s, W, H, ed, MW, MH, blend_args(cfg));
+    SPL_TRY(mvc_sl::blend_mix(grid(W, H, 1, blk), blk, R.lease.s, m, s, W, H, ed, MW, MH, blend_args(cfg)))
+      k_blend_mix<<<grid(W, H, 1, blk), blk, 0, R.lease.s>>>(m, s, W, H, ed, MW, MH, blend_args(cfg));
     return R.down(out, m, n);
   }
 }

@@ -1,0 +1,531 @@
+// MCompensate / MDegrain1..6 kernels in Slang (k_cb_*) and the pel-2 sub-pel planes of a frame (k_cb_subpel_*),
+// bit-exact with the CPU filters. Same arithmetic and launch shapes as the CUDA kernels k_blocks / k_subpel of
+// Sources/cuda/mvcuda_comp.cu.
+//
+// Frames are one buffer each, read as 32-bit words (samples uint8_t or uint16_t, W16), planes at sample offsets
+// (plane 0 at 0, all frames of a call share the layout); the sub-pel planes of a reference are one buffer with 9 planes
+// at sample offsets. The block table and the overlap windows (int16) share one upload buffer, read as words too. Entry
+// points per mode: compensate (one reference) or degrain of radius L (2 L references), per pel (1, 2) and sample type;
+// the reference loops are unrolled, so each reference is a buffer parameter of its own.
+
+import mvc_common;
+
+// geometry of a call (the per-plane values follow from the luma ones and the chroma shifts)
+struct CompArgs
+{
+    int w, h;            // luma plane size (samples); chroma: w >> lx, h >> ly
+    int lx, ly;          // chroma shifts
+    int pof1, pof2;      // sample offsets of planes 1 and 2 in a frame
+    int blk_x, blk_y;    // luma block size
+    int lstep_x, lstep_y; // luma block step
+    int wbl, hbl;        // luma width / height of the block grid
+    int hpad, vpad;      // pel 2: luma padding of the sub-pel planes
+    int sof[9];          // pel 2: sample offsets of the sub-pel planes [plane][0 horizontal, 1 vertical, 2 both]
+    int boff;            // word offset of the block table in the upload buffer
+    int win0, win1;      // int16 offsets of the luma / chroma window sets in the upload buffer (overlap)
+    int active;          // bit p: plane p is computed (else copied from the fill frame)
+    int maxv;            // max sample value
+    int nbx, nby, ov, planes;
+};
+
+// one plane's geometry
+struct Plane
+{
+    int off, w, h, bw, bh, sx, sy, lgx, lgy, wb, hb, ew, eh, hp, vp, win;
+    bool active, grp4;
+};
+
+Plane plane_of(CompArgs a, int p)
+{
+    Plane r;
+    const int lgx = p != 0 ? a.lx : 0, lgy = p != 0 ? a.ly : 0;
+    r.off = p == 0 ? 0 : (p == 1 ? a.pof1 : a.pof2);
+    r.w = a.w >> lgx;
+    r.h = a.h >> lgy;
+    r.bw = a.blk_x >> lgx;
+    r.bh = a.blk_y >> lgy;
+    r.sx = a.lstep_x >> lgx;
+    r.sy = a.lstep_y >> lgy;
+    r.lgx = lgx;
+    r.lgy = lgy;
+    r.wb = a.wbl >> lgx;
+    r.hb = a.hbl >> lgy;
+    r.hp = a.hpad >> lgx;
+    r.vp = a.vpad >> lgy;
+    r.ew = r.w + 2 * r.hp;
+    r.eh = r.h + 2 * r.vp;
+    r.win = p == 0 ? a.win0 : a.win1;
+    r.active = ((a.active >> p) & 1) != 0;
+    r.grp4 = r.sx % 4 == 0 && r.bw % 4 == 0;
+    return r;
+}
+
+// sample e of a frame / plane buffer read as words
+int sample<let W16 : bool>(StructuredBuffer<uint> b, int e)
+{
+    if (W16)
+        return int((b[e >> 1] >> uint((e & 1) * 16)) & 0xffffu);
+    return int((b[e >> 2] >> uint((e & 3) * 8)) & 0xffu);
+}
+
+// samples e .. e + 3 (any alignment: only the words that hold them)
+void sample4<let W16 : bool>(StructuredBuffer<uint> b, int e, out int v[4])
+{
+    if (W16)
+    {
+        const int wi = e >> 1;
+        uint u0 = b[wi], u1 = b[wi + 1];
+        if ((e & 1) != 0)
+        {
+            const uint u2 = b[wi + 2];
+            u0 = funnel_r(u0, u1, 16u);
+            u1 = funnel_r(u1, u2, 16u);
+        }
+        v[0] = int(u0 & 0xffffu);
+        v[1] = int(u0 >> 16);
+        v[2] = int(u1 & 0xffffu);
+        v[3] = int(u1 >> 16);
+        return;
+    }
+    const int wi = e >> 2, s = (e & 3) * 8;
+    uint u = b[wi];
+    if (s != 0)
+        u = funnel_r(u, b[wi + 1], uint(s));
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+        v[k] = int((u >> uint(8 * k)) & 0xffu);
+}
+
+int int16_at(StructuredBuffer<uint> b, int e)
+{
+    const int u = int(b[e >> 1] >> uint((e & 1) * 16));
+    return (u << 16) >> 16;
+}
+
+int mv_to_chroma(int v, int lg) { return (v + ((1 << lg) >> 1) - ((v < 0 && lg != 0) ? 1 : 0)) >> lg; }
+int pos_to_chroma(int blockpos, int v, int lg) { return (blockpos >> lg) + mv_to_chroma(v, lg); }
+
+// the reference frames and their sub-pel planes of one call (refs[r], subs[r]); r is a constant after unrolling
+struct Refs
+{
+    StructuredBuffer<uint> r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11;
+    StructuredBuffer<uint> s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;
+    StructuredBuffer<uint> ref(int r)
+    {
+        return r == 0 ? r0 : r == 1 ? r1 : r == 2 ? r2 : r == 3 ? r3 : r == 4 ? r4 : r == 5 ? r5 : r == 6 ? r6 :
+               r == 7 ? r7 : r == 8 ? r8 : r == 9 ? r9 : r == 10 ? r10 : r11;
+    }
+    StructuredBuffer<uint> sub(int r)
+    {
+        return r == 0 ? s0 : r == 1 ? s1 : r == 2 ? s2 : r == 3 ? s3 : r == 4 ? s4 : r == 5 ? s5 : r == 6 ? s6 :
+               r == 7 ? s7 : r == 8 ? s8 : r == 9 ? s9 : r == 10 ? s10 : s11;
+    }
+}
+
+// clamped sample (x, y) of a plane
+int px<let W16 : bool>(StructuredBuffer<uint> b, Plane pl, int x, int y)
+{
+    x = x < 0 ? 0 : x >= pl.w ? pl.w - 1 : x;
+    y = y < 0 ? 0 : y >= pl.h ? pl.h - 1 : y;
+    return sample<W16>(b, pl.off + y * pl.w + x);
+}
+
+// sample (i, j) of the reference block that starts at (X, Y) (plane coordinates in 1 / PEL units) of reference r
+int ref_at<let W16 : bool, let PEL : int>(CompArgs a, Refs R, int r, int p, Plane pl, int X, int Y, int i, int j)
+{
+    if (PEL == 1)
+        return px<W16>(R.ref(r), pl, X + i, Y + j);
+    const int idx = (X & 1) | ((Y & 1) << 1);
+    const int x = (X >> 1) + i, y = (Y >> 1) + j;
+    if (idx == 0)
+        return px<W16>(R.ref(r), pl, x, y);
+    int ex = x + pl.hp, ey = y + pl.vp;
+    ex = ex < 0 ? 0 : ex >= pl.ew ? pl.ew - 1 : ex; // vectors stay inside the padding; clamped only for safety
+    ey = ey < 0 ? 0 : ey >= pl.eh ? pl.eh - 1 : ey;
+    return sample<W16>(R.sub(r), a.sof[3 * p + idx - 1] + ey * pl.ew + ex);
+}
+
+// ref_at for samples i0 .. i0 + 3: one 4-sample load where none of them needs the clamp, else ref_at per sample
+void ref4<let W16 : bool, let PEL : int>(CompArgs a, Refs R, int r, int p, Plane pl, int X, int Y, int i0, int j,
+    out int v[4])
+{
+    int e = -1, kind = 0; // kind 0: frame, 1: sub-pel planes
+    if (PEL == 1 || ((X | Y) & 1) == 0)
+    {
+        const int x = (PEL == 1 ? X : X >> 1) + i0, y = (PEL == 1 ? Y : Y >> 1) + j;
+        if (x >= 0 && x + 3 < pl.w && y >= 0 && y < pl.h)
+            e = pl.off + y * pl.w + x;
+    }
+    else
+    {
+        const int ex = (X >> 1) + i0 + pl.hp, ey = (Y >> 1) + j + pl.vp;
+        if (ex >= 0 && ex + 3 < pl.ew && ey >= 0 && ey < pl.eh)
+        {
+            e = a.sof[3 * p + ((X & 1) | ((Y & 1) << 1)) - 1] + ey * pl.ew + ex;
+            kind = 1;
+        }
+    }
+    if (e >= 0)
+    {
+        sample4<W16>(kind != 0 ? R.sub(r) : R.ref(r), e, v);
+        return;
+    }
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+        v[k] = ref_at<W16, PEL>(a, R, r, p, pl, X, Y, i0 + k, j);
+}
+
+// the blocks along one axis covering coordinate v: [b0, b1]
+void cover(int v, int step, int bsize, int nb, out int b0, out int b1)
+{
+    int hi = v / step;
+    if (hi > nb - 1)
+        hi = nb - 1;
+    int lo = hi - 1;
+    if (lo < 0 || v >= lo * step + bsize)
+        lo = hi;
+    b0 = lo;
+    b1 = hi;
+}
+
+int window_index(int bx, int by, int nbx, int nby)
+{
+    const int wby = by == 0 ? 0 : (by == nby - 1 ? 6 : 3);
+    const int wbx = bx == 0 ? 0 : (bx == nbx - 1 ? 2 : 1);
+    return wby + wbx;
+}
+
+// the value of block b (word offset in up) at block sample (i, j), plane sample (x, y): compensate (MODE 0) or degrain
+// of radius L
+int block_value<let W16 : bool, let MODE : int, let PEL : int, let L : int>(CompArgs a, Refs R,
+    StructuredBuffer<uint> src, StructuredBuffer<uint> up, int b, int bx, int by, int p, Plane pl, int x, int y, int i,
+    int j)
+{
+    const int lx = bx * a.lstep_x * PEL, ly = by * a.lstep_y * PEL;
+    if (MODE == 0)
+    {
+        if (up[b + 2] != 0)
+            return ref_at<W16, PEL>(a, R, 0, p, pl, pos_to_chroma(lx, int(up[b]), pl.lgx),
+                pos_to_chroma(ly, int(up[b + 1]), pl.lgy), i, j);
+        return sample<W16>(src, pl.off + y * pl.w + x);
+    }
+    const int w = b + 4 * L + (p == 0 ? 0 : 1 + 2 * L); // WSrc, WRefB[L], WRefF[L]
+    int s = sample<W16>(src, pl.off + y * pl.w + x) * int(up[w]);
+    [ForceUnroll]
+    for (int k = 0; k < L; k++)
+    {
+        const int mv = b + 4 * k;
+        const int rb = ref_at<W16, PEL>(a, R, 2 * k, p, pl, pos_to_chroma(lx, int(up[mv]), pl.lgx),
+            pos_to_chroma(ly, int(up[mv + 1]), pl.lgy), i, j);
+        const int rf = ref_at<W16, PEL>(a, R, 2 * k + 1, p, pl, pos_to_chroma(lx, int(up[mv + 2]), pl.lgx),
+            pos_to_chroma(ly, int(up[mv + 3]), pl.lgy), i, j);
+        s += rf * int(up[w + 1 + L + k]) + rb * int(up[w + 1 + k]);
+    }
+    return (s + 128) >> 8;
+}
+
+// block_value for the 4 samples of block row j from block sample i0 on, sv = their source samples
+void block_value4<let W16 : bool, let MODE : int, let PEL : int, let L : int>(CompArgs a, Refs R,
+    StructuredBuffer<uint> up, int b, int bx, int by, int p, Plane pl, int sv[4], int i0, int j, out int v[4])
+{
+    const int lx = bx * a.lstep_x * PEL, ly = by * a.lstep_y * PEL;
+    if (MODE == 0)
+    {
+        if (up[b + 2] != 0)
+            ref4<W16, PEL>(a, R, 0, p, pl, pos_to_chroma(lx, int(up[b]), pl.lgx), pos_to_chroma(ly, int(up[b + 1]), pl.lgy),
+                i0, j, v);
+        else
+        {
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+                v[k] = sv[k];
+        }
+        return;
+    }
+    const int w = b + 4 * L + (p == 0 ? 0 : 1 + 2 * L);
+    int s[4];
+    const int ws = int(up[w]);
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+        s[k] = sv[k] * ws;
+    [ForceUnroll]
+    for (int m = 0; m < L; m++)
+    {
+        const int mv = b + 4 * m;
+        int rb[4], rf[4];
+        ref4<W16, PEL>(a, R, 2 * m, p, pl, pos_to_chroma(lx, int(up[mv]), pl.lgx), pos_to_chroma(ly, int(up[mv + 1]), pl.lgy),
+            i0, j, rb);
+        ref4<W16, PEL>(a, R, 2 * m + 1, p, pl, pos_to_chroma(lx, int(up[mv + 2]), pl.lgx),
+            pos_to_chroma(ly, int(up[mv + 3]), pl.lgy), i0, j, rf);
+        const int wb = int(up[w + 1 + m]), wf = int(up[w + 1 + L + m]);
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            s[k] += rf[k] * wf + rb[k] * wb;
+    }
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+        v[k] = (s[k] + 128) >> 8;
+}
+
+// the overlap sum's final scaling (8 bit: the CPU's signed 16-bit sum, then packus; 16-bit containers: 32-bit sum)
+int ov_out<let W16 : bool>(int acc, int maxv)
+{
+    if (!W16)
+    {
+        const int r = (((acc + 16) << 16) >> 16) >> 5;
+        return r < 0 ? 0 : (r > 255 ? 255 : r);
+    }
+    const int r = (acc + 1024) >> 11;
+    return r < 0 ? 0 : (r > maxv ? maxv : r);
+}
+int ov_add<let W16 : bool>(int acc, int v, int wv)
+{
+    if (!W16)
+        return ((acc + ((v * wv + 32) >> 6)) << 16) >> 16; // 16-bit sum, as the CPU's short buffer
+    return acc + v * wv;                                 // 32-bit sum
+}
+
+static const int BLK_NT = 128;
+
+void blocks_px<let W16 : bool, let MODE : int, let PEL : int, let L : int, T : __BuiltinIntegerType>(CompArgs a, Refs R,
+    StructuredBuffer<uint> src, StructuredBuffer<uint> fill, StructuredBuffer<uint> up, RWStructuredBuffer<T> dst, int p,
+    Plane pl, int x, int y)
+{
+    const int di = pl.off + y * pl.w + x;
+    if (!pl.active || x >= pl.wb || y >= pl.hb)
+    {
+        dst[di] = __intCast<T>(sample<W16>(fill, di));
+        return;
+    }
+    const int stride = MODE == 0 ? 3 : 4 * L + 2 * (1 + 2 * L);
+    int bx0, bx1, by0, by1;
+    cover(x, pl.sx, pl.bw, a.nbx, bx0, bx1);
+    cover(y, pl.sy, pl.bh, a.nby, by0, by1);
+    int acc = 0, single = 0;
+    for (int by = by0; by <= by1; by++)
+        for (int bx = bx0; bx <= bx1; bx++)
+        {
+            const int i = x - bx * pl.sx, j = y - by * pl.sy;
+            if (i < 0 || i >= pl.bw || j < 0 || j >= pl.bh)
+                continue;
+            const int b = a.boff + stride * (by * a.nbx + bx);
+            const int v = block_value<W16, MODE, PEL, L>(a, R, src, up, b, bx, by, p, pl, x, y, i, j);
+            if (a.ov != 0)
+                acc = ov_add<W16>(acc, v, int16_at(up, pl.win + window_index(bx, by, a.nbx, a.nby) * pl.bw * pl.bh + j * pl.bw + i));
+            else
+                single = v;
+        }
+    dst[di] = __intCast<T>(a.ov != 0 ? ov_out<W16>(acc, a.maxv) : single);
+}
+
+// 4 neighbouring samples per thread (BLK_NT threads per block, block row y, plane z): with block steps and sizes that
+// are multiples of 4 the 4 are covered by the same blocks; other planes and the edges take blocks_px per sample
+void blocks_body<let W16 : bool, let MODE : int, let PEL : int, let L : int, T : __BuiltinIntegerType>(uint3 gt,
+    uint3 gid, CompArgs a, Refs R, StructuredBuffer<uint> src, StructuredBuffer<uint> fill, StructuredBuffer<uint> up,
+    RWStructuredBuffer<T> dst)
+{
+    const int x0 = (int(gid.x) * BLK_NT + int(gt.x)) * 4, y = int(gid.y), p = int(gid.z);
+    const Plane pl = plane_of(a, p);
+    if (x0 >= pl.w || y >= pl.h)
+        return;
+    if (!pl.active || !pl.grp4 || x0 + 4 > pl.wb || x0 + 4 > pl.w || y >= pl.hb)
+    {
+        for (int k = 0; k < 4 && x0 + k < pl.w; k++)
+            blocks_px<W16, MODE, PEL, L>(a, R, src, fill, up, dst, p, pl, x0 + k, y);
+        return;
+    }
+    const int stride = MODE == 0 ? 3 : 4 * L + 2 * (1 + 2 * L);
+    int bx0, bx1, by0, by1;
+    cover(x0, pl.sx, pl.bw, a.nbx, bx0, bx1);
+    cover(y, pl.sy, pl.bh, a.nby, by0, by1);
+    int acc[4] = { 0, 0, 0, 0 }, single[4] = { 0, 0, 0, 0 }, sv[4];
+    sample4<W16>(src, pl.off + y * pl.w + x0, sv);
+    for (int by = by0; by <= by1; by++)
+        for (int bx = bx0; bx <= bx1; bx++)
+        {
+            const int i0 = x0 - bx * pl.sx, j = y - by * pl.sy;
+            if (i0 < 0 || i0 >= pl.bw || j < 0 || j >= pl.bh) // (i0 and bw are multiples of 4: the whole group or none)
+                continue;
+            const int b = a.boff + stride * (by * a.nbx + bx);
+            int v[4];
+            block_value4<W16, MODE, PEL, L>(a, R, up, b, bx, by, p, pl, sv, i0, j, v);
+            if (a.ov != 0)
+            {
+                // the 4 window weights: 8 bytes, aligned (window offsets and j * bw + i0 are multiples of 4 samples)
+                const int wo = pl.win + window_index(bx, by, a.nbx, a.nby) * pl.bw * pl.bh + j * pl.bw + i0;
+                int wv[4];
+                if ((wo & 1) == 0)
+                {
+                    const uint w0 = up[wo >> 1], w1 = up[(wo >> 1) + 1];
+                    wv[0] = (int(w0) << 16) >> 16;
+                    wv[1] = int(w0) >> 16;
+                    wv[2] = (int(w1) << 16) >> 16;
+                    wv[3] = int(w1) >> 16;
+                }
+                else
+                {
+                    [ForceUnroll]
+                    for (int k = 0; k < 4; k++)
+                        wv[k] = int16_at(up, wo + k);
+                }
+                [ForceUnroll]
+                for (int k = 0; k < 4; k++)
+                    acc[k] = ov_add<W16>(acc[k], v[k], wv[k]);
+            }
+            else
+            {
+                [ForceUnroll]
+                for (int k = 0; k < 4; k++)
+                    single[k] = v[k];
+            }
+        }
+    const int d = pl.off + y * pl.w + x0;
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+        dst[d + k] = __intCast<T>(a.ov != 0 ? ov_out<W16>(acc[k], a.maxv) : single[k]);
+}
+
+// entry points: k_cb_<mode>_p<pel>_<type>, mode c (compensate) or d1 .. d6 (degrain radius)
+#define CB_ENTRY_C(PEL, T, W16, SFX)                                                                                   \
+[shader("compute")]                                                                                                   \
+[numthreads(BLK_NT, 1, 1)]                                                                                            \
+void k_cb_c_p##PEL##_##SFX(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform CompArgs a,                   \
+    uniform StructuredBuffer<uint> src, uniform StructuredBuffer<uint> fill, uniform StructuredBuffer<uint> up,       \
+    uniform RWStructuredBuffer<T> dst, uniform StructuredBuffer<uint> r0, uniform StructuredBuffer<uint> s0)          \
+{                                                                                                                     \
+    Refs R = { r0, r0, r0, r0, r0, r0, r0, r0, r0, r0, r0, r0, s0, s0, s0, s0, s0, s0, s0, s0, s0, s0, s0, s0 };      \
+    blocks_body<W16, 0, PEL, 1>(gt, gid, a, R, src, fill, up, dst);                                                   \
+}
+
+#define CB_PARAMS_1 uniform StructuredBuffer<uint> r0, uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> s0, uniform StructuredBuffer<uint> s1
+#define CB_PARAMS_2 CB_PARAMS_1, uniform StructuredBuffer<uint> r2, uniform StructuredBuffer<uint> r3, uniform StructuredBuffer<uint> s2, uniform StructuredBuffer<uint> s3
+#define CB_PARAMS_3 CB_PARAMS_2, uniform StructuredBuffer<uint> r4, uniform StructuredBuffer<uint> r5, uniform StructuredBuffer<uint> s4, uniform StructuredBuffer<uint> s5
+#define CB_PARAMS_4 CB_PARAMS_3, uniform StructuredBuffer<uint> r6, uniform StructuredBuffer<uint> r7, uniform StructuredBuffer<uint> s6, uniform StructuredBuffer<uint> s7
+#define CB_PARAMS_5 CB_PARAMS_4, uniform StructuredBuffer<uint> r8, uniform StructuredBuffer<uint> r9, uniform StructuredBuffer<uint> s8, uniform StructuredBuffer<uint> s9
+#define CB_PARAMS_6 CB_PARAMS_5, uniform StructuredBuffer<uint> r10, uniform StructuredBuffer<uint> r11, uniform StructuredBuffer<uint> s10, uniform StructuredBuffer<uint> s11
+#define CB_REFS_1 r0, r1, r1, r1, r1, r1, r1, r1, r1, r1, r1, r1, s0, s1, s1, s1, s1, s1, s1, s1, s1, s1, s1, s1
+#define CB_REFS_2 r0, r1, r2, r3, r3, r3, r3, r3, r3, r3, r3, r3, s0, s1, s2, s3, s3, s3, s3, s3, s3, s3, s3, s3
+#define CB_REFS_3 r0, r1, r2, r3, r4, r5, r5, r5, r5, r5, r5, r5, s0, s1, s2, s3, s4, s5, s5, s5, s5, s5, s5, s5
+#define CB_REFS_4 r0, r1, r2, r3, r4, r5, r6, r7, r7, r7, r7, r7, s0, s1, s2, s3, s4, s5, s6, s7, s7, s7, s7, s7
+#define CB_REFS_5 r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r9, r9, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s9, s9
+#define CB_REFS_6 r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11
+
+#define CB_ENTRY_D(L, PEL, T, W16, SFX)                                                                                \
+[shader("compute")]                                                                                                   \
+[numthreads(BLK_NT, 1, 1)]                                                                                            \
+void k_cb_d##L##_p##PEL##_##SFX(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform CompArgs a,              \
+    uniform StructuredBuffer<uint> src, uniform StructuredBuffer<uint> fill, uniform StructuredBuffer<uint> up,       \
+    uniform RWStructuredBuffer<T> dst, CB_PARAMS_##L)                                                                 \
+{                                                                                                                     \
+    Refs R = { CB_REFS_##L };                                                                                         \
+    blocks_body<W16, 1, PEL, L>(gt, gid, a, R, src, fill, up, dst);                                                   \
+}
+
+#define CB_ENTRIES(PEL, T, W16, SFX)                                                                                   \
+    CB_ENTRY_C(PEL, T, W16, SFX)                                                                                       \
+    CB_ENTRY_D(1, PEL, T, W16, SFX)                                                                                    \
+    CB_ENTRY_D(2, PEL, T, W16, SFX)                                                                                    \
+    CB_ENTRY_D(3, PEL, T, W16, SFX)                                                                                    \
+    CB_ENTRY_D(4, PEL, T, W16, SFX)                                                                                    \
+    CB_ENTRY_D(5, PEL, T, W16, SFX)                                                                                    \
+    CB_ENTRY_D(6, PEL, T, W16, SFX)
+
+CB_ENTRIES(1, uint8_t, false, u8)
+CB_ENTRIES(2, uint8_t, false, u8)
+CB_ENTRIES(1, uint16_t, true, u16)
+CB_ENTRIES(2, uint16_t, true, u16)
+
+// ---- pel-2 sub-pel planes (MSuper sharp = 2: HorizontalWiener / VerticalWiener over the padded plane) ---------------
+struct SubArgs
+{
+    int w, h, lx, ly;     // luma plane size, chroma shifts
+    int pof1, pof2;       // sample offsets of planes 1, 2 in the frame
+    int hpad, vpad;       // luma padding
+    int sof[9];           // sample offsets of the 9 sub-pel planes in the output buffer
+    int maxv;
+};
+
+int wiener6(int a, int b, int c, int d, int e, int f, int maxv)
+{
+    const int v = (a + (-b + (c << 2) + (d << 2) - e) * 5 + f + 16) >> 5;
+    return min(maxv, max(0, v));
+}
+
+static const int SUBPEL_NT = 128;
+static const int SUB_TW = SUBPEL_NT + 5;
+groupshared int sp_row[SUB_TW];
+groupshared int sp_col[SUB_TW];
+
+// a horizontal Wiener pass at column t of n columns over a group-shared row (entry i = column x0 - 2 + i)
+int sp_horz(bool col, int t, int n, int x0, int maxv)
+{
+    const int b = t - x0 + 2;
+    if (t < 2 || (t >= n - 4 && t < n - 1))
+        return ((col ? sp_col[b] : sp_row[b]) + (col ? sp_col[b + 1] : sp_row[b + 1]) + 1) >> 1;
+    if (t >= n - 1)
+        return col ? sp_col[b] : sp_row[b];
+    if (col)
+        return wiener6(sp_col[b - 2], sp_col[b - 1], sp_col[b], sp_col[b + 1], sp_col[b + 2], sp_col[b + 3], maxv);
+    return wiener6(sp_row[b - 2], sp_row[b - 1], sp_row[b], sp_row[b + 1], sp_row[b + 2], sp_row[b + 3], maxv);
+}
+
+// the three sub-pel planes of one padded-plane row segment: 0 horizontal, 1 vertical, 2 horizontal of vertical;
+// z = plane, SUBPEL_NT threads per group
+void subpel_body<T : __BuiltinIntegerType>(uint3 gt, uint3 gid, SubArgs a, StructuredBuffer<T> src,
+    RWStructuredBuffer<T> dst)
+{
+    const int p = int(gid.z);
+    const int lgx = p != 0 ? a.lx : 0, lgy = p != 0 ? a.ly : 0;
+    const int w = a.w >> lgx, h = a.h >> lgy, hp = a.hpad >> lgx, vp = a.vpad >> lgy;
+    const int ew = w + 2 * hp, eh = h + 2 * vp;
+    const int off = p == 0 ? 0 : (p == 1 ? a.pof1 : a.pof2);
+    const int x0 = int(gid.x) * SUBPEL_NT, y = int(gid.y);
+    if (x0 >= ew || y >= eh)
+        return; // the whole group
+    // the rows the vertical pass at row y reads (y - 2 .. y + 3, clamped): the same for the whole group
+    int ro[6];
+    [ForceUnroll]
+    for (int d = 0; d < 6; d++)
+        ro[d] = off + min(max(y - 2 + d - vp, 0), h - 1) * w;
+    const int vk = (y < 2 || (y >= eh - 4 && y < eh - 1)) ? 0 : (y >= eh - 1 ? 1 : 2); // pass kind of row y
+    for (int i = int(gt.x); i < SUB_TW; i += SUBPEL_NT)
+    {
+        const int k = min(max(x0 - 2 + i, 0), ew - 1);
+        const int cx = min(max(k - hp, 0), w - 1);
+        const int s0 = __intCast<int>(src[uint(ro[2] + cx)]);
+        sp_row[i] = s0;
+        int c;
+        if (vk == 0)
+            c = (s0 + __intCast<int>(src[uint(ro[3] + cx)]) + 1) >> 1;
+        else if (vk == 1)
+            c = s0;
+        else
+            c = wiener6(__intCast<int>(src[uint(ro[0] + cx)]), __intCast<int>(src[uint(ro[1] + cx)]), s0,
+                __intCast<int>(src[uint(ro[3] + cx)]), __intCast<int>(src[uint(ro[4] + cx)]), __intCast<int>(src[uint(ro[5] + cx)]), a.maxv);
+        sp_col[i] = c;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const int x = x0 + int(gt.x);
+    if (x >= ew)
+        return;
+    const int o = y * ew + x;
+    dst[uint(a.sof[3 * p] + o)] = __intCast<T>(sp_horz(false, x, ew, x0, a.maxv));
+    dst[uint(a.sof[3 * p + 1] + o)] = __intCast<T>(sp_col[int(gt.x) + 2]);
+    dst[uint(a.sof[3 * p + 2] + o)] = __intCast<T>(sp_horz(true, x, ew, x0, a.maxv));
+}
+
+[shader("compute")]
+[numthreads(SUBPEL_NT, 1, 1)]
+void k_cb_subpel_u8(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform SubArgs a,
+    uniform StructuredBuffer<uint8_t> src, uniform RWStructuredBuffer<uint8_t> dst)
+{
+    subpel_body(gt, gid, a, src, dst);
+}
+
+[shader("compute")]
+[numthreads(SUBPEL_NT, 1, 1)]
+void k_cb_subpel_u16(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform SubArgs a,
+    uniform StructuredBuffer<uint16_t> src, uniform RWStructuredBuffer<uint16_t> dst)
+{
+    subpel_body(gt, gid, a, src, dst);
+}

@@ -257,12 +257,15 @@ namespace SPLAT_NS
   {
 #ifdef SPLAT_EXACT
     const dim3 blk(32, 8);
-    k_box_v<<<grid(w, h, planes, blk), blk, 0, st>>>(in, w, h, size, tmp);
-    k_box_h<<<grid(w, h, planes, blk), blk, 0, st>>>(tmp, w, h, size, average, max_val, out);
+    SPL_TRY(mvc_sl::box_v(grid(w, h, planes, blk), blk, st, in, w, h, size, tmp))
+      k_box_v<<<grid(w, h, planes, blk), blk, 0, st>>>(in, w, h, size, tmp);
+    SPL_TRY(mvc_sl::box_h(grid(w, h, planes, blk), blk, st, tmp, w, h, size, average, max_val, out))
+      k_box_h<<<grid(w, h, planes, blk), blk, 0, st>>>(tmp, w, h, size, average, max_val, out);
 #else
     const dim3 bv(32, 4);
     const int segs = (h + BOX_SEG_V - 1) / BOX_SEG_V;
-    k_boxs_v<<<dim3((w + bv.x - 1) / bv.x, (segs + bv.y - 1) / bv.y, planes), bv, 0, st>>>(in, w, h, size, tmp);
+    SPL_TRY(mvc_sl::boxs_v(dim3((w + bv.x - 1) / bv.x, (segs + bv.y - 1) / bv.y, planes), bv, st, in, w, h, size, tmp))
+      k_boxs_v<<<dim3((w + bv.x - 1) / bv.x, (segs + bv.y - 1) / bv.y, planes), bv, 0, st>>>(in, w, h, size, tmp);
     if ((mvc_slang::mask() & mvc_slang::BOXS_H) && mvc_slang::boxs_h(st, tmp, w, h, planes, size, average, max_val, out))
       return;
     k_boxs_h<<<dim3(h, planes), BOX_H_THREADS, sizeof(float) * (w + size - 1), st>>>(tmp, w, h, size, average, max_val,
@@ -316,7 +319,7 @@ namespace SPLAT_NS
   // inconsistency weight of fields blockIdx.z: v = 2 planes per field, sm = their smoothed planes;
   // out = strength * clamp((|v - sm| - dead) / range, 0, 1)
   // plus the error term of splat::disorder_weight: e0 / e1 the assigned error planes of fields 0 / 1 (or null)
-  struct LfArgs { float strength, dead, range, elo, erange, egain; };
+  using LfArgs = mvc_slang::LfArgs; // strength, dead, range, elo, erange, egain
   __global__ void k_lf_d(const float *v, const float *sm, int w, int h, LfArgs a, const float *e0, const float *e1,
     float *out)
   {
@@ -428,8 +431,10 @@ namespace SPLAT_NS
       return -2;
     const dim3 blk(32, 8);
     cudaMemcpyAsync(dy, y, sizeof(float) * W * H, cudaMemcpyHostToDevice, st);
-    k_me_h<<<grid(mw, H, 1, blk), blk, 0, st>>>(dy, W, H, t, tmp, mw, cfg.pad_x, cfg.scale);
-    k_me_v<<<grid(mw, mh, 1, blk), blk, 0, st>>>(tmp, mw, H, t, dout, mh, cfg.pad_y, cfg.scale);
+    SPL_TRYB(mvc_sl::me_h(grid(mw, H, 1, blk), blk, st, dy, W, H, t.h, t.n, tmp, mw, cfg.pad_x, cfg.scale))
+      k_me_h<<<grid(mw, H, 1, blk), blk, 0, st>>>(dy, W, H, t, tmp, mw, cfg.pad_x, cfg.scale);
+    SPL_TRYB(mvc_sl::me_v(grid(mw, mh, 1, blk), blk, st, tmp, mw, H, t.h, t.n, dout, mh, cfg.pad_y, cfg.scale))
+      k_me_v<<<grid(mw, mh, 1, blk), blk, 0, st>>>(tmp, mw, H, t, dout, mh, cfg.pad_y, cfg.scale);
     cudaMemcpyAsync(out, dout, sizeof(float) * mw * mh, cudaMemcpyDeviceToHost, st);
     return finish(st);
   }
@@ -452,9 +457,11 @@ namespace SPLAT_NS
     cudaMemcpyAsync(dn, other, sizeof(float) * np, cudaMemcpyHostToDevice, st);
     if (n > 0)
       cudaMemcpyAsync(dv, vecs, sizeof(float) * 2 * np * n, cudaMemcpyHostToDevice, st);
-    k_absdfd<<<grid(w, h, 1, blk), blk, 0, st>>>(dc, dn, w, h, dv, n, t0);
+    SPL_TRY(mvc_sl::absdfd(grid(w, h, 1, blk), blk, st, dc, dn, w, h, dv, n, t0))
+      k_absdfd<<<grid(w, h, 1, blk), blk, 0, st>>>(dc, dn, w, h, dv, n, t0);
     box_sum(st, t0, t1, t0, w, h, n + 1, cfg.error_box, 1, -1.0f);
-    k_oppmin<<<grid(w, h, 1, blk), blk, 0, st>>>(t0, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist, cfg.error_edge_mode, t1);
+    SPL_TRY(mvc_sl::oppmin(grid(w, h, 1, blk), blk, st, t0, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist, cfg.error_edge_mode, t1))
+      k_oppmin<<<grid(w, h, 1, blk), blk, 0, st>>>(t0, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist, cfg.error_edge_mode, t1);
     cudaMemcpyAsync(errs, t1, sizeof(float) * np * (n + 1), cudaMemcpyDeviceToHost, st);
     return finish(st);
   }
@@ -476,9 +483,12 @@ namespace SPLAT_NS
     cudaMemcpyAsync(dv, fv, sizeof(float) * 2 * np * count, cudaMemcpyHostToDevice, st);
     // channel 3 of each field
     const float h0 = splat::bits_to_float(splat::DISORDER_SMOOTH_BITS[0]), h1 = splat::bits_to_float(splat::DISORDER_SMOOTH_BITS[1]);
-    k_g3<<<grid(w, h, 2 * count, blk), blk, 0, st>>>(dv, w, h, 0, h0, h1, sm0);
-    k_g3<<<grid(w, h, 2 * count, blk), blk, 0, st>>>(sm0, w, h, 1, h0, h1, sm1);
-    k_lf_d<<<grid(w, h, count, blk), blk, 0, st>>>(dv, sm1, w, h, lf_args(cfg), nullptr, nullptr, dd);
+    SPL_TRY(mvc_sl::g3(grid(w, h, 2 * count, blk), blk, st, dv, w, h, 0, h0, h1, sm0))
+      k_g3<<<grid(w, h, 2 * count, blk), blk, 0, st>>>(dv, w, h, 0, h0, h1, sm0);
+    SPL_TRY(mvc_sl::g3(grid(w, h, 2 * count, blk), blk, st, sm0, w, h, 1, h0, h1, sm1))
+      k_g3<<<grid(w, h, 2 * count, blk), blk, 0, st>>>(sm0, w, h, 1, h0, h1, sm1);
+    SPL_TRY(mvc_sl::lf_d(grid(w, h, count, blk), blk, st, dv, sm1, w, h, lf_args(cfg), nullptr, nullptr, dd))
+      k_lf_d<<<grid(w, h, count, blk), blk, 0, st>>>(dv, sm1, w, h, lf_args(cfg), nullptr, nullptr, dd);
     box_sum(st, dd, dch, dd, w, h, count, cfg.fallback_box, 1, cfg.fallback_cap);
     cudaMemcpyAsync(ch3, dd, sizeof(float) * np * count, cudaMemcpyDeviceToHost, st);
     return finish(st);

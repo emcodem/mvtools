@@ -57,6 +57,8 @@ endif()
 # SplatFps exact variant: float arithmetic in source order (no a * b + c contraction), bit-identical with the CPU
 # reference in splatfps/core
 set_source_files_properties(mvcuda_splat_exact.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
+# the same for the Slang versions of the exact kernels (their launchers include the generated source)
+set_source_files_properties(mvcuda_splatx_slang.cu mvcuda_splatpc_slang.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
 # NNEDI3 kernels written in Slang: float steps in source order (explicit fma_rn where the CPU uses an FMA)
 set_source_files_properties(mvcuda_nnedi3_slang.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
 

@@ -26,10 +26,7 @@ namespace SPLAT_NS
   // Code planes of one picture in device memory (Y, U, V packed: Y W x H, chroma cw x ch), T = uint8_t (8 bit) or
   // uint16_t; the format as MvCudaSplatParams gives it. The arithmetic is that of splat_core.cpp (input_rows /
   // output_rows, to_val / to_code), operation by operation.
-  struct CodeFmt
-  {
-    int W, H, cw, ch, bits, sub_w, sub_h, centre;
-  };
+  using CodeFmt = mvc_slang::CodeFmt; // W, H, cw, ch, bits, sub_w, sub_h, centre
 
   // ---- input: codes -> 4:4:4 samples: value = (code - 2^(b-1)) / 2^(b-8); chroma 4:2:0 -> 4:2:2 by the 3 vertical
   // taps CHROMA_420 (MPEG-2 siting), 4:2:2 -> 4:4:4 by the 14-tap half-band (edge clamp): the even samples are the
@@ -636,12 +633,16 @@ namespace SPLAT_NS
       const dim3 blk(32, 8);
       // the picture, and the same samples straight into the main pyramid's padded grid (no separate pad pass)
       const PadOut po = { BS_.low[0][0], BS_.GW, BS_.GH, cfg_.pad_x, cfg_.pad_y };
+      SPL_TRY(mvc_sl::s0(grid(W, H, 3, blk), blk, st_, cf_.bits != 8, codes_, cf_, s.pic, po.pad, po.GW, po.GH, po.px,
+        po.py))
       if (cf_.bits == 8)
         k_s0<<<grid(W, H, 3, blk), blk, 0, st_>>>(codes_, cf_, s.pic, po);
       else
         k_s0<<<grid(W, H, 3, blk), blk, 0, st_>>>((const uint16_t *)codes_, cf_, s.pic, po);
       if (pad_border_count(po, H))
-        k_pad_border<<<dim3(nblk(pad_border_count(po, H)), 3), 256, 0, st_>>>(po, W, H);
+        SPL_TRY(mvc_sl::pad_border(dim3(nblk(pad_border_count(po, H)), 3), 256, st_, po.pad, po.GW, po.GH, po.px, po.py, W,
+          H))
+          k_pad_border<<<dim3(nblk(pad_border_count(po, H)), 3), 256, 0, st_>>>(po, W, H);
       me_pics_dev(st_, cfg_, s.pic, W, H, w, h, tmp_, s.A, s.B);
       bool v2_done = false;        // the second pyramid's level-0 vertical pass is in BS2_.tmp (level-0 bands: k_band2)
       const float *low1_main = nullptr; // level 1 of the main pyramid
@@ -661,7 +662,8 @@ namespace SPLAT_NS
           const RTaps r1 = { c1.pyr_reduce[0], c1.pyr_reduce[1], c1.pyr_reduce[2], c1.pyr_reduce[3] };
           const RTaps r2 = { c2.pyr_reduce[0], c2.pyr_reduce[1], c2.pyr_reduce[2], c2.pyr_reduce[3] };
           const int *lw = BS_.lw, *lh = BS_.lh;
-          k_reduce_v2<<<grid(lw[0], lh[1], 3, blk), blk, 0, st_>>>(BS_.low[0][0], lw[0], lh[0], BS_.tmp, BS2_.tmp, lh[1],
+          SPL_TRY(mvc_sl::reduce_v2(grid(lw[0], lh[1], 3, blk), blk, st_, BS_.low[0][0], lw[0], lh[0], BS_.tmp, BS2_.tmp, lh[1], r1, r2))
+            k_reduce_v2<<<grid(lw[0], lh[1], 3, blk), blk, 0, st_>>>(BS_.low[0][0], lw[0], lh[0], BS_.tmp, BS2_.tmp, lh[1],
             r1, r2);
         }
         // the level-0 bands together (k_band2) only where the padded picture does not stay in L2 between the two
@@ -688,7 +690,8 @@ namespace SPLAT_NS
         {
           // both level-0 bands from one read of the padded picture
           const dim3 blk_up = up_cover();
-          k_band2<<<grid(BS_.lw[0], BS_.lh[0], 3, blk_up), blk, 0, st_>>>(BS_.low[0][0], BS_.lw[0], BS_.lh[0], low1_main,
+          SPL_TRY(mvc_sl::band2(grid(BS_.lw[0], BS_.lh[0], 3, blk_up), blk, st_, BS_.low[0][0], BS_.lw[0], BS_.lh[0], low1_main, low[1], BS_.lw[1], BS_.lh[1], s.band[0], s.band2[0]))
+            k_band2<<<grid(BS_.lw[0], BS_.lh[0], 3, blk_up), blk, 0, st_>>>(BS_.low[0][0], BS_.lw[0], BS_.lh[0], low1_main,
             low[1], BS_.lw[1], BS_.lh[1], s.band[0], s.band2[0]);
         }
       }
@@ -752,6 +755,7 @@ namespace SPLAT_NS
       if (rc)
         return rc;
       const dim3 blk(32, 8);
+      SPL_TRY(mvc_sl::s11(grid(W, H, 3, blk), blk, st_, cf_.bits != 8, dout_, cf_, codes_))
       if (cf_.bits == 8)
         k_s11<<<grid(W, H, 3, blk), blk, 0, st_>>>(dout_, cf_, codes_);
       else
