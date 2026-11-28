@@ -1463,6 +1463,12 @@ namespace SPLAT_NS
     box_sum(st, R.t0, R.t1, R.t0, w, h, n, cfg.error_box, 1, -1.0f);
 #ifndef SPLAT_EXACT
     const int r = (cfg.refine_box - 1) / 2;
+    if (r == REFINE_R_FIXED && (mvc_slang::mask() & mvc_slang::REFINE))
+    {
+      mvc_slang::refine_strip7(dim3((w + RS_W - 1) / RS_W, (h + RS_H - 1) / RS_H, n), blk, st, cur, vecs, R.d, R.t0, w, h,
+        neg ? 1 : 0, cfg.refine_reg, cfg.refine_err_scale, out);
+      return;
+    }
     if (r == REFINE_R_FIXED)
     {
       k_refine_strip<REFINE_R_FIXED><<<dim3((w + RS_W - 1) / RS_W, (h + RS_H - 1) / RS_H, n), blk, 0, st>>>(cur, vecs, R.d,
@@ -1732,6 +1738,12 @@ namespace SPLAT_NS
         k_neg<<<nblk(2 * np * n), 256, 0, st>>>(cb, 2 * np * n, F.rb);
       errors_dev(st, cfg, F.R, cur, prv, w, h, F.rb, n, F.eb);
     }
+#ifndef SPLAT_EXACT
+    if (mvc_slang::mask() & mvc_slang::ASSIGN)
+      mvc_slang::assign(grid(w, h, 1, blk), blk, st, F.rf, F.ef, prv ? F.rb : nullptr, F.eb, n + 1, w, h, bias.b,
+        cfg.speed_change_cost, cfg.occlusion_error, cfg.occlusion_error_factor, cfg.vector_length_cost, fwd, bwd);
+    else
+#endif
     k_assign<<<grid(w, h, 1, blk), blk, 0, st>>>(F.rf, F.ef, prv ? F.rb : nullptr, F.eb, n + 1, w, h, bias,
       cfg.speed_change_cost, cfg.occlusion_error, cfg.occlusion_error_factor, cfg.vector_length_cost, fwd, bwd);
     lf_dev(st, cfg, w, h, fwd, bwd, F.lf);

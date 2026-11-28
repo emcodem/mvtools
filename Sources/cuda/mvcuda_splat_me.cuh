@@ -263,6 +263,8 @@ namespace SPLAT_NS
     const dim3 bv(32, 4);
     const int segs = (h + BOX_SEG_V - 1) / BOX_SEG_V;
     k_boxs_v<<<dim3((w + bv.x - 1) / bv.x, (segs + bv.y - 1) / bv.y, planes), bv, 0, st>>>(in, w, h, size, tmp);
+    if ((mvc_slang::mask() & mvc_slang::BOXS_H) && mvc_slang::boxs_h(st, tmp, w, h, planes, size, average, max_val, out))
+      return;
     k_boxs_h<<<dim3(h, planes), BOX_H_THREADS, sizeof(float) * (w + size - 1), st>>>(tmp, w, h, size, average, max_val,
       out);
 #endif

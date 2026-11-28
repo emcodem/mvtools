@@ -18,6 +18,7 @@
 // picture size; the kernels get the values they use as arguments, the fixed filter tables come from splat_const.h.
 
 #include "mvcuda_internal.h"
+#include "mvcuda_splat_slang.h"
 #include "../../splatfps/core/splat_config.h"
 
 #include <cuda_runtime.h>
@@ -1054,6 +1055,18 @@ namespace SPLAT_NS
     }
     return v == 1;
   }
+
+  static mvc_slang::Field slang_field(const LevelField &f) { return { f.G, f.gw, f.gh, f.stride, f.sh, f.still }; }
+
+  // k_splat, or its Slang version (vector accumulation only)
+  static void run_splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h,
+    const LevelField &fp, const LevelField &fn, float *acc)
+  {
+    if ((mvc_slang::mask() & mvc_slang::SPLAT) && splat_vec_acc())
+      mvc_slang::splat(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc);
+    else
+      k_splat<<<g, b, 0, st>>>(P, N, w, h, fp, fn, acc);
+  }
 #endif
 
   // The picture build on device buffers: P, N 3 planes W x H, fwdP / bwdN 4 planes of the ME grid, dout 3 planes W x H.
@@ -1158,7 +1171,7 @@ namespace SPLAT_NS
       cudaMemsetAsync(S.acc, 0, sizeof(float) * 4 * (w + 1) * (h + 1), st);
       if (!splat_vec_acc())
         k_inplace<<<grid(w, h, 1, blk), blk, 0, st>>>(band[0][i], band[1][i], w, h, lf[0][i], lf[1][i], S.acc);
-      k_splat<<<grid(w, h, 2, blk), blk, 0, st>>>(band[0][i], band[1][i], w, h, lf[0][i], lf[1][i], S.acc);
+      run_splat(grid(w, h, 2, blk), blk, st, band[0][i], band[1][i], w, h, lf[0][i], lf[1][i], S.acc);
 #endif
       // the finest level goes straight into dout without the border (W x H at pad_x, pad_y)
       if (i == 0)
@@ -1246,9 +1259,9 @@ namespace SPLAT_NS
       // atomics then hit; clearing it in the previous normalisation instead measured 14 % slower at HD); a single
       // pass into both accumulators measured slower too (twice the atomic working set in L2 at once)
       cudaMemsetAsync(S.acc, 0, abytes, st);
-      k_splat<<<grid(w, h, 2, blk), blk, 0, st>>>(band[0][0][i], band[0][1][i], w, h, lf[0][i], lf[1][i], S.acc);
+      run_splat(grid(w, h, 2, blk), blk, st, band[0][0][i], band[0][1][i], w, h, lf[0][i], lf[1][i], S.acc);
       cudaMemsetAsync(S2.acc, 0, abytes, st);
-      k_splat<<<grid(w, h, 2, blk), blk, 0, st>>>(band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc);
+      run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc);
       if (i == 0)
         k_norm_mix<<<grid(w, h, 1, blk_up), blk, 0, st>>>(S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc,
           band[1][0][i], band[1][1][i], prev[1], w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e,
