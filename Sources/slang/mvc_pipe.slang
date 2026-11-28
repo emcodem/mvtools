@@ -80,3 +80,86 @@ public int rs_sum<T : IPix>(StructuredBuffer<T> s, int b, int step, StructuredBu
         result += 32768 << 13;
     return clampi(result >> 13, 0, limit);
 }
+
+// ---- 4 neighbouring samples per thread -------------------------------------------------------------------------------
+// ld4: samples at..at + 3 of a plane from its uint word view w (the same buffer), reading only the words that hold
+// them (any sample alignment; the buffer start is word aligned)
+public void ld4<T : IPix>(StructuredBuffer<uint> w, int at, out int v[4])
+{
+    if (sizeof(T) == 1)
+    {
+        const int wi = at >> 2, s = (at & 3) * 8;
+        uint u = w[wi];
+        if (s != 0)
+            u = funnel_r(u, w[wi + 1], uint(s));
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            v[k] = int((u >> (8 * k)) & 0xffu);
+    }
+    else
+    {
+        const int wi = at >> 1, s = (at & 1) * 16;
+        uint u0 = w[wi], u1 = w[wi + 1];
+        if (s != 0)
+        {
+            const uint u2 = w[wi + 2];
+            u0 = funnel_r(u0, u1, uint(s));
+            u1 = funnel_r(u1, u2, uint(s));
+        }
+        v[0] = int(u0 & 0xffffu);
+        v[1] = int(u0 >> 16);
+        v[2] = int(u1 & 0xffffu);
+        v[3] = int(u1 >> 16);
+    }
+}
+
+// the first n (1..4) samples: ld4 for n == 4, else per sample (the words past a row end may lie past the buffer)
+public void ld4n<T : IPix>(StructuredBuffer<T> s, StructuredBuffer<uint> w, int at, int n, out int v[4])
+{
+    if (n == 4)
+    {
+        ld4<T>(w, at, v);
+        return;
+    }
+    for (int k = 0; k < 4; k++)
+        v[k] = k < n ? T.get(s[at + k]) : 0;
+}
+
+// the first n (1..4) of v (values in range) to d at sample `at`: one word store where the position allows, else per
+// sample (dw: the Word4 view of d)
+public void st4n<T : IPix>(RWStructuredBuffer<T> d, RWStructuredBuffer<T.Word4> dw, int at, int n, int v[4])
+{
+    if (n == 4 && (at & 3) == 0)
+    {
+        dw[at >> 2] = T.pack4(v[0], v[1], v[2], v[3]);
+        return;
+    }
+    for (int k = 0; k < n; k++)
+        d[at + k] = T.make(v[k]);
+}
+
+// Merge / MergeLuma weighted mode: 16-bit samples in the SIMD part of a row (simd) go through the signed variant
+public int merge_w(int a, int b, int w, int inv, int bits, bool is16, bool simd)
+{
+    if (is16 && bits == 16 && simd)
+    {
+        const int s = clampi(((a - 32768) * inv + (b - 32768) * w + 16384) >> 15, -32768, 32767);
+        return (s + 32768) & 0xffff;
+    }
+    return (a * inv + b * w + 16384) >> 15;
+}
+
+// float to int, round to nearest even (CUDA __float2int_rn)
+public int f2i_rn(float x)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__float2int_rn($0)";
+    default:
+        const float f = floor(x);
+        const float d = x - f;
+        const int i = int(f);
+        return (d > 0.5f || (d == 0.5f && (i & 1) != 0)) ? i + 1 : i;
+    }
+}

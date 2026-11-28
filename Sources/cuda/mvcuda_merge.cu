@@ -6,18 +6,13 @@
 
 #include "mvcuda_internal.h"
 #include "mvcuda_vec4.cuh"
+#include "mvcuda_temporal_slang.h"
 
 #include <cstdint>
 
 namespace
 {
-  struct MergeParams
-  {
-    const void *a[3], *b[3];
-    void *dst[3];
-    size_t pitch_a[3], pitch_b[3], pitch_d[3]; // in samples
-    int width[3], height[3], mode[3], tail[3];
-  };
+  using mvc_tm::MergeParams;
 
   // 4 neighbouring samples per thread (mvcuda_vec4.cuh), each with the formula of its own column
   template <typename pixel_t>
@@ -94,7 +89,10 @@ extern "C" int mvcuda_merge(unsigned long long a, unsigned long long b, const in
   }
   const dim3 grid((max_w + 4 * 128 - 1) / (4 * 128), max_h, f.planes);
   const int bytes = f.bytes_per_sample, bits = f.bits_per_sample;
+  const int np = f.planes;
   mvc::pipe_submit([=](cudaStream_t st) { // issued by the pipeline submitter (mvcuda_internal.h)
+    if (mvc_slang_tm::merge_on())
+      return mvc_slang_tm::merge(prm, np, bytes, grid, weight_i, invweight_i, bits, st);
     if (bytes == 1)
       k_merge<uint8_t><<<grid, 128, 0, st>>>(prm, weight_i, invweight_i, bits);
     else

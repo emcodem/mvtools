@@ -14,21 +14,15 @@
 
 #include "mvcuda_internal.h"
 #include "mvcuda_vec4.cuh"
+#include "mvcuda_temporal_slang.h"
 
 #include <cstdint>
 
 namespace
 {
-  const int MAX_NEIGH = 32;         // 2 * MAX_RADIUS of the CPU filter (MAX_RADIUS = 7) fits easily
-  const int MAX_FRAMES = 2 * 7 + 1;
-
-  struct TsParams
-  {
-    const void *planes[MAX_FRAMES * 3]; // [frame * 3 + plane], the centre is frame radius
-    void *dst[3];
-    size_t pitch[3];                    // in samples (all frames of the window have the same geometry)
-    int width[3], height[3], plane_ids[3], slot_of_plane[3];
-  };
+  using mvc_tm::MAX_NEIGH;
+  using mvc_tm::MAX_FRAMES;
+  using mvc_tm::TsParams;
 
   struct TsScratch
   {
@@ -278,8 +272,11 @@ extern "C" int mvcuda_temporal_soften(const unsigned long long *tokens, int radi
   const dim3 grid_a((cf.w[0] + 127) / 128, cf.h[0], f.planes); // luma is the largest plane
   const bool b8 = f.bytes_per_sample == 1;
   const int bits = f.bits_per_sample;
+  const int np = f.planes;
   mvc::pipe_submit([=](cudaStream_t st) { // issued by the pipeline submitter (mvcuda_internal.h)
-
+    if (mvc_slang_tm::on())
+      return mvc_slang_tm::soften(prm, np, b8 ? 1 : 2, n_neigh, n_slots, do_sad, grid_sad, grid_a, scenechange, sad_shift,
+        thr_y, thr_c, bits, scr, st);
     if (do_sad)
     {
       if (b8)
@@ -446,7 +443,11 @@ extern "C" int mvcuda_temporal_binomial(const unsigned long long tokens[5], int 
   const int bits = f.bits_per_sample;
   // k_sad works on a TsScratch: TbScratch begins with the same SAD array
   TsScratch *scr_sad = (TsScratch *)scr;
+  const int np = f.planes;
   mvc::pipe_submit([=](cudaStream_t st) { // issued by the pipeline submitter (mvcuda_internal.h)
+    if (mvc_slang_tm::on())
+      return mvc_slang_tm::binomial(prm, np, b8 ? 1 : 2, n_slots, do_sad, grid_sad, grid_a, scenechange, sad_shift,
+        luma_thresh, chroma_thresh, bits, w1, inv1, w2, inv2, tail_y, merge_chroma, tail_c, scr, st);
     if (do_sad)
     {
       if (b8)
