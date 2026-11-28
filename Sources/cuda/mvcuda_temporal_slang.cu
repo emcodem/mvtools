@@ -44,10 +44,14 @@ namespace mvc_slang_tm
     const char *const FN[MAX_FRAMES] = { "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
       "f13", "f14" };
 
+    // the frames of the window as the buffer table f (Slang BufTab<T, 15>); frames past the window repeat frame 0
     void put_frames(mvg::Args &a, const TsParams &prm, int n_frames)
     {
-      for (int k = 0; k < MAX_FRAMES; k++) // frames past the window (never read) repeat frame 0
-        a.ro(FN[k], (const uint8_t *)prm.planes[(k < n_frames ? k : 0) * 3]);
+      static_assert(MAX_FRAMES == 15, "table size of the Slang entry points (TS_NF)");
+      const uint8_t *fr[MAX_FRAMES];
+      for (int k = 0; k < n_frames; k++)
+        fr[k] = (const uint8_t *)prm.planes[k * 3];
+      a.tab<MAX_FRAMES>("f", fr, n_frames);
     }
 
 #define TS_K(kind, NN) (bps == 1 ? MVG_KERNEL(k_ts_##kind##_u8_n##NN) : MVG_KERNEL(k_ts_##kind##_u16_n##NN))

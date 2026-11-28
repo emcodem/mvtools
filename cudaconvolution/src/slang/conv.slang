@@ -61,12 +61,12 @@ extension uint16_t : ICcPix
     static uint16_t store(int v, Params p) { return uint16_t(v); }
 }
 
-// the main kernel's taps of a group, copied once from the table (the loops read them from group-shared memory)
+// the main kernel's taps of a group, copied once from the table (the loops read them from group-shared memory); all
+// MAX_TAPS entries (block 128 = MAX_TAPS, unused taps are 0 in the table), so the load does not wait for the tap count
 groupshared float cc_taps[MAX_TAPS];
-void load_taps(int tid, StructuredBuffer<int> ti, StructuredBuffer<float> tw, int krec, int kw)
+void load_taps(int tid, StructuredBuffer<float> tw, int kw)
 {
-    if (tid < ti[krec + 1])
-        cc_taps[tid] = tw[kw + tid];
+    cc_taps[tid] = tw[kw + tid];
     GroupMemoryBarrierWithGroupSync();
 }
 
@@ -75,7 +75,7 @@ void h_pass<T : ICcPix>(int tid, int x, int r, StructuredBuffer<T> src, int src_
     RWStructuredBuffer<float> inter, int dw, int factor, StructuredBuffer<int> ti, StructuredBuffer<float> tw, int krec,
     int kw, Params p)
 {
-    load_taps(tid, ti, tw, krec, kw);
+    load_taps(tid, tw, kw);
     if (x >= dw || r >= sh)
         return;
     const int row = src_off + r * sw;
@@ -115,28 +115,28 @@ void h_pass<T : ICcPix>(int tid, int x, int r, StructuredBuffer<T> src, int src_
     inter[r * dw + x] = min(max(acc, p.ilo), p.ihi);
 }
 
-// one thread per output sample of rows row_first + j * row_step (block 128 >= MAX_TAPS)
+// one thread per output sample of rows row_first + j * row_step; the taps are read from the table directly (the same
+// address in all lanes: one cached load per wave), no group-shared copy or barrier
 void v_pass<T : ICcPix>(int tid, int x, int j, StructuredBuffer<float> inter, int dw, int sh, RWStructuredBuffer<T> dst,
     int dst_off, int row_first, int row_step, int nrows, int factor_v, StructuredBuffer<int> ti,
     StructuredBuffer<float> tw, int krec, int kw, Params p)
 {
-    load_taps(tid, ti, tw, krec, kw);
     if (x >= dw || j >= nrows)
         return;
+    const int first = ti[krec], n = ti[krec + 1];
     const int y = row_first + j * row_step;
-    const int base = y * factor_v + ti[krec];
-    const int n = ti[krec + 1];
+    const int base = y * factor_v + first;
     float acc = 0.0f;
     if (base >= 0 && base + n <= sh)
     {
         // all taps inside the plane (the whole group takes this branch or not)
         for (int t = 0; t < n; ++t)
-            acc = fma_rn(cc_taps[t], inter[(base + t) * dw + x], acc);
+            acc = fma_rn(tw[kw + t], inter[(base + t) * dw + x], acc);
     }
     else
     {
         for (int t = 0; t < n; ++t)
-            acc = fma_rn(cc_taps[t], inter[border_index(base + t, sh, p.mirror) * dw + x], acc);
+            acc = fma_rn(tw[kw + t], inter[border_index(base + t, sh, p.mirror) * dw + x], acc);
     }
     // o + 0.5 is exact in float32 for |o| < 2^22, so this equals the CPU output rule
     const float r = acc + 0.5f;

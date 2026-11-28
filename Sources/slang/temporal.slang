@@ -2,8 +2,8 @@
 // arithmetic, decisions and launch shapes as the CUDA kernels of Sources/cuda/mvcuda_temporal.cu (bit for bit with the
 // CPU filter, see there for the CPU order of work).
 //
-// The frames of the window (f0 .. f14, frame k = n - radius + k) have one format: one buffer each (first plane start)
-// plus the plane offsets. Entry points are specialised by the neighbour count NN = 2 * radius (2 .. 14), so the frame
+// The frames of the window (frame k = n - radius + k, k <= 14) have one format: one buffer each (first plane start),
+// passed as one buffer table (f, BufTab), plus the plane offsets. Entry points are specialised by the neighbour count NN = 2 * radius (2 .. 14), so the frame
 // of each neighbour is known at compile time in the per-sample loop. The scratch (shared by all calls, left zeroed by
 // the decide kernels) is a uint buffer with the layout of the hand kernels' scratch: 64-bit SADs as (low, high) word
 // pairs at 2 * (slot * 32 + j), then mask[3] at 192, count[3] at 195 (binomial: mask1[3] at 198, count1[3] at 201).
@@ -17,6 +17,7 @@ static const int TS_MASK = 192;
 static const int TS_COUNT = 195;
 static const int TB_MASK1 = 198;
 static const int TB_COUNT1 = 201;
+static const int TS_NF = 15; // frames of the largest window (radius 7)
 
 // per-plane geometry (indexed by plane) and the slots of the processed planes; 144 bytes (PARAM_ARRAY_MIN)
 struct TsArgs
@@ -42,26 +43,18 @@ void add64(RWStructuredBuffer<uint> scr, int i, uint v)
 static const int TS_SAD_NT = 256;
 groupshared int ts_red[TS_SAD_NT];
 
-void ts_sad<T : IPix, let NN : int>(int tid, int y, int j, int slot, StructuredBuffer<T> f0, StructuredBuffer<T> f1,
-    StructuredBuffer<T> f2, StructuredBuffer<T> f3, StructuredBuffer<T> f4, StructuredBuffer<T> f5,
-    StructuredBuffer<T> f6, StructuredBuffer<T> f7, StructuredBuffer<T> f8, StructuredBuffer<T> f9,
-    StructuredBuffer<T> f10, StructuredBuffer<T> f11, StructuredBuffer<T> f12, StructuredBuffer<T> f13,
-    StructuredBuffer<T> f14, RWStructuredBuffer<uint> scr, TsArgs a)
+void ts_sad<T : IPix, let NN : int>(int tid, int y, int j, int slot, BufTab<T, TS_NF> f,
+    RWStructuredBuffer<uint> scr, TsArgs a)
 {
     const int p = a.plane_ids[slot];
     if (y >= a.height[p])
         return; // the whole group
     const int radius = NN / 2;
     const int k = j < radius ? j : j + 1;
-    const StructuredBuffer<T> c = radius == 1 ? f1 : (radius == 2 ? f2 : (radius == 3 ? f3 : (radius == 4 ? f4
-        : (radius == 5 ? f5 : (radius == 6 ? f6 : f7)))));
-    const StructuredBuffer<T> o = k == 0 ? f0 : (k == 1 ? f1 : (k == 2 ? f2 : (k == 3 ? f3 : (k == 4 ? f4 : (k == 5 ? f5
-        : (k == 6 ? f6 : (k == 7 ? f7 : (k == 8 ? f8 : (k == 9 ? f9 : (k == 10 ? f10 : (k == 11 ? f11 : (k == 12 ? f12
-        : (k == 13 ? f13 : f14)))))))))))));
     const int base = a.off[p] + y * a.pitch[p], w = a.width[p];
     int s = 0;
     for (int x = tid; x < w; x += TS_SAD_NT)
-        s += abs(T.get(c[base + x]) - T.get(o[base + x]));
+        s += abs(T.get(f.ld(radius, base + x)) - T.get(f.ld(k, base + x)));
     ts_red[tid] = s;
     GroupMemoryBarrierWithGroupSync();
     [ForceUnroll]
@@ -198,21 +191,15 @@ int ts_add(int sum, int cur, int v, bool max_thr, int thr)
 
 // accumulate_line for one plane (group z; luma and chroma have their own threshold), or a copy of the centre when the
 // plane is not processed / the filter stopped; block 128
-void ts_accumulate<T : IPix, let NN : int>(int x, int y, int p, StructuredBuffer<T> f0, StructuredBuffer<T> f1,
-    StructuredBuffer<T> f2, StructuredBuffer<T> f3, StructuredBuffer<T> f4, StructuredBuffer<T> f5,
-    StructuredBuffer<T> f6, StructuredBuffer<T> f7, StructuredBuffer<T> f8, StructuredBuffer<T> f9,
-    StructuredBuffer<T> f10, StructuredBuffer<T> f11, StructuredBuffer<T> f12, StructuredBuffer<T> f13,
-    StructuredBuffer<T> f14, RWStructuredBuffer<T> dst, RWStructuredBuffer<uint> scr, TsArgs a, int thr_y, int thr_c,
-    int bits)
+void ts_accumulate<T : IPix, let NN : int>(int x, int y, int p, BufTab<T, TS_NF> f, RWStructuredBuffer<T> dst,
+    RWStructuredBuffer<uint> scr, TsArgs a, int thr_y, int thr_c, int bits)
 {
     const int threshold = p == 0 ? thr_y : thr_c;
     if (x >= a.width[p] || y >= a.height[p])
         return;
     const int radius = NN / 2;
     const int at = a.off[p] + y * a.pitch[p] + x;
-    const StructuredBuffer<T> c = radius == 1 ? f1 : (radius == 2 ? f2 : (radius == 3 ? f3 : (radius == 4 ? f4
-        : (radius == 5 ? f5 : (radius == 6 ? f6 : f7)))));
-    const int cur = T.get(c[at]);
+    const int cur = T.get(f.ld(radius, at));
     const int slot = a.slot_of_plane[p];
     int out = cur;
     if (slot >= 0 && int(scr[TS_COUNT + slot]) >= 0)
@@ -228,10 +215,7 @@ void ts_accumulate<T : IPix, let NN : int>(int x, int y, int p, StructuredBuffer
             if ((m & (1 << j)) != 0)
             {
                 const int k = j < radius ? j : j + 1;
-                const StructuredBuffer<T> o = k == 0 ? f0 : (k == 1 ? f1 : (k == 2 ? f2 : (k == 3 ? f3 : (k == 4 ? f4
-                    : (k == 5 ? f5 : (k == 6 ? f6 : (k == 7 ? f7 : (k == 8 ? f8 : (k == 9 ? f9 : (k == 10 ? f10
-                    : (k == 11 ? f11 : (k == 12 ? f12 : (k == 13 ? f13 : f14)))))))))))));
-                sum = ts_add(sum, cur, T.get(o[at]), max_thr, thr);
+                sum = ts_add(sum, cur, T.get(f.ld(k, at)), max_thr, thr);
             }
         }
         out = ts_div<T>(sum, d, bits);
@@ -239,27 +223,19 @@ void ts_accumulate<T : IPix, let NN : int>(int x, int y, int p, StructuredBuffer
     dst[at] = T.make(out);
 }
 
-#define TS_FRAMES(T) uniform StructuredBuffer<T> f0, uniform StructuredBuffer<T> f1, uniform StructuredBuffer<T> f2, \
-    uniform StructuredBuffer<T> f3, uniform StructuredBuffer<T> f4, uniform StructuredBuffer<T> f5, \
-    uniform StructuredBuffer<T> f6, uniform StructuredBuffer<T> f7, uniform StructuredBuffer<T> f8, \
-    uniform StructuredBuffer<T> f9, uniform StructuredBuffer<T> f10, uniform StructuredBuffer<T> f11, \
-    uniform StructuredBuffer<T> f12, uniform StructuredBuffer<T> f13, uniform StructuredBuffer<T> f14
-#define TS_FARGS f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14
-
 #define TS_ENTRIES(SUF, T, NN) \
 [shader("compute")] [numthreads(TS_SAD_NT, 1, 1)] \
-void k_ts_sad_##SUF##_n##NN(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, TS_FRAMES(T), \
+void k_ts_sad_##SUF##_n##NN(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform BufTab<T, TS_NF> f, \
     uniform RWStructuredBuffer<uint> scr, uniform TsArgs a) \
 { \
-    ts_sad<T, NN>(int(tid.x), int(gid.x), int(gid.y), int(gid.z), TS_FARGS, scr, a); \
+    ts_sad<T, NN>(int(tid.x), int(gid.x), int(gid.y), int(gid.z), f, scr, a); \
 } \
 [shader("compute")] [numthreads(128, 1, 1)] \
-void k_ts_acc_##SUF##_n##NN(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, TS_FRAMES(T), \
+void k_ts_acc_##SUF##_n##NN(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform BufTab<T, TS_NF> f, \
     uniform RWStructuredBuffer<T> dst, uniform RWStructuredBuffer<uint> scr, uniform TsArgs a, uniform int thr_y, \
     uniform int thr_c, uniform int bits) \
 { \
-    ts_accumulate<T, NN>(int(gid.x) * 128 + int(tid.x), int(gid.y), int(gid.z), TS_FARGS, dst, scr, a, thr_y, thr_c, \
-        bits); \
+    ts_accumulate<T, NN>(int(gid.x) * 128 + int(tid.x), int(gid.y), int(gid.z), f, dst, scr, a, thr_y, thr_c, bits); \
 }
 
 TS_ENTRIES(u8, uint8_t, 2)

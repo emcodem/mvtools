@@ -271,6 +271,20 @@ public uint wave_min(uint v)
     return v;
 }
 
+// barrier of the wave only: orders group-shared memory between the lanes of one wave (CUDA __syncwarp, a subgroup
+// barrier on SPIR-V, simdgroup_barrier on Metal). For data that only one wave writes and reads (a window per wave),
+// so the waves of a group can run independently, also through loops with different trip counts per wave.
+public void wave_sync()
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__syncwarp()";
+    default:
+        GroupMemoryBarrierWithWaveSync();
+    }
+}
+
 // ---- integer SIMD ----------------------------------------------------------------------------------------------------
 // sum of |a.byte[k] - b.byte[k]| over the 4 bytes (CUDA __vsadu4)
 public uint sad_u8x4(uint a, uint b)
@@ -365,3 +379,52 @@ public float exp_exact(float x)
         return exp(x);
     }
 }
+
+// ---- buffer tables (appended) --------------------------------------------------------------------------------------
+// BufTab<T, N>: N buffers of element type T as ONE kernel parameter, indexed at run time (reference frames, sub-pel
+// planes). Use it instead of many single buffer parameters or buffer arrays (`StructuredBuffer<T> s[N]` is copied to
+// local memory on CUDA, and Metal binds at most 31 buffers per kernel). The host passes it with mvg::Args::tab.
+//   uniform BufTab<uint8_t, 16> refs          (entry-point parameter)
+//   refs.ld(k, i)                            element i of buffer k (k < N; i counted from the buffer start)
+//   RWBufTab<T, N>: the same with refs.st(k, i, v) (written buffers; the host side is the same Args::tab)
+// Same rules as single buffers: each entry starts at its allocation or at a 256-byte aligned offset.
+// Layout per target (the host side, mvg::Args::tab, writes the matching one):
+//   CUDA (default): struct { int n; T *p[N]; pad }, the N device pointers inside the kernel parameters, so a constant
+//     k is a parameter read and a run-time k an indexed constant-bank read: no extra memory access. The padding makes
+//     the struct larger than 128 bytes: nvcc copies smaller parameter structs to local memory when they are indexed at
+//     run time.
+//   MVG_TAB_INDIRECT (defined by the SPIR-V / Metal builds): struct { int n; T **p; }, one device address of a table
+//     of N device addresses that the backend writes per dispatch: Vulkan buffer device addresses (8 bytes in the push
+//     constants instead of 8 * N), Metal an argument buffer of GPU addresses (one buffer binding for all N).
+// n: entries the host filled (the others repeat entry 0).
+#if defined(MVG_TAB_INDIRECT)
+public struct BufTab<T, let N : int>
+{
+    public int n;
+    public T **p;
+    public T ld(int k, int i) { return p[k][i]; }
+};
+public struct RWBufTab<T, let N : int>
+{
+    public int n;
+    public T **p;
+    public T ld(int k, int i) { return p[k][i]; }
+    public void st(int k, int i, T v) { p[k][i] = v; }
+};
+#else
+public struct BufTab<T, let N : int>
+{
+    public int n;
+    public StructuredBuffer<T> p[N]; // a device pointer each; loads through the read-only data path (__ldg)
+    uint2 pad_[N < 16 ? 16 - N : 1];
+    public T ld(int k, int i) { return p[k][i]; }
+};
+public struct RWBufTab<T, let N : int>
+{
+    public int n;
+    public RWStructuredBuffer<T> p[N];
+    uint2 pad_[N < 16 ? 16 - N : 1];
+    public T ld(int k, int i) { return p[k][i]; }
+    public void st(int k, int i, T v) { p[k][i] = v; }
+};
+#endif
