@@ -29,6 +29,21 @@ struct RecalcArgs
     int has_chroma;
 };
 
+// the sub-pel planes of the reference, refs.p[p * MAX_SUB + sub]: a buffer table (mvc_common BufTab; the host passes
+// it with mvg::Args::tab). The checker keeps the entries as buffers and hands one to block_sad, which the CUDA layout
+// of BufTab allows; the indirect layout of the SPIR-V / Metal builds holds addresses only, so those builds keep the
+// descriptor-array form until block_sad reads through BufTab.ld(k, i). (Reading through ld on a copy of the table
+// held in the checker made the CUDA compiler copy the whole table at every load: 104 -> 176 registers.)
+#if defined(MVG_TAB_INDIRECT)
+struct RefPlanes<T>
+{
+    int n;
+    StructuredBuffer<T> p[3 * MAX_SUB];
+};
+#else
+typealias RefPlanes<T> = BufTab<T, 3 * MAX_SUB>;
+#endif
+
 // sum of absolute differences of a w x h block of src (top-left x0, y0) against the reference block at the sample
 // position (rx, ry) of sub-pel plane rp, both with row stride ew; the lanes of the wave share the samples, every lane
 // gets the sum
@@ -130,7 +145,7 @@ struct RecalcChecker<T : IInteger> : ISearchChecker
 }
 
 void recalc_body<T : IInteger>(int idx, int lane, RecalcArgs a, StructuredBuffer<T> src0, StructuredBuffer<T> src1,
-    StructuredBuffer<T> src2, StructuredBuffer<T> refs[3 * MAX_SUB], StructuredBuffer<int> old_vec,
+    StructuredBuffer<T> src2, RefPlanes<T> refs, StructuredBuffer<int> old_vec,
     RWStructuredBuffer<int> outv)
 {
     if (idx >= a.n_blk_x * a.n_blk_y)
@@ -143,7 +158,9 @@ void recalc_body<T : IInteger>(int idx, int lane, RecalcArgs a, StructuredBuffer
     ck.src[0] = src0;
     ck.src[1] = src1;
     ck.src[2] = src2;
-    ck.refs = refs;
+    [ForceUnroll]
+    for (int i = 0; i < 3 * MAX_SUB; i++)
+        ck.refs[i] = refs.p[i];
 
     const int step_x = a.blk_x - a.ov_x, step_y = a.blk_y - a.ov_y;
     ck.x0[0] = a.hpad0 + blkx * step_x;
@@ -239,7 +256,7 @@ void recalc_body<T : IInteger>(int idx, int lane, RecalcArgs a, StructuredBuffer
 [numthreads(128, 1, 1)]
 void k_recalc_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RecalcArgs a,
     uniform StructuredBuffer<uint8_t> src0, uniform StructuredBuffer<uint8_t> src1, uniform StructuredBuffer<uint8_t> src2,
-    uniform StructuredBuffer<uint8_t> refs[3 * MAX_SUB], uniform StructuredBuffer<int> old_vec,
+    uniform RefPlanes<uint8_t> refs, uniform StructuredBuffer<int> old_vec,
     uniform RWStructuredBuffer<int> outv)
 {
     recalc_body<uint8_t>(int(gid.x) * 4 + int(gtid.x >> 5), int(gtid.x & 31), a, src0, src1, src2, refs, old_vec, outv);
@@ -249,7 +266,7 @@ void k_recalc_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
 [numthreads(128, 1, 1)]
 void k_recalc_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RecalcArgs a,
     uniform StructuredBuffer<uint16_t> src0, uniform StructuredBuffer<uint16_t> src1,
-    uniform StructuredBuffer<uint16_t> src2, uniform StructuredBuffer<uint16_t> refs[3 * MAX_SUB],
+    uniform StructuredBuffer<uint16_t> src2, uniform RefPlanes<uint16_t> refs,
     uniform StructuredBuffer<int> old_vec, uniform RWStructuredBuffer<int> outv)
 {
     recalc_body<uint16_t>(int(gid.x) * 4 + int(gtid.x >> 5), int(gtid.x & 31), a, src0, src1, src2, refs, old_vec, outv);

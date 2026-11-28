@@ -15,20 +15,19 @@ namespace mvc_slang_search
     return on;
   }
 
-  // the entry point's buffer array parameter (refs): one kernel parameter holding the 48 buffers in order
-  template <class P> struct RefTable { const P *p[48]; };
-
   template <class P>
   static void recalc_t(const mvg::Kernel &k, int groups, cudaStream_t st, const RecalcArgs &ra, const void *const src[3],
     const void *const refs[48], const int *old_vec, int *out)
   {
     static_assert(sizeof(RecalcArgs) == 38 * sizeof(int), "RecalcArgs must match the Slang struct");
-    RefTable<P> t;
+    // refs: the 48 sub-pel planes as one buffer table (Slang RefPlanes<T>)
+    mvg::BufTab<P, 48> t = {};
+    t.n = 48;
     for (int i = 0; i < 48; i++)
       t.p[i] = (const P *)refs[i];
     mvg::Args a;
     a.val("a", ra).ro("src0", (const P *)src[0]).ro("src1", (const P *)src[1]).ro("src2", (const P *)src[2])
-      .val("refs", t).ro("old_vec", old_vec).rw("outv", out);
+      .tab("refs", t).ro("old_vec", old_vec).rw("outv", out);
     mvg::dispatch(k, dim3(groups), dim3(128), st, a);
   }
 

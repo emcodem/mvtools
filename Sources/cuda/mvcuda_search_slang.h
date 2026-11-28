@@ -63,8 +63,9 @@ namespace mvc_slang_search
   // geometries other than luma-only 16x16). src: the source planes Y, U, V; refs[16 * plane + sub]: the sub-pel planes.
   // gen: k_sgen_e<ev>_*, the same with the general plans (PlaneOfBlocks::Refine, k_search without trymany), ev 0 .. 5
   // (the packed 32x32 geometries with chroma of ev 0 run as instances 7 / 8, blocks of more than 512 source words as
-  // the large-buffer instance 0)
-  void search_fix_any(int bytes, int ev, bool gen, cudaStream_t st, const FixArgs &a, const void *const src[3],
+  // the large-buffer instance 0); gen 2: k_stm_e<ev>_*, the general plans with trymany (the 7 Refines one per wave,
+  // k_search<true> with tm_par; not the exhaustive radii > 3)
+  void search_fix_any(int bytes, int ev, int gen, cudaStream_t st, const FixArgs &a, const void *const src[3],
     const void *const refs[48], int *pay, int *glob, int *freq);
 
   // k_wfix16_u8 / k_wfix16_u16: the wavefront search of the coarse levels lo .. nl - 1 in one launch (grid: the rows of

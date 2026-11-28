@@ -111,13 +111,18 @@ namespace mvc_slang_flow
   };
   struct MatArg { UpGeoArg geo; int real_w, real_h, lp, pitch; };
 
-  template <class T> static void add_subs(mvg::Args &a, const void *const *s, int n, char side)
+  // the sub-planes of one side: one buffer parameter at pel 1, else one buffer table (4 or 16 entries)
+  template <class T> static void add_subs(mvg::Args &a, const void *const *s, int pel, const char *one, const char *tab)
   {
-    static const char *const names[2][16] = {
-      { "l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10", "l11", "l12", "l13", "l14", "l15" },
-      { "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" } };
-    for (int i = 0; i < n; i++)
-      a.ro(names[side == 'r'][i], (const T *)s[i]);
+    const T *p[16];
+    for (int i = 0; i < pel * pel; i++)
+      p[i] = (const T *)s[i];
+    if (pel == 1)
+      a.ro(one, p[0]);
+    else if (pel == 2)
+      a.tab<4>(tab, p, 4);
+    else
+      a.tab<16>(tab, p, 16);
   }
 
   bool flow(dim3 g, dim3 b, cudaStream_t st, int esize, const FlowLaunch &l)
@@ -143,18 +148,17 @@ namespace mvc_slang_flow
     }
     for (int m = 0; m < 2; m++)
       fa.smask[m] = eoff(l.tmp, l.smask[m]);
-    const int nsub = l.pel * l.pel;
     mvg::Args a;
     a.val("a", fa);
     if (esize == 2)
     {
-      add_subs<uint16_t>(a, l.left, nsub, 'l');
-      add_subs<uint16_t>(a, l.right, nsub, 'r');
+      add_subs<uint16_t>(a, l.left, l.pel, "l0", "L");
+      add_subs<uint16_t>(a, l.right, l.pel, "r0", "R");
     }
     else
     {
-      add_subs<uint8_t>(a, l.left, nsub, 'l');
-      add_subs<uint8_t>(a, l.right, nsub, 'r');
+      add_subs<uint8_t>(a, l.left, l.pel, "l0", "L");
+      add_subs<uint8_t>(a, l.right, l.pel, "r0", "R");
     }
     a.ro("sm", (const int16_t *)l.tmp).ro("mk", (const uint8_t *)l.tmp);
     if (esize == 2)

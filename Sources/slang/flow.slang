@@ -229,28 +229,11 @@ struct Subs1<T : __BuiltinIntegerType> : ISubs
     StructuredBuffer<T> b0;
     int at(int idx, int off) { return __intCast<int>(b0[uint(off)]); }
 }
-struct Subs4<T : __BuiltinIntegerType> : ISubs
+// 4 or 16 sub-planes: one buffer table per side (the sub-plane index is a run-time value), used as ISubs directly (a
+// wrapper struct holding a copy of the table made the CUDA compiler copy the parameter to local memory)
+extension<T : __BuiltinIntegerType, let N : int> BufTab<T, N> : ISubs
 {
-    StructuredBuffer<T> b0, b1, b2, b3;
-    int at(int idx, int off)
-    {
-        const StructuredBuffer<T> b = idx < 2 ? (idx == 0 ? b0 : b1) : (idx == 2 ? b2 : b3);
-        return __intCast<int>(b[uint(off)]);
-    }
-}
-struct Subs16<T : __BuiltinIntegerType> : ISubs
-{
-    Subs4<T> q0, q1, q2, q3;
-    int at(int idx, int off)
-    {
-        const int r = idx >> 2, i = idx & 3;
-        const StructuredBuffer<T> b0 = r < 2 ? (r == 0 ? q0.b0 : q1.b0) : (r == 2 ? q2.b0 : q3.b0);
-        const StructuredBuffer<T> b1 = r < 2 ? (r == 0 ? q0.b1 : q1.b1) : (r == 2 ? q2.b1 : q3.b1);
-        const StructuredBuffer<T> b2 = r < 2 ? (r == 0 ? q0.b2 : q1.b2) : (r == 2 ? q2.b2 : q3.b2);
-        const StructuredBuffer<T> b3 = r < 2 ? (r == 0 ? q0.b3 : q1.b3) : (r == 2 ? q2.b3 : q3.b3);
-        const StructuredBuffer<T> b = i < 2 ? (i == 0 ? b0 : b1) : (i == 2 ? b2 : b3);
-        return __intCast<int>(b[uint(off)]);
-    }
+    int at(int idx, int off) { return __intCast<int>(ld(idx, off)); }
 }
 
 int median3r(int a, int b, int c)
@@ -322,34 +305,18 @@ void k_fl_flow1_##SFX(uint3 t : SV_DispatchThreadID, uniform FlowArgs a, uniform
 }                                                                                                                     \
 [shader("compute")]                                                                                                   \
 [numthreads(32, 8, 1)]                                                                                                \
-void k_fl_flow2_##SFX(uint3 t : SV_DispatchThreadID, uniform FlowArgs a, uniform StructuredBuffer<T> l0,              \
-    uniform StructuredBuffer<T> l1, uniform StructuredBuffer<T> l2, uniform StructuredBuffer<T> l3,                   \
-    uniform StructuredBuffer<T> r0, uniform StructuredBuffer<T> r1, uniform StructuredBuffer<T> r2,                   \
-    uniform StructuredBuffer<T> r3, uniform StructuredBuffer<int16_t> sm, uniform StructuredBuffer<uint8_t> mk,       \
+void k_fl_flow2_##SFX(uint3 t : SV_DispatchThreadID, uniform FlowArgs a, uniform BufTab<T, 4> L,                      \
+    uniform BufTab<T, 4> R, uniform StructuredBuffer<int16_t> sm, uniform StructuredBuffer<uint8_t> mk,               \
     uniform RWStructuredBuffer<T> dst)                                                                                \
 {                                                                                                                     \
-    Subs4<T> L = { l0, l1, l2, l3 }, R = { r0, r1, r2, r3 };                                                          \
     flow_body(t, a, L, R, sm, mk, dst);                                                                               \
 }                                                                                                                     \
 [shader("compute")]                                                                                                   \
 [numthreads(32, 8, 1)]                                                                                                \
-void k_fl_flow4_##SFX(uint3 t : SV_DispatchThreadID, uniform FlowArgs a,                                              \
-    uniform StructuredBuffer<T> l0, uniform StructuredBuffer<T> l1, uniform StructuredBuffer<T> l2,                   \
-    uniform StructuredBuffer<T> l3, uniform StructuredBuffer<T> l4, uniform StructuredBuffer<T> l5,                   \
-    uniform StructuredBuffer<T> l6, uniform StructuredBuffer<T> l7, uniform StructuredBuffer<T> l8,                   \
-    uniform StructuredBuffer<T> l9, uniform StructuredBuffer<T> l10, uniform StructuredBuffer<T> l11,                 \
-    uniform StructuredBuffer<T> l12, uniform StructuredBuffer<T> l13, uniform StructuredBuffer<T> l14,                \
-    uniform StructuredBuffer<T> l15,                                                                                  \
-    uniform StructuredBuffer<T> r0, uniform StructuredBuffer<T> r1, uniform StructuredBuffer<T> r2,                   \
-    uniform StructuredBuffer<T> r3, uniform StructuredBuffer<T> r4, uniform StructuredBuffer<T> r5,                   \
-    uniform StructuredBuffer<T> r6, uniform StructuredBuffer<T> r7, uniform StructuredBuffer<T> r8,                   \
-    uniform StructuredBuffer<T> r9, uniform StructuredBuffer<T> r10, uniform StructuredBuffer<T> r11,                 \
-    uniform StructuredBuffer<T> r12, uniform StructuredBuffer<T> r13, uniform StructuredBuffer<T> r14,                \
-    uniform StructuredBuffer<T> r15,                                                                                  \
-    uniform StructuredBuffer<int16_t> sm, uniform StructuredBuffer<uint8_t> mk, uniform RWStructuredBuffer<T> dst)    \
+void k_fl_flow4_##SFX(uint3 t : SV_DispatchThreadID, uniform FlowArgs a, uniform BufTab<T, 16> L,                     \
+    uniform BufTab<T, 16> R, uniform StructuredBuffer<int16_t> sm, uniform StructuredBuffer<uint8_t> mk,              \
+    uniform RWStructuredBuffer<T> dst)                                                                                \
 {                                                                                                                     \
-    Subs16<T> L = { { l0, l1, l2, l3 }, { l4, l5, l6, l7 }, { l8, l9, l10, l11 }, { l12, l13, l14, l15 } };           \
-    Subs16<T> R = { { r0, r1, r2, r3 }, { r4, r5, r6, r7 }, { r8, r9, r10, r11 }, { r12, r13, r14, r15 } };           \
     flow_body(t, a, L, R, sm, mk, dst);                                                                               \
 }
 
