@@ -1302,36 +1302,19 @@ void KN(k_solve)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform S
 // than the default 7): the five weighted terms of the tile and its box apron are computed into group-shared memory,
 // box-summed there (sliding sums along rows, then along columns) and solved, so the 5 term planes never travel through
 // device memory. Same zero padding outside the picture as the box sums. Block 32 x 8. Group-shared capacity: one entry
-// point per radius class (k_refine_fused_r4 / _r8 / _r12: radius up to 4 / 8 / 12, 5 (16 + 2 r)(32 + 2 r) floats);
-// larger radii take the plane-wise path.
+// point per box radius R (k_refine_fused_r<R>, R = 0 .. 12 except the strip kernel's 7) with its exact capacity
+// 5 (16 + 2 R)(32 + 2 R) floats (the hand kernel's dynamic size, so the same tiles fit per SM) and R as a compile-time
+// constant; larger radii take the plane-wise path.
 static const int RF_T = 16;
-groupshared float rf_sm4[5 * (RF_T + 8) * (2 * RF_T + 8)];
-groupshared float rf_sm8[5 * (RF_T + 16) * (2 * RF_T + 16)];
-groupshared float rf_sm12[5 * (RF_T + 24) * (2 * RF_T + 24)];
 interface IRfSh
 {
     static float ld(int i);
     static void st(int i, float v);
 }
-struct RfSh4 : IRfSh
-{
-    static float ld(int i) { return rf_sm4[i]; }
-    static void st(int i, float v) { rf_sm4[i] = v; }
-}
-struct RfSh8 : IRfSh
-{
-    static float ld(int i) { return rf_sm8[i]; }
-    static void st(int i, float v) { rf_sm8[i] = v; }
-}
-struct RfSh12 : IRfSh
-{
-    static float ld(int i) { return rf_sm12[i]; }
-    static void st(int i, float v) { rf_sm12[i] = v; }
-}
 
-void refine_fused_body<S : IRfSh>(uint3 gt, uint3 gid, StructuredBuffer<float> cur, StructuredBuffer<float> vecs,
-    StructuredBuffer<float> d, StructuredBuffer<float> err, int w, int h, int neg, float eps, float wscale, int r,
-    RWStructuredBuffer<float> outp)
+void refine_fused_body<S : IRfSh, let r : int>(uint3 gt, uint3 gid, StructuredBuffer<float> cur,
+    StructuredBuffer<float> vecs, StructuredBuffer<float> d, StructuredBuffer<float> err, int w, int h, int neg, float eps,
+    float wscale, RWStructuredBuffer<float> outp)
 {
     const int HH = RF_T + 2 * r, HW = RF_T + 2 * r, c = int(gid.z);
     const int nt = 256;
@@ -1433,17 +1416,32 @@ void refine_fused_body<S : IRfSh>(uint3 gt, uint3 gid, StructuredBuffer<float> c
 }
 
 #define RF_ENTRY(R)                                                                                                    \
+groupshared float rf_sm##R[5 * (RF_T + 2 * R) * (2 * RF_T + 2 * R)];                                                  \
+struct RfSh##R : IRfSh                                                                                                \
+{                                                                                                                     \
+    static float ld(int i) { return rf_sm##R[i]; }                                                                    \
+    static void st(int i, float v) { rf_sm##R[i] = v; }                                                               \
+};                                                                                                                    \
 [shader("compute")]                                                                                                   \
 [numthreads(32, 8, 1)]                                                                                                \
 void KN(k_refine_fused_r##R)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> cur, \
     uniform StructuredBuffer<float> vecs, uniform StructuredBuffer<float> d, uniform StructuredBuffer<float> err,     \
-    uniform int w, uniform int h, uniform int neg, uniform float eps, uniform float wscale, uniform int r,            \
+    uniform int w, uniform int h, uniform int neg, uniform float eps, uniform float wscale,                           \
     uniform RWStructuredBuffer<float> outp)                                                                           \
 {                                                                                                                     \
-    refine_fused_body<RfSh##R>(gt, gid, cur, vecs, d, err, w, h, neg, eps, wscale, r, outp);                          \
+    refine_fused_body<RfSh##R, R>(gt, gid, cur, vecs, d, err, w, h, neg, eps, wscale, outp);                          \
 }
+RF_ENTRY(0)
+RF_ENTRY(1)
+RF_ENTRY(2)
+RF_ENTRY(3)
 RF_ENTRY(4)
+RF_ENTRY(5)
+RF_ENTRY(6)
 RF_ENTRY(8)
+RF_ENTRY(9)
+RF_ENTRY(10)
+RF_ENTRY(11)
 RF_ENTRY(12)
 #endif
 

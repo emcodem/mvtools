@@ -288,11 +288,14 @@ void solve(dim3 g, dim3 b, cudaStream_t st, const float *Bs, int w, int h, float
 bool refine_fused(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d, const float *err,
   int w, int h, int neg, float eps, float wscale, int r, float *out)
 {
-  const int R = r <= 4 ? 4 : r <= 8 ? 8 : r <= 12 ? 12 : 0;
-  if (!R)
+  // one entry per radius (7: the strip kernel)
+  static const mvg::Kernel ks[13] = { SPLK(k_refine_fused_r0), SPLK(k_refine_fused_r1), SPLK(k_refine_fused_r2),
+    SPLK(k_refine_fused_r3), SPLK(k_refine_fused_r4), SPLK(k_refine_fused_r5), SPLK(k_refine_fused_r6),
+    SPLK(k_refine_fused_r6), SPLK(k_refine_fused_r8), SPLK(k_refine_fused_r9), SPLK(k_refine_fused_r10),
+    SPLK(k_refine_fused_r11), SPLK(k_refine_fused_r12) };
+  if (r < 0 || r > 12 || r == 7)
     return false;
-  static const mvg::Kernel ks[3] = { SPLK(k_refine_fused_r4), SPLK(k_refine_fused_r8), SPLK(k_refine_fused_r12) };
-  const mvg::Kernel &k = ks[R / 4 - 1];
+  const mvg::Kernel &k = ks[r];
   static int per_sm = -1, reserved = 0;
   if (per_sm < 0)
   {
@@ -304,12 +307,12 @@ bool refine_fused(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float
     for (const mvg::Kernel &q : ks)
       cudaFuncSetAttribute(q.fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
   }
-  const size_t need = sizeof(float) * 5 * (16 + 2 * R) * (32 + 2 * R);
+  const size_t need = sizeof(float) * 5 * (16 + 2 * r) * (32 + 2 * r);
   if (2 * (need + (size_t)reserved) > (size_t)per_sm)
     return false;
   mvg::Args a;
   a.ro("cur", cur).ro("vecs", vecs).ro("d", d).ro("err", err).val("w", w).val("h", h).val("neg", neg).val("eps", eps)
-    .val("wscale", wscale).val("r", r).rw("outp", out);
+    .val("wscale", wscale).rw("outp", out);
   return mvg::dispatch(k, g, b, st, a) == cudaSuccess;
 }
 #endif

@@ -1523,7 +1523,7 @@ namespace SPLAT_NS
       return;
     }
 #ifdef MVC_SLANG
-    // the Slang tiles cover radii up to 12 (fixed group-shared capacities); larger radii take the plane-wise path
+    // the Slang tiles cover radii up to 12 (one entry point per radius); larger radii take the plane-wise path
     if (mvc_sl::on())
     {
       if (mvc_sl::refine_fused(dim3((w + 15) / 16, (h + 15) / 16, n), blk, st, cur, vecs, R.d, R.t0, w, h, neg ? 1 : 0,
