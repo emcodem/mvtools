@@ -1,9 +1,10 @@
-// MAnalyse wavefront search with fixed candidate plans (meander=false; one launch for all levels): the Slang form of the
-// hand-written CUDA kernel k_wave<GW, BSY, CHH, false> (no general refine, no trymany, no temporal predictor clips: the
-// host keeps the CUDA kernel for calls that need them). Bit-exact against the CPU's PlaneOfBlocks::search_mv_slice with
-// meander=false and one slice. Same protocol as the CUDA kernel: one group of 4 waves per block row, rows of all
-// levels (coarsest first) handed out by one ticket; a row of a finer level starts when the coarser level is complete
-// and its global vector is written; block x of a row waits until the row above has finished the blocks it reads.
+// MAnalyse wavefront search with fixed candidate plans (meander=false; one launch for all levels): the Slang form of
+// the hand-written CUDA kernel k_wave<GW, BSY, CHH, false> (no general refine, no trymany, no temporal predictor clips:
+// the host keeps the CUDA kernel for calls that need them). Bit-exact against the CPU's
+// PlaneOfBlocks::search_mv_slice with meander=false and one slice. Same protocol as the CUDA kernel: one group of
+// 4 waves per block row, rows of all levels (coarsest first) handed out by one ticket; a row of a finer level starts
+// when the coarser level is complete and its global vector is written; block x of a row waits until the row above
+// has finished the blocks it reads.
 //
 // Per block: the source block into group-shared memory, the predictors (lane 0: interpolated from the coarser level,
 // the row above after its progress counter), phase A (7 or 8 candidates), its fold in CPU order, the fixed batches
@@ -33,7 +34,7 @@ struct WaveLv
     int prog_off;   // pay[prog_off + row]: finished blocks of each row (release / acquire)
     int rowbad_off; // pay[rowbad_off + row]: blocks of each row that took the wide search
     int glob_off;   // pay[glob_off + 0..1]: this level's global vector (doubled, coarse units)
-    int gnext_off;  // pay[gnext_off + 0..1]: the global vector of the next finer level (written by this level's last row)
+    int gnext_off;  // pay[gnext_off + 0..1]: the next finer level's global vector (written by this level's last row)
     int c_vec_off, c_blk_x, c_blk_y; // the coarser level's vectors and size (not the coarsest level)
     int rbase, rpl; // reference planes: table entry rbase + plane * rpl + sub-pel plane
     int sbase;      // source planes: table entry sbase + plane
@@ -69,8 +70,10 @@ static const int WP_GEN = 0;
 static const int WP_RING = 1;
 static const int WP_HEX = 2;
 static const int WP_UMH = 3;
-static const int W_FIX_DX[26] = { -1, 1, 0, 0, -4, -4, -4, -4, -4, 4, 4, 4, 4, 4, 2, 0, -2, -2, 0, 2, -2, -1, 1, 2, 1, -1 };
-static const int W_FIX_DY[26] = { 0, 0, 1, -1, 2, 1, 0, -1, -2, -2, -1, 0, 1, 2, 3, 4, 3, -3, -4, -3, 0, 2, 2, 0, -2, -2 };
+static const int W_FIX_DX[26] = { -1, 1, 0, 0, -4, -4, -4, -4, -4, 4, 4, 4, 4, 4, 2, 0, -2, -2, 0, 2,
+    -2, -1, 1, 2, 1, -1 };
+static const int W_FIX_DY[26] = { 0, 0, 1, -1, 2, 1, 0, -1, -2, -2, -1, 0, 1, 2, 3, 4, 3, -3, -4, -3,
+    0, 2, 2, 0, -2, -2 };
 static const int W_BHX[8] = { -1, -2, -1, 1, 2, 1, -1, -2 };
 static const int W_BHY[8] = { -2, 0, 2, 2, 0, -2, -2, 0 };
 static const int W_BM6[8] = { 5, 0, 1, 2, 3, 4, 5, 0 };
@@ -102,7 +105,7 @@ bool w_ok(int cx, int cy, int dx_min, int dx_max, int dy_min, int dy_max)
     return (cx >= dx_min) & (cy >= dy_min) & (cx < dx_max) & (cy < dy_max);
 }
 
-// ---- group-shared state ----------------------------------------------------------------------------------------------
+// ---- group-shared state ---------------------------------------------------------------------------------------------
 groupshared WaveLv w_a;                      // the current level (copied once per level change)
 groupshared int w_xs[MAX_BATCH], w_ys[MAX_BATCH], w_sl[MAX_BATCH], w_sc[MAX_BATCH]; // candidate list and its SADs
 groupshared int w_ring_dx[48], w_ring_dy[48]; // ring offsets (ExpandingSearch order, radius <= 3)
@@ -235,7 +238,8 @@ Vec w_interp(RWStructuredBuffer<int> pay, int index)
         const int a11 = ax1 * ay1, a12 = ax1 * ay2, a21 = ax2 * ay1, a22 = ax2 * ay2;
         x = (a11 * v1x + a21 * v2x + a12 * v3x + a22 * v4x) / normov;
         y = (a11 * v1y + a21 * v2y + a12 * v3y + a22 * v4y) / normov;
-        const I64 t = i64_add(i64_add(i64_add(i64_mul(a11, v1s), i64_mul(a21, v2s)), i64_mul(a12, v3s)), i64_mul(a22, v4s));
+        const I64 t = i64_add(i64_add(i64_add(i64_mul(a11, v1s), i64_mul(a21, v2s)), i64_mul(a12, v3s)),
+            i64_mul(a22, v4s));
         sad = i64_shr_lo(i64_div(t, normov), 4);
     }
     else
@@ -351,7 +355,7 @@ void w_glob_estimate(RWStructuredBuffer<int> pay, int vec_off, int n_blk, RWStru
     GroupMemoryBarrierWithGroupSync();
 }
 
-// ---- SADs ------------------------------------------------------------------------------------------------------------
+// ---- SADs -----------------------------------------------------------------------------------------------------------
 // the block geometry of the current block (the same in every lane)
 struct WGeo
 {
@@ -413,7 +417,8 @@ void w_put<let FOLD : int>(int c, int sl, int sc, WFold f)
 // one candidate per group, any geometry (run-time row loops unless BSY / CHH are given): luma column col, chroma
 // U columns then V columns (paired when 2 * cw <= GW, else every lane < cw takes both planes)
 [ForceInline]
-void eval_grp<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int>(WRef32<N32> r32, WRef64<N64> r64, WGeo g, int cx, int cy, int col, bool valid, out int sl, out int sc)
+void eval_grp<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int>(WRef32<N32> r32,
+    WRef64<N64> r64, WGeo g, int cx, int cy, int col, bool valid, out int sl, out int sc)
 {
     int sum_l = 0, sum_c = 0;
     if (valid)
@@ -443,7 +448,8 @@ void eval_grp<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 
         }
         if (w_a.cw != 0)
         {
-            const int xpc = g.x1 * w_a.pel + mv_to_chroma(cx, w_a.log_x_uv), ypc = g.y1 * w_a.pel + mv_to_chroma(cy, w_a.log_y_uv);
+            const int xpc = g.x1 * w_a.pel + mv_to_chroma(cx, w_a.log_x_uv);
+            const int ypc = g.y1 * w_a.pel + mv_to_chroma(cy, w_a.log_y_uv);
             const int subc = (xpc & (w_a.pel - 1)) | ((ypc & (w_a.pel - 1)) << w_a.log_pel);
             const int rxc = xpc >> w_a.log_pel, ryc = ypc >> w_a.log_pel;
             const int nl = w_a.bs_x * w_a.bs_y;
@@ -502,11 +508,23 @@ struct WPk<let NL : int, let NC : int>
 };
 
 [ForceInline]
-void pk_ld<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int>(WRef32<N32> r32, WRef64<N64> r64, WGeo g, int cx, int cy, int col, bool valid,
+void pk_ld<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int>(
+    WRef32<N32> r32, WRef64<N64> r64, WGeo g, int cx, int cy, int col, bool valid,
     inout WPk<BSY * PB / 2 + 1, CHH * PB / 2 + 1> e)
 {
     if (!valid)
+    {
+        // defined values (an undefined struct here is carried over from the previous round through local memory)
+        [ForceUnroll]
+        for (int i = 0; i < BSY * PB / 2 + 1; i++)
+            e.l[i] = 0;
+        [ForceUnroll]
+        for (int i = 0; i < CHH * PB / 2 + 1; i++)
+            e.c[i] = 0;
+        e.shl = 0;
+        e.shc = 0;
         return;
+    }
     const int xp = g.x0 * w_a.pel + cx, yp = g.y0 * w_a.pel + cy;
     const int sub = (xp & (w_a.pel - 1)) | ((yp & (w_a.pel - 1)) << w_a.log_pel);
     const int rx = xp >> w_a.log_pel, ry = yp >> w_a.log_pel;
@@ -542,7 +560,8 @@ void pk_ld<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : i
     }
     if (CHH > 0)
     {
-        const int xpc = g.x1 * w_a.pel + mv_to_chroma(cx, w_a.log_x_uv), ypc = g.y1 * w_a.pel + mv_to_chroma(cy, w_a.log_y_uv);
+        const int xpc = g.x1 * w_a.pel + mv_to_chroma(cx, w_a.log_x_uv);
+        const int ypc = g.y1 * w_a.pel + mv_to_chroma(cy, w_a.log_y_uv);
         const int subc = (xpc & (w_a.pel - 1)) | ((ypc & (w_a.pel - 1)) << w_a.log_pel);
         const int rxc = xpc >> w_a.log_pel, ryc = ypc >> w_a.log_pel;
         const int pl = col < GW / 2 ? 1 : 2, cc = col % (GW / 2), cg = cc % (GW / 8), rg = cc / (GW / 8);
@@ -643,10 +662,19 @@ struct WSp<let BSY : int, let CHH : int>
 };
 
 [ForceInline]
-void sp_ld<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int>(WRef32<N32> r32, WRef64<N64> r64, WGeo g, int cx, int cy, int col, bool valid, inout WSp<BSY, CHH> e)
+void sp_ld<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int>(WRef32<N32> r32,
+    WRef64<N64> r64, WGeo g, int cx, int cy, int col, bool valid, inout WSp<BSY, CHH> e)
 {
     if (!valid)
+    {
+        [ForceUnroll]
+        for (int i = 0; i < BSY + 1; i++)
+            e.l[i] = 0;
+        [ForceUnroll]
+        for (int i = 0; i < CHH + 1; i++)
+            e.c[i] = 0;
         return;
+    }
     const int xp = g.x0 * w_a.pel + cx, yp = g.y0 * w_a.pel + cy;
     const int sub = (xp & (w_a.pel - 1)) | ((yp & (w_a.pel - 1)) << w_a.log_pel);
     const int rx = xp >> w_a.log_pel, ry = yp >> w_a.log_pel;
@@ -661,7 +689,8 @@ void sp_ld<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : i
     {
         if (col < 2 * w_a.cw)
         {
-            const int xpc = g.x1 * w_a.pel + mv_to_chroma(cx, w_a.log_x_uv), ypc = g.y1 * w_a.pel + mv_to_chroma(cy, w_a.log_y_uv);
+            const int xpc = g.x1 * w_a.pel + mv_to_chroma(cx, w_a.log_x_uv);
+            const int ypc = g.y1 * w_a.pel + mv_to_chroma(cy, w_a.log_y_uv);
             const int subc = (xpc & (w_a.pel - 1)) | ((ypc & (w_a.pel - 1)) << w_a.log_pel);
             const int rxc = xpc >> w_a.log_pel, ryc = ypc >> w_a.log_pel;
             const int pl = col < w_a.cw ? 1 : 2, cc = col < w_a.cw ? col : col - w_a.cw;
@@ -998,7 +1027,8 @@ void bad_search_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(WRef
                     const int odir = W_BM6[dir + 1];
                     dir = -2;
                     for (int q = 0; q < 3; q++)
-                        bad_add_w<PB, GW>(r32, r64, g, st, tid, bmx + W_BHX[odir + q], bmy + W_BHY[odir + q], px, py, nl);
+                        bad_add_w<PB, GW>(r32, r64, g, st, tid, bmx + W_BHX[odir + q], bmy + W_BHY[odir + q], px, py,
+                            nl);
                     bad_run_w<PB, GW>(r32, r64, g, st, tid, M_CHECKDIR, 3, odir - 1, dir, px, py, nl);
                     st.n = 0;
                     if (dir == -2)
@@ -1464,9 +1494,9 @@ void wave_body<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32
                 }
             }
 
-            // bad vector (PseudoEPZSearch): the threshold grows with badcount, the number of earlier bad blocks in raster
-            // order (one slice). Only a block above badSAD can be bad; it waits until the rows above are finished (rows
-            // finish in order), so their counts are known, and decides exactly as the CPU does.
+            // bad vector (PseudoEPZSearch): the threshold grows with badcount, the number of earlier bad blocks in
+            // raster order (one slice). Only a block above badSAD can be bad; it waits until the rows above are
+            // finished (rows finish in order), so their counts are known, and decides exactly as the CPU does.
             if (idx > 1 && best_sad > w_a.bad_sad)
             {
                 if (tid == 0)

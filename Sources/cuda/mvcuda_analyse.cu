@@ -5578,7 +5578,7 @@ static mvc_slang_search::FixArgs slang_fix_args(const LevelArgs &a, const int *p
   return fa;
 }
 
-// the fixed-plan wavefront call (k_wave<GW, BSY, CHH, false>) as the Slang kernel of search_wave.slang (MVC_SLANG=wave):
+// the fixed-plan wavefront call (k_wave<GW, BSY, CHH, false>) as the Slang kernel of search_wave.slang (MVC_SLANG=search):
 // the levels as offsets into the payload buffer pay, the planes as tables (mvcuda_wave_slang.h)
 static void slang_wave(const WaveCall &wc, int gw, const int *pay, cudaStream_t st)
 {
@@ -6282,7 +6282,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         AN_CHECK(cudaMemcpyAsync(d_wc, h_wc ? h_wc : &wc, sizeof(WaveCall), cudaMemcpyHostToDevice, st));
       }
       if (!wave_gen && !d_wc && mvc_slang_wave::on_wave())
-        slang_wave(wc, wave_gw, d_pay, st); // the Slang form of the fixed-plan k_wave (MVC_SLANG=wave)
+        slang_wave(wc, wave_gw, d_pay, st); // the Slang form of the fixed-plan k_wave (MVC_SLANG=search)
       else
       switch (wave_gw)
       {

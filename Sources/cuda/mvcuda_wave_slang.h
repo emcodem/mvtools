@@ -1,14 +1,14 @@
 // Launcher of the MAnalyse wavefront search written in Slang (Sources/slang/search_wave.slang, compiled to CUDA at build
 // time, MVTOOLS_SLANG=ON): the fixed-plan wavefront kernel (meander=false, one launch for all levels; no general refine,
 // no trymany, no temporal predictor clips). The hand-written search calls it instead of its own kernel when MVC_SLANG
-// names the module "wave" (mvg.h).
+// names the module "search" (mvg.h).
 #pragma once
 
 #include <cuda_runtime.h>
 
 namespace mvc_slang_wave
 {
-  // true when MVC_SLANG names "wave" (always false without MVTOOLS_SLANG)
+  // true when MVC_SLANG names "search" (always false without MVTOOLS_SLANG)
   bool on_wave();
 
   static const int W_LEVELS = 12;

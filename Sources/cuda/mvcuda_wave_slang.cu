@@ -12,8 +12,7 @@ namespace mvc_slang_wave
 {
   bool on_wave()
   {
-    // own switch while the kernel is slower than the hand-written one (MVC_SLANG=wave, or all)
-    static const bool on = mvg::slang_on("wave");
+    static const bool on = mvg::slang_on("search");
     return on;
   }
 
