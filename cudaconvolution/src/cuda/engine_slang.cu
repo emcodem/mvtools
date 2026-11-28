@@ -98,7 +98,9 @@ void v_pass(int bps, dim3 grid, cudaStream_t st, const float* inter, int dw, int
   Launch a;
   a.arg(inter).arg(dw).arg(sh).arg(dst).arg(dst_off).arg(row_first).arg(row_step).arg(nrows).arg(factor_v).arg(t.ti)
       .arg(t.tw).arg(krec).arg(kw).arg(p);
-  cudaLaunchKernel(bps == 1 ? (const void*)&k_cc_v_u8 : (const void*)&k_cc_v_u16, grid, dim3(128), a.ptr, 0, st);
+  // two output rows per thread: half the rows of the caller's grid
+  const dim3 g2(grid.x, (nrows + 1) / 2);
+  cudaLaunchKernel(bps == 1 ? (const void*)&k_cc_v_u8 : (const void*)&k_cc_v_u16, g2, dim3(128), a.ptr, 0, st);
 }
 #else
 void h_pass(int, dim3, cudaStream_t, const void*, int, int, int, float*, int, int, const Tables&, int, const Params&) {}
