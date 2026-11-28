@@ -84,6 +84,9 @@ class CudaEngine {
   std::optional<EightBit> eight_;
   std::mutex mutex_;
   std::vector<std::unique_ptr<Context>> idle_;
+  // kernels written in Slang (engine_slang.h): the preset's taps as device tables, when they are used
+  int* slang_ti_ = nullptr;
+  float* slang_tw_ = nullptr;
 };
 
 }  // namespace cudaconvolution

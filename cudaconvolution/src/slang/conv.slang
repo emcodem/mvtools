@@ -1,0 +1,167 @@
+// CudaConvolution resampler kernels in Slang: the horizontal pass into the float intermediate and the vertical pass into
+// the output rows, the same arithmetic as h_pass / v_pass of src/cuda/engine_cuda.cu (bit-identical with the CPU
+// engine): the only FMAs are the explicit fma_rn per tap, in ascending tap order, the launcher's translation unit is
+// compiled without FMA contraction. 8-bit (uint8_t) or 16-bit (uint16_t) samples.
+//
+// The kernels (taps, edge kernels) of a preset are tables in two buffers: ints ti[krec ..] = first, n, nl, nr,
+// edge first[2][8], edge n[2][8]; floats tw[kw ..] = taps[128], then edge taps[2][8][32]. Sample buffers start at an
+// allocation or plane start; src_off / dst_off are element offsets of the plane in them.
+
+static const int MAX_TAPS = 128;
+static const int MAX_EDGE_COLS = 8;
+static const int MAX_EDGE_TAPS = 32;
+static const int TI_EFIRST = 4;
+static const int TI_EN = 4 + 2 * MAX_EDGE_COLS;
+
+struct Params
+{
+    float offset_f, ilo, ihi;
+    int offset, olo, ohi;
+    int trunc_rule; // 1: trunc(o + 0.5), 0: floor(o + 0.5)
+    int mirror;     // 0: replicate, 1: mirror without edge repeat
+    int lo8, hi8;   // 8-bit samples: output limits after rounding to 8 bit
+};
+
+float fma_rn(float a, float b, float c)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__fmaf_rn($0, $1, $2)";
+    default:
+        return fma(a, b, c);
+    }
+}
+
+// replicate: clamp; mirror without edge repeat: reflect, then clamp (n == 1 gives 0 either way); without branches
+int border_index(int i, int n, int mirror)
+{
+    const int rep = min(max(i, 0), n - 1);
+    int m = abs(i);
+    m = m > n - 1 ? 2 * (n - 1) - m : m;
+    m = min(max(m, 0), n - 1);
+    return mirror != 0 ? m : rep;
+}
+
+interface ICcPix
+{
+    // the sample as a float level of the arithmetic (8-bit samples enter the 10-bit arithmetic as v x 4, exact)
+    static float load(This v);
+    // v: output level, already within its storage range (>= 0); 8 bit: rounded half up to 8 bit, limited to lo8..hi8
+    static This store(int v, Params p);
+}
+extension uint8_t : ICcPix
+{
+    static float load(uint8_t v) { return float(uint(v) << 2); }
+    static uint8_t store(int v, Params p) { return uint8_t(min(max(min((v + 2) >> 2, 255), p.lo8), p.hi8)); }
+}
+extension uint16_t : ICcPix
+{
+    static float load(uint16_t v) { return float(uint(v)); }
+    static uint16_t store(int v, Params p) { return uint16_t(v); }
+}
+
+// the main kernel's taps of a group, copied once from the table (the loops read them from group-shared memory)
+groupshared float cc_taps[MAX_TAPS];
+void load_taps(int tid, StructuredBuffer<int> ti, StructuredBuffer<float> tw, int krec, int kw)
+{
+    if (tid < ti[krec + 1])
+        cc_taps[tid] = tw[kw + tid];
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// one thread per intermediate sample: row r of the source, output column x (block 128 >= MAX_TAPS)
+void h_pass<T : ICcPix>(int tid, int x, int r, StructuredBuffer<T> src, int src_off, int sw, int sh,
+    RWStructuredBuffer<float> inter, int dw, int factor, StructuredBuffer<int> ti, StructuredBuffer<float> tw, int krec,
+    int kw, Params p)
+{
+    load_taps(tid, ti, tw, krec, kw);
+    if (x >= dw || r >= sh)
+        return;
+    const int row = src_off + r * sw;
+    float acc = 0.0f;
+    const int nl = ti[krec + 2], nr = ti[krec + 3];
+    const int side = x < nl ? 0 : (dw - 1 - x < nr ? 1 : -1);
+    if (side >= 0)
+    {
+        // edge column: own kernel on in-plane sources
+        const int i = side == 0 ? x : dw - 1 - x;
+        const int ef = ti[krec + TI_EFIRST + side * MAX_EDGE_COLS + i];
+        const int first = side == 0 ? ef : sw + ef;
+        const int n = ti[krec + TI_EN + side * MAX_EDGE_COLS + i];
+        const int eb = kw + MAX_TAPS + (side * MAX_EDGE_COLS + i) * MAX_EDGE_TAPS;
+        for (int t = 0; t < n; ++t)
+            acc = fma_rn(tw[eb + t], T.load(src[row + first + t]) - p.offset_f, acc);
+    }
+    else
+    {
+        const int base = x * factor + ti[krec];
+        const int n = ti[krec + 1];
+        if (base >= 0 && base + n <= sw)
+        {
+            // all taps inside the row: no border handling (the same samples, so the same sums)
+            for (int t = 0; t < n; ++t)
+                acc = fma_rn(cc_taps[t], T.load(src[row + base + t]) - p.offset_f, acc);
+        }
+        else
+        {
+            for (int t = 0; t < n; ++t)
+            {
+                const float v = T.load(src[row + border_index(base + t, sw, p.mirror)]) - p.offset_f;
+                acc = fma_rn(cc_taps[t], v, acc);
+            }
+        }
+    }
+    inter[r * dw + x] = min(max(acc, p.ilo), p.ihi);
+}
+
+// one thread per output sample of rows row_first + j * row_step (block 128 >= MAX_TAPS)
+void v_pass<T : ICcPix>(int tid, int x, int j, StructuredBuffer<float> inter, int dw, int sh, RWStructuredBuffer<T> dst,
+    int dst_off, int row_first, int row_step, int nrows, int factor_v, StructuredBuffer<int> ti,
+    StructuredBuffer<float> tw, int krec, int kw, Params p)
+{
+    load_taps(tid, ti, tw, krec, kw);
+    if (x >= dw || j >= nrows)
+        return;
+    const int y = row_first + j * row_step;
+    const int base = y * factor_v + ti[krec];
+    const int n = ti[krec + 1];
+    float acc = 0.0f;
+    if (base >= 0 && base + n <= sh)
+    {
+        // all taps inside the plane (the whole group takes this branch or not)
+        for (int t = 0; t < n; ++t)
+            acc = fma_rn(cc_taps[t], inter[(base + t) * dw + x], acc);
+    }
+    else
+    {
+        for (int t = 0; t < n; ++t)
+            acc = fma_rn(cc_taps[t], inter[border_index(base + t, sh, p.mirror) * dw + x], acc);
+    }
+    // o + 0.5 is exact in float32 for |o| < 2^22, so this equals the CPU output rule
+    const float r = acc + 0.5f;
+    const int q = int(p.trunc_rule != 0 ? trunc(r) : floor(r));
+    dst[dst_off + y * dw + x] = T.store(min(max(p.offset + q, p.olo), p.ohi), p);
+}
+
+#define CC_ENTRIES(SUF, T) \
+[shader("compute")] [numthreads(128, 1, 1)] \
+void k_cc_h_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> src, \
+    uniform int src_off, uniform int sw, uniform int sh, uniform RWStructuredBuffer<float> inter, uniform int dw, \
+    uniform int factor, uniform StructuredBuffer<int> ti, uniform StructuredBuffer<float> tw, uniform int krec, \
+    uniform int kw, uniform Params p) \
+{ \
+    h_pass<T>(int(tid.x), int(gid.x) * 128 + int(tid.x), int(gid.y), src, src_off, sw, sh, inter, dw, factor, ti, tw, krec, kw, p); \
+} \
+[shader("compute")] [numthreads(128, 1, 1)] \
+void k_cc_v_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inter, \
+    uniform int dw, uniform int sh, uniform RWStructuredBuffer<T> dst, uniform int dst_off, uniform int row_first, \
+    uniform int row_step, uniform int nrows, uniform int factor_v, uniform StructuredBuffer<int> ti, \
+    uniform StructuredBuffer<float> tw, uniform int krec, uniform int kw, uniform Params p) \
+{ \
+    v_pass<T>(int(tid.x), int(gid.x) * 128 + int(tid.x), int(gid.y), inter, dw, sh, dst, dst_off, row_first, row_step, nrows, \
+        factor_v, ti, tw, krec, kw, p); \
+}
+
+CC_ENTRIES(u8, uint8_t)
+CC_ENTRIES(u16, uint16_t)

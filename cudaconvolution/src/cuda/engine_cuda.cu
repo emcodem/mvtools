@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "cuda/engine_cuda.h"
+#include "cuda/engine_slang.h"
 
 namespace cudaconvolution {
 namespace {
@@ -136,6 +137,13 @@ Params make_params(const Preset& p, const std::optional<EightBit>& eight) {
 
 template <class T> std::size_t plane_samples(const BasicPlane<T>& pl) { return static_cast<std::size_t>(pl.width) * pl.height; }
 
+slang::Params slang_params(const Params& q) {
+  slang::Params s;
+  static_assert(sizeof(s) == sizeof(q), "the Slang Params mirror engine_cuda.cu's Params");
+  std::memcpy(&s, &q, sizeof(s));
+  return s;
+}
+
 }  // namespace
 
 // Per concurrent call: stream + device buffers for both source frames, the intermediate of one plane and the output.
@@ -193,6 +201,12 @@ CudaEngine::CudaEngine(int device, Preset p, std::optional<EightBit> eight_bit)
   check(cudaSetDevice(device_), "cudaSetDevice");
   // load the kernels now: with lazy module loading the first launch would load them, possibly on another library's
   // stream-submitting thread (zero-copy path), where a module load can stall all its work
+  if (slang::on()) {
+    slang::Tables tb = slang::make_tables(p_);
+    if (!tb.ti) throw CudaError("cannot upload the kernel tables of the Slang kernels");
+    slang_ti_ = tb.ti;
+    slang_tw_ = tb.tw;
+  }
   cudaFuncAttributes attr;
   if (eight_) {
     check(cudaFuncGetAttributes(&attr, h_pass<uint8_t>), "loading the kernels");
@@ -206,6 +220,8 @@ CudaEngine::CudaEngine(int device, Preset p, std::optional<EightBit> eight_bit)
 CudaEngine::~CudaEngine() {
   cudaSetDevice(device_);
   idle_.clear();
+  slang::Tables tb{slang_ti_, slang_tw_};
+  slang::free_tables(tb);
 }
 
 std::size_t CudaEngine::bytes_per_context(const ConstFrame& src, const Frame& dst) {
@@ -320,9 +336,18 @@ void CudaEngine::process(const BasicFrame<const T>& first, const BasicFrame<cons
       const int row_step = p_.interlaced ? 2 : 1;
       const int nrows = (d.height - row_first + row_step - 1) / row_step;
       const dim3 grid_h((d.width + kBlock - 1) / kBlock, s0.height);
+      const dim3 grid_v((d.width + kBlock - 1) / kBlock, nrows);
+      if (slang_ti_) {
+        const slang::Tables tb{slang_ti_, slang_tw_};
+        const slang::Params sp = slang_params(prm);
+        slang::h_pass(sizeof(T), grid_h, st, ctx->src[f], static_cast<int>(src_off), s0.width, s0.height, ctx->inter,
+                      d.width, p_.factor_h, tb, i == 0 ? 0 : 1, sp);
+        slang::v_pass(sizeof(T), grid_v, st, ctx->inter, d.width, s0.height, ctx->dst, static_cast<int>(dst_off), row_first,
+                      row_step, nrows, p_.factor_v, tb, sp);
+        continue;
+      }
       h_pass<T><<<grid_h, kBlock, 0, st>>>(reinterpret_cast<const T*>(ctx->src[f]) + src_off, s0.width, s0.height,
                                            ctx->inter, d.width, p_.factor_h, th, eh, prm);
-      const dim3 grid_v((d.width + kBlock - 1) / kBlock, nrows);
       v_pass<T><<<grid_v, kBlock, 0, st>>>(ctx->inter, d.width, s0.height, dst_dev + dst_off, row_first, row_step, nrows,
                                            p_.factor_v, tv, prm);
     }
@@ -413,9 +438,19 @@ int CudaEngine::launch_device(DeviceJob& job, const DevicePlanes& first, const D
         const int row_step = p_.interlaced ? 2 : 1;
         const int nrows = (dh - row_first + row_step - 1) / row_step;
         const dim3 grid_h((dw + kBlock - 1) / kBlock, sh);
+        const dim3 grid_v((dw + kBlock - 1) / kBlock, nrows);
+        if (slang_ti_) {
+          // zero-copy planes: each plane is its own buffer start (element offset 0)
+          const slang::Tables tb{slang_ti_, slang_tw_};
+          const slang::Params sp = slang_params(prm);
+          slang::h_pass(sizeof(T), grid_h, st, srcs[f]->plane[i], 0, sw, sh, job.ctx->inter, dw, p_.factor_h, tb,
+                        i == 0 ? 0 : 1, sp);
+          slang::v_pass(sizeof(T), grid_v, st, job.ctx->inter, dw, sh, dst, 0, row_first, row_step, nrows, p_.factor_v, tb,
+                        sp);
+          continue;
+        }
         h_pass<T><<<grid_h, kBlock, 0, st>>>(static_cast<const T*>(srcs[f]->plane[i]), sw, sh, job.ctx->inter, dw,
                                              p_.factor_h, th, eh, prm);
-        const dim3 grid_v((dw + kBlock - 1) / kBlock, nrows);
         v_pass<T><<<grid_v, kBlock, 0, st>>>(job.ctx->inter, dw, sh, dst, row_first, row_step, nrows, p_.factor_v, tv, prm);
       }
       const std::size_t n = static_cast<std::size_t>(dw) * dh;

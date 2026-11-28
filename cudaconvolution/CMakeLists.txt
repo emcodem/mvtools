@@ -145,6 +145,23 @@ if(CUDACONVOLUTION_HAVE_CUDA)
   target_compile_definitions(cudaconvolution_cuda PRIVATE CUDACONVOLUTION_MIN_CC=${_cc_min}
                              "CUDACONVOLUTION_BUILD_ARCHS=\"${_cc_text}\"")
   target_compile_definitions(cudaconvolution_core PUBLIC CUDACONVOLUTION_HAVE_CUDA=1)
+  # kernels written in Slang (src/slang/conv.slang, run time switch MVC_SLANG=conv): slangc -> CUDA source in the build
+  # folder, included by src/cuda/engine_slang.cu; without slangc that file only has stubs
+  target_sources(cudaconvolution_cuda PRIVATE src/cuda/engine_slang.cu)
+  option(CUDACONVOLUTION_SLANG "kernels from the Slang sources (needs slangc)" ${MVTOOLS_SLANG})
+  if(CUDACONVOLUTION_SLANG)
+    find_program(SLANGC_EXECUTABLE slangc HINTS "$ENV{SLANG_DIR}/bin" "C:/dev/tools/slang/v2026.23/bin" REQUIRED)
+    set(_cc_slang_out ${_cc_gen}/conv_slang.cu)
+    add_custom_command(OUTPUT ${_cc_slang_out}
+      COMMAND "${SLANGC_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/src/slang/conv.slang -target cuda -O3 -o ${_cc_slang_out}
+      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/slang/conv.slang
+      COMMENT "slangc: conv.slang -> CUDA")
+    add_custom_target(cudaconvolution_slang DEPENDS ${_cc_slang_out})
+    add_dependencies(cudaconvolution_cuda cudaconvolution_slang)
+    target_include_directories(cudaconvolution_cuda PRIVATE ${_cc_gen})
+    target_compile_definitions(cudaconvolution_cuda PRIVATE CUDACONVOLUTION_SLANG=1)
+    set_source_files_properties(src/cuda/engine_slang.cu PROPERTIES OBJECT_DEPENDS ${_cc_slang_out})
+  endif()
 endif()
 
 # --- AviSynth+ plugin -----------------------------------------------------------------------------------------------
