@@ -1470,8 +1470,10 @@ float fmin_cap(float c, float v)
 
 // ---- pair-statistic sums: per row r of the window [y0, y1) x [x0, x1), the double sums of the capped match errors
 // of the forward field of P (rows[r]) and of the backward field of N (rows[n_rows + r]), added in column order as the
-// CPU does. rows holds the binary64 bits (2 words per value). SOFT: the integer double addition also on CUDA (test
-// entry k_tf_rows_s; every target without fp64 takes it anyway, bit-identical, see mvc_wide.slang)
+// CPU does. One thread per sum (2 x n_rows threads: P rows, then N rows): each thread runs one dependent chain of
+// double adds, twice as many threads share the latency. rows holds the binary64 bits (2 words per value). SOFT: the
+// integer double addition also on CUDA (test entry k_tf_rows_s; every target without fp64 takes it anyway,
+// bit-identical, see mvc_wide.slang)
 uint2 tf_add<let SOFT : bool>(uint2 acc, float v)
 {
     if (SOFT)
@@ -1482,39 +1484,39 @@ uint2 tf_add<let SOFT : bool>(uint2 acc, float v)
 void tf_rows_body<let SOFT : bool>(uint3 t, StructuredBuffer<float> fP, StructuredBuffer<float> fN, int W, int H, int x0,
     int x1, int y0, int y1, float cap, RWStructuredBuffer<uint> rows)
 {
-    const int r = int(t.x), n_rows = y1 - y0;
-    if (r >= n_rows)
+    const int k = int(t.x), n_rows = y1 - y0;
+    if (k >= 2 * n_rows)
         return;
+    const bool nside = k >= n_rows;
+    const int r = nside ? k - n_rows : k;
+    const StructuredBuffer<float> f = nside ? fN : fP;
     const int o = 2 * W * H + (y0 + r) * W;
-    uint2 rP = uint2(0u, 0u), rN = uint2(0u, 0u);
-    // chunks of 8 columns issue their loads together (plain loads: few threads, latency-bound); the sums stay in
-    // column order
-    int x = x0;
-    for (; x + 8 <= x1; x += 8)
+    uint2 acc = uint2(0u, 0u);
+    if (!SOFT)
     {
-        float a[8], b[8];
-        [ForceUnroll]
-        for (int u = 0; u < 8; u++)
-        {
-            a[u] = fmin_cap(cap, ld_plain(fP, o + x + u));
-            b[u] = fmin_cap(cap, ld_plain(fN, o + x + u));
-        }
-        [ForceUnroll]
-        for (int u = 0; u < 8; u++)
-        {
-            rP = tf_add<SOFT>(rP, a[u]);
-            rN = tf_add<SOFT>(rN, b[u]);
-        }
+        // hardware double add: one plain loop (the CUDA compiler unrolls it 8 times with the loads issued together)
+        for (int x = x0; x < x1; x++)
+            acc = tf_add<SOFT>(acc, fmin_cap(cap, ld_plain(f, o + x)));
     }
-    for (; x < x1; x++)
+    else
     {
-        rP = tf_add<SOFT>(rP, fmin_cap(cap, ld_plain(fP, o + x)));
-        rN = tf_add<SOFT>(rN, fmin_cap(cap, ld_plain(fN, o + x)));
+        // chunks of 8 columns issue their loads together; the sum stays in column order
+        int x = x0;
+        for (; x + 8 <= x1; x += 8)
+        {
+            float a[8];
+            [ForceUnroll]
+            for (int u = 0; u < 8; u++)
+                a[u] = fmin_cap(cap, ld_plain(f, o + x + u));
+            [ForceUnroll]
+            for (int u = 0; u < 8; u++)
+                acc = tf_add<SOFT>(acc, a[u]);
+        }
+        for (; x < x1; x++)
+            acc = tf_add<SOFT>(acc, fmin_cap(cap, ld_plain(f, o + x)));
     }
-    rows[2 * r] = rP.x;
-    rows[2 * r + 1] = rP.y;
-    rows[2 * (n_rows + r)] = rN.x;
-    rows[2 * (n_rows + r) + 1] = rN.y;
+    rows[2 * k] = acc.x;
+    rows[2 * k + 1] = acc.y;
 }
 
 [shader("compute")]
