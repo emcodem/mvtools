@@ -68,7 +68,16 @@ namespace mvc_slang_search
     // (more parameters than mvg::Args holds: the argument list is passed directly, see search_wfix16)
     void *args[9] = { (void *)&fa, &s0, &s1, &s2, &t32, &t64, &pay, &glob, &freq };
     mvg::Kernel k = MVG_KERNEL(k_sfix_e0_u8);
-    if (gen)
+    // the packed 32x32 geometries with chroma of instance 0 have kernels of their own (7: 16x32 chroma, 8: 16x16)
+    if (ev == 0 && fa.packed_s && fa.bs_x == 32 && fa.bs_y == 32 && fa.cw == 16 && (fa.ch == 32 || fa.ch == 16))
+      ev = fa.ch == 32 ? 7 : 8;
+    // instance 0: blocks of more than 512 source words take the kernels with the large source buffer
+    const int spw = 4 / bytes;
+    const bool large = ev == 0 && (fa.bs_x * fa.bs_y + 2 * fa.cw * fa.ch + spw - 1) / spw > 512;
+    if (large)
+      k = gen ? (bytes == 1 ? MVG_KERNEL(k_sgen_e0l_u8) : MVG_KERNEL(k_sgen_e0l_u16))
+              : (bytes == 1 ? MVG_KERNEL(k_sfix_e0l_u8) : MVG_KERNEL(k_sfix_e0l_u16));
+    else if (gen)
       switch (ev * 2 + (bytes == 2 ? 1 : 0))
       {
       case 0: k = MVG_KERNEL(k_sgen_e0_u8); break;
@@ -82,21 +91,30 @@ namespace mvc_slang_search
       case 8: k = MVG_KERNEL(k_sgen_e4_u8); break;
       case 9: k = MVG_KERNEL(k_sgen_e4_u16); break;
       case 10: k = MVG_KERNEL(k_sgen_e5_u8); break;
-      default: k = MVG_KERNEL(k_sgen_e5_u16); break;
+      case 11: k = MVG_KERNEL(k_sgen_e5_u16); break;
+      case 14: k = MVG_KERNEL(k_sgen_e7_u8); break;
+      case 15: k = MVG_KERNEL(k_sgen_e7_u16); break;
+      case 16: k = MVG_KERNEL(k_sgen_e8_u8); break;
+      default: k = MVG_KERNEL(k_sgen_e8_u16); break;
       }
-    else switch (ev * 2 + (bytes == 2 ? 1 : 0))
-    {
-    case 1: k = MVG_KERNEL(k_sfix_e0_u16); break;
-    case 4: k = MVG_KERNEL(k_sfix_e2_u8); break;
-    case 5: k = MVG_KERNEL(k_sfix_e2_u16); break;
-    case 6: k = MVG_KERNEL(k_sfix_e3_u8); break;
-    case 7: k = MVG_KERNEL(k_sfix_e3_u16); break;
-    case 8: k = MVG_KERNEL(k_sfix_e4_u8); break;
-    case 9: k = MVG_KERNEL(k_sfix_e4_u16); break;
-    case 10: k = MVG_KERNEL(k_sfix_e5_u8); break;
-    case 11: k = MVG_KERNEL(k_sfix_e5_u16); break;
-    default: break;
-    }
+    else
+      switch (ev * 2 + (bytes == 2 ? 1 : 0))
+      {
+      case 1: k = MVG_KERNEL(k_sfix_e0_u16); break;
+      case 4: k = MVG_KERNEL(k_sfix_e2_u8); break;
+      case 5: k = MVG_KERNEL(k_sfix_e2_u16); break;
+      case 6: k = MVG_KERNEL(k_sfix_e3_u8); break;
+      case 7: k = MVG_KERNEL(k_sfix_e3_u16); break;
+      case 8: k = MVG_KERNEL(k_sfix_e4_u8); break;
+      case 9: k = MVG_KERNEL(k_sfix_e4_u16); break;
+      case 10: k = MVG_KERNEL(k_sfix_e5_u8); break;
+      case 11: k = MVG_KERNEL(k_sfix_e5_u16); break;
+      case 14: k = MVG_KERNEL(k_sfix_e7_u8); break;
+      case 15: k = MVG_KERNEL(k_sfix_e7_u16); break;
+      case 16: k = MVG_KERNEL(k_sfix_e8_u8); break;
+      case 17: k = MVG_KERNEL(k_sfix_e8_u16); break;
+      default: break;
+      }
     cudaLaunchKernel(k.fn, dim3(fa.n_slices), dim3(256), args, 0, st);
   }
 

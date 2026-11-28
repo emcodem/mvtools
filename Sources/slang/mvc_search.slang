@@ -529,31 +529,61 @@ SoftD sd_round(uint l3, uint l2, uint l1, uint l0, int e, bool sticky)
     return r;
 }
 
-// a / b, a, b >= 1: 56 quotient bits of the normalised operands by restoring division, the remainder as sticky bit
+// one quotient digit q = floor((r * 2^32 + u) / d) and its remainder, r < d, d >= 2^31, rd = 1 / float(d): a float
+// estimate, a second float estimate from the exact (two-word, signed) remainder, then at most two steps either way
+// (the estimates only need to be within a few float ulps: also correct with a division that is not correctly rounded)
+uint div_digit(uint r, uint u, uint d, float rd, out uint rem)
+{
+    uint q = uint(min((float(r) * 4294967296.0f + float(u)) * rd, 4294967040.0f));
+    // remainder r * 2^32 + u - q * d
+    const uint lo = q * d, hi = mul_hi_u32(q, d);
+    uint rl = u - lo;
+    int rh = int(r - hi - (u < lo ? 1u : 0u));
+    const int c = int(floor((float(rh) * 4294967296.0f + float(rl)) * rd));
+    q = uint(int(q) + c);
+    // remainder - c * d
+    const uint m = uint(c < 0 ? -c : c);
+    uint pl = m * d, ph = mul_hi_u32(m, d);
+    if (c < 0)
+    {
+        pl = ~pl + 1u;
+        ph = ~ph + (pl == 0 ? 1u : 0u);
+    }
+    rh = rh - int(ph) - (rl < pl ? 1 : 0);
+    rl -= pl;
+    [ForceUnroll]
+    for (int k = 0; k < 2; k++)
+        if (rh < 0)
+        {
+            q--;
+            const uint t = rl + d;
+            rh += t < rl ? 1 : 0;
+            rl = t;
+        }
+    [ForceUnroll]
+    for (int k = 0; k < 2; k++)
+        if (rh > 0 || rl >= d)
+        {
+            q++;
+            rh -= rl < d ? 1 : 0;
+            rl -= d;
+        }
+    rem = rl;
+    return q;
+}
+
+// a / b, a, b >= 1: the quotient floor(a' * 2^55 / d) of the normalised operands (two digits), the remainder as sticky
+// bit
 SoftD sd_div(uint a, uint b)
 {
     const int la = int(firstbithigh(a)), lb = int(firstbithigh(b));
-    uint r = a << uint(31 - la);
-    const uint d = b << uint(31 - lb);
-    uint qh = 0, ql = 0;
-    if (r >= d)
-    {
-        r -= d;
-        ql = 1;
-    }
-    for (int i = 0; i < 55; i++)
-    {
-        // r < d < 2^32: 2r may need 33 bits; then 2r >= d and the subtraction modulo 2^32 is exact
-        const bool carry = (r >> 31) != 0;
-        r <<= 1u;
-        const bool bit = carry || r >= d;
-        if (bit)
-            r -= d;
-        qh = (qh << 1u) | (ql >> 31);
-        ql = (ql << 1u) | (bit ? 1u : 0u);
-    }
-    // quotient = floor(a' * 2^55 / d), a / b = a' / d * 2^(la - lb)
-    return sd_round(0, 0, qh, ql, la - lb - 55, r != 0);
+    const uint ap = a << uint(31 - la), d = b << uint(31 - lb);
+    const float rd = 1.0f / float(d);
+    uint r1, r0;
+    const uint qh = div_digit(ap >> 9, ap << 23, d, rd, r1);
+    const uint ql = div_digit(r1, 0, d, rd, r0);
+    // a / b = a' / d * 2^(la - lb)
+    return sd_round(0, 0, qh, ql, la - lb - 55, r0 != 0);
 }
 
 // n * x, n >= 1
