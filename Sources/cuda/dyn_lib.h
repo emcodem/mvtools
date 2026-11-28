@@ -5,6 +5,7 @@
 #ifndef MV_DYN_LIB_H
 #define MV_DYN_LIB_H
 
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 
@@ -159,6 +160,42 @@ namespace dynlib
   inline void load(void *lib, Fn &fn, const char *name)
   {
     fn = reinterpret_cast<Fn>(symbol(lib, name));
+  }
+
+#ifdef _WIN32
+  constexpr const char *gpu_lib_name = "mvtools_gpu.dll";
+#else
+  constexpr const char *gpu_lib_name = "libmvtools_gpu.so";
+#endif
+
+  // The GPU library in folder dir (same C API, mvcuda.h): mvtools_cuda (CUDA) when it reports a device, else
+  // mvtools_gpu (Vulkan) when it loads, else mvtools_cuda (whose "no device" state the caller then reports).
+  // MVTOOLS_GPU_BACKEND=cuda or vulkan forces one (e.g. Vulkan on an NVIDIA GPU). *name (optional): the file name of
+  // the library returned (also when it is null). Every caller gets the same choice, so all plugins of a process use one
+  // library (one frame registry).
+  inline void *open_gpu(const std::filesystem::path &dir, const char **name = nullptr)
+  {
+    const char *f = std::getenv("MVTOOLS_GPU_BACKEND");
+    const std::string force = f ? f : "";
+    auto pick = [&](const char *n) {
+      if (name)
+        *name = n;
+      return open(dir / n);
+    };
+    if (force == "vulkan" || force == "Vulkan" || force == "gpu")
+      return pick(gpu_lib_name);
+    void *cuda = pick(cuda_lib_name);
+    if (force == "cuda" || force == "CUDA")
+      return cuda;
+    auto count = reinterpret_cast<int (*)()>(symbol(cuda, "mvcuda_device_count"));
+    if (cuda && count && count() > 0)
+      return cuda;
+    void *gpu = open(dir / gpu_lib_name);
+    if (!gpu)
+      return cuda;
+    if (name)
+      *name = gpu_lib_name;
+    return gpu;
   }
 
   // folder of the module (exe, DLL or .so) that contains addr; empty on failure. Pass the address of a function or

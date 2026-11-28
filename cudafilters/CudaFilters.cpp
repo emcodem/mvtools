@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstring>
 
 namespace cf
 {
@@ -36,7 +37,9 @@ namespace cf
       return;
     }
     // the same file mvtools2 loads: one process-wide instance, so both plugins share one frame registry
-    void *lib = dynlib::open(dir / dynlib::cuda_lib_name);
+    // (mvtools_cuda, or mvtools_gpu when CUDA has no device: dyn_lib.h open_gpu)
+    const char *lib_name = dynlib::cuda_lib_name;
+    void *lib = dynlib::open_gpu(dir, &lib_name);
     if (!lib)
     {
 #ifdef _WIN32
@@ -86,7 +89,9 @@ namespace cf
     if (!exports_ok || version() != MVCUDA_API_VERSION)
       why = "the GPU library does not match this cudafilters build (API version): use the DLLs of one release together";
     else if (count() <= 0)
-      why = "no usable NVIDIA GPU (needs compute capability 6.0 or newer and a current driver)";
+      why = std::strcmp(lib_name, dynlib::gpu_lib_name) == 0
+        ? "the Vulkan GPU library (mvtools_gpu) has no cudafilters kernels yet (needs mvtools_cuda and an NVIDIA GPU)"
+        : "no usable NVIDIA GPU (needs compute capability 6.0 or newer and a current driver)";
     else
     {
       ok = true;
