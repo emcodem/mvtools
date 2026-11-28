@@ -7,10 +7,18 @@
 // Other backends map the buffers in order to bindings 0..n-1 and pack the plain values into one push-constant block,
 // which is why the argument list keeps the kind and the name of each argument.
 //
+// Buffer tables (Args::tab, for a `uniform BufTab<T, N>` parameter): N buffers as one argument, indexed at run time
+// in the kernel (reference frames, sub-pel planes; more buffers than the 31 bindings Metal allows). CUDA: the N device
+// pointers are part of the kernel parameters, exactly like a struct of pointers passed with val, so they cost nothing.
+// Vulkan: the backend writes the N buffer device addresses into a per-dispatch upload table and puts its address into
+// the push constants; Metal: the same table as an argument buffer (GPU addresses, each entry made resident). The Slang
+// side compiles to the matching layout (MVG_TAB_INDIRECT for SPIR-V / Metal, see mvc_common.slang).
+//
 // Usage (in the one .cu file that includes the generated <module>_slang.cu after this header):
 //   mvg::Args a;
 //   a.ro("in", in).val("w", w).val("h", h).rw("out", out);
 //   mvg::dispatch(MVG_KERNEL(k_box), grid, block, stream, a);
+//   a.tab<16>("refs", ref_ptrs, n_refs);   // const T *ref_ptrs[]: Slang `uniform BufTab<T, 16> refs`
 //
 // MVC_SLANG (environment, temporary while modules move from hand-written CUDA to Slang): comma-separated module names
 // whose Slang kernels are used, or "all"; mvg::slang_on("<module>") reads it.
@@ -38,10 +46,23 @@ namespace mvg
   };
 #define MVG_KERNEL(k) (::mvg::Kernel{ (const void *)&(k), #k })
 
+  // A buffer table on the host: the CUDA layout of the Slang struct BufTab<T, N> (mvc_common.slang), the count, the N
+  // device pointers, then padding to more than 128 bytes (nvcc copies a kernel parameter struct of 128 bytes or less to
+  // local memory when it is indexed at run time; above that it reads it with indexed constant loads). Passed with
+  // Args::tab.
+  template <class T, int N> struct BufTab
+  {
+    int n;
+    const T *p[N];
+    unsigned long long pad[N < 16 ? 16 - N : 1];
+  };
+  using BufTabCheck = BufTab<int, 1>;
+  static_assert(offsetof(BufTabCheck, p) == sizeof(void *), "BufTab layout");
+
   class Args
   {
   public:
-    enum Kind : unsigned char { RO, RW, VAL };
+    enum Kind : unsigned char { RO, RW, VAL, TAB };
     static constexpr int MAX_ARGS = 48;
     static constexpr size_t MAX_BYTES = 1024;
 
@@ -52,16 +73,51 @@ namespace mvg
       static_assert(std::is_trivially_copyable<T>::value && !std::is_pointer<T>::value, "plain values only");
       return put(name, VAL, &v, sizeof v, alignof(T));
     }
+    // a buffer table, for a `uniform BufTab<T, N>` parameter: entries 0 .. count - 1 from p, the rest repeat p[0]
+    // (count >= 1, never read by the kernel). On CUDA the table is the parameter itself (N pointers by value: no extra
+    // memory access in the kernel); other backends write the N addresses into a per-dispatch table and pass its address.
+    template <int N, class T> Args &tab(const char *name, const T *const *p, int count)
+    {
+      static_assert(N >= 1, "empty table");
+      if (count < 1 || count > N)
+      {
+        ok_ = false;
+        return *this;
+      }
+      BufTab<T, N> t = {};
+      t.n = count;
+      for (int k = 0; k < N; k++)
+        t.p[k] = p[k < count ? k : 0];
+      return tab(name, t);
+    }
+    template <class T, int N> Args &tab(const char *name, const BufTab<T, N> &t)
+    {
+      static_assert(sizeof(BufTab<T, N>) > 128, "BufTab padding");
+      put(name, TAB, &t, sizeof t, alignof(BufTab<T, N>));
+      if (ok_)
+        tab_n_[n_ - 1] = (unsigned short)N;
+      return *this;
+    }
 
     int count() const { return n_; }
     Kind kind(int i) const { return kind_[i]; }
     const char *name(int i) const { return name_[i]; }
     const void *data(int i) const { return ptr_[i]; }
     size_t size(int i) const { return size_[i]; }
+    // TAB arguments: the number of entries (N) and entry k (a device pointer)
+    int tab_size(int i) const { return kind_[i] == TAB ? tab_n_[i] : 0; }
+    const void *tab_entry(int i, int k) const
+    {
+      const void *p;
+      std::memcpy(&p, (const unsigned char *)ptr_[i] + TAB_PTRS + k * sizeof p, sizeof p);
+      return p;
+    }
     void **ptrs() { return ptr_; }
     bool ok() const { return ok_; }
 
   private:
+    static constexpr size_t TAB_PTRS = sizeof(void *); // offset of the pointers in BufTab (after n and the padding)
+
     Args &put(const char *name, Kind k, const void *v, size_t bytes, size_t align)
     {
       const size_t at = (used_ + align - 1) / align * align;
@@ -75,6 +131,7 @@ namespace mvg
       size_[n_] = (unsigned short)bytes;
       kind_[n_] = k;
       name_[n_] = name;
+      tab_n_[n_] = 0;
       n_++;
       used_ = at + bytes;
       return *this;
@@ -84,6 +141,7 @@ namespace mvg
     void *ptr_[MAX_ARGS];
     const char *name_[MAX_ARGS];
     unsigned short size_[MAX_ARGS];
+    unsigned short tab_n_[MAX_ARGS];
     Kind kind_[MAX_ARGS];
     size_t used_ = 0;
     int n_ = 0;

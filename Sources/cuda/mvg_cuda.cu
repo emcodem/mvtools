@@ -42,6 +42,25 @@ namespace mvg
       static DumpState d;
       return d;
     }
+
+    // writes the device allocation from p to its end into path; returns the byte count
+    size_t dump_buffer(const void *p, const char *path)
+    {
+      unsigned long long base = 0;
+      size_t size = 0;
+      size_t bytes = 0;
+      if (p && state().range(&base, &size, (unsigned long long)p) == 0)
+        bytes = (size_t)(base + size - (unsigned long long)p);
+      std::vector<char> h(bytes);
+      if (bytes)
+        cudaMemcpy(h.data(), p, bytes, cudaMemcpyDeviceToHost);
+      if (FILE *bf = std::fopen(path, "wb"))
+      {
+        std::fwrite(h.data(), 1, bytes, bf);
+        std::fclose(bf);
+      }
+      return bytes;
+    }
   }
 
   bool dump_enabled = std::getenv("MVC_SLANG_DUMP") != nullptr;
@@ -82,23 +101,23 @@ namespace mvg
         std::fprintf(f, "\n");
         continue;
       }
+      if (a.kind(i) == Args::TAB)
+      {
+        // tab <name> <entries> <filled>, then one buffer per entry: call_<seq>_<name>.<k>.bin
+        int filled;
+        std::memcpy(&filled, a.data(i), sizeof filled);
+        std::fprintf(f, "tab %s %d %d\n", a.name(i), a.tab_size(i), filled);
+        for (int k = 0; k < a.tab_size(i); k++)
+        {
+          std::snprintf(path, sizeof path, "%s/call_%05ld_%s.%d.bin", d.dir, id, a.name(i), k);
+          std::fprintf(f, "buf %s.%d tab %zu\n", a.name(i), k, dump_buffer(a.tab_entry(i, k), path));
+        }
+        continue;
+      }
       const void *p;
       std::memcpy(&p, a.data(i), sizeof p);
-      unsigned long long base = 0;
-      size_t size = 0;
-      size_t bytes = 0;
-      if (p && d.range(&base, &size, (unsigned long long)p) == 0)
-        bytes = (size_t)(base + size - (unsigned long long)p);
-      std::vector<char> h(bytes);
-      if (bytes)
-        cudaMemcpy(h.data(), p, bytes, cudaMemcpyDeviceToHost);
       std::snprintf(path, sizeof path, "%s/call_%05ld_%s.bin", d.dir, id, a.name(i));
-      if (FILE *bf = std::fopen(path, "wb"))
-      {
-        std::fwrite(h.data(), 1, bytes, bf);
-        std::fclose(bf);
-      }
-      std::fprintf(f, "buf %s %s %zu\n", a.name(i), a.kind(i) == Args::RO ? "ro" : "rw", bytes);
+      std::fprintf(f, "buf %s %s %zu\n", a.name(i), a.kind(i) == Args::RO ? "ro" : "rw", dump_buffer(p, path));
     }
     std::fclose(f);
   }
