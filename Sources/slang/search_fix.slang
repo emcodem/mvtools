@@ -86,6 +86,23 @@ int wave_plan(int search_type, int radius)
 }
 
 groupshared uint s_src[2 * BW_MAX]; // the source block of the current and of the next block
+// the same for 8-bit samples (half the words): a smaller static shared footprint lets the driver keep the small
+// shared-memory carve-out (more L1 cache for the reference planes)
+groupshared uint s_src8[2 * BW_MAX / 2];
+// word i of the 16x16 source buffers of the luma-only instances (s_src8 for 8-bit samples, s_src for 16-bit)
+uint src16_ld<let PB : int>(int i)
+{
+    if (PB == 1)
+        return s_src8[i];
+    return s_src[i];
+}
+void src16_st<let PB : int>(int i, uint v)
+{
+    if (PB == 1)
+        s_src8[i] = v;
+    else
+        s_src[i] = v;
+}
 // the same for the larger blocks: up to 512 words per block, and up to 1536 (32x32 luma and two 32x32 chroma blocks of
 // 16-bit samples). Each instance uses the smallest buffer its blocks fit (a larger static shared footprint costs L1
 // cache: measured +13 % kernel time with the 12 KB buffer on 16x16 blocks).
@@ -361,8 +378,8 @@ int eval16<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR
         const uint w0 = R[b], w1 = R[b + 1], w2 = R[b + sw], w3 = R[b + sw + 1];
         const uint sh = uint(8 * (off & 3));
         const int q = sbase + rg * 4 + cg;
-        sum = sad_u8x4(funnel_r(w0, w1, sh), s_src[q]);
-        sum = sad_u8x4(funnel_r(w2, w3, sh), s_src[q + 32]) + sum;
+        sum = sad_u8x4(funnel_r(w0, w1, sh), src16_ld<PB>(q));
+        sum = sad_u8x4(funnel_r(w2, w3, sh), src16_ld<PB>(q + 32)) + sum;
     }
     else
     {
@@ -765,6 +782,13 @@ int p3_index(FixArgs a, int blky, int bx, int dir, bool is_top, bool is_bottom)
 
 int pen(int p, int s) { return mul_shr8(p, s); }
 
+// (cx, cy) inside [dx_min, dx_max) x [dy_min, dy_max), written with & instead of && (a short-circuit chain turns into
+// nested branches in the generated code, which the compiler makes select chains instead of one predicate chain)
+bool mv_ok(int cx, int cy, int dx_min, int dx_max, int dy_min, int dy_max)
+{
+    return (cx >= dx_min) & (cy >= dy_min) & (cx < dx_max) & (cy < dy_max);
+}
+
 // WF: the calling wave waits until the row above has finished the blocks that block bx reads (every lane polls the
 // same counter, one request per wave); seen: the progress last read by this thread
 void wf_wait<let WF : int>(FixArgs a, RWStructuredBuffer<int> pay, int blky, int bx, int lag, bool is_top,
@@ -1166,7 +1190,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
         if (EV == 1)
         {
             if (tid < BW)
-                s_src[tid] = src_word<T, PB>(a, src0, src0w, tid, start, blky);
+                src16_st<PB>(tid, src_word<T, PB>(a, src0, src0w, tid, start, blky));
         }
         else
         {
@@ -1326,7 +1350,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                     const int dxp = pred.x - cx, dyp = pred.y - cy;
                     const int dist = int(uint(dxp * dxp) + uint(dyp * dyp));
                     const int cost = (int(uint(nlambda) * uint(dist)) >> (16 - a.bits)) + sads[3 + i];
-                    cst[3 + i] = (cx >= dx_min && cy >= dy_min && cx < dx_max && cy < dy_max) ? cost : INT_MAX;
+                    cst[3 + i] = mv_ok(cx, cy, dx_min, dx_max, dy_min, dy_max) ? cost : INT_MAX;
                 }
                 const int vx[7] = { 0, gv.x, pred.x, p0.x, p1.x, p2.x, p3.x };
                 const int vy[7] = { fsh, gv.y, pred.y, p0.y, p1.y, p2.y, p3.y };
@@ -1385,7 +1409,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                     for (int c = warp; c < n; c += 8)
                     {
                         const int cx = best_x + f_fix_dx[off + c], cy = best_y + f_fix_dy[off + c];
-                        if (cx >= dx_min && cy >= dy_min && cx < dx_max && cy < dy_max)
+                        if (mv_ok(cx, cy, dx_min, dx_max, dy_min, dy_max))
                         {
                             int sc;
                             const int sl = eval_ev<EV, PB, B>(a, rw32, rw64, rb, sbase, x0, y0, x1, y1, cx, cy, lane, sc);
@@ -1416,7 +1440,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                         const int cx = best_x + f_fix_dx[off + cc], cy = best_y + f_fix_dy[off + cc];
                         const int sl = stg == 0 ? f_slU[min(cc, 19)] : f_slH[min(cc, 7)];
                         const int sc = LUMA ? 0 : (stg == 0 ? f_scU[min(cc, 19)] : f_scH[min(cc, 7)]);
-                        if (c < n && cx >= dx_min && cy >= dy_min && cx < dx_max && cy < dy_max)
+                        if ((c < n) & mv_ok(cx, cy, dx_min, dx_max, dy_min, dy_max))
                         {
                             const int dxp = pred.x - cx, dyp = pred.y - cy;
                             const int dist = int(uint(dxp * dxp) + uint(dyp * dyp));
@@ -1445,7 +1469,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
             for (int c = warp; c < ring_n; c += 8)
             {
                 const int cx = best_x + f_ring_dx[c], cy = best_y + f_ring_dy[c];
-                if (cx >= dx_min && cy >= dy_min && cx < dx_max && cy < dy_max)
+                if (mv_ok(cx, cy, dx_min, dx_max, dy_min, dy_max))
                 {
                     int sc;
                     const int sl = eval_ev<EV, PB, B>(a, rw32, rw64, rb, sbase, x0, y0, x1, y1, cx, cy, lane, sc);
@@ -1460,7 +1484,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
             if (EV == 1)
             {
                 if (has_next && tid < BW)
-                    s_src[((it + 1) & 1) * BW + tid] = stage;
+                    src16_st<PB>(((it + 1) & 1) * BW + tid, stage);
             }
             else
             {
@@ -1492,14 +1516,14 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                     const int cx = best_x + rdx[k], cy = best_y + rdy[k];
                     const int sl = f_slR[min(c, 47)];
                     const int sc = LUMA ? 0 : f_scR[min(c, 47)];
-                    if (c < ring_n && cx >= dx_min && cy >= dy_min && cx < dx_max && cy < dy_max)
+                    if ((c < ring_n) & mv_ok(cx, cy, dx_min, dx_max, dy_min, dy_max))
                     {
                         const int dxp = pred.x - cx, dyp = pred.y - cy;
                         const int dist = int(uint(dxp * dxp) + uint(dyp * dyp));
                         int t = (int(uint(nlambda) * uint(dist)) >> (16 - a.bits)) + sl + pen(a.pnew, sl);
                         if (!LUMA)
                             t += sc + pen(a.pnew, sc);
-                        if (t < min_cost && t < lc)
+                        if (t < min(min_cost, lc))
                         {
                             lc = t;
                             li = c;

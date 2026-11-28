@@ -5,6 +5,13 @@
 
 #include <cuda_runtime.h>
 
+// Launch bounds of the generated kernels (slangc writes no __launch_bounds__ for [numthreads]). Without them ptxas
+// held the slice search at 63 registers (99 with them) and recomputed addresses and loop constants inside its block
+// loop (+9 % instructions there). A function-like macro only expands
+// where the name is followed by "(", i.e. at the kernel definition, not at MVG_KERNEL(name) in the launcher.
+#define k_sfix16_u8(...) __launch_bounds__(256, 1) k_sfix16_u8(__VA_ARGS__)
+#define k_sfix16_u16(...) __launch_bounds__(256, 1) k_sfix16_u16(__VA_ARGS__)
+
 // warp-wide integer sum / minimum, all 32 lanes active: one REDUX instruction on 8.0+, xor butterflies below
 __device__ __forceinline__ int mvc_wave_add(int v)
 {
