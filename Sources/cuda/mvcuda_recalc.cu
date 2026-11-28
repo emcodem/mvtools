@@ -9,6 +9,7 @@
 
 #include "mvcuda_internal.h"
 #include "mvcuda_refine.cuh"
+#include "mvcuda_search_slang.h"
 
 #include <cuda_runtime.h>
 
@@ -373,7 +374,33 @@ static int recalc_dev(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp,
       {
         const int warps_per_block = 4;
         const int blocks = (int)((n_new + warps_per_block - 1) / warps_per_block);
-        k_recalc<<<blocks, 32 * warps_per_block, 0, st>>>(a);
+        if (mvc_slang_search::on_recalc())
+        {
+          mvc_slang_search::RecalcArgs sa;
+          static_assert(sizeof(sa) == sizeof(int) * 38, "RecalcArgs layout");
+          for (int p = 0; p < 3; p++)
+          {
+            sa.ew[p] = a.ew[p];
+            sa.hpad[p] = a.hpad[p];
+            sa.vpad[p] = a.vpad[p];
+          }
+          sa.ext_w0 = a.ext_w0; sa.ext_h0 = a.ext_h0; sa.pel = a.pel; sa.log_pel = a.log_pel; sa.bits = a.bits;
+          sa.log_x_uv = a.log_x_uv; sa.log_y_uv = a.log_y_uv; sa.blk_x = a.blk_x; sa.blk_y = a.blk_y;
+          sa.ov_x = a.ov_x; sa.ov_y = a.ov_y; sa.n_blk_x = a.n_blk_x; sa.n_blk_y = a.n_blk_y;
+          sa.old_n_x = a.old_n_x; sa.old_n_y = a.old_n_y; sa.old_size_x = a.old_size_x; sa.old_size_y = a.old_size_y;
+          sa.old_ov_x = a.old_ov_x; sa.old_ov_y = a.old_ov_y; sa.log_pel_old = a.log_pel_old;
+          sa.lambda_level = a.lambda_level; sa.pnew = a.pnew; sa.th_sad = a.th_sad; sa.smooth = a.smooth;
+          sa.radius = a.radius; sa.chroma_scale = a.chroma_scale; sa.n_slices = a.n_slices;
+          sa.search_type = a.search_type; sa.has_chroma = a.has_chroma;
+          const void *src[3] = { a.src[0], a.src[1], a.src[2] };
+          const void *refs[48];
+          for (int p = 0; p < 3; p++)
+            for (int i = 0; i < MVCUDA_MAX_SUB; i++)
+              refs[p * 16 + i] = a.ref[p][i];
+          mvc_slang_search::recalc((int)sizeof(pix), blocks, st, sa, src, refs, a.old_vec, a.out);
+        }
+        else
+          k_recalc<<<blocks, 32 * warps_per_block, 0, st>>>(a);
       }
       RC_CHECK(cudaGetLastError());
       RC_CHECK(cudaMemcpyAsync(pin ? (void *)(pin + old_bytes) : (void *)out_vectors, a.out, new_bytes, cudaMemcpyDeviceToHost, st));
