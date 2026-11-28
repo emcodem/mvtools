@@ -9,8 +9,10 @@
 // that every symbol exists) and return "no device" (-1), a null handle or nothing.
 #include "mvcuda.h"
 #include "mvcuda_internal.h"
+#include "mvg.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -46,23 +48,62 @@ extern "C" int mvcuda_device_info(int device, char *name, int name_len, int *cc_
   return 0;
 }
 
-// a round trip through device memory and a device-to-device copy: 0 = pass, -1 no device, -2 failure
+// copies (host -> device -> device -> host) and one kernel launch that uses a buffer table, a read-write buffer, plain
+// values and a wave sum (k_vk_selftest), checked on the host: 0 = pass, -1 no device, -2 failure
 extern "C" int mvcuda_selftest()
 {
   if (!mvc::use_device())
     return -1;
-  std::vector<unsigned> a(4096), b(4096, 0);
-  for (size_t i = 0; i < a.size(); i++)
-    a[i] = (unsigned)(i * 2654435761u);
-  void *d0 = nullptr, *d1 = nullptr;
+  const int n = 4096;
+  std::vector<unsigned> a(n), b(n, 0), got(n, 0), want(n);
+  for (int i = 0; i < n; i++)
+    a[i] = (unsigned)(i * 2654435761u) >> 20;
+  void *d0 = nullptr, *d1 = nullptr, *t[4] = {}, *o = nullptr;
   int rc = -2;
-  if (cudaMalloc(&d0, 4 * a.size()) == cudaSuccess && cudaMalloc(&d1, 4 * a.size()) == cudaSuccess &&
-      cudaMemcpy(d0, a.data(), 4 * a.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
-      cudaMemcpy(d1, d0, 4 * a.size(), cudaMemcpyDeviceToDevice) == cudaSuccess &&
-      cudaMemcpy(b.data(), d1, 4 * b.size(), cudaMemcpyDeviceToHost) == cudaSuccess && a == b)
+  bool ok = cudaMalloc(&d0, 4 * n) == cudaSuccess && cudaMalloc(&d1, 4 * n) == cudaSuccess &&
+    cudaMalloc(&o, 4 * n) == cudaSuccess && cudaMemcpy(d0, a.data(), 4 * n, cudaMemcpyHostToDevice) == cudaSuccess &&
+    cudaMemcpy(d1, d0, 4 * n, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+    cudaMemcpy(b.data(), d1, 4 * n, cudaMemcpyDeviceToHost) == cudaSuccess && a == b;
+  // table entry k: the elements i with i % 4 == k of a
+  for (int k = 0; k < 4 && ok; k++)
+  {
+    std::vector<unsigned> part(n / 4);
+    for (int j = 0; j < n / 4; j++)
+      part[j] = a[4 * j + k];
+    ok = cudaMalloc(&t[k], 4 * (n / 4)) == cudaSuccess &&
+      cudaMemcpy(t[k], part.data(), 4 * (n / 4), cudaMemcpyHostToDevice) == cudaSuccess;
+  }
+  if (ok)
+  {
+    const int bias = 7;
+    mvg::Args args;
+    args.tab<4>("tab", (const unsigned *const *)t, 4).rw("outp", (unsigned *)o).val("n", n).val("bias", bias);
+    ok = mvg::dispatch(MVG_KERNEL(k_vk_selftest), dim3(n / 64), dim3(64), nullptr, args) == cudaSuccess &&
+      cudaMemcpy(got.data(), o, 4 * n, cudaMemcpyDeviceToHost) == cudaSuccess;
+    for (int w = 0; w < n; w += 32)
+    {
+      unsigned sum = 0;
+      for (int i = w; i < w + 32; i++)
+        sum += a[i] + bias;
+      for (int i = w; i < w + 32; i++)
+        want[i] = (a[i] + bias) * 2u + (sum << 16);
+    }
+    if (ok && got != want && std::getenv("MVG_VK_LOG"))
+      for (int i = 0; i < n; i++)
+        if (got[i] != want[i])
+        {
+          std::fprintf(stderr, "mvtools_gpu: selftest element %d: %08x, expected %08x\n", i, got[i], want[i]);
+          if (i > 8) break;
+        }
+    ok = ok && got == want;
+  }
+  if (ok)
     rc = 0;
   cudaFree(d0);
   cudaFree(d1);
+  cudaFree(o);
+  for (void *p : t)
+    cudaFree(p);
   return rc;
 }
 
