@@ -14,6 +14,8 @@
 #error "define SPLAT_EXACT (0 or 1) and KN(name) before including mvc_splat_kernels.slang"
 #endif
 
+import mvc_wide;
+
 static const bool EX = SPLAT_EXACT != 0;
 
 float exp_ref(float x)
@@ -347,11 +349,22 @@ struct LevelField
 
 struct SideSample { float vx, vy, mc, st; bool zero; }
 
-SideSample side_at(StructuredBuffer<float> G, LevelField f, int x, int y)
+// PL: plain loads (ld_plain)
+float ldf<let PL : bool>(StructuredBuffer<float> b, int i)
+{
+    if (PL)
+        return ld_plain(b, i);
+    return b[i];
+}
+
+SideSample side_at(StructuredBuffer<float> G, LevelField f, int x, int y) { return side_at_p<false, 0>(G, f, x, y); }
+
+// PL: plain loads; SM: 0 = test f.stride, 1 / 2 = f.stride known to be non-zero / zero (loops versioned by the caller)
+SideSample side_at_p<let PL : bool, let SM : int>(StructuredBuffer<float> G, LevelField f, int x, int y)
 {
     float v[4];
     float is = 1.0f;
-    if (f.stride != 0)
+    if (SM == 1 || (SM == 0 && f.stride != 0))
     {
         const int X = x * f.stride, Y = y * f.stride, sh = f.sh, msk = (1 << sh) - 1;
         const float fs = float(1 << sh), ifs = pow2_recip(sh);
@@ -364,7 +377,8 @@ SideSample side_at(StructuredBuffer<float> G, LevelField f, int x, int y)
         for (int c = 0; c < 4; c++)
         {
             const int p = c * n;
-            float a = G[p + r0 + c0], b = G[p + r0 + c1], cc = G[p + r1 + c0], e = G[p + r1 + c1];
+            float a = ldf<PL>(G, p + r0 + c0), b = ldf<PL>(G, p + r0 + c1), cc = ldf<PL>(G, p + r1 + c0),
+                  e = ldf<PL>(G, p + r1 + c1);
             if (c < 2)
             {
                 a = a * fs; b = b * fs; cc = cc * fs; e = e * fs;
@@ -380,7 +394,7 @@ SideSample side_at(StructuredBuffer<float> G, LevelField f, int x, int y)
         const int n = f.gw * f.gh, i = min(y, f.gh - 1) * f.gw + min(x, f.gw - 1);
         [ForceUnroll]
         for (int c = 0; c < 4; c++)
-            v[c] = G[c * n + i];
+            v[c] = ldf<PL>(G, c * n + i);
     }
     SideSample r;
     r.vx = v[0] * is;
@@ -466,11 +480,12 @@ void KN(k_splat_s)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform
 // order
 struct Splat { float lt0, lt1, lt2, wt; int cell; bool ok; };
 
-Splat splat_of(StructuredBuffer<float> pic, int w, int h, StructuredBuffer<float> G, LevelField f, int x, int y, int corner)
+Splat splat_of<let PL : bool, let SM : int>(StructuredBuffer<float> pic, int w, int h, StructuredBuffer<float> G,
+    LevelField f, int x, int y, int corner)
 {
     Splat r = {};
     r.ok = false;
-    const SideSample t = side_at(G, f, x, y);
+    const SideSample t = side_at_p<PL, SM>(G, f, x, y);
     if (t.zero)
         return r;
     const float px = float(x) + t.vx, py = float(y) + t.vy;
@@ -499,9 +514,9 @@ Splat splat_of(StructuredBuffer<float> pic, int w, int h, StructuredBuffer<float
         oy = 1;
     }
     const int n = w * h, i = y * w + x;
-    r.lt0 = (pic[i] * t.mc) * a;
-    r.lt1 = (pic[n + i] * t.mc) * a;
-    r.lt2 = (pic[2 * n + i] * t.mc) * a;
+    r.lt0 = (ldf<PL>(pic, i) * t.mc) * a;
+    r.lt1 = (ldf<PL>(pic, n + i) * t.mc) * a;
+    r.lt2 = (ldf<PL>(pic, 2 * n + i) * t.mc) * a;
     r.wt = a * t.mc;
     r.cell = (int(iy) + oy) * (w + 1) + int(ix) + ox;
     r.ok = true;
@@ -517,10 +532,37 @@ void KN(k_keys)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> p
     const int x = int(t.x), y = int(t.y);
     if (x >= w || y >= h)
         return;
-    const Splat s = splat_of(pic, w, h, G, f, x, y, corner);
+    const Splat s = splat_of<false, 0>(pic, w, h, G, f, x, y, corner);
     const int i = y * w + x;
     key[i] = s.ok ? uint(s.cell) : none;
     idx[i] = uint(i);
+}
+
+// the group of cell k starting at sorted position j, added in order. Each group is a serial chain of dependent loads
+// (key, idx, field, picture): plain loads (ld_plain)
+void ordered_group<let SM : int>(int j, uint k, StructuredBuffer<float> pic, int w, int h, StructuredBuffer<float> G,
+    LevelField f, int corner, StructuredBuffer<uint> key, StructuredBuffer<uint> idx, RWStructuredBuffer<float> acc)
+{
+    const int n = w * h;
+    const int an = (w + 1) * (h + 1), ki = int(k);
+    float s0 = acc[ki], s1 = acc[an + ki], s2 = acc[2 * an + ki], s3 = acc[3 * an + ki];
+    // key[j] == k (the caller checked it); the next position's key and source index are loaded before the current
+    // splat is computed, so they are in flight together with its field and picture loads (same order of the sums)
+    uint src = ld_plain(idx, j);
+    for (int q = j; ; q++)
+    {
+        const int qn = min(q + 1, n - 1);
+        const uint kn = ld_plain(key, qn), sn = ld_plain(idx, qn);
+        const Splat s = splat_of<true, SM>(pic, w, h, G, f, int(src % uint(w)), int(src / uint(w)), corner);
+        s0 = s0 + s.lt0;
+        s1 = s1 + s.lt1;
+        s2 = s2 + s.lt2;
+        s3 = s3 + s.wt;
+        if (q + 1 >= n || kn != k)
+            break;
+        src = sn;
+    }
+    acc[ki] = s0; acc[an + ki] = s1; acc[2 * an + ki] = s2; acc[3 * an + ki] = s3;
 }
 
 // one thread per sorted position; the first of each cell's group adds the whole group in order
@@ -534,21 +576,14 @@ void KN(k_ordered)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float
     const int j = int(t.x);
     if (j >= n)
         return;
-    const uint k = key[j];
-    if (k == none || (j > 0 && key[j - 1] == k))
+    const uint k = ld_plain(key, j);
+    if (k == none || (j > 0 && ld_plain(key, j - 1) == k))
         return;
-    const int an = (w + 1) * (h + 1), ki = int(k);
-    float s0 = acc[ki], s1 = acc[an + ki], s2 = acc[2 * an + ki], s3 = acc[3 * an + ki];
-    for (int q = j; q < n && key[q] == k; q++)
-    {
-        const uint src = idx[q];
-        const Splat s = splat_of(pic, w, h, G, f, int(src % uint(w)), int(src / uint(w)), corner);
-        s0 = s0 + s.lt0;
-        s1 = s1 + s.lt1;
-        s2 = s2 + s.lt2;
-        s3 = s3 + s.wt;
-    }
-    acc[ki] = s0; acc[an + ki] = s1; acc[2 * an + ki] = s2; acc[3 * an + ki] = s3;
+    // the loop in two versions on the uniform field kind (as the hand compiler unswitched it)
+    if (f.stride != 0)
+        ordered_group<1>(j, k, pic, w, h, G, f, corner, key, idx, acc);
+    else
+        ordered_group<2>(j, k, pic, w, h, G, f, corner, key, idx, acc);
 }
 #endif
 
@@ -1262,6 +1297,156 @@ void KN(k_solve)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform S
     outp[(2 * c + 1) * np + i] = (a * b2 - bxy * b1) / det;
 }
 
+#if !SPLAT_EXACT
+// k_terms + refine_box sums + k_solve in one pass per 16 x 16 tile of candidate z (fast variant, box radius r other
+// than the default 7): the five weighted terms of the tile and its box apron are computed into group-shared memory,
+// box-summed there (sliding sums along rows, then along columns) and solved, so the 5 term planes never travel through
+// device memory. Same zero padding outside the picture as the box sums. Block 32 x 8. Group-shared capacity: one entry
+// point per radius class (k_refine_fused_r4 / _r8 / _r12: radius up to 4 / 8 / 12, 5 (16 + 2 r)(32 + 2 r) floats);
+// larger radii take the plane-wise path.
+static const int RF_T = 16;
+groupshared float rf_sm4[5 * (RF_T + 8) * (2 * RF_T + 8)];
+groupshared float rf_sm8[5 * (RF_T + 16) * (2 * RF_T + 16)];
+groupshared float rf_sm12[5 * (RF_T + 24) * (2 * RF_T + 24)];
+interface IRfSh
+{
+    static float ld(int i);
+    static void st(int i, float v);
+}
+struct RfSh4 : IRfSh
+{
+    static float ld(int i) { return rf_sm4[i]; }
+    static void st(int i, float v) { rf_sm4[i] = v; }
+}
+struct RfSh8 : IRfSh
+{
+    static float ld(int i) { return rf_sm8[i]; }
+    static void st(int i, float v) { rf_sm8[i] = v; }
+}
+struct RfSh12 : IRfSh
+{
+    static float ld(int i) { return rf_sm12[i]; }
+    static void st(int i, float v) { rf_sm12[i] = v; }
+}
+
+void refine_fused_body<S : IRfSh>(uint3 gt, uint3 gid, StructuredBuffer<float> cur, StructuredBuffer<float> vecs,
+    StructuredBuffer<float> d, StructuredBuffer<float> err, int w, int h, int neg, float eps, float wscale, int r,
+    RWStructuredBuffer<float> outp)
+{
+    const int HH = RF_T + 2 * r, HW = RF_T + 2 * r, c = int(gid.z);
+    const int nt = 256;
+    const int tid = int(gt.y) * 32 + int(gt.x);
+    const int x0 = int(gid.x) * RF_T - r, y0 = int(gid.y) * RF_T - r;
+    const int np = w * h;
+    // T: [5][HH][HW] terms, later [5][RF_T][RF_T] column sums; Hs (at hs0): [5][HH][RF_T] row sums
+    const int tp = HH * HW, hp = HH * RF_T, vp = RF_T * RF_T, hs0 = 5 * HH * HW;
+    const int eo = c * np, vxo = 2 * c * np, vyo = vxo + np;
+    const float nis = fast_div(-1.0f, wscale);
+    // 1. terms (as k_terms), zero outside the picture
+    for (int k = tid; k < tp; k += nt)
+    {
+        const int ly = k / HW, lx = k - ly * HW, x = x0 + lx, y = y0 + ly;
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f, t4 = 0.0f;
+        if (x >= 0 && x < w && y >= 0 && y < h)
+        {
+            const int i = y * w + x;
+            const float gx = (cur[i - x + min(x + 1, w - 1)] - cur[i - x + max(x - 1, 0)]) * 0.5f;
+            const float gy = (cur[min(y + 1, h - 1) * w + x] - cur[max(y - 1, 0) * w + x]) * 0.5f;
+            const float ixx = gx * gx, iyy = gy * gy, ixy = gx * gy;
+            const float wt = fast_exp(err[eo + i] * nis);
+            float vx = vecs[vxo + i], vy = vecs[vyo + i];
+            if (neg != 0)
+            {
+                vx = -vx;
+                vy = -vy;
+            }
+            const float dd = d[eo + i];
+            float b1 = ixx * vx + ixy * vy;
+            b1 = b1 + gx * dd;
+            float b2 = ixy * vx + iyy * vy;
+            b2 = b2 + gy * dd;
+            t0 = b1 * wt;
+            t1 = b2 * wt;
+            t2 = (ixx + eps) * wt;
+            t3 = (iyy + eps) * wt;
+            t4 = ixy * wt;
+        }
+        S.st(k, t0);
+        S.st(tp + k, t1);
+        S.st(2 * tp + k, t2);
+        S.st(3 * tp + k, t3);
+        S.st(4 * tp + k, t4);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // 2. row sums: item = (term, apron row, segment of 8 columns)
+    const int size = 2 * r + 1;
+    const int SEG = 8, NSX = RF_T / SEG, NSY = RF_T / SEG;
+    for (int it = tid; it < 5 * HH * NSX; it += nt)
+    {
+        const int sg = it % NSX, ly = (it / NSX) % HH, t = it / (NSX * HH), xs = sg * SEG;
+        const int row = t * tp + ly * HW + xs;
+        const int o = hs0 + t * hp + ly * RF_T + xs;
+        float s = 0.0f;
+        for (int i = 0; i < size; i++)
+            s += S.ld(row + i);
+        S.st(o, s);
+        [ForceUnroll]
+        for (int x = 1; x < SEG; x++)
+        {
+            s += S.ld(row + x + 2 * r) - S.ld(row + x - 1);
+            S.st(o + x, s);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // 3. column sums: item = (term, column, segment of 8 rows) -> T reused as [5][RF_T][RF_T]
+    for (int it = tid; it < 5 * RF_T * NSY; it += nt)
+    {
+        const int lx = it % RF_T, sg = (it / RF_T) % NSY, t = it / (RF_T * NSY), ys = sg * SEG;
+        const int col = hs0 + t * hp + ys * RF_T + lx;
+        const int o = t * vp + ys * RF_T + lx;
+        float s = 0.0f;
+        for (int i = 0; i < size; i++)
+            s += S.ld(col + i * RF_T);
+        S.st(o, s);
+        [ForceUnroll]
+        for (int y = 1; y < SEG; y++)
+        {
+            s += S.ld(col + (y + 2 * r) * RF_T) - S.ld(col + (y - 1) * RF_T);
+            S.st(o + y * RF_T, s);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // 4. solve (as k_solve, one reciprocal of the determinant)
+    for (int k = tid; k < vp; k += nt)
+    {
+        const int x = x0 + r + k % RF_T, y = y0 + r + k / RF_T;
+        if (x < w && y < h)
+        {
+            const float b1 = S.ld(k), b2 = S.ld(vp + k), a = S.ld(2 * vp + k), cc = S.ld(3 * vp + k),
+                        bxy = S.ld(4 * vp + k);
+            const float id = 1.0f / (a * cc - bxy * bxy);
+            const int i = y * w + x;
+            outp[vxo + i] = (cc * b1 - bxy * b2) * id;
+            outp[vyo + i] = (a * b2 - bxy * b1) * id;
+        }
+    }
+}
+
+#define RF_ENTRY(R)                                                                                                    \
+[shader("compute")]                                                                                                   \
+[numthreads(32, 8, 1)]                                                                                                \
+void KN(k_refine_fused_r##R)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> cur, \
+    uniform StructuredBuffer<float> vecs, uniform StructuredBuffer<float> d, uniform StructuredBuffer<float> err,     \
+    uniform int w, uniform int h, uniform int neg, uniform float eps, uniform float wscale, uniform int r,            \
+    uniform RWStructuredBuffer<float> outp)                                                                           \
+{                                                                                                                     \
+    refine_fused_body<RfSh##R>(gt, gid, cur, vecs, d, err, w, h, neg, eps, wscale, r, outp);                          \
+}
+RF_ENTRY(4)
+RF_ENTRY(8)
+RF_ENTRY(12)
+#endif
+
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void KN(k_neg)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> inp, uniform int n,
@@ -1270,6 +1455,86 @@ void KN(k_neg)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> in
     const int i = int(t.x);
     if (i < n)
         outp[i] = -inp[i];
+}
+
+// fminf(c, v) for c > 0: v when v < c, else c (also for a NaN v); CUDA fminf, written out elsewhere (min() leaves the
+// NaN case open there)
+float fmin_cap(float c, float v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "fminf($0, $1)";
+    default:
+        return v < c ? v : c;
+    }
+}
+
+// ---- pair-statistic sums: per row r of the window [y0, y1) x [x0, x1), the double sums of the capped match errors
+// of the forward field of P (rows[r]) and of the backward field of N (rows[n_rows + r]), added in column order as the
+// CPU does. rows holds the binary64 bits (2 words per value). SOFT: the integer double addition also on CUDA (test
+// entry k_tf_rows_s; every target without fp64 takes it anyway, bit-identical, see mvc_wide.slang)
+uint2 tf_add<let SOFT : bool>(uint2 acc, float v)
+{
+    if (SOFT)
+        return f64_add_soft(acc, f64_of_f32(v));
+    return f64_add_f32(acc, v);
+}
+
+void tf_rows_body<let SOFT : bool>(uint3 t, StructuredBuffer<float> fP, StructuredBuffer<float> fN, int W, int H, int x0,
+    int x1, int y0, int y1, float cap, RWStructuredBuffer<uint> rows)
+{
+    const int r = int(t.x), n_rows = y1 - y0;
+    if (r >= n_rows)
+        return;
+    const int o = 2 * W * H + (y0 + r) * W;
+    uint2 rP = uint2(0u, 0u), rN = uint2(0u, 0u);
+    // chunks of 8 columns issue their loads together (plain loads: few threads, latency-bound); the sums stay in
+    // column order
+    int x = x0;
+    for (; x + 8 <= x1; x += 8)
+    {
+        float a[8], b[8];
+        [ForceUnroll]
+        for (int u = 0; u < 8; u++)
+        {
+            a[u] = fmin_cap(cap, ld_plain(fP, o + x + u));
+            b[u] = fmin_cap(cap, ld_plain(fN, o + x + u));
+        }
+        [ForceUnroll]
+        for (int u = 0; u < 8; u++)
+        {
+            rP = tf_add<SOFT>(rP, a[u]);
+            rN = tf_add<SOFT>(rN, b[u]);
+        }
+    }
+    for (; x < x1; x++)
+    {
+        rP = tf_add<SOFT>(rP, fmin_cap(cap, ld_plain(fP, o + x)));
+        rN = tf_add<SOFT>(rN, fmin_cap(cap, ld_plain(fN, o + x)));
+    }
+    rows[2 * r] = rP.x;
+    rows[2 * r + 1] = rP.y;
+    rows[2 * (n_rows + r)] = rN.x;
+    rows[2 * (n_rows + r) + 1] = rN.y;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void KN(k_tf_rows)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> fP, uniform StructuredBuffer<float> fN,
+    uniform int W, uniform int H, uniform int x0, uniform int x1, uniform int y0, uniform int y1, uniform float cap,
+    uniform RWStructuredBuffer<uint> rows)
+{
+    tf_rows_body<false>(t, fP, fN, W, H, x0, x1, y0, y1, cap, rows);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void KN(k_tf_rows_s)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> fP, uniform StructuredBuffer<float> fN,
+    uniform int W, uniform int H, uniform int x0, uniform int x1, uniform int y0, uniform int y1, uniform float cap,
+    uniform RWStructuredBuffer<uint> rows)
+{
+    tf_rows_body<true>(t, fP, fN, W, H, x0, x1, y0, y1, cap, rows);
 }
 
 // ---- input / output conversion (codes <-> 4:4:4 samples) -----------------------------------------------------------

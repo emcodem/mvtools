@@ -233,5 +233,30 @@ namespace mvc_slang_pc
     a.ro("vec", vec).ro("h0", h0).val("replace", replace).rw("wp", wp).rw("glob", glob ? glob : wp);
     return pc_dispatch(MVG_KERNEL(k_wp_glob), g, b, st, a) == cudaSuccess;
   }
+
+  struct PcVotesArg { int v0[4]; int vo[3]; };
+
+  bool votes(cudaStream_t st, const float *bv, const float *h0, const int *v0, const int *vo, int nv, long long *key,
+    long long *wq, long long *sum, float *glob)
+  {
+    if (nv < 1)
+      return false;
+    PcVotesArg V;
+    for (int i = 0; i < 4; i++)
+      V.v0[i] = v0[i];
+    for (int i = 0; i < 3; i++)
+      V.vo[i] = vo[i];
+    mvg::Args a;
+    a.ro("bv", bv).ro("h0", h0).val("V", V).rw("key", (uint2 *)key).rw("wq", (uint2 *)wq);
+    if (pc_dispatch(MVG_KERNEL(k_pc_votes), (nv + 255) / 256, 256, st, a) != cudaSuccess)
+      return false;
+    mvg::Args s;
+    s.ro("key", (const uint2 *)key).ro("wq", (const uint2 *)wq).val("nv", nv).rw("sum", (uint2 *)sum);
+    if (pc_dispatch(MVG_KERNEL(k_pc_vote_sums), nv, 128, st, s) != cudaSuccess)
+      return false;
+    mvg::Args gl;
+    gl.ro("key", (const uint2 *)key).ro("sum", (const uint2 *)sum).val("nv", nv).rw("glob", glob);
+    return pc_dispatch(MVG_KERNEL(k_pc_glob), 1, 512, st, gl) == cudaSuccess;
+  }
 }
 #endif

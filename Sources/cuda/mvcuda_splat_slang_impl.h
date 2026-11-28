@@ -282,6 +282,49 @@ void solve(dim3 g, dim3 b, cudaStream_t st, const float *Bs, int w, int h, float
   mvg::dispatch(SPLK(k_solve), g, b, st, a);
 }
 
+#if !SPLAT_SL_EXACT
+// the fused refinement tile for box radius r (not 7: the strip kernel); false when no entry covers r or its block does
+// not fit twice into an SM's shared memory (one block per SM leaves it latency-bound): the plane-wise path then runs
+bool refine_fused(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d, const float *err,
+  int w, int h, int neg, float eps, float wscale, int r, float *out)
+{
+  const int R = r <= 4 ? 4 : r <= 8 ? 8 : r <= 12 ? 12 : 0;
+  if (!R)
+    return false;
+  static const mvg::Kernel ks[3] = { SPLK(k_refine_fused_r4), SPLK(k_refine_fused_r8), SPLK(k_refine_fused_r12) };
+  const mvg::Kernel &k = ks[R / 4 - 1];
+  static int per_sm = -1, reserved = 0;
+  if (per_sm < 0)
+  {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, dev);
+    cudaDeviceGetAttribute(&per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev);
+    // latency-bound: prefer the largest shared-memory carve-out so more tiles fit per SM
+    for (const mvg::Kernel &q : ks)
+      cudaFuncSetAttribute(q.fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+  }
+  const size_t need = sizeof(float) * 5 * (16 + 2 * R) * (32 + 2 * R);
+  if (2 * (need + (size_t)reserved) > (size_t)per_sm)
+    return false;
+  mvg::Args a;
+  a.ro("cur", cur).ro("vecs", vecs).ro("d", d).ro("err", err).val("w", w).val("h", h).val("neg", neg).val("eps", eps)
+    .val("wscale", wscale).val("r", r).rw("outp", out);
+  return mvg::dispatch(k, g, b, st, a) == cudaSuccess;
+}
+#endif
+
+// MVC_F64SOFT=1: the integer double addition also on CUDA (the form other targets take; a test of its exactness)
+void tf_rows(dim3 g, dim3 b, cudaStream_t st, const float *fP, const float *fN, int W, int H, int x0, int x1, int y0,
+  int y1, float cap, double *rows)
+{
+  static const bool soft = std::getenv("MVC_F64SOFT") && std::getenv("MVC_F64SOFT")[0] == '1';
+  mvg::Args a;
+  a.ro("fP", fP).ro("fN", fN).val("W", W).val("H", H).val("x0", x0).val("x1", x1).val("y0", y0).val("y1", y1)
+    .val("cap", cap).rw("rows", (uint32_t *)rows);
+  mvg::dispatch(soft ? SPLK(k_tf_rows_s) : SPLK(k_tf_rows), g, b, st, a);
+}
+
 void neg(dim3 g, dim3 b, cudaStream_t st, const float *in, size_t n, float *out)
 {
   mvg::Args a;

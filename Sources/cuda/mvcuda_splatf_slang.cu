@@ -8,6 +8,7 @@
 #include "splat_fast_slang.cu"
 
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
