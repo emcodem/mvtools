@@ -1,6 +1,6 @@
 // Launchers of the SplatFps kernels written in Slang (Sources/slang/splat_hot.slang, compiled to CUDA at build time,
 // MVTOOLS_SLANG=ON). The fast variant calls them instead of its own kernels of the same name for the kernels whose
-// bit is set in the environment variable MVC_SLANG (1 k_splat, 2 k_refine_strip<7>, 4 k_assign, 8 k_boxs_h).
+// name is in the environment variable MVC_SLANG (mvg.h): splat (all four), k_splat, k_refine, k_assign, k_boxs_h.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -9,7 +9,7 @@ namespace mvc_slang
 {
   enum : unsigned { SPLAT = 1, REFINE = 2, ASSIGN = 4, BOXS_H = 8 };
 
-  // bits of MVC_SLANG (0 without MVTOOLS_SLANG or without the variable)
+  // kernels enabled by MVC_SLANG (0 without MVTOOLS_SLANG or without the variable)
   unsigned mask();
 
   // the scalar part of a level field

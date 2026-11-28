@@ -1,0 +1,353 @@
+// Shared helpers of all mvtools kernels written in Slang (imported with `import mvc_common;`). Files named mvc_*.slang
+// are modules: the build compiles only the other .slang files, each to one generated CUDA source.
+//
+// Each helper has a CUDA path (`__intrinsic_asm`: the plain CUDA intrinsic, or a device function of
+// Sources/cuda/mvc_slang_prelude.h, which the launcher includes before the generated source) and a generic path for
+// SPIR-V / Metal. Wave helpers assume a full 32-lane wave with all lanes active: on CUDA they use the full-mask warp
+// intrinsics (Slang's own wave functions make the CUDA output track the active-lane mask with a ballot at every branch,
+// which costs time and is not needed at these call sites); other backends run kernels that use them with 32-lane waves.
+
+// ---- math ----------------------------------------------------------------------------------------------------------
+// single-precision exp / division with the fast hardware approximations (CUDA __expf / __fdividef)
+public float fast_exp(float x)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__expf($0)";
+    default:
+        return exp(x);
+    }
+}
+
+public float fast_div(float a, float b)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__fdividef($0, $1)";
+    default:
+        return a / b;
+    }
+}
+
+public static const float INF = asfloat(0x7f800000u);
+
+public int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// 2^-k for 0 <= k < 127
+public float pow2_recip(int k) { return asfloat(uint((127 - k) << 23)); }
+
+// ---- atomics -------------------------------------------------------------------------------------------------------
+// atomic add of 4 consecutive floats starting at element i (i % 4 == 0): one float4 atomic on CUDA 9.0+, 4 scalar
+// atomics elsewhere (float atomics on Vulkan need VK_EXT_shader_atomic_float, on Metal Apple7+)
+public void atomic_add4(RWStructuredBuffer<float> acc, uint i, float4 v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "mvc_atomic_add4(&(($0)[$1]), $2)";
+    default:
+        float o;
+        InterlockedAdd(acc[i], v.x, o);
+        InterlockedAdd(acc[i + 1], v.y, o);
+        InterlockedAdd(acc[i + 2], v.z, o);
+        InterlockedAdd(acc[i + 3], v.w, o);
+    }
+}
+
+public void atomic_addf(RWStructuredBuffer<float> acc, uint i, float v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "atomicAdd(&(($0)[$1]), $2)";
+    default:
+        float o;
+        InterlockedAdd(acc[i], v, o);
+    }
+}
+
+// ---- wave (32 lanes, all active) -----------------------------------------------------------------------------------
+public int wave_lane() { return int(WaveGetLaneIndex()); }
+
+// value of lane l
+public int wave_read(int v, int l)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_sync(0xffffffffu, $0, $1)";
+    default:
+        return WaveReadLaneAt(v, l);
+    }
+}
+public uint wave_read(uint v, int l)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_sync(0xffffffffu, $0, $1)";
+    default:
+        return WaveReadLaneAt(v, l);
+    }
+}
+public float wave_read(float v, int l)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_sync(0xffffffffu, $0, $1)";
+    default:
+        return WaveReadLaneAt(v, l);
+    }
+}
+
+public int wave_lane0(int v) { return wave_read(v, 0); }
+
+// value of lane (lane ^ m)
+public int wave_xor(int v, int m)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_xor_sync(0xffffffffu, $0, $1)";
+    default:
+        return WaveReadLaneAt(v, int(WaveGetLaneIndex()) ^ m);
+    }
+}
+public uint wave_xor(uint v, int m)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_xor_sync(0xffffffffu, $0, $1)";
+    default:
+        return WaveReadLaneAt(v, int(WaveGetLaneIndex()) ^ m);
+    }
+}
+public float wave_xor(float v, int m)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_xor_sync(0xffffffffu, $0, $1)";
+    default:
+        return WaveReadLaneAt(v, int(WaveGetLaneIndex()) ^ m);
+    }
+}
+
+// value of lane (lane - d), own value for lane < d (CUDA __shfl_up_sync)
+public int wave_up(int v, int d)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_up_sync(0xffffffffu, $0, $1)";
+    default:
+        const int l = int(WaveGetLaneIndex());
+        const int r = WaveReadLaneAt(v, max(l - d, 0));
+        return l >= d ? r : v;
+    }
+}
+public float wave_up(float v, int d)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_up_sync(0xffffffffu, $0, $1)";
+    default:
+        const int l = int(WaveGetLaneIndex());
+        const float r = WaveReadLaneAt(v, max(l - d, 0));
+        return l >= d ? r : v;
+    }
+}
+
+// value of lane (lane + d), own value for lane + d > 31 (CUDA __shfl_down_sync)
+public int wave_down(int v, int d)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_down_sync(0xffffffffu, $0, $1)";
+    default:
+        const int l = int(WaveGetLaneIndex());
+        const int r = WaveReadLaneAt(v, min(l + d, 31));
+        return l + d <= 31 ? r : v;
+    }
+}
+public float wave_down(float v, int d)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_down_sync(0xffffffffu, $0, $1)";
+    default:
+        const int l = int(WaveGetLaneIndex());
+        const float r = WaveReadLaneAt(v, min(l + d, 31));
+        return l + d <= 31 ? r : v;
+    }
+}
+
+// shift by one lane where lane 0 / lane 31 only need some value (the caller ignores it there)
+public float wave_up1(float v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_up_sync(0xffffffffu, $0, 1)";
+    default:
+        return WaveReadLaneAt(v, max(int(WaveGetLaneIndex()) - 1, 0));
+    }
+}
+public float4 wave_up1(float4 v) { return float4(wave_up1(v.x), wave_up1(v.y), wave_up1(v.z), wave_up1(v.w)); }
+public int wave_up1i(int v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_up_sync(0xffffffffu, $0, 1)";
+    default:
+        return WaveReadLaneAt(v, max(int(WaveGetLaneIndex()) - 1, 0));
+    }
+}
+public int wave_down1i(int v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_down_sync(0xffffffffu, $0, 1)";
+    default:
+        return WaveReadLaneAt(v, min(int(WaveGetLaneIndex()) + 1, 31));
+    }
+}
+
+public bool wave_all(bool b)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "(__all_sync(0xffffffffu, $0) != 0)";
+    default:
+        return WaveActiveAllTrue(b);
+    }
+}
+public bool wave_any(bool b)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "(__any_sync(0xffffffffu, $0) != 0)";
+    default:
+        return WaveActiveAnyTrue(b);
+    }
+}
+// bit l set: b is true in lane l
+public uint wave_ballot(bool b)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__ballot_sync(0xffffffffu, $0)";
+    default:
+        return WaveActiveBallot(b).x;
+    }
+}
+
+// sums / minimum over the wave by xor butterflies (every lane gets the result; same order on all backends)
+public int wave_sum(int v)
+{
+    [ForceUnroll] for (int m = 16; m >= 1; m >>= 1) v += wave_xor(v, m);
+    return v;
+}
+public float wave_sum(float v)
+{
+    [ForceUnroll] for (int m = 16; m >= 1; m >>= 1) v += wave_xor(v, m);
+    return v;
+}
+public uint wave_min(uint v)
+{
+    [ForceUnroll] for (int m = 16; m >= 1; m >>= 1) v = min(v, wave_xor(v, m));
+    return v;
+}
+
+// ---- integer SIMD ----------------------------------------------------------------------------------------------------
+// sum of |a.byte[k] - b.byte[k]| over the 4 bytes (CUDA __vsadu4)
+public uint sad_u8x4(uint a, uint b)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__vsadu4($0, $1)";
+    default:
+        uint s = 0;
+        [ForceUnroll] for (int k = 0; k < 32; k += 8)
+        {
+            const int x = int((a >> k) & 0xffu), y = int((b >> k) & 0xffu);
+            s += uint(abs(x - y));
+        }
+        return s;
+    }
+}
+
+// c + sum of a.byte[k] * b.byte[k], bytes signed (CUDA __dp4a with int operands)
+public int dot_s8x4(int a, int b, int c)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__dp4a($0, $1, $2)";
+    default:
+        int s = c;
+        [ForceUnroll] for (int k = 0; k < 32; k += 8)
+            s += ((a << (24 - k)) >> 24) * ((b << (24 - k)) >> 24);
+        return s;
+    }
+}
+
+// c + sum of a.byte[k] * b.byte[k], bytes unsigned (CUDA __dp4a with unsigned operands)
+public uint dot_u8x4(uint a, uint b, uint c)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__dp4a($0, $1, $2)";
+    default:
+        uint s = c;
+        [ForceUnroll] for (int k = 0; k < 32; k += 8)
+            s += ((a >> k) & 0xffu) * ((b >> k) & 0xffu);
+        return s;
+    }
+}
+
+// bytes of the 8-byte value (hi:lo) selected by s (CUDA __byte_perm)
+public uint byte_perm(uint lo, uint hi, uint s)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__byte_perm($0, $1, $2)";
+    default:
+        uint r = 0;
+        [ForceUnroll] for (int k = 0; k < 4; k++)
+        {
+            const uint sel = (s >> (4 * k)) & 7u;
+            const uint w = sel < 4 ? lo : hi;
+            r |= ((w >> (8 * (sel & 3u))) & 0xffu) << (8 * k);
+        }
+        return r;
+    }
+}
+
+// (hi:lo) >> (n & 31), low 32 bits (CUDA __funnelshift_r)
+public uint funnel_r(uint lo, uint hi, uint n)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__funnelshift_r($0, $1, $2)";
+    default:
+        const uint s = n & 31u;
+        return s == 0 ? lo : ((lo >> s) | (hi << (32 - s)));
+    }
+}

@@ -15,29 +15,44 @@ set(MVCUDA_SOURCES
   mvcuda_analyse_8_p2.cu mvcuda_analyse_16_p3.cu mvcuda_analyse_8_p3.cu
   mvcuda_super_8.cu mvcuda_super_16.cu mvcuda_recalc_8.cu mvcuda_recalc_16.cu
   mvcuda_flow_8.cu mvcuda_flow_16.cu mvcuda_nvof_vec_8.cu mvcuda_nvof_vec_16.cu mvcuda_nvenc_vec_8.cu mvcuda_nvenc_vec_16.cu
-  mvcuda_splat.cu mvcuda_splat_exact.cu mvcuda_splat_fast.cu mvcuda_splat_slang.cu)
+  mvcuda_splat.cu mvcuda_splat_exact.cu mvcuda_splat_fast.cu mvg_cuda.cu)
 
-add_library(mvtools_cuda SHARED ${MVCUDA_SOURCES})
+# launchers of Slang kernels: mvcuda_<module>_slang.cu (compiled in both builds; without MVTOOLS_SLANG they are stubs)
+file(GLOB MVCUDA_SLANG_LAUNCHERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mvcuda_*_slang.cu")
 
-# Experimental: SplatFps kernels written in Slang (Sources/slang), compiled to CUDA by slangc at build time and picked
-# at run time per kernel with MVC_SLANG (mvcuda_splat_slang.h). The generated k_splat uses float4 atomics: compute
-# capability 9.0+ architectures only (e.g. -DMVTOOLS_CUDA_ARCH=120-real).
-option(MVTOOLS_SLANG "SplatFps hot kernels from Slang sources (needs slangc)" OFF)
+add_library(mvtools_cuda SHARED ${MVCUDA_SOURCES} ${MVCUDA_SLANG_LAUNCHERS})
+
+# Kernels written in Slang (Sources/slang): slangc compiles every .slang file there except the shared modules
+# (mvc_*.slang, imported by the others) to <name>_slang.cu in the build folder at build time. The one .cu file of a
+# module that launches its kernels includes mvg.h and then the generated source. While modules move from hand-written
+# CUDA to Slang, the run-time switch is MVC_SLANG (mvg.h); MVTOOLS_SLANG=OFF builds only the hand-written kernels.
+option(MVTOOLS_SLANG "kernels from the Slang sources (needs slangc)" OFF)
 if(MVTOOLS_SLANG)
-  set(MVTOOLS_SLANG_FLAGS "-O3" CACHE STRING "slangc flags of the SplatFps Slang kernels")
+  set(MVTOOLS_SLANG_FLAGS "-O3" CACHE STRING "slangc flags of the Slang kernels")
   separate_arguments(_slang_flags NATIVE_COMMAND "${MVTOOLS_SLANG_FLAGS}")
   find_program(SLANGC_EXECUTABLE slangc HINTS "$ENV{SLANG_DIR}/bin" "C:/dev/tools/slang/v2026.23/bin" REQUIRED)
-  set(_slang_src "${CMAKE_CURRENT_SOURCE_DIR}/../slang/splat_hot.slang")
-  set(_slang_out "${CMAKE_CURRENT_BINARY_DIR}/splat_hot_slang.cu")
-  add_custom_command(OUTPUT "${_slang_out}"
-    COMMAND "${SLANGC_EXECUTABLE}" "${_slang_src}" -target cuda ${_slang_flags} -o "${_slang_out}"
-    DEPENDS "${_slang_src}"
-    COMMENT "slangc: splat_hot.slang -> CUDA")
-  add_custom_target(mvtools_cuda_slang DEPENDS "${_slang_out}")
+  set(_slang_dir "${CMAKE_CURRENT_SOURCE_DIR}/../slang")
+  file(GLOB _slang_all CONFIGURE_DEPENDS "${_slang_dir}/*.slang")
+  file(GLOB _slang_modules CONFIGURE_DEPENDS "${_slang_dir}/mvc_*.slang")
+  set(_slang_outs)
+  foreach(_src IN LISTS _slang_all)
+    if(_src IN_LIST _slang_modules)
+      continue()
+    endif()
+    get_filename_component(_name "${_src}" NAME_WE)
+    set(_out "${CMAKE_CURRENT_BINARY_DIR}/${_name}_slang.cu")
+    add_custom_command(OUTPUT "${_out}"
+      COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda ${_slang_flags} -o "${_out}"
+      DEPENDS "${_src}" ${_slang_modules}
+      COMMENT "slangc: ${_name}.slang -> CUDA")
+    list(APPEND _slang_outs "${_out}")
+  endforeach()
+  add_custom_target(mvtools_cuda_slang DEPENDS ${_slang_outs})
   add_dependencies(mvtools_cuda mvtools_cuda_slang)
   target_include_directories(mvtools_cuda PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_definitions(mvtools_cuda PRIVATE MVC_SLANG)
-  set_source_files_properties(mvcuda_splat_slang.cu PROPERTIES OBJECT_DEPENDS "${_slang_out}")
+  # a launcher includes its generated source: rebuild the launchers when any generated source changes
+  set_source_files_properties(${MVCUDA_SLANG_LAUNCHERS} PROPERTIES OBJECT_DEPENDS "${_slang_outs}")
 endif()
 # SplatFps exact variant: float arithmetic in source order (no a * b + c contraction), bit-identical with the CPU
 # reference in splatfps/core
