@@ -124,8 +124,8 @@ namespace mvc_slang_ko
     static const char *const RN[SL_REFS] = { "r0", "r1", "r2", "r3", "r4" };
     mvg::Args a;
     a.ro("edi", edi).ro("d1", (const uint8_t *)k.d1[0].p).ro("d2", (const uint8_t *)k.d2[0].p);
-    for (int j = 0; j < SL_REFS; j++) // references past nref (never read) repeat edi
-      a.ro(RN[j], j < k.nref ? (const uint8_t *)k.ref[j][0].p : edi);
+    for (int j = 0; j < SL_REFS; j++) // references past nref repeat the first (the clamp reads all 5), or edi if none
+      a.ro(RN[j], j < k.nref ? (const uint8_t *)k.ref[j][0].p : (k.nref ? (const uint8_t *)k.ref[0][0].p : edi));
     a.rw("dst", (uint8_t *)k.d[0].p).ro("lut", k.lut[0] ? (const uint8_t *)k.lut[0] : edi)
       .ro("lutp", k.lutp[0] ? (const uint8_t *)k.lutp[0] : edi).val("k", v);
     mvg::dispatch(KO_K(sharp), grid, dim3(256), st, a);

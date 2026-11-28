@@ -317,11 +317,13 @@ bool refine_fused(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float
 }
 #endif
 
-// MVC_F64SOFT=1: the integer double addition also on CUDA (the form other targets take; a test of its exactness)
-void tf_rows(dim3 g, dim3 b, cudaStream_t st, const float *fP, const float *fN, int W, int H, int x0, int x1, int y0,
+// MVC_F64SOFT=1: the integer double addition also on CUDA (the form other targets take; a test of its exactness).
+// The kernel takes one thread per sum: 2 x (y1 - y0) threads in blocks of 64 (g of the caller counts one per row).
+void tf_rows(dim3, dim3 b, cudaStream_t st, const float *fP, const float *fN, int W, int H, int x0, int x1, int y0,
   int y1, float cap, double *rows)
 {
   static const bool soft = std::getenv("MVC_F64SOFT") && std::getenv("MVC_F64SOFT")[0] == '1';
+  const dim3 g((2 * (y1 - y0) + 63) / 64);
   mvg::Args a;
   a.ro("fP", fP).ro("fN", fN).val("W", W).val("H", H).val("x0", x0).val("x1", x1).val("y0", y0).val("y1", y1)
     .val("cap", cap).rw("rows", (uint32_t *)rows);

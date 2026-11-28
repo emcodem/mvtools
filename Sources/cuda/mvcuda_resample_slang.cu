@@ -115,8 +115,8 @@ namespace mvc_slang_rs
     static const char *const RN[BB_REFS] = { "r0", "r1", "r2", "r3", "r4" };
     mvg::Args a3;
     a3.ro("thin", b.thin[0]).ro("mid", (const uint8_t *)b.mid).ro("off2", b.off2).ro("c2", b.c2);
-    for (int j = 0; j < BB_REFS; j++) // references past nref (never read) repeat thin
-      a3.ro(RN[j], j < b.nref ? b.ref[j][0] : b.thin[0]);
+    for (int j = 0; j < BB_REFS; j++) // references past nref repeat the first (the clamp reads all 5), or thin if none
+      a3.ro(RN[j], j < b.nref ? b.ref[j][0] : (b.nref ? b.ref[0][0] : b.thin[0]));
     a3.rw("dst", b.dst[0]).val("b", v);
     mvg::dispatch(b16 ? MVG_KERNEL(k_bb_final_u16) : MVG_KERNEL(k_bb_final_u8), gf, dim3(128), st, a3);
   }

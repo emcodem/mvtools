@@ -115,33 +115,91 @@ void h_pass<T : ICcPix>(int tid, int x, int r, StructuredBuffer<T> src, int src_
     inter[r * dw + x] = min(max(acc, p.ilo), p.ihi);
 }
 
-// one thread per output sample of rows row_first + j * row_step; the taps are read from the table directly (the same
-// address in all lanes: one cached load per wave), no group-shared copy or barrier
-void v_pass<T : ICcPix>(int tid, int x, int j, StructuredBuffer<float> inter, int dw, int sh, RWStructuredBuffer<T> dst,
+// one thread per two output samples (rows j0 = 2 jp and j0 + 1 of rows row_first + j * row_step): the taps are read
+// from the table once for both sums (the same address in all lanes: one cached load per wave). Chunks of 8 taps whose
+// samples and taps are loaded together before the fma, then the rest (the V kernels have 8 k + 1 taps); each sum in
+// tap order
+void v_pass<T : ICcPix>(int tid, int x, int jp, StructuredBuffer<float> inter, int dw, int sh, RWStructuredBuffer<T> dst,
     int dst_off, int row_first, int row_step, int nrows, int factor_v, StructuredBuffer<int> ti,
     StructuredBuffer<float> tw, int krec, int kw, Params p)
 {
-    if (x >= dw || j >= nrows)
+    const int j0 = 2 * jp;
+    if (x >= dw || j0 >= nrows)
         return;
+    const bool has1 = j0 + 1 < nrows;
     const int first = ti[krec], n = ti[krec + 1];
-    const int y = row_first + j * row_step;
-    const int base = y * factor_v + first;
-    float acc = 0.0f;
-    if (base >= 0 && base + n <= sh)
+    const int y0 = row_first + j0 * row_step, y1 = has1 ? y0 + row_step : y0;
+    const int b0 = y0 * factor_v + first, b1 = y1 * factor_v + first; // b1 >= b0
+    float a0 = 0.0f, a1 = 0.0f;
+    int t = 0;
+    if (b0 >= 0 && b1 + n <= sh)
     {
-        // all taps inside the plane (the whole group takes this branch or not)
-        for (int t = 0; t < n; ++t)
-            acc = fma_rn(tw[kw + t], inter[(base + t) * dw + x], acc);
+        // all taps of both sums inside the plane
+        int i0 = b0 * dw + x, i1 = b1 * dw + x;
+        for (; t + 8 <= n; t += 8)
+        {
+            float v0[8], v1[8], c[8];
+            [ForceUnroll]
+            for (int u = 0; u < 8; u++)
+            {
+                v0[u] = inter[i0 + u * dw];
+                v1[u] = inter[i1 + u * dw];
+            }
+            [ForceUnroll]
+            for (int u = 0; u < 8; u++)
+                c[u] = tw[kw + t + u];
+            [ForceUnroll]
+            for (int u = 0; u < 8; u++)
+            {
+                a0 = fma_rn(c[u], v0[u], a0);
+                a1 = fma_rn(c[u], v1[u], a1);
+            }
+            i0 += 8 * dw;
+            i1 += 8 * dw;
+        }
+        for (; t < n; ++t)
+        {
+            const float c = tw[kw + t];
+            a0 = fma_rn(c, inter[i0], a0);
+            a1 = fma_rn(c, inter[i1], a1);
+            i0 += dw;
+            i1 += dw;
+        }
     }
     else
     {
-        for (int t = 0; t < n; ++t)
-            acc = fma_rn(tw[kw + t], inter[border_index(base + t, sh, p.mirror) * dw + x], acc);
+        for (; t + 8 <= n; t += 8)
+        {
+            float v0[8], v1[8], c[8];
+            [ForceUnroll]
+            for (int u = 0; u < 8; u++)
+            {
+                v0[u] = inter[border_index(b0 + t + u, sh, p.mirror) * dw + x];
+                v1[u] = inter[border_index(b1 + t + u, sh, p.mirror) * dw + x];
+            }
+            [ForceUnroll]
+            for (int u = 0; u < 8; u++)
+                c[u] = tw[kw + t + u];
+            [ForceUnroll]
+            for (int u = 0; u < 8; u++)
+            {
+                a0 = fma_rn(c[u], v0[u], a0);
+                a1 = fma_rn(c[u], v1[u], a1);
+            }
+        }
+        for (; t < n; ++t)
+        {
+            const float c = tw[kw + t];
+            a0 = fma_rn(c, inter[border_index(b0 + t, sh, p.mirror) * dw + x], a0);
+            a1 = fma_rn(c, inter[border_index(b1 + t, sh, p.mirror) * dw + x], a1);
+        }
     }
     // o + 0.5 is exact in float32 for |o| < 2^22, so this equals the CPU output rule
-    const float r = acc + 0.5f;
-    const int q = int(p.trunc_rule != 0 ? trunc(r) : floor(r));
-    dst[dst_off + y * dw + x] = T.store(min(max(p.offset + q, p.olo), p.ohi), p);
+    const float r0 = a0 + 0.5f, r1 = a1 + 0.5f;
+    const int q0 = int(p.trunc_rule != 0 ? trunc(r0) : floor(r0)), q1 = int(p.trunc_rule != 0 ? trunc(r1) : floor(r1));
+    dst[dst_off + y0 * dw + x] = T.store(min(max(p.offset + q0, p.olo), p.ohi), p);
+    if (has1)
+        dst[dst_off + y1 * dw + x] = T.store(min(max(p.offset + q1, p.olo), p.ohi), p);
 }
 
 #define CC_ENTRIES(SUF, T) \

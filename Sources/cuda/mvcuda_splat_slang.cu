@@ -5,7 +5,11 @@
 
 #ifdef MVC_SLANG
 #include "mvg.h"
+// slangc writes no launch bounds for [numthreads]: give the 256-thread strip refinement the same bound as the CUDA
+// kernel (ptxas then keeps more values in registers: 54 instead of 40, fewer address recomputations)
+#define k_refine_strip7(...) __launch_bounds__(256) k_refine_strip7(__VA_ARGS__)
 #include "splat_hot_slang.cu"
+#undef k_refine_strip7
 
 namespace mvc_slang
 {

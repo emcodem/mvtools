@@ -293,18 +293,12 @@ void bb_final<T : IPix>(int p, int x, int y, StructuredBuffer<T> thin, Structure
     }
     if (b.nref != 0)
     {
+        // all 5 references without a condition, so the 5 loads are issued together: the host repeats r0 for the
+        // references past nref, which leaves the maximum and the minimum unchanged
         int up = 0, lo = b.maxv;
-        [ForceUnroll]
-        for (int j = 0; j < 5; j++)
-        {
-            if (j < b.nref)
-            {
-                const StructuredBuffer<T> rb = j == 0 ? r0 : (j == 1 ? r1 : (j == 2 ? r2 : (j == 3 ? r3 : r4)));
-                const int r = T.get(rb[o]);
-                up = r > up ? r : up;
-                lo = r < lo ? r : lo;
-            }
-        }
+        const int v0 = T.get(r0[o]), v1 = T.get(r1[o]), v2 = T.get(r2[o]), v3 = T.get(r3[o]), v4 = T.get(r4[o]);
+        up = max(max(max(up, v0), max(v1, v2)), max(v3, v4));
+        lo = min(min(min(lo, v0), min(v1, v2)), min(v3, v4));
         up = up + b.sovs > b.maxv ? b.maxv : up + b.sovs;
         lo = lo - b.sovs < 0 ? 0 : lo - b.sovs;
         v = v < up ? v : up;

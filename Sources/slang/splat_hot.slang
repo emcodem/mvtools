@@ -237,9 +237,14 @@ void k_refine_strip7(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
         qj[u] = q / RAW;
         qx[u] = q - qj[u] * RAW;
     }
-    for (int k = 0; k < RNCH; k++)
+    // chunks in groups of RS_RING / RS_CH = 4: within a group the ring slots of a chunk are compile-time constants
+    // (immediate group-shared offsets instead of per-sample slot arithmetic in vector registers)
+    for (int m = 0; m < RNCH; m += RS_RING / RS_CH)
+    [ForceUnroll]
+    for (int q = 0; q < RS_RING / RS_CH; q++)
+    if (m + q < RNCH)
     {
-        const int a0 = k * RS_CH;
+        const int a0 = (m + q) * RS_CH;
         // 1. terms of rows a0 .. a0 + RS_CH - 1
         [ForceUnroll]
         for (int u = 0; u < 2; u++)

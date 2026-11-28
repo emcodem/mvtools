@@ -478,18 +478,12 @@ void sharp_body<T : IPix>(int tid, int bx, int by, int p, StructuredBuffer<T> ed
         const int o = base + y * pitch + x;
         if (k.nref != 0)
         {
+            // all 5 references without a condition, so the 5 loads are issued together: the host repeats r0 for the
+            // references past nref, which leaves the maximum and the minimum unchanged
             int up = 0, dn = k.maxv;
-            [ForceUnroll]
-            for (int j = 0; j < 5; j++)
-            {
-                if (j < k.nref)
-                {
-                    const StructuredBuffer<T> rb = j == 0 ? r0 : (j == 1 ? r1 : (j == 2 ? r2 : (j == 3 ? r3 : r4)));
-                    const int v = T.get(rb[o]);
-                    up = max(up, v);
-                    dn = min(dn, v);
-                }
-            }
+            const int v0 = T.get(r0[o]), v1 = T.get(r1[o]), v2 = T.get(r2[o]), v3 = T.get(r3[o]), v4 = T.get(r4[o]);
+            up = max(max(max(up, v0), max(v1, v2)), max(v3, v4));
+            dn = min(min(min(dn, v0), min(v1, v2)), min(v3, v4));
             up = min(up + k.sovs, k.maxv);
             dn = max(dn - k.sovs, 0);
             res = max(min(res, up), dn); // min with the bright limit, then max with the dark one
