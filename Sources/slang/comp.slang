@@ -509,9 +509,14 @@ void subpel_body<T : __BuiltinIntegerType>(uint3 gt, uint3 gid, SubArgs a, Struc
     if (x >= ew)
         return;
     const int o = y * ew + x;
-    dst[uint(a.sof[3 * p] + o)] = __intCast<T>(sp_horz(false, x, ew, x0, a.maxv));
-    dst[uint(a.sof[3 * p + 1] + o)] = __intCast<T>(sp_col[int(gt.x) + 2]);
-    dst[uint(a.sof[3 * p + 2] + o)] = __intCast<T>(sp_horz(true, x, ew, x0, a.maxv));
+    // plane offsets by constant index plus a select on the (uniform) plane: an array index computed at run time from a
+    // small parameter block compiles to a compare chain over all 9 entries on CUDA
+    const int s0 = p == 0 ? a.sof[0] : (p == 1 ? a.sof[3] : a.sof[6]);
+    const int s1 = p == 0 ? a.sof[1] : (p == 1 ? a.sof[4] : a.sof[7]);
+    const int s2 = p == 0 ? a.sof[2] : (p == 1 ? a.sof[5] : a.sof[8]);
+    dst[uint(s0 + o)] = __intCast<T>(sp_horz(false, x, ew, x0, a.maxv));
+    dst[uint(s1 + o)] = __intCast<T>(sp_col[int(gt.x) + 2]);
+    dst[uint(s2 + o)] = __intCast<T>(sp_horz(true, x, ew, x0, a.maxv));
 }
 
 [shader("compute")]
