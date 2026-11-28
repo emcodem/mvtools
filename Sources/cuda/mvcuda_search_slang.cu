@@ -50,7 +50,7 @@ namespace mvc_slang_search
     mvg::dispatch(MVG_KERNEL(k_glob_interp_s), dim3(1 + (fa.n_blk_x * fa.n_blk_y + 1023) / 1024), dim3(1024), st, a);
   }
 
-  void search_fix_any(int bytes, int ev, bool gen, cudaStream_t st, const FixArgs &fa, const void *const src[3],
+  void search_fix_any(int bytes, int ev, int gen, cudaStream_t st, const FixArgs &fa, const void *const src[3],
     const void *const refs[48], int *pay, int *glob, int *freq)
   {
     mvg::Args a;
@@ -65,8 +65,29 @@ namespace mvc_slang_search
     const int spw = 4 / bytes;
     const bool large = ev == 0 && (fa.bs_x * fa.bs_y + 2 * fa.cw * fa.ch + spw - 1) / spw > 512;
     if (large)
-      k = gen ? (bytes == 1 ? MVG_KERNEL(k_sgen_e0l_u8) : MVG_KERNEL(k_sgen_e0l_u16))
+      k = gen == 2 ? (bytes == 1 ? MVG_KERNEL(k_stm_e0l_u8) : MVG_KERNEL(k_stm_e0l_u16))
+        : gen ? (bytes == 1 ? MVG_KERNEL(k_sgen_e0l_u8) : MVG_KERNEL(k_sgen_e0l_u16))
               : (bytes == 1 ? MVG_KERNEL(k_sfix_e0l_u8) : MVG_KERNEL(k_sfix_e0l_u16));
+    else if (gen == 2)
+      switch (ev * 2 + (bytes == 2 ? 1 : 0))
+      {
+      case 0: k = MVG_KERNEL(k_stm_e0_u8); break;
+      case 1: k = MVG_KERNEL(k_stm_e0_u16); break;
+      case 2: k = MVG_KERNEL(k_stm_e1_u8); break;
+      case 3: k = MVG_KERNEL(k_stm_e1_u16); break;
+      case 4: k = MVG_KERNEL(k_stm_e2_u8); break;
+      case 5: k = MVG_KERNEL(k_stm_e2_u16); break;
+      case 6: k = MVG_KERNEL(k_stm_e3_u8); break;
+      case 7: k = MVG_KERNEL(k_stm_e3_u16); break;
+      case 8: k = MVG_KERNEL(k_stm_e4_u8); break;
+      case 9: k = MVG_KERNEL(k_stm_e4_u16); break;
+      case 10: k = MVG_KERNEL(k_stm_e5_u8); break;
+      case 11: k = MVG_KERNEL(k_stm_e5_u16); break;
+      case 14: k = MVG_KERNEL(k_stm_e7_u8); break;
+      case 15: k = MVG_KERNEL(k_stm_e7_u16); break;
+      case 16: k = MVG_KERNEL(k_stm_e8_u8); break;
+      default: k = MVG_KERNEL(k_stm_e8_u16); break;
+      }
     else if (gen)
       switch (ev * 2 + (bytes == 2 ? 1 : 0))
       {
@@ -136,7 +157,7 @@ namespace mvc_slang_search
   bool on_search() { return false; }
   void search_fix16(int, bool, cudaStream_t, const FixArgs &, const void *, const void *const[16], int *, int *, int *) {}
   void glob_interp(cudaStream_t, const FixArgs &, int *, int *, int *) {}
-  void search_fix_any(int, int, bool, cudaStream_t, const FixArgs &, const void *const[3], const void *const[48], int *, int *,
+  void search_fix_any(int, int, int, cudaStream_t, const FixArgs &, const void *const[3], const void *const[48], int *, int *,
     int *) {}
   void search_wfix16(int, int, cudaStream_t, const WfLevelsArg &, const void *const[WF_LEVELS], const void *const[16],
     const void *const[WF_LEVELS], int *, int *, int *) {}

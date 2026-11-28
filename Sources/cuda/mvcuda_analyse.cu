@@ -6105,7 +6105,14 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
           }
         }
         prev_fix = fix_level;
-        if (a.try_many)
+        if (a.try_many && a.tm_par && mvc_slang_search::on_search() && a.ticket == a.bad_flag + 1)
+        {
+          // the Slang form of k_search<true> with the Refines one per wave (MVC_SLANG=search)
+          const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
+          mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), 2, st, fa, (const void *const *)a.src,
+            (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
+        }
+        else if (a.try_many)
 #if MVC_ANALYSE_SPLIT
           MVC_AN_PARTS::search_tm_launch(&a, a.n_slices, shm, st);
 #else
