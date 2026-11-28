@@ -47,6 +47,18 @@ public int scale_chroma(int sad, int scale)
 // without 64-bit types: high and low words of the 32 x 32 multiply
 public int mul_shr8(int p, int s)
 {
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "((int)(((long long)($0) * ($1)) >> 8))"; // one wide multiply + funnel shift
+    default:
+        return mul_shr8_w(p, s);
+    }
+}
+
+// mul_shr8 from 32-bit words
+int mul_shr8_w(int p, int s)
+{
     const int hi = int(mul_hi_i32(p, s));
     const uint lo = uint(p * s);
     return int((lo >> 8) | (uint(hi) << 24));
