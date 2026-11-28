@@ -271,6 +271,20 @@ public uint wave_min(uint v)
     return v;
 }
 
+// barrier of the wave only: orders group-shared memory between the lanes of one wave (CUDA __syncwarp, a subgroup
+// barrier on SPIR-V, simdgroup_barrier on Metal). For data that only one wave writes and reads (a window per wave),
+// so the waves of a group can run independently, also through loops with different trip counts per wave.
+public void wave_sync()
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__syncwarp()";
+    default:
+        GroupMemoryBarrierWithWaveSync();
+    }
+}
+
 // ---- integer SIMD ----------------------------------------------------------------------------------------------------
 // sum of |a.byte[k] - b.byte[k]| over the 4 bytes (CUDA __vsadu4)
 public uint sad_u8x4(uint a, uint b)

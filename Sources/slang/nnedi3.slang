@@ -480,9 +480,8 @@ void nn_pred<T : IPix, S : INnSh>(int tid, int bx, int nblocks, StructuredBuffer
 // ---- k_nn_pred_mma: 16 queued pixels per wave and round; each int16 weight split into a signed high and an unsigned
 // low byte (16-bit samples the same way), each dot product put together from the partial sums in int32 (the same value
 // as the plugin's sums). In the accumulator layout lane (g, t) holds neurons 2t and 2t + 1 of every group of 8 for
-// pixels g and g + 8: the plugin's ymm lanes j & 7, visited in increasing j. W waves per group (8-bit: 1, 16-bit: 4,
-// the faster choice each), all looping together (the group barrier orders the window between the lanes); the window
-// sized for its sample parts and k steps (one array each), one window per wave.
+// pixels g and g + 8: the plugin's ymm lanes j & 7, visited in increasing j. W waves per group, each looping over its
+// own queue slices with wave barriers only (every wave has its own window, sized for its sample parts and k steps).
 interface IShw
 {
     static uint ld(int i);
@@ -599,9 +598,8 @@ void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int>(int tid, int bx,
     const int wo = warp * NP * 16 * SW; // this wave's window
     const uint n = counts[cidx];
     const int xdia = net.xdia, ydia = net.ydia, nns = net.nns, asize = net.asize;
-    for (uint bbase = uint(bx * W * 16); bbase < n; bbase += uint(nblocks * W * 16))
+    for (uint base = uint((bx * W + warp) * 16); base < n; base += uint(nblocks * W * 16))
     {
-        const uint base = bbase + uint(warp * 16);
         // window of pixel i = lane & 15, words of parity lane >> 4 (4 taps each); sum and sum of squares (int32)
         const int i = lane & 15, h = lane >> 4;
         const bool act = base + uint(i) < n;
@@ -641,7 +639,7 @@ void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int>(int tid, int bx,
             istd = rsq_hw(rsq_tab, var);
             sd = rcp_hw(rcp_tab, istd);
         }
-        GroupMemoryBarrierWithGroupSync();
+        wave_sync();
 
         // A fragments of all k steps
         uint4 a[2][KS];
@@ -676,7 +674,7 @@ void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int>(int tid, int bx,
             const int pf = int(e_f >> 30), rf = int((e_f >> 16) & 0x3fffu), cf = int(e_f & 0xffffu);
             dst[pl.off[pf] + rf * pl.pitch_d[pf] + cf] = T.make(cast_scale(acc, net.qual, pl.vmin[pf], pl.vmax[pf]));
         }
-        GroupMemoryBarrierWithGroupSync(); // the next round reuses the window
+        wave_sync(); // the next round reuses the window
     }
 }
 
