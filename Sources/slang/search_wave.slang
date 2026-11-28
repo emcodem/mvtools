@@ -163,6 +163,23 @@ int src_smp<let PB : int, let NS : int>(WRef32<NS> srcw, int k, int e)
     return int((srcw.p[k][e >> 1] >> uint(16 * (e & 1))) & 0xffffu);
 }
 
+// (w1 * s1 + w2 * s2 + w3 * s3 + w4 * s4 + add) / div >> sh in 64-bit integers (the interpolated predictor's SAD):
+// native 64-bit arithmetic on CUDA, two 32-bit words elsewhere
+int ip_sum(int w1, int w2, int w3, int w4, int s1, int s2, int s3, int s4, int add, int div, int sh)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "mvc_ip_sum($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
+    default:
+        I64 t = i64_add(i64_add(i64_add(i64_mul(w1, s1), i64_mul(w2, s2)), i64_add(i64_mul(w3, s3), i64_mul(w4, s4))),
+            i64_of(add));
+        if (div != 1)
+            t = i64_div(t, div);
+        return i64_shr_lo(t, sh);
+    }
+}
+
 // InterpolatePrediction of block index of this level from the coarser level's vectors (read past L1: other groups of
 // this launch wrote them)
 Vec w_interp(RWStructuredBuffer<int> pay, int index)
@@ -225,9 +242,7 @@ Vec w_interp(RWStructuredBuffer<int> pay, int index)
     {
         x = 9 * v1x + 3 * v2x + 3 * v3x + v4x;
         y = 9 * v1y + 3 * v2y + 3 * v3y + v4y;
-        const I64 t = i64_add(i64_add(i64_add(i64_mul(9, v1s), i64_mul(3, v2s)), i64_add(i64_mul(3, v3s), i64_of(v4s))),
-            i64_of(8));
-        sad = i64_shr_lo(t, 4);
+        sad = ip_sum(9, 3, 3, 1, v1s, v2s, v3s, v4s, 8, 1, 4);
     }
     else if (small_overlap)
     {
@@ -238,16 +253,14 @@ Vec w_interp(RWStructuredBuffer<int> pay, int index)
         const int a11 = ax1 * ay1, a12 = ax1 * ay2, a21 = ax2 * ay1, a22 = ax2 * ay2;
         x = (a11 * v1x + a21 * v2x + a12 * v3x + a22 * v4x) / normov;
         y = (a11 * v1y + a21 * v2y + a12 * v3y + a22 * v4y) / normov;
-        const I64 t = i64_add(i64_add(i64_add(i64_mul(a11, v1s), i64_mul(a21, v2s)), i64_mul(a12, v3s)),
-            i64_mul(a22, v4s));
-        sad = i64_shr_lo(i64_div(t, normov), 4);
+        sad = ip_sum(a11, a21, a12, a22, v1s, v2s, v3s, v4s, 0, normov, 4);
     }
     else
     {
         x = (v1x + v2x + v3x + v4x) << 2;
         y = (v1y + v2y + v3y + v4y) << 2;
-        const I64 t = i64_add(i64_add(i64_add(i64_of(v1s), i64_of(v2s)), i64_add(i64_of(v3s), i64_of(v4s))), i64_of(2));
-        sad = i64_shr_lo(t, 2);
+        // ((sum + 2) << 2) >> 4 in 64 bits = (sum + 2) >> 2
+        sad = ip_sum(1, 1, 1, 1, v1s, v2s, v3s, v4s, 2, 1, 2);
     }
     Vec r;
     r.x = (x >> norm_factor) << mul_factor;

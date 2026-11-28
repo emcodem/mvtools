@@ -113,3 +113,13 @@ __device__ __forceinline__ void mvc_poll_pause()
 #define k_wave32_32_16_u16(...) __maxnreg__(96) k_wave32_32_16_u16(__VA_ARGS__)
 #define k_wave32_32_32_u8(...) __maxnreg__(96) k_wave32_32_32_u8(__VA_ARGS__)
 #define k_wave32_32_32_u16(...) __maxnreg__(96) k_wave32_32_32_u16(__VA_ARGS__)
+
+// (w1 * s1 + w2 * s2 + w3 * s3 + w4 * s4 + add) / div >> sh in 64-bit integers (search_wave.slang ip_sum)
+__device__ __forceinline__ int mvc_ip_sum(int w1, int w2, int w3, int w4, int s1, int s2, int s3, int s4, int add, int div,
+  int sh)
+{
+  long long t = (long long)w1 * s1 + (long long)w2 * s2 + (long long)w3 * s3 + (long long)w4 * s4 + add;
+  if (div != 1)
+    t /= div;
+  return (int)(t >> sh);
+}
