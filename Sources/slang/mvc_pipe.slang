@@ -149,6 +149,65 @@ public int merge_w(int a, int b, int w, int inv, int bits, bool is16, bool simd)
     return (a * inv + b * w + 16384) >> 15;
 }
 
+// per-byte / per-halfword unsigned max and min of two words (CUDA __vmaxu4 / __vminu4 / __vmaxu2 / __vminu2)
+public uint vmax_u8x4(uint a, uint b)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__vmaxu4($0, $1)";
+    default:
+        uint r = 0;
+        [ForceUnroll]
+        for (int k = 0; k < 32; k += 8)
+            r |= max((a >> k) & 0xffu, (b >> k) & 0xffu) << k;
+        return r;
+    }
+}
+public uint vmin_u8x4(uint a, uint b)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__vminu4($0, $1)";
+    default:
+        uint r = 0;
+        [ForceUnroll]
+        for (int k = 0; k < 32; k += 8)
+            r |= min((a >> k) & 0xffu, (b >> k) & 0xffu) << k;
+        return r;
+    }
+}
+public uint vmax_u16x2(uint a, uint b)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__vmaxu2($0, $1)";
+    default:
+        return max(a & 0xffffu, b & 0xffffu) | (max(a >> 16, b >> 16) << 16);
+    }
+}
+public uint vmin_u16x2(uint a, uint b)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__vminu2($0, $1)";
+    default:
+        return min(a & 0xffffu, b & 0xffffu) | (min(a >> 16, b >> 16) << 16);
+    }
+}
+
+// i / n and i % n for 0 <= i < 2^20, n > 0 with rn = 1.0f / n: the float quotient of i + 0.5 is at least 0.5 / n away
+// from an integer, far more than its rounding error, so the truncation is the integer quotient
+public int div_rc(int i, int n, float rn, out int rem)
+{
+    const int q = int((float(i) + 0.5f) * rn);
+    rem = i - q * n;
+    return q;
+}
+
 // float to int, round to nearest even (CUDA __float2int_rn)
 public int f2i_rn(float x)
 {

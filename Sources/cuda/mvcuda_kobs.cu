@@ -16,6 +16,7 @@
 
 #include "mvcuda_internal.h"
 #include "mvcuda_vec4.cuh"
+#include "mvcuda_kobs_slang.h"
 
 #include <atomic>
 #include <cstdint>
@@ -48,12 +49,7 @@ namespace
     return it == g_luts.end() ? nullptr : it->second;
   }
 
-  struct Plane
-  {
-    unsigned char *p;
-    int w, h;
-    size_t pitch;     // in samples
-  };
+  using mvc_ko::Plane;
 
   // sample reads / writes of plane q as T (uint8_t or uint16_t)
   template <class T>
@@ -100,11 +96,7 @@ namespace
     return avg(a4c5, a123678);
   }
 
-  struct RgPlanes
-  {
-    Plane s[3], d[3];
-    int mode[3]; // 12 (11: RgTools' SSE4.1 mode 11 is mode 12), 20, otherwise copy
-  };
+  using mvc_ko::RgPlanes;
 
   // RemoveGrain 12 / 20 (rg_mode12_sse / rg_mode20_sse), borders copied; blockIdx.z = plane
   template <class T>
@@ -193,15 +185,7 @@ namespace
     return is_max ? __vmaxu2(a, b) : __vminu2(a, b);
   }
 
-  struct KobsPlanes
-  {
-    Plane in[3], rf[3], d[3];
-    int active[3];
-    const void *lut1[2], *lut2[2];           // [0] luma, [1] chroma
-    int n1, n2, rg_first, od;                // first-direction vertical steps, second-direction steps, deflate step, over-dilation
-    int R, C;                                // vertical / horizontal reach of one chain
-    int maxv, half;
-  };
+  using mvc_ko::KobsPlanes;
 
   // one step of a chain over the buffer region still valid (halo vr / vc around the tile): kind 0 vertical morph, 1 the
   // RemoveGrain 20 + min / max step; region coordinates are buffer rows / columns, plane coordinates gy0 + row, gx0 + col
@@ -428,7 +412,10 @@ extern "C" int mvcuda_kobs(unsigned long long input, unsigned long long ref, int
   k.maxv = max_of(*fi);
   k.half = 1 << (fi->f.bits_per_sample - 1);
   const dim3 grid((max_w + KT_X - 1) / KT_X, (max_h + KT_Y - 1) / KT_Y, fi->f.planes);
-  if (fi->f.bytes_per_sample == 2)
+  const int np = fi->f.planes, bps = fi->f.bytes_per_sample;
+  if (mvc_slang_ko::on())
+    mvc::pipe_submit([=](cudaStream_t s) { mvc_slang_ko::kobs(k, np, bps, grid, s); });
+  else if (fi->f.bytes_per_sample == 2)
     mvc::pipe_submit([=](cudaStream_t s) { k_kobs<uint16_t><<<grid, 256, 0, s>>>(k); });
   else
     mvc::pipe_submit([=](cudaStream_t s) { k_kobs<uint8_t><<<grid, 256, 0, s>>>(k); });
@@ -465,7 +452,10 @@ extern "C" int mvcuda_removegrain(unsigned long long src, const int mode[3], uns
   }
   const dim3 grid((max_w + 4 * 128 - 1) / (4 * 128), max_h, fs->f.planes); // k_rg: 4 samples per thread
   // issued by the pipeline submitter (mvcuda_internal.h)
-  if (fs->f.bytes_per_sample == 2)
+  const int np = fs->f.planes, bps = fs->f.bytes_per_sample;
+  if (mvc_slang_ko::on())
+    mvc::pipe_submit([=](cudaStream_t st) { mvc_slang_ko::rg(g, np, bps, grid, st); });
+  else if (fs->f.bytes_per_sample == 2)
     mvc::pipe_submit([=](cudaStream_t st) { k_rg<uint16_t><<<grid, 128, 0, st>>>(g); });
   else
     mvc::pipe_submit([=](cudaStream_t st) { k_rg<uint8_t><<<grid, 128, 0, st>>>(g); });
@@ -476,13 +466,7 @@ extern "C" int mvcuda_removegrain(unsigned long long src, const int mode[3], uns
 // ---- single masktools-style operations per plane (CudaLogic / CudaClamp / CudaExpand / CudaInpand / CudaLutxy) ---------
 namespace
 {
-  struct MtPlanes
-  {
-    Plane a[3], b[3], c[3], d[3];
-    int op[3];
-    const void *lut[2];             // [0] luma, [1] chroma
-    int p1, p2, maxv;
-  };
+  using mvc_ko::MtPlanes;
 
   // op: MVCUDA_MT_* (mvcuda.h); 4 neighbouring samples per thread
   template <class T>
@@ -575,7 +559,10 @@ extern "C" int mvcuda_mt(const int op[3], unsigned long long a, unsigned long lo
   m.p2 = p2;
   m.maxv = max_of(*fa);
   const dim3 grid((max_w + 4 * 128 - 1) / (4 * 128), max_h, fa->f.planes);
-  if (fa->f.bytes_per_sample == 2)
+  const int np = fa->f.planes, bps = fa->f.bytes_per_sample;
+  if (mvc_slang_ko::on())
+    mvc::pipe_submit([=](cudaStream_t s) { mvc_slang_ko::mt(m, np, bps, grid, s); });
+  else if (fa->f.bytes_per_sample == 2)
     mvc::pipe_submit([=](cudaStream_t s) { k_mt<uint16_t><<<grid, 128, 0, s>>>(m); });
   else
     mvc::pipe_submit([=](cudaStream_t s) { k_mt<uint8_t><<<grid, 128, 0, s>>>(m); });
@@ -590,16 +577,8 @@ extern "C" int mvcuda_mt(const int op[3], unsigned long long a, unsigned long lo
 namespace
 {
   const int SL_X = 64, SL_Y = 16;   // output tile
-  const int SL_REFS = 5;
-
-  struct SlPlanes
-  {
-    Plane edi[3], d1[3], d2[3], ref[SL_REFS][3], d[3];
-    const void *lut[2];             // the resharp mt_lutxy tables (luma, chroma)
-    const void *lutp[2];            // Precise: the vresharp limit tables, else nullptr
-    int tr1, w1, inv1, w2, inv2;    // binomial: Merge weights (mvcuda_merge.cu weighted mode)
-    int smode, nref, sovs, maxv;
-  };
+  using mvc_ko::SL_REFS;
+  using mvc_ko::SlPlanes;
 
   template <class T>
   __global__ void __launch_bounds__(256) k_qtgmc_sharp(SlPlanes k)
@@ -742,7 +721,10 @@ extern "C" int mvcuda_qtgmc_sharp(const MvCudaQtgmcSharp *q, unsigned long long 
   k.maxv = max_of(*fe);
   const dim3 grid((max_w + SL_X - 1) / SL_X, (max_h + SL_Y - 1) / SL_Y, fe->f.planes);
   // issued by the pipeline submitter
-  if (fe->f.bytes_per_sample == 2)
+  const int np = fe->f.planes, bps = fe->f.bytes_per_sample;
+  if (mvc_slang_ko::on())
+    mvc::pipe_submit([=](cudaStream_t s) { mvc_slang_ko::sharp(k, np, bps, grid, s); });
+  else if (fe->f.bytes_per_sample == 2)
     mvc::pipe_submit([=](cudaStream_t s) { k_qtgmc_sharp<uint16_t><<<grid, 256, 0, s>>>(k); });
   else
     mvc::pipe_submit([=](cudaStream_t s) { k_qtgmc_sharp<uint8_t><<<grid, 256, 0, s>>>(k); });
