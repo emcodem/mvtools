@@ -74,3 +74,11 @@ __device__ __forceinline__ void mvc_st_release(int *p, int v)
   asm volatile("st.release.gpu.global.s32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
 #endif
 }
+
+// pause of a polling loop: __nanosleep(256) on 7.0+, nothing below
+__device__ __forceinline__ void mvc_poll_pause()
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  __nanosleep(256);
+#endif
+}

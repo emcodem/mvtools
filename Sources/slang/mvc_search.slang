@@ -457,6 +457,248 @@ public int wave_first_min(int cost, int idx, out int m)
     return int(wave_min_ru(cost == mc ? uint(idx) : 0x7fffffffu));
 }
 
+// unsigned high word of a 32 x 32 bit multiply (CUDA __umulhi)
+public uint mul_hi_u32(uint a, uint b)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__umulhi($0, $1)";
+    default:
+        const uint ah = a >> 16, al = a & 0xffffu, bh = b >> 16, bl = b & 0xffffu;
+        const uint ll = al * bl, lh = al * bh, hl = ah * bl;
+        const uint mid = (ll >> 16) + (lh & 0xffffu) + (hl & 0xffffu);
+        return ah * bh + (lh >> 16) + (hl >> 16) + (mid >> 16);
+    }
+}
+
+// ---- IEEE double arithmetic (round to nearest, ties to even) on positive finite values, in 32-bit integers: the exact
+// nLambda on targets without fp64. A value is m * 2^e with the 53-bit significand m = mh * 2^32 + ml, 2^52 <= m < 2^53.
+struct SoftD
+{
+    int e;
+    uint mh, ml;
+};
+
+// shift left of the pair (hi, lo) by n bits, 0 <= n < 32: the new high word
+uint shl_hi(uint hi, uint lo, int n)
+{
+    return n == 0 ? hi : (hi << uint(n)) | (lo >> uint(32 - n));
+}
+
+// the double nearest to (l3 l2 l1 l0) * 2^e (128 bits, not zero; sticky: non-zero bits below l0)
+SoftD sd_round(uint l3, uint l2, uint l1, uint l0, int e, bool sticky)
+{
+    // highest set bit to bit 127
+    [ForceUnroll]
+    for (int k = 0; k < 3; k++)
+        if (l3 == 0)
+        {
+            l3 = l2;
+            l2 = l1;
+            l1 = l0;
+            l0 = 0;
+            e -= 32;
+        }
+    const int b = 31 - int(firstbithigh(l3));
+    l3 = shl_hi(l3, l2, b);
+    l2 = shl_hi(l2, l1, b);
+    l1 = shl_hi(l1, l0, b);
+    l0 = b == 0 ? l0 : l0 << uint(b);
+    e -= b;
+    // significand = bits 127..75, round bit = bit 74, the rest sticky
+    SoftD r;
+    r.e = e + 75;
+    r.mh = l3 >> 11;
+    r.ml = (l3 << 21) | (l2 >> 11);
+    const bool rnd = ((l2 >> 10) & 1u) != 0;
+    const bool st = sticky || (l2 & 0x3ffu) != 0 || l1 != 0 || l0 != 0;
+    if (rnd && (st || (r.ml & 1u) != 0))
+    {
+        r.ml += 1u;
+        if (r.ml == 0)
+        {
+            r.mh += 1u;
+            if (r.mh == (1u << 21))
+            {
+                r.mh = 1u << 20;
+                r.e += 1;
+            }
+        }
+    }
+    return r;
+}
+
+// a / b, a, b >= 1: 56 quotient bits of the normalised operands by restoring division, the remainder as sticky bit
+SoftD sd_div(uint a, uint b)
+{
+    const int la = int(firstbithigh(a)), lb = int(firstbithigh(b));
+    uint r = a << uint(31 - la);
+    const uint d = b << uint(31 - lb);
+    uint qh = 0, ql = 0;
+    if (r >= d)
+    {
+        r -= d;
+        ql = 1;
+    }
+    for (int i = 0; i < 55; i++)
+    {
+        // r < d < 2^32: 2r may need 33 bits; then 2r >= d and the subtraction modulo 2^32 is exact
+        const bool carry = (r >> 31) != 0;
+        r <<= 1u;
+        const bool bit = carry || r >= d;
+        if (bit)
+            r -= d;
+        qh = (qh << 1u) | (ql >> 31);
+        ql = (ql << 1u) | (bit ? 1u : 0u);
+    }
+    // quotient = floor(a' * 2^55 / d), a / b = a' / d * 2^(la - lb)
+    return sd_round(0, 0, qh, ql, la - lb - 55, r != 0);
+}
+
+// n * x, n >= 1
+SoftD sd_mul_u(uint n, SoftD x)
+{
+    const uint l0 = n * x.ml, h0 = mul_hi_u32(n, x.ml);
+    const uint l1 = n * x.mh, h1 = mul_hi_u32(n, x.mh);
+    const uint w1 = h0 + l1;
+    const uint w2 = h1 + (w1 < h0 ? 1u : 0u);
+    return sd_round(0, w2, w1, l0, x.e, false);
+}
+
+// x * y
+SoftD sd_mul(SoftD x, SoftD y)
+{
+    const uint l00 = x.ml * y.ml, h00 = mul_hi_u32(x.ml, y.ml);
+    const uint l01 = x.ml * y.mh, h01 = mul_hi_u32(x.ml, y.mh);
+    const uint l10 = x.mh * y.ml, h10 = mul_hi_u32(x.mh, y.ml);
+    const uint l11 = x.mh * y.mh, h11 = mul_hi_u32(x.mh, y.mh);
+    uint w1 = h00 + l01;
+    uint c2 = w1 < h00 ? 1u : 0u;
+    w1 += l10;
+    c2 += w1 < l10 ? 1u : 0u;
+    uint w2 = h01 + h10;
+    uint c3 = w2 < h01 ? 1u : 0u;
+    w2 += l11;
+    c3 += w2 < l11 ? 1u : 0u;
+    w2 += c2;
+    c3 += w2 < c2 ? 1u : 0u;
+    const uint w3 = h11 + c3;
+    return sd_round(w3, w2, w1, l00, x.e + y.e, false);
+}
+
+// ---- 64-bit signed integers as two words (targets without 64-bit integers): value = hi * 2^32 + lo
+public struct I64
+{
+    public int hi;
+    public uint lo;
+}
+
+public I64 i64_of(int v)
+{
+    I64 r;
+    r.hi = v >> 31;
+    r.lo = uint(v);
+    return r;
+}
+
+// a * b (full product)
+public I64 i64_mul(int a, int b)
+{
+    I64 r;
+    r.hi = mul_hi_i32(a, b);
+    r.lo = uint(a * b);
+    return r;
+}
+
+public I64 i64_add(I64 x, I64 y)
+{
+    I64 r;
+    r.lo = x.lo + y.lo;
+    r.hi = x.hi + y.hi + (r.lo < x.lo ? 1 : 0);
+    return r;
+}
+
+// int(x >> n), arithmetic shift, 0 < n < 32: the low word of the shifted value
+public int i64_shr_lo(I64 x, int n)
+{
+    return int((x.lo >> uint(n)) | (uint(x.hi) << uint(32 - n)));
+}
+
+// x / d, d > 0, rounded toward zero (the C division)
+public I64 i64_div(I64 x, int d)
+{
+    I64 r;
+    if (x.hi == (int(x.lo) >> 31)) // fits 32 bits
+        return i64_of(int(x.lo) / d);
+    const bool neg = x.hi < 0;
+    uint uh = uint(x.hi), ul = x.lo;
+    if (neg)
+    {
+        ul = ~ul + 1u;
+        uh = ~uh + (ul == 0 ? 1u : 0u);
+    }
+    const uint ud = uint(d);
+    const uint qh = uh / ud;
+    uint rm = uh - qh * ud, ql = 0;
+    if (ud < 0x10000u)
+    {
+        // two 16-bit digits: rm < ud < 2^16, so rm * 2^16 + 16 bits fits a word
+        uint t = (rm << 16) | (ul >> 16);
+        const uint q1 = t / ud;
+        t = ((t - q1 * ud) << 16) | (ul & 0xffffu);
+        ql = (q1 << 16) | (t / ud);
+    }
+    else
+    {
+        for (int i = 31; i >= 0; i--)
+        {
+            const bool carry = (rm >> 31) != 0;
+            rm = (rm << 1u) | ((ul >> uint(i)) & 1u);
+            const bool bit = carry || rm >= ud;
+            if (bit)
+                rm -= ud;
+            ql |= (bit ? 1u : 0u) << uint(i);
+        }
+    }
+    if (neg)
+    {
+        ql = ~ql + 1u;
+        r.hi = int(~qh + (ql == 0 ? 1u : 0u));
+    }
+    else
+        r.hi = int(qh);
+    r.lo = ql;
+    return r;
+}
+
+// nLambda without fp64: the same IEEE double operations, each correctly rounded, on the magnitudes. lsad / D and the
+// products are positive finite normal doubles (|D| <= 2^31, |nlambda| <= 2^31), the sign of the result is the sign of
+// nlambda (the factor is squared), and the conversion truncates and saturates like the CUDA conversion (D = 0: the
+// factor is infinite, the result saturates).
+public int calc_nlambda_int(int lambda_level, int lsad, int pred_sad, int first_row)
+{
+    const int nl = first_row != 0 ? 0 : lambda_level;
+    if (lsad == 0 || nl == 0)
+        return 0;
+    const int den = lsad + (pred_sad >> 1);
+    if (den == 0)
+        return nl > 0 ? INT_MAX : int(0x80000000u);
+    const uint ua = uint(lsad < 0 ? -lsad : lsad), ub = uint(den < 0 ? -den : den), un = uint(nl < 0 ? -nl : nl);
+    const SoftD f = sd_div(ua, ub);
+    const SoftD r = sd_mul(sd_mul_u(un, f), f);
+    // value >= 2^31 when e >= -21 (m >= 2^52)
+    if (r.e >= -21)
+        return nl > 0 ? INT_MAX : int(0x80000000u);
+    const int s = -r.e; // >= 22
+    uint m = 0;
+    if (s < 32)
+        m = (r.ml >> uint(s)) | (r.mh << uint(32 - s));
+    else if (s < 53)
+        m = r.mh >> uint(s - 32);
+    return nl > 0 ? int(m) : -int(m);
+}
+
 // nLambda of a block whose predictor SAD is pred_sad (PlaneOfBlocks::search_mv_slice): 0 on the first row of a slice,
 // else lambda_level * (lsad / (lsad + pred_sad / 2))^2 in IEEE double, no fused operations
 public int calc_nlambda(int lambda_level, int lsad, int pred_sad, int first_row)
@@ -466,11 +708,7 @@ public int calc_nlambda(int lambda_level, int lsad, int pred_sad, int first_row)
     case cuda:
         __intrinsic_asm "mvc_calc_nlambda($0, $1, $2, $3)";
     default:
-        const int nlambda = first_row != 0 ? 0 : lambda_level;
-        if (lsad == 0)
-            return 0;
-        const double factor = double(lsad) / double(lsad + (pred_sad >> 1));
-        return int((double(nlambda) * factor) * factor);
+        return calc_nlambda_int(lambda_level, lsad, pred_sad, first_row);
     }
 }
 
@@ -582,6 +820,18 @@ public void st_release(RWStructuredBuffer<int> b, int i, int v)
 }
 
 // waits until b[i] >= need (acquire loads) and returns the value read; seen: a value read before or 0
+// short pause in a polling loop (CUDA 7.0+: __nanosleep), so the poller leaves issue slots to the working groups
+public void poll_pause()
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "mvc_poll_pause()";
+    default:
+        return;
+    }
+}
+
 public int wait_at_least(RWStructuredBuffer<int> b, int i, int need, int seen)
 {
     while (seen < need)

@@ -5548,6 +5548,35 @@ __global__ void k_prz_average(pix *dst, PrzSrc s, int count, int n)
   }
 }
 
+// the values of one level for the Slang slice search (mvcuda_search_slang.h FixArgs); pointers into the payload buffer
+// become offsets from pay
+static mvc_slang_search::FixArgs slang_fix_args(const LevelArgs &a, const int *pay, bool wf)
+{
+  mvc_slang_search::FixArgs fa = {};
+  fa.n_blk_x = a.n_blk_x; fa.n_blk_y = a.n_blk_y; fa.pel = a.pel; fa.log_pel = a.log_pel;
+  fa.log_scale = a.log_scale; fa.smallest = a.smallest; fa.bs_x = a.bs_x; fa.bs_y = a.bs_y;
+  fa.ov_x = a.ov_x; fa.ov_y = a.ov_y; fa.ext_w = a.ext_w; fa.ext_h = a.ext_h; fa.ew0 = a.ew[0];
+  fa.hpad0 = a.hpad[0]; fa.vpad0 = a.vpad[0]; fa.lambda_level = a.lambda_level; fa.lsad = a.lsad;
+  fa.pnew = a.pnew; fa.pzero = a.pzero; fa.pglobal = a.pglobal; fa.bits = a.bits; fa.radius = a.radius;
+  fa.meander = a.meander; fa.use_global = a.use_global; fa.bad_sad = a.bad_sad; fa.n_slices = a.n_slices;
+  fa.search_type = a.search_type; fa.async_src = a.async_src; fa.interp_head = a.interp_head;
+  fa.glob_tail = a.glob_tail; fa.c_blk_x = a.c_blk_x; fa.c_blk_y = a.c_blk_y;
+  fa.vec_off = (int)(a.vec - pay);
+  fa.coarse_off = a.interp_head ? (int)(a.coarse - pay) : 0;
+  fa.bad_off = (int)(a.bad_flag - pay);
+  if (wf)
+  {
+    fa.prog_off = (int)(a.prog - pay);
+    fa.rticket_off = a.rticket ? (int)(a.rticket - pay) : 0;
+    fa.rowbad_off = (int)(a.rowbad - pay);
+    fa.bad_range = a.bad_range;
+  }
+  fa.cw = a.cw; fa.ch = a.ch; fa.log_x_uv = a.log_x_uv; fa.log_y_uv = a.log_y_uv; fa.ew1 = a.ew[1];
+  fa.hpad1 = a.hpad[1]; fa.vpad1 = a.vpad[1]; fa.chroma_scale = a.chroma_scale; fa.packed_s = a.packed_s;
+  fa.fshift = a.fshift;
+  return fa;
+}
+
 static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, const std::shared_ptr<mvc::DevFrame> &fs,
   const std::shared_ptr<mvc::DevFrame> &fr, int *payload, int payload_words, const std::shared_ptr<mvc::DevFrame> *fpr = nullptr,
   const std::vector<std::shared_ptr<mvc::DevFrame>> *prz = nullptr)
@@ -5944,7 +5973,29 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
           // (host code: the device pass below 7.0 only parses it, with its placeholder WfArg; wf_lo == nl there)
           const WfArg arg = {};
 #endif
-          switch (fix_eval_id(a)) // the same for every level (block size, chroma and packed_s do not change)
+          if (fix_eval_id(a) == 1 && mvc_slang_search::on_search())
+          {
+            // the Slang form of k_wfix<1> (MVC_SLANG=search)
+            static_assert(mvc_slang_search::WF_LEVELS == MVCUDA_MAX_LEVELS, "level table");
+            mvc_slang_search::WfLevelsArg w = {};
+            w.nl = nl;
+            w.lo = wf_lo;
+            w.use_global = ap->use_global;
+            w.ticket_off = (int)(wfc.ticket - d_pay);
+            w.done_off = (int)(wfc.level_done - d_pay);
+            w.ready_off = (int)(wfc.level_ready - d_pay);
+            const void *src[MVCUDA_MAX_LEVELS] = {}, *ref_lv[MVCUDA_MAX_LEVELS] = {};
+            for (int k = wf_lo; k < nl; k++)
+            {
+              w.l[k] = slang_fix_args(wfc.lv[k], d_pay, true);
+              w.glob_off[k] = (int)(wfc.lv[k].glob - d_pay);
+              src[k] = wfc.lv[k].src[0];
+              ref_lv[k] = wfc.lv[k].ref[0][0];
+            }
+            mvc_slang_search::search_wfix16((int)sizeof(pix), nby[wf_lo], st, w, src, (const void *const *)wfc.lv[0].ref[0],
+              ref_lv, d_pay, d_glob, d_freq);
+          }
+          else switch (fix_eval_id(a)) // the same for every level (block size, chroma and packed_s do not change)
           {
           case 1: k_wfix<1><<<nby[wf_lo], SEARCH_THREADS, shm, st>>>(arg); break;
           case 2: k_wfix<2><<<nby[wf_lo], SEARCH_THREADS, shm, st>>>(arg); break;
@@ -6038,7 +6089,19 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
           {
             // global MV estimate from the coarser plane (doubled), then the interpolated prediction for this plane
             const int total = a.n_blk_x * a.n_blk_y;
-            k_glob_interp<<<1 + (total + 1023) / 1024, 1024, 0, st>>>(a, d_pay + offs[l + 1], nbx[l + 1], nby[l + 1], d_freq, d_glob, ap->use_global);
+            if (mvc_slang_search::on_search())
+            {
+              // the Slang form (MVC_SLANG=search)
+              mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
+              fa.coarse_off = offs[l + 1];
+              fa.c_blk_x = nbx[l + 1];
+              fa.c_blk_y = nby[l + 1];
+              fa.use_global = ap->use_global;
+              mvc_slang_search::glob_interp(st, fa, d_pay, d_freq, d_glob);
+            }
+            else
+              k_glob_interp<<<1 + (total + 1023) / 1024, 1024, 0, st>>>(a, d_pay + offs[l + 1], nbx[l + 1], nby[l + 1], d_freq,
+                d_glob, ap->use_global);
           }
         }
         prev_fix = fix_level;
@@ -6054,27 +6117,16 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
           if (fix_level && fix_eval_id(a) == 1 && mvc_slang_search::on_search() && a.ticket == a.bad_flag + 1)
           {
             // the Slang form of k_search_fix<1, wf> (MVC_SLANG=search)
-            mvc_slang_search::FixArgs fa = {};
-            fa.n_blk_x = a.n_blk_x; fa.n_blk_y = a.n_blk_y; fa.pel = a.pel; fa.log_pel = a.log_pel;
-            fa.log_scale = a.log_scale; fa.smallest = a.smallest; fa.bs_x = a.bs_x; fa.bs_y = a.bs_y;
-            fa.ov_x = a.ov_x; fa.ov_y = a.ov_y; fa.ext_w = a.ext_w; fa.ext_h = a.ext_h; fa.ew0 = a.ew[0];
-            fa.hpad0 = a.hpad[0]; fa.vpad0 = a.vpad[0]; fa.lambda_level = a.lambda_level; fa.lsad = a.lsad;
-            fa.pnew = a.pnew; fa.pzero = a.pzero; fa.pglobal = a.pglobal; fa.bits = a.bits; fa.radius = a.radius;
-            fa.meander = a.meander; fa.use_global = a.use_global; fa.bad_sad = a.bad_sad; fa.n_slices = a.n_slices;
-            fa.search_type = a.search_type; fa.async_src = a.async_src; fa.interp_head = a.interp_head;
-            fa.glob_tail = a.glob_tail; fa.c_blk_x = a.c_blk_x; fa.c_blk_y = a.c_blk_y;
-            fa.vec_off = (int)(a.vec - d_pay);
-            fa.coarse_off = a.interp_head ? (int)(a.coarse - d_pay) : 0;
-            fa.bad_off = (int)(a.bad_flag - d_pay);
-            if (wf)
-            {
-              fa.prog_off = (int)(a.prog - d_pay);
-              fa.rticket_off = (int)(a.rticket - d_pay);
-              fa.rowbad_off = (int)(a.rowbad - d_pay);
-              fa.bad_range = a.bad_range;
-            }
+            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, wf);
             mvc_slang_search::search_fix16((int)sizeof(pix), wf, st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
               const_cast<int *>(a.glob), a.freq);
+          }
+          else if (fix_level && !wf && mvc_slang_search::on_search() && a.ticket == a.bad_flag + 1)
+          {
+            // the Slang form of the other instances of k_search_fix<EV> (MVC_SLANG=search)
+            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
+            mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), false, st, fa, (const void *const *)a.src,
+              (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
           }
           else if (fix_level && wf)
           {
@@ -6099,6 +6151,13 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
             case 5: k_search_fix<5><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
             default: k_search_fix<0><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
             }
+          }
+          else if (!a.exh_fast && mvc_slang_search::on_search() && a.ticket == a.bad_flag + 1)
+          {
+            // the Slang form of k_search<false> (general plans; MVC_SLANG=search)
+            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
+            mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), true, st, fa, (const void *const *)a.src,
+              (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
           }
           else
             k_search<false><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a);
