@@ -12,10 +12,10 @@ namespace mvg
     // one entry-point parameter, in the order of the Slang signature (= the order of the mvg::Args list)
     struct KParam
     {
-      enum Kind : uint8_t { BUF, VAL, TAB };
+      enum Kind : uint8_t { BUF, VAL, TAB, UBO };
       Kind kind;
-      uint16_t a; // BUF: storage-buffer binding; VAL / TAB: byte offset in the push constants
-      uint16_t b; // VAL: size in bytes; TAB: byte offset of the table address (the struct is { int n; T **p; })
+      uint16_t a; // BUF / UBO: binding; VAL / TAB: byte offset in the push constants
+      uint16_t b; // VAL / UBO: size in bytes; TAB: byte offset of the table address (the struct is { int n; uint2 *p; })
     };
 
     struct KernelInfo
@@ -28,6 +28,7 @@ namespace mvg
       uint16_t push_bytes;  // size of the push-constant block
       uint16_t nparam;
       const KParam *param;
+      const char *why; // not null: the entry point is not available on Vulkan (spv null), and why
     };
 
     struct KernelTable

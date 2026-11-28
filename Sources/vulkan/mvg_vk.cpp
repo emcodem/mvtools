@@ -77,7 +77,8 @@ namespace
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout pl = VK_NULL_HANDLE;
     VkPipeline p = VK_NULL_HANDLE;
-    uint32_t nbuf = 0;
+    uint32_t nbuf = 0;                  // bindings (storage buffers and the uniform buffers of ValBlock parameters)
+    std::vector<VkDescriptorType> type; // per binding
     bool ubo = false; // plain values in a uniform buffer at binding nbuf instead of push constants (see pc_to_ubo)
     bool ok = false;
   };
@@ -179,7 +180,7 @@ namespace
     VkBufferCreateInfo bi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     bi.size = a.size;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     if (vkCreateBuffer(d.dev, &bi, nullptr, &a.buf) != VK_SUCCESS)
       return false;
     VkMemoryRequirements req;
@@ -1062,8 +1063,12 @@ namespace
     Dev &d = D();
     const mvg::vk::KernelInfo &k = *P.k;
     for (uint16_t i = 0; i < k.nparam; i++)
-      if (k.param[i].kind == mvg::vk::KParam::BUF)
+      if (k.param[i].kind == mvg::vk::KParam::BUF || k.param[i].kind == mvg::vk::KParam::UBO)
         P.nbuf = std::max<uint32_t>(P.nbuf, k.param[i].a + 1u);
+    P.type.assign(P.nbuf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    for (uint16_t i = 0; i < k.nparam; i++)
+      if (k.param[i].kind == mvg::vk::KParam::UBO)
+        P.type[k.param[i].a] = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     if (P.nbuf + 1 > d.max_push_desc || k.push_bytes > d.max_push)
     {
       std::fprintf(stderr, "mvtools_gpu: kernel %s needs %u buffers / %u push-constant bytes (device: %u / %u)\n", k.name,
@@ -1085,7 +1090,7 @@ namespace
     }
     std::vector<VkDescriptorSetLayoutBinding> bs(P.nbuf + (P.ubo ? 1 : 0));
     for (uint32_t i = 0; i < P.nbuf; i++)
-      bs[i] = { i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+      bs[i] = { i, P.type[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     if (P.ubo)
       bs[P.nbuf] = { P.nbuf, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
@@ -1168,6 +1173,8 @@ namespace
       P->k = find_kernel(name);
       if (!P->k)
         std::fprintf(stderr, "mvtools_gpu: kernel %s is not part of this library\n", name);
+      else if (P->k->why)
+        std::fprintf(stderr, "mvtools_gpu: kernel %s is not available on Vulkan: %s\n", name, P->k->why);
       else
         P->ok = make_pipe(*P);
     }
@@ -1463,10 +1470,10 @@ namespace mvg
       wr[j] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
       wr[j].dstBinding = j;
       wr[j].descriptorCount = 1;
-      wr[j].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      wr[j].descriptorType = P->type[j];
       wr[j].pBufferInfo = &bi[j];
     }
-    int tab_i[8], ntab = 0;
+    int tab_i[8], ntab = 0, blk_i[8], nblk = 0;
     for (int i = 0; i < K.nparam; i++)
     {
       const vk::KParam &kp = K.param[i];
@@ -1510,6 +1517,18 @@ namespace mvg
         }
         std::memcpy(push + kp.a, a.data(i), kp.b);
       }
+      else if (kp.kind == vk::KParam::UBO)
+      {
+        // a ValBlock: the struct's bytes in staging memory, bound as a uniform buffer (below)
+        if ((ak != Args::BLOCK && ak != Args::VAL) || a.size(i) != kp.b || nblk == 8)
+        {
+          warn_once(std::string("u:") + k.name + a.name(i), std::string("kernel ") + k.name + ", argument " + a.name(i) +
+            ": " + std::to_string(a.size(i)) + " bytes of plain values, the entry point's block has " +
+            std::to_string(kp.b));
+          return fail(cudaErrorInvalidValue);
+        }
+        blk_i[nblk++] = i;
+      }
       else
       {
         if (ak != Args::TAB || ntab == 8)
@@ -1542,6 +1561,20 @@ namespace mvg
           std::memcpy(h + 8 * e, &v, 8);
         }
         std::memcpy(push + K.param[i].b, &addr, 8);
+      }
+      for (int t = 0; t < nblk; t++)
+      {
+        const int i = blk_i[t];
+        const vk::KParam &kp = K.param[i];
+        char *h;
+        VkBuffer ub;
+        VkDeviceSize uo;
+        uint64_t addr;
+        const size_t ua = (size_t)std::max<VkDeviceSize>(16, d.props.limits.minUniformBufferOffsetAlignment);
+        if (!s->stage(kp.b, h, ub, uo, addr, ua))
+          return fail(cudaErrorMemoryAllocation);
+        std::memcpy(h, a.data(i), kp.b);
+        bi[kp.a] = { ub, uo, kp.b };
       }
       uint32_t nw = P->nbuf;
       if (P->ubo)

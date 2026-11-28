@@ -2,11 +2,10 @@
 // information and every entry whose kernels have no Vulkan version yet.
 //
 // What runs on Vulkan: SplatFps (mvcuda_splat_*, compiled from mvcuda_splat*.cu / .cuh) and the device frames behind
-// tokens (mvcuda_frame_*, mvcuda_token_*, mvcuda_producer_*: mvcuda_frames.cu). mvcuda_device_count() is the gate the
-// plugins use for everything else (MAnalyse / MCompensate / MDegrain / MFlow*, the cudafilters filters, NVENC ME,
-// CudaConvolution): it reports 0 devices here, so those plugins take their CPU fallback or report that the GPU is not
-// available, exactly as on a machine without a usable device. The entries themselves are present (the plugins check
-// that every symbol exists) and return "no device" (-1), a null handle or nothing.
+// tokens (mvcuda_frame_*, mvcuda_token_*, mvcuda_producer_*: mvcuda_frames.cu). mvcuda_features() tells the plugins
+// which filters have Vulkan kernels; for the others they take their CPU fallback or report that the GPU library has no
+// GPU version of the filter. The entries themselves are present (the plugins check that every symbol exists) and
+// return "no device" (-1), a null handle or nothing.
 #include "mvcuda.h"
 #include "mvcuda_internal.h"
 #include "mvg.h"
@@ -23,8 +22,16 @@ namespace mvg
 
 extern "C" int mvcuda_api_version() { return MVCUDA_API_VERSION; }
 
-// 0: the features gated by the device count are not in this library (see above); SplatFps does not use the count
-extern "C" int mvcuda_device_count() { return 0; }
+// the Vulkan device (1) or none; which filters can use it: mvcuda_features
+extern "C" int mvcuda_device_count()
+{
+  bool ok = false;
+  mvg::vk_device_name(ok);
+  return ok ? 1 : 0;
+}
+
+// the features with Vulkan kernels (the plugins take the CPU path or report an error for the others)
+extern "C" unsigned mvcuda_features(void) { return MVCUDA_FEAT_FRAMES | MVCUDA_FEAT_SPLAT; }
 
 // device 0: the Vulkan device in use (compute capability 0.0: not a CUDA device); -1 without one
 extern "C" int mvcuda_device_info(int device, char *name, int name_len, int *cc_major, int *cc_minor,

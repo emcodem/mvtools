@@ -65,6 +65,11 @@ extern "C" int mvcuda_device_count()
   return mvc::usable_device_count();
 }
 
+extern "C" unsigned mvcuda_features(void)
+{
+  return ~0u; // all (the hardware engines report their own availability)
+}
+
 extern "C" int mvcuda_device_info(int device, char *name, int name_len, int *cc_major, int *cc_minor,
   unsigned long long *total_mem)
 {

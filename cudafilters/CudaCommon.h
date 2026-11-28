@@ -3,6 +3,7 @@
 
 #include "avisynth.h"
 #include "mvcuda.h"
+#include "mvcuda_features.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@ namespace cf
   struct CudaLib
   {
     bool ok = false;
+    unsigned features = 0; // MVCUDA_FEAT_* of the loaded library
     decltype(&mvcuda_frame_upload) upload = nullptr;
     decltype(&mvcuda_frame_download) download = nullptr;
     decltype(&mvcuda_producer_register) producer_register = nullptr;
