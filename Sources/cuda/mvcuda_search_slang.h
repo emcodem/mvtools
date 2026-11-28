@@ -62,6 +62,8 @@ namespace mvc_slang_search
   // k_sfix_e<ev>_u8 / _u16: the slice search (meander=true) of the instances ev = 0, 2, 3, 4, 5 of k_search_fix (block
   // geometries other than luma-only 16x16). src: the source planes Y, U, V; refs[16 * plane + sub]: the sub-pel planes.
   // gen: k_sgen_e<ev>_*, the same with the general plans (PlaneOfBlocks::Refine, k_search without trymany), ev 0 .. 5
+  // (the packed 32x32 geometries with chroma of ev 0 run as instances 7 / 8, blocks of more than 512 source words as
+  // the large-buffer instance 0)
   void search_fix_any(int bytes, int ev, bool gen, cudaStream_t st, const FixArgs &a, const void *const src[3],
     const void *const refs[48], int *pay, int *glob, int *freq);
 
