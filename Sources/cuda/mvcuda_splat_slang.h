@@ -97,6 +97,10 @@ namespace mvc_slang
   void terms(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d, const float *err, \
     int w, int h, int neg, float eps, float wscale, float *T);                                                         \
   void solve(dim3 g, dim3 b, cudaStream_t st, const float *Bs, int w, int h, float *out);                          \
+  void tf_rows(dim3 g, dim3 b, cudaStream_t st, const float *fP, const float *fN, int W, int H, int x0, int x1,      \
+    int y0, int y1, float cap, double *rows);                                                                          \
+  bool refine_fused(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d,            \
+    const float *err, int w, int h, int neg, float eps, float wscale, int r, float *out); /* fast variant only */      \
   void neg(dim3 g, dim3 b, cudaStream_t st, const float *in, size_t n, float *out);                                \
   void s0(dim3 g, dim3 b, cudaStream_t st, bool u16, const void *codes, mvc_slang::CodeFmt f, float *out,            \
     float *pad, int GW, int GH, int px, int py);                                                                       \
@@ -147,4 +151,7 @@ namespace mvc_slang_pc
   bool wp_fill(dim3 g, dim3 b, cudaStream_t st, const float *x, const float *y, int W, int H, int T, const float *wx,
     const float *wy, const float *mean, void *X);
   bool wp_glob(dim3 g, dim3 b, cudaStream_t st, const float *vec, const float *h0, int replace, float *wp, float *glob);
+  // the global-candidate vote (k_pc_votes, k_pc_vote_sums, k_pc_glob): v0[4], vo[3] as the hand kernels' PcVotes
+  bool votes(cudaStream_t st, const float *bv, const float *h0, const int *v0, const int *vo, int nv, long long *key,
+    long long *wq, long long *sum, float *glob);
 }

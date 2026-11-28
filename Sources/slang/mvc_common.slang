@@ -38,6 +38,19 @@ public int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v
 // 2^-k for 0 <= k < 127
 public float pow2_recip(int k) { return asfloat(uint((127 - k) << 23)); }
 
+// element i of a read-only buffer as a plain load on CUDA (StructuredBuffer reads compile to __ldg there: the read-only
+// path, whose longer latency shows in serial chains of dependent loads and in loops of few threads); b[i] elsewhere
+public T ld_plain<T>(StructuredBuffer<T> b, int i)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "(($0)[$1])";
+    default:
+        return b[i];
+    }
+}
+
 // ---- atomics -------------------------------------------------------------------------------------------------------
 // atomic add of 4 consecutive floats starting at element i (i % 4 == 0): one float4 atomic on CUDA 9.0+, 4 scalar
 // atomics elsewhere (float atomics on Vulkan need VK_EXT_shader_atomic_float, on Metal Apple7+)

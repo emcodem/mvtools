@@ -8,6 +8,7 @@
 #include "splat_exact_slang.cu"
 
 #include <cstdint>
+#include <cstdlib>
 
 #define SPLAT_SL_EXACT 1
 #define SPLK(n) MVG_KERNEL(n##_x)

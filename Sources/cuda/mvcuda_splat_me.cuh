@@ -377,7 +377,8 @@ namespace SPLAT_NS
     const TfWin t = tf_win(c, W, H);
     const int n = t.y1 - t.y0;
     if (n > 0)
-      k_tf_rows<<<(n + 63) / 64, 64, 0, st>>>(fP, fN, W, H, t.x0, t.x1, t.y0, t.y1, c.error_window_cap, rows);
+      SPL_TRY(mvc_sl::tf_rows((n + 63) / 64, 64, st, fP, fN, W, H, t.x0, t.x1, t.y0, t.y1, c.error_window_cap, rows))
+        k_tf_rows<<<(n + 63) / 64, 64, 0, st>>>(fP, fN, W, H, t.x0, t.x1, t.y0, t.y1, c.error_window_cap, rows);
   }
 
   // ---- host-memory entries (tests)

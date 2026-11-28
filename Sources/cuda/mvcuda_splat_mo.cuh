@@ -1071,9 +1071,13 @@ namespace SPLAT_NS
       whole_dev(st, cfg, *Z, a.hp, b.hp, w, h);
     if (splat::pcorr_has_global(cfg) && !(cfg.global_candidate == 2 && whole))
     {
-      k_pc_votes<<<nblk(nv), 256, 0, st>>>(T.bv, T.h0, V, T.vkey, T.vw);
-      k_pc_vote_sums<<<nv, PC_SUM_THREADS, 0, st>>>(T.vkey, T.vw, nv, T.vsum);
-      k_pc_glob<<<1, PC_GLOB_THREADS, 0, st>>>(T.vkey, T.vsum, nv, glob);
+      static_assert(splat::CFG_NSTAGE == 3, "the Slang vote kernels take 3 stages");
+      PC_TRY(mvc_slang_pc::votes(st, T.bv, T.h0, V.v0, V.vo, nv, T.vkey, T.vw, T.vsum, glob))
+      {
+        k_pc_votes<<<nblk(nv), 256, 0, st>>>(T.bv, T.h0, V, T.vkey, T.vw);
+        k_pc_vote_sums<<<nv, PC_SUM_THREADS, 0, st>>>(T.vkey, T.vw, nv, T.vsum);
+        k_pc_glob<<<1, PC_GLOB_THREADS, 0, st>>>(T.vkey, T.vsum, nv, glob);
+      }
     }
     if (whole)
       PC_TRY(mvc_slang_pc::wp_glob(1, 1, st, Z->vec, Z->h0, cfg.global_candidate == 2, Z->wp, glob))
@@ -1518,6 +1522,16 @@ namespace SPLAT_NS
         R.t0, w, h, neg ? 1 : 0, cfg.refine_reg, cfg.refine_err_scale, out);
       return;
     }
+#ifdef MVC_SLANG
+    // the Slang tiles cover radii up to 12 (one entry point per radius); larger radii take the plane-wise path
+    if (mvc_sl::on())
+    {
+      if (mvc_sl::refine_fused(dim3((w + 15) / 16, (h + 15) / 16, n), blk, st, cur, vecs, R.d, R.t0, w, h, neg ? 1 : 0,
+            cfg.refine_reg, cfg.refine_err_scale, r, out))
+        return;
+    }
+    else
+#endif
     if (refine_fused_ready(r))
     {
       k_refine_fused<16, 16><<<dim3((w + 15) / 16, (h + 15) / 16, n), blk, refine_fused_smem<16, 16>(r), st>>>(cur, vecs,

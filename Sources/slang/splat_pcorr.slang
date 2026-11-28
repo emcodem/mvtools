@@ -8,6 +8,7 @@
 // ping-pong between two halves, the work items of a pass spread over the threads.
 
 import mvc_common;
+import mvc_wide;
 
 // ---- symmetric FIR, zero outside (taps as plain values: up to PC_TAPS) -----------------------------------------------
 static const int PC_TAPS = 56;
@@ -292,11 +293,21 @@ void mean_body<let NT : int>(uint3 gt, uint3 gid, StructuredBuffer<float> pic, i
     const int tid = int(gt.x);
     for (int yy = tid; yy < S; yy += NT)
     {
-        const uint row = uint((y0 + yy) * pw + x0);
+        // signed indices: nvcc walks both rows with one pointer each and immediate offsets (unsigned ones need a
+        // separate address computation per load); chunks of 16 issue their loads together (the sums stay in order);
+        // plain loads (ld_plain): one thread per row, latency-bound
+        const int row = (y0 + yy) * pw + x0;
         const float wy = win[yy];
         float r = 0.0f;
-        for (uint xx = 0; xx < uint(S); xx++)
-            r = r + (wy * win[xx]) * pic[row + xx];
+        int xx = 0;
+        for (; xx + 16 <= S; xx += 16)
+        {
+            [ForceUnroll]
+            for (int u = 0; u < 16; u++)
+                r = r + (wy * ld_plain(win, xx + u)) * ld_plain(pic, row + xx + u);
+        }
+        for (; xx < S; xx++)
+            r = r + (wy * ld_plain(win, xx)) * ld_plain(pic, row + xx);
         pc_rs[yy] = r;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -916,5 +927,163 @@ void k_wp_glob(uniform StructuredBuffer<float> vec, uniform StructuredBuffer<flo
         glob[2] = gh;
         glob[3] = gx;
         glob[4] = gy;
+    }
+}
+
+// ---- global candidate: the vector with the largest summed weight over the blocks' strongest peaks -------------------
+// Weights are fixed point (h 2^24 truncated, h capped at 1e9), so the sums are exact integers in any order; ties go to
+// the shorter |vx| + |vy|, then to the smaller key (vy << 32) ^ (unsigned) vx (signed 64-bit order). The 64-bit keys,
+// weights and sums are word pairs (low word first: the memory layout of 64-bit integers) built from 32-bit integer
+// operations (mvc_wide.slang), so no target needs 64-bit integers. Votes v of stage s: v0[s] <= v < v0[s + 1] (v0
+// non-decreasing), block v - v0[s], vector bv + vo[s] + 2 (v - v0[s]).
+struct PcVotes { int v0[4]; int vo[3]; };
+
+// vote v: its key and weight (0: no vote)
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_pc_votes(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> bv, uniform StructuredBuffer<float> h0,
+    uniform PcVotes V, uniform RWStructuredBuffer<uint2> key, uniform RWStructuredBuffer<uint2> wq)
+{
+    const int v = int(t.x);
+    if (v >= V.v0[3])
+        return;
+    const int s = (v >= V.v0[1] ? 1 : 0) + (v >= V.v0[2] ? 1 : 0);
+    const int b = v - (s == 0 ? V.v0[0] : (s == 1 ? V.v0[1] : V.v0[2]));
+    const int o = (s == 0 ? V.vo[0] : (s == 1 ? V.vo[1] : V.vo[2])) + 2 * b;
+    const int vx = int(bv[o]), vy = int(bv[o + 1]);
+    key[v] = uint2(uint(vx), uint(vy));
+    const float h = h0[v];
+    uint2 w = uint2(0u, 0u);
+    if (h > 0.0f)
+        w = u64_of_f32_trunc((h < 1.0e9f ? h : 1.0e9f) * 16777216.0f);
+    wq[v] = w;
+}
+
+// per vote (group x): the summed weight of its vector over all votes (integer sums: any order gives the same result,
+// so the partial sums are combined by wave butterflies, then across the 4 waves)
+static const int PC_SUM_THREADS = 128;
+groupshared uint2 vs[PC_SUM_THREADS / 32];
+
+uint2 wave_sum_u64(uint2 s)
+{
+    [ForceUnroll]
+    for (int m = 16; m >= 1; m >>= 1)
+        s = u64_add(s, uint2(wave_xor(s.x, m), wave_xor(s.y, m)));
+    return s;
+}
+
+[shader("compute")]
+[numthreads(PC_SUM_THREADS, 1, 1)]
+void k_pc_vote_sums(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<uint2> key,
+    uniform StructuredBuffer<uint2> wq, uniform int nv, uniform RWStructuredBuffer<uint2> sum)
+{
+    const int i = int(gid.x), tx = int(gt.x);
+    const uint2 ki = key[i];
+    uint2 s = uint2(0u, 0u);
+    if (!u64_is0(wq[i]))
+        for (int j = tx; j < nv; j += PC_SUM_THREADS)
+        {
+            const uint2 kj = key[j];
+            if (kj.x == ki.x && kj.y == ki.y)
+                s = u64_add(s, wq[j]);
+        }
+    s = wave_sum_u64(s);
+    if ((tx & 31) == 0)
+        vs[tx >> 5] = s;
+    GroupMemoryBarrierWithGroupSync();
+    if (tx == 0)
+        sum[i] = u64_add(u64_add(vs[0], vs[1]), u64_add(vs[2], vs[3]));
+}
+
+// the best vote (largest sum, then shorter length, then smaller key) -> glob (5 floats); one group. Distinct votes of
+// the same key have the same sum and length, so the order is total and the winner does not depend on the reduction
+// order: per-thread loops, wave butterflies, then the 16 wave winners in one wave.
+static const int PC_GLOB_THREADS = 512;
+groupshared uint2 gb_s[PC_GLOB_THREADS / 32];
+groupshared uint2 gb_k[PC_GLOB_THREADS / 32];
+groupshared int gb_len[PC_GLOB_THREADS / 32];
+
+// (sa, la, ka) beats (sb, lb, kb); sums are non-negative, a zero sum never wins
+bool vote_better(uint2 sa, int la, uint2 ka, uint2 sb, int lb, uint2 kb)
+{
+    if (u64_is0(sa))
+        return false;
+    if (u64_lt(sb, sa))
+        return true;
+    if (sa.x != sb.x || sa.y != sb.y)
+        return false;
+    return la < lb || (la == lb && i64_lt(ka, kb));
+}
+
+struct Vote { uint2 s, k; int l; };
+
+Vote wave_best(Vote v)
+{
+    [ForceUnroll]
+    for (int m = 16; m >= 1; m >>= 1)
+    {
+        Vote o;
+        o.s = uint2(wave_xor(v.s.x, m), wave_xor(v.s.y, m));
+        o.k = uint2(wave_xor(v.k.x, m), wave_xor(v.k.y, m));
+        o.l = wave_xor(v.l, m);
+        if (vote_better(o.s, o.l, o.k, v.s, v.l, v.k))
+            v = o;
+    }
+    return v;
+}
+
+[shader("compute")]
+[numthreads(PC_GLOB_THREADS, 1, 1)]
+void k_pc_glob(uint3 gt : SV_GroupThreadID, uniform StructuredBuffer<uint2> key, uniform StructuredBuffer<uint2> sum,
+    uniform int nv, uniform RWStructuredBuffer<float> glob)
+{
+    const int tx = int(gt.x);
+    Vote b;
+    b.s = uint2(0u, 0u);
+    b.k = uint2(0u, 0u);
+    b.l = 0;
+    for (int i = tx; i < nv; i += PC_GLOB_THREADS)
+    {
+        const uint2 si = sum[i];
+        const uint2 ki = key[i];
+        const int len = abs(int(ki.x)) + abs(int(ki.y));
+        if (vote_better(si, len, ki, b.s, b.l, b.k))
+        {
+            b.s = si;
+            b.k = ki;
+            b.l = len;
+        }
+    }
+    b = wave_best(b);
+    if ((tx & 31) == 0)
+    {
+        gb_s[tx >> 5] = b.s;
+        gb_k[tx >> 5] = b.k;
+        gb_len[tx >> 5] = b.l;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tx < 32)
+    {
+        const int q = min(tx, PC_GLOB_THREADS / 32 - 1);
+        Vote v;
+        v.s = tx < PC_GLOB_THREADS / 32 ? gb_s[q] : uint2(0u, 0u);
+        v.k = gb_k[q];
+        v.l = gb_len[q];
+        v = wave_best(v);
+        if (tx == 0)
+        {
+            float gx = 0.0f, gy = 0.0f, gh = 0.0f;
+            if (!u64_is0(v.s))
+            {
+                gx = float(int(v.k.x));
+                gy = float(int(v.k.y));
+                gh = f32_of_u64_via_f64(v.s, 24); // (float)((double)sum / 2^24)
+            }
+            glob[0] = gx;
+            glob[1] = gy;
+            glob[2] = gh;
+            glob[3] = gx;
+            glob[4] = gy;
+        }
     }
 }
