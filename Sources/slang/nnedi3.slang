@@ -528,23 +528,23 @@ NN_SHW(Shw2_4, 4 * 32 * 36)
 NN_SHW(Shw2_6, 4 * 32 * 52)
 NN_SHW(Shw2_9, 4 * 32 * 76)
 
-// the int32 dot products of lane (g, t) for neuron group jt, put together from the byte parts: ss / se[x] for the
-// softmax / elliott neuron of column 2t + (x & 1) and pixel g + 8 (x >> 1). CUDA: m16n8k32 tensor core products of the A
-// fragments a. Other targets: plain byte dot products of the pixel's window rows (wave window at wo) with the weight
-// words of that column; the same int32 sums (wrapping integer adds do not depend on the order)
+// the byte-part dot products of lane (g, t) for neuron group jt, in the tensor core accumulator layout: ds / de[part][x]
+// for the softmax / elliott neuron of column 2t + (x & 1) and pixel g + 8 (x >> 1); parts: sample low bytes x weight
+// high bytes, low x low, then (16 bit) high x high, high x low. CUDA: m16n8k32 tensor core products of the A fragments
+// a. Other targets: plain byte dot products of the pixel's window rows (wave window at wo) with the weight words of
+// that column; the same int32 sums (wrapping integer adds do not depend on the order)
 void mma_sums<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS], int wo, StructuredBuffer<uint4> wmma,
-    int jt, out uint ss[4], out uint se[4])
+    int jt, out int4 ds[2 * NP], out int4 de[2 * NP])
 {
+    [ForceUnroll]
+    for (int u = 0; u < 2 * NP; u++)
+    {
+        ds[u] = int4(0);
+        de[u] = int4(0);
+    }
     __target_switch
     {
     case cuda:
-        int4 ds[2 * NP], de[2 * NP];
-        [ForceUnroll]
-        for (int u = 0; u < 2 * NP; u++)
-        {
-            ds[u] = int4(0);
-            de[u] = int4(0);
-        }
         [ForceUnroll]
         for (int ks = 0; ks < KS; ks++)
         {
@@ -560,17 +560,6 @@ void mma_sums<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS], in
                 ds[NP + 1] = mma_s8u8(ds[NP + 1], a[NP - 1][ks], bs.z, bs.w);
                 de[NP] = mma_s8s8(de[NP], a[NP - 1][ks], be.x, be.y);
                 de[NP + 1] = mma_s8u8(de[NP + 1], a[NP - 1][ks], be.z, be.w);
-            }
-        }
-        [ForceUnroll]
-        for (int x = 0; x < 4; x++)
-        {
-            ss[x] = uint(ds[0][x]) * 256u + uint(ds[1][x]);
-            se[x] = uint(de[0][x]) * 256u + uint(de[1][x]);
-            if (NP == 2)
-            {
-                ss[x] += (uint(ds[NP][x]) * 256u + uint(ds[NP + 1][x])) * 256u;
-                se[x] += (uint(de[NP][x]) * 256u + uint(de[NP + 1][x])) * 256u;
             }
         }
         return;
@@ -605,12 +594,11 @@ void mma_sums<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS], in
                     }
                 }
             }
-            ss[x] = uint(d[0][0]) * 256u + uint(d[0][1]);
-            se[x] = uint(d[1][0]) * 256u + uint(d[1][1]);
-            if (NP == 2)
+            [ForceUnroll]
+            for (int u = 0; u < 2 * NP; u++)
             {
-                ss[x] += (uint(d[0][2]) * 256u + uint(d[0][3])) * 256u;
-                se[x] += (uint(d[1][2]) * 256u + uint(d[1][3])) * 256u;
+                ds[u][x] = d[0][u];
+                de[u][x] = d[1][u];
             }
         }
         return;
@@ -626,8 +614,8 @@ float mma_quality<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS]
     float lv00 = 0.0f, lv01 = 0.0f, lv10 = 0.0f, lv11 = 0.0f;
     for (int jt = 0; jt < nns / 8; jt++)
     {
-        uint ss[4], se[4];
-        mma_sums<KS, NP, S>(lane, a, wo, wmma, jt, ss, se);
+        int4 ds[2 * NP], de[2 * NP];
+        mma_sums<KS, NP, S>(lane, a, wo, wmma, jt, ds, de);
         const int j = jt * 8 + 2 * t;
         const float2 scS = sc2[j >> 1], scE = sc2[(nns + j) >> 1];
         const float2 biS = bi2[j >> 1], biE = bi2[(nns + j) >> 1];
@@ -635,7 +623,13 @@ float mma_quality<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS]
         for (int x = 0; x < 4; x++)
         {
             const int col = x & 1, pi = x >> 1;
-            const uint s0 = ss[x], s1 = se[x];
+            uint s0 = uint(ds[0][x]) * 256u + uint(ds[1][x]);
+            uint s1 = uint(de[0][x]) * 256u + uint(de[1][x]);
+            if (NP == 2)
+            {
+                s0 += (uint(ds[NP][x]) * 256u + uint(ds[NP + 1][x])) * 256u;
+                s1 += (uint(de[NP][x]) * 256u + uint(de[NP + 1][x])) * 256u;
+            }
             const float is = pi != 0 ? istd1 : istd0;
             const float t0 = ((float(int(s0)) * (col != 0 ? scS.y : scS.x)) * is) + (col != 0 ? biS.y : biS.x);
             const float t1 = ((float(int(s1)) * (col != 0 ? scE.y : scE.x)) * is) + (col != 0 ? biE.y : biE.x);
