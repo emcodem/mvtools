@@ -18,6 +18,7 @@
 // (k_nn_pred_mma on sm_80 and newer: the same results with the integer dot products on the tensor cores).
 
 #include "mvcuda_internal.h"
+#include "mvcuda_nnedi3_slang.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -616,10 +617,32 @@ namespace
     const int off = 1 - field_n;
     const NnNet nv = n; // device pointers only; the net is freed after pipe_flush
     const dim3 grid((max_w + PRE_NT - 1) / PRE_NT, max_h, f.planes);
+    const int np = f.planes;
     mvc::pipe_submit([=](cudaStream_t st) { // issued by the pipeline submitter (mvcuda_internal.h)
       // the calls alternate between two queue counters (pipeline order): each clears the other one for the next call
       const unsigned seq = nn_seq++;
       unsigned *count = counts + (seq & 1), *count_next = counts + ((seq + 1) & 1);
+      if (mvc_slang_nn::on())
+      {
+        mvc_slang_nn::Net sn = { nv.xdia, nv.ydia, nv.nns, nv.qual, nv.asize, nv.ks, nv.mma, nv.r_asize, nv.pre_w, nv.pre_f,
+          nv.rcp_tab, nv.rsq_tab, { nv.pred_w[0], nv.pred_w[1] }, { nv.pred_scale[0], nv.pred_scale[1] },
+          { nv.pred_bias[0], nv.pred_bias[1] }, { nv.pred_mma[0], nv.pred_mma[1] } };
+        mvc_slang_nn::Planes sp = {};
+        for (int p = 0; p < 3; p++)
+        {
+          sp.src[p] = pl.src[p];
+          sp.dst[p] = pl.dst[p];
+          sp.pitch_s[p] = pl.pitch_s[p];
+          sp.pitch_d[p] = pl.pitch_d[p];
+          sp.width[p] = pl.width[p];
+          sp.height[p] = pl.height[p];
+          sp.interp[p] = pl.interp[p];
+          sp.vmin[p] = pl.vmin[p];
+          sp.vmax[p] = pl.vmax[p];
+        }
+        mvc_slang_nn::run(sn, sp, np, (int)sizeof(T), off, grid, qbuf, counts, (int)(seq & 1), (int)((seq + 1) & 1), st);
+        return;
+      }
       k_nn_pre<T><<<grid, PRE_NT, 0, st>>>(nv, pl, off, qbuf, count, count_next);
       if (nv.mma)
         launch_pred_mma<T>(nv, pl, off, qbuf, count, st);
