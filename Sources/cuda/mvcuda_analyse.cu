@@ -17,6 +17,7 @@
 
 #include "mvcuda_internal.h"
 #include "mvcuda_refine.cuh"
+#include "mvcuda_search_slang.h"
 
 #include <cuda_runtime.h>
 
@@ -5800,7 +5801,15 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         ph.val[l] = nbx[l] * nby[l] * 3 + 1;
       }
       const int n_init = (int)(pay_alloc / sizeof(int));
-      k_pay_init<<<(n_init + 255) / 256 < 128 ? (n_init + 255) / 256 : 128, 256, 0, st>>>(d_pay, n_init, ph, d_glob);
+      if (mvc_slang_search::on_search_aux())
+      {
+        static_assert(sizeof(PayHeader) == sizeof(mvc_slang_search::PayHeaderArg) && MVCUDA_MAX_LEVELS == 12, "PayHeader");
+        mvc_slang_search::PayHeaderArg h;
+        std::memcpy(&h, &ph, sizeof h);
+        mvc_slang_search::pay_init(st, (n_init + 255) / 256 < 128 ? (n_init + 255) / 256 : 128, d_pay, n_init, h, d_glob);
+      }
+      else
+        k_pay_init<<<(n_init + 255) / 256 < 128 ? (n_init + 255) / 256 : 128, 256, 0, st>>>(d_pay, n_init, ph, d_glob);
       AN_CHECK(cudaGetLastError());
     }
     bool wave_gen = false;
@@ -6042,7 +6051,32 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         else
         {
           // the fixed-batch plans without trymany: the leaner kernel (same result); MVCUDA_SEARCH_FIX=0: k_search
-          if (fix_level && wf)
+          if (fix_level && fix_eval_id(a) == 1 && mvc_slang_search::on_search() && a.ticket == a.bad_flag + 1)
+          {
+            // the Slang form of k_search_fix<1, wf> (MVC_SLANG=search)
+            mvc_slang_search::FixArgs fa = {};
+            fa.n_blk_x = a.n_blk_x; fa.n_blk_y = a.n_blk_y; fa.pel = a.pel; fa.log_pel = a.log_pel;
+            fa.log_scale = a.log_scale; fa.smallest = a.smallest; fa.bs_x = a.bs_x; fa.bs_y = a.bs_y;
+            fa.ov_x = a.ov_x; fa.ov_y = a.ov_y; fa.ext_w = a.ext_w; fa.ext_h = a.ext_h; fa.ew0 = a.ew[0];
+            fa.hpad0 = a.hpad[0]; fa.vpad0 = a.vpad[0]; fa.lambda_level = a.lambda_level; fa.lsad = a.lsad;
+            fa.pnew = a.pnew; fa.pzero = a.pzero; fa.pglobal = a.pglobal; fa.bits = a.bits; fa.radius = a.radius;
+            fa.meander = a.meander; fa.use_global = a.use_global; fa.bad_sad = a.bad_sad; fa.n_slices = a.n_slices;
+            fa.search_type = a.search_type; fa.async_src = a.async_src; fa.interp_head = a.interp_head;
+            fa.glob_tail = a.glob_tail; fa.c_blk_x = a.c_blk_x; fa.c_blk_y = a.c_blk_y;
+            fa.vec_off = (int)(a.vec - d_pay);
+            fa.coarse_off = a.interp_head ? (int)(a.coarse - d_pay) : 0;
+            fa.bad_off = (int)(a.bad_flag - d_pay);
+            if (wf)
+            {
+              fa.prog_off = (int)(a.prog - d_pay);
+              fa.rticket_off = (int)(a.rticket - d_pay);
+              fa.rowbad_off = (int)(a.rowbad - d_pay);
+              fa.bad_range = a.bad_range;
+            }
+            mvc_slang_search::search_fix16((int)sizeof(pix), wf, st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
+              const_cast<int *>(a.glob), a.freq);
+          }
+          else if (fix_level && wf)
           {
             switch (fix_eval_id(a))
             {
@@ -6157,7 +6191,10 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
     else if (h_stage)
     {
       const int n = (int)(pay_alloc / sizeof(int));
-      k_pay_out<<<(n + 255) / 256 < 64 ? (n + 255) / 256 : 64, 256, 0, st>>>(h_stage, d_pay, n);
+      if (mvc_slang_search::on_search_aux())
+        mvc_slang_search::pay_out(st, (n + 255) / 256 < 64 ? (n + 255) / 256 : 64, h_stage, d_pay, n);
+      else
+        k_pay_out<<<(n + 255) / 256 < 64 ? (n + 255) / 256 : 64, 256, 0, st>>>(h_stage, d_pay, n);
       AN_CHECK(cudaGetLastError());
     }
     else
