@@ -89,3 +89,27 @@ __device__ __forceinline__ void mvc_poll_pause()
   __nanosleep(256);
 #endif
 }
+
+// Register cap of the wavefront kernels of search_wave.slang (as the hand-written fixed-plan wavefront kernel: 96
+// registers measured 17-19 % faster than the compiler's choice in QTGMC, more groups resident with several analyses
+// in flight); function-like macros, so only the kernel definitions expand (see above).
+#define k_wave4_0_0_u8(...) __maxnreg__(96) k_wave4_0_0_u8(__VA_ARGS__)
+#define k_wave4_0_0_u16(...) __maxnreg__(96) k_wave4_0_0_u16(__VA_ARGS__)
+#define k_wave8_0_0_u8(...) __maxnreg__(96) k_wave8_0_0_u8(__VA_ARGS__)
+#define k_wave8_0_0_u16(...) __maxnreg__(96) k_wave8_0_0_u16(__VA_ARGS__)
+#define k_wave16_0_0_u8(...) __maxnreg__(96) k_wave16_0_0_u8(__VA_ARGS__)
+#define k_wave16_0_0_u16(...) __maxnreg__(96) k_wave16_0_0_u16(__VA_ARGS__)
+#define k_wave16_16_0_u8(...) __maxnreg__(96) k_wave16_16_0_u8(__VA_ARGS__)
+#define k_wave16_16_0_u16(...) __maxnreg__(96) k_wave16_16_0_u16(__VA_ARGS__)
+#define k_wave16_16_8_u8(...) __maxnreg__(96) k_wave16_16_8_u8(__VA_ARGS__)
+#define k_wave16_16_8_u16(...) __maxnreg__(96) k_wave16_16_8_u16(__VA_ARGS__)
+#define k_wave16_16_16_u8(...) __maxnreg__(96) k_wave16_16_16_u8(__VA_ARGS__)
+#define k_wave16_16_16_u16(...) __maxnreg__(96) k_wave16_16_16_u16(__VA_ARGS__)
+#define k_wave32_0_0_u8(...) __maxnreg__(96) k_wave32_0_0_u8(__VA_ARGS__)
+#define k_wave32_0_0_u16(...) __maxnreg__(96) k_wave32_0_0_u16(__VA_ARGS__)
+#define k_wave32_32_0_u8(...) __maxnreg__(96) k_wave32_32_0_u8(__VA_ARGS__)
+#define k_wave32_32_0_u16(...) __maxnreg__(96) k_wave32_32_0_u16(__VA_ARGS__)
+#define k_wave32_32_16_u8(...) __maxnreg__(96) k_wave32_32_16_u8(__VA_ARGS__)
+#define k_wave32_32_16_u16(...) __maxnreg__(96) k_wave32_32_16_u16(__VA_ARGS__)
+#define k_wave32_32_32_u8(...) __maxnreg__(96) k_wave32_32_32_u8(__VA_ARGS__)
+#define k_wave32_32_32_u16(...) __maxnreg__(96) k_wave32_32_32_u16(__VA_ARGS__)

@@ -18,6 +18,7 @@
 #include "mvcuda_internal.h"
 #include "mvcuda_refine.cuh"
 #include "mvcuda_search_slang.h"
+#include "mvcuda_wave_slang.h"
 
 #include <cuda_runtime.h>
 
@@ -5577,6 +5578,77 @@ static mvc_slang_search::FixArgs slang_fix_args(const LevelArgs &a, const int *p
   return fa;
 }
 
+// the fixed-plan wavefront call (k_wave<GW, BSY, CHH, false>) as the Slang kernel of search_wave.slang (MVC_SLANG=wave):
+// the levels as offsets into the payload buffer pay, the planes as tables (mvcuda_wave_slang.h)
+static void slang_wave(const WaveCall &wc, int gw, const int *pay, cudaStream_t st)
+{
+  using namespace mvc_slang_wave;
+  static_assert(W_LEVELS == MVCUDA_MAX_LEVELS && MVCUDA_MAX_SUB == 16, "level / plane tables");
+  WaveCallArg c = {};
+  const void *src[W_SRC] = {};
+  const void *refs[W_REFS] = {};
+  c.nl = wc.nl;
+  c.use_global = wc.use_global;
+  c.grid = wc.lv[0].n_blk_y;
+  c.ticket_off = (int)(wc.ticket - pay);
+  c.done_off = (int)(wc.level_done - pay);
+  c.ready_off = (int)(wc.level_ready - pay);
+  c.words = wc.words;
+  c.host_on = wc.host_out ? 1 : 0;
+  if (wc.host_out)
+  {
+    c.state_off = (int)(wc.state - pay);
+    c.state_words = wc.state_words;
+    c.bad_word = wc.bad_word;
+    c.fin_off = (int)((const int *)wc.finished - pay);
+  }
+  for (int l = 0; l < wc.nl; l++)
+  {
+    const LevelArgs &a = wc.lv[l];
+    WaveLvArg &w = c.lv[l];
+    w.n_blk_x = a.n_blk_x; w.n_blk_y = a.n_blk_y; w.pel = a.pel; w.log_pel = a.log_pel; w.log_scale = a.log_scale;
+    w.smallest = a.smallest; w.bs_x = a.bs_x; w.bs_y = a.bs_y; w.ov_x = a.ov_x; w.ov_y = a.ov_y; w.cw = a.cw; w.ch = a.ch;
+    w.log_x_uv = a.log_x_uv; w.log_y_uv = a.log_y_uv; w.ext_w = a.ext_w; w.ext_h = a.ext_h;
+    w.ew0 = a.ew[0]; w.ew1 = a.ew[1]; w.ew2 = a.ew[2];
+    w.hpad0 = a.hpad[0]; w.hpad1 = a.hpad[1]; w.hpad2 = a.hpad[2]; w.vpad0 = a.vpad[0]; w.vpad1 = a.vpad[1]; w.vpad2 = a.vpad[2];
+    w.lambda_level = a.lambda_level; w.lsad = a.lsad; w.pnew = a.pnew; w.pzero = a.pzero; w.pglobal = a.pglobal;
+    w.bits = a.bits; w.chroma_scale = a.chroma_scale; w.radius = a.radius; w.search_type = a.search_type;
+    w.async_src = a.async_src; w.packed = a.packed; w.bad_sad = a.bad_sad; w.bad_range = a.bad_range; w.fshift = a.fshift;
+    w.vec_off = (int)(a.vec - pay);
+    w.prog_off = (int)(a.prog - pay);
+    w.rowbad_off = (int)(a.rowbad - pay);
+    w.glob_off = (int)(a.glob - pay);
+    w.gnext_off = l > 0 ? (int)(wc.lv[l - 1].glob - pay) : 0;
+    if (l < wc.nl - 1)
+    {
+      w.c_vec_off = (int)(wc.lv[l + 1].vec - pay);
+      w.c_blk_x = wc.lv[l + 1].n_blk_x;
+      w.c_blk_y = wc.lv[l + 1].n_blk_y;
+    }
+    w.rbase = l == 0 ? 0 : 45 + 3 * l;
+    w.rpl = l == 0 ? 16 : 1;
+    w.sbase = 3 * l;
+    for (int p = 0; p < 3; p++)
+    {
+      src[3 * l + p] = a.src[p];
+      if (l == 0)
+        for (int s = 0; s < 16; s++)
+          refs[16 * p + s] = a.ref[p][s];
+      else
+        refs[45 + 3 * l + p] = a.ref[p][0];
+    }
+  }
+  // the instance launch_wave picks
+  const LevelArgs &a = wc.lv[0];
+  int bsy = 0, chh = 0;
+  if (gw >= 16 && a.bs_y == gw && (a.ch == 0 || a.ch == gw / 2 || a.ch == gw))
+  {
+    bsy = gw;
+    chh = a.ch;
+  }
+  wave((int)sizeof(pix), gw, bsy, chh, st, c, src, refs, const_cast<int *>(pay), wc.freq, wc.host_out ? wc.host_out : const_cast<int *>(pay));
+}
+
 static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, const std::shared_ptr<mvc::DevFrame> &fs,
   const std::shared_ptr<mvc::DevFrame> &fr, int *payload, int payload_words, const std::shared_ptr<mvc::DevFrame> *fpr = nullptr,
   const std::vector<std::shared_ptr<mvc::DevFrame>> *prz = nullptr)
@@ -6209,6 +6281,9 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
           *h_wc = wc;
         AN_CHECK(cudaMemcpyAsync(d_wc, h_wc ? h_wc : &wc, sizeof(WaveCall), cudaMemcpyHostToDevice, st));
       }
+      if (!wave_gen && !d_wc && mvc_slang_wave::on_wave())
+        slang_wave(wc, wave_gw, d_pay, st); // the Slang form of the fixed-plan k_wave (MVC_SLANG=wave)
+      else
       switch (wave_gw)
       {
       case 4: launch_wave<4>(wc, d_wc, wave_gen, st); break;
