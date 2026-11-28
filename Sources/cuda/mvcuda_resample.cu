@@ -3,6 +3,7 @@
 // with the integer arithmetic of AviSynth's C resampler (avs_core\filters\resample.cpp, resize_v_c_planar).
 
 #include "mvcuda_internal.h"
+#include "mvcuda_resample_slang.h"
 
 #include <atomic>
 #include <cstdint>
@@ -35,23 +36,8 @@ namespace
     return it == g_programs.end() ? nullptr : it->second;
   }
 
-  // one plane of one pass: pitches in samples; the vertical pass reads source row row_start + i * row_step
-  struct RsPlane
-  {
-    const void *src;
-    void *dst;
-    size_t src_pitch, dst_pitch;
-    int width, height;          // destination size
-    const int *offset;
-    const short *coeff;
-    int taps, row_start, row_step;
-    int vec;                    // vertical pass: rows of src and dst start on 4-sample boundaries (k_resample_v4)
-  };
-  struct RsPlanes
-  {
-    RsPlane p[3];
-    int bits;
-  };
+  using mvc_rs::RsPlane;
+  using mvc_rs::RsPlanes;
 
   // One output sample per thread, blockIdx.z = plane. 8-bit: 14-bit coefficients, rounder 1 << 13; 10..15-bit: 13-bit
   // coefficients, rounder 1 << 12; 16-bit: samples shifted to signed first and back after the sum (AviSynth does this to
@@ -175,6 +161,8 @@ namespace
   // all planes of one pass in one launch
   void rs_launch(const RsPlanes &r, int planes, int bytes_per_sample, bool horizontal, cudaStream_t st)
   {
+    if (mvc_slang_rs::on())
+      return mvc_slang_rs::launch(r, planes, bytes_per_sample, horizontal, st);
     int max_w = 0, max_h = 0;
     for (int p = 0; p < planes; p++)
     {
@@ -300,21 +288,8 @@ extern "C" int mvcuda_resample_2d(const unsigned long long prog_h[3], const unsi
 // ---- QTGMC's back blend (Sbb), see mvcuda.h ---------------------------------------------------------------------------
 namespace
 {
-  const int BB_REFS = 5;
-
-  // sample pointers are bytes, read as pixel_t; pitches in samples
-  struct BbParams
-  {
-    const uint8_t *thin[3], *lossed;  // lossed: luma only
-    const uint8_t *ref[BB_REFS][3];
-    uint8_t *dst[3], *diff, *mid;     // diff / mid: luma-sized scratch planes, pitch w[0]
-    size_t pitch[3];
-    int w[3], h[3];
-    const int *off1, *off2;           // first / second pass programs (luma)
-    const short *c1, *c2;
-    int taps1, taps2, h_first, nref, sovs;
-    int bits, maxv, half;
-  };
+  using mvc_rs::BB_REFS;
+  using mvc_rs::BbParams;
 
   template <typename pixel_t>
   __device__ __forceinline__ int bb_d(const BbParams &b, int x, int y)
@@ -467,6 +442,8 @@ extern "C" int mvcuda_qtgmc_backblend(unsigned long long thin, unsigned long lon
   b.half = 1 << (bits - 1);
   const int np = ft->f.planes;
   mvc::pipe_submit([=](cudaStream_t st) {
+    if (mvc_slang_rs::on())
+      return mvc_slang_rs::backblend(b, np, bps, max_w, max_h, st);
     const dim3 gl((w + 127) / 128, h), gf((max_w + 127) / 128, max_h, np);
     if (bps == 2)
     {

@@ -7,6 +7,7 @@
 
 #include "mvcuda_internal.h"
 #include "mvcuda_vec4.cuh"
+#include "mvcuda_super_slang.h"
 
 #include <cuda_runtime.h>
 
@@ -338,8 +339,13 @@ namespace MVC_NS
       // level 0 with its padding straight from the device frame, then each pyramid level with its padding (one kernel
       // per level, k_level0 / k_level: the reduction reads only the inner area of the level above, so padding it first
       // changes nothing)
-      k_level0<<<grid_for(d0.ew, d0.eh), BLOCK, 0, st>>>((pix *)out.pl[plane].sub[0], d0, (const pix *)src[plane],
-        src_pitch_bytes[plane] / (int)sizeof(pix));
+      const bool sl = mvc_slang_su::on();
+      const int bps = (int)sizeof(pix);
+      if (sl)
+        mvc_slang_su::level0(bps, st, out.pl[plane].sub[0], d0, src[plane], src_pitch_bytes[plane] / bps);
+      else
+        k_level0<<<grid_for(d0.ew, d0.eh), BLOCK, 0, st>>>((pix *)out.pl[plane].sub[0], d0, (const pix *)src[plane],
+          src_pitch_bytes[plane] / (int)sizeof(pix));
       for (int l = 0; l + 1 < p.levels; l++)
       {
         const MvCudaPlaneDims &s = out.pl[l * 3 + plane].d, &d = out.pl[(l + 1) * 3 + plane].d;
@@ -347,20 +353,35 @@ namespace MVC_NS
         // CPU quirk: MVGroupOfFrames::set_interp only configures level 0, so only the first reduction uses rfilter
         // (cubic); every deeper level keeps the MVPlane constructor default RB2BilinearFiltered
         const int cubic = (l == 0 && p.rfilter == 4) ? 1 : 0;
-        k_level<<<grid_for(d.ew, d.eh), BLOCK, 0, st>>>(next, d, cur, s, cubic);
+        if (sl)
+          mvc_slang_su::level(bps, st, next, d, cur, s, cubic);
+        else
+          k_level<<<grid_for(d.ew, d.eh), BLOCK, 0, st>>>(next, d, cur, s, cubic);
       }
 
       if (p.pel == 2)
       {
         pix *sub[4] = { (pix *)out.pl[plane].sub[0], (pix *)out.pl[plane].sub[1], (pix *)out.pl[plane].sub[2],
           (pix *)out.pl[plane].sub[3] };
-        k_wiener3<<<dim3((d0.ew + WN3_W - 1) / WN3_W, d0.eh), WN3_NT, 0, st>>>(sub[1], sub[2], sub[3], sub[0], d0.ew, d0.eh, maxv);
+        if (sl)
+          mvc_slang_su::wiener3(bps, st, sub[1], sub[2], sub[3], sub[0], d0.ew, d0.eh, maxv);
+        else
+          k_wiener3<<<dim3((d0.ew + WN3_W - 1) / WN3_W, d0.eh), WN3_NT, 0, st>>>(sub[1], sub[2], sub[3], sub[0], d0.ew, d0.eh, maxv);
       }
       else if (p.pel == 4)
       {
         // refine_pel4: the half-pel planes 2, 8, 10 as pel 2's 1, 2, 3, then the quarter-pel averages (one kernel)
         pix **sub = (pix **)out.pl[plane].sub;
         const dim3 g = grid_for(d0.ew, d0.eh);
+        if (sl)
+        {
+          mvc_slang_su::wiener_h(bps, st, sub[2], sub[0], d0.ew, d0.eh, maxv);
+          mvc_slang_su::wiener_v(bps, st, sub[8], sub[0], d0.ew, d0.eh, maxv);
+          mvc_slang_su::wiener_h(bps, st, sub[10], sub[8], d0.ew, d0.eh, maxv);
+          mvc_slang_su::quarter(bps, st, (void *const *)sub, d0.ew, d0.eh);
+          CUDA_CHECK(cudaGetLastError());
+          continue;
+        }
         k_wiener_h<<<g, BLOCK, 0, st>>>(sub[2], sub[0], d0.ew, d0.eh, maxv);
         k_wiener_v<<<g, BLOCK, 0, st>>>(sub[8], sub[0], d0.ew, d0.eh, maxv);
         k_wiener_h<<<g, BLOCK, 0, st>>>(sub[10], sub[8], d0.ew, d0.eh, maxv);
