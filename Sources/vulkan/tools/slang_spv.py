@@ -1,0 +1,176 @@
+# Compiles one Slang kernel file (Sources/slang/<name>.slang) to SPIR-V for the Vulkan backend of mvg and writes a
+# C++ source that embeds it: one SPIR-V module per entry point (slangc numbers the bindings of each entry point on its
+# own then), the entry point's parameter layout from slangc's reflection (buffers -> storage-buffer bindings 0..n-1,
+# plain values and buffer tables -> one push-constant block), its thread-group size and whether it uses wave
+# operations (it then runs with 32-lane subgroups; every other kernel lets the driver choose).
+#
+# usage: slang_spv.py <slangc> <file.slang> <include dir> <out.cpp> <work dir> [--precise]
+#   --precise: slangc -fp-mode precise (no a * b + c contraction: the exact variants)
+#   --opt=<slangc optimisation flag>: instead of -O3
+# Child processes run without a console window.
+import concurrent.futures
+import json
+import os
+import struct
+import subprocess
+import sys
+
+CREATE_NO_WINDOW = 0x08000000
+
+
+def run(cmd):
+    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if os.name == 'nt':
+        kw['creationflags'] = CREATE_NO_WINDOW
+    r = subprocess.run(cmd, **kw)
+    return r.returncode, (r.stdout + r.stderr).decode('utf-8', 'replace')
+
+
+def uses_waves(words):
+    """True when the module uses subgroup operations, subgroup built-ins or subgroup-scope barriers."""
+    consts = {}
+    builtins = set()
+    caps = set()
+    scopes = []
+    i = 5
+    while i < len(words):
+        op, n = words[i] & 0xffff, words[i] >> 16
+        if n == 0:
+            break
+        if op == 17:  # OpCapability
+            caps.add(words[i + 1])
+        elif op == 43 and n >= 4:  # OpConstant result-type result value
+            consts[words[i + 2]] = words[i + 3]
+        elif op == 71 and words[i + 2] == 11:  # OpDecorate id BuiltIn b
+            builtins.add(words[i + 3])
+        elif op == 224:  # OpControlBarrier exec mem semantics
+            scopes.append(words[i + 1])
+        i += n
+    if caps & set(range(61, 69)):  # GroupNonUniform*
+        return True
+    if builtins & {36, 37, 38, 39, 40, 41, 4416, 4417, 4418, 4419, 4420}:  # SubgroupSize .. SubgroupLocalInvocationId, masks
+        return True
+    return any(consts.get(s) == 3 for s in scopes)  # execution scope Subgroup
+
+
+def entry_name(words):
+    """name of the (first) OpEntryPoint"""
+    i = 5
+    while i < len(words):
+        op, n = words[i] & 0xffff, words[i] >> 16
+        if n == 0:
+            break
+        if op == 15:
+            return struct.pack('<%dI' % (n - 3), *words[i + 3:i + n]).split(b'\0')[0].decode()
+        i += n
+    return None
+
+
+def layout(entry):
+    """[(kind, a, b)]: ('buf', binding, 0), ('val', offset, size), ('tab', offset, offset of the address); push size."""
+    out = []
+    push = 0
+    for p in entry['parameters']:
+        b = p.get('binding')
+        if b is None:
+            continue  # system values (SV_GroupID ...)
+        k = b['kind']
+        if k == 'descriptorTableSlot':
+            if b.get('space', 0) != 0:
+                raise ValueError('%s: parameter %s in space %d' % (entry['name'], p['name'], b['space']))
+            out.append(('buf', b['index'], 0))
+        elif k == 'uniform':
+            t = p['type']
+            if t['kind'] == 'struct' and t.get('name') in ('BufTab', 'RWBufTab'):
+                f = [x for x in t['fields'] if x['name'] == 'p'][0]
+                out.append(('tab', b['offset'], b['offset'] + f['binding']['offset']))
+            else:
+                out.append(('val', b['offset'], b['size']))
+            push = max(push, b['offset'] + b['size'])
+        else:
+            raise ValueError('%s: parameter %s of kind %s' % (entry['name'], p['name'], k))
+    return out, (push + 3) // 4 * 4
+
+
+def main():
+    slangc, src, inc, out_cpp, work = sys.argv[1:6]
+    precise = '--precise' in sys.argv[6:]
+    opt = ([a[6:] for a in sys.argv[6:] if a.startswith('--opt=')] or ['-O3'])[0]
+    os.makedirs(work, exist_ok=True)
+    name = os.path.splitext(os.path.basename(src))[0]
+    base = [slangc, src, '-I', inc, '-target', 'spirv', '-DMVG_TAB_INDIRECT']
+    # the entry points of the file (from the [shader("compute")] attributes)
+    rc, msg = run(base + ['-O0', '-o', os.path.join(work, 'all.spv'), '-reflection-json', os.path.join(work, 'all.json')])
+    if rc:
+        sys.stderr.write(msg)
+        return 1
+    entries = [e['name'] for e in json.load(open(os.path.join(work, 'all.json')))['entryPoints']]
+
+    def compile_one(e, fp_precise):
+        tag = e
+        spv, js = os.path.join(work, tag + '.spv'), os.path.join(work, tag + '.json')
+        cmd = base + [opt, '-entry', e, '-fvk-use-entrypoint-name', '-o', spv, '-reflection-json', js]
+        if fp_precise:
+            cmd += ['-fp-mode', 'precise']
+        rc, msg = run(cmd)
+        if rc:
+            return None, msg
+        d = open(spv, 'rb').read()
+        words = struct.unpack('<%dI' % (len(d) // 4), d)
+        if entry_name(words) != e:
+            return None, 'the SPIR-V entry point is named %s' % entry_name(words)
+        return (words, json.load(open(js))['entryPoints'][0]), msg
+
+    def one(e):
+        r, msg = compile_one(e, precise)
+        return e, r, msg
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
+        res = list(ex.map(one, entries))
+    bad = [r for r in res if r[1] is None]
+    if bad:
+        for e, _, msg in bad:
+            sys.stderr.write('%s: %s\n' % (e, msg))
+        return 1
+    res.sort(key=lambda r: r[0])
+    kinds = {'buf': 'mvg::vk::KParam::BUF', 'val': 'mvg::vk::KParam::VAL', 'tab': 'mvg::vk::KParam::TAB'}
+    lines = ['// generated by Sources/vulkan/tools/slang_spv.py from %s.slang: do not edit' % name,
+             '#include "mvg_vk_kernels.h"', '', 'namespace', '{']
+    infos = []
+    def words_array(nm, words):
+        lines.append('  const uint32_t %s[] = {' % nm)
+        for j in range(0, len(words), 12):
+            lines.append('    ' + ','.join('0x%08x' % w for w in words[j:j + 12]) + ',')
+        lines.append('  };')
+
+    for i, (e, (words, ep), _) in enumerate(res):
+        lay, push = layout(ep)
+        tg = ep.get('threadGroupSize', [1, 1, 1])
+        words_array('spv_%d' % i, words)
+        lines.append('  const mvg::vk::KParam par_%d[] = {' % i)
+        for k, a, b in lay:
+            lines.append('    { %s, %d, %d },' % (kinds[k], a, b))
+        if not lay:
+            lines.append('    { mvg::vk::KParam::BUF, 0, 0 }, // (no parameters)')
+        lines.append('  };')
+        infos.append('    { "%s", spv_%d, %d, { %d, %d, %d }, %d, %d, %d, par_%d },' %
+                     (e, i, len(words), tg[0], tg[1], tg[2], 1 if uses_waves(words) else 0, push, len(lay), i))
+    lines.append('  const mvg::vk::KernelInfo kernels[] = {')
+    lines += infos
+    lines.append('  };')
+    lines.append('}')
+    lines.append('')
+    lines.append('extern const mvg::vk::KernelTable mvg_vk_table_%s = { kernels, %d };' % (name, len(infos)))
+    text = '\n'.join(lines) + '\n'
+    old = None
+    try:
+        old = open(out_cpp).read()
+    except OSError:
+        pass
+    if old != text:
+        open(out_cpp, 'w').write(text)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

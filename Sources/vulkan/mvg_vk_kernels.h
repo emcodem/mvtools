@@ -1,0 +1,39 @@
+// The kernels of the Vulkan backend of mvg: SPIR-V of each Slang entry point and its parameter layout, embedded at
+// build time (Sources/vulkan/tools/slang_spv.py writes one table per .slang file).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace mvg
+{
+  namespace vk
+  {
+    // one entry-point parameter, in the order of the Slang signature (= the order of the mvg::Args list)
+    struct KParam
+    {
+      enum Kind : uint8_t { BUF, VAL, TAB };
+      Kind kind;
+      uint16_t a; // BUF: storage-buffer binding; VAL / TAB: byte offset in the push constants
+      uint16_t b; // VAL: size in bytes; TAB: byte offset of the table address (the struct is { int n; T **p; })
+    };
+
+    struct KernelInfo
+    {
+      const char *name;
+      const uint32_t *spv;
+      size_t words;
+      uint32_t group[3];    // [numthreads(...)]
+      uint8_t waves;        // uses wave operations: runs with 32-lane subgroups
+      uint16_t push_bytes;  // size of the push-constant block
+      uint16_t nparam;
+      const KParam *param;
+    };
+
+    struct KernelTable
+    {
+      const KernelInfo *k; // sorted by name
+      int n;
+    };
+  }
+}
