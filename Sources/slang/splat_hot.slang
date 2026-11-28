@@ -72,6 +72,28 @@ float wave_up1(float v)
 
 float4 wave_up1(float4 v) { return float4(wave_up1(v.x), wave_up1(v.y), wave_up1(v.z), wave_up1(v.w)); }
 
+int wave_up1i(int v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_up_sync(0xffffffffu, $0, 1)";
+    default:
+        return WaveReadLaneAt(v, max(int(WaveGetLaneIndex()) - 1, 0));
+    }
+}
+
+int wave_down1i(int v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__shfl_down_sync(0xffffffffu, $0, 1)";
+    default:
+        return WaveReadLaneAt(v, min(int(WaveGetLaneIndex()) + 1, 31));
+    }
+}
+
 bool wave_all(bool b)
 {
     __target_switch
@@ -209,9 +231,15 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
             c[k] = float4(lt[0] * wa[k], lt[1] * wa[k], lt[2] * wa[k], wa[k] * t.mc);
     }
     const bool fold = dx == 0 && dy == 0;
+    // runs of lanes with the same offset (also in waves that are not uniform): a lane whose left neighbour moves by the
+    // same offset takes over that neighbour's right cells (c1, c3), so those cells get one atomic per run
+    const int key = mv ? ((dx & 0xffff) | (dy << 16)) : int(0x80000000);
+    const int lkey = wave_up1i(key);
+    const bool mergel = mv && lane > 0 && lkey == key;
+    const bool merger = wave_down1i(mergel ? 1 : 0) != 0 && lane < 31;
+    const float4 l1 = wave_up1(c[1]), l3 = wave_up1(c[3]);
     if (uni)
     {
-        const float4 l1 = wave_up1(c[1]), l3 = wave_up1(c[3]);
         if (lane > 0)
         {
             c[0] = c[0] + l1;
@@ -256,13 +284,24 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     }
     if (!inr)
         return;
-    if (t.st != 0.0f)
+    if (mergel)
+    {
+        c[0] = c[0] + l1;
+        c[2] = c[2] + l3;
+    }
+    if (mv && fold)
+        c[0] = c[0] + inpl;
+    else if (t.st != 0.0f)
         atomic_add4(acc, 4 * uint(y * aw + x), inpl);
     if (mv)
     {
-        [ForceUnroll]
-        for (int k = 0; k < 4; k++)
-            atomic_add4(acc, 4 * uint((iy + (k >> 1)) * aw + ix + (k & 1)), c[k]);
+        atomic_add4(acc, 4 * uint(iy * aw + ix), c[0]);
+        atomic_add4(acc, 4 * uint((iy + 1) * aw + ix), c[2]);
+        if (!merger)
+        {
+            atomic_add4(acc, 4 * uint(iy * aw + ix + 1), c[1]);
+            atomic_add4(acc, 4 * uint((iy + 1) * aw + ix + 1), c[3]);
+        }
     }
 }
 
