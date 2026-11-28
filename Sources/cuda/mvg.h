@@ -19,6 +19,7 @@
 //   a.ro("in", in).val("w", w).val("h", h).rw("out", out);
 //   mvg::dispatch(MVG_KERNEL(k_box), grid, block, stream, a);
 //   a.tab<16>("refs", ref_ptrs, n_refs);   // const T *ref_ptrs[]: Slang `uniform BufTab<T, 16> refs`
+//   a.block("w", levels);                  // plain struct over 256 bytes: Slang `uniform ValBlock<Levels> w`
 //
 // MVC_SLANG (environment, temporary while modules move from hand-written CUDA to Slang): comma-separated module names
 // whose Slang kernels are used, or "all"; mvg::slang_on("<module>") reads it.
@@ -62,9 +63,11 @@ namespace mvg
   class Args
   {
   public:
-    enum Kind : unsigned char { RO, RW, VAL, TAB };
+    enum Kind : unsigned char { RO, RW, VAL, TAB, BLOCK };
     static constexpr int MAX_ARGS = 48;
-    static constexpr size_t MAX_BYTES = 1024;
+    // the kernel parameter limit of the oldest CUDA architecture built (sm_61: 4 KB); a multi-level search launch passes
+    // about 3.2 KB (level block + buffer tables)
+    static constexpr size_t MAX_BYTES = 4096;
 
     template <class T> Args &ro(const char *name, const T *p) { return put(name, RO, &p, sizeof p, alignof(T *)); }
     template <class T> Args &rw(const char *name, T *p) { return put(name, RW, &p, sizeof p, alignof(T *)); }
@@ -72,6 +75,14 @@ namespace mvg
     {
       static_assert(std::is_trivially_copyable<T>::value && !std::is_pointer<T>::value, "plain values only");
       return put(name, VAL, &v, sizeof v, alignof(T));
+    }
+    // a struct of plain values larger than the plain-value budget of the other backends (256 bytes of push constants),
+    // for a `uniform ValBlock<T>` parameter: on CUDA a kernel parameter exactly like val; the other backends copy the
+    // bytes into a per-dispatch upload slice and bind it as a constant buffer (C layout)
+    template <class T> Args &block(const char *name, const T &v)
+    {
+      static_assert(std::is_trivially_copyable<T>::value && !std::is_pointer<T>::value, "plain values only");
+      return put(name, BLOCK, &v, sizeof v, alignof(T));
     }
     // a buffer table, for a `uniform BufTab<T, N>` parameter: entries 0 .. count - 1 from p, the rest repeat p[0]
     // (count >= 1, never read by the kernel). On CUDA the table is the parameter itself (N pointers by value: no extra

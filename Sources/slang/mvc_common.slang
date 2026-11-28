@@ -441,3 +441,17 @@ public struct RWBufTab<T, let N : int>
     public void st(int k, int i, T v) { p[k][i] = v; }
 };
 #endif
+
+// ---- plain-value blocks (appended) ---------------------------------------------------------------------------------
+// ValBlock<T>: a struct of plain values (4-byte fields) larger than the plain-value budget of a kernel (256 bytes of
+// push constants on Vulkan), e.g. the per-level tables of a multi-level search launch. Use it as an entry-point
+// parameter (`uniform ValBlock<Levels> w`) and read the fields as of a plain struct (w.nl, w.l[k]); the host passes it
+// with mvg::Args::block.
+//   CUDA (default): the struct itself, a kernel parameter like any plain value (read from the constant bank, no copy).
+//   MVG_TAB_INDIRECT (SPIR-V / Metal builds): a constant buffer in C layout (scalar layout on SPIR-V, 4-byte array
+//     strides as on the host); the backend writes the bytes into a per-dispatch slice of its upload ring and binds it.
+#if defined(MVG_TAB_INDIRECT)
+public typealias ValBlock<T> = ConstantBuffer<T, ScalarDataLayout>;
+#else
+public typealias ValBlock<T> = T;
+#endif

@@ -83,9 +83,9 @@ namespace mvg
     std::fprintf(f, "kernel %s\ngrid %u %u %u\nblock %u %u %u\n", k.name, g.x, g.y, g.z, b.x, b.y, b.z);
     for (int i = 0; i < a.count(); i++)
     {
-      if (a.kind(i) == Args::VAL)
+      if (a.kind(i) == Args::VAL || a.kind(i) == Args::BLOCK)
       {
-        // v <name> <bytes> <hex bytes>; 4-byte values also as int and float for reading
+        // v <name> <bytes> <hex bytes>; 4-byte values also as int and float for reading (BLOCK: the same bytes)
         std::fprintf(f, "v %s %zu ", a.name(i), a.size(i));
         const unsigned char *p = (const unsigned char *)a.data(i);
         for (size_t j = 0; j < a.size(i); j++)

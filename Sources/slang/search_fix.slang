@@ -34,8 +34,11 @@ struct FixArgs
     int fshift; // separated fields (general plans only): the zero vector of the finest level is (0, fshift)
 };
 
-// the sub-pel planes of the reference luma as 4-byte / 8-byte words (a struct with a plain field first: the CUDA
-// compiler then indexes the kernel parameter in place; a bare array parameter is copied to local memory first)
+// the sub-pel planes of the reference luma as 4-byte / 8-byte words: buffer tables (mvc_common BufTab; the host passes
+// them with mvg::Args::tab). The kernels read whole entries (.p[k]) and hand them to the SAD helpers, which the CUDA
+// layout of BufTab allows. The indirect layout of the SPIR-V / Metal builds holds addresses only, so those builds keep
+// the descriptor-array form until the helpers read through BufTab.ld(k, i).
+#if defined(MVG_TAB_INDIRECT)
 struct RefTab32<let N : int>
 {
     int n;
@@ -46,6 +49,10 @@ struct RefTab64<let N : int>
     int n;
     StructuredBuffer<uint2> p[N];
 };
+#else
+typealias RefTab32<let N : int> = BufTab<uint, N>;
+typealias RefTab64<let N : int> = BufTab<uint2, N>;
+#endif
 
 groupshared FixArgs s_lv; // k_wfix16: the values of the current level
 
@@ -1648,6 +1655,7 @@ void fix_kernel<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrc
 // ticket sequence; a row of a finer level starts when the coarser level is complete and its global estimate is written
 // (ready flag, set by the group that finishes the coarser level's last row). A group takes rows until the tickets run
 // out; the level's values go to group-shared memory once per level change.
+// WfLevels (2.4 KB) is a ValBlock: a kernel parameter on CUDA, a constant buffer on the other targets.
 static const int WF_LEVELS = 12;
 struct WfLevels
 {
@@ -1659,13 +1667,17 @@ struct WfLevels
     int glob_off[WF_LEVELS]; // pay[glob_off[level] + 0..1]: the level's global estimate
 };
 
-// the source planes of the levels (typed samples; the word view is a RefTab32). 16 entries: a parameter table of at
-// most 128 bytes indexed at run time is copied to a stack frame by the CUDA compiler, a larger one is read in place.
+// the source planes of the levels (typed samples; the word view is a RefTab32): a buffer table of 16 entries (levels
+// 0 .. 11 used). As RefTab32, the SPIR-V / Metal builds keep the descriptor-array form for now.
+#if defined(MVG_TAB_INDIRECT)
 struct SrcTab<T : IInteger>
 {
     int n;
     StructuredBuffer<T> p[16];
 };
+#else
+typealias SrcTab<T : IInteger> = BufTab<T, 16>;
+#endif
 
 groupshared int w_t[3]; // level, row, last row of the level
 
@@ -1749,7 +1761,7 @@ void wfix_kernel<T : IInteger, let PB : int>(int tid, WfLevels w, SrcTab<T> src,
 // grid: the rows of level lo (more groups would only wait)
 [shader("compute")]
 [numthreads(256, 1, 1)]
-void k_wfix16_u8(uint3 gtid : SV_GroupThreadID, uniform WfLevels w, uniform SrcTab<uint8_t> src,
+void k_wfix16_u8(uint3 gtid : SV_GroupThreadID, uniform ValBlock<WfLevels> w, uniform SrcTab<uint8_t> src,
     uniform RefTab32<16> srcw, uniform RefTab32<28> rw32, uniform RefTab64<28> rw64,
     uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
 {
@@ -1758,7 +1770,7 @@ void k_wfix16_u8(uint3 gtid : SV_GroupThreadID, uniform WfLevels w, uniform SrcT
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
-void k_wfix16_u16(uint3 gtid : SV_GroupThreadID, uniform WfLevels w, uniform SrcTab<uint16_t> src,
+void k_wfix16_u16(uint3 gtid : SV_GroupThreadID, uniform ValBlock<WfLevels> w, uniform SrcTab<uint16_t> src,
     uniform RefTab32<16> srcw, uniform RefTab32<28> rw32, uniform RefTab64<28> rw64,
     uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
 {
@@ -2203,3 +2215,4 @@ void k_sgen_e8_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, unifor
     fix_kernel<uint, 2, 0, 8, SrcL, 48, 1>(int(gtid.x), int(gid.x), a, src0w, src0w, src1w, src2w, rw32, rw64, pay, glob,
         freq);
 }
+
