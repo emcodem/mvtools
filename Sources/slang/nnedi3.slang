@@ -405,6 +405,32 @@ float pred_quality<T : IPix, S : INnSh>(int tid, StructuredBuffer<uint4> w, Stru
     return quality_end(rcp_tab, lw, lv, sd, mean, acc);
 }
 
+// the qualities in turn. CUDA: one copy of the quality code, the quality's buffers selected per round. Other targets
+// cannot select buffers at run time (SPIR-V): the two calls written out
+float pred_qualities<T : IPix, S : INnSh>(int tid, StructuredBuffer<uint4> w_q0, StructuredBuffer<float> sc_q0,
+    StructuredBuffer<float> bi_q0, StructuredBuffer<uint4> w_q1, StructuredBuffer<float> sc_q1, StructuredBuffer<float> bi_q1,
+    StructuredBuffer<uint> rcp_tab, NnNet net, float istd, float sd, float mean)
+{
+    __target_switch
+    {
+    case cuda:
+        float acc = 0.0f;
+        for (int q = 0; q < net.qual; q++)
+        {
+            const StructuredBuffer<uint4> wq = q != 0 ? w_q1 : w_q0;
+            const StructuredBuffer<float> scq = q != 0 ? sc_q1 : sc_q0;
+            const StructuredBuffer<float> biq = q != 0 ? bi_q1 : bi_q0;
+            acc = pred_quality<T, S>(tid, wq, scq, biq, rcp_tab, net, istd, sd, mean, acc);
+        }
+        return acc;
+    default:
+        float acc = pred_quality<T, S>(tid, w_q0, sc_q0, bi_q0, rcp_tab, net, istd, sd, mean, 0.0f);
+        if (net.qual > 1)
+            acc = pred_quality<T, S>(tid, w_q1, sc_q1, bi_q1, rcp_tab, net, istd, sd, mean, acc);
+        return acc;
+    }
+}
+
 void nn_pred<T : IPix, S : INnSh>(int tid, int bx, int nblocks, StructuredBuffer<T> src, RWStructuredBuffer<T> dst,
     StructuredBuffer<uint4> w_q0, StructuredBuffer<float> sc_q0, StructuredBuffer<float> bi_q0, StructuredBuffer<uint4> w_q1,
     StructuredBuffer<float> sc_q1, StructuredBuffer<float> bi_q1, StructuredBuffer<uint> rcp_tab,
@@ -463,14 +489,8 @@ void nn_pred<T : IPix, S : INnSh>(int tid, int bx, int nblocks, StructuredBuffer
                 istd = rsq_hw(rsq_tab, var);
                 sd = rcp_hw(rcp_tab, istd);
             }
-            float acc = 0.0f;
-            for (int q = 0; q < net.qual; q++)
-            {
-                const StructuredBuffer<uint4> wq = q != 0 ? w_q1 : w_q0;
-                const StructuredBuffer<float> scq = q != 0 ? sc_q1 : sc_q0;
-                const StructuredBuffer<float> biq = q != 0 ? bi_q1 : bi_q0;
-                acc = pred_quality<T, S>(tid, wq, scq, biq, rcp_tab, net, istd, sd, mean, acc);
-            }
+            const float acc = pred_qualities<T, S>(tid, w_q0, sc_q0, bi_q0, w_q1, sc_q1, bi_q1, rcp_tab, net, istd, sd,
+                mean);
             dst[pl.off[p] + r * pl.pitch_d[p] + c] = T.make(cast_scale(acc, net.qual, pl.vmin[p], pl.vmax[p]));
         }
         GroupMemoryBarrierWithGroupSync(); // the next round reuses the window
@@ -508,22 +528,23 @@ NN_SHW(Shw2_4, 4 * 32 * 36)
 NN_SHW(Shw2_6, 4 * 32 * 52)
 NN_SHW(Shw2_9, 4 * 32 * 76)
 
-float mma_quality<let KS : int, let NP : int>(int lane, uint4 a[2][KS], StructuredBuffer<uint4> wmma,
-    StructuredBuffer<float2> sc2, StructuredBuffer<float2> bi2, StructuredBuffer<uint> rcp_tab, int nns, float istd0,
-    float istd1, float sd_f, float mean_f, float acc)
+// the byte-part dot products of lane (g, t) for neuron group jt, in the tensor core accumulator layout: ds / de[part][x]
+// for the softmax / elliott neuron of column 2t + (x & 1) and pixel g + 8 (x >> 1); parts: sample low bytes x weight
+// high bytes, low x low, then (16 bit) high x high, high x low. CUDA: m16n8k32 tensor core products of the A fragments
+// a. Other targets: plain byte dot products of the pixel's window rows (wave window at wo) with the weight words of
+// that column; the same int32 sums (wrapping integer adds do not depend on the order)
+void mma_sums<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS], int wo, StructuredBuffer<uint4> wmma,
+    int jt, out int4 ds[2 * NP], out int4 de[2 * NP])
 {
-    const int g = lane >> 2, t = lane & 3;
-    float lw00 = 0.0f, lw01 = 0.0f, lw10 = 0.0f, lw11 = 0.0f; // [pixel][column]
-    float lv00 = 0.0f, lv01 = 0.0f, lv10 = 0.0f, lv11 = 0.0f;
-    for (int jt = 0; jt < nns / 8; jt++)
+    [ForceUnroll]
+    for (int u = 0; u < 2 * NP; u++)
     {
-        int4 ds[2 * NP], de[2 * NP];
-        [ForceUnroll]
-        for (int u = 0; u < 2 * NP; u++)
-        {
-            ds[u] = int4(0);
-            de[u] = int4(0);
-        }
+        ds[u] = int4(0);
+        de[u] = int4(0);
+    }
+    __target_switch
+    {
+    case cuda:
         [ForceUnroll]
         for (int ks = 0; ks < KS; ks++)
         {
@@ -541,6 +562,60 @@ float mma_quality<let KS : int, let NP : int>(int lane, uint4 a[2][KS], Structur
                 de[NP + 1] = mma_s8u8(de[NP + 1], a[NP - 1][ks], be.z, be.w);
             }
         }
+        return;
+    default:
+        const int g = lane >> 2, t = lane & 3, SW = (KS * 32 + 16) / 4;
+        [ForceUnroll]
+        for (int x = 0; x < 4; x++)
+        {
+            const int pix = g + 8 * (x >> 1), cn = 2 * t + (x & 1);
+            // [neuron: softmax, elliott][part: low bytes x weight high, low x weight low, high x high, high x low]
+            int d[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
+            for (int ks = 0; ks < KS; ks++)
+            {
+                for (int tw = 0; tw < 8; tw++)
+                {
+                    // window word ks * 8 + tw (4 taps) of the pixel's rows; the weight words of column cn: lane
+                    // cn * 4 + (tw & 3) of the k step, first (x, z) or second (y, w) 16 taps
+                    const uint alo = S.ld(wo + pix * SW + ks * 8 + tw);
+                    const uint ahi = NP == 2 ? S.ld(wo + (16 + pix) * SW + ks * 8 + tw) : 0u;
+                    [ForceUnroll]
+                    for (int e = 0; e < 2; e++)
+                    {
+                        const uint4 b = wmma[((jt * 2 + e) * KS + ks) * 32 + cn * 4 + (tw & 3)];
+                        const uint bh = tw < 4 ? b.x : b.y, bl = tw < 4 ? b.z : b.w;
+                        d[e][0] = dot4_mixed(alo, bh, false, true, d[e][0]);
+                        d[e][1] = dot4_mixed(alo, bl, false, false, d[e][1]);
+                        if (NP == 2)
+                        {
+                            d[e][2] = dot4_mixed(ahi, bh, true, true, d[e][2]);
+                            d[e][3] = dot4_mixed(ahi, bl, true, false, d[e][3]);
+                        }
+                    }
+                }
+            }
+            [ForceUnroll]
+            for (int u = 0; u < 2 * NP; u++)
+            {
+                ds[u][x] = d[0][u];
+                de[u][x] = d[1][u];
+            }
+        }
+        return;
+    }
+}
+
+float mma_quality<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS], int wo, StructuredBuffer<uint4> wmma,
+    StructuredBuffer<float2> sc2, StructuredBuffer<float2> bi2, StructuredBuffer<uint> rcp_tab, int nns, float istd0,
+    float istd1, float sd_f, float mean_f, float acc)
+{
+    const int g = lane >> 2, t = lane & 3;
+    float lw00 = 0.0f, lw01 = 0.0f, lw10 = 0.0f, lw11 = 0.0f; // [pixel][column]
+    float lv00 = 0.0f, lv01 = 0.0f, lv10 = 0.0f, lv11 = 0.0f;
+    for (int jt = 0; jt < nns / 8; jt++)
+    {
+        int4 ds[2 * NP], de[2 * NP];
+        mma_sums<KS, NP, S>(lane, a, wo, wmma, jt, ds, de);
         const int j = jt * 8 + 2 * t;
         const float2 scS = sc2[j >> 1], scE = sc2[(nns + j) >> 1];
         const float2 biS = bi2[j >> 1], biE = bi2[(nns + j) >> 1];
@@ -660,14 +735,25 @@ void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int>(int tid, int bx,
         const uint e_f = wave_read(e, fp);
         const bool act_f = t < 2 && base + uint(fp) < n;
 
-        // one copy of the quality loop (code size), the quality's buffers selected per round
-        float acc = 0.0f;
-        for (int q = 0; q < net.qual; q++)
+        float acc;
+        __target_switch
         {
-            const StructuredBuffer<uint4> mq = q != 0 ? m_q1 : m_q0;
-            const StructuredBuffer<float2> scq = q != 0 ? sc_q1 : sc_q0;
-            const StructuredBuffer<float2> biq = q != 0 ? bi_q1 : bi_q0;
-            acc = mma_quality<KS, NP>(lane, a, mq, scq, biq, rcp_tab, nns, istd0, istd1, sd_f, mean_f, acc);
+        case cuda:
+            // one copy of the quality loop (code size), the quality's buffers selected per round
+            acc = 0.0f;
+            for (int q = 0; q < net.qual; q++)
+            {
+                const StructuredBuffer<uint4> mq = q != 0 ? m_q1 : m_q0;
+                const StructuredBuffer<float2> scq = q != 0 ? sc_q1 : sc_q0;
+                const StructuredBuffer<float2> biq = q != 0 ? bi_q1 : bi_q0;
+                acc = mma_quality<KS, NP, S>(lane, a, wo, mq, scq, biq, rcp_tab, nns, istd0, istd1, sd_f, mean_f, acc);
+            }
+        default:
+            // no run-time buffer selection on the other targets (SPIR-V): the two calls written out
+            acc = mma_quality<KS, NP, S>(lane, a, wo, m_q0, sc_q0, bi_q0, rcp_tab, nns, istd0, istd1, sd_f, mean_f, 0.0f);
+            if (net.qual > 1)
+                acc = mma_quality<KS, NP, S>(lane, a, wo, m_q1, sc_q1, bi_q1, rcp_tab, nns, istd0, istd1, sd_f, mean_f,
+                    acc);
         }
         if (act_f)
         {
