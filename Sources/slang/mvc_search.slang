@@ -404,3 +404,139 @@ public void refine<C : ISearchChecker>(inout C c, int type, int param)
         break;
     }
 }
+
+// ---- wave reductions and other helpers of the MAnalyse kernels --------------------------------------------------
+// (CUDA paths: Sources/cuda/mvc_slang_prelude_search.h; 32 lanes, all active)
+
+// sum over the wave (one REDUX instruction on CUDA 8.0+)
+public int wave_add_r(int v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "mvc_wave_add($0)";
+    default:
+        return wave_sum(v);
+    }
+}
+
+public int wave_min_ri(int v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "mvc_wave_min_i($0)";
+    default:
+        [ForceUnroll] for (int m = 16; m >= 1; m >>= 1) v = min(v, wave_xor(v, m));
+        return v;
+    }
+}
+
+public uint wave_min_ru(uint v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "mvc_wave_min_u($0)";
+    default:
+        return wave_min(v);
+    }
+}
+
+public static const int INT_MAX = 0x7fffffff;
+
+// the first lane index of the smallest cost of a wave (every lane gets it; cost INT_MAX = no candidate): -1 if there is
+// none, else the index idx of that lane, and m = its cost. Ties go to the smallest index, as the CPU's sequential
+// "accept if cost < minimum" over candidates in index order.
+public int wave_first_min(int cost, int idx, out int m)
+{
+    const int mc = wave_min_ri(cost);
+    m = mc;
+    if (mc == INT_MAX)
+        return -1;
+    return int(wave_min_ru(cost == mc ? uint(idx) : 0x7fffffffu));
+}
+
+// nLambda of a block whose predictor SAD is pred_sad (PlaneOfBlocks::search_mv_slice): 0 on the first row of a slice,
+// else lambda_level * (lsad / (lsad + pred_sad / 2))^2 in IEEE double, no fused operations
+public int calc_nlambda(int lambda_level, int lsad, int pred_sad, int first_row)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "mvc_calc_nlambda($0, $1, $2, $3)";
+    default:
+        const int nlambda = first_row != 0 ? 0 : lambda_level;
+        if (lsad == 0)
+            return 0;
+        const double factor = double(lsad) / double(lsad + (pred_sad >> 1));
+        return int((double(nlambda) * factor) * factor);
+    }
+}
+
+// sum of |a.half[k] - b.half[k]| over the two 16-bit halves (CUDA __vsadu2)
+public uint sad_u16x2(uint a, uint b)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__vsadu2($0, $1)";
+    default:
+        const int a0 = int(a & 0xffffu), b0 = int(b & 0xffffu), a1 = int(a >> 16), b1 = int(b >> 16);
+        return uint(abs(a0 - b0) + abs(a1 - b1));
+    }
+}
+
+// load that bypasses the (incoherent) L1 cache: values other groups of the same dispatch wrote (CUDA __ldcg)
+public int ld_cg(RWStructuredBuffer<int> b, int i)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__ldcg(&(($0)[$1]))";
+    default:
+        return b[i];
+    }
+}
+
+// orders this thread's earlier global writes before its later ones for every other thread of the device
+public void device_fence()
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__threadfence()";
+    default:
+        DeviceMemoryBarrier();
+    }
+}
+
+public int median3(int a, int b, int c)
+{
+    if (a < b)
+    {
+        if (b < c) return b;
+        else if (a < c) return c;
+        else return a;
+    }
+    else
+    {
+        if (a < c) return a;
+        else if (b < c) return c;
+        else return b;
+    }
+}
+
+public struct Vec
+{
+    public int x, y, sad;
+}
+
+public Vec clip_mv(int dx_min, int dx_max, int dy_min, int dy_max, int x, int y, int sad)
+{
+    Vec v;
+    v.x = x < dx_min ? dx_min : (x >= dx_max ? dx_max - 1 : x);
+    v.y = y < dy_min ? dy_min : (y >= dy_max ? dy_max - 1 : y);
+    v.sad = sad;
+    return v;
+}

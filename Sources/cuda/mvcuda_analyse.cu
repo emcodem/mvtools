@@ -17,6 +17,7 @@
 
 #include "mvcuda_internal.h"
 #include "mvcuda_refine.cuh"
+#include "mvcuda_search_slang.h"
 
 #include <cuda_runtime.h>
 
@@ -6053,6 +6054,24 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
             case 5: k_search_fix<5, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
             default: k_search_fix<0, true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
             }
+          }
+          else if (fix_level && fix_eval_id(a) == 1 && mvc_slang_search::on_search() && a.ticket == a.bad_flag + 1)
+          {
+            // the Slang form of k_search_fix<1> (MVC_SLANG=search)
+            mvc_slang_search::FixArgs fa = {};
+            fa.n_blk_x = a.n_blk_x; fa.n_blk_y = a.n_blk_y; fa.pel = a.pel; fa.log_pel = a.log_pel;
+            fa.log_scale = a.log_scale; fa.smallest = a.smallest; fa.bs_x = a.bs_x; fa.bs_y = a.bs_y;
+            fa.ov_x = a.ov_x; fa.ov_y = a.ov_y; fa.ext_w = a.ext_w; fa.ext_h = a.ext_h; fa.ew0 = a.ew[0];
+            fa.hpad0 = a.hpad[0]; fa.vpad0 = a.vpad[0]; fa.lambda_level = a.lambda_level; fa.lsad = a.lsad;
+            fa.pnew = a.pnew; fa.pzero = a.pzero; fa.pglobal = a.pglobal; fa.bits = a.bits; fa.radius = a.radius;
+            fa.meander = a.meander; fa.use_global = a.use_global; fa.bad_sad = a.bad_sad; fa.n_slices = a.n_slices;
+            fa.search_type = a.search_type; fa.async_src = a.async_src; fa.interp_head = a.interp_head;
+            fa.glob_tail = a.glob_tail; fa.c_blk_x = a.c_blk_x; fa.c_blk_y = a.c_blk_y;
+            fa.vec_off = (int)(a.vec - d_pay);
+            fa.coarse_off = a.interp_head ? (int)(a.coarse - d_pay) : 0;
+            fa.bad_off = (int)(a.bad_flag - d_pay);
+            mvc_slang_search::search_fix16((int)sizeof(pix), st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
+              const_cast<int *>(a.glob), a.freq);
           }
           else if (fix_level)
           {
