@@ -406,23 +406,24 @@ public float exp_exact(float x)
 //     k is a parameter read and a run-time k an indexed constant-bank read: no extra memory access. The padding makes
 //     the struct larger than 128 bytes: nvcc copies smaller parameter structs to local memory when they are indexed at
 //     run time.
-//   MVG_TAB_INDIRECT (defined by the SPIR-V / Metal builds): struct { int n; T **p; }, one device address of a table
+//   MVG_TAB_INDIRECT (defined by the SPIR-V / Metal builds): struct { int n; uint2 *p; }, one device address of a table
 //     of N device addresses that the backend writes per dispatch: Vulkan buffer device addresses (8 bytes in the push
 //     constants instead of 8 * N), Metal an argument buffer of GPU addresses (one buffer binding for all N).
 // n: entries the host filled (the others repeat entry 0).
 #if defined(MVG_TAB_INDIRECT)
+// (the addresses are read as uint2 and converted: Intel's Vulkan driver strides an array of pointers wrongly)
 public struct BufTab<T, let N : int>
 {
     public int n;
-    public T **p;
-    public T ld(int k, int i) { return p[k][i]; }
+    public uint2 *p;
+    public T ld(int k, int i) { T *q = bit_cast<T *>(p[k]); return q[i]; }
 };
 public struct RWBufTab<T, let N : int>
 {
     public int n;
-    public T **p;
-    public T ld(int k, int i) { return p[k][i]; }
-    public void st(int k, int i, T v) { p[k][i] = v; }
+    public uint2 *p;
+    public T ld(int k, int i) { T *q = bit_cast<T *>(p[k]); return q[i]; }
+    public void st(int k, int i, T v) { T *q = bit_cast<T *>(p[k]); q[i] = v; }
 };
 #else
 public struct BufTab<T, let N : int>

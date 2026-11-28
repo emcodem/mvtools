@@ -217,6 +217,13 @@ if(MVTOOLS_GPU)
   mv_plugin_exports(cudafilters)
 endif()
 
+# mvtools_gpu: the GPU library on Vulkan (same C API as mvtools_cuda; SplatFps so far), for GPUs without CUDA. Needs
+# slangc and Python at build time (Sources/vulkan/CMakeLists.txt); off by default.
+option(MVTOOLS_VULKAN "Build mvtools_gpu (Vulkan; needs slangc and Python 3)" OFF)
+if(MVTOOLS_VULKAN)
+  add_subdirectory("Sources/vulkan")
+endif()
+
 # SplatFps (motion-compensated frame-rate conversion), its own plugin; plain C++, device code in mvtools_cuda.
 option(MVTOOLS_SPLATFPS "Build splatfps (SplatFps / CudaSplatFps) and its stage tests" ON)
 if(MVTOOLS_SPLATFPS)
@@ -252,7 +259,7 @@ endif()
 # Everything the plugins load from their own folder, in one place: <build>/bin (copied after each build).
 set(MVTOOLS_DIST_DIR "${CMAKE_BINARY_DIR}/bin" CACHE PATH "Folder that receives all plugin libraries after the build")
 set(_mv_dist_targets mvtools2 depan depanestimate mvtools_vsbridge cudafilters mvtools_cuda splatfps nvencmv CudaConvolution
-  movingpattern)
+  movingpattern mvtools_gpu)
 set(_mv_dist_cmds "")
 set(_mv_dist_deps "")
 foreach(t ${_mv_dist_targets})

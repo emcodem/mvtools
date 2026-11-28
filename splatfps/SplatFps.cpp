@@ -442,6 +442,7 @@ namespace
     decltype(&mvcuda_splat_ctx_has_fields) has_fields = nullptr;
     decltype(&mvcuda_splat_ctx_candidates) candidates = nullptr;
     std::string why;
+    std::string lib_name; // the library loaded (mvtools_cuda or mvtools_gpu)
     bool ok = false;
     static CudaLib &get()
     {
@@ -458,18 +459,21 @@ namespace
         return;
       }
       const std::filesystem::path dir = dynlib::module_dir(reinterpret_cast<const void *>(&CudaLib::get));
-      void *lib = dir.empty() ? nullptr : dynlib::open(dir / dynlib::cuda_lib_name);
+      // mvtools_cuda, or mvtools_gpu (Vulkan) when CUDA has no device (dyn_lib.h open_gpu)
+      const char *name = dynlib::cuda_lib_name;
+      void *lib = dir.empty() ? nullptr : dynlib::open_gpu(dir, &name);
       if (!lib)
       {
-        why = std::string(dynlib::cuda_lib_name) + " was not found or could not be loaded from the plugin folder";
+        why = std::string(name) + " was not found or could not be loaded from the plugin folder";
         return;
       }
       auto version = reinterpret_cast<int (*)()>(dynlib::symbol(lib, "mvcuda_api_version"));
       if (!version || version() != MVCUDA_API_VERSION)
       {
-        why = std::string(dynlib::cuda_lib_name) + " is from another build (library API version differs)";
+        why = std::string(name) + " is from another build (library API version differs)";
         return;
       }
+      lib_name = name;
       create = reinterpret_cast<decltype(create)>(dynlib::symbol(lib, "mvcuda_splat_ctx_create"));
       free = reinterpret_cast<decltype(free)>(dynlib::symbol(lib, "mvcuda_splat_ctx_free"));
       has_source = reinterpret_cast<decltype(has_source)>(dynlib::symbol(lib, "mvcuda_splat_ctx_has_source"));
@@ -481,7 +485,7 @@ namespace
       candidates = reinterpret_cast<decltype(candidates)>(dynlib::symbol(lib, "mvcuda_splat_ctx_candidates"));
       ok = create && free && has_source && source && frame_start && frame_finish && external && has_fields && candidates;
       if (!ok)
-        why = std::string(dynlib::cuda_lib_name) + " lacks the SplatFps entry points";
+        why = std::string(name) + " lacks the SplatFps entry points";
     }
   };
 
@@ -502,7 +506,8 @@ namespace
         fmt_.centre };
       ctx_ = lib.create(&p);
       if (!ctx_)
-        env->ThrowError("CudaSplatFps: no usable CUDA device, or not enough device memory (SplatFps is the CPU version)");
+        env->ThrowError("CudaSplatFps: no usable GPU device in %s, or not enough device memory (SplatFps is the CPU version)",
+          lib.lib_name.c_str());
       if (vectors_)
         lib.external(ctx_);
     }

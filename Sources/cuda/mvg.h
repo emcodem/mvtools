@@ -29,7 +29,13 @@
 // earlier work).
 #pragma once
 
+// MVG_VULKAN (the Vulkan build, mvtools_gpu): the CUDA-runtime names come from Sources/vulkan/compat and a launch goes
+// to the Vulkan backend (Sources/vulkan/mvg_vk.cpp), which finds the kernel by its entry-point name
+#ifdef MVG_VULKAN
+#include <cuda_runtime.h>
+#else
 #include "mvc_slang_prelude.h"
+#endif
 
 #include <cstddef>
 #include <cstring>
@@ -45,7 +51,11 @@ namespace mvg
     const void *fn;
     const char *name;
   };
+#ifdef MVG_VULKAN
+#define MVG_KERNEL(k) (::mvg::Kernel{ nullptr, #k })
+#else
 #define MVG_KERNEL(k) (::mvg::Kernel{ (const void *)&(k), #k })
+#endif
 
   // A buffer table on the host: the CUDA layout of the Slang struct BufTab<T, N> (mvc_common.slang), the count, the N
   // device pointers, then padding to more than 128 bytes (nvcc copies a kernel parameter struct of 128 bytes or less to
@@ -166,12 +176,20 @@ namespace mvg
   void dump(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a);
   extern bool dump_enabled;
 
+#ifdef MVG_VULKAN
+  cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a);
+#endif
+
   inline cudaError_t dispatch(const Kernel &k, dim3 g, dim3 b, Stream s, Args &a)
   {
     if (!a.ok())
       return cudaErrorInvalidValue;
+#ifdef MVG_VULKAN
+    return vk_dispatch(k, g, b, s, a);
+#else
     if (dump_enabled)
       dump(k, g, b, s, a);
     return cudaLaunchKernel(k.fn, g, b, a.ptrs(), 0, s);
+#endif
   }
 }
