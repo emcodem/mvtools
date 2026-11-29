@@ -294,8 +294,10 @@ static int recalc_dev(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp,
 
   int *d_buf = nullptr;
   const size_t n_old = (size_t)rp->old_blk_x * rp->old_blk_y, n_new = (size_t)rp->n_blk_x * rp->n_blk_y;
-  const size_t old_bytes = n_old * 3 * sizeof(int), new_bytes = n_new * 3 * sizeof(int), buf_bytes = old_bytes + new_bytes;
-  // [old vectors][new vectors], on the device and pinned on the host (else the caller's arrays, pageable)
+  const size_t old_bytes = n_old * 3 * sizeof(int), new_bytes = n_new * 3 * sizeof(int);
+  // [old vectors][new vectors], on the device and pinned on the host (else the caller's arrays, pageable); the new
+  // vectors at a 256-byte aligned offset (a buffer bound at an offset must be aligned on some backends)
+  const size_t new_off = (old_bytes + 255) & ~(size_t)255, buf_bytes = new_off + new_bytes;
   unsigned char *pin = (unsigned char *)mvc::pin_alloc(buf_bytes);
   if (pin)
     std::memcpy(pin, old_vectors, old_bytes);
@@ -369,7 +371,7 @@ static int recalc_dev(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp,
       a.ext_w0 = s_ref->pl[0].d.ew;
       a.ext_h0 = s_ref->pl[0].d.eh;
       a.old_vec = d_buf;
-      a.out = d_buf + n_old * 3;
+      a.out = d_buf + new_off / sizeof(int);
       RC_CHECK(cudaMemcpyAsync(d_buf, pin ? (const void *)pin : (const void *)old_vectors, old_bytes, cudaMemcpyHostToDevice, st));
       {
         const int warps_per_block = 4;
@@ -403,12 +405,12 @@ static int recalc_dev(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp,
           k_recalc<<<blocks, 32 * warps_per_block, 0, st>>>(a);
       }
       RC_CHECK(cudaGetLastError());
-      RC_CHECK(cudaMemcpyAsync(pin ? (void *)(pin + old_bytes) : (void *)out_vectors, a.out, new_bytes, cudaMemcpyDeviceToHost, st));
+      RC_CHECK(cudaMemcpyAsync(pin ? (void *)(pin + new_off) : (void *)out_vectors, a.out, new_bytes, cudaMemcpyDeviceToHost, st));
       return 0;
 #undef RC_CHECK
     });
   if (!rc && pin)
-    std::memcpy(out_vectors, pin + old_bytes, new_bytes);
+    std::memcpy(out_vectors, pin + new_off, new_bytes);
   lap("supers + vectors + recalc kernel");
   // leased_call has waited for the stream in every case
   mvc::dev_free(d_buf, buf_bytes);

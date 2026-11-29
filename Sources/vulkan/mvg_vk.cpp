@@ -1124,6 +1124,51 @@ namespace
     return out;
   }
 
+  // kernels whose groups read what other groups of the same dispatch wrote (wavefront searches: progress counters and
+  // the vectors of the rows above); plain loads of those may come from a stale incoherent cache (on CUDA they are
+  // L2 loads, __ldcg). MVG_VK_COHERENT=all: every kernel, =0: none (diagnostics)
+  bool cross_group_kernel(const char *name)
+  {
+    static const char *e = std::getenv("MVG_VK_COHERENT");
+    if (e && std::strcmp(e, "all") == 0)
+      return true;
+    if (e && std::strcmp(e, "0") == 0)
+      return false;
+    for (const char *p : { "k_wave", "k_sfix16w_", "k_wfix16_" })
+      if (std::strncmp(name, p, std::strlen(p)) == 0)
+        return true;
+    return false;
+  }
+
+  // SPIR-V: every storage-buffer variable decorated Coherent (its loads and stores bypass incoherent caches, as for a
+  // GLSL coherent buffer); empty when the module has none or uses the Vulkan memory model (Coherent is not allowed there)
+  std::vector<uint32_t> coherent_buffers(const uint32_t *w, size_t n)
+  {
+    std::vector<uint32_t> vars;
+    size_t first_deco = 0;
+    for (size_t i = 5; i < n;)
+    {
+      const uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+      if (!len || i + len > n)
+        return {};
+      if (op == 14 && len >= 3 && w[i + 2] == 3)
+        return {}; // OpMemoryModel ... Vulkan
+      if ((op == 71 || op == 72) && !first_deco)
+        first_deco = i;
+      else if (op == 59 && len >= 4 && w[i + 3] == 12)
+        vars.push_back(w[i + 2]); // OpVariable ... StorageBuffer
+      i += len;
+    }
+    if (vars.empty() || !first_deco)
+      return {};
+    std::vector<uint32_t> deco;
+    for (uint32_t v : vars)
+      deco.insert(deco.end(), { (3u << 16) | 71u, v, 23u }); // OpDecorate v Coherent
+    std::vector<uint32_t> out(w, w + n);
+    out.insert(out.begin() + (ptrdiff_t)first_deco, deco.begin(), deco.end());
+    return out;
+  }
+
   const mvg::vk::KernelInfo *find_kernel(const char *name)
   {
     for (int t = 0; t < mvg_vk_ntables; t++)
@@ -1176,6 +1221,13 @@ namespace
       patched = pc_to_ubo(words, nwords, P.nbuf);
       P.ubo = !patched.empty();
     }
+    if (cross_group_kernel(k.name))
+    {
+      std::vector<uint32_t> c = P.ubo ? coherent_buffers(patched.data(), patched.size()) : coherent_buffers(words, nwords);
+      if (!c.empty())
+        patched = std::move(c);
+    }
+    const bool use_patched = !patched.empty();
     std::vector<VkDescriptorSetLayoutBinding> bs(P.nbuf + (P.ubo ? 1 : 0));
     for (uint32_t i = 0; i < P.nbuf; i++)
       bs[i] = { i, P.type[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
@@ -1196,8 +1248,8 @@ namespace
     if (vkCreatePipelineLayout(d.dev, &pli, nullptr, &P.pl) != VK_SUCCESS)
       return false;
     VkShaderModuleCreateInfo smi{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-    smi.codeSize = (P.ubo ? patched.size() : nwords) * 4;
-    smi.pCode = P.ubo ? patched.data() : words;
+    smi.codeSize = (use_patched ? patched.size() : nwords) * 4;
+    smi.pCode = use_patched ? patched.data() : words;
     VkShaderModule sm;
     if (vkCreateShaderModule(d.dev, &smi, nullptr, &sm) != VK_SUCCESS)
       return false;
