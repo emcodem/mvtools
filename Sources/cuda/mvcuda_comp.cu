@@ -58,8 +58,6 @@ namespace
       return -4;
     if (!mvc::use_device())
       return -1;
-    if (!mvc_slang_comp::available())
-      return -4;
     auto fs = mvc::frame_get(t_src), ff = mvc::frame_get(t_fill);
     std::shared_ptr<mvc::DevFrame> fr[MAXR];
     if (!fs || !ff)
@@ -186,7 +184,7 @@ namespace mvc
 
   std::shared_ptr<DevSubpel> frame_subpel(const std::shared_ptr<DevFrame> &fr, int hpad, int vpad)
   {
-    if (!fr || (fr->f.bytes_per_sample != 1 && fr->f.bytes_per_sample != 2) || !mvc_slang_comp::available())
+    if (!fr || (fr->f.bytes_per_sample != 1 && fr->f.bytes_per_sample != 2))
       return nullptr;
     const int bps = fr->f.bytes_per_sample;
     std::lock_guard<std::mutex> lk(fr->extra_m);

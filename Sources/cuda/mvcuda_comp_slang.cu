@@ -2,7 +2,6 @@
 // mvcuda_comp_slang.h), written against the mvg launch layer.
 #include "mvcuda_comp_slang.h"
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "comp_slang.cu"
 
@@ -10,8 +9,6 @@
 
 namespace mvc_slang_comp
 {
-  bool available() { return true; }
-
   // the Slang structs CompArgs / SubArgs, field by field
   struct CompArgsArg
   {
@@ -111,11 +108,3 @@ namespace mvc_slang_comp
       cudaSuccess;
   }
 }
-#else
-namespace mvc_slang_comp
-{
-  bool available() { return false; }
-  bool blocks(dim3, dim3, cudaStream_t, const BlocksLaunch &) { return false; }
-  bool subpel(dim3, dim3, cudaStream_t, const SubpelLaunch &) { return false; }
-}
-#endif
