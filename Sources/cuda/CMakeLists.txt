@@ -24,9 +24,14 @@ add_library(mvtools_cuda SHARED ${MVCUDA_SOURCES} ${MVCUDA_SLANG_LAUNCHERS})
 
 # Kernels written in Slang (Sources/slang): slangc compiles every .slang file there except the shared modules
 # (mvc_*.slang, imported by the others) to <name>_slang.cu in the build folder at build time. The one .cu file of a
-# module that launches its kernels includes mvg.h and then the generated source. While modules move from hand-written
-# CUDA to Slang, the run-time switch is MVC_SLANG (mvg.h); MVTOOLS_SLANG=OFF builds only the hand-written kernels.
-option(MVTOOLS_SLANG "kernels from the Slang sources (needs slangc)" OFF)
+# module that launches its kernels includes mvg.h and then the generated source. Modules whose hand-written CUDA is
+# deleted have only their Slang kernels; the others still choose at run time with MVC_SLANG (mvg.h). slangc is
+# required (SLANG_DIR, the PATH, or C:/dev/tools/slang/v2026.23).
+option(MVTOOLS_SLANG "kernels from the Slang sources (needs slangc; required)" ON)
+if(NOT MVTOOLS_SLANG)
+  message(FATAL_ERROR "mvtools_cuda needs its Slang kernels (MVTOOLS_SLANG=ON and slangc): several modules have no "
+    "hand-written CUDA any more")
+endif()
 if(MVTOOLS_SLANG)
   set(MVTOOLS_SLANG_FLAGS "-O3" CACHE STRING "slangc flags of the Slang kernels")
   separate_arguments(_slang_flags NATIVE_COMMAND "${MVTOOLS_SLANG_FLAGS}")

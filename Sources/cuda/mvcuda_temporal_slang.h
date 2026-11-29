@@ -1,7 +1,7 @@
 // Launchers of the TemporalSoften / binomial / Merge kernels written in Slang (Sources/slang/temporal.slang,
 // merge.slang, compiled to CUDA at build time, MVTOOLS_SLANG=ON), and the launch descriptions shared with the
-// hand-written kernels. The Slang kernels run instead of the hand-written ones when the environment variable MVC_SLANG
-// names "temporal" / "merge" (mvg.h).
+// hand-written kernels. The TemporalSoften / binomial Slang kernels run instead of the hand-written ones when the
+// environment variable MVC_SLANG names "temporal" (mvg.h); Merge has only its Slang kernel.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -32,9 +32,8 @@ namespace mvc_tm
 
 namespace mvc_slang_tm
 {
-  // true when MVC_SLANG names "temporal" / "merge" (false without MVTOOLS_SLANG)
+  // true when MVC_SLANG names "temporal" (false without MVTOOLS_SLANG); Merge has only its Slang kernel
   bool on();
-  bool merge_on();
   // the kernels of mvcuda_temporal_soften / mvcuda_temporal_binomial / mvcuda_merge with the grids of the hand
   // launches; scr: the pipe scratch of the call (same layout as for the hand kernels)
   void soften(const mvc_tm::TsParams &prm, int planes, int bps, int n_neigh, int n_slots, bool do_sad, dim3 grid_sad,
