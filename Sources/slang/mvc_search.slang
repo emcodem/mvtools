@@ -793,17 +793,24 @@ public void device_fence()
 
 public int median3(int a, int b, int c)
 {
-    if (a < b)
+    __target_switch
     {
-        if (b < c) return b;
-        else if (a < c) return c;
-        else return a;
-    }
-    else
-    {
-        if (a < c) return a;
-        else if (b < c) return c;
-        else return b;
+    case cuda:
+        if (a < b)
+        {
+            if (b < c) return b;
+            else if (a < c) return c;
+            else return a;
+        }
+        else
+        {
+            if (a < c) return a;
+            else if (b < c) return c;
+            else return b;
+        }
+    default:
+        // branch-free form (a divergent branch costs a resolve wait on the serial chain)
+        return max(min(a, b), min(max(a, b), c));
     }
 }
 
@@ -815,8 +822,18 @@ public struct Vec
 public Vec clip_mv(int dx_min, int dx_max, int dy_min, int dy_max, int x, int y, int sad)
 {
     Vec v;
-    v.x = x < dx_min ? dx_min : (x >= dx_max ? dx_max - 1 : x);
-    v.y = y < dy_min ? dy_min : (y >= dy_max ? dy_max - 1 : y);
+    __target_switch
+    {
+    case cuda:
+        v.x = x < dx_min ? dx_min : (x >= dx_max ? dx_max - 1 : x);
+        v.y = y < dy_min ? dy_min : (y >= dy_max ? dy_max - 1 : y);
+        break;
+    default:
+        // branch-free (exact for dx_max, dy_max > INT_MIN)
+        v.x = select(x < dx_min, dx_min, min(x, dx_max - 1));
+        v.y = select(y < dy_min, dy_min, min(y, dy_max - 1));
+        break;
+    }
     v.sad = sad;
     return v;
 }

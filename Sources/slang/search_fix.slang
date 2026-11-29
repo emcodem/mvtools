@@ -72,6 +72,12 @@ TabEntry<T> tab_entry<T, let N : int>(BufTab<T, N> t, int k)
 #endif
 
 groupshared FixArgs s_lv; // k_wfix16: the values of the current level
+#if defined(MVG_TAB_INDIRECT)
+groupshared uint2 s_rtab16[16]; // the 16 reference sub-plane addresses of k_sfix16_u8 / k_sfix16w_u8 (fix_kernel)
+// 1: those kernels read the sub-plane address from s_rtab16 and the four words through one base pointer (-2 % on NVIDIA
+// GPUs); 0: from the table in global memory (Intel: +3.5 % with s_rtab16). Set by the backend per vendor.
+[vk::constant_id(1)] const int SFIX_TAB16 = 0;
+#endif
 
 static const int THREADS = 256;    // 8 waves
 static const int NL_MAX = 1024;    // longest row whose nLambda values are computed ahead (s_nl)
@@ -398,8 +404,25 @@ int eval16<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR
     uint sum = 0;
     if (PB == 1)
     {
+#if defined(MVG_TAB_INDIRECT)
+        uint w0, w1, w2, w3;
+        if (NR == 16 && SFIX_TAB16 != 0)
+        {
+            // the sub-plane address from the group-shared copy of the 16-entry table (fix_kernel), then one 64-bit
+            // address with constant offsets for the four loads
+            uint *P0 = bit_cast<uint *>(s_rtab16[rb + sub]) + b;
+            uint *P1 = P0 + sw;
+            w0 = P0[0], w1 = P0[1], w2 = P1[0], w3 = P1[1];
+        }
+        else
+        {
+            const TabEntry<uint> R = tab_entry(rw32, rb + sub);
+            w0 = R.ld(b), w1 = R.ld(b + 1), w2 = R.ld(b + sw), w3 = R.ld(b + sw + 1);
+        }
+#else
         const TabEntry<uint> R = tab_entry(rw32, rb + sub);
         const uint w0 = R.ld(b), w1 = R.ld(b + 1), w2 = R.ld(b + sw), w3 = R.ld(b + sw + 1);
+#endif
         const uint sh = uint(8 * (off & 3));
         const int q = sbase + rg * 4 + cg;
         sum = sad_u8x4(funnel_r(w0, w1, sh), src16_ld<PB>(q));
@@ -790,15 +813,30 @@ int fetch_pred<let WF : int>(FixArgs a, RWStructuredBuffer<int> pay, int blky, i
     if (ln < 9)
     {
         const int id = blky * a.n_blk_x + bx, k = ln / 3, e = ln - 3 * k;
-        int src = -1;
-        if (k == 0)
-            src = id;
-        else if (k == 1)
-            src = is_top ? -1 : id - a.n_blk_x;
-        else
-            src = p3;
-        if (src >= 0)
-            v = WF != 0 ? ld_cg(pay, a.vec_off + 3 * src + e) : pay[a.vec_off + 3 * src + e];
+        __target_switch
+        {
+        case cuda:
+        {
+            int src = -1;
+            if (k == 0)
+                src = id;
+            else if (k == 1)
+                src = is_top ? -1 : id - a.n_blk_x;
+            else
+                src = p3;
+            if (src >= 0)
+                v = WF != 0 ? ld_cg(pay, a.vec_off + 3 * src + e) : pay[a.vec_off + 3 * src + e];
+            break;
+        }
+        default:
+        {
+            // branch-free: the clamped index is always inside the buffer, the load is unconditional
+            const int src = select(k == 0, id, select(k == 1, select(is_top, -1, id - a.n_blk_x), p3));
+            const int loaded = WF != 0 ? ld_cg(pay, a.vec_off + 3 * max(src, 0) + e) : pay[a.vec_off + 3 * max(src, 0) + e];
+            v = select(src >= 0, loaded, 0);
+            break;
+        }
+        }
     }
     return v;
 }
@@ -807,12 +845,25 @@ int fetch_pred<let WF : int>(FixArgs a, RWStructuredBuffer<int> pay, int blky, i
 int p3_index(FixArgs a, int blky, int bx, int dir, bool is_top, bool is_bottom)
 {
     const int id = blky * a.n_blk_x + bx;
-    const bool side = (dir == 1 && bx < a.n_blk_x - 1) || (dir == -1 && bx > 0);
-    if (!is_bottom && a.smallest == 0 && side)
-        return id + a.n_blk_x + dir;
-    if (!is_top && side)
-        return id - a.n_blk_x + dir;
-    return -1;
+    __target_switch
+    {
+    case cuda:
+    {
+        const bool side = (dir == 1 && bx < a.n_blk_x - 1) || (dir == -1 && bx > 0);
+        if (!is_bottom && a.smallest == 0 && side)
+            return id + a.n_blk_x + dir;
+        if (!is_top && side)
+            return id - a.n_blk_x + dir;
+        return -1;
+    }
+    default:
+    {
+        // branch-free form
+        const bool side = ((dir == 1) & (bx < a.n_blk_x - 1)) | ((dir == -1) & (bx > 0));
+        return select(!is_bottom & (a.smallest == 0) & side, id + a.n_blk_x + dir,
+                      select(!is_top & side, id - a.n_blk_x + dir, -1));
+    }
+    }
 }
 
 int pen(int p, int s) { return mul_shr8(p, s); }
@@ -2447,15 +2498,32 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                 best_sad = sads[0];
                 best_x = 0;
                 best_y = fsh;
-                [ForceUnroll]
-                for (int c = 1; c < 7; c++)
-                    if (cst[c] < min_cost)
+                __target_switch
+                {
+                case cuda:
+                    [ForceUnroll]
+                    for (int c = 1; c < 7; c++)
+                        if (cst[c] < min_cost)
+                        {
+                            min_cost = cst[c];
+                            best_sad = sads[c];
+                            best_x = vx[c];
+                            best_y = vy[c];
+                        }
+                    break;
+                default:
+                    // branch-free fold
+                    [ForceUnroll]
+                    for (int c = 1; c < 7; c++)
                     {
-                        min_cost = cst[c];
-                        best_sad = sads[c];
-                        best_x = vx[c];
-                        best_y = vy[c];
+                        const bool b = cst[c] < min_cost;
+                        min_cost = select(b, cst[c], min_cost);
+                        best_sad = select(b, sads[c], best_sad);
+                        best_x = select(b, vx[c], best_x);
+                        best_y = select(b, vy[c], best_y);
                     }
+                    break;
+                }
             }
 
             // ---- fixed batches before the ring: UMH = CrossSearch +-1 and one hex grid ring (20 CheckMV), Hex2 = the
@@ -2637,21 +2705,42 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                     const int cx = best_x + rdx[k], cy = best_y + rdy[k];
                     const int sl = f_slR[min(c, 47)];
                     const int sc = LUMA ? 0 : f_scR[min(c, 47)];
-                    if ((c < ring_n) & mv_ok(cx, cy, dx_min, dx_max, dy_min, dy_max))
+                    __target_switch
                     {
+                    case cuda:
+                        if ((c < ring_n) & mv_ok(cx, cy, dx_min, dx_max, dy_min, dy_max))
+                        {
+                            const int dxp = pred.x - cx, dyp = pred.y - cy;
+                            const int dist = int(uint(dxp * dxp) + uint(dyp * dyp));
+                            int t = (int(uint(nlambda) * uint(dist)) >> (16 - a.bits)) + sl + pen(a.pnew, sl);
+                            if (!LUMA)
+                                t += sc + pen(a.pnew, sc);
+                            if (t < min(min_cost, lc))
+                            {
+                                lc = t;
+                                li = c;
+                                ldx = rdx[k];
+                                ldy = rdy[k];
+                                lsad = sl + sc;
+                            }
+                        }
+                        break;
+                    default:
+                    {
+                        // branch-free: the cost is computed for every lane (all operands are in range), then selected
                         const int dxp = pred.x - cx, dyp = pred.y - cy;
                         const int dist = int(uint(dxp * dxp) + uint(dyp * dyp));
                         int t = (int(uint(nlambda) * uint(dist)) >> (16 - a.bits)) + sl + pen(a.pnew, sl);
                         if (!LUMA)
                             t += sc + pen(a.pnew, sc);
-                        if (t < min(min_cost, lc))
-                        {
-                            lc = t;
-                            li = c;
-                            ldx = rdx[k];
-                            ldy = rdy[k];
-                            lsad = sl + sc;
-                        }
+                        const bool b = (c < ring_n) & mv_ok(cx, cy, dx_min, dx_max, dy_min, dy_max) & (t < min(min_cost, lc));
+                        lc = select(b, t, lc);
+                        li = select(b, c, li);
+                        ldx = select(b, rdx[k], ldx);
+                        ldy = select(b, rdy[k], ldy);
+                        lsad = select(b, sl + sc, lsad);
+                        break;
+                    }
                     }
                 }
                 int m = 0;
@@ -2765,6 +2854,15 @@ void fix_kernel<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrc
         slice = s_last;
         GroupMemoryBarrierWithGroupSync();
     }
+#if defined(MVG_TAB_INDIRECT)
+    if (PB == 1 && NR == 16 && SFIX_TAB16 != 0)
+    {
+        // eval16 reads the sub-plane address from group-shared memory instead of with a dependent global load
+        if (tid < 16)
+            s_rtab16[tid] = rw32.p[tid];
+        GroupMemoryBarrierWithGroupSync();
+    }
+#endif
     fix_body<T, PB, WF, EV, B, NR, G, NS>(a, tid, slice, st, sw, 0, rw32, rw64, 0, pay, glob, 0);
     // the global vector of the next finer level by the group that finishes last: every group has read glob at its
     // start, and thread 0 wrote all of its group's vectors (fenced before the ticket)
@@ -2934,6 +3032,14 @@ void k_glob_interp_s(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, unif
     pay[a.vec_off + 3 * index + 2] = v.sad;
 }
 
+#if defined(MVG_TAB_INDIRECT)
+// SPIR-V / Metal: unused group-shared memory for k_sfix16_u8. The Vulkan driver of NVIDIA GPUs then gives the kernel
+// 122 instead of 64 registers (as __launch_bounds__(256, 1) does on CUDA): -3.5 % kernel time, same results. Intel
+// loses 35 % with it (less shared memory per sub-slice), so the length is a specialization constant that the backend
+// sets per vendor (SFIX_PAD_N words; 1 = no padding).
+[vk::constant_id(0)] const int SFIX_PAD_N = 1;
+groupshared uint s_sfix_pad[SFIX_PAD_N];
+#endif
 // one group of 8 waves per slice (grid = n_slices); rw64: the same planes as rw32 (8-bit: unused)
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -2942,8 +3048,16 @@ void k_sfix16_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
     uniform RefTab64<16> rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
     uniform RWStructuredBuffer<int> freq)
 {
+#if defined(MVG_TAB_INDIRECT)
+    if (gtid.x == 0)
+        s_sfix_pad[0] = gtid.x;
+#endif
     fix_kernel<uint, 1, 0, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
         freq);
+#if defined(MVG_TAB_INDIRECT)
+    if (a.n_slices < 0) // never: keeps the padding alive
+        pay[0] = int(s_sfix_pad[SFIX_PAD_N - 1]);
+#endif
 }
 
 [shader("compute")]
