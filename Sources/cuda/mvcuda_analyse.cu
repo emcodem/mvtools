@@ -97,7 +97,9 @@ namespace
     int *rowbad;       // device: per block row, number of blocks that took the wide "bad vector" search
     int bad_range;     // MAnalyse badrange (> 0 UMH, < 0 exhaustive rings, 0 none)
     int try_many;      // PseudoEPZSearch with tryMany (coarse levels of MAnalyse trymany=true, level 0 with trymanyall)
-    int exh_fast;      // k_search: exhaustive radius > 3 through AnaChecker::exhaustive_fast (MVCUDA_EXH_FAST=0: off)
+    int exh_fast;      // exhaustive radius > 3 in one parallel pass (MVCUDA_EXH_FAST=0: off): k_search<false> levels as
+                       // the Slang k_sgx_e*, k_search<true> (trymany, Refines one after the other) through
+                       // AnaChecker::exhaustive_fast
     int win_cap;       // k_search: samples of dynamic shared memory after the source buffers (reference window)
     int tm_par;        // k_search trymany: the 7 Refines in parallel warps (WarpChecker; MVCUDA_TM_PAR=0: one after the other)
     // MAnalyse on separated fields (level 0 only, else 0): the zero vector is (0, fshift), the global predictor is shifted
@@ -6102,6 +6104,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       {
         size_t shm = 2 * ((size_t)a.bs_x * a.bs_y + 2 * (size_t)a.cw * a.ch) * sizeof(pix); // double-buffered source block
         // exhaustive radius > 3: room for the reference window of AnaChecker::exhaustive_fast when it fits the device
+        // (k_search<true>; the k_search<false> levels run as k_sgx_e*, which have their own window)
         static const bool exh_allowed = [] { const char *e = getenv("MVCUDA_EXH_FAST"); return !(e && e[0] == '0'); }();
         a.exh_fast = (exh_allowed && a.search_type == mvc_refine::S_EXHAUSTIVE && a.radius > 3) ? 1 : 0;
         a.win_cap = 0;
@@ -6231,9 +6234,10 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
             default: k_search_fix<0><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
             }
           }
-          else if (a.exh_fast && mvc_slang_search::on_exh() && a.ticket == a.bad_flag + 1)
+          else if (a.exh_fast && mvc_slang_search::exh_available() && a.ticket == a.bad_flag + 1)
           {
-            // the Slang form of k_search<false> with the parallel exhaustive pass of radius > 3 (MVC_SLANG=exh)
+            // k_search<false> with the parallel exhaustive pass of radius > 3: the Slang kernels (built without
+            // MVTOOLS_SLANG: the hand k_search below)
             const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
             mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), 3, st, fa, (const void *const *)a.src,
               (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
