@@ -2934,6 +2934,14 @@ void k_glob_interp_s(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, unif
     pay[a.vec_off + 3 * index + 2] = v.sad;
 }
 
+#if defined(MVG_TAB_INDIRECT)
+// SPIR-V / Metal: unused group-shared memory for k_sfix16_u8. The Vulkan driver of NVIDIA GPUs then gives the kernel
+// 122 instead of 64 registers (as __launch_bounds__(256, 1) does on CUDA): -3.5 % kernel time, same results. Intel
+// loses 35 % with it (less shared memory per sub-slice), so the length is a specialization constant that the backend
+// sets per vendor (SFIX_PAD_N words; 1 = no padding).
+[vk::constant_id(0)] const int SFIX_PAD_N = 1;
+groupshared uint s_sfix_pad[SFIX_PAD_N];
+#endif
 // one group of 8 waves per slice (grid = n_slices); rw64: the same planes as rw32 (8-bit: unused)
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -2942,8 +2950,16 @@ void k_sfix16_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
     uniform RefTab64<16> rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
     uniform RWStructuredBuffer<int> freq)
 {
+#if defined(MVG_TAB_INDIRECT)
+    if (gtid.x == 0)
+        s_sfix_pad[0] = gtid.x;
+#endif
     fix_kernel<uint, 1, 0, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
         freq);
+#if defined(MVG_TAB_INDIRECT)
+    if (a.n_slices < 0) // never: keeps the padding alive
+        pay[0] = int(s_sfix_pad[SFIX_PAD_N - 1]);
+#endif
 }
 
 [shader("compute")]
