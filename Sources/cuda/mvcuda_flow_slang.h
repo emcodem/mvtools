@@ -1,12 +1,12 @@
-// Launchers of the MFlowFps kernels written in Slang (Sources/slang/flow.slang, MVTOOLS_SLANG=ON); mvcuda_flow.cu calls
-// them instead of its own kernels when the environment variable MVC_SLANG names "flow" (mvg.h).
+// Launchers of the MFlowFps kernels written in Slang (Sources/slang/flow.slang, MVTOOLS_SLANG=ON), called by
+// mvcuda_flow.cu (the only form of these kernels; without MVTOOLS_SLANG the stubs fail and the filter runs on the CPU).
 #pragma once
 
 #include <cuda_runtime.h>
 
 namespace mvc_slang_flow
 {
-  // the hand kernels' argument struct (field by field the Slang struct)
+  // the small-field launch values (field by field the Slang struct)
   struct SmallArgs { int blk_x, blk_y, blk_xp, blk_yp, lx, ly, distinct; };
 
   // one plane's interpolation launch: sub-planes of the left / right frame (pel * pel each), the small arrays (int16
@@ -22,12 +22,11 @@ namespace mvc_slang_flow
     void *dst;
   };
 
-  bool on();
   // vec: inside the scratch buffer at tmp
   void small(dim3 g, dim3 b, cudaStream_t st, const void *tmp, const int *vec, SmallArgs a, short *vx, short *vy,
     short *vxuv, short *vyuv);
   void occ_zero(dim3 g, dim3 b, cudaStream_t st, int *acc, int n);
-  // false: no device table (the caller runs its own kernel)
+  // false: no device table
   bool occ(dim3 g, dim3 b, cudaStream_t st, const void *tmp, const int *vec, SmallArgs a, int *acc, int time256,
     int step_x, int step_y, double occ_norm);
   void occ_pack(dim3 g, dim3 b, cudaStream_t st, const int *acc, SmallArgs a, const void *tmp, unsigned char *mask);

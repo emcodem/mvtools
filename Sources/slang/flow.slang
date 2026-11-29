@@ -1,10 +1,9 @@
 // MFlowFps (mask = 2) kernels in Slang: the small vector fields, the occlusion masks and the per-pixel interpolation,
-// bit-exact against the CPU filter. Same arithmetic and launch shapes as the CUDA kernels of Sources/cuda/mvcuda_flow.cu
-// (k_small, k_occ_zero, k_occ, k_occ_pack, k_flow, k_mat_vec, k_mat_mask); entry names k_fl_*. Integer arithmetic only:
+// bit-exact against the CPU filter (host side: Sources/cuda/mvcuda_flow.cu); entry names k_fl_*. Integer arithmetic only:
 // the occlusion weight int(255 * occlusion * norm) (a double product on the CPU) is found in a table of the smallest
 // occlusion reaching each weight, made on the host from the same double arithmetic.
 // Samples are uint8_t or uint16_t (entry suffix _u8 / _u16). The small arrays (vectors int16, masks uint8) live in one
-// scratch buffer at element offsets.
+// scratch buffer: the small-field kernels address them at element offsets, the interpolation as buffer-table entries.
 
 import mvc_common;
 

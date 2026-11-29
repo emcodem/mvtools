@@ -1,5 +1,5 @@
 // Host launchers of the MCompensate / MDegrain kernels written in Slang (Sources/slang/comp.slang; see
-// mvcuda_comp_slang.h), written against the mvg launch layer; MVC_SLANG=comp switches them on.
+// mvcuda_comp_slang.h), written against the mvg launch layer.
 #include "mvcuda_comp_slang.h"
 
 #ifdef MVC_SLANG
@@ -10,17 +10,7 @@
 
 namespace mvc_slang_comp
 {
-  bool on()
-  {
-    static const bool v = mvg::slang_on("comp");
-    return v;
-  }
-
-  bool on_subpel()
-  {
-    static const bool v = mvg::slang_on("comp_subpel");
-    return v;
-  }
+  bool available() { return true; }
 
   // the Slang structs CompArgs / SubArgs, field by field
   struct CompArgsArg
@@ -124,8 +114,7 @@ namespace mvc_slang_comp
 #else
 namespace mvc_slang_comp
 {
-  bool on() { return false; }
-  bool on_subpel() { return false; }
+  bool available() { return false; }
   bool blocks(dim3, dim3, cudaStream_t, const BlocksLaunch &) { return false; }
   bool subpel(dim3, dim3, cudaStream_t, const SubpelLaunch &) { return false; }
 }
