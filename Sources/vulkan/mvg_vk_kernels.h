@@ -12,10 +12,10 @@ namespace mvg
     // one entry-point parameter, in the order of the Slang signature (= the order of the mvg::Args list)
     struct KParam
     {
-      enum Kind : uint8_t { BUF, VAL, TAB, UBO };
+      enum Kind : uint8_t { BUF, VAL, TAB, UBO, TABW }; // TABW: a written table (RWBufTab)
       Kind kind;
-      uint16_t a; // BUF / UBO: binding; VAL / TAB: byte offset in the push constants
-      uint16_t b; // VAL / UBO: size in bytes; TAB: byte offset of the table address (the struct is { int n; uint2 *p; })
+      uint16_t a; // BUF / UBO: binding; VAL / TAB / TABW: byte offset in the push constants
+      uint16_t b; // BUF: 1 = written (RWStructuredBuffer); VAL / UBO: size in bytes; TAB / TABW: byte offset of the table address (the struct is { int n; uint2 *p; })
     };
 
     struct KernelInfo
