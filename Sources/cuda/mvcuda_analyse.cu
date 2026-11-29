@@ -30,10 +30,12 @@
 namespace
 {
   typedef mvc_pix pix;
-  static constexpr int SPW = 4 / (int)sizeof(mvc_pix); // samples per 4-byte word (cp.async granularity)
+  static constexpr int SPW = 4 / (int)sizeof(mvc_pix); // samples per 4-byte word
 
   const int FREQ_HALF = 8192; // PlaneOfBlocks: freqArray size 8192 * pel * 2, coarse levels have pel 1
 
+  // the values and buffers of one level, as the host prepares them (handed to the Slang kernels as FixArgs / WaveLvArg:
+  // slang_fix_args, slang_wave)
   struct LevelArgs
   {
     int level, n_blk_x, n_blk_y;
@@ -44,19 +46,17 @@ namespace
     const pix *ref[3][MVCUDA_MAX_SUB]; // sub-pel planes (pel * pel at level 0, MVPlane order), the rest null
     int lambda_level, lsad, pnew, pzero, pglobal, bits, chroma_scale, radius, meander, use_global;
     int bad_sad, n_slices;
-    int search_type;  // mvc_refine::S_*: the refine step of this level (exhaustive levels use the ring fold below)
+    int search_type;  // mvc_refine::S_*: the refine step of this level
     int has_chroma;   // 0: luma-only search, cw = ch = 0
-    int async_src;  // 1: the source block can be copied with 4-byte cp.async (all plane rows 4-byte aligned)
-    int packed;     // 1: SADs in the packed form of k_wave (pk_load / pk_sum), see analyse_dev
-    int packed_s;   // 1: eval_dispatch may use eval_candidate_pk (reference rows aligned for the packed reads)
+    int async_src;  // 1: the source block can be copied as words (all plane rows word aligned)
+    int packed;     // 1: packed SADs in the fixed-plan wavefront kernel (bs_x == GW, aligned rows), see analyse_dev
+    int packed_s;   // 1: the slice kernels may use their packed SAD routines (fix_eval_id)
     const int *glob;   // device: doubled global MV estimate of this level (x, y), already in units of this level's pel
     int *vec;          // device: (vx, vy, sad) triples of this level
     int *bad_flag;
-    // wavefront kernel (k_wave) only
-    int *prog;         // device: per block row, number of finished blocks of that row (also k_search_fix<EV, true>)
-    int *ticket;       // device: next block row to hand out
-    int *rticket;      // device: next block row to hand out (k_search_fix<EV, true>, one level)
-    int *nlam;         // device: nLambda per block (k_interp writes it, k_wave reads it); unused on the smallest level
+    // wavefront kernels and the wavefront form of the slice search only
+    int *prog;         // device: per block row, number of finished blocks of that row
+    int *rticket;      // device: next block row to hand out (k_sfix16w, one level)
     int *rowbad;       // device: per block row, number of blocks that took the wide "bad vector" search
     int bad_range;     // MAnalyse badrange (> 0 UMH, < 0 exhaustive rings, 0 none)
     int try_many;      // PseudoEPZSearch with tryMany (coarse levels of MAnalyse trymany=true, level 0 with trymanyall)
@@ -64,20 +64,19 @@ namespace
     // MAnalyse on separated fields (level 0 only, else 0): the zero vector is (0, fshift), the global predictor is shifted
     // by it, and the zero candidate's chroma SAD is taken at (0, 0) (PlaneOfBlocks: zeroMVfieldShifted, ChromaSAD(0, 0))
     int fshift;
-    // slice path with k_search_fix on consecutive levels (no k_glob_interp launch between them): interp_head = this
-    // kernel's CTAs make the interpolated predictions of their own slice rows from the coarser level (coarse, c_blk_x,
-    // c_blk_y) first; glob_tail = the CTA that finishes last (ticket) makes the global vector of the next finer level from
-    // this level's vectors (freq: glob_estimate's scratch)
+    // slice path with the fixed-plan kernels on consecutive levels (no k_glob_interp_s launch between them): interp_head =
+    // the kernel's groups make the interpolated predictions of their own slice rows from the coarser level (coarse,
+    // c_blk_x, c_blk_y) first; glob_tail = the group that finishes last makes the global vector of the next finer level
+    // from this level's vectors (freq: the global estimate's scratch)
     int interp_head, glob_tail;
     const int *coarse;
     int c_blk_x, c_blk_y;
     int *freq;
   };
 
-  // One whole analysis call for the wavefront kernel (one launch for all levels): the rows of all levels, coarsest level
-  // first, form one ticket sequence. A row of a finer level starts when the coarser level is complete and its global MV
-  // estimate is known; the CTA that finishes the last row of a level makes that estimate. Predictors are interpolated
-  // per block from the coarser level's vectors as they are needed (no separate pass).
+  // One whole analysis call for the wavefront kernels (one launch for all levels, slang_wave): the rows of all levels,
+  // coarsest level first, form one ticket sequence. A row of a finer level starts when the coarser level is complete and
+  // its global MV estimate is known; the group that finishes the last row of a level makes that estimate.
   struct WaveCall
   {
     LevelArgs lv[MVCUDA_MAX_LEVELS];
@@ -86,7 +85,7 @@ namespace
     int *ticket;       // device: next row ticket
     int *level_done;   // device, per level: finished rows
     int *level_ready;  // device, per level: 1 once lv[l].glob is written (not used for the coarsest level)
-    int *freq;         // device scratch of glob_estimate
+    int *freq;         // device scratch of the global estimate
     int *payload;      // device payload: its header words are written here (total words, 1, per level the size word)
     int words;
     // When host_out is set, the CTA that finishes last copies the payload and the bad flag (state[bad_word]) to host_out
@@ -97,8 +96,7 @@ namespace
     unsigned *finished; // device: CTAs done (in the state)
     int state_words, bad_word;
     // temporal predictor clips (MAnalyse super_przero / super_prglobal): per level the source planes of clip k, null where
-    // the clip is not used on that level; their SADadj. Here and not in LevelArgs: the per-level copy in shared memory
-    // (g_ws.a) keeps its size.
+    // the clip is not used on that level; their SADadj
     const pix *pr[MVCUDA_MAX_LEVELS][2][3];
     float pr_adj[2];
   };
@@ -777,7 +775,6 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         static const bool fix_allowed = [] { const char *e = getenv("MVCUDA_SEARCH_FIX"); return !(e && e[0] == '0'); }();
         const bool fix_level = !a.try_many && fix_allowed && !a.exh_fast && a.fshift == 0
           && ((a.search_type == mvc_refine::S_EXHAUSTIVE && a.radius <= 3) || wave_plan(a.search_type, a.radius) != WP_GEN);
-        a.ticket = d_bad + 1;
         a.freq = d_freq;
         a.glob_tail = (fix_level && l > 0) ? 1 : 0;
         a.interp_head = 0;
