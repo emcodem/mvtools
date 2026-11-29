@@ -16,6 +16,12 @@ namespace mvc_slang_search
     return on;
   }
 
+  bool on_trymany()
+  {
+    static const bool on = mvg::slang_on("trymany");
+    return on;
+  }
+
   // the Slang tables RefTab32 / RefTab64 / SrcTab (BufTab<T, N>): the same device pointers in each element view
   template <class P, int N> static mvg::BufTab<P, N> table(const void *const *p, int count)
   {
@@ -155,6 +161,7 @@ namespace mvc_slang_search
 namespace mvc_slang_search
 {
   bool on_search() { return false; }
+  bool on_trymany() { return false; }
   void search_fix16(int, bool, cudaStream_t, const FixArgs &, const void *, const void *const[16], int *, int *, int *) {}
   void glob_interp(cudaStream_t, const FixArgs &, int *, int *, int *) {}
   void search_fix_any(int, int, int, cudaStream_t, const FixArgs &, const void *const[3], const void *const[48], int *, int *,

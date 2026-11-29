@@ -11,6 +11,7 @@ namespace mvc_slang_search
   // true when MVC_SLANG names the module (always false without MVTOOLS_SLANG)
   bool on_recalc();
   bool on_search();
+  bool on_trymany(); // MVC_SLANG=trymany: k_search<true> (trymany) -> k_stm_e* (search_fix_any gen 2)
 
   // the plain values of one MRecalculate call, field by field as the Slang struct RecalcArgs
   struct RecalcArgs
