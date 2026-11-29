@@ -9,12 +9,6 @@
 
 namespace mvc_slang_search
 {
-  bool on_search()
-  {
-    static const bool on = mvg::slang_on("search");
-    return on;
-  }
-
   // the Slang tables RefTab32 / RefTab64 / SrcTab (BufTab<T, N>): the same device pointers in each element view; unused
   // (null) entries take entry 0, a valid buffer on every backend
   template <class P, int N> static mvg::BufTab<P, N> table(const void *const *p, int count)

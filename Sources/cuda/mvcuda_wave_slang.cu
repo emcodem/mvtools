@@ -10,12 +10,6 @@
 
 namespace mvc_slang_wave
 {
-  bool on_wave()
-  {
-    static const bool on = mvg::slang_on("search");
-    return on;
-  }
-
   void wave(int bytes, int gw, int bsy, int chh, bool gen, cudaStream_t st, const WaveCallArg &c, const void *const *src,
     const void *const refs[W_REFS], int *pay, int *freq, int *hout)
   {
@@ -78,7 +72,6 @@ namespace mvc_slang_wave
 #else
 namespace mvc_slang_wave
 {
-  bool on_wave() { return false; }
   void wave(int, int, int, int, bool, cudaStream_t, const WaveCallArg &, const void *const *, const void *const[W_REFS], int *,
     int *, int *) {}
 }

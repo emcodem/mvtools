@@ -8,12 +8,6 @@
 
 namespace mvc_slang_search
 {
-  bool on_search_aux()
-  {
-    static const bool on = mvg::slang_on("search_aux");
-    return on;
-  }
-
   void pay_init(cudaStream_t st, int groups, int *pay, int n, const PayHeaderArg &h, int *glob)
   {
     mvg::Args a;
@@ -31,7 +25,6 @@ namespace mvc_slang_search
 #else
 namespace mvc_slang_search
 {
-  bool on_search_aux() { return false; }
   void pay_init(cudaStream_t, int, int *, int, const PayHeaderArg &, int *) {}
   void pay_out(cudaStream_t, int, int *, int *, int) {}
 }
