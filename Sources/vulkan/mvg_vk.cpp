@@ -91,7 +91,7 @@ namespace
     VkInstance inst = VK_NULL_HANDLE;
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE;
-    VkQueue q[2] = {};     // queues of one family: streams are spread over them (MVG_VK_QUEUES=1: one)
+    VkQueue q[8] = {};     // queues of one family: streams are spread over them (MVG_VK_QUEUES=n: at most n)
     int nq = 1;
     std::atomic<int> next_q{ 0 };
     uint32_t qf = 0;
@@ -108,7 +108,7 @@ namespace
     bool pc_ubo = false;   // kernels that index push-constant arrays at run time read them from a uniform buffer
     uint32_t mt_dev = 0, mt_host = 0;
     uint32_t max_push = 128, max_push_desc = 32;
-    std::mutex qmu[2]; // queue submissions
+    std::mutex qmu[8]; // queue submissions
     std::mutex amu; // allocation maps
     std::map<uint64_t, Alloc *> by_addr;    // device buffers by device address
     std::map<uintptr_t, Alloc *> by_host;   // page-locked host buffers by host address
@@ -461,6 +461,7 @@ struct MvgVkStream
   std::vector<VkBuffer> rd_set, wr_set; // buffers read / written since the last barrier
   VkPipeline bound = VK_NULL_HANDLE;
   std::vector<std::pair<VkSemaphore, uint64_t>> waits; // for the next submission
+  bool legacy = false; // stream 0
   struct Pending
   {
     VkCommandBuffer cb;
@@ -545,10 +546,15 @@ struct MvgVkStream
     VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cb, &bi);
-    // everything submitted before (other streams, host writes) is visible to this submission
-    barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-      VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-      VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    // stream 0 (CUDA's legacy default stream, ordered with everything) and MVG_VK_CB_BARRIER=1: everything submitted
+    // before on this queue is done and visible first. Other streams are ordered only after their own previous
+    // submission (a wait on the stream's timeline in submit) and after the events they wait for, so streams sharing a
+    // queue still run concurrently, as CUDA streams do
+    static const bool cb_barrier = env_on("MVG_VK_CB_BARRIER");
+    if (legacy || cb_barrier)
+      barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+        VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     ncmd = 0;
     need_barrier = false;
     full_pending = false;
@@ -638,6 +644,34 @@ struct MvgVkStream
     std::vector<VkSemaphore> ws;
     std::vector<uint64_t> wv;
     std::vector<VkPipelineStageFlags> wst;
+    // MVG_VK_SYNC_ALL=N (diagnostics): the first N submissions of the process also wait for the latest submission of
+    // every other stream (a full cross-queue order at start-up, to bisect a missing dependency); the other streams'
+    // submitted values are read without their locks (8-byte aligned reads; a value read stale only waits for less)
+    static const long sync_all_n = std::getenv("MVG_VK_SYNC_ALL") ? std::atol(std::getenv("MVG_VK_SYNC_ALL")) : 0;
+    static std::atomic<long> sync_all_done{ 0 };
+    if (sync_all_n > 0 && sync_all_done.fetch_add(1) < sync_all_n)
+    {
+      std::lock_guard<std::mutex> lk(d.stmu);
+      for (MvgVkStream *o : d.streams)
+        if (o != this && o->submitted)
+        {
+          ws.push_back(o->tl);
+          wv.push_back(o->submitted);
+          wst.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        }
+    }
+    // in-stream order: after this stream's previous submission (unless it has finished already)
+    if (submitted)
+    {
+      uint64_t done = 0;
+      vkGetSemaphoreCounterValue(d.dev, tl, &done);
+      if (done < submitted)
+      {
+        ws.push_back(tl);
+        wv.push_back(submitted);
+        wst.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+      }
+    }
     for (auto &w : waits)
     {
       ws.push_back(w.first);
@@ -1062,11 +1096,15 @@ namespace
     }
     VkDeviceQueueCreateInfo qi{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
     qi.queueFamilyIndex = d.qf;
-    // two queues where the family has them: work of different streams (uploads, downloads, the pipeline) overlaps
-    // (barriers order only the commands of one queue); cross-stream order comes from the events' semaphore waits
+    // up to 8 queues of the family: work of different streams (uploads, downloads, the pipeline, the leased streams of
+    // concurrent calls) runs concurrently as on CUDA streams; a stream's own order and cross-stream order come from
+    // timeline-semaphore waits (MVG_VK_QUEUES=n: at most n)
     const char *eq = std::getenv("MVG_VK_QUEUES");
-    d.nq = qp[d.qf].queueCount >= 2 && !(eq && std::atoi(eq) == 1) ? 2 : 1;
-    const float prios[2] = { 1.0f, 1.0f };
+    const int want_q = eq && std::atoi(eq) > 0 ? std::min(std::atoi(eq), 8) : 8;
+    d.nq = (int)std::min<uint32_t>(qp[d.qf].queueCount, (uint32_t)want_q);
+    if (d.nq < 1)
+      d.nq = 1;
+    const float prios[8] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
     qi.queueCount = (uint32_t)d.nq;
     qi.pQueuePriorities = prios;
     std::vector<const char *> en = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME };
@@ -1168,6 +1206,8 @@ namespace
       return false;
     }
     g_default = new_stream();
+    if (g_default)
+      g_default->legacy = true;
     if (!g_default)
     {
       d.why = "no command pool / timeline semaphore";
