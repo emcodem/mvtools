@@ -1,19 +1,14 @@
-// GPU version of MAnalyse's hierarchical search, bit-exact against GroupOfPlanes::SearchMVs /
-// PlaneOfBlocks::search_mv_slice for every configuration GpuBackend::search_supported admits: all search types and
-// search_coarse within the radius limits, trymany / trymanyall, pel 1 / 2 / 4, 8- and 16-bit samples, chroma on or
-// off (not: dct, divide, temporal predictor).
-//
-// Parallelism. Inside a plane the block search is a chain: with meander a block depends on its left neighbour in scan
-// order and on the block above, which snakes through the whole plane. The CPU code removes the chain by cutting the
-// plane into horizontal slices that are searched independently (the "up" predictor and nLambda are dropped on the
-// first row of a slice, the "bottom-right" predictor on the last row; see the "mt-inconsistency" comments in
-// PlaneOfBlocks.cpp). That is what the multi-threaded CPU result already contains, and what is reproduced here:
-// one CUDA block per slice, the slices of a plane run concurrently. slice_threads = 1 reproduces the single-thread
-// CPU result, slice_threads = N the CPU result with N avstp threads (slices = min(N, 64, blkY / 4), at least 1).
-// Inside a slice the blocks are processed one after the other, the candidate vectors of a block in parallel.
-//
-// Blocks whose result would trigger the CPU's "bad vector" wide search (UMH, depends on a counter shared by all
-// slices) are not supported: the call returns MVCUDA_NEEDS_CPU and the caller falls back to the CPU.
+// MAnalyse on the GPU (mvcuda_analyse_host / mvcuda_analyse_token): the host side of the hierarchical search, bit-exact
+// against GroupOfPlanes::SearchMVs / PlaneOfBlocks::search_mv_slice for every configuration GpuBackend::search_supported
+// admits. The search kernels are written in Slang (Sources/slang/search_*.slang, launchers mvcuda_search_slang.h /
+// mvcuda_wave_slang.h); this file prepares the levels, the buffers and the predictor clips and picks the kernels:
+// - meander=false: the wavefront search (one launch for all levels: k_wave fixed plans, k_wavg general plans / trymany /
+//   temporal predictor clips), or for luma-only 16x16 blocks with fixed plans the wavefront form of the slice search
+//   (k_wfix16 for the coarse levels, k_sfix16w per finer level);
+// - meander=true: the slice search, one group per slice as the multi-threaded CPU result (slices = min(slice_threads,
+//   64, blkY / 4), at least 1): k_sfix16 / k_sfix_e* (fixed plans), k_sgen_e* (general plans), k_stm_e* (trymany),
+//   k_sgx_e* (exhaustive radius > 3).
+// A block that would take the CPU's "bad vector" wide search on the slice path makes the call return MVCUDA_NEEDS_CPU.
 
 #include "mvcuda_internal.h"
 #include "mvcuda_refine.cuh"
@@ -31,29 +26,6 @@
 #include <mutex>
 #include <type_traits>
 #include <vector>
-
-// Build split. The heaviest kernel instances take most of the compile time (ptxas, for every architecture), so they are
-// compiled in units of their own that run in parallel: mvcuda_analyse_<8|16>_p1.cu (MVC_ANALYSE_PART 1) has
-// k_search<true> (trymany), _p2 / _p3 the general k_wave (mvc_refine inlined) of GW 4 / 8 and 16 / 32. The main unit
-// (_8.cu / _16.cu, part 0) has everything else and reaches those instances through the functions below (plain
-// argument types: the kernels and their argument structs are local to each unit, the same code). With MVC_PHASE_PROF
-// (device-side counters, one copy per unit) the main unit keeps every instance and the parts are empty.
-#ifndef MVC_ANALYSE_PART
-#define MVC_ANALYSE_PART 0
-#endif
-#ifdef MVC_PHASE_PROF
-#define MVC_ANALYSE_SPLIT 0
-#else
-#define MVC_ANALYSE_SPLIT 1
-#endif
-#ifdef MVC_PIX8
-#define MVC_AN_PARTS mvc_analyse8_parts
-#else
-#define MVC_AN_PARTS mvc_analyse16_parts
-#endif
-namespace MVC_AN_PARTS
-{
-}
 
 namespace
 {
@@ -167,7 +139,6 @@ namespace
       return WP_UMH;
     return WP_GEN;
   }
-#if MVC_ANALYSE_PART == 0
   // the SAD routine of the fixed-plan Slang slice kernels for these arguments (their instance k_sfix_e<id> / k_sgen_e<id> /
   // k_stm_e<id> / k_sgx_e<id>; 1: k_sfix16), 0: any geometry
   inline int fix_eval_id(const LevelArgs &a)
@@ -203,9 +174,7 @@ namespace
     int *level_ready;  // device, per level: 1 once lv[l].glob is written (not used for the coarsest level)
     int *freq;         // device scratch of glob_estimate
   };
-#endif // MVC_ANALYSE_PART == 0
 
-#if MVC_ANALYSE_PART == 0
   int ilog2(int v)
   {
     int l = 0;
@@ -213,10 +182,8 @@ namespace
       l++;
     return l;
   }
-#endif
 }
 
-#if MVC_ANALYSE_PART == 0
 
 // Payload + wave-state buffers whose state part is zero (k_wave clears it at the end of every completed call), by size.
 // fresh: a new buffer, its state still to be cleared once.
@@ -1015,6 +982,5 @@ extern "C" int MVC_API(mvcuda_analyse_token)(const MvCudaSuperParams *sp, const 
   }
   return analyse_dev(sp, ap, fs, fr, payload, payload_words, fpr, &prz);
 }
-#endif // MVC_ANALYSE_PART == 0
 
 // ---- build-split parts (see the top of this file) ----

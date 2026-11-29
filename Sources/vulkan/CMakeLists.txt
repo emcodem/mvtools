@@ -73,8 +73,7 @@ set(_host_headers mvcuda_splat.cuh mvcuda_splat_me.cuh mvcuda_splat_mo.cuh mvcud
 file(GLOB _launchers RELATIVE "${_cuda_dir}" CONFIGURE_DEPENDS "${_cuda_dir}/mvcuda_*_slang.cu")
 set(_host_units mvcuda.cu mvcuda_core.cu mvcuda_frames.cu mvcuda_splat.cu mvcuda_splat_fast.cu mvcuda_splat_exact.cu
   mvcuda_resample.cu mvcuda_temporal.cu mvcuda_merge.cu mvcuda_kobs.cu mvcuda_nnedi3.cu mvcuda_comp.cu
-  mvcuda_analyse_16.cu mvcuda_analyse_8.cu mvcuda_analyse_16_p1.cu mvcuda_analyse_8_p1.cu mvcuda_analyse_16_p2.cu
-  mvcuda_analyse_8_p2.cu mvcuda_analyse_16_p3.cu mvcuda_analyse_8_p3.cu mvcuda_super_8.cu mvcuda_super_16.cu
+  mvcuda_analyse_16.cu mvcuda_analyse_8.cu mvcuda_super_8.cu mvcuda_super_16.cu
   mvcuda_recalc_8.cu mvcuda_recalc_16.cu mvcuda_flow_8.cu mvcuda_flow_16.cu ${_launchers})
 set(_host_srcs)
 set(_host_deps)
