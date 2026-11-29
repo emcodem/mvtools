@@ -100,6 +100,7 @@ namespace
     uint32_t subgroup = 0; // default subgroup size
     bool budget = false;   // VK_EXT_memory_budget
     bool host_import = false; // VK_EXT_external_memory_host (detected; uploads use staging copies)
+    bool coop = false;        // VK_KHR_cooperative_matrix with int8 16 x 8 x 32 (subgroup): <kernel>_cm entry points
     bool uma = false;      // integrated GPU
     bool pc_ubo = false;   // kernels that index push-constant arrays at run time read them from a uniform buffer
     uint32_t mt_dev = 0, mt_host = 0;
@@ -829,6 +830,26 @@ namespace
     vkEnumerateDeviceExtensionProperties(d.pd, nullptr, &ne, ext.data());
     d.budget = has_ext(ext, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     d.host_import = has_ext(ext, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    // cooperative matrices: kernels with a <name>_cm variant (int8 16 x 8 x 32 products, e.g. the NNEDI3 predictor)
+    // run that one where the device has the shape (MVG_VK_COOP=0: never)
+    const bool coop_ext = has_ext(ext, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) && !(std::getenv("MVG_VK_COOP") &&
+      std::atoi(std::getenv("MVG_VK_COOP")) == 0);
+    if (coop_ext)
+    {
+      uint32_t nc = 0;
+      vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(d.pd, &nc, nullptr);
+      std::vector<VkCooperativeMatrixPropertiesKHR> cp(nc, { VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR });
+      vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(d.pd, &nc, cp.data());
+      for (auto &c : cp)
+        d.coop |= c.MSize == 16 && c.NSize == 8 && c.KSize == 32 && c.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+          c.BType == VK_COMPONENT_TYPE_SINT8_KHR && c.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+          c.ResultType == VK_COMPONENT_TYPE_SINT32_KHR && c.scope == VK_SCOPE_SUBGROUP_KHR;
+      for (auto &c : cp)
+        if (log)
+          std::fprintf(stderr, "mvtools_gpu: cooperative matrix %ux%ux%u types A %d B %d C %d R %d scope %d saturating %d\n",
+          c.MSize, c.NSize, c.KSize, (int)c.AType, (int)c.BType, (int)c.CType, (int)c.ResultType, (int)c.scope,
+          (int)c.saturatingAccumulation);
+    }
 
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT af{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
     VkPhysicalDeviceVulkan13Features f13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
@@ -863,6 +884,10 @@ namespace
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT afe{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
     afe.shaderBufferFloat32AtomicAdd = VK_TRUE;
     afe.shaderBufferFloat32Atomics = af.shaderBufferFloat32Atomics;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cme{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+    cme.cooperativeMatrix = VK_TRUE;
+    if (d.coop)
+      afe.pNext = &cme;
     VkPhysicalDeviceVulkan13Features e13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     e13.pNext = &afe;
     e13.subgroupSizeControl = f13.subgroupSizeControl;
@@ -921,6 +946,8 @@ namespace
     std::vector<const char *> en = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME };
     if (d.budget)
       en.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (d.coop)
+      en.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.pNext = &e2;
     di.queueCreateInfoCount = 1;
@@ -1019,11 +1046,11 @@ namespace
     if (log)
       std::fprintf(stderr,
         "mvtools_gpu: using Vulkan device %d: %s (%s, api %u.%u.%u, subgroup %u, size control %d, push constants %u B, "
-        "push descriptors %u, shared %u B, external host memory %d, queue family %u x %d, "
+        "push descriptors %u, shared %u B, external host memory %d, queue family %u x %d, cooperative matrix int8 %d, "
         "run-time indexed push constants from uniform buffers %d)\n",
         pick, d.props.deviceName, d.uma ? "integrated" : "discrete", VK_API_VERSION_MAJOR(d.props.apiVersion),
         VK_API_VERSION_MINOR(d.props.apiVersion), VK_API_VERSION_PATCH(d.props.apiVersion), d.subgroup, d.sub_ctl,
-        d.max_push, d.max_push_desc, d.props.limits.maxComputeSharedMemorySize, d.host_import, d.qf, d.nq, d.pc_ubo);
+        d.max_push, d.max_push_desc, d.props.limits.maxComputeSharedMemorySize, d.host_import, d.qf, d.nq, d.coop, d.pc_ubo);
     d.why.clear();
     return true;
   }
@@ -1219,6 +1246,13 @@ namespace
     {
       P = new Pipe;
       P->k = find_kernel(name);
+      if (P->k && d.coop)
+      {
+        // the cooperative-matrix variant of the kernel, when it has one (same parameters, same results)
+        const mvg::vk::KernelInfo *c = find_kernel((std::string(name) + "_cm").c_str());
+        if (c && !c->why)
+          P->k = c;
+      }
       if (!P->k)
         std::fprintf(stderr, "mvtools_gpu: kernel %s is not part of this library\n", name);
       else if (P->k->why)
