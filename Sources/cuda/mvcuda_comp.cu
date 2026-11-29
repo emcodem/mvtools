@@ -15,11 +15,11 @@
 // horizontal of the vertical one, MVPlane.cpp / Interpolation.cpp, clamped to the max pixel value), made once per device
 // frame (frame_subpel).
 // One thread per output sample sums the (at most 2 x 2) blocks covering it; the sum is integer, so the order does not matter.
-// The blocks kernels are written in Slang (Sources/slang/comp.slang, launchers in mvcuda_comp_slang.cu).
+// The kernels (blocks, sub-pel planes) are written in Slang (Sources/slang/comp.slang, launchers in
+// mvcuda_comp_slang.cu).
 
 #include "mvcuda_internal.h"
 #include "mvcuda_comp_slang.h"
-#include "mvcuda_vec4.cuh"
 
 #include <cstdint>
 #include <cstring>
@@ -32,72 +32,7 @@ namespace
   // sample pointers are bytes; the kernels read them as T (uint8_t or uint16_t)
   constexpr int BLK_NT = 128; // group size of the Slang blocks kernels (comp.slang BLK_NT)
 
-  struct SubBuild
-  {
-    const uint8_t *src[3];
-    size_t ps[3];                     // in samples
-    int w[3], h[3], hp[3], vp[3], ew[3], eh[3];
-    uint8_t *dst[3][3];
-    int maxv;
-  };
-
-  __device__ __forceinline__ int wiener6(int a, int b, int c, int d, int e, int f, int maxv)
-  {
-    const int v = (a + (-b + (c << 2) + (d << 2) - e) * 5 + f + 16) >> 5;
-    return min(maxv, max(0, v));
-  }
-
-  // one sample of a Wiener pass at position t of a line of n samples, s(k) = sample k of the line (Interpolation.cpp: two
-  // samples averaged at the first two and the last four positions, the last one copied)
-  template <class S>
-  __device__ __forceinline__ int wiener_at(int t, int n, int maxv, S s)
-  {
-    if (t < 2 || (t >= n - 4 && t < n - 1))
-      return (s(t) + s(t + 1) + 1) >> 1;
-    if (t >= n - 1)
-      return s(t);
-    return wiener6(s(t - 2), s(t - 1), s(t), s(t + 1), s(t + 2), s(t + 3), maxv);
-  }
-
-  // the three sub-pel planes of one padded-plane row segment: 0 horizontal, 1 vertical, 2 horizontal of vertical.
-  // blockIdx.z = plane, SUBPEL_NT threads per CTA. The segment's padded source row and its vertical pass (with the
-  // columns a horizontal pass reads on each side) go to shared memory once, so plane 2 takes the finished vertical
-  // values instead of recomputing the vertical pass for each of its six taps (same arithmetic).
-  constexpr int SUBPEL_NT = 128;
-  template <class T>
-  __global__ void __launch_bounds__(SUBPEL_NT) k_subpel(SubBuild b)
-  {
-    const int p = blockIdx.z;
-    const int x0 = blockIdx.x * SUBPEL_NT, y = blockIdx.y;
-    const int ew = b.ew[p], eh = b.eh[p];
-    if (x0 >= ew || y >= eh)
-      return; // the whole CTA
-    const T *src = (const T *)b.src[p];
-    const size_t ps = b.ps[p];
-    const int w = b.w[p], h = b.h[p], hp = b.hp[p], vp = b.vp[p], maxv = b.maxv;
-    auto P = [&](int px_, int py_) {
-      const int cx = min(max(px_ - hp, 0), w - 1), cy = min(max(py_ - vp, 0), h - 1);
-      return (int)src[(size_t)cy * ps + cx];
-    };
-    // tile entry i = column x0 - 2 + i; a horizontal pass at column x reads columns x - 2 .. x + 3, all inside the
-    // padded row, so the clamped entries outside it are never read
-    constexpr int TW = SUBPEL_NT + 5;
-    __shared__ int row[TW], col[TW];
-    for (int i = threadIdx.x; i < TW; i += SUBPEL_NT)
-    {
-      const int k = min(max(x0 - 2 + i, 0), ew - 1);
-      row[i] = P(k, y);
-      col[i] = wiener_at(y, eh, maxv, [&](int m) { return P(k, m); });
-    }
-    __syncthreads();
-    const int x = x0 + threadIdx.x;
-    if (x >= ew)
-      return;
-    const size_t o = (size_t)y * ew + x;
-    ((T *)b.dst[p][0])[o] = (T)wiener_at(x, ew, maxv, [&](int k) { return row[k - x0 + 2]; });
-    ((T *)b.dst[p][1])[o] = (T)col[threadIdx.x + 2];
-    ((T *)b.dst[p][2])[o] = (T)wiener_at(x, ew, maxv, [&](int k) { return col[k - x0 + 2]; });
-  }
+  constexpr int SUBPEL_NT = 128; // group size of the Slang sub-pel kernels (comp.slang SUBPEL_NT)
 
   bool frames_match(const mvc::DevFrame &a, const mvc::DevFrame &b)
   {
@@ -251,7 +186,7 @@ namespace mvc
 
   std::shared_ptr<DevSubpel> frame_subpel(const std::shared_ptr<DevFrame> &fr, int hpad, int vpad)
   {
-    if (!fr || (fr->f.bytes_per_sample != 1 && fr->f.bytes_per_sample != 2))
+    if (!fr || (fr->f.bytes_per_sample != 1 && fr->f.bytes_per_sample != 2) || !mvc_slang_comp::available())
       return nullptr;
     const int bps = fr->f.bytes_per_sample;
     std::lock_guard<std::mutex> lk(fr->extra_m);
@@ -260,7 +195,6 @@ namespace mvc
     auto s = std::make_shared<DevSubpel>();
     s->hpad = hpad;
     s->vpad = vpad;
-    SubBuild b = {};
     size_t off[3][3] = {}, total = 0;
     int max_ew = 0, max_eh = 0;
     for (int p = 0; p < fr->f.planes; p++)
@@ -282,28 +216,12 @@ namespace mvc
     if (!s->buf)
       return nullptr;
     s->bytes = total;
-    b.maxv = bps == 1 ? 255 : (1 << fr->f.bits_per_sample) - 1;
     for (int p = 0; p < fr->f.planes; p++)
-    {
-      b.src[p] = (const uint8_t *)fr->plane[p];
-      b.ps[p] = fr->pitch[p] / bps;
-      b.w[p] = fr->w[p];
-      b.h[p] = fr->h[p];
-      b.hp[p] = s->hp[p];
-      b.vp[p] = s->vp[p];
-      b.ew[p] = s->ew[p];
-      b.eh[p] = s->eh[p];
       for (int k = 0; k < 3; k++)
-      {
-        b.dst[p][k] = (uint8_t *)s->buf + off[p][k];
-        s->sub[p][k] = b.dst[p][k];
-      }
-    }
+        s->sub[p][k] = (uint8_t *)s->buf + off[p][k];
     const dim3 grid((max_ew + SUBPEL_NT - 1) / SUBPEL_NT, max_eh, fr->f.planes);
-    // the Slang kernel (MVC_SLANG=comp_subpel): the frame as one buffer with plane offsets, the 9 planes in s->buf
+    // the frame as one buffer with plane offsets, the 9 planes in s->buf
     mvc_slang_comp::SubpelLaunch spl = {};
-    const bool sl = mvc_slang_comp::on_subpel();
-    if (sl)
     {
       spl.esize = bps;
       spl.w = fr->w[0];
@@ -314,17 +232,14 @@ namespace mvc
       spl.pof2 = fr->f.planes == 3 ? (int)(((const uint8_t *)fr->plane[2] - (const uint8_t *)fr->plane[0]) / bps) : 0;
       spl.hpad = hpad;
       spl.vpad = vpad;
-      spl.maxv = b.maxv;
+      spl.maxv = bps == 1 ? 255 : (1 << fr->f.bits_per_sample) - 1;
       for (int p = 0; p < fr->f.planes; p++)
         for (int k = 0; k < 3; k++)
           spl.sof[3 * p + k] = (int)(off[p][k] / bps);
       spl.src = fr->plane[0];
       spl.dst = s->buf;
     }
-    if (bps == 2)
-      pipe_submit([=](cudaStream_t st) { if (!(sl && mvc_slang_comp::subpel(grid, SUBPEL_NT, st, spl))) k_subpel<uint16_t><<<grid, SUBPEL_NT, 0, st>>>(b); });
-    else
-      pipe_submit([=](cudaStream_t st) { if (!(sl && mvc_slang_comp::subpel(grid, SUBPEL_NT, st, spl))) k_subpel<uint8_t><<<grid, SUBPEL_NT, 0, st>>>(b); });
+    pipe_submit([=](cudaStream_t st) { mvc_slang_comp::subpel(grid, SUBPEL_NT, st, spl); });
     fr->subpel = s;
     frame_account_extra(*fr, total);
     return s;

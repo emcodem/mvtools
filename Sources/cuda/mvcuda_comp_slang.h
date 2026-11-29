@@ -1,6 +1,5 @@
 // Launchers of the MCompensate / MDegrain kernels written in Slang (Sources/slang/comp.slang, MVTOOLS_SLANG=ON), called
-// by mvcuda_comp.cu: the blocks kernels (the only form) and, when the environment variable MVC_SLANG names
-// "comp_subpel", the sub-pel planes (mvg.h).
+// by mvcuda_comp.cu (the only form of these kernels): the blocks kernels and the pel-2 sub-pel planes.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -21,7 +20,7 @@ namespace mvc_slang_comp
     const void *ref[12], *sub[12];
   };
 
-  // the pel-2 sub-pel planes of one frame (k_subpel)
+  // the pel-2 sub-pel planes of one frame
   struct SubpelLaunch
   {
     int esize, w, h, lx, ly, pof1, pof2, hpad, vpad, maxv;
@@ -32,8 +31,7 @@ namespace mvc_slang_comp
 
   // false without MVTOOLS_SLANG (no kernels: the caller reports the filter as unsupported)
   bool available();
-  bool on_subpel();
-  // false: not launched (blocks: unsupported values; subpel: the caller runs its own kernel)
+  // false: not launched (unsupported values)
   bool blocks(dim3 g, dim3 b, cudaStream_t st, const BlocksLaunch &l);
   bool subpel(dim3 g, dim3 b, cudaStream_t st, const SubpelLaunch &l);
 }

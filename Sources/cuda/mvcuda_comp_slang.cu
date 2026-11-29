@@ -12,12 +12,6 @@ namespace mvc_slang_comp
 {
   bool available() { return true; }
 
-  bool on_subpel()
-  {
-    static const bool v = mvg::slang_on("comp_subpel");
-    return v;
-  }
-
   // the Slang structs CompArgs / SubArgs, field by field
   struct CompArgsArg
   {
@@ -121,7 +115,6 @@ namespace mvc_slang_comp
 namespace mvc_slang_comp
 {
   bool available() { return false; }
-  bool on_subpel() { return false; }
   bool blocks(dim3, dim3, cudaStream_t, const BlocksLaunch &) { return false; }
   bool subpel(dim3, dim3, cudaStream_t, const SubpelLaunch &) { return false; }
 }
