@@ -1047,6 +1047,131 @@ struct GenChecker<let PB : int, let EV : int, B : ISrcBuf, let NR : int> : ISear
     }
 }
 
+// ---- trymany: SADs of a group of candidates in one wave ------------------------------------------------------------
+// eval_pk for G candidates: the reference words of all G candidates are loaded before any of them is summed (one memory
+// latency per group instead of per candidate). Same layout and the same integers as eval_pk.
+[ForceInline]
+void eval_pk_multi<let PB : int, let BX : int, let BSY : int, let CW : int, let CHH : int, B : ISrcBuf, let NR : int,
+    let G : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR> rw64, int sbase, int x0, int y0, int x1, int y1, int cx[G],
+    int cy[G], int lane, out int sl[G], out int sc[G])
+{
+    const int RP = 32 / (BX / 4), NRW = BSY / RP;
+    const int CRP = CW > 0 ? 16 / (CW / 4) : 1, NCW = CW > 0 ? CHH / CRP : 0;
+    const int SPW = 4 / PB;
+    const int cg = lane % (BX / 4), rg = lane / (BX / 4);
+    const int pl = CW > 0 ? (lane < 16 ? 1 : 2) : 1;
+    const int ccg = CW > 0 ? (lane & 15) % (CW / 4) : 0, crg = CW > 0 ? (lane & 15) / (CW / 4) : 0;
+    const int ql = sbase + (rg * BX + 4 * cg) / SPW;
+    const int qc = sbase + (BX * BSY + (pl - 1) * CW * CHH + crg * CW + 4 * ccg) / SPW;
+    const int sw = (RP * a.ew0) >> 2, swc = (CRP * a.ew1) >> 2;
+    // PB 1: words wl / wc (2 per row); PB 2: word pairs ul / uc (2 per row)
+    uint wl[G][16], wc[G][16];
+    uint2 ul[G][16], uc[G][16];
+    int sh[G], shc[G];
+    [ForceUnroll]
+    for (int k = 0; k < G; k++)
+    {
+        const int xp = x0 * a.pel + cx[k], yp = y0 * a.pel + cy[k];
+        const int sub = (xp & (a.pel - 1)) | ((yp & (a.pel - 1)) << a.log_pel);
+        const int rx = xp >> a.log_pel, ry = yp >> a.log_pel;
+        const int off = (ry + rg) * a.ew0 + rx + 4 * cg;
+        const int b = off >> 2;
+        sh[k] = off & 3;
+        int bc = 0, subc = 0;
+        shc[k] = 0;
+        if (CW > 0)
+        {
+            const int xpc = x1 * a.pel + mv_to_chroma(cx[k], a.log_x_uv), ypc = y1 * a.pel + mv_to_chroma(cy[k], a.log_y_uv);
+            subc = (xpc & (a.pel - 1)) | ((ypc & (a.pel - 1)) << a.log_pel);
+            const int rxc = xpc >> a.log_pel, ryc = ypc >> a.log_pel;
+            const int offc = (ryc + crg) * a.ew1 + rxc + 4 * ccg;
+            bc = offc >> 2;
+            shc[k] = offc & 3;
+        }
+        if (PB == 1)
+        {
+            const StructuredBuffer<uint> R = rw32.p[sub];
+            [ForceUnroll]
+            for (int i = 0; i < 8; i++)
+                if (i < NRW)
+                {
+                    wl[k][2 * i] = R[b + i * sw];
+                    wl[k][2 * i + 1] = R[b + i * sw + 1];
+                }
+            if (CW > 0)
+            {
+                const StructuredBuffer<uint> RC = rw32.p[16 * pl + subc];
+                [ForceUnroll]
+                for (int i = 0; i < 8; i++)
+                    if (i < NCW)
+                    {
+                        wc[k][2 * i] = RC[bc + i * swc];
+                        wc[k][2 * i + 1] = RC[bc + i * swc + 1];
+                    }
+            }
+        }
+        else
+        {
+            const StructuredBuffer<uint2> R = rw64.p[sub];
+            [ForceUnroll]
+            for (int i = 0; i < 8; i++)
+                if (i < NRW)
+                {
+                    ul[k][2 * i] = R[b + i * sw];
+                    ul[k][2 * i + 1] = R[b + i * sw + 1];
+                }
+            if (CW > 0)
+            {
+                const StructuredBuffer<uint2> RC = rw64.p[16 * pl + subc];
+                [ForceUnroll]
+                for (int i = 0; i < 8; i++)
+                    if (i < NCW)
+                    {
+                        uc[k][2 * i] = RC[bc + i * swc];
+                        uc[k][2 * i + 1] = RC[bc + i * swc + 1];
+                    }
+            }
+        }
+    }
+    [ForceUnroll]
+    for (int k = 0; k < G; k++)
+    {
+        uint sum_l = 0, sum_c = 0;
+        if (PB == 1)
+        {
+            const uint s8 = uint(8 * sh[k]), s8c = uint(8 * shc[k]);
+            [ForceUnroll]
+            for (int i = 0; i < 8; i++)
+                if (i < NRW)
+                    sum_l = sad_u8x4(funnel_r(wl[k][2 * i], wl[k][2 * i + 1], s8), B.ld(ql + i * (RP * BX / 4))) + sum_l;
+            [ForceUnroll]
+            for (int i = 0; i < 8; i++)
+                if (i < NCW)
+                    sum_c = sad_u8x4(funnel_r(wc[k][2 * i], wc[k][2 * i + 1], s8c), B.ld(qc + i * (CRP * CW / 4))) + sum_c;
+        }
+        else
+        {
+            const int shb = 2 * sh[k], shbc = 2 * shc[k];
+            [ForceUnroll]
+            for (int i = 0; i < 8; i++)
+                if (i < NRW)
+                {
+                    const int q = ql + i * (RP * BX / 2);
+                    sum_l = pk_row4(ul[k][2 * i], ul[k][2 * i + 1], shb, B.ld(q), B.ld(q + 1), sum_l);
+                }
+            [ForceUnroll]
+            for (int i = 0; i < 8; i++)
+                if (i < NCW)
+                {
+                    const int q = qc + i * (CRP * CW / 2);
+                    sum_c = pk_row4(uc[k][2 * i], uc[k][2 * i + 1], shbc, B.ld(q), B.ld(q + 1), sum_c);
+                }
+        }
+        sl[k] = wave_add_r(int(sum_l));
+        sc[k] = CW > 0 ? scale_chroma(wave_add_r(int(sum_c)), a.chroma_scale) : 0;
+    }
+}
+
 // ---- trymany (PseudoEPZSearch with tryMany): the 7 Refines around zero, global, the predictor and predictors[0..3],
 // one wave each (waves 0 .. 6), then the lowest saved cost. TmChecker is the checker of one wave: every lane holds the
 // same scalar state and every SAD (wave sums), no group-shared memory and no group barrier inside a Refine.
@@ -1063,13 +1188,33 @@ struct TmChecker<let PB : int, let EV : int, B : ISrcBuf, let NR : int> : ISearc
     [mutating] void set_best(int x, int y) { bx = x; by = y; }
     [mutating] bool ok(int cx, int cy) { return cx >= dx_min && cy >= dy_min && cx < dx_max && cy < dy_max; }
 
-    // the SADs of 4 candidates (luma in sl, chroma in sc), out of line: one copy of the SAD code for all batches, the
-    // loads of the 4 candidates in flight together
-    [noinline] [mutating] void eval4(int cx[4], int cy[4], out int sl[4], out int sc[4])
+    // candidates per group: the packed geometries as many as fit about 64 registers of reference words per lane (at
+    // most 8), the others 4
+    static const int TG = PB == 1 ? (EV == 2 || EV == 3 || EV == 6 ? 8 : EV == 7 || EV == 8 ? 2 : 4)
+                                  : (EV == 6 ? 8 : EV == 5 ? 2 : EV == 7 || EV == 8 ? 1 : 4);
+
+    // the SADs of a group of TG candidates (luma in sl, chroma in sc); the packed geometries load the reference words
+    // of the whole group before the sums. Inlined: out of line, the candidate arrays went through local memory.
+    [ForceInline] [mutating] void eval_group<let G : int>(int cx[G], int cy[G], out int sl[G], out int sc[G])
     {
-        [ForceUnroll]
-        for (int k = 0; k < 4; k++)
-            sl[k] = eval_ev<EV, PB, B>(s_lv, rw32, rw64, 0, sbase, x0, y0, x1, y1, cx[k], cy[k], lane, sc[k]);
+        if (EV == 2)
+            eval_pk_multi<PB, 16, 16, 8, 8, B, NR, G>(s_lv, rw32, rw64, sbase, x0, y0, x1, y1, cx, cy, lane, sl, sc);
+        else if (EV == 3)
+            eval_pk_multi<PB, 16, 16, 8, 16, B, NR, G>(s_lv, rw32, rw64, sbase, x0, y0, x1, y1, cx, cy, lane, sl, sc);
+        else if (EV == 5)
+            eval_pk_multi<PB, 32, 32, 0, 0, B, NR, G>(s_lv, rw32, rw64, sbase, x0, y0, x1, y1, cx, cy, lane, sl, sc);
+        else if (EV == 6)
+            eval_pk_multi<PB, 16, 16, 0, 0, B, NR, G>(s_lv, rw32, rw64, sbase, x0, y0, x1, y1, cx, cy, lane, sl, sc);
+        else if (EV == 7)
+            eval_pk_multi<PB, 32, 32, 16, 32, B, NR, G>(s_lv, rw32, rw64, sbase, x0, y0, x1, y1, cx, cy, lane, sl, sc);
+        else if (EV == 8)
+            eval_pk_multi<PB, 32, 32, 16, 16, B, NR, G>(s_lv, rw32, rw64, sbase, x0, y0, x1, y1, cx, cy, lane, sl, sc);
+        else
+        {
+            [ForceUnroll]
+            for (int k = 0; k < G; k++)
+                sl[k] = eval_ev<EV, PB, B>(s_lv, rw32, rw64, 0, sbase, x0, y0, x1, y1, cx[k], cy[k], lane, sc[k]);
+        }
     }
 
     // the motion part of the CheckMV cost of candidate (cx, cy)
@@ -1080,56 +1225,71 @@ struct TmChecker<let PB : int, let EV : int, B : ISrcBuf, let NR : int> : ISearc
         return int(uint(nlambda) * uint(dist)) >> (16 - s_lv.bits);
     }
 
-    // the batch in groups of 4: the SADs of a group's candidates that can still be taken (in range, motion cost below
-    // the minimum at the start of the group: the minimum only falls), then the CPU's CheckMV cost chain over the group
-    // in order (every partial cost is >= 0, so "every partial sum below the minimum" accepts exactly what the CPU's
-    // early exits accept). A skipped candidate's slot evaluates the current best vector (in range; never folded).
-    [mutating] void run_batch<let N : int>(int mode, int n, inout int xs[N], inout int ys[N], inout int vals[N],
+    // the CheckMV cost chain of candidate (cx, cy) with its SADs against the running minimum, in the CPU's order (every
+    // partial cost is >= 0, so "every partial sum below the minimum" accepts exactly what the CPU's early exits accept)
+    [ForceInline] [mutating] void fold_one(int mode, int cx, int cy, int sl, int sc, int dv, inout int dir)
+    {
+        const int c1 = motion_cost(cx, cy);
+        const int c2 = c1 + sl + mul_shr8(s_lv.pnew, sl);
+        const int cost = c2 + sc + mul_shr8(s_lv.pnew, sc);
+        if (c1 < min_cost && c2 < min_cost && cost < min_cost)
+        {
+            if (mode != M_CHECKDIR)
+            {
+                bx = cx;
+                by = cy;
+            }
+            min_cost = cost;
+            best_sad = sl + sc;
+            if (mode != M_CHECK)
+                dir = dv;
+        }
+    }
+
+    // The batch in chunks of 32: lane j checks candidate b0 + j (in range, motion cost below the minimum at the start of
+    // the chunk: the minimum only falls, so a candidate failing this is never taken); the candidates that can still be
+    // taken are evaluated in order, TG at a time (a short group repeats its first candidate, never folded twice), the
+    // last one or two alone, then folded with the cost chain. Out of line: one copy per batch size, lists by reference.
+    [noinline] [mutating] void run_batch<let N : int>(int mode, int n, inout int xs[N], inout int ys[N], inout int vals[N],
         inout int dir)
     {
-        for (int c0 = 0; c0 < n; c0 += 4)
+        for (int b0 = 0; b0 < n; b0 += 32)
         {
-            int cx[4], cy[4];
-            bool v[4];
-            bool any = false;
-            [ForceUnroll]
-            for (int k = 0; k < 4; k++)
+            const int j = min(min(b0 + lane, n - 1), N - 1);
+            const int lx = xs[j], ly = ys[j], lv = vals[j];
+            uint live = wave_ballot(b0 + lane < n && ok(lx, ly) && motion_cost(lx, ly) < min_cost);
+            while (live != 0)
             {
-                const int c = min(c0 + k, N - 1);
-                cx[k] = xs[c];
-                cy[k] = ys[c];
-                v[k] = c0 + k < n && ok(cx[k], cy[k]) && motion_cost(cx[k], cy[k]) < min_cost;
-                any = any || v[k];
-                if (!v[k])
+                const int left = int(countbits(live));
+                if (left >= (TG > 4 ? 3 : 2))
                 {
-                    cx[k] = bx;
-                    cy[k] = by;
-                }
-            }
-            if (!any)
-                continue;
-            int sl[4], sc[4];
-            eval4(cx, cy, sl, sc);
-            [ForceUnroll]
-            for (int k = 0; k < 4; k++)
-            {
-                if (v[k])
-                {
-                    const int c1 = motion_cost(cx[k], cy[k]);
-                    const int c2 = c1 + sl[k] + mul_shr8(s_lv.pnew, sl[k]);
-                    const int cost = c2 + sc[k] + mul_shr8(s_lv.pnew, sc[k]);
-                    if (c1 < min_cost && c2 < min_cost && cost < min_cost)
+                    int cx[TG], cy[TG], dv[TG], ci[TG];
+                    const int first = int(firstbitlow(live));
+                    [ForceUnroll]
+                    for (int k = 0; k < TG; k++)
                     {
-                        if (mode != M_CHECKDIR)
-                        {
-                            bx = cx[k];
-                            by = cy[k];
-                        }
-                        min_cost = cost;
-                        best_sad = sl[k] + sc[k];
-                        if (mode != M_CHECK)
-                            dir = vals[min(c0 + k, N - 1)];
+                        const int c = live != 0 ? int(firstbitlow(live)) : first;
+                        live = live != 0 ? live & (live - 1u) : 0u;
+                        ci[k] = k < left ? 1 : 0;
+                        cx[k] = wave_read(lx, c);
+                        cy[k] = wave_read(ly, c);
+                        dv[k] = wave_read(lv, c);
                     }
+                    int sl[TG], sc[TG];
+                    eval_group<TG>(cx, cy, sl, sc);
+                    [ForceUnroll]
+                    for (int k = 0; k < TG; k++)
+                        if (ci[k] != 0)
+                            fold_one(mode, cx[k], cy[k], sl[k], sc[k], dv[k], dir);
+                }
+                else
+                {
+                    const int c = int(firstbitlow(live));
+                    live &= live - 1u;
+                    const int cx = wave_read(lx, c), cy = wave_read(ly, c);
+                    int sc;
+                    const int sl = eval_ev<EV, PB, B>(s_lv, rw32, rw64, 0, sbase, x0, y0, x1, y1, cx, cy, lane, sc);
+                    fold_one(mode, cx, cy, sl, sc, wave_read(lv, c), dir);
                 }
             }
         }
@@ -1149,12 +1309,10 @@ int pick7(int v[7], int u)
     return r;
 }
 
-// offset of candidate c (0 .. 4 r (r + 1) - 1) of ExpandingSearch(1 .. r) from its centre
+// offset of candidate c (0 .. 47, radius <= 3) of ExpandingSearch(1 .. r) from its centre (rings of 8, 16, 24)
 void ring_offset(int c, out int dx, out int dy)
 {
-    int ri = 1;
-    while (c >= 4 * ri * (ri + 1))
-        ri++;
+    const int ri = 1 + (c >= 8 ? 1 : 0) + (c >= 24 ? 1 : 0);
     expanding_point(ri, c - 4 * ri * (ri - 1), dx, dy);
 }
 
@@ -1223,7 +1381,7 @@ void tm_search<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(TmChecker<
     {
         // Exhaustive Refine (the default coarse type): its candidates depend only on the start vector, and the start
         // vectors often coincide (zero / global, predictor / median / neighbours). The SADs of each distinct start
-        // vector's rings are made once, 4 candidates per wave and round over all waves, into s_tsl / s_tsc; then each
+        // vector's rings are made once, a group of candidates per wave and round over all waves, into s_tsl / s_tsc; then each
         // Refine folds its own CheckMV sequence (from its start cost) over its vector's entries in the CPU order.
         const int r = s_lv.radius, n = 4 * r * (r + 1);
         int ux[7], uy[7], uid[7];
@@ -1261,11 +1419,13 @@ void tm_search<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(TmChecker<
             }
         }
         const int total = nu * n;
-        for (int t0 = warp * 4; t0 < total; t0 += 32)
+        // (groups of at most 4 here: the table holds few candidates, spread over the 8 waves)
+        static const int TG = TmChecker<PB, EV, B, NR>.TG < 4 ? TmChecker<PB, EV, B, NR>.TG : 4;
+        for (int t0 = warp * TG; t0 < total; t0 += 8 * TG)
         {
-            int cx[4], cy[4];
+            int cx[TG], cy[TG];
             [ForceUnroll]
-            for (int k = 0; k < 4; k++)
+            for (int k = 0; k < TG; k++)
             {
                 const int t = min(t0 + k, total - 1), u = t / n, c = t - u * n;
                 const int cxu = pick7(ux, u), cyu = pick7(uy, u);
@@ -1279,12 +1439,12 @@ void tm_search<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(TmChecker<
                     cy[k] = cyu;
                 }
             }
-            int sl[4], sc[4];
-            ck.eval4(cx, cy, sl, sc);
+            int sl[TG], sc[TG];
+            ck.eval_group<TG>(cx, cy, sl, sc);
             if (ck.lane == 0)
             {
                 [ForceUnroll]
-                for (int k = 0; k < 4; k++)
+                for (int k = 0; k < TG; k++)
                     if (t0 + k < total)
                     {
                         s_tsl[t0 + k] = sl[k];
@@ -1297,7 +1457,50 @@ void tm_search<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(TmChecker<
         {
             const int u = pick7(uid, warp), mvx = pick7(ux, u), mvy = pick7(uy, u);
             int cbx = pick7(st_x, warp), cby = pick7(st_y, warp), csad = pick7(st_s, warp), cmin = pick7(st_c, warp);
-            for (int c = 0; c < n; c++)
+            // lane-parallel: the CPU's CheckMV sequence ends at the earliest candidate with the lowest cost below the
+            // start cost when every cost chain is monotone (no overflow); else the sequential fold below
+            int best = INT_MAX, bidx = 1 << 20;
+            bool mono = true;
+            [ForceUnroll]
+            for (int h = 0; h < 2; h++)
+            {
+                const int c = ck.lane + 32 * h;
+                if (c < n)
+                {
+                    int dx, dy;
+                    ring_offset(c, dx, dy);
+                    const int cx = mvx + dx, cy = mvy + dy;
+                    if (ck.ok(cx, cy))
+                    {
+                        const int sl = s_tsl[u * n + c], sc = s_tsc[u * n + c];
+                        const int c1 = ck.motion_cost(cx, cy);
+                        const int c2 = c1 + sl + mul_shr8(s_lv.pnew, sl);
+                        const int cost = c2 + sc + mul_shr8(s_lv.pnew, sc);
+                        mono = mono && c1 >= 0 && c2 >= c1 && cost >= c2;
+                        if (cost < cmin && cost < best)
+                        {
+                            best = cost;
+                            bidx = c;
+                        }
+                    }
+                }
+            }
+            const bool par = wave_all(mono);
+            if (par)
+            {
+                const int m = wave_min_ri(best);
+                const int c = wave_min_ri(best == m ? bidx : 1 << 20);
+                if (m < cmin)
+                {
+                    int dx, dy;
+                    ring_offset(c, dx, dy);
+                    cbx = mvx + dx;
+                    cby = mvy + dy;
+                    cmin = m;
+                    csad = s_tsl[u * n + c] + s_tsc[u * n + c];
+                }
+            }
+            for (int c = 0; !par && c < n; c++)
             {
                 int dx, dy;
                 ring_offset(c, dx, dy);
