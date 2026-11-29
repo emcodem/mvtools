@@ -276,7 +276,8 @@ class CudaConvolution : public GenericVideoFilter {
     env->propDeleteKey(props, "_DurationDen");
   }
 
-#ifdef CUDACONVOLUTION_HAVE_CUDA
+#if defined(CUDACONVOLUTION_HAVE_CUDA) && !defined(CUDACONVOLUTION_ENGINE_VULKAN)  // (the Vulkan engine: no zero-copy
+  // with the CUDA library's device frames, which live in another device context)
   struct RunCtx {
     cudaconvolution::CudaEngine* engine;
     cudaconvolution::CudaEngine::DeviceJob* job;
@@ -318,7 +319,7 @@ class CudaConvolution : public GenericVideoFilter {
   // which also makes evicted inputs again and reports unreadable ones).
   bool zero_copy(int n, const PVideoFrame& a, const PVideoFrame& b, IScriptEnvironment* env, cudaconvolution::token::Header* token,
                  PVideoFrame& dst) {
-#ifdef CUDACONVOLUTION_HAVE_CUDA
+#if defined(CUDACONVOLUTION_HAVE_CUDA) && !defined(CUDACONVOLUTION_ENGINE_VULKAN)
     namespace tk = cudaconvolution::token;
     if (!gpu_ || format_.layout == cudaconvolution::Layout::RGB) return false;
     const VideoInfo& cvi = child->GetVideoInfo();
