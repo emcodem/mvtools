@@ -16,11 +16,7 @@ namespace mvc_slang_search
     return on;
   }
 
-  bool on_trymany()
-  {
-    static const bool on = mvg::slang_on("trymany");
-    return on;
-  }
+  bool trymany_available() { return true; }
 
   bool exh_available() { return true; }
 
@@ -188,7 +184,7 @@ namespace mvc_slang_search
 namespace mvc_slang_search
 {
   bool on_search() { return false; }
-  bool on_trymany() { return false; }
+  bool trymany_available() { return false; }
   bool exh_available() { return false; }
   void search_fix16(int, bool, cudaStream_t, const FixArgs &, const void *, const void *const[16], int *, int *, int *) {}
   void glob_interp(cudaStream_t, const FixArgs &, int *, int *, int *) {}
