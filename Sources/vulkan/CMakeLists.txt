@@ -14,7 +14,8 @@
 cmake_minimum_required(VERSION 3.20)
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
-find_program(SLANGC_EXECUTABLE slangc HINTS "$ENV{SLANG_DIR}/bin" "C:/dev/tools/slang/v2026.23/bin" REQUIRED)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlang.cmake") # slangc: SLANG_DIR, the PATH or the pinned release
+mvtools_find_slangc()
 
 set(MVTOOLS_VULKAN_ROOT "" CACHE PATH "folder with Vulkan-Headers/ and volk/ (empty: fetched from GitHub)")
 if(NOT MVTOOLS_VULKAN_ROOT AND EXISTS "C:/dev/tools/vulkan/volk/volk.h")
