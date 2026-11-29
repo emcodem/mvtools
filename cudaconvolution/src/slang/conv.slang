@@ -76,6 +76,62 @@ void h_pass<T : ICcPix>(int tid, int x, int r, StructuredBuffer<T> src, int src_
     int kw, Params p)
 {
     load_taps(tid, tw, kw);
+    h_out<T>(x, r, src, src_off, sw, sh, inter, dw, factor, ti, tw, krec, kw, p);
+}
+
+// two intermediate samples per thread (columns 2 xp, 2 xp + 1; block 128 = 256 columns), for targets other than CUDA:
+// the two main-kernel sums run over one pass of the n + factor source samples they cover (each sample loaded and
+// converted once for both: the second sum's tap t - factor), each sum in tap order as h_pass. Edge columns and the
+// last odd column take h_pass's per-column path
+void h2_pass<T : ICcPix>(int tid, int xp, int r, StructuredBuffer<T> src, int src_off, int sw, int sh,
+    RWStructuredBuffer<float> inter, int dw, int factor, StructuredBuffer<int> ti, StructuredBuffer<float> tw, int krec,
+    int kw, Params p)
+{
+    load_taps(tid, tw, kw);
+    const int x0 = 2 * xp, x1 = x0 + 1;
+    if (x0 >= dw || r >= sh)
+        return;
+    const int nl = ti[krec + 2], nr = ti[krec + 3];
+    if (x1 >= dw || x0 < nl || dw - 1 - x1 < nr)
+    {
+        h_out<T>(x0, r, src, src_off, sw, sh, inter, dw, factor, ti, tw, krec, kw, p);
+        h_out<T>(x1, r, src, src_off, sw, sh, inter, dw, factor, ti, tw, krec, kw, p);
+        return;
+    }
+    const int row = src_off + r * sw;
+    const int base = x0 * factor + ti[krec], n = ti[krec + 1], m = n + factor;
+    float a0 = 0.0f, a1 = 0.0f;
+    if (base >= 0 && base + m <= sw)
+    {
+        for (int t = 0; t < m; ++t)
+        {
+            const float v = T.load(src[row + base + t]) - p.offset_f;
+            if (t < n)
+                a0 = fma_rn(cc_taps[t], v, a0);
+            if (t >= factor)
+                a1 = fma_rn(cc_taps[t - factor], v, a1);
+        }
+    }
+    else
+    {
+        for (int t = 0; t < m; ++t)
+        {
+            const float v = T.load(src[row + border_index(base + t, sw, p.mirror)]) - p.offset_f;
+            if (t < n)
+                a0 = fma_rn(cc_taps[t], v, a0);
+            if (t >= factor)
+                a1 = fma_rn(cc_taps[t - factor], v, a1);
+        }
+    }
+    inter[r * dw + x0] = min(max(a0, p.ilo), p.ihi);
+    inter[r * dw + x1] = min(max(a1, p.ilo), p.ihi);
+}
+
+// one intermediate sample (h_pass without the tap copy)
+void h_out<T : ICcPix>(int x, int r, StructuredBuffer<T> src, int src_off, int sw, int sh,
+    RWStructuredBuffer<float> inter, int dw, int factor, StructuredBuffer<int> ti, StructuredBuffer<float> tw, int krec,
+    int kw, Params p)
+{
     if (x >= dw || r >= sh)
         return;
     const int row = src_off + r * sw;
@@ -210,6 +266,15 @@ void k_cc_h_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
     uniform int kw, uniform Params p) \
 { \
     h_pass<T>(int(tid.x), int(gid.x) * 128 + int(tid.x), int(gid.y), src, src_off, sw, sh, inter, dw, factor, ti, tw, krec, kw, p); \
+} \
+[shader("compute")] [numthreads(128, 1, 1)] \
+void k_cc_h2_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> src, \
+    uniform int src_off, uniform int sw, uniform int sh, uniform RWStructuredBuffer<float> inter, uniform int dw, \
+    uniform int factor, uniform StructuredBuffer<int> ti, uniform StructuredBuffer<float> tw, uniform int krec, \
+    uniform int kw, uniform Params p) \
+{ \
+    h2_pass<T>(int(tid.x), int(gid.x) * 128 + int(tid.x), int(gid.y), src, src_off, sw, sh, inter, dw, factor, ti, tw, krec, kw, \
+        p); \
 } \
 [shader("compute")] [numthreads(128, 1, 1)] \
 void k_cc_v_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inter, \
