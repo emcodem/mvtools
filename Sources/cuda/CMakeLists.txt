@@ -106,6 +106,12 @@ separate_arguments(_mvcuda_extra NATIVE_COMMAND "${MVTOOLS_CUDA_FLAGS}")
 target_compile_options(mvtools_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --threads=0 ${_mvcuda_extra}>)
 # CUDA 12 warns about every target below 7.5 (deprecated, still supported)
 target_compile_options(mvtools_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Wno-deprecated-gpu-targets>)
+# Fatbinary compression of the machine code and PTX (nvcc --compress-mode, CUDA 12.8+): "size" makes the full
+# architecture set's DLL about a third of the default ("speed") size; the images are decompressed once when the driver
+# loads the module, which costs little next to the module load itself
+set(MVTOOLS_CUDA_COMPRESS "size" CACHE STRING "fatbinary compression of mvtools_cuda: size, balance, speed, default, none")
+set_property(CACHE MVTOOLS_CUDA_COMPRESS PROPERTY STRINGS size balance speed default none)
+target_compile_options(mvtools_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--compress-mode=${MVTOOLS_CUDA_COMPRESS}>)
 
 if(WIN32)
   # same output name and runtime as the former build.bat: mvtools_cuda.dll, static CRT, /O2 host code
