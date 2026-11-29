@@ -1,12 +1,11 @@
 // The C API of mvtools_gpu (Vulkan) that is not compiled from the shared host sources of Sources/cuda: the library
-// information and every entry whose kernels have no Vulkan version yet.
+// information, the self-test and the NVIDIA hardware-engine entries (not available here).
 //
 // What runs on Vulkan: SplatFps (mvcuda_splat_*, compiled from mvcuda_splat*.cu / .cuh) and the device frames behind
-// tokens (mvcuda_frame_*, mvcuda_token_*, mvcuda_producer_*: mvcuda_frames.cu). mvcuda_device_count() is the gate the
-// plugins use for everything else (MAnalyse / MCompensate / MDegrain / MFlow*, the cudafilters filters, NVENC ME,
-// CudaConvolution): it reports 0 devices here, so those plugins take their CPU fallback or report that the GPU is not
-// available, exactly as on a machine without a usable device. The entries themselves are present (the plugins check
-// that every symbol exists) and return "no device" (-1), a null handle or nothing.
+// tokens (mvcuda_frame_*, mvcuda_token_*, mvcuda_producer_*: mvcuda_frames.cu). mvcuda_features() tells the plugins
+// which filters have Vulkan kernels; for the others they take their CPU fallback or report that the GPU library has no
+// GPU version of the filter. The entries themselves are present (the plugins check that every symbol exists) and
+// return "no device" (-1), a null handle or nothing.
 #include "mvcuda.h"
 #include "mvcuda_internal.h"
 #include "mvg.h"
@@ -23,8 +22,27 @@ namespace mvg
 
 extern "C" int mvcuda_api_version() { return MVCUDA_API_VERSION; }
 
-// 0: the features gated by the device count are not in this library (see above); SplatFps does not use the count
-extern "C" int mvcuda_device_count() { return 0; }
+// the Vulkan device (1) or none; which filters can use it: mvcuda_features
+extern "C" int mvcuda_device_count()
+{
+  bool ok = false;
+  mvg::vk_device_name(ok);
+  return ok ? 1 : 0;
+}
+
+// the features with Vulkan kernels (the plugins take the CPU path or report an error for the others); for tests,
+// MVCUDA_FEATURES (a number, e.g. 0x7fff, or "all") replaces the set
+extern "C" unsigned mvcuda_features(void)
+{
+  if (const char *e = std::getenv("MVCUDA_FEATURES"))
+    return std::strcmp(e, "all") == 0 ? ~0u : (unsigned)std::strtoul(e, nullptr, 0);
+  // checked against the CPU filters (identical output, QTGMC SD Fast / HD Slow with the search clip, NNEDI3 and the
+  // output side on the GPU, on an RTX 5090 and an Intel iGPU); the motion search (MAnalyse / MRecalculate) and MFlowFps
+  // follow
+  return MVCUDA_FEAT_FRAMES | MVCUDA_FEAT_SPLAT | MVCUDA_FEAT_SUPER | MVCUDA_FEAT_COMPENSATE | MVCUDA_FEAT_DEGRAIN |
+    MVCUDA_FEAT_RESAMPLE | MVCUDA_FEAT_TEMPORAL | MVCUDA_FEAT_MERGE | MVCUDA_FEAT_KOBS | MVCUDA_FEAT_REMOVEGRAIN |
+    MVCUDA_FEAT_MT | MVCUDA_FEAT_NNEDI3 | MVCUDA_FEAT_QTGMC;
+}
 
 // device 0: the Vulkan device in use (compute capability 0.0: not a CUDA device); -1 without one
 extern "C" int mvcuda_device_info(int device, char *name, int name_len, int *cc_major, int *cc_minor,
@@ -107,24 +125,7 @@ extern "C" int mvcuda_selftest()
   return rc;
 }
 
-extern "C" int mvcuda_super_plane_dims(const MvCudaSuperParams *p, int level, int plane, MvCudaPlaneDims *d)
-{
-  if (!p || !d || level < 0 || level >= p->levels || plane < 0 || plane > 2)
-    return -4;
-  mvc::plane_dims(*p, level, plane, *d);
-  return 0;
-}
-
-// ---- not available on Vulkan yet: "no device" ------------------------------------------------------------------------
-extern "C" int mvcuda_super_host(const MvCudaSuperParams *, const void *const[3], const int[3], void *const[]) { return -1; }
-extern "C" int mvcuda_recalc_host(const MvCudaSuperParams *, const MvCudaRecalcParams *, const void *const[3],
-  const int[3], const void *const[3], const int[3], const int *, int *) { return -1; }
-extern "C" int mvcuda_recalc_token(const MvCudaSuperParams *, const MvCudaRecalcParams *, unsigned long long,
-  unsigned long long, const int *, int *) { return -1; }
-extern "C" int mvcuda_analyse_host(const MvCudaSuperParams *, const MvCudaAnalyseParams *, const void *const[3],
-  const int[3], const void *const[3], const int[3], int *, int) { return -1; }
-extern "C" int mvcuda_analyse_token(const MvCudaSuperParams *, const MvCudaAnalyseParams *, unsigned long long,
-  unsigned long long, int *, int) { return -1; }
+// ---- the NVIDIA hardware engines (optical flow, encoder motion estimation) stay with mvtools_cuda ---------------------
 extern "C" int mvcuda_nvof_token(const MvCudaSuperParams *, const MvCudaNvofParams *, unsigned long long,
   unsigned long long, int *, int) { return -1; }
 extern "C" int mvcuda_nvof_available(void) { return 0; }
@@ -137,46 +138,3 @@ extern "C" int mvcuda_nvenc_available(int, char *why, int why_len)
     std::snprintf(why, (size_t)why_len, "NVENC needs the CUDA library (mvtools_cuda); this is the Vulkan library");
   return 0;
 }
-extern "C" int mvcuda_flow_host(const MvCudaSuperParams *, const MvCudaFlowParams *, const void *const[3], const int[3],
-  const void *const[3], const int[3], const int *, const int *, const int *, const int *, void *const[3], const int[3],
-  void *const[MVCUDA_FLOW_DEBUG_SLOTS]) { return -1; }
-extern "C" int mvcuda_flow_token(const MvCudaSuperParams *, const MvCudaFlowParams *, unsigned long long,
-  unsigned long long, const int *, const int *, const int *, const int *, unsigned long long, int,
-  MvCudaTokenHeader *) { return -1; }
-extern "C" int mvcuda_flow_token_host(const MvCudaSuperParams *, const MvCudaFlowParams *, unsigned long long,
-  unsigned long long, const int *, const int *, const int *, const int *, void *const[3], const int[3]) { return -1; }
-extern "C" unsigned long long mvcuda_resample_program_create(int, int, const int *, const short *) { return 0; }
-extern "C" void mvcuda_resample_program_free(unsigned long long) {}
-extern "C" int mvcuda_resample_v(const unsigned long long[3], unsigned long long, const int[3], const int[3],
-  const MvCudaFrameFormat *, unsigned long long, int, MvCudaTokenHeader *) { return -1; }
-extern "C" int mvcuda_resample_2d(const unsigned long long[3], const unsigned long long[3], int, unsigned long long,
-  const MvCudaFrameFormat *, unsigned long long, int, MvCudaTokenHeader *) { return -1; }
-extern "C" int mvcuda_temporal_soften(const unsigned long long *, int, int, int, int, unsigned long long, int,
-  MvCudaTokenHeader *) { return -1; }
-extern "C" int mvcuda_temporal_binomial(const unsigned long long[5], int, int, int, int, int, int, int, int, int, int,
-  unsigned long long, int, MvCudaTokenHeader *) { return -1; }
-extern "C" int mvcuda_merge(unsigned long long, unsigned long long, const int[3], int, int, const int[3],
-  unsigned long long, int, MvCudaTokenHeader *) { return -1; }
-extern "C" unsigned long long mvcuda_lut2_create(const unsigned char *) { return 0; }
-extern "C" unsigned long long mvcuda_lut2_create_bits(const void *, const void *, int) { return 0; }
-extern "C" void mvcuda_lut2_free(unsigned long long) {}
-extern "C" int mvcuda_kobs(unsigned long long, unsigned long long, int, int, unsigned long long, unsigned long long,
-  unsigned long long, int, MvCudaTokenHeader *) { return -1; }
-extern "C" int mvcuda_removegrain(unsigned long long, const int[3], unsigned long long, int, MvCudaTokenHeader *)
-{
-  return -1;
-}
-extern "C" int mvcuda_mt(const int[3], unsigned long long, unsigned long long, unsigned long long, unsigned long long,
-  int, int, unsigned long long, int, MvCudaTokenHeader *) { return -1; }
-extern "C" int mvcuda_qtgmc_sharp(const MvCudaQtgmcSharp *, unsigned long long, unsigned long long, unsigned long long,
-  const unsigned long long *, unsigned long long, int, MvCudaTokenHeader *) { return -1; }
-extern "C" int mvcuda_qtgmc_backblend(unsigned long long, unsigned long long, unsigned long long, unsigned long long, int,
-  const unsigned long long *, int, int, unsigned long long, int, MvCudaTokenHeader *) { return -1; }
-extern "C" void *mvcuda_nnedi3_create(const MvCudaNnediParams *) { return nullptr; }
-extern "C" void mvcuda_nnedi3_free(void *) {}
-extern "C" int mvcuda_nnedi3(void *, unsigned long long, int, int, const int[3], const int[3], unsigned long long, int,
-  MvCudaTokenHeader *) { return -1; }
-extern "C" int mvcuda_compensate(const MvCudaBlockGeom *, unsigned long long, unsigned long long, unsigned long long,
-  const int *, unsigned long long, int, MvCudaTokenHeader *) { return -1; }
-extern "C" int mvcuda_degrain(const MvCudaBlockGeom *, int, unsigned long long, const unsigned long long *,
-  const unsigned long long *, const int *, int, unsigned long long, int, MvCudaTokenHeader *) { return -1; }

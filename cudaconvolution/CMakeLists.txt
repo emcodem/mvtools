@@ -173,6 +173,35 @@ if(CUDACONVOLUTION_HAVE_CUDA)
   set_target_properties(CudaConvolution PROPERTIES CUDA_RUNTIME_LIBRARY Static)
 endif()
 
+# --- Vulkan engine (mvtools builds with MVTOOLS_VULKAN) ----------------------------------------------------------------
+# CudaConvolution_vk.dll: the same plugin with the GPU engine on Vulkan (any GPU with the backend's features): the
+# engine's host code (engine_cuda.cu, engine_slang.cu) as host-only copies against the Vulkan backend of mvg
+# (Sources/vulkan), the Slang kernels as SPIR-V, the device check in src/vulkan/vk_status.cpp. Load one of the two
+# DLLs (they register the same functions). No zero-copy with the CUDA library's device frames.
+if(MVG_VK_DIR AND TARGET mvtools_gpu)
+  set(_cc_vk_host ${_cc_gen}/vk_host)
+  file(MAKE_DIRECTORY ${_cc_vk_host})
+  set(_cc_vk_srcs)
+  foreach(_f engine_cuda engine_slang)
+    add_custom_command(OUTPUT ${_cc_vk_host}/${_f}.cpp
+      COMMAND "${MVG_VK_PYTHON}" "${MVG_VK_DIR}/tools/cuda_host_only.py" ${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/${_f}.cu
+        ${_cc_vk_host}/${_f}.cpp
+      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/${_f}.cu "${MVG_VK_DIR}/tools/cuda_host_only.py"
+      COMMENT "host-only copy of ${_f}.cu"
+      VERBATIM)
+    list(APPEND _cc_vk_srcs ${_cc_vk_host}/${_f}.cpp)
+  endforeach()
+  add_library(CudaConvolution_vk SHARED src/avs/plugin.cpp src/avs/token_interop.cpp src/vulkan/vk_status.cpp ${_cc_vk_srcs})
+  target_link_libraries(CudaConvolution_vk PRIVATE cudaconvolution_core)
+  target_include_directories(CudaConvolution_vk PRIVATE src)
+  target_compile_definitions(CudaConvolution_vk PRIVATE CUDACONVOLUTION_HAVE_CUDA=1 CUDACONVOLUTION_ENGINE_VULKAN=1)
+  mvg_vk_kernels(CudaConvolution_vk conv ${CMAKE_CURRENT_SOURCE_DIR}/src/slang/conv.slang ${CMAKE_CURRENT_SOURCE_DIR}/src/slang
+                 PRECISE)
+  mvg_vk_backend(CudaConvolution_vk conv)
+  set_target_properties(CudaConvolution_vk PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+  target_compile_options(CudaConvolution_vk PRIVATE /O2 /wd4068 /wd4244 /wd4267 /wd4305)
+endif()
+
 # --- tests ----------------------------------------------------------------------------------------------------------
 if(CUDACONVOLUTION_TESTS)
   include(FetchContent)

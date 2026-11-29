@@ -58,12 +58,18 @@ namespace mvc_slang
   void splat_prep(dim3 g, dim3 b, cudaStream_t st, const float *F, int mw, int mh, float d, int n_side,            \
     mvc_slang::PrepArgs a, float *G);                                                                                  \
   void field_reduce2(dim3 g, dim3 b, cudaStream_t st, const float *F, int w, int h, float *o, int ow, int oh);    \
+  void assign(dim3 g, dim3 b, cudaStream_t st, const float *rf, const float *ef, const float *rb, const float *eb,   \
+    int n, int w, int h, const float *bias32, float lam, float thresh, float ratio, float lenc, float *fwd,          \
+    float *bwd); /* exact variant */                                                                                   \
   void inplace(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, mvc_slang::Field fp,  \
     mvc_slang::Field fn, float *acc);                                                                                  \
   void splat_s(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, mvc_slang::Field fp,  \
     mvc_slang::Field fn, float *acc);                                                                                  \
   void keys(dim3 g, dim3 b, cudaStream_t st, const float *pic, int w, int h, mvc_slang::Field f, int corner,        \
     unsigned none, unsigned *key, unsigned *idx);                                                                      \
+  size_t sort_cells_words(size_t n, size_t ncells); /* exact variant: temporary words of sort_cells */              \
+  void sort_cells(cudaStream_t st, const unsigned *key, int n, unsigned none, unsigned *tmp, unsigned *key_out,      \
+    unsigned *idx_out);                                                                                                \
   void ordered(dim3 g, dim3 b, cudaStream_t st, const float *pic, int w, int h, mvc_slang::Field f, int corner,     \
     unsigned none, const unsigned *key, const unsigned *idx, float *acc);                                              \
   void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, int vec, const float *P, const float *N, int w,       \

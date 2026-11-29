@@ -70,8 +70,30 @@ int up_value<let SIGNED : bool, T : __BuiltinIntegerType>(StructuredBuffer<T> s,
     const int inv = 256 - p.vw2;
     const int c0 = p.hoff, c1 = min(p.hoff + 1, p.old_w - 1);
     const int r1 = o + p.row1 * p.old_w, r2 = o + p.row2 * p.old_w;
-    int a = (__intCast<int>(s[uint(r1 + c0)]) * inv + __intCast<int>(s[uint(r2 + c0)]) * p.vw2 + 128) >> 8;
-    int b = (__intCast<int>(s[uint(r1 + c1)]) * inv + __intCast<int>(s[uint(r2 + c1)]) * p.vw2 + 128) >> 8;
+    int a = (__intCast<int>(s[r1 + c0]) * inv + __intCast<int>(s[r2 + c0]) * p.vw2 + 128) >> 8;
+    int b = (__intCast<int>(s[r1 + c1]) * inv + __intCast<int>(s[r2 + c1]) * p.vw2 + 128) >> 8;
+    if (SIGNED)
+    {
+        a = s16(a);
+        b = s16(b);
+    }
+    else
+    {
+        a = a & 255;
+        b = b & 255;
+    }
+    return (a * p.hw1 + b * p.hw2 + 128) >> 8;
+}
+
+// up_value for small array k of a buffer table (each array its own buffer, so the position index is computed once for
+// all arrays and each array is one base address)
+int up_tab<let SIGNED : bool, T : __BuiltinIntegerType, let N : int>(BufTab<T, N> s, int k, UpPos p)
+{
+    const int inv = 256 - p.vw2;
+    const int c0 = p.hoff, c1 = min(p.hoff + 1, p.old_w - 1);
+    const int r1 = p.row1 * p.old_w, r2 = p.row2 * p.old_w;
+    int a = (__intCast<int>(s.ld(k, r1 + c0)) * inv + __intCast<int>(s.ld(k, r2 + c0)) * p.vw2 + 128) >> 8;
+    int b = (__intCast<int>(s.ld(k, r1 + c1)) * inv + __intCast<int>(s.ld(k, r2 + c1)) * p.vw2 + 128) >> 8;
     if (SIGNED)
     {
         a = s16(a);
@@ -218,8 +240,6 @@ struct FlowArgs
     int w, h, hp, vp, ew; // plane size, padding of the super planes, extended width
     UpGeo geo;            // the plane kind's resize geometry
     int real_w, real_h;
-    int svx[4], svy[4];   // element offsets of the small vector arrays (B, F, BB, FF) in sm
-    int smask[2];         // element offsets of the small masks (B, F) in mk
 };
 
 // the sub-planes of one frame plane (MVFinest layout: sub-plane (Y mod pel) * pel + (X mod pel)): 1, 4 or 16 buffers
@@ -227,7 +247,7 @@ interface ISubs { int at(int idx, int off); }
 struct Subs1<T : __BuiltinIntegerType> : ISubs
 {
     StructuredBuffer<T> b0;
-    int at(int idx, int off) { return __intCast<int>(b0[uint(off)]); }
+    int at(int idx, int off) { return __intCast<int>(b0[off]); }
 }
 // 4 or 16 sub-planes: one buffer table per side (the sub-plane index is a run-time value), used as ISubs directly (a
 // wrapper struct holding a copy of the table made the CUDA compiler copy the parameter to local memory)
@@ -252,8 +272,9 @@ int fetch<S : ISubs>(S sub, int ew, int pm, int lp, int xa, int ya)
     return sub.at(idx, (ya >> lp) * ew + (xa >> lp));
 }
 
-void flow_body<S : ISubs, T : __BuiltinIntegerType>(uint3 t, FlowArgs a, S left, S right, StructuredBuffer<int16_t> sm,
-    StructuredBuffer<uint8_t> mk, RWStructuredBuffer<T> dst)
+// sv: the small vector arrays vx B, F, BB, FF, then vy B, F, BB, FF; mk: the small masks B, F
+void flow_body<S : ISubs, T : __BuiltinIntegerType>(uint3 t, FlowArgs a, S left, S right, BufTab<int16_t, 8> sv,
+    BufTab<uint8_t, 2> mk, RWStructuredBuffer<T> dst)
 {
     const int x = int(t.x), y = int(t.y);
     if (x >= a.w || y >= a.h)
@@ -265,11 +286,11 @@ void flow_body<S : ISubs, T : __BuiltinIntegerType>(uint3 t, FlowArgs a, S left,
     [ForceUnroll]
     for (int k = 0; k < 4; k++)
     {
-        vx[k] = limit_x(up_value<true>(sm, a.svx[k], pos), x, a.real_w, a.lp);
-        vy[k] = limit_y(up_value<true>(sm, a.svy[k], pos), y, a.real_h, a.lp);
+        vx[k] = limit_x(up_tab<true>(sv, k, pos), x, a.real_w, a.lp);
+        vy[k] = limit_y(up_tab<true>(sv, 4 + k, pos), y, a.real_h, a.lp);
     }
-    const int maskB = up_value<false>(mk, a.smask[0], pos) & 255;
-    const int maskF = up_value<false>(mk, a.smask[1], pos) & 255;
+    const int maskB = up_tab<false>(mk, 0, pos) & 255;
+    const int maskF = up_tab<false>(mk, 1, pos) & 255;
     const int pm = a.pel - 1;
     const int x0 = a.hp * a.pel + (x << a.lp), y0 = a.vp * a.pel + (y << a.lp);
     const int dstF = fetch(left, a.ew, pm, a.lp, x0 + ((vx[1] * tt) >> 8), y0 + ((vy[1] * tt) >> 8));
@@ -293,31 +314,31 @@ void flow_body<S : ISubs, T : __BuiltinIntegerType>(uint3 t, FlowArgs a, S left,
 }
 
 // entry points per pel (sub-planes per side) and sample type
-#define FLOW_ENTRIES(T, SFX)                                                                                           \
+#define FLOW_ENTRIES(T, SFX)                                                                                          \
 [shader("compute")]                                                                                                   \
 [numthreads(32, 8, 1)]                                                                                                \
 void k_fl_flow1_##SFX(uint3 t : SV_DispatchThreadID, uniform FlowArgs a, uniform StructuredBuffer<T> l0,              \
-    uniform StructuredBuffer<T> r0, uniform StructuredBuffer<int16_t> sm, uniform StructuredBuffer<uint8_t> mk,       \
+    uniform StructuredBuffer<T> r0, uniform BufTab<int16_t, 8> sv, uniform BufTab<uint8_t, 2> mk,                     \
     uniform RWStructuredBuffer<T> dst)                                                                                \
 {                                                                                                                     \
     Subs1<T> L = { l0 }, R = { r0 };                                                                                  \
-    flow_body(t, a, L, R, sm, mk, dst);                                                                               \
+    flow_body(t, a, L, R, sv, mk, dst);                                                                               \
 }                                                                                                                     \
 [shader("compute")]                                                                                                   \
 [numthreads(32, 8, 1)]                                                                                                \
 void k_fl_flow2_##SFX(uint3 t : SV_DispatchThreadID, uniform FlowArgs a, uniform BufTab<T, 4> L,                      \
-    uniform BufTab<T, 4> R, uniform StructuredBuffer<int16_t> sm, uniform StructuredBuffer<uint8_t> mk,               \
+    uniform BufTab<T, 4> R, uniform BufTab<int16_t, 8> sv, uniform BufTab<uint8_t, 2> mk,                             \
     uniform RWStructuredBuffer<T> dst)                                                                                \
 {                                                                                                                     \
-    flow_body(t, a, L, R, sm, mk, dst);                                                                               \
+    flow_body(t, a, L, R, sv, mk, dst);                                                                               \
 }                                                                                                                     \
 [shader("compute")]                                                                                                   \
 [numthreads(32, 8, 1)]                                                                                                \
 void k_fl_flow4_##SFX(uint3 t : SV_DispatchThreadID, uniform FlowArgs a, uniform BufTab<T, 16> L,                     \
-    uniform BufTab<T, 16> R, uniform StructuredBuffer<int16_t> sm, uniform StructuredBuffer<uint8_t> mk,              \
+    uniform BufTab<T, 16> R, uniform BufTab<int16_t, 8> sv, uniform BufTab<uint8_t, 2> mk,                            \
     uniform RWStructuredBuffer<T> dst)                                                                                \
 {                                                                                                                     \
-    flow_body(t, a, L, R, sm, mk, dst);                                                                               \
+    flow_body(t, a, L, R, sv, mk, dst);                                                                               \
 }
 
 FLOW_ENTRIES(uint8_t, u8)

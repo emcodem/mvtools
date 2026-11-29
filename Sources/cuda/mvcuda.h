@@ -34,6 +34,29 @@ MVCUDA_API int mvcuda_device_info(int device, char *name, int name_len, int *cc_
 // -1: no device, -2: CUDA error, -3: result differs from the CPU
 MVCUDA_API int mvcuda_selftest();
 
+// The features this library has (bit mask of MVCUDA_FEAT_*), when it has a device. Optional export: a library without
+// it has all of them (mvtools_cuda reports all; mvtools_gpu, the Vulkan library, the ported ones). The plugins check
+// the feature of a filter before they use the GPU (mvcuda_features.h maps filter names to features).
+#define MVCUDA_FEAT_FRAMES (1u << 0)      // device frames behind tokens: upload, download, registry
+#define MVCUDA_FEAT_SPLAT (1u << 1)       // CudaSplatFps
+#define MVCUDA_FEAT_SUPER (1u << 2)       // CudaMSuper
+#define MVCUDA_FEAT_ANALYSE (1u << 3)     // CudaMAnalyse
+#define MVCUDA_FEAT_RECALC (1u << 4)      // CudaMRecalculate
+#define MVCUDA_FEAT_FLOW (1u << 5)        // CudaMFlowFps
+#define MVCUDA_FEAT_COMPENSATE (1u << 6)  // CudaMCompensate
+#define MVCUDA_FEAT_DEGRAIN (1u << 7)     // CudaMDegrain1..6 / N
+#define MVCUDA_FEAT_RESAMPLE (1u << 8)    // resizers, CudaBob
+#define MVCUDA_FEAT_TEMPORAL (1u << 9)    // CudaTemporalSoften, CudaQtgmcBinomial0
+#define MVCUDA_FEAT_MERGE (1u << 10)      // CudaMerge / MergeLuma / MergeChroma
+#define MVCUDA_FEAT_KOBS (1u << 11)       // CudaKeepOnlyBobShimmerFixes
+#define MVCUDA_FEAT_REMOVEGRAIN (1u << 12) // CudaRemoveGrain
+#define MVCUDA_FEAT_MT (1u << 13)         // CudaLogic / Clamp / Expand / Inpand / Lutxy
+#define MVCUDA_FEAT_NNEDI3 (1u << 14)     // CudaNNEDI3
+#define MVCUDA_FEAT_QTGMC (1u << 15)      // CudaQtgmcSharpLimit / BackBlend / AddNoise
+#define MVCUDA_FEAT_NVOF (1u << 16)       // CudaNVOFAnalyse (NVIDIA optical-flow hardware)
+#define MVCUDA_FEAT_NVENC (1u << 17)      // CudaNVENCAnalyse (NVIDIA encoder hardware)
+MVCUDA_API unsigned mvcuda_features(void);
+
 
 // ---- GPU MSuper (M2), see mvcuda_super.cu ------------------------------------------------------------------
 // All planes are packed (no pitch gap) padded planes of 16-bit samples: (w + 2*hpad) x (h + 2*vpad).

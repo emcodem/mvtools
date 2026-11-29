@@ -1641,6 +1641,493 @@ void tm_search<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(TmChecker<
         }
 }
 
+// ---- exhaustive search with radius > 3 (exh_fast): ExpandingSearch rings 1 .. r around the best vector in one parallel
+// pass. All candidates share the centre, so the CPU's CheckMV sequence ends at the earliest candidate (ring order) with
+// the lowest cost below the starting minimum, provided every part of the cost chain is >= 0 (then the early exits reject
+// exactly what the full sum would): a group-wide minimum of (cost, ring index). The reference area of all candidates
+// is copied into a group-shared window (as words) when it fits; candidates are evaluated in runs of 8 of one row, step
+// pel << log_x_uv apart (they share the luma and chroma sub-pel planes; candidate k reads luma k * SL and chroma k
+// samples further). A run reads one window row as words per source row, realigns it once and takes every candidate's
+// words with compile-time funnel shifts. Returns false (nothing changed) when a cost part is negative or a sum overflows:
+// the caller then runs the general refine. Called by every thread of the group with identical scalar values.
+static const int XW_WORDS = 6144;    // window capacity (24 KB of words)
+static const int XRUN_MAX = 512;     // runs compacted after pruning
+static const int EXH_XL = 24, EXH_XC = 16; // spare window columns (runs of 8, luma step <= 2, rows rounded up to 4)
+groupshared uint s_xwin[XW_WORDS];
+groupshared int s_xruns[XRUN_MAX];
+groupshared int s_xnr;
+groupshared int s_xred[3 * 8];       // per wave: minimum cost, minimum index at that cost, odd flag
+groupshared int s_xsad;
+
+// the scalar values of the checker used by the runs and the fold, in registers (the checker itself lives in local
+// memory for the general refine)
+struct XCk
+{
+    int mvx, mvy, px, py, nlam, minc, x0, y0, x1, y1, sbase, dxmin, dxmax, dymin, dymax;
+    bool ok(int cx, int cy) { return cx >= dxmin && cy >= dymin && cx < dxmax && cy < dymax; }
+};
+
+// index of candidate (dx, dy) in the ExpandingSearch(1 .. r) sequence (inverse of expanding_point)
+[ForceInline]
+int ring_index(int dx, int dy)
+{
+    const int r = max(abs(dx), abs(dy));
+    int k;
+    if (abs(dy) == r && abs(dx) < r)
+        k = 2 * (dx + r - 1) + (dy > 0 ? 1 : 0);
+    else if (abs(dx) == r && abs(dy) < r)
+        k = 2 * (2 * r - 1) + 2 * (dy + r - 1) + (dx > 0 ? 1 : 0);
+    else
+        k = 4 * (2 * r - 1) + (dx > 0 ? 2 : 0) + (dy > 0 ? 1 : 0);
+    return 4 * r * (r - 1) + k;
+}
+
+// the window geometry of one exh_fast call (full-sample coordinates of the sub-planes)
+struct XGeo
+{
+    int lx0, ly0, WL, HL, cx0, cy0, WC, HC, nl, nc, nsub;
+    bool chr;
+};
+
+// SADs of the 8 candidates of a run over the rows row0, row0 + rstep, .. < rows of one plane: window words from wb
+// (pitch wpw words, the first candidate starts o samples into word wb), source words from sb (NCOL samples per row)
+[ForceInline]
+void xsad_rows<let PB : int, let NCOL : int, let SL : int, B : ISrcBuf>(int wb, int o, int wpw, int sb, int row0, int rstep,
+    int rows, inout uint acc[8])
+{
+    const int SPW = 4 / PB, NSW = NCOL / SPW, NWW = (SPW - 1 + 7 * SL + NCOL - 1) / SPW + 2;
+    for (int row = row0; row < rows; row += rstep)
+    {
+        uint w[NWW], sw[NSW];
+        [ForceUnroll]
+        for (int i = 0; i < NWW; i++)
+            w[i] = s_xwin[wb + row * wpw + i];
+        [ForceUnroll]
+        for (int i = 0; i < NSW; i++)
+            sw[i] = B.ld(sb + row * NSW + i);
+        // realign to the first candidate's first sample
+        if (o != 0)
+        {
+            const uint sh = uint(8 * PB * o);
+            [ForceUnroll]
+            for (int i = 0; i < NWW - 1; i++)
+                w[i] = funnel_r(w[i], w[i + 1], sh);
+        }
+        [ForceUnroll]
+        for (int k = 0; k < 8; k++)
+        {
+            const int off = k * SL, q = off / SPW, m = off % SPW;
+            [ForceUnroll]
+            for (int g = 0; g < NSW; g++)
+            {
+                const uint rw = m != 0 ? funnel_r(w[q + g], w[q + g + 1], uint(8 * PB * m)) : w[q + g];
+                acc[k] += PB == 1 ? sad_u8x4(sw[g], rw) : sad_u16x2(sw[g], rw);
+            }
+        }
+    }
+}
+
+// run decode: run -> (dy, dx0)
+[ForceInline]
+void xdecode(int run, int R, int step, int r, out int dy, out int dx0)
+{
+    const int jr = run % R;
+    const int t = run / R;
+    const int q = t % step;
+    dy = t / step - r;
+    dx0 = -r + q + jr * 8 * step;
+}
+
+// the runs of one geometry (BX luma columns, CW chroma columns, compile-time), the window filled
+[ForceInline]
+void xruns<let PB : int, let BX : int, let CW : int, let SL : int, B : ISrcBuf>(XCk c, int r,
+    XGeo g, int tid, int lane, int warp, inout int best, inout int bidx, inout int bsad, inout bool odd)
+{
+    const int K = 8, SPW = 4 / PB; // SL: luma samples between the candidates of a run (2 with half-width chroma)
+    const int mvx = c.mvx, mvy = c.mvy, lp = s_lv.log_pel, pm = s_lv.pel - 1;
+    const int step = CW > 0 ? (s_lv.pel << s_lv.log_x_uv) : s_lv.pel;
+    const int per = (2 * r) / step + 1, R = (per + K - 1) / K;
+    const int nruns = (2 * r + 1) * step * R;
+    const bool listed = nruns <= XRUN_MAX;
+    if (listed)
+    {
+        if (tid == 0)
+            s_xnr = 0;
+        GroupMemoryBarrierWithGroupSync();
+        for (int run = tid; run < nruns; run += THREADS)
+        {
+            int dy, dx0;
+            xdecode(run, R, step, r, dy, dx0);
+            bool live = false;
+            const int cy = mvy + dy;
+            [ForceUnroll]
+            for (int k = 0; k < K; k++)
+            {
+                const int dx = dx0 + k * step, cx = mvx + dx;
+                if (dx <= r && !(dx == 0 && dy == 0) && c.ok(cx, cy))
+                {
+                    const int dxp = c.px - cx, dyp = c.py - cy;
+                    const int dist = int(uint(dxp * dxp) + uint(dyp * dyp));
+                    const int lam = int(uint(c.nlam) * uint(dist)) >> (16 - s_lv.bits);
+                    live = live || lam < c.minc; // lam < 0 (overflow) stays live: the fold reports it
+                }
+            }
+            if (live)
+            {
+                int at;
+                InterlockedAdd(s_xnr, 1, at);
+                s_xruns[at] = run;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    const int nlist = listed ? s_xnr : nruns;
+    // TPR consecutive lanes share a run, each summing every TPR-th row (keeps the threads busy when few runs are left)
+    int TPR = 1;
+    while (TPR < 8 && nlist * TPR * 2 <= THREADS)
+        TPR *= 2;
+    const int total = nlist * TPR;
+    const int lpw = g.WL / SPW, cpw = g.WC / SPW;
+    for (int base = warp * 32; base < total; base += THREADS) // whole waves per iteration (the wave sums below)
+    {
+        const int it = base + lane, j = it & (TPR - 1);
+        const bool act = it < total;
+        int dy = 0, dx0 = r + 1;
+        if (act)
+            xdecode(listed ? s_xruns[it / TPR] : it / TPR, R, step, r, dy, dx0);
+        const bool run_ok = act && dx0 <= r;
+        const int cy = mvy + dy, cxa = mvx + (run_ok ? dx0 : 0);
+        uint al[8], ac[8];
+        [ForceUnroll]
+        for (int k = 0; k < K; k++)
+        {
+            al[k] = 0;
+            ac[k] = 0;
+        }
+        if (run_ok)
+        {
+            const int xp = c.x0 * s_lv.pel + cxa, yp = c.y0 * s_lv.pel + cy;
+            const int col0 = (xp >> lp) - g.lx0, o = col0 % SPW;
+            const int bl = ((xp & pm) | ((yp & pm) << lp)) * g.nl + ((yp >> lp) - g.ly0) * g.WL + col0;
+            xsad_rows<PB, BX, SL, B>((bl - o) / SPW, o, lpw, c.sbase, j, TPR, s_lv.bs_y, al);
+            if (CW > 0)
+            {
+                const int ypc = c.y1 * s_lv.pel + mv_to_chroma(cy, s_lv.log_y_uv);
+                const int sbu = c.sbase + BX * s_lv.bs_y / SPW, sbv = sbu + CW * s_lv.ch / SPW;
+                [ForceUnroll]
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    // pass 1: a run with odd cxa < 0 that reaches cx > 0 takes the chroma sums of its cx > 0
+                    // candidates from a second base at cxa + 1 (the luma -> chroma rounding is symmetric about 0)
+                    const bool cross = s_lv.log_x_uv != 0 && (cxa & 1) != 0 && cxa < 0 && cxa + 7 * step > 0;
+                    if (pass == 0 || cross)
+                    {
+                        const int xpc = c.x1 * s_lv.pel + (pass == 0 ? mv_to_chroma(cxa, s_lv.log_x_uv) : ((cxa + 1) >> 1));
+                        const int cc = (xpc >> lp) - g.cx0, oc = cc % SPW;
+                        const int bu = g.nsub * g.nl + ((xpc & pm) | ((ypc & pm) << lp)) * g.nc
+                            + ((ypc >> lp) - g.cy0) * g.WC + cc;
+                        uint a2[8];
+                        [ForceUnroll]
+                        for (int k = 0; k < K; k++)
+                            a2[k] = 0;
+                        xsad_rows<PB, CW, 1, B>((bu - oc) / SPW, oc, cpw, sbu, j, TPR, s_lv.ch, a2);
+                        xsad_rows<PB, CW, 1, B>((bu + g.nsub * g.nc - oc) / SPW, oc, cpw, sbv, j, TPR, s_lv.ch, a2);
+                        [ForceUnroll]
+                        for (int k = 0; k < K; k++)
+                            if (pass == 0 || cxa + k * step > 0)
+                                ac[k] = a2[k];
+                    }
+                }
+            }
+        }
+        for (int s = 1; s < TPR; s <<= 1)
+        {
+            [ForceUnroll]
+            for (int k = 0; k < K; k++)
+            {
+                al[k] += wave_xor(al[k], s);
+                ac[k] += wave_xor(ac[k], s);
+            }
+        }
+        if (run_ok && j == 0)
+        {
+            [ForceUnroll]
+            for (int k = 0; k < K; k++)
+            {
+                const int dx = dx0 + k * step;
+                const int cx = mvx + dx;
+                if (dx <= r && !(dx == 0 && dy == 0) && c.ok(cx, cy))
+                    exh_fold(c, int(al[k]), int(ac[k]), cx, cy, ring_index(dx, dy), best, bidx, bsad, odd);
+            }
+        }
+    }
+}
+
+// one candidate's cost chain into the running (cost, index) minimum; odd: a part negative or a sum over INT_MAX
+[ForceInline]
+void exh_fold(XCk c, int sl, int sc, int cx,
+    int cy, int idx, inout int best, inout int bidx, inout int bsad, inout bool odd)
+{
+    const int scs = scale_chroma(sc, s_lv.chroma_scale);
+    const int dxp = c.px - cx, dyp = c.py - cy;
+    const int dist = int(uint(dxp * dxp) + uint(dyp * dyp));
+    const int lam = int(uint(c.nlam) * uint(dist)) >> (16 - s_lv.bits);
+    // pl = sl + (pnew sl) >> 8 and pc likewise, exactly in 64 bits: pnew, sl, scs >= 0; (p s) >> 8 fits 31 bits iff
+    // the high word of p s is below 128
+    const bool big = mul_hi_i32(s_lv.pnew, sl) >= 128 || mul_hi_i32(s_lv.pnew, scs) >= 128 || sl < 0 || scs < 0;
+    const uint pl = uint(sl) + uint(mul_shr8(s_lv.pnew, sl)), pc = uint(scs) + uint(mul_shr8(s_lv.pnew, scs));
+    const uint c1 = uint(lam) + pl, cost = c1 + pc;
+    if (lam < 0 || big || c1 < pl || cost < c1 || cost > 0x7fffffffu)
+    {
+        odd = true;
+        return;
+    }
+    const int cv = int(cost);
+    if (cv < c.minc && (cv < best || (cv == best && idx < bidx)))
+    {
+        best = cv;
+        bidx = idx;
+        bsad = sl + scs;
+    }
+}
+
+// the generic form (any geometry, window or not): K candidates per thread and pass, samples read one by one
+[ForceInline]
+void exh_generic<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout GenChecker<PB, EV, B, NR> ck,
+    RefTab32<NR> rw32, int r, XGeo g, bool use_win,
+    int tid, inout int best, inout int bidx, inout int bsad, inout bool odd)
+{
+    const int mvx = ck.bx, mvy = ck.by, lp = s_lv.log_pel, pm = s_lv.pel - 1, SPW = 4 / PB;
+    const int n = 4 * r * (r + 1);
+    for (int c = tid; c < n; c += THREADS)
+    {
+        int rr = 1;
+        while (4 * rr * (rr + 1) <= c)
+            rr++;
+        int dx, dy;
+        expanding_point(rr, c - 4 * rr * (rr - 1), dx, dy);
+        const int cx = mvx + dx, cy = mvy + dy;
+        if (!ck.ok(cx, cy))
+            continue;
+        {
+            const int dxp = ck.pred_x - cx, dyp = ck.pred_y - cy;
+            const int dist = int(uint(dxp * dxp) + uint(dyp * dyp));
+            const int lam = int(uint(ck.nlambda) * uint(dist)) >> (16 - s_lv.bits);
+            if (lam >= 0 && lam >= ck.min_cost)
+                continue;
+        }
+        const int xp = ck.x0 * s_lv.pel + cx, yp = ck.y0 * s_lv.pel + cy;
+        const int sub = (xp & pm) | ((yp & pm) << lp);
+        int sl = 0, sc = 0;
+        for (int row = 0; row < s_lv.bs_y; row++)
+            for (int col = 0; col < s_lv.bs_x; col++)
+            {
+                const int s = srcl_sample<PB, B>(ck.sbase, row * s_lv.bs_x + col);
+                int v;
+                if (use_win)
+                {
+                    const int e = sub * g.nl + ((yp >> lp) - g.ly0 + row) * g.WL + (xp >> lp) - g.lx0 + col;
+                    v = int((s_xwin[e / SPW] >> uint((e % SPW) * 8 * PB)) & (PB == 1 ? 0xffu : 0xffffu));
+                }
+                else
+                    v = plane_sample<PB>(tab_entry(rw32, sub), ((yp >> lp) + row) * s_lv.ew0 + (xp >> lp) + col);
+                sl += abs(s - v);
+            }
+        if (g.chr)
+        {
+            const int xpc = ck.x1 * s_lv.pel + mv_to_chroma(cx, s_lv.log_x_uv), ypc = ck.y1 * s_lv.pel + mv_to_chroma(cy, s_lv.log_y_uv);
+            const int subc = (xpc & pm) | ((ypc & pm) << lp);
+            const int nlum = s_lv.bs_x * s_lv.bs_y;
+            for (int pl = 0; pl < 2; pl++)
+                for (int row = 0; row < s_lv.ch; row++)
+                    for (int col = 0; col < s_lv.cw; col++)
+                    {
+                        const int s = srcl_sample<PB, B>(ck.sbase, nlum + pl * s_lv.cw * s_lv.ch + row * s_lv.cw + col);
+                        int v;
+                        if (use_win)
+                        {
+                            const int e = g.nsub * g.nl + (pl * g.nsub + subc) * g.nc + ((ypc >> lp) - g.cy0 + row) * g.WC
+                                + (xpc >> lp) - g.cx0 + col;
+                            v = int((s_xwin[e / SPW] >> uint((e % SPW) * 8 * PB)) & (PB == 1 ? 0xffu : 0xffffu));
+                        }
+                        else
+                            v = plane_sample<PB>(tab_entry(rw32, 16 * (1 + pl) + subc), ((ypc >> lp) + row) * s_lv.ew1 + (xpc >> lp) + col);
+                        sc += abs(s - v);
+                    }
+        }
+        exh_fold(xck(ck), sl, sc, cx, cy, c, best, bidx, bsad, odd);
+    }
+}
+
+XCk xck<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout GenChecker<PB, EV, B, NR> ck)
+{
+    XCk c;
+    c.mvx = ck.bx; c.mvy = ck.by; c.px = ck.pred_x; c.py = ck.pred_y; c.nlam = ck.nlambda; c.minc = ck.min_cost;
+    c.x0 = ck.x0; c.y0 = ck.y0; c.x1 = ck.x1; c.y1 = ck.y1; c.sbase = ck.sbase;
+    c.dxmin = ck.dx_min; c.dxmax = ck.dx_max; c.dymin = ck.dy_min; c.dymax = ck.dy_max;
+    return c;
+}
+
+// exh_fast: true when it ran (ck updated), false when the caller must run the general refine
+// rw32: the reference planes (the kernel parameter table; the checker gets its copy only for the general refine)
+[ForceInline]
+bool exh_fast<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout GenChecker<PB, EV, B, NR> ck, RefTab32<NR> rw32,
+    int r)
+{
+    const int tid = ck.warp * 32 + ck.lane, SPW = 4 / PB;
+    const bool LUMA = EV == 1 || EV == 4 || EV == 5 || EV == 6;
+    const int mvx = ck.bx, mvy = ck.by, lp = s_lv.log_pel;
+    XGeo g;
+    g.nsub = s_lv.pel * s_lv.pel;
+    g.chr = !LUMA && s_lv.cw > 0;
+    g.lx0 = (ck.x0 * s_lv.pel + mvx - r) >> lp;
+    const int lx1 = (ck.x0 * s_lv.pel + mvx + r) >> lp;
+    g.ly0 = (ck.y0 * s_lv.pel + mvy - r) >> lp;
+    const int ly1 = (ck.y0 * s_lv.pel + mvy + r) >> lp;
+    g.WL = (lx1 - g.lx0 + s_lv.bs_x + EXH_XL + 3) & ~3;
+    g.HL = ly1 - g.ly0 + s_lv.bs_y;
+    g.cx0 = 0; g.cy0 = 0; g.WC = 0; g.HC = 0;
+    if (g.chr)
+    {
+        g.cx0 = (ck.x1 * s_lv.pel + mv_to_chroma(mvx - r, s_lv.log_x_uv)) >> lp;
+        g.cy0 = (ck.y1 * s_lv.pel + mv_to_chroma(mvy - r, s_lv.log_y_uv)) >> lp;
+        g.WC = (((ck.x1 * s_lv.pel + mv_to_chroma(mvx + r, s_lv.log_x_uv)) >> lp) - g.cx0 + s_lv.cw + EXH_XC + 3) & ~3;
+        g.HC = ((ck.y1 * s_lv.pel + mv_to_chroma(mvy + r, s_lv.log_y_uv)) >> lp) - g.cy0 + s_lv.ch;
+    }
+    g.nl = g.WL * g.HL;
+    g.nc = g.WC * g.HC;
+    const bool use_win = g.nsub * (g.nl + 2 * g.nc) <= XW_WORDS * SPW;
+    if (use_win)
+    {
+        // clamped copies, one word (SPW samples) per thread and step: luma (nsub segments of HL rows x WL samples),
+        // then U and V (nsub segments each); samples outside a plane only serve out-of-range candidates (skipped)
+        for (int area = 0; area < (g.chr ? 2 : 1); area++)
+        {
+            const int W = area != 0 ? g.WC : g.WL, H = area != 0 ? g.HC : g.HL, nseg = area != 0 ? 2 * g.nsub : g.nsub;
+            const int ox = area != 0 ? g.cx0 : g.lx0, oy = area != 0 ? g.cy0 : g.ly0;
+            const int wpr = W / SPW;
+            const int dst = area != 0 ? g.nsub * g.nl / SPW : 0;
+            const int ew = area != 0 ? s_lv.ew1 : s_lv.ew0, eh = area != 0 ? (s_lv.ext_h >> s_lv.log_y_uv) : s_lv.ext_h;
+            // the words e = tid, tid + 256, .. of the area, the position (column word xw, row y, segment sg)
+            // advanced by the fixed step 256 (no divisions in the loop)
+            const int totw = nseg * H * wpr;
+            const int sdx = THREADS % wpr, sdy = (THREADS / wpr) % H, sds = THREADS / (wpr * H);
+            int xw = tid % wpr, y = (tid / wpr) % H, sg = tid / (wpr * H);
+            for (int e = tid; e < totw; e += THREADS)
+            {
+                const int ti = area != 0 ? 16 * (1 + (sg >= g.nsub ? 1 : 0)) + (sg & (g.nsub - 1)) : sg;
+                const int gy = clamp(oy + y, 0, eh - 1), gx0 = ox + xw * SPW;
+                uint word = 0;
+                const TabEntry<uint> T = tab_entry(rw32, ti);
+                if (gx0 >= 0 && gx0 + SPW - 1 <= ew - 1)
+                {
+                    // inside the plane: the word from the (one or two) aligned plane words around it
+                    const int q = gy * ew + gx0, q0 = q / SPW, q1 = (q + SPW - 1) / SPW;
+                    word = funnel_r(T.ld(q0), T.ld(q1), uint(8 * PB * (q % SPW)));
+                }
+                else
+                {
+                    [ForceUnroll]
+                    for (int i = 0; i < 4 / PB; i++)
+                    {
+                        const int gx = clamp(gx0 + i, 0, ew - 1);
+                        word |= uint(plane_sample<PB>(T, gy * ew + gx)) << uint(8 * PB * i);
+                    }
+                }
+                s_xwin[dst + e] = word;
+                xw += sdx;
+                y += sdy;
+                sg += sds;
+                if (xw >= wpr)
+                {
+                    xw -= wpr;
+                    y++;
+                }
+                if (y >= H)
+                {
+                    y -= H;
+                    sg++;
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    int best = 0x7fffffff, bidx = 0x7fffffff, bsad = 0;
+    bool odd = false;
+    const int cwx = g.chr ? s_lv.cw : 0;
+    bool done = false;
+    const XCk xc = xck(ck);
+    if (use_win)
+    {
+        // the packed runs for the common geometries (EV fixes it where it can)
+        if ((EV == 6 || EV == 0) && s_lv.bs_x == 16 && cwx == 0)
+        { xruns<PB, 16, 0, 1, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
+        else if ((EV == 2 || EV == 3 || EV == 0) && s_lv.bs_x == 16 && cwx == 8)
+        { xruns<PB, 16, 8, 2, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
+        else if ((EV == 5 || EV == 0) && s_lv.bs_x == 32 && cwx == 0)
+        { xruns<PB, 32, 0, 1, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
+        else if ((EV == 7 || EV == 8 || EV == 0) && s_lv.bs_x == 32 && cwx == 16)
+        { xruns<PB, 32, 16, 2, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
+        else if ((EV == 4 || EV == 0) && s_lv.bs_x == 8 && cwx == 0)
+        { xruns<PB, 8, 0, 1, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
+        else if (EV == 0 && s_lv.bs_x == 8 && cwx == 4)
+        { xruns<PB, 8, 4, 2, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
+        // 4:4:4 (chroma as wide as luma: chroma step = luma step)
+        else if (EV == 0 && s_lv.bs_x == 8 && cwx == 8)
+        { xruns<PB, 8, 8, 1, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
+        else if (EV == 0 && s_lv.bs_x == 16 && cwx == 16)
+        { xruns<PB, 16, 16, 1, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
+        else if (EV == 0 && s_lv.bs_x == 32 && cwx == 32)
+        { xruns<PB, 32, 32, 1, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
+    }
+    if (!done)
+        exh_generic(ck, rw32, r, g, use_win, tid, best, bidx, bsad, odd);
+    // group-wide minimum of (cost, index); any odd -> false
+    const int wm = wave_min_ri(best);
+    const int wi = wave_min_ri(best == wm ? bidx : 0x7fffffff);
+    const bool wo = wave_any(odd);
+    if (ck.lane == 0)
+    {
+        s_xred[ck.warp] = wm;
+        s_xred[8 + ck.warp] = wi;
+        s_xred[16 + ck.warp] = wo ? 1 : 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    int m = s_xred[0], mi = 0x7fffffff, anyodd = 0;
+    [ForceUnroll]
+    for (int w = 0; w < 8; w++)
+    {
+        m = min(m, s_xred[w]);
+        anyodd |= s_xred[16 + w];
+    }
+    [ForceUnroll]
+    for (int w = 0; w < 8; w++)
+        if (s_xred[w] == m)
+            mi = min(mi, s_xred[8 + w]);
+    if (anyodd != 0)
+    {
+        GroupMemoryBarrierWithGroupSync(); // s_xred / the window are free again
+        return false;
+    }
+    if (m != 0x7fffffff && best == m && bidx == mi)
+        s_xsad = bsad; // the index is unique: one owner
+    GroupMemoryBarrierWithGroupSync();
+    if (m != 0x7fffffff)
+    {
+        int rr = 1;
+        while (4 * rr * (rr + 1) <= mi)
+            rr++;
+        int dx, dy;
+        expanding_point(rr, mi - 4 * rr * (rr - 1), dx, dy);
+        ck.bx = mvx + dx;
+        ck.by = mvy + dy;
+        ck.min_cost = m;
+        ck.best_sad = s_xsad;
+    }
+    GroupMemoryBarrierWithGroupSync(); // s_xred / s_xsad / the window are free again
+    return true;
+}
+
 // the rows of one slice (WF: one block row), by the whole group
 [ForceInline]
 // st / sw: the source planes as samples / as words, plane p of this call at table entry sb + p
@@ -2001,9 +2488,14 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                 ck.sbase = sbase;
                 ck.lane = lane;
                 ck.warp = warp;
-                ck.rw32 = rw32;
-                ck.rw64 = rw64;
-                refine(ck, a.search_type, a.radius);
+                // G 3: exhaustive radius > 3 as one parallel pass where it applies (exh_fast, own block above)
+                if (!(G == 3 && a.search_type == S_EXHAUSTIVE && a.radius > 3 && nlambda >= 0 && a.pnew >= 0
+                      && exh_fast(ck, rw32, a.radius)))
+                {
+                    ck.rw32 = rw32;
+                    ck.rw64 = rw64;
+                    refine(ck, a.search_type, a.radius);
+                }
                 best_x = ck.bx;
                 best_y = ck.by;
                 best_sad = ck.best_sad;
@@ -3030,5 +3522,204 @@ void k_stm_e8_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
     uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
 {
     fix_kernel<uint, 2, 0, 8, SrcL, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+// exhaustive radius > 3 (exh_fast): the general-plan instances with the parallel exhaustive pass
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e0_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 1, 0, 0, SrcM, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e0_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 2, 0, 0, SrcM, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e1_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 1, 0, 6, SrcS, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e1_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 2, 0, 6, SrcS, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e2_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 1, 0, 2, SrcS, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e2_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 2, 0, 2, SrcN, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e3_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 1, 0, 3, SrcS, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e3_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 2, 0, 3, SrcN, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e4_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 1, 0, 4, SrcS, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e4_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 2, 0, 4, SrcS, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e5_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 1, 0, 5, SrcN, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e5_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 2, 0, 5, SrcM, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e0l_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 1, 0, 0, SrcL, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e0l_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 2, 0, 0, SrcL, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e7_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 1, 0, 7, SrcM, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e7_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 2, 0, 7, SrcL, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e8_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 1, 0, 8, SrcM, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sgx_e8_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 2, 0, 8, SrcL, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
         freq);
 }

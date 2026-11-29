@@ -435,6 +435,7 @@ GpuBackend::GpuBackend()
   }
   _usable = true;
   _why = "";
+  _features = mvfeat::of_library(dynlib::symbol(lib, "mvcuda_features"));
   if (log_enabled())
     std::fprintf(stderr, "mvtools gpu: backend loaded\n");
 }

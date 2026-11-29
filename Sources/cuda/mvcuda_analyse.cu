@@ -6231,6 +6231,13 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
             default: k_search_fix<0><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
             }
           }
+          else if (a.exh_fast && mvc_slang_search::on_exh() && a.ticket == a.bad_flag + 1)
+          {
+            // the Slang form of k_search<false> with the parallel exhaustive pass of radius > 3 (MVC_SLANG=exh)
+            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
+            mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), 3, st, fa, (const void *const *)a.src,
+              (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
+          }
           else if (!a.exh_fast && mvc_slang_search::on_search() && a.ticket == a.bad_flag + 1)
           {
             // the Slang form of k_search<false> (general plans; MVC_SLANG=search)

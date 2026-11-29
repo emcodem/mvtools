@@ -1,6 +1,7 @@
 // Host launchers of the Slang SplatFps kernels (see mvcuda_splat_slang.h), written against the mvg launch layer
 #include "mvcuda_splat_slang.h"
 
+#include <cstdlib>
 #include <cstring>
 
 #ifdef MVC_SLANG
@@ -8,8 +9,10 @@
 // slangc writes no launch bounds for [numthreads]: give the 256-thread strip refinement the same bound as the CUDA
 // kernel (ptxas then keeps more values in registers: 54 instead of 40, fewer address recomputations)
 #define k_refine_strip7(...) __launch_bounds__(256) k_refine_strip7(__VA_ARGS__)
+#define k_refine_strip7_l(...) __launch_bounds__(256) k_refine_strip7_l(__VA_ARGS__)
 #include "splat_hot_slang.cu"
 #undef k_refine_strip7
+#undef k_refine_strip7_l
 
 namespace mvc_slang
 {
@@ -33,6 +36,21 @@ namespace mvc_slang
     mvg::Args a;
     a.ro("P", P).ro("N", N).val("w", w).val("h", h).ro("Gp", fp.G).val("fp", lf(fp)).ro("Gn", fn.G).val("fn", lf(fn))
       .rw("acc", acc);
+#ifdef MVG_VULKAN
+    // integrated GPUs: k_splat_nw (no 32-lane wave operations; measured faster on an Intel iGPU); MVC_SPLAT_NOWAVE=0/1
+    // forces one. CUDA: k_splat (its 4-float atomics make the merging worthwhile)
+    static const bool nw = [] {
+      if (const char *e = std::getenv("MVC_SPLAT_NOWAVE"))
+        return e[0] == '1';
+      cudaDeviceProp p = {};
+      return cudaGetDeviceProperties(&p, 0) == cudaSuccess && p.integrated != 0;
+    }();
+    if (nw)
+    {
+      mvg::dispatch(MVG_KERNEL(k_splat_nw), g, b, st, a);
+      return;
+    }
+#endif
     mvg::dispatch(MVG_KERNEL(k_splat), g, b, st, a);
   }
 
@@ -42,7 +60,19 @@ namespace mvc_slang
     mvg::Args a;
     a.ro("cur", cur).ro("vecs", vecs).ro("d", d).ro("err", err).val("w", w).val("h", h).val("neg", neg).val("eps", eps)
       .val("wscale", wscale).rw("out", out);
-    mvg::dispatch(MVG_KERNEL(k_refine_strip7), g, b, st, a);
+    // the plain chunk loop on Vulkan (measured faster there: RTX 5090 0.149 vs 0.167 ms, Intel iGPU 10.8 vs 13.2 ms per
+    // frame) and on integrated GPUs; CUDA: the grouped chunks. MVC_REFINE_LOOP=0/1 forces one
+    static const bool loop = [] {
+      if (const char *e = std::getenv("MVC_REFINE_LOOP"))
+        return e[0] == '1';
+#ifdef MVG_VULKAN
+      return true;
+#else
+      cudaDeviceProp p = {};
+      return cudaGetDeviceProperties(&p, 0) == cudaSuccess && p.integrated != 0;
+#endif
+    }();
+    mvg::dispatch(loop ? MVG_KERNEL(k_refine_strip7_l) : MVG_KERNEL(k_refine_strip7), g, b, st, a);
   }
 
   void assign(dim3 g, dim3 b, cudaStream_t st, const float *rf, const float *ef, const float *rb, const float *eb, int n,

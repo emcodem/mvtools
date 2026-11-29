@@ -66,6 +66,26 @@ SideSample side_at(StructuredBuffer<float> G, LevelField f, int x, int y)
 }
 
 static const int SPLAT_BH = 8;
+
+// accumulator cell `cell` += v. CUDA: interleaved cells (4 floats each) and one 4-float atomic. Other targets have
+// scalar float atomics only: planar layout there (plane c at c * an, k_norm's plane form), so the 4 atomics of a wave
+// each go to consecutive words of one plane; on interleaved cells the 4 components hit the same cache lines 4 times
+// (measured: 4 scalar atomics per interleaved cell cost 2.5x the whole kernel time of 1)
+void acc_add(RWStructuredBuffer<float> acc, int cell, int an, float4 v)
+{
+    __target_switch
+    {
+    case cuda:
+        atomic_add4(acc, 4 * uint(cell), v);
+        return;
+    default:
+        atomic_addf(acc, uint(cell), v.x);
+        atomic_addf(acc, uint(an + cell), v.y);
+        atomic_addf(acc, uint(2 * an + cell), v.z);
+        atomic_addf(acc, uint(3 * an + cell), v.w);
+        return;
+    }
+}
 groupshared int2 sp_offs[SPLAT_BH];
 groupshared float4 sp_bot[SPLAT_BH][33];
 
@@ -81,7 +101,7 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     const int lane = int(gtid.x), wy = int(gtid.y);
     const int x = int(gid.x) * 32 + lane, y = int(gid.y) * SPLAT_BH + wy, side = int(gid.z);
     const bool inr = x < w && y < h;
-    const int aw = w + 1;
+    const int aw = w + 1, an = aw * (h + 1);
     const int n = w * h, i = y * w + x;
     const StructuredBuffer<float> pic = side != 0 ? N : P;
     const StructuredBuffer<float> G = side != 0 ? Gn : Gp;
@@ -165,15 +185,15 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
                 c[1] = c[1] + sp_bot[wy - 1][32];
         }
         if (!fold && t.st != 0.0f)
-            atomic_add4(acc, 4 * uint(y * aw + x), inpl);
-        atomic_add4(acc, 4 * uint(iy * aw + ix), c[0]);
+            acc_add(acc, y * aw + x, an, inpl);
+        acc_add(acc, iy * aw + ix, an, c[0]);
         if (lane == 31)
-            atomic_add4(acc, 4 * uint(iy * aw + ix + 1), c[1]);
+            acc_add(acc, iy * aw + ix + 1, an, c[1]);
         if (!down)
         {
-            atomic_add4(acc, 4 * uint((iy + 1) * aw + ix), c[2]);
+            acc_add(acc, (iy + 1) * aw + ix, an, c[2]);
             if (lane == 31)
-                atomic_add4(acc, 4 * uint((iy + 1) * aw + ix + 1), c[3]);
+                acc_add(acc, (iy + 1) * aw + ix + 1, an, c[3]);
         }
         return;
     }
@@ -187,17 +207,54 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     if (mv && fold)
         c[0] = c[0] + inpl;
     else if (t.st != 0.0f)
-        atomic_add4(acc, 4 * uint(y * aw + x), inpl);
+        acc_add(acc, y * aw + x, an, inpl);
     if (mv)
     {
-        atomic_add4(acc, 4 * uint(iy * aw + ix), c[0]);
-        atomic_add4(acc, 4 * uint((iy + 1) * aw + ix), c[2]);
+        acc_add(acc, iy * aw + ix, an, c[0]);
+        acc_add(acc, (iy + 1) * aw + ix, an, c[2]);
         if (!merger)
         {
-            atomic_add4(acc, 4 * uint(iy * aw + ix + 1), c[1]);
-            atomic_add4(acc, 4 * uint((iy + 1) * aw + ix + 1), c[3]);
+            acc_add(acc, iy * aw + ix + 1, an, c[1]);
+            acc_add(acc, (iy + 1) * aw + ix + 1, an, c[3]);
         }
     }
+}
+
+// the same splats without wave operations (no merging of shared cells: every pixel adds its in-place part and its 4
+// corner cells, plane layout): for GPUs where the 32-lane subgroup the merging needs is slow (integrated GPUs; the
+// driver picks the subgroup size here)
+[shader("compute")]
+[numthreads(32, SPLAT_BH, 1)]
+void k_splat_nw(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h,
+    uniform StructuredBuffer<float> Gp, uniform LevelField fp, uniform StructuredBuffer<float> Gn,
+    uniform LevelField fn, uniform RWStructuredBuffer<float> acc)
+{
+    const int x = int(gid.x) * 32 + int(gtid.x), y = int(gid.y) * SPLAT_BH + int(gtid.y), side = int(gid.z);
+    if (x >= w || y >= h)
+        return;
+    const int aw = w + 1, an = aw * (h + 1);
+    const int n = w * h, i = y * w + x;
+    const StructuredBuffer<float> pic = side != 0 ? N : P;
+    const StructuredBuffer<float> G = side != 0 ? Gn : Gp;
+    const LevelField f = side != 0 ? fn : fp;
+    const SideSample t = side_at(G, f, x, y);
+    if (t.st != 0.0f)
+        acc_add(acc, y * aw + x, an, float4(pic[i] * t.st, pic[n + i] * t.st, pic[2 * n + i] * t.st, t.st));
+    if (t.zero)
+        return;
+    const float px = float(x) + t.vx, py = float(y) + t.vy;
+    if (!(px >= 0.0f && px <= float(w - 1) && py >= 0.0f && py <= float(h - 1)))
+        return;
+    const float fix = floor(px), fiy = floor(py);
+    const int ix = int(fix), iy = int(fiy);
+    const float fx = px - fix, fy = py - fiy;
+    const float wa[4] = { (1.0f - fx) * (1.0f - fy), fx * (1.0f - fy), (1.0f - fx) * fy, fx * fy };
+    const float l0 = pic[i] * t.mc, l1 = pic[n + i] * t.mc, l2 = pic[2 * n + i] * t.mc;
+    const int cells[4] = { iy * aw + ix, iy * aw + ix + 1, (iy + 1) * aw + ix, (iy + 1) * aw + ix + 1 };
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+        acc_add(acc, cells[k], an, float4(l0 * wa[k], l1 * wa[k], l2 * wa[k], wa[k] * t.mc));
 }
 
 // ---- k_refine_strip7 -----------------------------------------------------------------------------------------------
@@ -216,12 +273,12 @@ int tix(int t, int j, int lx) { return (t * RS_CH + j) * RAW + lx; }
 int hix(int t, int s, int col) { return (t * RS_RING + s) * RS_W + col; }
 int vix(int t, int j, int col) { return (t * RS_CH + j) * RS_W + col; }
 
-[shader("compute")]
-[numthreads(32, 8, 1)]
-void k_refine_strip7(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
-    uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> vecs, uniform StructuredBuffer<float> d,
-    uniform StructuredBuffer<float> err, uniform int w, uniform int h, uniform int neg, uniform float eps,
-    uniform float wscale, uniform RWStructuredBuffer<float> outp)
+// G chunks per loop round, unrolled: G = RS_RING / RS_CH (4) makes the ring slots of a chunk compile-time constants
+// (immediate group-shared offsets instead of per-sample slot arithmetic in vector registers; 2.6x the code); G = 1 is
+// the plain chunk loop (smaller code, faster on integrated GPUs, k_refine_strip7_l)
+void refine_strip7_body<let G : int>(uint3 gtid, uint3 gid, StructuredBuffer<float> cur, StructuredBuffer<float> vecs,
+    StructuredBuffer<float> d, StructuredBuffer<float> err, int w, int h, int neg, float eps, float wscale,
+    RWStructuredBuffer<float> outp)
 {
     const int tid = int(gtid.y) * 32 + int(gtid.x), c = int(gid.z);
     const int x0 = int(gid.x) * RS_W, y0 = int(gid.y) * RS_H;
@@ -237,11 +294,9 @@ void k_refine_strip7(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
         qj[u] = q / RAW;
         qx[u] = q - qj[u] * RAW;
     }
-    // chunks in groups of RS_RING / RS_CH = 4: within a group the ring slots of a chunk are compile-time constants
-    // (immediate group-shared offsets instead of per-sample slot arithmetic in vector registers)
-    for (int m = 0; m < RNCH; m += RS_RING / RS_CH)
+    for (int m = 0; m < RNCH; m += G)
     [ForceUnroll]
-    for (int q = 0; q < RS_RING / RS_CH; q++)
+    for (int q = 0; q < G; q++)
     if (m + q < RNCH)
     {
         const int a0 = (m + q) * RS_CH;
@@ -338,115 +393,29 @@ void k_refine_strip7(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     }
 }
 
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void k_refine_strip7(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> vecs, uniform StructuredBuffer<float> d,
+    uniform StructuredBuffer<float> err, uniform int w, uniform int h, uniform int neg, uniform float eps,
+    uniform float wscale, uniform RWStructuredBuffer<float> outp)
+{
+    refine_strip7_body<RS_RING / RS_CH>(gtid, gid, cur, vecs, d, err, w, h, neg, eps, wscale, outp);
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void k_refine_strip7_l(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> vecs, uniform StructuredBuffer<float> d,
+    uniform StructuredBuffer<float> err, uniform int w, uniform int h, uniform int neg, uniform float eps,
+    uniform float wscale, uniform RWStructuredBuffer<float> outp)
+{
+    refine_strip7_body<1>(gtid, gid, cur, vecs, d, err, w, h, neg, eps, wscale, outp);
+}
+
 // ---- k_assign ------------------------------------------------------------------------------------------------------
-static const int MAX_COSTS = 32;
-static const float NO_SIDE_ERROR = 1.0e4f;
+#include "mvc_splat_assign.slang"
 
-struct Bias { float b[MAX_COSTS]; }
-
-groupshared float as_sb[MAX_COSTS];
-
-void occlusion_switch(inout float vx, inout float vy, float e, inout float ox, inout float oy, float oe, float thresh,
-    float ratio)
-{
-    if (e > oe)
-    {
-        if (e > thresh && e > ratio * oe)
-        {
-            vx = -ox;
-            vy = -oy;
-        }
-    }
-    else if (oe > thresh && oe > ratio * e)
-    {
-        ox = -vx;
-        oy = -vy;
-    }
-}
-
-void assign_pairs<let NB : int>(StructuredBuffer<float> rf, StructuredBuffer<float> ef, StructuredBuffer<float> rb,
-    StructuredBuffer<float> eb, int n, int np, int k, float lam, float lenc, inout float best, inout float vx,
-    inout float vy, inout float e, inout float ovx, inout float ovy, inout float oe)
-{
-    float ox[NB], oy[NB], lp[NB];
-    [ForceUnroll]
-    for (int p = 0; p < NB; p++)
-    {
-        // Branch-free, without a per-p guard: loads from valid (clamped) indices, then selects; entries p >= n get
-        // lp = +inf, so their pair costs are +inf (or NaN) and never pass a strict < (the same result as skipping
-        // them). In the CUDA output, guards and ternaries around loads became branches whose predicates Slang shares
-        // between the unrolled loops, which cost predicate spills.
-        const int pc = clamp(p, 0, max(n - 2, 0)), pe = min(p, n - 1);
-        ox[p] = select(p < n - 1, rb[2 * pc * np + k], 0.0f);
-        oy[p] = select(p < n - 1, rb[(2 * pc + 1) * np + k], 0.0f);
-        lp[p] = select(p < n, eb[pe * np + k] + lenc * (abs(ox[p]) + abs(oy[p])), INF);
-    }
-    float lpmin = INF, bmin = INF;
-    [ForceUnroll]
-    for (int p = 0; p < NB; p++)
-    {
-        lpmin = min(lpmin, lp[p]);
-        bmin = min(bmin, select(p < n, as_sb[p], INF));
-    }
-    const bool prune = lam > 0.0f;
-    static const int NQ = 4, Q = NB / NQ;
-    int pb = -1;
-    for (int i = 0; i < n; i++)
-    {
-        const int ic = clamp(i, 0, max(n - 2, 0));
-        const float cx = select(i < n - 1, rf[2 * ic * np + k], 0.0f), cy = select(i < n - 1, rf[(2 * ic + 1) * np + k], 0.0f);
-        const float ei = ef[i * np + k];
-        const float li = ei + lenc * (abs(cx) + abs(cy));
-        const float bi = as_sb[i];
-        if (prune && !((li + lpmin) + (bmin + bi) < best))
-            continue;
-        float qc[NQ];
-        int qp[NQ];
-        [ForceUnroll]
-        for (int q = 0; q < NQ; q++)
-        {
-            qc[q] = INF;
-            qp[q] = -1;
-        }
-        [ForceUnroll]
-        for (int j = 0; j < Q; j++)
-            [ForceUnroll]
-            for (int q = 0; q < NQ; q++)
-            {
-                const int p = q * Q + j;
-                const float t = li + lp[p];
-                const float pen = lam * (abs(cx + ox[p]) + abs(cy + oy[p]));
-                float c = t + pen;
-                c = c + (as_sb[p] + bi);
-                if (c < qc[q])
-                {
-                    qc[q] = c;
-                    qp[q] = p;
-                }
-            }
-        [ForceUnroll]
-        for (int q = 1; q < NQ; q++)
-            if (qc[q] < qc[0])
-            {
-                qc[0] = qc[q];
-                qp[0] = qp[q];
-            }
-        if (qc[0] < best)
-        {
-            best = qc[0];
-            vx = cx; vy = cy; e = ei;
-            pb = qp[0];
-        }
-    }
-    if (pb >= 0)
-    {
-        ovx = pb < n - 1 ? rb[2 * pb * np + k] : 0.0f;
-        ovy = pb < n - 1 ? rb[(2 * pb + 1) * np + k] : 0.0f;
-        oe = eb[pb * np + k];
-    }
-}
-
-// n = number of errors per side (candidates + zero); has_b == 0: forward side only (biased argmin); block 32 x 8
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void k_assign(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
@@ -455,64 +424,7 @@ void k_assign(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform Bias bias, uniform float lam, uniform float thresh, uniform float ratio, uniform float lenc,
     uniform RWStructuredBuffer<float> fwd, uniform RWStructuredBuffer<float> bwd)
 {
-    const int tid = int(gtid.y) * 32 + int(gtid.x);
-    if (tid < MAX_COSTS)
-        as_sb[tid] = bias.b[tid];
-    GroupMemoryBarrierWithGroupSync();
-    const int x = int(gid.x) * 32 + int(gtid.x), y = int(gid.y) * 8 + int(gtid.y);
-    if (x >= w || y >= h)
-        return;
-    const int np = w * h, k = y * w + x;
-    float best = INF, vx = 0.0f, vy = 0.0f, e = 0.0f, ovx = 0.0f, ovy = 0.0f, oe = 0.0f;
-    if (has_b == 0)
-    {
-        for (int i = 0; i < n; i++)
-        {
-            const float sx = i < n - 1 ? rf[2 * i * np + k] : 0.0f, sy = i < n - 1 ? rf[(2 * i + 1) * np + k] : 0.0f;
-            const float c = (ef[i * np + k] + lenc * (abs(sx) + abs(sy))) + as_sb[i];
-            if (c < best)
-            {
-                best = c;
-                vx = sx;
-                vy = sy;
-                e = ef[i * np + k];
-            }
-        }
-        fwd[k] = vx; fwd[np + k] = vy; fwd[2 * np + k] = e; fwd[3 * np + k] = 0.0f;
-        bwd[k] = 0.0f; bwd[np + k] = 0.0f; bwd[2 * np + k] = NO_SIDE_ERROR; bwd[3 * np + k] = 0.0f;
-        return;
-    }
-    if (lam == 0.0f)
-    {
-        float bb = INF;
-        for (int i = 0; i < n; i++)
-        {
-            const float cx = i < n - 1 ? rf[2 * i * np + k] : 0.0f, cy = i < n - 1 ? rf[(2 * i + 1) * np + k] : 0.0f;
-            const float c = (ef[i * np + k] + lenc * (abs(cx) + abs(cy))) + as_sb[i];
-            if (c < best)
-            {
-                best = c;
-                vx = cx; vy = cy; e = ef[i * np + k];
-            }
-        }
-        for (int p = 0; p < n; p++)
-        {
-            const float ox = p < n - 1 ? rb[2 * p * np + k] : 0.0f, oy = p < n - 1 ? rb[(2 * p + 1) * np + k] : 0.0f;
-            const float c = (eb[p * np + k] + lenc * (abs(ox) + abs(oy))) + as_sb[p];
-            if (c < bb)
-            {
-                bb = c;
-                ovx = ox; ovy = oy; oe = eb[p * np + k];
-            }
-        }
-    }
-    else if (n <= 16)
-        assign_pairs<16>(rf, ef, rb, eb, n, np, k, lam, lenc, best, vx, vy, e, ovx, ovy, oe);
-    else
-        assign_pairs<MAX_COSTS>(rf, ef, rb, eb, n, np, k, lam, lenc, best, vx, vy, e, ovx, ovy, oe);
-    occlusion_switch(vx, vy, e, ovx, ovy, oe, thresh, ratio);
-    fwd[k] = vx; fwd[np + k] = vy; fwd[2 * np + k] = e; fwd[3 * np + k] = 0.0f;
-    bwd[k] = ovx; bwd[np + k] = ovy; bwd[2 * np + k] = oe; bwd[3 * np + k] = 0.0f;
+    assign_body(gtid, gid, rf, ef, rb, eb, has_b, n, w, h, bias, lam, thresh, ratio, lenc, fwd, bwd);
 }
 
 // ---- k_boxs_h_* ----------------------------------------------------------------------------------------------------

@@ -77,7 +77,8 @@ namespace
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout pl = VK_NULL_HANDLE;
     VkPipeline p = VK_NULL_HANDLE;
-    uint32_t nbuf = 0;
+    uint32_t nbuf = 0;                  // bindings (storage buffers and the uniform buffers of ValBlock parameters)
+    std::vector<VkDescriptorType> type; // per binding
     bool ubo = false; // plain values in a uniform buffer at binding nbuf instead of push constants (see pc_to_ubo)
     bool ok = false;
   };
@@ -89,7 +90,9 @@ namespace
     VkInstance inst = VK_NULL_HANDLE;
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE;
-    VkQueue q = VK_NULL_HANDLE;
+    VkQueue q[2] = {};     // queues of one family: streams are spread over them (MVG_VK_QUEUES=1: one)
+    int nq = 1;
+    std::atomic<int> next_q{ 0 };
     uint32_t qf = 0;
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties mp{};
@@ -97,11 +100,12 @@ namespace
     uint32_t subgroup = 0; // default subgroup size
     bool budget = false;   // VK_EXT_memory_budget
     bool host_import = false; // VK_EXT_external_memory_host (detected; uploads use staging copies)
+    bool coop = false;        // VK_KHR_cooperative_matrix with int8 16 x 8 x 32 (subgroup): <kernel>_cm entry points
     bool uma = false;      // integrated GPU
     bool pc_ubo = false;   // kernels that index push-constant arrays at run time read them from a uniform buffer
     uint32_t mt_dev = 0, mt_host = 0;
     uint32_t max_push = 128, max_push_desc = 32;
-    std::mutex qmu; // queue submissions
+    std::mutex qmu[2]; // queue submissions
     std::mutex amu; // allocation maps
     std::map<uint64_t, Alloc *> by_addr;    // device buffers by device address
     std::map<uintptr_t, Alloc *> by_host;   // page-locked host buffers by host address
@@ -179,7 +183,7 @@ namespace
     VkBufferCreateInfo bi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     bi.size = a.size;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     if (vkCreateBuffer(d.dev, &bi, nullptr, &a.buf) != VK_SUCCESS)
       return false;
     VkMemoryRequirements req;
@@ -350,12 +354,15 @@ namespace
 struct MvgVkStream
 {
   std::mutex m;
+  int qi = 0; // its queue (Dev::q)
   VkCommandPool pool = VK_NULL_HANDLE;
   VkSemaphore tl = VK_NULL_HANDLE;
   uint64_t submitted = 0; // value signalled by the last submission
   VkCommandBuffer cb = VK_NULL_HANDLE; // recording
   int ncmd = 0;
-  bool need_barrier = false;
+  bool need_barrier = false;       // a command was recorded since the command buffer began
+  bool full_pending = false;       // the last command's buffers are unknown: the next command orders after it
+  std::vector<VkBuffer> rd_set, wr_set; // buffers read / written since the last barrier
   VkPipeline bound = VK_NULL_HANDLE;
   std::vector<std::pair<VkSemaphore, uint64_t>> waits; // for the next submission
   struct Pending
@@ -379,6 +386,7 @@ struct MvgVkStream
     pci.queueFamilyIndex = d.qf;
     if (vkCreateCommandPool(d.dev, &pci, nullptr, &pool) != VK_SUCCESS)
       return false;
+    qi = d.next_q++ % d.nq;
     VkSemaphoreTypeCreateInfo ti{ VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
     ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo si{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
@@ -447,6 +455,9 @@ struct MvgVkStream
       VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     ncmd = 0;
     need_barrier = false;
+    full_pending = false;
+    rd_set.clear();
+    wr_set.clear();
     bound = VK_NULL_HANDLE;
     return cb;
   }
@@ -454,12 +465,46 @@ struct MvgVkStream
   void order()
   {
     if (need_barrier)
-      barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
-          VK_ACCESS_TRANSFER_WRITE_BIT);
+      emit_barrier();
     need_barrier = true;
+    rd_set.clear();
+    wr_set.clear();
+    full_pending = true;
+  }
+  // (lock held) before a command that reads buffers rd and writes buffers wr: a barrier only when it touches what a
+  // command since the last barrier wrote, or writes what one read (hazard tracking per buffer; MVG_VK_FULL_BARRIERS=1:
+  // a barrier before every command, as order())
+  void order(const VkBuffer *rd, int nr, const VkBuffer *wr, int nw)
+  {
+    static const bool full = env_on("MVG_VK_FULL_BARRIERS");
+    auto in = [](const std::vector<VkBuffer> &v, VkBuffer b) { return std::find(v.begin(), v.end(), b) != v.end(); };
+    bool need = full_pending || full;
+    for (int i = 0; i < nr && !need; i++)
+      need = in(wr_set, rd[i]);
+    for (int i = 0; i < nw && !need; i++)
+      need = in(wr_set, wr[i]) || in(rd_set, wr[i]);
+    if (need && need_barrier)
+    {
+      emit_barrier();
+      rd_set.clear();
+      wr_set.clear();
+    }
+    full_pending = false;
+    need_barrier = true;
+    for (int i = 0; i < nr; i++)
+      if (!in(rd_set, rd[i]))
+        rd_set.push_back(rd[i]);
+    for (int i = 0; i < nw; i++)
+      if (!in(wr_set, wr[i]))
+        wr_set.push_back(wr[i]);
+  }
+  void emit_barrier()
+  {
+    barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+        VK_ACCESS_TRANSFER_WRITE_BIT);
   }
   // (lock held) staging memory for this recording (released when the submission has finished)
   bool stage(size_t bytes, char *&host, VkBuffer &buf, VkDeviceSize &off, uint64_t &addr, size_t align = 16)
@@ -517,8 +562,8 @@ struct MvgVkStream
     si.pSignalSemaphores = &tl;
     VkResult r;
     {
-      std::lock_guard<std::mutex> lk(d.qmu);
-      r = vkQueueSubmit(d.q, 1, &si, VK_NULL_HANDLE);
+      std::lock_guard<std::mutex> lk(d.qmu[qi]);
+      r = vkQueueSubmit(d.q[qi], 1, &si, VK_NULL_HANDLE);
     }
     if (r != VK_SUCCESS)
     {
@@ -785,6 +830,26 @@ namespace
     vkEnumerateDeviceExtensionProperties(d.pd, nullptr, &ne, ext.data());
     d.budget = has_ext(ext, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     d.host_import = has_ext(ext, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    // cooperative matrices: kernels with a <name>_cm variant (int8 16 x 8 x 32 products, e.g. the NNEDI3 predictor)
+    // run that one where the device has the shape (MVG_VK_COOP=0: never)
+    const bool coop_ext = has_ext(ext, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) && !(std::getenv("MVG_VK_COOP") &&
+      std::atoi(std::getenv("MVG_VK_COOP")) == 0);
+    if (coop_ext)
+    {
+      uint32_t nc = 0;
+      vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(d.pd, &nc, nullptr);
+      std::vector<VkCooperativeMatrixPropertiesKHR> cp(nc, { VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR });
+      vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(d.pd, &nc, cp.data());
+      for (auto &c : cp)
+        d.coop |= c.MSize == 16 && c.NSize == 8 && c.KSize == 32 && c.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+          c.BType == VK_COMPONENT_TYPE_SINT8_KHR && c.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+          c.ResultType == VK_COMPONENT_TYPE_SINT32_KHR && c.scope == VK_SCOPE_SUBGROUP_KHR;
+      for (auto &c : cp)
+        if (log)
+          std::fprintf(stderr, "mvtools_gpu: cooperative matrix %ux%ux%u types A %d B %d C %d R %d scope %d saturating %d\n",
+          c.MSize, c.NSize, c.KSize, (int)c.AType, (int)c.BType, (int)c.CType, (int)c.ResultType, (int)c.scope,
+          (int)c.saturatingAccumulation);
+    }
 
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT af{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
     VkPhysicalDeviceVulkan13Features f13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
@@ -819,6 +884,10 @@ namespace
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT afe{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
     afe.shaderBufferFloat32AtomicAdd = VK_TRUE;
     afe.shaderBufferFloat32Atomics = af.shaderBufferFloat32Atomics;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cme{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+    cme.cooperativeMatrix = VK_TRUE;
+    if (d.coop)
+      afe.pNext = &cme;
     VkPhysicalDeviceVulkan13Features e13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     e13.pNext = &afe;
     e13.subgroupSizeControl = f13.subgroupSizeControl;
@@ -865,14 +934,20 @@ namespace
       d.why = "no compute queue with timestamps";
       return false;
     }
-    const float prio = 1.0f;
     VkDeviceQueueCreateInfo qi{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
     qi.queueFamilyIndex = d.qf;
-    qi.queueCount = 1;
-    qi.pQueuePriorities = &prio;
+    // two queues where the family has them: work of different streams (uploads, downloads, the pipeline) overlaps
+    // (barriers order only the commands of one queue); cross-stream order comes from the events' semaphore waits
+    const char *eq = std::getenv("MVG_VK_QUEUES");
+    d.nq = qp[d.qf].queueCount >= 2 && !(eq && std::atoi(eq) == 1) ? 2 : 1;
+    const float prios[2] = { 1.0f, 1.0f };
+    qi.queueCount = (uint32_t)d.nq;
+    qi.pQueuePriorities = prios;
     std::vector<const char *> en = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME };
     if (d.budget)
       en.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (d.coop)
+      en.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.pNext = &e2;
     di.queueCreateInfoCount = 1;
@@ -886,7 +961,8 @@ namespace
       return false;
     }
     volkLoadDevice(d.dev);
-    vkGetDeviceQueue(d.dev, d.qf, 0, &d.q);
+    for (int i = 0; i < d.nq; i++)
+      vkGetDeviceQueue(d.dev, d.qf, (uint32_t)i, &d.q[i]);
 
     VkQueryPoolCreateInfo qpi{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
     qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -970,11 +1046,11 @@ namespace
     if (log)
       std::fprintf(stderr,
         "mvtools_gpu: using Vulkan device %d: %s (%s, api %u.%u.%u, subgroup %u, size control %d, push constants %u B, "
-        "push descriptors %u, shared %u B, external host memory %d, queue family %u, "
+        "push descriptors %u, shared %u B, external host memory %d, queue family %u x %d, cooperative matrix int8 %d, "
         "run-time indexed push constants from uniform buffers %d)\n",
         pick, d.props.deviceName, d.uma ? "integrated" : "discrete", VK_API_VERSION_MAJOR(d.props.apiVersion),
         VK_API_VERSION_MINOR(d.props.apiVersion), VK_API_VERSION_PATCH(d.props.apiVersion), d.subgroup, d.sub_ctl,
-        d.max_push, d.max_push_desc, d.props.limits.maxComputeSharedMemorySize, d.host_import, d.qf, d.pc_ubo);
+        d.max_push, d.max_push_desc, d.props.limits.maxComputeSharedMemorySize, d.host_import, d.qf, d.nq, d.coop, d.pc_ubo);
     d.why.clear();
     return true;
   }
@@ -1062,8 +1138,12 @@ namespace
     Dev &d = D();
     const mvg::vk::KernelInfo &k = *P.k;
     for (uint16_t i = 0; i < k.nparam; i++)
-      if (k.param[i].kind == mvg::vk::KParam::BUF)
+      if (k.param[i].kind == mvg::vk::KParam::BUF || k.param[i].kind == mvg::vk::KParam::UBO)
         P.nbuf = std::max<uint32_t>(P.nbuf, k.param[i].a + 1u);
+    P.type.assign(P.nbuf, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    for (uint16_t i = 0; i < k.nparam; i++)
+      if (k.param[i].kind == mvg::vk::KParam::UBO)
+        P.type[k.param[i].a] = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     if (P.nbuf + 1 > d.max_push_desc || k.push_bytes > d.max_push)
     {
       std::fprintf(stderr, "mvtools_gpu: kernel %s needs %u buffers / %u push-constant bytes (device: %u / %u)\n", k.name,
@@ -1085,7 +1165,7 @@ namespace
     }
     std::vector<VkDescriptorSetLayoutBinding> bs(P.nbuf + (P.ubo ? 1 : 0));
     for (uint32_t i = 0; i < P.nbuf; i++)
-      bs[i] = { i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+      bs[i] = { i, P.type[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     if (P.ubo)
       bs[P.nbuf] = { P.nbuf, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
     VkDescriptorSetLayoutCreateInfo li{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
@@ -1166,8 +1246,17 @@ namespace
     {
       P = new Pipe;
       P->k = find_kernel(name);
+      if (P->k && d.coop)
+      {
+        // the cooperative-matrix variant of the kernel, when it has one (same parameters, same results)
+        const mvg::vk::KernelInfo *c = find_kernel((std::string(name) + "_cm").c_str());
+        if (c && !c->why)
+          P->k = c;
+      }
       if (!P->k)
         std::fprintf(stderr, "mvtools_gpu: kernel %s is not part of this library\n", name);
+      else if (P->k->why)
+        std::fprintf(stderr, "mvtools_gpu: kernel %s is not available on Vulkan: %s\n", name, P->k->why);
       else
         P->ok = make_pipe(*P);
     }
@@ -1256,7 +1345,7 @@ namespace
           stage_put(tmp);
           return fail(cudaErrorLaunchFailure);
         }
-        s->order();
+        s->order(&ls.buf, 1, &tmp->buf, 1);
         std::vector<VkBufferCopy> rg(height);
         for (size_t y = 0; y < height; y++)
           rg[y] = { ls.off + y * spitch, y * width, width };
@@ -1290,7 +1379,7 @@ namespace
           std::memcpy(h + y * width, (const char *)src + y * spitch, width);
         spitch = width;
       }
-      s->order();
+      s->order(&ls.buf, 1, &ld.buf, 1);
       if (spitch == width && dpitch == width)
       {
         const VkBufferCopy rg{ ls.off, ld.off, width * height };
@@ -1327,7 +1416,7 @@ namespace
       const uint32_t pattern = b | (b << 8) | (b << 16) | (b << 24);
       // the 4-byte aligned middle by vkCmdFillBuffer, the edges from staging bytes
       const VkDeviceSize a0 = (off + 3) / 4 * 4, a1 = std::max(a0, (off + bytes) / 4 * 4);
-      s->order();
+      s->order(nullptr, 0, &a->buf, 1);
       if (a1 > a0)
         vkCmdFillBuffer(s->cb, a->buf, a0, a1 - a0, pattern);
       const VkDeviceSize head = std::min<VkDeviceSize>(a0, off + bytes) - off, tail = off + bytes - std::max(a1, off + head);
@@ -1463,10 +1552,12 @@ namespace mvg
       wr[j] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
       wr[j].dstBinding = j;
       wr[j].descriptorCount = 1;
-      wr[j].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      wr[j].descriptorType = P->type[j];
       wr[j].pBufferInfo = &bi[j];
     }
-    int tab_i[8], ntab = 0;
+    int tab_i[8], ntab = 0, blk_i[8], nblk = 0;
+    VkBuffer rdb[160], wrb[160]; // buffers the launch reads / writes (hazard tracking)
+    int nrd = 0, nwr = 0;
     for (int i = 0; i < K.nparam; i++)
     {
       const vk::KParam &kp = K.param[i];
@@ -1493,6 +1584,10 @@ namespace mvg
           return fail(cudaErrorInvalidValue);
         }
         bi[kp.a] = { al->buf, off, VK_WHOLE_SIZE };
+        if (kp.b)
+          wrb[nwr++] = al->buf;
+        else
+          rdb[nrd++] = al->buf;
         VkWriteDescriptorSet &w = wr[kp.a];
         w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
         w.dstBinding = kp.a;
@@ -1510,6 +1605,18 @@ namespace mvg
         }
         std::memcpy(push + kp.a, a.data(i), kp.b);
       }
+      else if (kp.kind == vk::KParam::UBO)
+      {
+        // a ValBlock: the struct's bytes in staging memory, bound as a uniform buffer (below)
+        if ((ak != Args::BLOCK && ak != Args::VAL) || a.size(i) != kp.b || nblk == 8)
+        {
+          warn_once(std::string("u:") + k.name + a.name(i), std::string("kernel ") + k.name + ", argument " + a.name(i) +
+            ": " + std::to_string(a.size(i)) + " bytes of plain values, the entry point's block has " +
+            std::to_string(kp.b));
+          return fail(cudaErrorInvalidValue);
+        }
+        blk_i[nblk++] = i;
+      }
       else
       {
         if (ak != Args::TAB || ntab == 8)
@@ -1518,6 +1625,17 @@ namespace mvg
         std::memcpy(&n, a.data(i), sizeof n);
         std::memcpy(push + kp.a, &n, sizeof n);
         tab_i[ntab++] = i;
+        for (int e = 0; e < a.tab_size(i) && e < 64; e++)
+        {
+          VkDeviceSize off = 0;
+          Alloc *al = find_dev(a.tab_entry(i, e), off);
+          if (!al)
+            continue;
+          VkBuffer *set = kp.kind == vk::KParam::TABW ? wrb : rdb;
+          int &cnt = kp.kind == vk::KParam::TABW ? nwr : nrd;
+          if (cnt < 160 && std::find(set, set + cnt, al->buf) == set + cnt)
+            set[cnt++] = al->buf;
+        }
       }
     }
     MvgVkStream *s = S(st);
@@ -1543,6 +1661,20 @@ namespace mvg
         }
         std::memcpy(push + K.param[i].b, &addr, 8);
       }
+      for (int t = 0; t < nblk; t++)
+      {
+        const int i = blk_i[t];
+        const vk::KParam &kp = K.param[i];
+        char *h;
+        VkBuffer ub;
+        VkDeviceSize uo;
+        uint64_t addr;
+        const size_t ua = (size_t)std::max<VkDeviceSize>(16, d.props.limits.minUniformBufferOffsetAlignment);
+        if (!s->stage(kp.b, h, ub, uo, addr, ua))
+          return fail(cudaErrorMemoryAllocation);
+        std::memcpy(h, a.data(i), kp.b);
+        bi[kp.a] = { ub, uo, kp.b };
+      }
       uint32_t nw = P->nbuf;
       if (P->ubo)
       {
@@ -1563,7 +1695,7 @@ namespace mvg
         wr[nw].pBufferInfo = &bi[nw];
         nw++;
       }
-      s->order();
+      s->order(rdb, nrd, wrb, nwr);
       if (s->bound != P->p)
       {
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, P->p);
@@ -1648,6 +1780,8 @@ cudaError_t cudaDeviceGetAttribute(int *v, cudaDeviceAttr a, int)
   case cudaDevAttrMaxSharedMemoryPerMultiprocessor: *v = (int)l.maxComputeSharedMemorySize; break;
   case cudaDevAttrReservedSharedMemoryPerBlock: *v = 0; break;
   case cudaDevAttrMultiProcessorCount: *v = 1; break;
+  case cudaDevAttrComputeCapabilityMajor: *v = 9; break; // the newest code paths (as cudaGetDeviceProperties)
+  case cudaDevAttrComputeCapabilityMinor: *v = 0; break;
   case cudaDevAttrL2CacheSize: *v = D().uma ? (8 << 20) : (32 << 20); break; // not reported by Vulkan: a typical size
   default: *v = 0;
   }

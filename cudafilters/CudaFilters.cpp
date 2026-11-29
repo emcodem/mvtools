@@ -96,6 +96,7 @@ namespace cf
     {
       ok = true;
       why = "";
+      features = mvfeat::of_library(dynlib::symbol(lib, "mvcuda_features"));
     }
   }
 
@@ -141,13 +142,17 @@ namespace cf
   bool gpu_decide(const char *name, const char *cpu_name, bool ok, const char *why, IScriptEnvironment *env)
   {
     CudaLib &lib = CudaLib::get();
-    if (ok && lib.ok)
+    const unsigned need = mvfeat::of_filter(name);
+    const bool has = (lib.features & need) == need;
+    if (ok && lib.ok && has)
     {
       if (log_enabled())
         std::fprintf(stderr, "%s: GPU\n", name);
       return true;
     }
-    const char *reason = !lib.ok ? lib.why : (why ? why : "this format or these settings are not supported on the GPU");
+    const char *reason = !lib.ok ? lib.why
+      : !has ? "the GPU library loaded (mvtools_gpu, Vulkan) has no GPU version of this filter yet"
+      : (why ? why : "this format or these settings are not supported on the GPU");
     if (cpu_fallback_allowed(env))
     {
       if (log_enabled())
