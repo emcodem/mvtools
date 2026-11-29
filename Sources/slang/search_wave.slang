@@ -131,23 +131,79 @@ void ws_st<let PB : int>(int i, uint v)
     else
         w_src16[i] = v;
 }
+// sample s of a packed group-shared word array (CUDA: one 8-bit / 16-bit shared load; the words are little-endian)
+[ForceInline]
+int sh_u8(__constref uint a[768], int s)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "int(((const unsigned char *)($0))[$1])";
+    default:
+        return int((a[s >> 2] >> uint(8 * (s & 3))) & 0xffu);
+    }
+}
+[ForceInline]
+int sh_u16(__constref uint a[1536], int s)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "int(((const unsigned short *)($0))[$1])";
+    default:
+        return int((a[s >> 1] >> uint(16 * (s & 1))) & 0xffffu);
+    }
+}
 // sample s of the source block
+[ForceInline]
 int ws_smp<let PB : int>(int s)
 {
     if (PB == 1)
-        return int((ws_ld<1>(s >> 2) >> uint(8 * (s & 3))) & 0xffu);
-    return int((ws_ld<2>(s >> 1) >> uint(16 * (s & 1))) & 0xffffu);
+        return sh_u8(w_src8, s);
+    return sh_u16(w_src16, s);
 }
 
-// sample e of reference plane k
+// sample e of a plane as one 8-bit / 16-bit load (CUDA: the buffer's device pointer, read-only path)
+[ForceInline]
+int ld_smp8(StructuredBuffer<uint> b, int e)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "int(__ldg((const unsigned char *)(($0).data) + ($1)))";
+    default:
+        return int((b[e >> 2] >> uint(8 * (e & 3))) & 0xffu);
+    }
+}
+[ForceInline]
+int ld_smp16(StructuredBuffer<uint2> b, int e)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "int(__ldg((const unsigned short *)(($0).data) + ($1)))";
+    default:
+        const uint2 w = b[e >> 2];
+        const uint x = (e & 2) != 0 ? w.y : w.x;
+        return int((x >> uint(16 * (e & 1))) & 0xffffu);
+    }
+}
+
+// sample e of reference plane k (CUDA: one sample load; the indirect tables: through the containing word)
 [ForceInline]
 int wr_smp<let PB : int, let N32 : int, let N64 : int>(BufTab<uint, N32> r32, BufTab<uint2, N64> r64, int k, int e)
 {
+#if !defined(MVG_TAB_INDIRECT)
+    if (PB == 1)
+        return ld_smp8(r32.p[k], e);
+    return ld_smp16(r64.p[k], e);
+#else
     if (PB == 1)
         return int((r32.ld(k, e >> 2) >> uint(8 * (e & 3))) & 0xffu);
     const uint2 w = r64.ld(k, e >> 2);
     const uint x = (e & 2) != 0 ? w.y : w.x;
     return int((x >> uint(16 * (e & 1))) & 0xffffu);
+#endif
 }
 
 // sample e of source plane k (word view)
@@ -384,6 +440,17 @@ int grp_sum<let GW : int>(int v)
         v += wave_xor(v, o);
     return v;
 }
+// two sums over the GW lanes of a group, the shuffles of both in one loop
+[ForceInline]
+void grp_sum2<let GW : int>(inout int a, inout int b)
+{
+    [ForceUnroll]
+    for (int o = GW / 2; o > 0; o >>= 1)
+    {
+        a += wave_xor(a, o);
+        b += wave_xor(b, o);
+    }
+}
 
 // the SADs of candidate c (lane col == 0 of its group): into w_sl / w_sc, and with FOLD its cost into the group-wide
 // minimum (cost << 8 | c), or the batch flagged when a cost part is negative or the key would not fit 32 bits (the
@@ -500,8 +567,7 @@ void eval_grp<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 
             }
         }
     }
-    sum_l = grp_sum<GW>(sum_l);
-    sum_c = grp_sum<GW>(sum_c);
+    grp_sum2<GW>(sum_l, sum_c);
     sl = sum_l;
     sc = scale_chroma(sum_c, w_a.chroma_scale);
 }
@@ -733,9 +799,10 @@ void sp_sm<let PB : int, let GW : int, let BSY : int, let CHH : int>(int col, bo
             }
         }
     }
-    sum_l = grp_sum<GW>(sum_l);
     if (CHH > 0)
-        sum_c = grp_sum<GW>(sum_c);
+        grp_sum2<GW>(sum_l, sum_c);
+    else
+        sum_l = grp_sum<GW>(sum_l);
     sl = sum_l;
     sc = scale_chroma(sum_c, w_a.chroma_scale);
 }
@@ -1182,8 +1249,7 @@ void eval_grp_g<let PB : int, let GW : int>(WGeo g, int cx, int cy, int col, boo
             }
         }
     }
-    sum_l = grp_sum<GW>(sum_l);
-    sum_c = grp_sum<GW>(sum_c);
+    grp_sum2<GW>(sum_l, sum_c);
     sl = sum_l;
     sc = scale_chroma(sum_c, w_a.chroma_scale);
 }
