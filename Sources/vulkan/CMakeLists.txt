@@ -43,9 +43,9 @@ set(_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/spv")
 file(MAKE_DIRECTORY "${_host_dir}" "${_stub_dir}" "${_spv_dir}")
 
 # ---- kernels: SPIR-V per entry point ------------------------------------------------------------------------------------
-set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr" CACHE STRING
+set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_aux;search_recalc;comp;flow" CACHE STRING
   "Slang kernel files (Sources/slang/<name>.slang) compiled into mvtools_gpu")
-set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr" CACHE STRING
+set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample" CACHE STRING
   "kernel files compiled with -fp-mode precise (exact variants)")
 set(MVTOOLS_VULKAN_SLANG_OPT "-O3" CACHE STRING "slangc optimisation flag of the SPIR-V kernels")
 file(GLOB _slang_modules CONFIGURE_DEPENDS "${_slang_dir}/mvc_*.slang")
@@ -100,10 +100,17 @@ endforeach()
 
 # ---- host code: the shared sources of Sources/cuda as C++ -----------------------------------------------------------------
 # headers with hand-written kernels (host-only copies next to the units that include them)
-set(_host_headers mvcuda_splat.cuh mvcuda_splat_me.cuh mvcuda_splat_mo.cuh mvcuda_splat_ctx.cuh)
+set(_host_headers mvcuda_splat.cuh mvcuda_splat_me.cuh mvcuda_splat_mo.cuh mvcuda_splat_ctx.cuh
+  mvcuda_analyse.cu mvcuda_super.cu mvcuda_recalc.cu mvcuda_flow.cu mvcuda_refine.cuh mvcuda_vec4.cuh
+  mvc_slang_prelude_search.h mvc_slang_prelude_nnedi3.h)
 # units: device frames and pools, SplatFps (both variants) and the Slang launchers of SplatFps
-set(_host_units mvcuda_core.cu mvcuda_frames.cu mvcuda_splat.cu mvcuda_splat_fast.cu mvcuda_splat_exact.cu
-  mvcuda_splat_slang.cu mvcuda_splatf_slang.cu mvcuda_splatx_slang.cu mvcuda_splatpc_slang.cu)
+# + the frame pipeline and the search (QTGMC chain); NVIDIA hardware-engine units (nvofa, nvenc) stay CUDA-only
+file(GLOB _launchers RELATIVE "${_cuda_dir}" CONFIGURE_DEPENDS "${_cuda_dir}/mvcuda_*_slang.cu")
+set(_host_units mvcuda.cu mvcuda_core.cu mvcuda_frames.cu mvcuda_splat.cu mvcuda_splat_fast.cu mvcuda_splat_exact.cu
+  mvcuda_resample.cu mvcuda_temporal.cu mvcuda_merge.cu mvcuda_kobs.cu mvcuda_nnedi3.cu mvcuda_comp.cu
+  mvcuda_analyse_16.cu mvcuda_analyse_8.cu mvcuda_analyse_16_p1.cu mvcuda_analyse_8_p1.cu mvcuda_analyse_16_p2.cu
+  mvcuda_analyse_8_p2.cu mvcuda_analyse_16_p3.cu mvcuda_analyse_8_p3.cu mvcuda_super_8.cu mvcuda_super_16.cu
+  mvcuda_recalc_8.cu mvcuda_recalc_16.cu mvcuda_flow_8.cu mvcuda_flow_16.cu ${_launchers})
 set(_host_srcs)
 set(_host_deps)
 foreach(_f IN LISTS _host_headers)
@@ -189,4 +196,15 @@ if(WIN32)
   set_target_properties(vk_stage_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
 else()
   target_link_libraries(vk_stage_test PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+# vk_super_test <library A> <library B> <in.raw> ...: MSuper (mvcuda_super_host) of two libraries compared
+add_executable(vk_super_test tests/vk_super_test.cpp)
+target_include_directories(vk_super_test PRIVATE "${_cuda_dir}")
+set_target_properties(vk_super_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+if(WIN32)
+  target_compile_definitions(vk_super_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  set_target_properties(vk_super_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+else()
+  target_link_libraries(vk_super_test PRIVATE ${CMAKE_DL_LIBS})
 endif()

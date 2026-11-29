@@ -26,6 +26,8 @@
 #define __shared__
 #define __constant__
 #define __launch_bounds__(...)
+#define __maxnreg__(...)
+#define __align__(n) alignas(n)
 #define __restrict__ __restrict
 #define __grid_constant__
 
@@ -87,6 +89,8 @@ inline float2 make_float2(float x, float y) { return { x, y }; }
 inline float4 make_float4(float x, float y, float z, float w) { return { x, y, z, w }; }
 inline int2 make_int2(int x, int y) { return { x, y }; }
 inline uint2 make_uint2(unsigned x, unsigned y) { return { x, y }; }
+inline uint4 make_uint4(unsigned x, unsigned y, unsigned z, unsigned w) { return { x, y, z, w }; }
+inline int4 make_int4(int x, int y, int z, int w) { return { x, y, z, w }; }
 inline float __int_as_float(int v) { float f; std::memcpy(&f, &v, 4); return f; }
 inline int __float_as_int(float v) { int i; std::memcpy(&i, &v, 4); return i; }
 inline float __uint_as_float(unsigned v) { float f; std::memcpy(&f, &v, 4); return f; }
@@ -114,6 +118,8 @@ enum cudaDeviceAttr
 {
   cudaDevAttrMaxSharedMemoryPerBlock = 8,
   cudaDevAttrMultiProcessorCount = 16,
+  cudaDevAttrComputeCapabilityMajor = 75,
+  cudaDevAttrComputeCapabilityMinor = 76,
   cudaDevAttrL2CacheSize = 38,
   cudaDevAttrMaxSharedMemoryPerMultiprocessor = 81,
   cudaDevAttrMaxSharedMemoryPerBlockOptin = 97,
@@ -168,6 +174,13 @@ cudaError_t cudaMemcpy2DAsync(void *dst, size_t dpitch, const void *src, size_t 
   cudaMemcpyKind kind, cudaStream_t s = nullptr);
 cudaError_t cudaMemcpy2D(void *dst, size_t dpitch, const void *src, size_t spitch, size_t width, size_t height,
   cudaMemcpyKind kind);
+// device symbols (__device__ / __constant__ variables) are host variables here: a copy from one is a plain copy
+template <class T> cudaError_t cudaMemcpyFromSymbol(void *dst, const T &sym, size_t bytes, size_t offset = 0,
+  cudaMemcpyKind = cudaMemcpyDeviceToHost)
+{
+  std::memcpy(dst, (const char *)&sym + offset, bytes);
+  return cudaSuccess;
+}
 cudaError_t cudaMemsetAsync(void *p, int value, size_t bytes, cudaStream_t s = nullptr);
 cudaError_t cudaMemset(void *p, int value, size_t bytes);
 

@@ -2,14 +2,17 @@
 
 #include "mvcuda.h"
 #include "mvcuda_internal.h"
+#ifndef MVG_VULKAN // the Vulkan library (mvtools_gpu) has its own information entries and no NVIDIA engines
 #include "mvcuda_nvofa.h"
 #include "mvcuda_nvenc.h"
+#endif
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -54,6 +57,7 @@ __global__ void sad_blocks_kernel(const pixel_t *src, const pixel_t *ref, int pi
   }
 }
 
+#ifndef MVG_VULKAN
 extern "C" int mvcuda_api_version()
 {
   return MVCUDA_API_VERSION;
@@ -63,6 +67,14 @@ extern "C" int mvcuda_api_version()
 extern "C" int mvcuda_device_count()
 {
   return mvc::usable_device_count();
+}
+
+extern "C" unsigned mvcuda_features(void)
+{
+  // all (the hardware engines report their own availability); MVCUDA_FEATURES (a number) limits them for tests
+  if (const char *e = std::getenv("MVCUDA_FEATURES"))
+    return (unsigned)std::strtoul(e, nullptr, 0);
+  return ~0u;
 }
 
 extern "C" int mvcuda_device_info(int device, char *name, int name_len, int *cc_major, int *cc_minor,
@@ -134,6 +146,7 @@ extern "C" int mvcuda_selftest()
 
   return (got == expected) ? 0 : -3;
 }
+#endif
 
 // ---- public entry points: dispatch on the sample type (8-bit -> *_8, 9..16 bit -> *_16) ------------------------------
 
@@ -199,6 +212,7 @@ extern "C" int mvcuda_analyse_token(const MvCudaSuperParams *sp, const MvCudaAna
     : mvcuda_analyse_token_16(sp, ap, src_token, ref_token, payload, payload_words);
 }
 
+#ifndef MVG_VULKAN
 extern "C" int mvcuda_nvof_token_8(const MvCudaSuperParams *, const MvCudaNvofParams *, unsigned long long, unsigned long long, int *, int);
 extern "C" int mvcuda_nvof_token_16(const MvCudaSuperParams *, const MvCudaNvofParams *, unsigned long long, unsigned long long, int *, int);
 
@@ -259,6 +273,7 @@ extern "C" int mvcuda_nvenc_available(int codec, char *why, int why_len)
   }
   return r;
 }
+#endif
 
 extern "C" int mvcuda_flow_host_8(const MvCudaSuperParams *, const MvCudaFlowParams *, const void *const[3], const int[3],
   const void *const[3], const int[3], const int *, const int *, const int *, const int *, void *const[3], const int[3],

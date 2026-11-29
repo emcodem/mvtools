@@ -7,6 +7,7 @@
 
 #include "avisynth.h"
 #include "cuda/mvcuda.h"
+#include "cuda/mvcuda_features.h"
 
 #include <atomic>
 #include <chrono>
@@ -214,6 +215,8 @@ public:
 
   // why usable() is false (library missing, API mismatch, no device, disabled); "" when usable
   const char *unusable_reason() const { return _why; }
+  // whether the loaded library has feature f (MVCUDA_FEAT_*; 0: none needed)
+  bool has_feature(unsigned f) const { return (_features & f) == f; }
 
   // Whether a Cuda* filter that cannot run on the GPU may run its CPU code instead: the script global
   // cuda_cpu_fallback (AviSynth+; must be set before the filter is created), else the environment variable
@@ -224,6 +227,7 @@ private:
   GpuBackend();
   bool _usable;
   const char *_why;
+  unsigned _features = 0;
   std::atomic<long> _users;
 };
 
@@ -240,6 +244,8 @@ public:
     const GpuBackend &g = GpuBackend::instance();
     if (!g.usable())
       _why = g.unusable_reason();
+    else if (!g.has_feature(mvfeat::of_filter(name)))
+      _why = "the GPU library loaded (mvtools_gpu, Vulkan) has no GPU version of this filter yet";
   }
   GpuCheck &need(bool cond, const char *why)
   {
