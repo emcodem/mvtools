@@ -6185,7 +6185,9 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
             (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
         }
         else if (a.try_many)
-#if MVC_ANALYSE_SPLIT
+#if defined(MVG_VULKAN)
+          return -2; // trymany without the per-wave Refines has no Slang form: the CPU search does the frame
+#elif MVC_ANALYSE_SPLIT
           MVC_AN_PARTS::search_tm_launch(&a, a.n_slices, shm, st);
 #else
           k_search<true><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a);
@@ -6207,6 +6209,10 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
             mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), false, st, fa, (const void *const *)a.src,
               (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
           }
+#ifdef MVG_VULKAN
+          else if (fix_level)
+            return -2; // the wavefront slice instances of k_search_fix have no Slang form: the CPU search does the frame
+#else
           else if (fix_level && wf)
           {
             switch (fix_eval_id(a))
@@ -6231,6 +6237,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
             default: k_search_fix<0><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a); break;
             }
           }
+#endif
           else if (a.exh_fast && mvc_slang_search::on_exh() && a.ticket == a.bad_flag + 1)
           {
             // the Slang form of k_search<false> with the parallel exhaustive pass of radius > 3 (MVC_SLANG=exh)
@@ -6246,7 +6253,11 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
               (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
           }
           else
+#ifdef MVG_VULKAN
+            return -2; // no Slang form for this call: the CPU search does the frame
+#else
             k_search<false><<<a.n_slices, SEARCH_THREADS, shm, st>>>(a);
+#endif
         }
       }
       AN_CHECK(cudaGetLastError());
@@ -6297,6 +6308,11 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       }
       if (!wave_gen && !d_wc && mvc_slang_wave::on_wave())
         slang_wave(wc, wave_gw, d_pay, st); // the Slang form of the fixed-plan k_wave (MVC_SLANG=search)
+#ifdef MVG_VULKAN
+      else
+        return -2; // the general wavefront kernel (trymany, predictor clips, general plans) has no Slang form: the CPU
+                   // search does the frame
+#else
       else
       switch (wave_gw)
       {
@@ -6305,6 +6321,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       case 16: launch_wave<16>(wc, d_wc, wave_gen, st); break;
       default: launch_wave<32>(wc, d_wc, wave_gen, st); break;
       }
+#endif
       AN_CHECK(cudaGetLastError());
 #ifdef MVC_WAVE_TIMING
       {
