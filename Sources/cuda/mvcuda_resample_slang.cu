@@ -1,19 +1,12 @@
 // Host launchers of the Slang resampling kernels (see mvcuda_resample_slang.h), written against the mvg launch layer
 #include "mvcuda_resample_slang.h"
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "resample_slang.cu"
 
 namespace mvc_slang_rs
 {
   using namespace mvc_rs;
-
-  bool on()
-  {
-    static const bool v = mvg::slang_on("resample");
-    return v;
-  }
 
   namespace
   {
@@ -121,11 +114,3 @@ namespace mvc_slang_rs
     mvg::dispatch(b16 ? MVG_KERNEL(k_bb_final_u16) : MVG_KERNEL(k_bb_final_u8), gf, dim3(128), st, a3);
   }
 }
-#else
-namespace mvc_slang_rs
-{
-  bool on() { return false; }
-  void launch(const mvc_rs::RsPlanes &, int, int, bool, cudaStream_t) {}
-  void backblend(const mvc_rs::BbParams &, int, int, int, int, cudaStream_t) {}
-}
-#endif

@@ -18,192 +18,20 @@
 
 namespace SPLAT_NS
 {
-  static_assert(splat::CHROMA_HB_TAPS == 7, "k_s0 lists 7 half-band taps");
-  constexpr float HB0 = splat::CHROMA_HB[0], HB1 = splat::CHROMA_HB[1], HB2 = splat::CHROMA_HB[2],
-    HB3 = splat::CHROMA_HB[3], HB4 = splat::CHROMA_HB[4], HB5 = splat::CHROMA_HB[5], HB6 = splat::CHROMA_HB[6];
-  constexpr float C420_0 = splat::CHROMA_420[0], C420_1 = splat::CHROMA_420[1], C420_2 = splat::CHROMA_420[2];
+  static_assert(splat::CHROMA_HB_TAPS == 7, "the input conversion (k_s0) lists 7 half-band taps");
 
-  // Code planes of one picture in device memory (Y, U, V packed: Y W x H, chroma cw x ch), T = uint8_t (8 bit) or
-  // uint16_t; the format as MvCudaSplatParams gives it. The arithmetic is that of splat_core.cpp (input_rows /
-  // output_rows, to_val / to_code), operation by operation.
+  // Code planes of one picture in device memory (Y, U, V packed: Y W x H, chroma cw x ch), 8-bit codes in bytes, more
+  // in 16-bit words; the format as MvCudaSplatParams gives it. The conversions (k_s0 in, k_s11 out) follow
+  // splat_core.cpp (input_rows / output_rows, to_val / to_code) operation by operation.
   using CodeFmt = mvc_slang::CodeFmt; // W, H, cw, ch, bits, sub_w, sub_h, centre
-
-  // ---- input: codes -> 4:4:4 samples: value = (code - 2^(b-1)) / 2^(b-8); chroma 4:2:0 -> 4:2:2 by the 3 vertical
-  // taps CHROMA_420 (MPEG-2 siting), 4:2:2 -> 4:4:4 by the 14-tap half-band (edge clamp): the even samples are the
-  // input samples, the odd ones lie half way between two of them
-  __device__ __forceinline__ float to_val(int code, int bits)
-  {
-    // 1 / 2^(bits-8) exactly (pow2_recip: the same float as the division)
-    const float mid = (float)(1 << (bits - 1)), inv = pow2_recip(bits - 8);
-    return ((float)code - mid) * inv;
-  }
-
-  // chroma sample (j, y) at the 4:2:2 stage (full height): the code itself, or the vertical 4:2:0 interpolation
-  template <class T> __device__ __forceinline__ float chroma422(const T *s, const CodeFmt &f, int j, int y)
-  {
-    if (!f.sub_h)
-      return to_val(s[(size_t)y * f.cw + j], f.bits);
-    const int r = y >> 1, t = (y & 1) ? min(r + 1, f.ch - 1) : max(r - 1, 0),
-              a = (y & 1) ? max(r - 1, 0) : min(r + 1, f.ch - 1);
-    float acc = C420_0 * to_val(s[(size_t)r * f.cw + j], f.bits);
-    acc = acc + C420_1 * to_val(s[(size_t)t * f.cw + j], f.bits);
-    acc = acc + C420_2 * to_val(s[(size_t)a * f.cw + j], f.bits);
-    return acc;
-  }
-
-  // block 32 x 8 (blockDim.x == S0_BW); chroma with horizontal subsampling: thread x = input sample j makes outputs 2 j
-  // and 2 j + 1 from the block's 4:2:2-stage samples, converted once into shared memory (edge clamp)
-  constexpr int S0_BW = 32, S0_TH = 8, S0_L = splat::CHROMA_HB_TAPS - 1, S0_R = splat::CHROMA_HB_TAPS;
-  constexpr int S0_SPAN = S0_BW + S0_L + S0_R;
 
   // the padded grid (GW x GH per plane, picture at px, py) that k_s0 also writes; pad null: none
   struct PadOut { float *pad; int GW, GH, px, py; };
-
-  template <class T> __global__ void k_s0(const T *codes, CodeFmt f, float *out, PadOut po)
-  {
-    const int W = f.W, H = f.H;
-    const int x = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y * blockDim.y + threadIdx.y, c = blockIdx.z;
-    const size_t NP = (size_t)W * H;
-    // sample (xx, row) of this plane, also into the padded grid's interior
-    auto put = [&](int xx, float v) {
-      out[c * NP + (size_t)row * W + xx] = v;
-      if (po.pad)
-        po.pad[c * (size_t)po.GW * po.GH + (size_t)(row + po.py) * po.GW + xx + po.px] = v;
-    };
-    if (c == 0)
-    {
-      if (x < W && row < H)
-        put(x, to_val(codes[(size_t)row * W + x], f.bits));
-      return;
-    }
-    const T *s = codes + NP + (size_t)(c - 1) * f.cw * f.ch;
-    if (!f.sub_w)
-    {
-      if (x < W && row < H)
-        put(x, chroma422(s, f, x, row));
-      return;
-    }
-    // horizontal chroma up-sampling: thread j makes outputs 2 j and 2 j + 1
-    const int w2 = f.cw, jb = blockIdx.x * S0_BW;
-    if (jb >= w2)
-      return; // the whole block (blocks from cw / 32 on have nothing to do)
-    __shared__ float cs[S0_TH][S0_SPAN]; // cs[ty][k] = 4:2:2-stage sample clamp(jb - S0_L + k) of this row
-    const bool row_ok = row < H;
-    for (int k = threadIdx.x; k < S0_SPAN; k += S0_BW)
-      cs[threadIdx.y][k] = row_ok ? chroma422(s, f, clampi(jb - S0_L + k, 0, w2 - 1), row) : 0.0f;
-    __syncthreads();
-    const int j = x;
-    if (j >= w2 || !row_ok)
-      return;
-    const float *cr = &cs[threadIdx.y][j - jb + S0_L]; // cr[k] = sample clamp(j + k)
-    const bool odd_out = 2 * j + 1 < W;
-    if (f.centre)
-    {
-      // centre siting (splat_core.cpp chroma_upsample_row_centre): input j, the neighbour on the side of the output,
-      // the one on the other side
-      const float c0 = cr[0], l = cr[-1], rr = cr[1];
-      float a = C420_0 * c0;
-      a = a + C420_1 * l;
-      a = a + C420_2 * rr;
-      put(2 * j, a);
-      if (odd_out)
-      {
-        float b = C420_0 * c0;
-        b = b + C420_1 * rr;
-        b = b + C420_2 * l;
-        put(2 * j + 1, b);
-      }
-      return;
-    }
-    // left siting: the even output is the input sample, the odd one the half-band taps of splat_const.h (CHROMA_HB)
-    put(2 * j, cr[0]);
-    if (!odd_out)
-      return;
-    const float HB[splat::CHROMA_HB_TAPS] = { HB0, HB1, HB2, HB3, HB4, HB5, HB6 };
-    float acc = 0.0f;
-#pragma unroll
-    for (int k = 0; k < splat::CHROMA_HB_TAPS; k++)
-    {
-      const float sum = cr[-k] + cr[1 + k];
-      acc = acc + HB[k] * sum;
-    }
-    put(2 * j + 1, acc);
-  }
 
   // the border of a padded grid whose interior k_s0 wrote: each border sample repeats the nearest picture sample
   // (k_pad's edge repeat); one thread per border sample (the py rows above and below, then the px columns left and
   // right of the picture rows), 3 planes along blockIdx.y
   static size_t pad_border_count(const PadOut &po, int H) { return 2 * (size_t)po.GW * po.py + 2 * (size_t)po.px * H; }
-  __global__ void k_pad_border(PadOut po, int W, int H)
-  {
-    const size_t q = (size_t)blockIdx.x * blockDim.x + threadIdx.x, rows = 2 * (size_t)po.GW * po.py;
-    if (q >= rows + 2 * (size_t)po.px * H)
-      return;
-    int X, Y;
-    if (q < rows)
-    {
-      const int r = (int)(q / po.GW);
-      X = (int)(q - (size_t)r * po.GW);
-      Y = r < po.py ? r : H + r; // r - py rows below the picture: H + py + (r - py)
-    }
-    else
-    {
-      const size_t s2 = q - rows;
-      const int r = (int)(s2 / (2 * po.px)), k = (int)(s2 - (size_t)r * 2 * po.px);
-      Y = po.py + r;
-      X = k < po.px ? k : W + k; // k - px columns right of the picture: W + px + (k - px)
-    }
-    const int x = X - po.px, y = Y - po.py;
-    float *p = po.pad + blockIdx.y * (size_t)po.GW * po.GH;
-    p[(size_t)Y * po.GW + X] = p[(size_t)(clampi(y, 0, H - 1) + po.py) * po.GW + clampi(x, 0, W - 1) + po.px];
-  }
-
-  // ---- output: 4:4:4 samples -> codes: 2^(b-1) + round(v 2^(b-8)), clamped, round half up; chroma: even samples (left
-  // siting) or the half-band pairs around 2 x + 1/2 (centre siting); 4:2:0 also the half-band pairs down the column
-  __device__ __forceinline__ int to_code(float v, int bits)
-  {
-    const float t = v * (float)(1 << (bits - 8)) + 0.5f;
-    const int c = (1 << (bits - 1)) + (int)floorf(t), top = (1 << bits) - 1;
-    return c < 0 ? 0 : (c > top ? top : c);
-  }
-
-  template <class T> __global__ void k_s11(const float *in, CodeFmt f, T *codes)
-  {
-    const int W = f.W, H = f.H;
-    const int x = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y * blockDim.y + threadIdx.y, c = blockIdx.z;
-    const int w = c ? f.cw : W, h = c ? f.ch : H;
-    if (x >= w || row >= h)
-      return;
-    const size_t NP = (size_t)W * H;
-    if (c == 0)
-    {
-      codes[(size_t)row * W + x] = (T)to_code(in[(size_t)row * W + x], f.bits);
-      return;
-    }
-    const float *s = in + c * NP;
-    const int xs = x << f.sub_w;
-    const float HB[splat::CHROMA_HB_TAPS] = { HB0, HB1, HB2, HB3, HB4, HB5, HB6 };
-    // the 4:2:2-stage sample at full-resolution column X: the sample itself, or the vertical half-band pairs (4:2:0)
-    auto col = [&](int X) {
-      if (!f.sub_h)
-        return s[(size_t)row * W + X];
-      float acc = 0.0f;
-      for (int k = 0; k < splat::CHROMA_HB_TAPS; k++)
-        acc = acc + HB[k] * (s[(size_t)max(2 * row - k, 0) * W + X] + s[(size_t)min(2 * row + 1 + k, H - 1) * W + X]);
-      return acc;
-    };
-    float v;
-    if (f.sub_w && f.centre)
-    {
-      float acc = 0.0f;
-      for (int k = 0; k < splat::CHROMA_HB_TAPS; k++)
-        acc = acc + HB[k] * (col(max(xs - k, 0)) + col(min(xs + 1 + k, W - 1)));
-      v = acc;
-    }
-    else
-      v = col(xs);
-    codes[NP + (size_t)(c - 1) * f.cw * f.ch + (size_t)row * f.cw + x] = (T)to_code(v, f.bits);
-  }
 
   // Fork-join helper for the host copies of a frame (8 MB at 1080p 4:2:2 10 bit: one core copies it in about 0.8 ms,
   // several in a fraction of that): run(n, fn) calls fn(i) for every i < n on the workers and the calling thread and
@@ -633,16 +461,11 @@ namespace SPLAT_NS
       const dim3 blk(32, 8);
       // the picture, and the same samples straight into the main pyramid's padded grid (no separate pad pass)
       const PadOut po = { BS_.low[0][0], BS_.GW, BS_.GH, cfg_.pad_x, cfg_.pad_y };
-      SPL_TRY(mvc_sl::s0(grid(W, H, 3, blk), blk, st_, cf_.bits != 8, codes_, cf_, s.pic, po.pad, po.GW, po.GH, po.px,
-        po.py))
-      if (cf_.bits == 8)
-        k_s0<<<grid(W, H, 3, blk), blk, 0, st_>>>(codes_, cf_, s.pic, po);
-      else
-        k_s0<<<grid(W, H, 3, blk), blk, 0, st_>>>((const uint16_t *)codes_, cf_, s.pic, po);
+      mvc_sl::s0(grid(W, H, 3, blk), blk, st_, cf_.bits != 8, codes_, cf_, s.pic, po.pad, po.GW, po.GH, po.px,
+        po.py);
       if (pad_border_count(po, H))
-        SPL_TRY(mvc_sl::pad_border(dim3(nblk(pad_border_count(po, H)), 3), 256, st_, po.pad, po.GW, po.GH, po.px, po.py, W,
-          H))
-          k_pad_border<<<dim3(nblk(pad_border_count(po, H)), 3), 256, 0, st_>>>(po, W, H);
+        mvc_sl::pad_border(dim3(nblk(pad_border_count(po, H)), 3), 256, st_, po.pad, po.GW, po.GH, po.px, po.py, W,
+          H);
       me_pics_dev(st_, cfg_, s.pic, W, H, w, h, tmp_, s.A, s.B);
       bool v2_done = false;        // the second pyramid's level-0 vertical pass is in BS2_.tmp (level-0 bands: k_band2)
       const float *low1_main = nullptr; // level 1 of the main pyramid
@@ -662,9 +485,7 @@ namespace SPLAT_NS
           const RTaps r1 = { c1.pyr_reduce[0], c1.pyr_reduce[1], c1.pyr_reduce[2], c1.pyr_reduce[3] };
           const RTaps r2 = { c2.pyr_reduce[0], c2.pyr_reduce[1], c2.pyr_reduce[2], c2.pyr_reduce[3] };
           const int *lw = BS_.lw, *lh = BS_.lh;
-          SPL_TRY(mvc_sl::reduce_v2(grid(lw[0], lh[1], 3, blk), blk, st_, BS_.low[0][0], lw[0], lh[0], BS_.tmp, BS2_.tmp, lh[1], r1, r2))
-            k_reduce_v2<<<grid(lw[0], lh[1], 3, blk), blk, 0, st_>>>(BS_.low[0][0], lw[0], lh[0], BS_.tmp, BS2_.tmp, lh[1],
-            r1, r2);
+          mvc_sl::reduce_v2(grid(lw[0], lh[1], 3, blk), blk, st_, BS_.low[0][0], lw[0], lh[0], BS_.tmp, BS2_.tmp, lh[1], r1, r2);
         }
         // the level-0 bands together (k_band2) only where the padded picture does not stay in L2 between the two
         // pyramids (UHD); smaller pictures measured faster with two k_band passes
@@ -690,9 +511,7 @@ namespace SPLAT_NS
         {
           // both level-0 bands from one read of the padded picture
           const dim3 blk_up = up_cover();
-          SPL_TRY(mvc_sl::band2(grid(BS_.lw[0], BS_.lh[0], 3, blk_up), blk, st_, BS_.low[0][0], BS_.lw[0], BS_.lh[0], low1_main, low[1], BS_.lw[1], BS_.lh[1], s.band[0], s.band2[0]))
-            k_band2<<<grid(BS_.lw[0], BS_.lh[0], 3, blk_up), blk, 0, st_>>>(BS_.low[0][0], BS_.lw[0], BS_.lh[0], low1_main,
-            low[1], BS_.lw[1], BS_.lh[1], s.band[0], s.band2[0]);
+          mvc_sl::band2(grid(BS_.lw[0], BS_.lh[0], 3, blk_up), blk, st_, BS_.low[0][0], BS_.lw[0], BS_.lh[0], low1_main, low[1], BS_.lw[1], BS_.lh[1], s.band[0], s.band2[0]);
         }
       }
       trim(src_, q, spare_src_);
@@ -755,11 +574,7 @@ namespace SPLAT_NS
       if (rc)
         return rc;
       const dim3 blk(32, 8);
-      SPL_TRY(mvc_sl::s11(grid(W, H, 3, blk), blk, st_, cf_.bits != 8, dout_, cf_, codes_))
-      if (cf_.bits == 8)
-        k_s11<<<grid(W, H, 3, blk), blk, 0, st_>>>(dout_, cf_, codes_);
-      else
-        k_s11<<<grid(W, H, 3, blk), blk, 0, st_>>>(dout_, cf_, (uint16_t *)codes_);
+      mvc_sl::s11(grid(W, H, 3, blk), blk, st_, cf_.bits != 8, dout_, cf_, codes_);
       const int k = (pend_head_ + pend_n_) % NOUT;
       cudaMemcpyAsync(pout_[k], codes_, code_bytes, cudaMemcpyDeviceToHost, st_);
       cudaEventRecord(out_ev_[k], st_);

@@ -4,19 +4,12 @@
 
 #include <cstdint>
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "kobs_slang.cu"
 
 namespace mvc_slang_ko
 {
   using namespace mvc_ko;
-
-  bool on()
-  {
-    static const bool v = mvg::slang_on("kobs");
-    return v;
-  }
 
   namespace
   {
@@ -132,13 +125,3 @@ namespace mvc_slang_ko
   }
 #undef KO_K
 }
-#else
-namespace mvc_slang_ko
-{
-  bool on() { return false; }
-  void rg(const mvc_ko::RgPlanes &, int, int, dim3, cudaStream_t) {}
-  void mt(const mvc_ko::MtPlanes &, int, int, dim3, cudaStream_t) {}
-  void kobs(const mvc_ko::KobsPlanes &, int, int, dim3, cudaStream_t) {}
-  void sharp(const mvc_ko::SlPlanes &, int, int, dim3, cudaStream_t) {}
-}
-#endif

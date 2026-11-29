@@ -1,8 +1,6 @@
 #pragma once
-// Launchers of the resampler kernels written in Slang (src/slang/conv.slang, compiled to CUDA at build time when the
-// build has slangc: CUDACONVOLUTION_SLANG). The engine runs them instead of h_pass / v_pass when the environment
-// variable MVC_SLANG names "conv" (or is "all"). The kernels read the taps from device tables (make_tables, one per
-// engine) instead of kernel parameters.
+// Launchers of the resampler kernels written in Slang (src/slang/conv.slang, compiled to CUDA at build time; SPIR-V in
+// the Vulkan engine). The kernels read the taps from device tables (make_tables, one per engine).
 #include <cuda_runtime.h>
 
 #include "core/preset.h"
@@ -10,8 +8,8 @@
 namespace cudaconvolution {
 namespace slang {
 
-// true when the Slang kernels are built and MVC_SLANG names them
-bool on();
+// loads the kernels of one sample size (bps: bytes per sample) into the current context
+cudaError_t preload(int bps);
 
 // the three kernels of a preset (0 luma H, 1 chroma H, 2 V) as device tables; nullptr pointers on failure
 struct Tables {
@@ -21,7 +19,8 @@ struct Tables {
 Tables make_tables(const Preset& p);
 void free_tables(Tables& t);
 
-// the device form of the arithmetic parameters (same fields as engine_cuda.cu's Params)
+// the arithmetic parameters: offset, intermediate clip (relative to the offset), output limits; trunc_rule 1:
+// trunc(o + 0.5), 0: floor(o + 0.5); mirror 0: replicate, 1: mirror without edge repeat; lo8 / hi8: 8-bit output limits
 struct Params {
   float offset_f, ilo, ihi;
   int offset, olo, ohi;

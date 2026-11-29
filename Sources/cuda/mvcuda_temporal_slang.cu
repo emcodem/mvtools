@@ -4,19 +4,12 @@
 
 #include <cstdint>
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "temporal_slang.cu"
 
 namespace mvc_slang_tm
 {
   using namespace mvc_tm;
-
-  bool on()
-  {
-    static const bool v = mvg::slang_on("temporal");
-    return v;
-  }
 
   namespace
   {
@@ -131,13 +124,3 @@ namespace mvc_slang_tm
     mvg::dispatch(bps == 1 ? MVG_KERNEL(k_tb_binomial_u8) : MVG_KERNEL(k_tb_binomial_u16), grid_a, dim3(128), st, c);
   }
 }
-#else
-namespace mvc_slang_tm
-{
-  bool on() { return false; }
-  void soften(const mvc_tm::TsParams &, int, int, int, int, bool, dim3, dim3, int, int, int, int, int, void *,
-    cudaStream_t) {}
-  void binomial(const mvc_tm::TsParams &, int, int, int, bool, dim3, dim3, int, int, int, int, int, int, int, int, int,
-    int, int, int, void *, cudaStream_t) {}
-}
-#endif

@@ -1,6 +1,5 @@
-// Launchers of the MSuper kernels written in Slang (Sources/slang/super.slang, compiled to CUDA at build time,
-// MVTOOLS_SLANG=ON). mvcuda_super.cu calls them instead of its own kernels when the environment variable MVC_SLANG
-// names "super" (mvg.h). bps: bytes per sample (1 or 2); grids and blocks are the ones of the hand-written kernels.
+// Launchers of the MSuper kernels written in Slang (Sources/slang/super.slang, compiled to CUDA at build time), called
+// by mvcuda_super.cu. bps: bytes per sample (1 or 2).
 #pragma once
 
 #include "mvcuda.h"
@@ -9,8 +8,6 @@
 
 namespace mvc_slang_su
 {
-  // true when MVC_SLANG names "super" (false without MVTOOLS_SLANG)
-  bool on();
   void level0(int bps, cudaStream_t st, void *dst, const MvCudaPlaneDims &d, const void *src, int src_pitch);
   void level(int bps, cudaStream_t st, void *dst, const MvCudaPlaneDims &dd, const void *src, const MvCudaPlaneDims &sd,
     int cubic);

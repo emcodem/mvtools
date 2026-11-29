@@ -4,26 +4,19 @@
 
 #include <cstdint>
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "mvc_slang_prelude_nnedi3.h"
 #include "nnedi3_slang.cu"
 
 namespace mvc_slang_nn
 {
-  bool on()
-  {
-    static const bool v = mvg::slang_on("nnedi3");
-    return v;
-  }
-
   namespace
   {
     // the Slang structs NnPlanes (144 bytes) and NnNet, field by field
     struct PlanesArg { int off[3], pitch_s[3], pitch_d[3], width[3], height[3], interp[3], vmin[3], vmax[3], pad[12]; };
     struct NetArg { int xdia, ydia, nns, qual, asize; float r_asize; };
 
-    // tensor core kernel: 8-bit one wave per group, 16-bit 4 waves; 4096 waves in all as the hand kernel
+    // tensor core kernel: 8-bit one wave per group, 16-bit 4 waves; 4096 waves in all
     const int PRED_NT = 64, PRED_BLOCKS = 1024;
 
     mvg::Kernel pred_kernel(int bps, int words)
@@ -115,10 +108,3 @@ namespace mvc_slang_nn
     }
   }
 }
-#else
-namespace mvc_slang_nn
-{
-  bool on() { return false; }
-  void run(const Net &, const Planes &, int, int, int, dim3, unsigned *, unsigned *, int, int, cudaStream_t) {}
-}
-#endif

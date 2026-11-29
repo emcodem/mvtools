@@ -1,9 +1,7 @@
-// Launchers of the SplatFps kernels written in Slang (Sources/slang/splat_hot.slang, compiled to CUDA at build time,
-// MVTOOLS_SLANG=ON). The fast variant calls them instead of its own kernels of the same name for the kernels whose
-// name is in the environment variable MVC_SLANG (mvg.h): splat (all four), k_splat, k_refine, k_assign, k_boxs_h.
-// The other SplatFps kernels (Sources/slang/splat_fast.slang, splat_exact.slang): namespaces mvc_slang_f (fast
-// variant, MVC_SLANG=splat_rest) and mvc_slang_x (exact variant, MVC_SLANG=splat_exact), one launcher per kernel with
-// the hand kernel's arguments; on() tells whether the variant's Slang kernels are switched on.
+// Launchers of the SplatFps kernels written in Slang (compiled to CUDA at build time): the fast variant's hot kernels
+// (Sources/slang/splat_hot.slang, namespace mvc_slang), the other kernels of the variants (Sources/slang/splat_fast.slang,
+// splat_exact.slang: namespaces mvc_slang_f and mvc_slang_x, one launcher per kernel) and the phase correlation
+// (Sources/slang/splat_pcorr.slang, mvc_slang_pc).
 #pragma once
 
 #include <cuda_runtime.h>
@@ -14,10 +12,13 @@
 
 namespace mvc_slang
 {
-  enum : unsigned { SPLAT = 1, REFINE = 2, ASSIGN = 4, BOXS_H = 8 };
-
-  // kernels enabled by MVC_SLANG (0 without MVTOOLS_SLANG or without the variable)
-  unsigned mask();
+  // true when k_splat runs (adding the in-place parts too); CUDA: when it accumulates with float4 atomics (interleaved
+  // cells), decided by the PTX version of the code the driver runs (compute capability 9.0+), which can be older than
+  // the device (PTX JIT-compiled for a newer GPU); else k_splat_s and k_inplace (planes). Vulkan: always (planes)
+  bool vec_acc();
+  // reports a launch a launcher refused (arguments outside its entry points) as a CUDA error of the calling thread, so
+  // the caller's next cudaGetLastError / cudaPeekAtLastError fails; what: the launch, for the message on stderr
+  void refused(const char *what);
 
   // the scalar part of a level field
   struct Field { const float *G; int gw, gh, stride, sh; float still; };
@@ -28,11 +29,11 @@ namespace mvc_slang
     const float *err, int w, int h, int neg, float eps, float wscale, float *out);
   void assign(dim3 g, dim3 b, cudaStream_t st, const float *rf, const float *ef, const float *rb, const float *eb, int n,
     int w, int h, const float *bias32, float lam, float thresh, float ratio, float lenc, float *fwd, float *bwd);
-  // false: the row (w + size - 1 floats) does not fit any entry point; the caller runs its own kernel
+  // false: the row (w + size - 1 floats) does not fit any entry point (more than 12288)
   bool boxs_h(cudaStream_t st, const float *in, int w, int h, int planes, int size, int average, float max_val,
     float *out);
 
-  // plain argument structs shared with the hand kernels (field by field the Slang structs of mvc_splat_kernels.slang)
+  // plain argument structs (field by field the Slang structs of mvc_splat_kernels.slang)
   struct RTaps { float d0, d1, d2, d3; };
   struct PrepArgs { int xb, yb; float err_scale, min_w, gain; int edge; float edge_margin; };
   struct BlendArgs { int sc, off_x, off_y; float elo, einv; };
@@ -40,9 +41,8 @@ namespace mvc_slang
   struct CodeFmt { int W, H, cw, ch, bits, sub_w, sub_h, centre; };
 }
 
-// the launchers of one variant (nullable buffers: null = absent); false: not launched (the caller runs its own kernel)
+// the launchers of one variant (nullable buffers: null = absent); false: refused (arguments outside the entry points)
 #define MVC_SLANG_SPLAT_DECLS                                                                                          \
-  bool on();                                                                                                           \
   void pad(dim3 g, dim3 b, cudaStream_t st, const float *src, int W, int H, float *dst, int GW, int GH, int px,      \
     int py);                                                                                                           \
   void reduce_v(dim3 g, dim3 b, cudaStream_t st, const float *src, int w, int h, float *dst, int oh,                 \
@@ -122,12 +122,11 @@ namespace mvc_slang_x
   MVC_SLANG_SPLAT_DECLS
 }
 
-// the phase-correlation kernels (Sources/slang/splat_pcorr.slang, MVC_SLANG=splat_pc), used by both variants; the hand
-// kernels' arguments (complex buffers as void *, fftp::Plan as 34 ints); false: not launched, the caller runs its own
-// kernel. Element offsets (npo, nco, rco, vo, ho, g2o) for sub-ranges that are not 256-byte aligned.
+// the phase-correlation kernels (Sources/slang/splat_pcorr.slang), used by both variants (complex buffers as void *,
+// fftp::Plan as 34 ints); false: refused (arguments outside the entry points) or not launched. Element offsets (npo,
+// nco, rco, vo, ho, g2o) for sub-ranges that are not 256-byte aligned.
 namespace mvc_slang_pc
 {
-  bool on();
   bool sepfir(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, const float *taps, int tn, int vertical,
     float *out);
   bool sub(dim3 g, dim3 b, cudaStream_t st, const float *x, const float *y, size_t n, float *out);
@@ -157,7 +156,7 @@ namespace mvc_slang_pc
   bool wp_fill(dim3 g, dim3 b, cudaStream_t st, const float *x, const float *y, int W, int H, int T, const float *wx,
     const float *wy, const float *mean, void *X);
   bool wp_glob(dim3 g, dim3 b, cudaStream_t st, const float *vec, const float *h0, int replace, float *wp, float *glob);
-  // the global-candidate vote (k_pc_votes, k_pc_vote_sums, k_pc_glob): v0[4], vo[3] as the hand kernels' PcVotes
+  // the global-candidate vote (k_pc_votes, k_pc_vote_sums, k_pc_glob): v0[4], vo[3] as mvcuda_splat_mo.cuh's PcVotes
   bool votes(cudaStream_t st, const float *bv, const float *h0, const int *v0, const int *vo, int nv, long long *key,
     long long *wq, long long *sum, float *glob);
 }

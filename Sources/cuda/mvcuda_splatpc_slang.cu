@@ -1,9 +1,8 @@
 // Host launchers of the SplatFps phase-correlation kernels written in Slang (Sources/slang/splat_pcorr.slang; see
-// mvcuda_splat_slang.h), written against the mvg launch layer; MVC_SLANG=splat_pc switches them on. Compiled with
-// -fmad=false (CMakeLists.txt) like the hand-written exact variant, whose kernels these replace.
+// mvcuda_splat_slang.h), written against the mvg launch layer. Compiled with -fmad=false (CMakeLists.txt) like the exact
+// variant: the generated kernels are part of this file.
 #include "mvcuda_splat_slang.h"
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "splat_pcorr_slang.cu"
 
@@ -14,12 +13,6 @@
 
 namespace mvc_slang_pc
 {
-  bool on()
-  {
-    static const bool v = mvg::slang_on("splat_pc");
-    return v;
-  }
-
   // MVC_SLANG_SYNC (debugging): wait after each launch and report a failing kernel on stderr
   static cudaError_t pc_dispatch(const mvg::Kernel &k, dim3 g, dim3 b, cudaStream_t st, mvg::Args &a)
   {
@@ -73,13 +66,14 @@ namespace mvc_slang_pc
   bool mean(dim3 g, dim3 b, cudaStream_t st, const float *pic, int pw, int S, int fx, int fy, int nx, const float *win,
     float sw, float *mean)
   {
-    if (S > 128 || (b.x != 32 && b.x != 64 && b.x != 128))
+    // one thread per row: b.x = min(S, 128); k_pc_mean_128 holds up to 512 row sums (PC_MEAN_MAX)
+    if ((int)b.x != (S < 128 ? S : 128) || S > 512 || (b.x != 16 && b.x != 32 && b.x != 64 && b.x != 128))
       return false;
     mvg::Args a;
     a.ro("pic", pic).val("pw", pw).val("S", S).val("fx", fx).val("fy", fy).val("nx", nx).ro("win", win).val("sw", sw)
       .rw("mean", mean);
-    const mvg::Kernel k = b.x == 32 ? MVG_KERNEL(k_pc_mean_32) : b.x == 64 ? MVG_KERNEL(k_pc_mean_64)
-                                                                         : MVG_KERNEL(k_pc_mean_128);
+    const mvg::Kernel k = b.x == 16 ? MVG_KERNEL(k_pc_mean_16) : b.x == 32 ? MVG_KERNEL(k_pc_mean_32)
+                       : b.x == 64 ? MVG_KERNEL(k_pc_mean_64) : MVG_KERNEL(k_pc_mean_128);
     return pc_dispatch(k, g, b, st, a) == cudaSuccess;
   }
 
@@ -259,4 +253,3 @@ namespace mvc_slang_pc
     return pc_dispatch(MVG_KERNEL(k_pc_glob), 1, 512, st, gl) == cudaSuccess;
   }
 }
-#endif

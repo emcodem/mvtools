@@ -1,6 +1,5 @@
-// Resampling programs (the resizers and the vertical resampling of the bob) and QTGMC's back blend in Slang: the same
-// integer arithmetic and launch shapes as the CUDA kernels of the same names in Sources/cuda/mvcuda_resample.cu, so the
-// results are bit-identical with the CPU resampler (FilteredResizeH / V, C planar paths). Up to 3 planes per launch
+// Resampling programs (the resizers and the vertical resampling of the bob) and QTGMC's back blend in Slang (launched by
+// Sources/cuda/mvcuda_resample.cu): integer arithmetic bit-identical with the CPU resampler (FilteredResizeH / V, C planar paths). Up to 3 planes per launch
 // (group z = plane). Samples are 8-bit (uint8_t) or 16-bit containers (uint16_t, 9..16-bit data).
 //
 // A frame is one buffer (its first plane's start) with the planes at element offsets that are multiples of 128 samples

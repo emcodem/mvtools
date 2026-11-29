@@ -3,19 +3,12 @@
 
 #include <cstdint>
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "merge_slang.cu"
 
 namespace mvc_slang_tm
 {
   using namespace mvc_tm;
-
-  bool merge_on()
-  {
-    static const bool v = mvg::slang_on("merge");
-    return v;
-  }
 
   namespace
   {
@@ -41,10 +34,3 @@ namespace mvc_slang_tm
     mvg::dispatch(bps == 1 ? MVG_KERNEL(k_mg_merge_u8) : MVG_KERNEL(k_mg_merge_u16), grid, dim3(128), st, a);
   }
 }
-#else
-namespace mvc_slang_tm
-{
-  bool merge_on() { return false; }
-  void merge(const mvc_tm::MergeParams &, int, int, dim3, int, int, int, cudaStream_t) {}
-}
-#endif
