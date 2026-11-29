@@ -1,17 +1,11 @@
-// Launchers of the motion search kernels written in Slang (Sources/slang/search_*.slang, compiled to CUDA at build time).
-// MRecalculate (mvcuda_recalc.cu) uses them only; the exhaustive search of radius > 3 without trymany and trymany with
-// the Refines one per wave run as k_sgx_e* / k_stm_e* only; the hand-written search calls them instead of its own
-// kernels for the modules named in the environment variable MVC_SLANG (mvg.h): search (MAnalyse: the slice search of
-// luma-only 16x16 blocks with fixed plans, k_search_fix<1, false>).
+// Launchers of the motion search kernels written in Slang (Sources/slang/search_*.slang, compiled to CUDA at build time):
+// the slice search of MAnalyse (mvcuda_analyse.cu) and MRecalculate (mvcuda_recalc.cu), and their helper kernels.
 #pragma once
 
 #include <cuda_runtime.h>
 
 namespace mvc_slang_search
 {
-  // true when MVC_SLANG names the module
-  bool on_search();
-
   // the plain values of one MRecalculate call, field by field as the Slang struct RecalcArgs
   struct RecalcArgs
   {
@@ -83,8 +77,7 @@ namespace mvc_slang_search
   void search_wfix16(int bytes, int grid, cudaStream_t st, const WfLevelsArg &w, const void *const src[WF_LEVELS],
     const void *const refs0[16], const void *const ref_lv[WF_LEVELS], int *pay, int *glob, int *freq);
 
-  // the MAnalyse helper kernels k_pay_init_s / k_pay_out_s (MVC_SLANG=search_aux): grid-stride loops over n words
-  bool on_search_aux();
+  // the MAnalyse helper kernels k_pay_init_s / k_pay_out_s: grid-stride loops over n words
   struct PayHeaderArg
   {
     int words, nl;

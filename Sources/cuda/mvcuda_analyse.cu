@@ -61,7 +61,6 @@ namespace
   static constexpr int SPW = 4 / (int)sizeof(mvc_pix); // samples per 4-byte word (cp.async granularity)
 
   const int FREQ_HALF = 8192; // PlaneOfBlocks: freqArray size 8192 * pel * 2, coarse levels have pel 1
-  const int MAX_CAND = 64;
 
   struct LevelArgs
   {
@@ -132,597 +131,18 @@ namespace
     float pr_adj[2];
   };
 
-  __device__ __forceinline__ unsigned long long global_ns()
-  {
-    unsigned long long t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    return t;
-  }
-
-  // nLambda of a block whose predictor SAD is pred_sad (PlaneOfBlocks::search_mv_slice): 0 on the first row of a slice,
-  // else lambda_level * (lsad / (lsad + pred_sad / 2))^2 in IEEE double (no fused operations, like the CPU code)
-  __device__ __forceinline__ int calc_nlambda(int lambda_level, int lsad, int pred_sad, bool first_row)
-  {
-    int nlambda = first_row ? 0 : lambda_level;
-    if (lsad == 0)
-      return 0;
-    const double factor = __ddiv_rn((double)lsad, (double)(lsad + (pred_sad >> 1)));
-    return (int)__dmul_rn(__dmul_rn((double)nlambda, factor), factor);
-  }
-
-  __device__ __forceinline__ int warp_sum(int v)
-  {
-#if MVC_ARCH_BELOW(800)
-    for (int o = 16; o > 0; o >>= 1)
-      v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-#else
-    // one warp-wide integer add (REDUX) instead of five dependent shuffles; the same integer sum
-    return __reduce_add_sync(0xffffffffu, v);
-#endif
-  }
-
-  __device__ __forceinline__ int scale_chroma(int sad, int scale)
-  {
-    if (scale == 0)
-      return sad;
-    return scale > 0 ? sad >> scale : sad << (-scale);
-  }
-
-  __device__ int sad_block(const LevelArgs &a, int p, int x0, int y0, int w, int h, int xp, int yp, int lane)
-  {
-    const int sub = (xp & (a.pel - 1)) | ((yp & (a.pel - 1)) << a.log_pel);
-    const pix *rp = a.ref[p][sub];
-    const int rx = xp >> a.log_pel, ry = yp >> a.log_pel;
-    const int ew = a.ew[p];
-    int s = 0;
-    for (int i = lane; i < w * h; i += 32)
-    {
-      const int r = i / w, c = i - r * w;
-      s += abs((int)a.src[p][(size_t)(y0 + r) * ew + x0 + c] - (int)rp[(size_t)(ry + r) * ew + rx + c]);
-    }
-    return warp_sum(s);
-  }
-
-  struct Vec
-  {
-    int x, y, sad;
-  };
-
-  // InterpolatePrediction<bigsad_t, bigsad_t> for 16-bit data: the predictor of block index of this level from the
-  // vectors of the coarser one (read with ld.global.cg: the wavefront kernel reads vectors other CTAs just wrote)
-  __device__ __forceinline__ Vec interp_pred(const LevelArgs &a, const int *coarse, int c_blk_x, int c_blk_y, int log_pel_coarse, int index)
-  {
-    int norm_factor = 3 - a.log_pel + log_pel_coarse;
-    const int mul_factor = norm_factor < 0 ? -norm_factor : 0;
-    norm_factor = norm_factor < 0 ? 0 : norm_factor;
-    const int normov = (a.bs_x - a.ov_x) * (a.bs_y - a.ov_y);
-    const int aoddx = a.bs_x * 3 - a.ov_x * 2, aevenx = a.bs_x * 3 - a.ov_x * 4;
-    const int aoddy = a.bs_y * 3 - a.ov_y * 2, aeveny = a.bs_y * 3 - a.ov_y * 4;
-    const bool no_overlap = (a.ov_x == 0 && a.ov_y == 0);
-    const bool small_overlap = a.ov_x <= (a.bs_x >> 1) && a.ov_y <= (a.bs_y >> 1);
-
-    const int k = index % a.n_blk_x, l = index / a.n_blk_x;
-    int i = k, j = l;
-    if (i >= 2 * c_blk_x)
-      i = 2 * c_blk_x - 1;
-    if (j >= 2 * c_blk_y)
-      j = 2 * c_blk_y - 1;
-    const int offy = -1 + 2 * (j % 2), offx = -1 + 2 * (i % 2);
-    const int iper2 = i / 2, jper2 = j / 2;
-    const int *q1, *q2, *q3, *q4;
-#define CV(ix, iy) (coarse + 3 * ((ix) + (iy) * c_blk_x))
-    if (i == 0 || i >= 2 * c_blk_x - 1)
-    {
-      if (j == 0 || j >= 2 * c_blk_y - 1)
-        q1 = q2 = q3 = q4 = CV(iper2, jper2);
-      else
-      {
-        q1 = q2 = CV(iper2, jper2);
-        q3 = q4 = CV(iper2, jper2 + offy);
-      }
-    }
-    else if (j == 0 || j >= 2 * c_blk_y - 1)
-    {
-      q1 = q2 = CV(iper2, jper2);
-      q3 = q4 = CV(iper2 + offx, jper2);
-    }
-    else
-    {
-      q1 = CV(iper2, jper2);
-      q2 = CV(iper2 + offx, jper2);
-      q3 = CV(iper2, jper2 + offy);
-      q4 = CV(iper2 + offx, jper2 + offy);
-    }
-#undef CV
-    const int v1[3] = { __ldcg(q1), __ldcg(q1 + 1), __ldcg(q1 + 2) }, v2[3] = { __ldcg(q2), __ldcg(q2 + 1), __ldcg(q2 + 2) };
-    const int v3[3] = { __ldcg(q3), __ldcg(q3 + 1), __ldcg(q3 + 2) }, v4[3] = { __ldcg(q4), __ldcg(q4 + 1), __ldcg(q4 + 2) };
-    int x, y;
-    long long tmp_sad;
-    if (no_overlap)
-    {
-      x = 9 * v1[0] + 3 * v2[0] + 3 * v3[0] + v4[0];
-      y = 9 * v1[1] + 3 * v2[1] + 3 * v3[1] + v4[1];
-      tmp_sad = 9 * (long long)v1[2] + 3 * (long long)v2[2] + 3 * (long long)v3[2] + (long long)v4[2] + 8;
-    }
-    else if (small_overlap)
-    {
-      const int ax1 = offx > 0 ? aoddx : aevenx;
-      const int ax2 = (a.bs_x - a.ov_x) * 4 - ax1;
-      const int ay1 = offy > 0 ? aoddy : aeveny;
-      const int ay2 = (a.bs_y - a.ov_y) * 4 - ay1;
-      const int a11 = ax1 * ay1, a12 = ax1 * ay2, a21 = ax2 * ay1, a22 = ax2 * ay2;
-      x = (a11 * v1[0] + a21 * v2[0] + a12 * v3[0] + a22 * v4[0]) / normov;
-      y = (a11 * v1[1] + a21 * v2[1] + a12 * v3[1] + a22 * v4[1]) / normov;
-      tmp_sad = ((long long)a11 * v1[2] + (long long)a21 * v2[2] + (long long)a12 * v3[2] + (long long)a22 * v4[2]) / normov;
-    }
-    else
-    {
-      x = (v1[0] + v2[0] + v3[0] + v4[0]) << 2;
-      y = (v1[1] + v2[1] + v3[1] + v4[1]) << 2;
-      tmp_sad = ((long long)v1[2] + v2[2] + v3[2] + v4[2] + 2) << 2;
-    }
-    return Vec{ (x >> norm_factor) << mul_factor, (y >> norm_factor) << mul_factor, (int)(tmp_sad >> 4) };
-  }
-
-  // PlaneOfBlocks::estimate_global_mv_doubled_slice on the vectors of the coarser plane, by one CTA of nt threads (tid =
-  // thread index; all of them call it). freq: device scratch of 2 * 2 * FREQ_HALF ints. Vectors read with ld.global.cg.
-  __device__ void glob_estimate(const int *vec, int n_blk, int *freq, int *glob_out, int use_global, int tid, int nt)
-  {
-    __shared__ int s_min[2], s_max[2], s_best[2], s_sum[2], s_num;
-    const int freq_size = 2 * FREQ_HALF; // coarse planes have pel 1
-    if (!use_global)
-    {
-      if (tid == 0)
-      {
-        glob_out[0] = 0;
-        glob_out[1] = 0;
-      }
-      return;
-    }
-    for (int i = tid; i < 2 * freq_size; i += nt)
-      freq[i] = 0;
-    if (tid < 2)
-    {
-      s_min[tid] = freq_size - 1;
-      s_max[tid] = 0;
-      s_sum[tid] = 0;
-    }
-    if (tid == 0)
-      s_num = 0;
-    __syncthreads();
-    for (int i = tid; i < n_blk; i += nt)
-    {
-      for (int c = 0; c < 2; c++)
-      {
-        const int ind = (freq_size >> 1) + __ldcg(vec + 3 * i + c);
-        if (ind >= 0 && ind < freq_size)
-        {
-          atomicAdd(&freq[c * freq_size + ind], 1);
-          atomicMax(&s_max[c], ind);
-          atomicMin(&s_min[c], ind);
-        }
-      }
-    }
-    __syncthreads();
-    // most frequent value, the first (lowest) one on ties, as the CPU's ascending scan: one warp per component, each
-    // lane over a stride of the occupied range, then a warp reduction (the loads go to L2, a one-thread scan would take
-    // an L2 round trip per entry)
-    if (tid < 64)
-    {
-      const int c = tid >> 5, ln = tid & 31;
-      const int *f = freq + c * freq_size;
-      int count = -1, index = s_min[c];
-      for (int i = s_min[c] + ln; i <= s_max[c]; i += 32)
-      {
-        const int v = __ldcg(f + i);
-        if (v > count)
-        {
-          count = v;
-          index = i;
-        }
-      }
-      for (int o = 16; o > 0; o >>= 1)
-      {
-        const int oc = __shfl_xor_sync(0xffffffffu, count, o), oi = __shfl_xor_sync(0xffffffffu, index, o);
-        if (oc > count || (oc == count && oi < index))
-        {
-          count = oc;
-          index = oi;
-        }
-      }
-      if (ln == 0)
-        s_best[c] = index - (freq_size >> 1);
-    }
-    __syncthreads();
-    const int medx = s_best[0], medy = s_best[1];
-    for (int i = tid; i < n_blk; i += nt)
-    {
-      const int vx = __ldcg(vec + 3 * i), vy = __ldcg(vec + 3 * i + 1);
-      if (abs(vx - medx) < 6 && abs(vy - medy) < 6)
-      {
-        atomicAdd(&s_sum[0], vx);
-        atomicAdd(&s_sum[1], vy);
-        atomicAdd(&s_num, 1);
-      }
-    }
-    __syncthreads();
-    if (tid == 0)
-    {
-      if (s_num > 0)
-      {
-        glob_out[0] = 2 * s_sum[0] / s_num;
-        glob_out[1] = 2 * s_sum[1] / s_num;
-      }
-      else
-      {
-        glob_out[0] = 2 * medx;
-        glob_out[1] = 2 * medy;
-      }
-    }
-    __syncthreads(); // the shared state may be used again
-  }
-
-  // the global vector and the interpolated predictions of a level in one launch (both only read the coarser level's
-  // vectors): CTA 0 makes the global vector, the other CTAs the predictions
-  __global__ void k_glob_interp(LevelArgs a, const int *coarse, int c_blk_x, int c_blk_y, int *freq, int *glob_out, int use_global)
-  {
-    if (blockIdx.x == 0)
-    {
-      glob_estimate(coarse, c_blk_x * c_blk_y, freq, glob_out, use_global, threadIdx.x, blockDim.x);
-      return;
-    }
-    const int index = (blockIdx.x - 1) * blockDim.x + threadIdx.x;
-    if (index >= a.n_blk_x * a.n_blk_y)
-      return;
-    const Vec v = interp_pred(a, coarse, c_blk_x, c_blk_y, 0, index);
-    a.vec[3 * index + 0] = v.x;
-    a.vec[3 * index + 1] = v.y;
-    a.vec[3 * index + 2] = v.sad;
-  }
-
-  // payload header of the slice path, written on the device into the cleared buffer (no host-to-device copy: a copy above
-  // about 100 KiB goes to the copy engine, whose in-order queue then held every later upload behind this call's stream
-  // and serialised all analyses from 752x576 frames up, E1)
+  // payload header of the slice path, written on the device into the cleared buffer by the Slang k_pay_init_s (no
+  // host-to-device copy: a copy above about 100 KiB goes to the copy engine, whose in-order queue then held every later
+  // upload behind this call's stream and serialised all analyses from 752x576 frames up, E1)
   struct PayHeader
   {
     int words, nl;
     int pos[MVCUDA_MAX_LEVELS], val[MVCUDA_MAX_LEVELS];
   };
-  // the cleared payload with its header and the cleared global vector, in one launch (instead of two memsets and the
-  // header kernel: one call instead of three on the submitter thread)
-  __global__ void k_pay_init(int *pay, int n, const PayHeader h, int *glob)
-  {
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-    {
-      int v = i == 0 ? h.words : i == 1 ? 1 : 0;
-      for (int l = 0; l < h.nl; l++)
-        if (i == h.pos[l])
-          v = h.val[l];
-      pay[i] = v;
-    }
-    if (blockIdx.x == 0 && threadIdx.x < 2)
-      glob[threadIdx.x] = 0;
-  }
-
-  // the slice path's result to the pinned host buffer, written by the SMs (as k_wave's host_out): a device-to-host copy
-  // waits in the copy engine's queue for this call's kernels and holds the uploads queued behind it (E1)
-  __global__ void k_pay_out(int *__restrict__ host, const int *__restrict__ pay, int n)
-  {
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-      host[i] = __ldcg(pay + i);
-  }
-
-  __device__ __forceinline__ int median3(int a, int b, int c)
-  {
-    if (a < b)
-    {
-      if (b < c) return b;
-      else if (a < c) return c;
-      else return a;
-    }
-    else
-    {
-      if (a < c) return a;
-      else if (b < c) return c;
-      else return b;
-    }
-  }
-
-  __device__ __forceinline__ Vec clip_mv(int dx_min, int dx_max, int dy_min, int dy_max, int x, int y, int sad)
-  {
-    Vec v;
-    v.x = x < dx_min ? dx_min : (x >= dx_max ? dx_max - 1 : x);
-    v.y = y < dy_min ? dy_min : (y >= dy_max ? dy_max - 1 : y);
-    v.sad = sad;
-    return v;
-  }
-
-  // 4-byte asynchronous global -> shared copy (no registers, completes in the background). cp.async needs compute
-  // capability 8.0: older devices (Pascal .. Turing) copy through a register at once (the source pictures are read-only
-  // during the kernel; the barriers that follow cp_async_wait_all publish the shared data in both forms).
-  __device__ __forceinline__ void cp_async4(void *dst_shared, const void *src_global)
-  {
-#if MVC_ARCH_BELOW(800)
-    *(unsigned *)dst_shared = __ldg((const unsigned *)src_global);
-#else
-    const unsigned s = (unsigned)__cvta_generic_to_shared(dst_shared);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"(s), "l"(src_global));
-#endif
-  }
-#if MVC_ARCH_BELOW(800)
-  __device__ __forceinline__ void cp_async_commit() {}
-  __device__ __forceinline__ void cp_async_wait_all() {}
-#else
-  __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;" ::); }
-  __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_all;" ::); }
-#endif
-  __device__ __forceinline__ void prefetch_l1(const void *p) { asm volatile("prefetch.global.L1 [%0];" :: "l"(p)); }
-
-  // Packed SADs (k_wave pk_load / pk_sum, k_search eval_candidate_pk): a lane takes 4 columns of a row; their reference
-  // samples are read as the aligned words around them (PK_WPR words: 2 x 4 bytes at 8 bit, 4 x 4 bytes at 16 bit).
-  constexpr int PK_WPR = 2 * sizeof(pix);
-
-  // SAD of the 4 samples of one row held in the words w[0 .. WPR) that start sh bytes into w; q = the 4 source samples
-  template <int WPR>
-  __device__ __forceinline__ unsigned pk_row(const unsigned *w, int sh, const unsigned *q, unsigned sum)
-  {
-    if constexpr (WPR == 2)
-      return __vsadu4(__funnelshift_r(w[0], w[1], 8 * sh), q[0]) + sum;
-    else
-    {
-      // sh in {0, 2, 4, 6}: the samples start in word sh / 4, at bit 8 * (sh & 3)
-      const bool hi = sh >= 4;
-      const unsigned a0 = hi ? w[1] : w[0], a1 = hi ? w[2] : w[1], a2 = hi ? w[3] : w[2];
-      const int s = 8 * (sh & 3);
-      sum = __vsadu2(__funnelshift_r(a0, a1, s), q[0]) + sum;
-      return __vsadu2(__funnelshift_r(a1, a2, s), q[1]) + sum;
-    }
-  }
-
-  // Luma and chroma SAD of one candidate vector for the source block in shared memory. Lane = column. BSY / CHH are
-  // the compile-time row counts of the luma block and of one chroma block (0 = unknown, runtime loops): with known
-  // counts every reference sample of the candidate is loaded into registers before the arithmetic starts, so all loads
-  // are in flight together (the measured cost of one candidate is dominated by the load latency). The two warp
-  // reductions come last. sc is scaled like ScaleSadChroma. For cw <= 16 U and V share the warp (lanes [0, cw) U,
-  // [cw, 2 cw) V).
-  template <int BSY, int CHH>
-  __device__ __forceinline__ void eval_candidate(const LevelArgs &a, const pix *s_y, const pix *s_u, const pix *s_v,
-    int x0, int y0, int x1, int y1, int cx, int cy, int lane, bool pair, int &sl, int &sc)
-  {
-    const int xp = x0 * a.pel + cx, yp = y0 * a.pel + cy;
-    const int sub = (xp & (a.pel - 1)) | ((yp & (a.pel - 1)) << a.log_pel);
-    const int rx = xp >> a.log_pel, ry = yp >> a.log_pel;
-    int sum_l = 0, sum_c = 0;
-    const int rows_l = BSY ? BSY : a.bs_y, rows_c = CHH ? CHH : a.ch;
-    const int xpc = x1 * a.pel + mvc::mv_to_chroma(cx, a.log_x_uv), ypc = y1 * a.pel + mvc::mv_to_chroma(cy, a.log_y_uv);
-    const int subc = (xpc & (a.pel - 1)) | ((ypc & (a.pel - 1)) << a.log_pel);
-    const int rxc = xpc >> a.log_pel, ryc = ypc >> a.log_pel;
-    if constexpr (CHH > 0)
-    {
-      // the chroma rows are consumed after the luma rows: pull them into L1 now, without using registers, so that
-      // the second batch of loads is an L1 hit instead of a second round trip
-      if (pair)
-      {
-        const int pl = lane < a.cw ? 1 : 2, col = lane < a.cw ? lane : lane - a.cw;
-        if (lane < 2 * a.cw)
-        {
-          const pix *r = a.ref[pl][subc] + (size_t)ryc * a.ew[pl] + rxc + col;
-          #pragma unroll
-          for (int row = 0; row < CHH; row++)
-            prefetch_l1(r + (size_t)row * a.ew[pl]);
-        }
-      }
-    }
-    if (lane < a.bs_x)
-    {
-      const pix *r = a.ref[0][sub] + (size_t)ry * a.ew[0] + rx + lane;
-      const pix *q = s_y + lane;
-      if constexpr (BSY > 0)
-      {
-        int rv[BSY];
-        #pragma unroll
-        for (int row = 0; row < BSY; row++)
-          rv[row] = r[(size_t)row * a.ew[0]];
-        #pragma unroll
-        for (int row = 0; row < BSY; row++)
-          sum_l += abs((int)q[row * a.bs_x] - rv[row]);
-      }
-      else
-      {
-        #pragma unroll 32
-        for (int row = 0; row < rows_l; row++)
-          sum_l += abs((int)q[row * a.bs_x] - (int)r[(size_t)row * a.ew[0]]);
-      }
-    }
-    if (pair)
-    {
-      const int pl = lane < a.cw ? 1 : 2, col = lane < a.cw ? lane : lane - a.cw;
-      if (lane < 2 * a.cw)
-      {
-        const pix *r = a.ref[pl][subc] + (size_t)ryc * a.ew[pl] + rxc + col;
-        const pix *q = (pl == 1 ? s_u : s_v) + col;
-        if constexpr (CHH > 0)
-        {
-          int rv[CHH];
-          #pragma unroll
-          for (int row = 0; row < CHH; row++)
-            rv[row] = r[(size_t)row * a.ew[pl]];
-          #pragma unroll
-          for (int row = 0; row < CHH; row++)
-            sum_c += abs((int)q[row * a.cw] - rv[row]);
-        }
-        else
-        {
-          #pragma unroll 32
-          for (int row = 0; row < rows_c; row++)
-            sum_c += abs((int)q[row * a.cw] - (int)r[(size_t)row * a.ew[pl]]);
-        }
-      }
-    }
-    else if (lane < a.cw)
-    {
-      for (int pl = 1; pl < 3; pl++)
-      {
-        const pix *r = a.ref[pl][subc] + (size_t)ryc * a.ew[pl] + rxc + lane;
-        const pix *q = (pl == 1 ? s_u : s_v) + lane;
-        #pragma unroll 32
-        for (int row = 0; row < rows_c; row++)
-          sum_c += abs((int)q[row * a.cw] - (int)r[(size_t)row * a.ew[pl]]);
-      }
-    }
-    sl = warp_sum(sum_l);
-    sc = scale_chroma(warp_sum(sum_c), a.chroma_scale);
-  }
-
-  // N rows of 4 samples, step samples apart, from r: the aligned words around each row into w (PK_WPR per row); returns
-  // the byte offset of r in its first word (the same for every row: step keeps the alignment)
-  template <int N>
-  __device__ __forceinline__ int pk_fetch(const pix *r, size_t step, unsigned *w)
-  {
-    constexpr size_t AL = 4 * sizeof(pix) - 1;
-    if constexpr (PK_WPR == 2)
-    {
-      const unsigned *b = (const unsigned *)((size_t)r & ~AL);
-      const size_t sw = step / 4;
-      #pragma unroll
-      for (int i = 0; i < N; i++)
-      {
-        w[2 * i] = __ldg(b + i * sw);
-        w[2 * i + 1] = __ldg(b + i * sw + 1);
-      }
-    }
-    else
-    {
-      const uint2 *b = (const uint2 *)((size_t)r & ~AL);
-      const size_t sw = step / 4;
-      #pragma unroll
-      for (int i = 0; i < N; i++)
-      {
-        const uint2 u0 = __ldg(b + i * sw), u1 = __ldg(b + i * sw + 1);
-        w[4 * i] = u0.x;
-        w[4 * i + 1] = u0.y;
-        w[4 * i + 2] = u1.x;
-        w[4 * i + 3] = u1.y;
-      }
-    }
-    return (int)((size_t)r & AL);
-  }
-
-  // Packed form of eval_candidate (B5; LevelArgs::packed_s: reference rows and sub-plane bases 4-byte (8 bit) / 8-byte
-  // (16 bit) aligned, paired or no chroma). Lane = 4 columns of every RP-th row: luma BX / 4 lanes per row, chroma U in
-  // lanes 0..15 and V in 16..31 with CW / 4 lanes per row. Every reference word of the candidate is loaded before the
-  // sums; the SADs are the same integers as eval_candidate's (only the order of the additions differs).
-  template <int BX, int BSY, int CW, int CHH>
-  __device__ __forceinline__ void eval_candidate_pk(const LevelArgs &a, const pix *s_y, const pix *s_u, const pix *s_v,
-    int x0, int y0, int x1, int y1, int cx, int cy, int lane, int &sl, int &sc)
-  {
-    constexpr int RP = 32 / (BX / 4), NR = BSY / RP;
-    constexpr int CRP = CW > 0 ? 16 / (CW / 4) : 1, NC = CHH / CRP;
-    static_assert(BSY % RP == 0 && (CHH == 0 || (CW <= 16 && CHH % CRP == 0)), "packed layout");
-    const int xp = x0 * a.pel + cx, yp = y0 * a.pel + cy;
-    const int sub = (xp & (a.pel - 1)) | ((yp & (a.pel - 1)) << a.log_pel);
-    const int rx = xp >> a.log_pel, ry = yp >> a.log_pel;
-    unsigned wl[NR * PK_WPR], wc[NC > 0 ? NC * PK_WPR : 1];
-    const int cg = lane % (BX / 4), rg = lane / (BX / 4);
-    const int shl = pk_fetch<NR>(a.ref[0][sub] + (size_t)(ry + rg) * a.ew[0] + rx + 4 * cg, (size_t)RP * a.ew[0], wl);
-    int shc = 0, pl = 1, ccg = 0, crg = 0;
-    if constexpr (CHH > 0)
-    {
-      const int xpc = x1 * a.pel + mvc::mv_to_chroma(cx, a.log_x_uv), ypc = y1 * a.pel + mvc::mv_to_chroma(cy, a.log_y_uv);
-      const int subc = (xpc & (a.pel - 1)) | ((ypc & (a.pel - 1)) << a.log_pel);
-      const int rxc = xpc >> a.log_pel, ryc = ypc >> a.log_pel;
-      pl = lane < 16 ? 1 : 2;
-      ccg = (lane & 15) % (CW / 4);
-      crg = (lane & 15) / (CW / 4);
-      shc = pk_fetch<NC>(a.ref[pl][subc] + (size_t)(ryc + crg) * a.ew[pl] + rxc + 4 * ccg, (size_t)CRP * a.ew[pl], wc);
-    }
-    unsigned sum_l = 0, sum_c = 0;
-    {
-      const unsigned *q = (const unsigned *)(s_y + rg * BX + 4 * cg);
-      #pragma unroll
-      for (int i = 0; i < NR; i++)
-        sum_l = pk_row<PK_WPR>(wl + PK_WPR * i, shl, q + i * RP * BX * sizeof(pix) / 4, sum_l);
-    }
-    if constexpr (CHH > 0)
-    {
-      const unsigned *q = (const unsigned *)((pl == 1 ? s_u : s_v) + crg * CW + 4 * ccg);
-      #pragma unroll
-      for (int i = 0; i < NC; i++)
-        sum_c = pk_row<PK_WPR>(wc + PK_WPR * i, shc, q + i * CRP * CW * sizeof(pix) / 4, sum_c);
-    }
-    sl = warp_sum((int)sum_l);
-    // luma only: the chroma sum is 0 (the warp reduction of a constant is not folded by the compiler)
-    if constexpr (CHH > 0)
-      sc = scale_chroma(warp_sum((int)sum_c), a.chroma_scale);
-    else
-      sc = 0;
-  }
-
-  // picks the compile-time row counts for the common block sizes
-  __device__ __forceinline__ void eval_dispatch(const LevelArgs &a, const pix *s_y, const pix *s_u, const pix *s_v,
-    int x0, int y0, int x1, int y1, int cx, int cy, int lane, bool pair, int &sl, int &sc)
-  {
-    if (a.packed_s)
-    {
-      // FRC (4:2:2 / 4:2:0, blksize 32 / 16) and the luma-only searches
-      if (a.bs_x == 32 && a.bs_y == 32 && a.cw == 16 && a.ch == 32)
-        return eval_candidate_pk<32, 32, 16, 32>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, sl, sc);
-      if (a.bs_x == 32 && a.bs_y == 32 && a.cw == 16 && a.ch == 16)
-        return eval_candidate_pk<32, 32, 16, 16>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, sl, sc);
-      if (a.bs_x == 16 && a.bs_y == 16 && a.cw == 8 && a.ch == 16)
-        return eval_candidate_pk<16, 16, 8, 16>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, sl, sc);
-      if (a.bs_x == 16 && a.bs_y == 16 && a.cw == 8 && a.ch == 8)
-        return eval_candidate_pk<16, 16, 8, 8>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, sl, sc);
-      if (a.bs_x == 32 && a.bs_y == 32 && a.ch == 0)
-        return eval_candidate_pk<32, 32, 0, 0>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, sl, sc);
-      if (a.bs_x == 16 && a.bs_y == 16 && a.ch == 0)
-        return eval_candidate_pk<16, 16, 0, 0>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, sl, sc);
-    }
-    if (a.bs_y == 32 && a.ch == 32)
-      eval_candidate<32, 32>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, pair, sl, sc);
-    else if (a.bs_y == 16 && a.ch == 16)
-      eval_candidate<16, 16>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, pair, sl, sc);
-    else if (a.bs_y == 32 && a.ch == 16)
-      eval_candidate<32, 16>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, pair, sl, sc);
-    else if (a.bs_y == 16 && a.ch == 8)
-      eval_candidate<16, 8>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, pair, sl, sc);
-    else if (a.ch == 0 && a.bs_y == 16)
-      eval_candidate<16, 0>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, pair, sl, sc);
-    else if (a.ch == 0 && a.bs_y == 32)
-      eval_candidate<32, 0>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, pair, sl, sc);
-    else if (a.ch == 0 && a.bs_y == 8)
-      eval_candidate<8, 0>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, pair, sl, sc);
-    else
-      eval_candidate<0, 0>(a, s_y, s_u, s_v, x0, y0, x1, y1, cx, cy, lane, pair, sl, sc);
-  }
-
-#ifdef MVC_PHASE_PROF
-  // per-phase cycle counters of the block loop (development aid, build with -DMVC_PHASE_PROF): [log2(blocks per row)][phase]
-  __device__ unsigned long long g_prof[16][8];
-  __device__ unsigned long long g_exh[6]; // exhaustive_fast: window, evaluation, reduction cycles, calls; runs, live runs
-  __device__ unsigned long long g_wkprof[8];
-  __device__ unsigned long long g_tmprof[16][6]; // trymany_par stages: starts, eval, sync, fold, sync, select (cycles)
-#define TPH(i) do { if (warp == 0 && wk.lane == 0) { long long n_ = clock64(); atomicAdd(&g_tmprof[tbk][i], (unsigned long long)(n_ - tt_)); tt_ = n_; } } while (0) // WarpChecker::run_batch: total cycles, eval cycles, calls, eval groups
-#define PH_START() ph_t = clock64()
-#define PH(i) do { if (tid == 0) { long long n_ = clock64(); atomicAdd(&g_prof[bk][i], (unsigned long long)(n_ - ph_t)); ph_t = n_; } } while (0)
-#else
-#define PH_START() do {} while (0)
-#define PH(i) do {} while (0)
-#endif
-
-  // one CUDA block per slice; every warp evaluates candidate vectors, the block order inside the slice is serial.
-  // Threads per block: with 768 the kernel was capped at 80 registers and the SAD code spilled 2.7 KB per thread, which
-  // made the candidate rounds limited by local-memory traffic; 256 compiles without spills (uc_FRC
-  // chain -9%).
-  // (a 512-thread variant for the exhaustive_fast levels was measured: no gain)
-  constexpr int SEARCH_THREADS = 256;
-  constexpr int SEARCH_NL_MAX = 1024; // k_search: longest row whose nLambda values are computed ahead (s_nl)
-
   // Radius of the refine step when it is a single batch of rings around the best vector so far, else 0: exhaustive search
   // (every coarse level) and Hex2Search with range <= 1, which is only its closing ExpandingSearch(1, 1) (QTGMC's
   // pelsearch=1 at level 0). Both are CheckMV batches in ExpandingSearch order.
-  __host__ __device__ inline int ring_radius_of(int search_type, int radius)
+  inline int ring_radius_of(int search_type, int radius)
   {
     if (search_type == mvc_refine::S_EXHAUSTIVE)
       return radius <= 3 ? radius : 0; // larger radii: mvc_refine (batches of MAX_BATCH; the ring tables hold 48)
@@ -731,13 +151,13 @@ namespace
     return 0;
   }
 
-  // Refine steps the ring-only kernel (GEN = false) runs as a fixed sequence of batches, else 0 (mvc_refine needed):
+  // Refine steps the fixed-plan kernels run as a fixed sequence of batches, else 0 (the general kernels, Refine needed):
   // WP_RING: the rings of ring_radius_of; WP_HEX: Hex2Search(2..3) = the radius-2 hexagon (CheckMVdir) around the best
   // vector, the centre moved to the winner, ExpandingSearch(1, 1) around it (the hexagon walk of larger ranges runs
   // range / 2 - 1 = 0 times); WP_UMH: UMHSearch(2..3) = CrossSearch (+-1 only) and one hex grid ring around the best
   // vector in one batch, then WP_HEX. QTGMC's pel-search 2 levels (Slow .. Placebo) are WP_HEX / WP_UMH.
   enum { WP_GEN = 0, WP_RING = 1, WP_HEX = 2, WP_UMH = 3 };
-  __host__ __device__ inline int wave_plan(int search_type, int radius)
+  inline int wave_plan(int search_type, int radius)
   {
     if (ring_radius_of(search_type, radius) > 0)
       return WP_RING;
@@ -747,64 +167,6 @@ namespace
       return WP_UMH;
     return WP_GEN;
   }
-  // candidate offsets of the fixed batches in the CPU order (mvc_refine::umh with range 2..3, mvc_refine::hex2) and the
-  // values CheckMVdir hands over (the hexagon direction = index)
-  // (copied to shared memory per level: g_ws.fix_dx / fix_dy, UMH first, then the hexagon)
-  __device__ const int g_fix_dx[26] = { -1, 1, 0, 0, -4, -4, -4, -4, -4, 4, 4, 4, 4, 4, 2, 0, -2, -2, 0, 2, -2, -1, 1, 2, 1, -1 };
-  __device__ const int g_fix_dy[26] = { 0, 0, 1, -1, 2, 1, 0, -1, -2, -2, -1, 0, 1, 2, 3, 4, 3, -3, -4, -3, 0, 2, 2, 0, -2, -2 };
-
-  // ld.acquire / st.release (and __nanosleep) need compute capability 7.0. Below that: a volatile load (L2, never a
-  // stale L1 line) followed by a fence, and a fence followed by a volatile store, the classic pre-Volta pattern. The
-  // data published this way is read with __ldcg (ld.global.cg) everywhere in k_wave, which on Pascal is also what keeps
-  // it from coming out of a non-coherent L1 line.
-  __device__ __forceinline__ int ld_acquire(const int *p)
-  {
-#if MVC_ARCH_BELOW(700)
-    const int v = *(const volatile int *)p;
-    __threadfence();
-    return v;
-#else
-    int v;
-    asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-    return v;
-#endif
-  }
-  __device__ __forceinline__ void st_release(int *p, int v)
-  {
-#if MVC_ARCH_BELOW(700)
-    __threadfence();
-    *(volatile int *)p = v;
-#else
-    asm volatile("st.release.gpu.global.s32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
-#endif
-  }
-  // pause between polls (7.0+); a plain spin below
-  __device__ __forceinline__ void poll_pause(unsigned ns)
-  {
-#if MVC_ARCH_BELOW(700)
-    (void)ns;
-#else
-    __nanosleep(ns);
-#endif
-  }
-
-  // Waits until *p >= need (acquire loads) and returns the value read; seen: a value read before (with acquire
-  // semantics) or 0. A relaxed poll followed by one fence.acq_rel was measured slower: the fence sits on the wavefront's
-  // critical path at almost every block. MVC_WAVE_SLEEP: optional pause between polls.
-#ifndef MVC_WAVE_SLEEP
-#define MVC_WAVE_SLEEP 0
-#endif
-  __device__ __forceinline__ int wait_at_least(const int *p, int need, int seen)
-  {
-    while (seen < need)
-    {
-      seen = ld_acquire(p);
-      if (MVC_WAVE_SLEEP > 0 && seen < need)
-        poll_pause(MVC_WAVE_SLEEP);
-    }
-    return seen;
-  }
-
 #if MVC_ANALYSE_PART == 0
   // the SAD routine of the fixed-plan Slang slice kernels for these arguments (their instance k_sfix_e<id> / k_sgen_e<id> /
   // k_stm_e<id> / k_sgx_e<id>; 1: k_sfix16), 0: any geometry
@@ -1266,15 +628,10 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         ph.val[l] = nbx[l] * nby[l] * 3 + 1;
       }
       const int n_init = (int)(pay_alloc / sizeof(int));
-      if (mvc_slang_search::on_search_aux())
-      {
-        static_assert(sizeof(PayHeader) == sizeof(mvc_slang_search::PayHeaderArg) && MVCUDA_MAX_LEVELS == 12, "PayHeader");
-        mvc_slang_search::PayHeaderArg h;
-        std::memcpy(&h, &ph, sizeof h);
-        mvc_slang_search::pay_init(st, (n_init + 255) / 256 < 128 ? (n_init + 255) / 256 : 128, d_pay, n_init, h, d_glob);
-      }
-      else
-        k_pay_init<<<(n_init + 255) / 256 < 128 ? (n_init + 255) / 256 : 128, 256, 0, st>>>(d_pay, n_init, ph, d_glob);
+      static_assert(sizeof(PayHeader) == sizeof(mvc_slang_search::PayHeaderArg) && MVCUDA_MAX_LEVELS == 12, "PayHeader");
+      mvc_slang_search::PayHeaderArg h;
+      std::memcpy(&h, &ph, sizeof h);
+      mvc_slang_search::pay_init(st, (n_init + 255) / 256 < 128 ? (n_init + 255) / 256 : 128, d_pay, n_init, h, d_glob);
       AN_CHECK(cudaGetLastError());
     }
     bool wave_gen = false;
@@ -1469,20 +826,12 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
           else
           {
             // global MV estimate from the coarser plane (doubled), then the interpolated prediction for this plane
-            const int total = a.n_blk_x * a.n_blk_y;
-            if (mvc_slang_search::on_search())
-            {
-              // the Slang form (MVC_SLANG=search)
-              mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
-              fa.coarse_off = offs[l + 1];
-              fa.c_blk_x = nbx[l + 1];
-              fa.c_blk_y = nby[l + 1];
-              fa.use_global = ap->use_global;
-              mvc_slang_search::glob_interp(st, fa, d_pay, d_freq, d_glob);
-            }
-            else
-              k_glob_interp<<<1 + (total + 1023) / 1024, 1024, 0, st>>>(a, d_pay + offs[l + 1], nbx[l + 1], nby[l + 1], d_freq,
-                d_glob, ap->use_global);
+            mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
+            fa.coarse_off = offs[l + 1];
+            fa.c_blk_x = nbx[l + 1];
+            fa.c_blk_y = nby[l + 1];
+            fa.use_global = ap->use_global;
+            mvc_slang_search::glob_interp(st, fa, d_pay, d_freq, d_glob);
           }
         }
         prev_fix = fix_level;
@@ -1555,10 +904,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
     else if (h_stage)
     {
       const int n = (int)(pay_alloc / sizeof(int));
-      if (mvc_slang_search::on_search_aux())
-        mvc_slang_search::pay_out(st, (n + 255) / 256 < 64 ? (n + 255) / 256 : 64, h_stage, d_pay, n);
-      else
-        k_pay_out<<<(n + 255) / 256 < 64 ? (n + 255) / 256 : 64, 256, 0, st>>>(h_stage, d_pay, n);
+      mvc_slang_search::pay_out(st, (n + 255) / 256 < 64 ? (n + 255) / 256 : 64, h_stage, d_pay, n);
       AN_CHECK(cudaGetLastError());
     }
     else
