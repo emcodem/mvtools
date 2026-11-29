@@ -107,7 +107,6 @@ namespace mvc_slang_flow
     int pel, lp, time256, w, h, hp, vp, ew;
     UpGeoArg geo;
     int real_w, real_h;
-    int svx[4], svy[4], smask[2];
   };
   struct MatArg { UpGeoArg geo; int real_w, real_h, lp, pitch; };
 
@@ -141,13 +140,6 @@ namespace mvc_slang_flow
     fa.geo = up_geo(l.new_w, l.new_h, l.old_w, l.old_h);
     fa.real_w = l.real_w;
     fa.real_h = l.real_h;
-    for (int k = 0; k < 4; k++)
-    {
-      fa.svx[k] = eoff(l.tmp, l.svx[k]);
-      fa.svy[k] = eoff(l.tmp, l.svy[k]);
-    }
-    for (int m = 0; m < 2; m++)
-      fa.smask[m] = eoff(l.tmp, l.smask[m]);
     mvg::Args a;
     a.val("a", fa);
     if (esize == 2)
@@ -160,7 +152,10 @@ namespace mvc_slang_flow
       add_subs<uint8_t>(a, l.left, l.pel, "l0", "L");
       add_subs<uint8_t>(a, l.right, l.pel, "r0", "R");
     }
-    a.ro("sm", (const int16_t *)l.tmp).ro("mk", (const uint8_t *)l.tmp);
+    // the small arrays: each part of the scratch buffer is 256-byte aligned, so each is a buffer table entry
+    const int16_t *sv[8] = { l.svx[0], l.svx[1], l.svx[2], l.svx[3], l.svy[0], l.svy[1], l.svy[2], l.svy[3] };
+    const uint8_t *mk[2] = { l.smask[0], l.smask[1] };
+    a.tab<8>("sv", sv, 8).tab<2>("mk", mk, 2);
     if (esize == 2)
       a.rw("dst", (uint16_t *)l.dst);
     else
