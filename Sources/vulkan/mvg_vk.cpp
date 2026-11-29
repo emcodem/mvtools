@@ -1098,9 +1098,10 @@ namespace
     qi.queueFamilyIndex = d.qf;
     // up to 8 queues of the family: work of different streams (uploads, downloads, the pipeline, the leased streams of
     // concurrent calls) runs concurrently as on CUDA streams; a stream's own order and cross-stream order come from
-    // timeline-semaphore waits (MVG_VK_QUEUES=n: at most n)
+    // timeline-semaphore waits. Default 2 queues: more queues are opt-in (MVG_VK_QUEUES=n, up to 8) until the start-up
+    // device fault seen with 8 queues is understood
     const char *eq = std::getenv("MVG_VK_QUEUES");
-    const int want_q = eq && std::atoi(eq) > 0 ? std::min(std::atoi(eq), 8) : 8;
+    const int want_q = eq && std::atoi(eq) > 0 ? std::min(std::atoi(eq), 8) : 2;
     d.nq = (int)std::min<uint32_t>(qp[d.qf].queueCount, (uint32_t)want_q);
     if (d.nq < 1)
       d.nq = 1;
