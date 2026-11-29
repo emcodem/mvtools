@@ -22,6 +22,12 @@ namespace mvc_slang_search
     return on;
   }
 
+  bool on_exh()
+  {
+    static const bool on = mvg::slang_on("exh");
+    return on;
+  }
+
   // the Slang tables RefTab32 / RefTab64 / SrcTab (BufTab<T, N>): the same device pointers in each element view
   template <class P, int N> static mvg::BufTab<P, N> table(const void *const *p, int count)
   {
@@ -71,9 +77,30 @@ namespace mvc_slang_search
     const int spw = 4 / bytes;
     const bool large = ev == 0 && (fa.bs_x * fa.bs_y + 2 * fa.cw * fa.ch + spw - 1) / spw > 512;
     if (large)
-      k = gen == 2 ? (bytes == 1 ? MVG_KERNEL(k_stm_e0l_u8) : MVG_KERNEL(k_stm_e0l_u16))
+      k = gen == 3 ? (bytes == 1 ? MVG_KERNEL(k_sgx_e0l_u8) : MVG_KERNEL(k_sgx_e0l_u16))
+        : gen == 2 ? (bytes == 1 ? MVG_KERNEL(k_stm_e0l_u8) : MVG_KERNEL(k_stm_e0l_u16))
         : gen ? (bytes == 1 ? MVG_KERNEL(k_sgen_e0l_u8) : MVG_KERNEL(k_sgen_e0l_u16))
               : (bytes == 1 ? MVG_KERNEL(k_sfix_e0l_u8) : MVG_KERNEL(k_sfix_e0l_u16));
+    else if (gen == 3)
+      switch (ev * 2 + (bytes == 2 ? 1 : 0))
+      {
+      case 0: k = MVG_KERNEL(k_sgx_e0_u8); break;
+      case 1: k = MVG_KERNEL(k_sgx_e0_u16); break;
+      case 2: k = MVG_KERNEL(k_sgx_e1_u8); break;
+      case 3: k = MVG_KERNEL(k_sgx_e1_u16); break;
+      case 4: k = MVG_KERNEL(k_sgx_e2_u8); break;
+      case 5: k = MVG_KERNEL(k_sgx_e2_u16); break;
+      case 6: k = MVG_KERNEL(k_sgx_e3_u8); break;
+      case 7: k = MVG_KERNEL(k_sgx_e3_u16); break;
+      case 8: k = MVG_KERNEL(k_sgx_e4_u8); break;
+      case 9: k = MVG_KERNEL(k_sgx_e4_u16); break;
+      case 10: k = MVG_KERNEL(k_sgx_e5_u8); break;
+      case 11: k = MVG_KERNEL(k_sgx_e5_u16); break;
+      case 14: k = MVG_KERNEL(k_sgx_e7_u8); break;
+      case 15: k = MVG_KERNEL(k_sgx_e7_u16); break;
+      case 16: k = MVG_KERNEL(k_sgx_e8_u8); break;
+      default: k = MVG_KERNEL(k_sgx_e8_u16); break;
+      }
     else if (gen == 2)
       switch (ev * 2 + (bytes == 2 ? 1 : 0))
       {
@@ -162,6 +189,7 @@ namespace mvc_slang_search
 {
   bool on_search() { return false; }
   bool on_trymany() { return false; }
+  bool on_exh() { return false; }
   void search_fix16(int, bool, cudaStream_t, const FixArgs &, const void *, const void *const[16], int *, int *, int *) {}
   void glob_interp(cudaStream_t, const FixArgs &, int *, int *, int *) {}
   void search_fix_any(int, int, int, cudaStream_t, const FixArgs &, const void *const[3], const void *const[48], int *, int *,
