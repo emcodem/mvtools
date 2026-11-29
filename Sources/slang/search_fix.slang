@@ -1618,6 +1618,7 @@ struct XCk
 };
 
 // index of candidate (dx, dy) in the ExpandingSearch(1 .. r) sequence (inverse of expanding_point)
+[ForceInline]
 int ring_index(int dx, int dy)
 {
     const int r = max(abs(dx), abs(dy));
@@ -1677,6 +1678,7 @@ void xsad_rows<let PB : int, let NCOL : int, let SL : int, B : ISrcBuf>(int wb, 
 }
 
 // run decode: run -> (dy, dx0)
+[ForceInline]
 void xdecode(int run, int R, int step, int r, out int dy, out int dx0)
 {
     const int jr = run % R;
@@ -1812,6 +1814,7 @@ void xruns<let PB : int, let BX : int, let CW : int, let SL : int, B : ISrcBuf>(
 }
 
 // one candidate's cost chain into the running (cost, index) minimum; odd: a part negative or a sum over INT_MAX
+[ForceInline]
 void exh_fold(XCk c, int sl, int sc, int cx,
     int cy, int idx, inout int best, inout int bidx, inout int bsad, inout bool odd)
 {
@@ -1839,7 +1842,9 @@ void exh_fold(XCk c, int sl, int sc, int cx,
 }
 
 // the generic form (any geometry, window or not): K candidates per thread and pass, samples read one by one
-void exh_generic<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout GenChecker<PB, EV, B, NR> ck, int r, XGeo g, bool use_win,
+[ForceInline]
+void exh_generic<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout GenChecker<PB, EV, B, NR> ck,
+    RefTab32<NR> rw32, int r, XGeo g, bool use_win,
     int tid, inout int best, inout int bidx, inout int bsad, inout bool odd)
 {
     const int mvx = ck.bx, mvy = ck.by, lp = s_lv.log_pel, pm = s_lv.pel - 1, SPW = 4 / PB;
@@ -1875,7 +1880,7 @@ void exh_generic<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout Ge
                     v = int((s_xwin[e / SPW] >> uint((e % SPW) * 8 * PB)) & (PB == 1 ? 0xffu : 0xffffu));
                 }
                 else
-                    v = plane_sample<PB>(ck.rw32.p[sub], ((yp >> lp) + row) * s_lv.ew0 + (xp >> lp) + col);
+                    v = plane_sample<PB>(rw32.p[sub], ((yp >> lp) + row) * s_lv.ew0 + (xp >> lp) + col);
                 sl += abs(s - v);
             }
         if (g.chr)
@@ -1896,7 +1901,7 @@ void exh_generic<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout Ge
                             v = int((s_xwin[e / SPW] >> uint((e % SPW) * 8 * PB)) & (PB == 1 ? 0xffu : 0xffffu));
                         }
                         else
-                            v = plane_sample<PB>(ck.rw32.p[16 * (1 + pl) + subc], ((ypc >> lp) + row) * s_lv.ew1 + (xpc >> lp) + col);
+                            v = plane_sample<PB>(rw32.p[16 * (1 + pl) + subc], ((ypc >> lp) + row) * s_lv.ew1 + (xpc >> lp) + col);
                         sc += abs(s - v);
                     }
         }
@@ -1914,7 +1919,10 @@ XCk xck<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout GenChecker<
 }
 
 // exh_fast: true when it ran (ck updated), false when the caller must run the general refine
-bool exh_fast<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout GenChecker<PB, EV, B, NR> ck, int r)
+// rw32: the reference planes (the kernel parameter table; the checker gets its copy only for the general refine)
+[ForceInline]
+bool exh_fast<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout GenChecker<PB, EV, B, NR> ck, RefTab32<NR> rw32,
+    int r)
 {
     const int tid = ck.warp * 32 + ck.lane, SPW = 4 / PB;
     const bool LUMA = EV == 1 || EV == 4 || EV == 5 || EV == 6;
@@ -1964,7 +1972,7 @@ bool exh_fast<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout GenCh
                 {
                     // inside the plane: the word from the (one or two) aligned plane words around it
                     const int q = gy * ew + gx0, q0 = q / SPW, q1 = (q + SPW - 1) / SPW;
-                    word = funnel_r(ck.rw32.p[ti][q0], ck.rw32.p[ti][q1], uint(8 * PB * (q % SPW)));
+                    word = funnel_r(rw32.p[ti][q0], rw32.p[ti][q1], uint(8 * PB * (q % SPW)));
                 }
                 else
                 {
@@ -1972,7 +1980,7 @@ bool exh_fast<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout GenCh
                     for (int i = 0; i < 4 / PB; i++)
                     {
                         const int gx = clamp(gx0 + i, 0, ew - 1);
-                        word |= uint(plane_sample<PB>(ck.rw32.p[ti], gy * ew + gx)) << uint(8 * PB * i);
+                        word |= uint(plane_sample<PB>(rw32.p[ti], gy * ew + gx)) << uint(8 * PB * i);
                     }
                 }
                 s_xwin[dst + e] = word;
@@ -2022,7 +2030,7 @@ bool exh_fast<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout GenCh
         { xruns<PB, 32, 32, 1, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
     }
     if (!done)
-        exh_generic(ck, r, g, use_win, tid, best, bidx, bsad, odd);
+        exh_generic(ck, rw32, r, g, use_win, tid, best, bidx, bsad, odd);
     // group-wide minimum of (cost, index); any odd -> false
     const int wm = wave_min_ri(best);
     const int wi = wave_min_ri(best == wm ? bidx : 0x7fffffff);
@@ -2430,12 +2438,14 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                 ck.sbase = sbase;
                 ck.lane = lane;
                 ck.warp = warp;
-                ck.rw32 = rw32;
-                ck.rw64 = rw64;
                 // G 3: exhaustive radius > 3 as one parallel pass where it applies (exh_fast, own block above)
                 if (!(G == 3 && a.search_type == S_EXHAUSTIVE && a.radius > 3 && nlambda >= 0 && a.pnew >= 0
-                      && exh_fast(ck, a.radius)))
+                      && exh_fast(ck, rw32, a.radius)))
+                {
+                    ck.rw32 = rw32;
+                    ck.rw64 = rw64;
                     refine(ck, a.search_type, a.radius);
+                }
                 best_x = ck.bx;
                 best_y = ck.by;
                 best_sad = ck.best_sad;
