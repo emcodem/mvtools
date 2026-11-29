@@ -374,8 +374,9 @@ public uint funnel_r(uint lo, uint hi, uint n)
     case cuda:
         __intrinsic_asm "__funnelshift_r($0, $1, $2)";
     default:
-        const uint s = n & 31u;
-        return s == 0 ? lo : ((lo >> s) | (hi << (32 - s)));
+        // one 64-bit shift: the NVIDIA Vulkan driver makes a single funnel shift of it (the 32-bit form with the s == 0
+        // select became a branch / select chain: k_sfix16_u8 5 % slower)
+        return uint(((uint64_t(hi) << 32) | uint64_t(lo)) >> (n & 31u));
     }
 }
 
