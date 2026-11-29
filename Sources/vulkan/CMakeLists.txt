@@ -48,7 +48,7 @@ file(MAKE_DIRECTORY "${_host_dir}" "${_stub_dir}" "${_spv_dir}")
 
 # ---- kernels: SPIR-V per entry point ------------------------------------------------------------------------------------
 set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_aux;search_recalc;comp;flow" CACHE STRING
-  "Slang kernel files (Sources/slang/<name>.slang) compiled into mvtools_gpu")
+  "Slang kernel files (Sources/slang/<name>.slang) compiled into mvtools_gpu (search_wave: once its buffers are BufTabs)")
 set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample" CACHE STRING
   "kernel files compiled with -fp-mode precise (exact variants)")
 file(GLOB _slang_modules CONFIGURE_DEPENDS "${_slang_dir}/mvc_*.slang")
