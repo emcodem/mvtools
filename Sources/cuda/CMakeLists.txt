@@ -106,6 +106,16 @@ separate_arguments(_mvcuda_extra NATIVE_COMMAND "${MVTOOLS_CUDA_FLAGS}")
 target_compile_options(mvtools_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --threads=0 ${_mvcuda_extra}>)
 # CUDA 12 warns about every target below 7.5 (deprecated, still supported)
 target_compile_options(mvtools_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Wno-deprecated-gpu-targets>)
+# Fatbinary compression (nvcc --compress-mode). Empty (default): the toolkit's default, LZ4 images that every CUDA 12
+# driver loads (minor version compatibility, R525+). "size" / "balance" write a newer compression format that drivers
+# older than the CUDA 12.4 release (R550: Windows 551.61, Linux 550.54.14) cannot load; "size" makes the full
+# architecture set's DLL about a quarter of the default size (decompressed once when the driver loads the module).
+set(MVTOOLS_CUDA_COMPRESS "" CACHE STRING
+  "fatbinary compression of mvtools_cuda: empty (toolkit default, any CUDA 12 driver), size or balance (driver R550+), none")
+set_property(CACHE MVTOOLS_CUDA_COMPRESS PROPERTY STRINGS "" size balance none)
+if(MVTOOLS_CUDA_COMPRESS)
+  target_compile_options(mvtools_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--compress-mode=${MVTOOLS_CUDA_COMPRESS}>)
+endif()
 
 if(WIN32)
   # same output name and runtime as the former build.bat: mvtools_cuda.dll, static CRT, /O2 host code

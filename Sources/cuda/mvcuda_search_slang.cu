@@ -3,7 +3,6 @@
 
 #include <cstdint>
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "mvc_slang_prelude_search.h"
 #include "search_fix_slang.cu"
@@ -15,10 +14,6 @@ namespace mvc_slang_search
     static const bool on = mvg::slang_on("search");
     return on;
   }
-
-  bool trymany_available() { return true; }
-
-  bool exh_available() { return true; }
 
   // the Slang tables RefTab32 / RefTab64 / SrcTab (BufTab<T, N>): the same device pointers in each element view; unused
   // (null) entries take entry 0, a valid buffer on every backend
@@ -175,17 +170,3 @@ namespace mvc_slang_search
     mvg::dispatch(k, dim3(grid), dim3(256), st, a);
   }
 }
-#else
-namespace mvc_slang_search
-{
-  bool on_search() { return false; }
-  bool trymany_available() { return false; }
-  bool exh_available() { return false; }
-  void search_fix16(int, bool, cudaStream_t, const FixArgs &, const void *, const void *const[16], int *, int *, int *) {}
-  void glob_interp(cudaStream_t, const FixArgs &, int *, int *, int *) {}
-  void search_fix_any(int, int, int, cudaStream_t, const FixArgs &, const void *const[3], const void *const[48], int *, int *,
-    int *) {}
-  void search_wfix16(int, int, cudaStream_t, const WfLevelsArg &, const void *const[WF_LEVELS], const void *const[16],
-    const void *const[WF_LEVELS], int *, int *, int *) {}
-}
-#endif

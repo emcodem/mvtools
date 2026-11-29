@@ -1493,9 +1493,13 @@ namespace
       std::fprintf(stderr, "mvtools_gpu: kernel %s needs 32-lane subgroups\n", k.name);
       return false;
     }
-    const uint32_t *words = k.spv;
+    std::vector<uint32_t> unpacked;
+    const uint32_t *words = mvg::vk::kernel_spv(k, unpacked); // (inflated when the table stores it compressed)
     size_t nwords = k.words;
-    // MVG_VK_SPV_DIR (diagnostics): <dir>\<kernel>.spv replaces the built-in module of that kernel (same parameters)
+    if (!words)
+      return false;
+    // MVG_VK_SPV_DIR (diagnostics): <dir>\<kernel>.spv (raw SPIR-V) replaces the built-in module of that kernel (same
+    // parameters)
     std::vector<uint32_t> override_spv;
     if (const char *od = std::getenv("MVG_VK_SPV_DIR"))
       if (FILE *f = std::fopen((std::string(od) + "/" + k.name + ".spv").c_str(), "rb"))
@@ -1508,7 +1512,8 @@ namespace
         {
           words = override_spv.data();
           nwords = override_spv.size();
-          std::fprintf(stderr, "mvtools_gpu: kernel %s from %s\n", k.name, od);
+          std::fprintf(stderr, "mvtools_gpu: kernel %s from %s
+", k.name, od);
         }
         std::fclose(f);
       }

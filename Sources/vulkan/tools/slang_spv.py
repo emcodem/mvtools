@@ -7,6 +7,7 @@
 # usage: slang_spv.py <slangc> <file.slang> <include dir> <out.cpp> <work dir> [--precise]
 #   --precise: slangc -fp-mode precise (no a * b + c contraction: the exact variants)
 #   --opt=<slangc optimisation flag>: instead of -O3
+#   --deflate: store each module as raw deflate (level 9; mvg_vk_inflate.cpp inflates it when the pipeline is made)
 # Child processes run without a console window.
 import concurrent.futures
 import json
@@ -14,6 +15,7 @@ import os
 import struct
 import subprocess
 import sys
+import zlib
 
 CREATE_NO_WINDOW = 0x08000000
 
@@ -105,6 +107,7 @@ def layout(entry):
 def main():
     slangc, src, inc, out_cpp, work = sys.argv[1:6]
     precise = '--precise' in sys.argv[6:]
+    deflate = '--deflate' in sys.argv[6:]
     opt = ([a[6:] for a in sys.argv[6:] if a.startswith('--opt=')] or ['-O3'])[0]
     os.makedirs(work, exist_ok=True)
     name = os.path.splitext(os.path.basename(src))[0]
@@ -150,6 +153,12 @@ def main():
             lines.append('    ' + ','.join('0x%08x' % w for w in words[j:j + 12]) + ',')
         lines.append('  };')
 
+    def bytes_array(nm, data):
+        lines.append('  const uint8_t %s[] = {' % nm)
+        for j in range(0, len(data), 32):
+            lines.append('    ' + ','.join(str(x) for x in data[j:j + 32]) + ',')
+        lines.append('  };')
+
     def c_str(t):
         t = ' '.join(t.split())[:300]
         return '"' + t.replace(chr(92), chr(92) * 2).replace('"', chr(92) + '"') + '"'
@@ -171,15 +180,22 @@ def main():
             infos.append('    { "%s", nullptr, 0, { 1, 1, 1 }, 0, 0, 0, nullptr, %s },' % (e, c_str(why)))
             continue
         tg = ep.get('threadGroupSize', [1, 1, 1])
-        words_array('spv_%d' % i, words)
+        if deflate:
+            co = zlib.compressobj(9, zlib.DEFLATED, -15, 9)
+            z = co.compress(struct.pack('<%dI' % len(words), *words)) + co.flush()
+            bytes_array('spz_%d' % i, z)
+        else:
+            words_array('spv_%d' % i, words)
         lines.append('  const mvg::vk::KParam par_%d[] = {' % i)
         for k, a_, b_ in lay:
             lines.append('    { %s, %d, %d },' % (kinds[k], a_, b_))
         if not lay:
             lines.append('    { mvg::vk::KParam::BUF, 0, 0 }, // (no parameters)')
         lines.append('  };')
-        infos.append('    { "%s", spv_%d, %d, { %d, %d, %d }, %d, %d, %d, par_%d, nullptr },' %
-                     (e, i, len(words), tg[0], tg[1], tg[2], 1 if uses_waves(words) else 0, push, len(lay), i))
+        data = ('nullptr', 'spz_%d, %d' % (i, len(z))) if deflate else ('spv_%d' % i, 'nullptr, 0')
+        infos.append('    { "%s", %s, %d, { %d, %d, %d }, %d, %d, %d, par_%d, nullptr, %s },' %
+                     (e, data[0], len(words), tg[0], tg[1], tg[2], 1 if uses_waves(words) else 0, push, len(lay), i,
+                      data[1]))
     lines.append('  const mvg::vk::KernelInfo kernels[] = {')
     lines += infos
     lines.append('  };')
