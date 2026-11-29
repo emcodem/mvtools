@@ -428,7 +428,7 @@ public int wave_add_r(int v)
     case cuda:
         __intrinsic_asm "mvc_wave_add($0)";
     default:
-        return wave_sum(v);
+        return WaveActiveSum(v); // one subgroup reduction instruction (exact: integers)
     }
 }
 
@@ -439,8 +439,8 @@ public int wave_min_ri(int v)
     case cuda:
         __intrinsic_asm "mvc_wave_min_i($0)";
     default:
-        [ForceUnroll] for (int m = 16; m >= 1; m >>= 1) v = min(v, wave_xor(v, m));
-        return v;
+        // one subgroup reduction instruction (exact: integers)
+        return WaveActiveMin(v);
     }
 }
 
@@ -451,7 +451,7 @@ public uint wave_min_ru(uint v)
     case cuda:
         __intrinsic_asm "mvc_wave_min_u($0)";
     default:
-        return wave_min(v);
+        return WaveActiveMin(v);
     }
 }
 

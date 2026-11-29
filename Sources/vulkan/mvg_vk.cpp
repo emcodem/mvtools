@@ -69,6 +69,7 @@ namespace
   struct Staging : Alloc
   {
     size_t used = 0;
+    bool up = false; // written by the host, read by the device (see stage_get)
   };
 
   struct Pipe
@@ -99,6 +100,7 @@ namespace
     bool sub_ctl = false;  // required subgroup size 32 can be set per pipeline
     uint32_t subgroup = 0; // default subgroup size
     bool budget = false;   // VK_EXT_memory_budget
+    bool pstats = false;   // MVG_VK_PIPESTATS: VK_KHR_pipeline_executable_properties enabled (diagnostics)
     bool host_import = false; // VK_EXT_external_memory_host (detected; uploads use staging copies)
     bool coop = false;        // VK_KHR_cooperative_matrix with int8 16 x 8 x 32 (subgroup): <kernel>_cm entry points
     bool uma = false;      // integrated GPU
@@ -117,7 +119,7 @@ namespace
     std::atomic<bool> pcache_dirty{ false };
     std::chrono::steady_clock::time_point pcache_saved;
     std::mutex smu; // staging pool
-    std::vector<Staging *> stage_free;
+    std::vector<Staging *> stage_free[2]; // [up]
     std::mutex qsmu; // query slots
     VkQueryPool qpool = VK_NULL_HANDLE;
     std::vector<uint32_t> qfree;
@@ -172,8 +174,9 @@ namespace
     return UINT32_MAX;
   }
 
-  // a buffer with a device address; host: host-visible and mapped
-  bool make_buffer(Alloc &a, size_t bytes, bool host)
+  // a buffer with a device address; host: host-visible and mapped; dev_near (with host): device-local memory the host
+  // can write when there is such (resizable BAR, integrated GPUs), else as host
+  bool make_buffer(Alloc &a, size_t bytes, bool host, bool dev_near = false)
   {
     Dev &d = D();
     a = Alloc();
@@ -193,11 +196,17 @@ namespace
     VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     ai.pNext = &fi;
     ai.allocationSize = req.size;
-    ai.memoryTypeIndex = host ? mem_type(req.memoryTypeBits,
-                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                  VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
-                              : mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
-    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(d.dev, &ai, nullptr, &a.mem) != VK_SUCCESS)
+    const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const uint32_t near_type = host && dev_near
+      ? mem_type(req.memoryTypeBits, hv | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0) : UINT32_MAX;
+    ai.memoryTypeIndex = near_type;
+    if (near_type == UINT32_MAX || vkAllocateMemory(d.dev, &ai, nullptr, &a.mem) != VK_SUCCESS)
+    {
+      a.mem = VK_NULL_HANDLE;
+      ai.memoryTypeIndex = host ? mem_type(req.memoryTypeBits, hv, VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+                                : mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    }
+    if (!a.mem && (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(d.dev, &ai, nullptr, &a.mem) != VK_SUCCESS))
     {
       vkDestroyBuffer(d.dev, a.buf, nullptr);
       a = Alloc();
@@ -227,26 +236,32 @@ namespace
     a = Alloc();
   }
 
-  Staging *stage_get(size_t bytes)
+  // staging memory: up = written by the host and read by the device (buffer tables, uniform blocks, plain values, the
+  // source of host-to-device copies): device-local where the host can map it, so kernels do not read system memory
+  // over the bus (MVG_VK_STAGE_SYSMEM=1: system memory, for comparison); else (device-to-host copies) cached host memory
+  Staging *stage_get(size_t bytes, bool up)
   {
     Dev &d = D();
+    static const bool sysmem = env_on("MVG_VK_STAGE_SYSMEM");
     {
       std::lock_guard<std::mutex> lk(d.smu);
-      for (size_t i = 0; i < d.stage_free.size(); i++)
-        if (d.stage_free[i]->size >= bytes)
+      std::vector<Staging *> &pool = d.stage_free[up ? 1 : 0];
+      for (size_t i = 0; i < pool.size(); i++)
+        if (pool[i]->size >= bytes)
         {
-          Staging *s = d.stage_free[i];
-          d.stage_free.erase(d.stage_free.begin() + (ptrdiff_t)i);
+          Staging *s = pool[i];
+          pool.erase(pool.begin() + (ptrdiff_t)i);
           s->used = 0;
           return s;
         }
     }
     Staging *s = new Staging;
-    if (!make_buffer(*s, std::max(bytes, STAGE_CHUNK), true))
+    if (!make_buffer(*s, std::max(bytes, STAGE_CHUNK), true, up && !sysmem))
     {
       delete s;
       return nullptr;
     }
+    s->up = up;
     return s;
   }
   void stage_put(Staging *s)
@@ -259,7 +274,7 @@ namespace
       return;
     }
     std::lock_guard<std::mutex> lk(d.smu);
-    d.stage_free.push_back(s);
+    d.stage_free[s->up ? 1 : 0].push_back(s);
   }
 
   // the device buffer containing device address p (nullptr: none) and the offset in it
@@ -524,7 +539,7 @@ struct MvgVkStream
     size_t at = cur ? (cur->used + align - 1) / align * align : 0;
     if (!cur || at + bytes > cur->size)
     {
-      cur = stage_get(bytes);
+      cur = stage_get(bytes, true);
       if (!cur)
         return false;
       rec_stage.push_back(cur);
@@ -901,6 +916,17 @@ namespace
     cme.cooperativeMatrix = VK_TRUE;
     if (d.coop)
       afe.pNext = &cme;
+    // MVG_VK_PIPESTATS=<name part>: the driver's statistics (registers, spills, ...) and internal representations of the
+    // pipelines whose kernel name contains it, printed / written to %TEMP% when they are made
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pef{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR };
+    pef.pipelineExecutableInfo = VK_TRUE;
+    d.pstats = std::getenv("MVG_VK_PIPESTATS") && has_ext(ext, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+    if (d.pstats)
+    {
+      pef.pNext = afe.pNext;
+      afe.pNext = &pef;
+    }
     VkPhysicalDeviceVulkan13Features e13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     e13.pNext = &afe;
     e13.subgroupSizeControl = f13.subgroupSizeControl;
@@ -961,6 +987,8 @@ namespace
       en.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (d.coop)
       en.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    if (d.pstats)
+      en.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
     VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.pNext = &e2;
     di.queueCreateInfoCount = 1;
@@ -1169,6 +1197,256 @@ namespace
     return out;
   }
 
+  // SPIR-V: the loads of buffer-table entries (BufTab: a device address read as uint2 from the table whose address is
+  // in the plain values) declared Aligned 8 instead of 4 (the tables are written 16-byte aligned by vk_dispatch), so
+  // the driver reads each entry with one 8-byte load. A table load is an OpLoad of uint2 through an access chain whose
+  // base pointer was itself loaded (data loads index a pointer made by OpBitcast from such an entry). Returns the
+  // number of loads changed (w is changed in place).
+  int align_table_loads(uint32_t *w, size_t n)
+  {
+    std::map<uint32_t, size_t> def; // result id -> instruction position
+    uint32_t t_u32 = 0, t_v2u = 0;
+    for (size_t i = 5; i < n;)
+    {
+      const uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+      if (!len || i + len > n)
+        return 0;
+      if (op == 21 && len == 4 && w[i + 2] == 32 && w[i + 3] == 0)
+        t_u32 = w[i + 1]; // OpTypeInt 32 unsigned
+      else if (op == 23 && len == 4 && w[i + 2] == t_u32 && w[i + 3] == 2 && t_u32)
+        t_v2u = w[i + 1]; // OpTypeVector uint 2
+      else if (op == 61 || op == 65 || op == 66 || op == 67 || op == 124)
+        def[w[i + 2]] = i; // OpLoad / OpAccessChain / OpInBoundsAccessChain / OpPtrAccessChain / OpBitcast results
+      i += len;
+    }
+    int changed = 0;
+    for (size_t i = 5; i < n && t_v2u;)
+    {
+      const uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+      // OpLoad %v2uint %ptr Aligned(0x2) 4
+      if (op == 61 && len == 6 && w[i + 1] == t_v2u && w[i + 4] == 2u && w[i + 5] == 4u)
+      {
+        auto c = def.find(w[i + 3]);
+        if (c != def.end() && (w[c->second] & 0xffff) == 67)
+        {
+          auto b = def.find(w[c->second + 3]); // base of the OpPtrAccessChain
+          if (b != def.end() && (w[b->second] & 0xffff) == 61)
+          {
+            w[i + 5] = 8u;
+            changed++;
+          }
+        }
+      }
+      i += len;
+    }
+    return changed;
+  }
+
+  // SPIR-V: device-address pointers that are only indexed and loaded through (OpBitcast of a buffer-table entry to a
+  // PhysicalStorageBuffer pointer, used only by OpPtrAccessChain whose results are only loaded) become pointers to a
+  // Block struct whose runtime-array member is NonWritable (the form of a GLSL readonly buffer_reference), so the
+  // driver can use its read-only load path; each OpPtrAccessChain p[i] becomes OpAccessChain p.member[i]. Returns the
+  // new module, or empty when nothing qualifies.
+  std::vector<uint32_t> ro_pointers(const uint32_t *w, size_t n)
+  {
+    struct Ins
+    {
+      size_t at;
+      uint32_t op, len;
+    };
+    std::vector<Ins> ins;
+    std::map<uint32_t, size_t> def;                  // result id -> index in ins
+    std::map<uint32_t, std::vector<size_t>> users;   // id -> instructions using it (any operand position)
+    std::map<uint32_t, uint32_t> psb_ptr, stride;    // pointer type id -> pointee type id (PhysicalStorageBuffer); ArrayStride
+    uint32_t t_int = 0, t_uint = 0, c0 = 0;
+    size_t first_type = 0;
+    for (size_t i = 5; i < n;)
+    {
+      const uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+      if (!len || i + len > n)
+        return {};
+      ins.push_back({ i, op, len });
+      const size_t k = ins.size() - 1;
+      if (op == 71 && len == 4 && w[i + 2] == 6)
+        stride[w[i + 1]] = w[i + 3]; // OpDecorate id ArrayStride s
+      if (op == 21 && len == 4 && w[i + 2] == 32)
+        (w[i + 3] ? t_int : t_uint) = w[i + 1];
+      if (op == 32 && len == 4 && w[i + 2] == 5349)
+        psb_ptr[w[i + 1]] = w[i + 3]; // OpTypePointer PhysicalStorageBuffer T
+      if (op == 43 && len == 4 && w[i + 3] == 0 && (w[i + 1] == t_int || w[i + 1] == t_uint) && !c0)
+        c0 = w[i + 2];
+      if (!first_type && op >= 19 && op <= 39)
+        first_type = k;
+      // result ids: the common layouts (type, result, operands) and (result, operands) for types
+      bool has_type_result = (op >= 41 && op <= 52) || op == 59 || op == 61 || (op >= 65 && op <= 67) || op == 124 ||
+        (op >= 79 && op <= 82) || (op >= 109 && op <= 200) || op == 245;
+      if (has_type_result && len >= 3)
+        def[w[i + 2]] = k;
+      // uses: every word after the opcode that names a defined id (over-approximation is fine: it only blocks)
+      for (uint32_t j = 1; j < len; j++)
+        users[w[i + j]].push_back(k);
+      i += len;
+    }
+    if (!c0 || !first_type)
+      return {};
+    // candidate bitcasts
+    std::map<uint32_t, uint32_t> conv; // bitcast result id -> pointee type
+    for (size_t k = 0; k < ins.size(); k++)
+    {
+      const Ins &b = ins[k];
+      if (b.op != 124 || b.len != 4 || !psb_ptr.count(w[b.at + 1]) || !stride.count(w[b.at + 1]))
+        continue;
+      const uint32_t id = w[b.at + 2];
+      bool ok = true;
+      for (size_t u : users[id])
+      {
+        const Ins &c = ins[u];
+        if (u == k)
+          continue;
+        if (c.op != 67 || c.len != 5 || w[c.at + 3] != id || w[c.at + 1] != w[b.at + 1])
+        {
+          ok = false;
+          break;
+        }
+        for (size_t v : users[w[c.at + 2]])
+          if (v != u && (ins[v].op != 61 || w[ins[v].at + 3] != w[c.at + 2]))
+            ok = false;
+      }
+      if (ok && !users[id].empty())
+        conv[id] = psb_ptr[w[b.at + 1]];
+    }
+    if (conv.empty())
+      return {};
+    // new types per pointee: runtime array, Block struct, pointer to it
+    uint32_t bound = w[3];
+    std::map<uint32_t, uint32_t> rt_of, st_of, pst_of; // pointee -> ids
+    std::vector<uint32_t> decos;
+    std::map<uint32_t, std::vector<uint32_t>> types_after; // existing PSB pointer type -> new types emitted after it
+    for (auto &c : conv)
+    {
+      const uint32_t T = c.second;
+      if (pst_of.count(T))
+        continue;
+      uint32_t ptr_T = 0;
+      for (auto &p : psb_ptr)
+        if (p.second == T && stride.count(p.first))
+          ptr_T = p.first;
+      const uint32_t rt = bound++, st = bound++, pst = bound++;
+      rt_of[T] = rt;
+      st_of[T] = st;
+      pst_of[T] = pst;
+      decos.insert(decos.end(), { (4u << 16) | 71u, rt, 6u, stride[ptr_T] });  // ArrayStride
+      decos.insert(decos.end(), { (3u << 16) | 71u, st, 2u });                 // Block
+      decos.insert(decos.end(), { (5u << 16) | 72u, st, 0u, 35u, 0u });         // member 0 Offset 0
+      decos.insert(decos.end(), { (4u << 16) | 72u, st, 0u, 24u });             // member 0 NonWritable
+      std::vector<uint32_t> &t = types_after[ptr_T];
+      t.insert(t.end(), { (3u << 16) | 29u, rt, T });                   // OpTypeRuntimeArray
+      t.insert(t.end(), { (3u << 16) | 30u, st, rt });                  // OpTypeStruct
+      t.insert(t.end(), { (4u << 16) | 32u, pst, 5349u, st });          // OpTypePointer PSB
+    }
+    // rebuild: header, then everything with the decorations before the first type and the new types right after the
+    // existing PhysicalStorageBuffer pointer type to the same pointee (which is declared before it); the bitcasts get
+    // the new pointer type, their OpPtrAccessChain users become OpAccessChain with a leading member index 0
+    std::vector<uint32_t> out(w, w + 5);
+    out[3] = bound;
+    std::set<size_t> chains;
+    for (auto &c : conv)
+      for (size_t u : users[c.first])
+        if (ins[u].op == 67)
+          chains.insert(u);
+    size_t types_done = 0;
+    for (size_t k = 0; k < ins.size(); k++)
+    {
+      const Ins &x = ins[k];
+      if (k == first_type)
+        out.insert(out.end(), decos.begin(), decos.end());
+      if (x.op == 32 && types_after.count(w[x.at + 1]))
+      {
+        out.insert(out.end(), w + x.at, w + x.at + x.len);
+        const std::vector<uint32_t> &t = types_after[w[x.at + 1]];
+        out.insert(out.end(), t.begin(), t.end());
+        types_done++;
+        continue;
+      }
+      if (x.op == 124 && conv.count(w[x.at + 2]))
+      {
+        out.insert(out.end(), { w[x.at], pst_of[conv[w[x.at + 2]]], w[x.at + 2], w[x.at + 3] });
+        continue;
+      }
+      if (chains.count(k))
+      {
+        out.insert(out.end(), { (6u << 16) | 65u, w[x.at + 1], w[x.at + 2], w[x.at + 3], c0, w[x.at + 4] });
+        continue;
+      }
+      out.insert(out.end(), w + x.at, w + x.at + x.len);
+    }
+    if (types_done != types_after.size())
+      return {};
+    return out;
+  }
+
+  // (MVG_VK_PIPESTATS) the driver's statistics of pipeline p on stderr, its internal representations (text ones) in
+  // %TEMP%\vk_ir_<kernel>_<executable>_<n>.txt
+  void pipe_stats(VkPipeline p, const char *name)
+  {
+    Dev &d = D();
+    VkPipelineInfoKHR pi{ VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR };
+    pi.pipeline = p;
+    uint32_t ne = 0;
+    vkGetPipelineExecutablePropertiesKHR(d.dev, &pi, &ne, nullptr);
+    std::vector<VkPipelineExecutablePropertiesKHR> ep(ne, { VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR });
+    vkGetPipelineExecutablePropertiesKHR(d.dev, &pi, &ne, ep.data());
+    const char *tmp = std::getenv("TEMP");
+    for (uint32_t e = 0; e < ne; e++)
+    {
+      std::fprintf(stderr, "mvtools_gpu: pipestats %s [%u] %s (subgroup %u):", name, e, ep[e].name, ep[e].subgroupSize);
+      VkPipelineExecutableInfoKHR ei{ VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR };
+      ei.pipeline = p;
+      ei.executableIndex = e;
+      uint32_t ns = 0;
+      vkGetPipelineExecutableStatisticsKHR(d.dev, &ei, &ns, nullptr);
+      std::vector<VkPipelineExecutableStatisticKHR> st(ns, { VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR });
+      vkGetPipelineExecutableStatisticsKHR(d.dev, &ei, &ns, st.data());
+      for (auto &s : st)
+      {
+        if (s.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR)
+          std::fprintf(stderr, " | %s %u", s.name, (unsigned)s.value.b32);
+        else if (s.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR)
+          std::fprintf(stderr, " | %s %lld", s.name, (long long)s.value.i64);
+        else if (s.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR)
+          std::fprintf(stderr, " | %s %llu", s.name, (unsigned long long)s.value.u64);
+        else
+          std::fprintf(stderr, " | %s %g", s.name, s.value.f64);
+      }
+      std::fprintf(stderr, "\n");
+      uint32_t nr = 0;
+      vkGetPipelineExecutableInternalRepresentationsKHR(d.dev, &ei, &nr, nullptr);
+      std::vector<VkPipelineExecutableInternalRepresentationKHR> ir(nr,
+        { VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR });
+      vkGetPipelineExecutableInternalRepresentationsKHR(d.dev, &ei, &nr, ir.data());
+      std::vector<std::vector<char>> buf(nr);
+      for (uint32_t i = 0; i < nr; i++)
+      {
+        buf[i].resize(ir[i].dataSize + 1);
+        ir[i].pData = buf[i].data();
+      }
+      vkGetPipelineExecutableInternalRepresentationsKHR(d.dev, &ei, &nr, ir.data());
+      for (uint32_t i = 0; i < nr && tmp; i++)
+      {
+        char path[1024];
+        std::snprintf(path, sizeof path, "%s\\vk_ir_%s_%u_%u.txt", tmp, name, e, i);
+        if (FILE *f = std::fopen(path, "wb"))
+        {
+          std::fprintf(f, "# %s: %s (%s)\n", ir[i].name, ir[i].description, ir[i].isText ? "text" : "binary");
+          std::fwrite(ir[i].pData, 1, ir[i].dataSize, f);
+          std::fclose(f);
+        }
+        std::fprintf(stderr, "mvtools_gpu: pipestats %s: representation %s (%zu bytes) -> %s\n", name, ir[i].name,
+          ir[i].dataSize, path);
+      }
+    }
+  }
+
   const mvg::vk::KernelInfo *find_kernel(const char *name)
   {
     for (int t = 0; t < mvg_vk_ntables; t++)
@@ -1217,9 +1495,27 @@ namespace
     }
     std::vector<uint32_t> unpacked;
     const uint32_t *words = mvg::vk::kernel_spv(k, unpacked); // (inflated when the table stores it compressed)
-    const size_t nwords = k.words;
+    size_t nwords = k.words;
     if (!words)
       return false;
+    // MVG_VK_SPV_DIR (diagnostics): <dir>\<kernel>.spv (raw SPIR-V) replaces the built-in module of that kernel (same
+    // parameters)
+    std::vector<uint32_t> override_spv;
+    if (const char *od = std::getenv("MVG_VK_SPV_DIR"))
+      if (FILE *f = std::fopen((std::string(od) + "/" + k.name + ".spv").c_str(), "rb"))
+      {
+        std::fseek(f, 0, SEEK_END);
+        const long sz = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        override_spv.resize((size_t)sz / 4);
+        if (sz > 20 && std::fread(override_spv.data(), 4, override_spv.size(), f) == override_spv.size())
+        {
+          words = override_spv.data();
+          nwords = override_spv.size();
+          std::fprintf(stderr, "mvtools_gpu: kernel %s from %s\n", k.name, od);
+        }
+        std::fclose(f);
+      }
     std::vector<uint32_t> patched;
     if (pc_big || (d.pc_ubo && k.push_bytes && pc_dynamic(words, nwords)))
     {
@@ -1238,7 +1534,31 @@ namespace
       if (!c.empty())
         patched = std::move(c);
     }
+    static const bool align8 = !(std::getenv("MVG_VK_ALIGN8") && std::atoi(std::getenv("MVG_VK_ALIGN8")) == 0);
+    if (align8)
+    {
+      const bool had = !patched.empty();
+      if (!had)
+        patched.assign(words, words + nwords);
+      if (!align_table_loads(patched.data(), patched.size()) && !had)
+        patched.clear(); // nothing changed: the original words
+    }
+    // read-only device-address pointers (ro_pointers) for every kernel; MVG_VK_RO_PTR=0: none, =<name part>: only those
+    const char *ro_env = std::getenv("MVG_VK_RO_PTR");
+    if (!ro_env || (std::strcmp(ro_env, "0") != 0 && (std::strcmp(ro_env, "all") == 0 || std::strstr(k.name, ro_env))))
+    {
+      std::vector<uint32_t> ro = patched.empty() ? ro_pointers(words, nwords) : ro_pointers(patched.data(), patched.size());
+      if (!ro.empty())
+        patched = std::move(ro);
+    }
     const bool use_patched = !patched.empty();
+    // MVG_VK_SPV_OUT (diagnostics): the module as given to the driver, as <dir>\<kernel>.spv
+    if (const char *od = std::getenv("MVG_VK_SPV_OUT"))
+      if (FILE *f = std::fopen((std::string(od) + "/" + k.name + ".spv").c_str(), "wb"))
+      {
+        std::fwrite(use_patched ? patched.data() : words, 4, use_patched ? patched.size() : nwords, f);
+        std::fclose(f);
+      }
     std::vector<VkDescriptorSetLayoutBinding> bs(P.nbuf + (P.ubo ? 1 : 0));
     for (uint32_t i = 0; i < P.nbuf; i++)
       bs[i] = { i, P.type[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
@@ -1295,8 +1615,13 @@ namespace
       std::fprintf(stderr, "mvtools_gpu: making pipeline %s\n", k.name);
       std::fflush(stderr);
     }
-    const VkResult r = vkCreateComputePipelines(d.dev, d.pcache, 1, &cpi, nullptr, &P.p);
+    const bool stats = d.pstats && std::strstr(k.name, std::getenv("MVG_VK_PIPESTATS"));
+    if (stats)
+      cpi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR | VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+    const VkResult r = vkCreateComputePipelines(d.dev, stats ? VK_NULL_HANDLE : d.pcache, 1, &cpi, nullptr, &P.p);
     vkDestroyShaderModule(d.dev, sm, nullptr);
+    if (stats && r == VK_SUCCESS)
+      pipe_stats(P.p, k.name);
     if (env_on("MVG_VK_LOG"))
       std::fprintf(stderr, "mvtools_gpu: pipeline %s (%u buffers, %u push bytes%s, waves %d) %.1f ms, result %d\n",
         k.name, P.nbuf, k.push_bytes, P.ubo ? " as uniform buffer" : "", k.waves,
@@ -1410,7 +1735,7 @@ namespace
     if (ld.host)
     {
       // device -> pageable host: through a staging buffer of our own, then the host copy after the wait
-      Staging *tmp = stage_get(width * height);
+      Staging *tmp = stage_get(width * height, false);
       if (!tmp)
         return fail(cudaErrorMemoryAllocation);
       uint64_t v;
