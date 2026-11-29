@@ -1512,8 +1512,7 @@ namespace
         {
           words = override_spv.data();
           nwords = override_spv.size();
-          std::fprintf(stderr, "mvtools_gpu: kernel %s from %s
-", k.name, od);
+          std::fprintf(stderr, "mvtools_gpu: kernel %s from %s\n", k.name, od);
         }
         std::fclose(f);
       }
