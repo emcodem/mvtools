@@ -1803,7 +1803,11 @@ namespace SPLAT_NS
           k_neg<<<nblk(2 * np * n), 256, 0, st>>>(cb, 2 * np * n, F.rb);
       errors_dev(st, cfg, F.R, cur, prv, w, h, F.rb, n, F.eb);
     }
-#if !defined(SPLAT_EXACT) || defined(MVG_VULKAN) // Vulkan: no exact assignment kernel in Slang yet, the fast one
+#ifdef SPLAT_EXACT
+    // exact variant: k_assign_x (the exact Slang kernels, MVC_SLANG=splat_exact)
+    SPL_TRY(mvc_sl::assign(grid(w, h, 1, blk), blk, st, F.rf, F.ef, prv ? F.rb : nullptr, F.eb, n + 1, w, h, bias.b,
+      cfg.speed_change_cost, cfg.occlusion_error, cfg.occlusion_error_factor, cfg.vector_length_cost, fwd, bwd))
+#else
     if (mvc_slang::mask() & mvc_slang::ASSIGN)
       mvc_slang::assign(grid(w, h, 1, blk), blk, st, F.rf, F.ef, prv ? F.rb : nullptr, F.eb, n + 1, w, h, bias.b,
         cfg.speed_change_cost, cfg.occlusion_error, cfg.occlusion_error_factor, cfg.vector_length_cost, fwd, bwd);

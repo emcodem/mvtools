@@ -620,6 +620,22 @@ namespace SPLAT_NS
 #endif
 
 #ifdef SPLAT_EXACT
+  // the stable sort of the ordered splats on the GPU with the exact Slang kernels' counting sort: always on Vulkan
+  // (its cub stand-in sorts on the host), on CUDA with MVC_SPLAT_GPU_SORT=1 (a test of the same order); else cub
+  static bool gpu_sort_cells()
+  {
+#ifdef MVC_SLANG
+#ifdef MVG_VULKAN
+    static const bool v = mvc_sl::on();
+#else
+    static const bool v = mvc_sl::on() && std::getenv("MVC_SPLAT_GPU_SORT") && std::getenv("MVC_SPLAT_GPU_SORT")[0] == '1';
+#endif
+    return v;
+#else
+    return false;
+#endif
+  }
+
   // Ordered splats (exact variant): the exact path adds the contributions side by side, corner by corner, source pixels
   // in raster order. One pass per side and corner: k_keys gives every source pixel its target cell (none = `none`), a
   // stable radix sort groups them by cell keeping the raster order, and k_ordered adds each cell's group in that order.
@@ -998,6 +1014,10 @@ namespace SPLAT_NS
         idxs[k] = (unsigned *)B.get(npix);
       }
       cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, keys[0], keys[1], idxs[0], idxs[1], (int)npix, 0, 32, st);
+#ifdef MVC_SLANG
+      // or the counting sort of the exact Slang kernels (gpu_sort_cells)
+      sort_bytes = std::max(sort_bytes, 4 * mvc_sl::sort_cells_words(npix, (size_t)(GW + 1) * (GH + 1) + 1));
+#endif
       sort_tmp = B.get((sort_bytes + 3) / 4);
 #endif
       return B.failed ? -2 : 0;
@@ -1080,7 +1100,11 @@ namespace SPLAT_NS
   }
 
   // accumulator layout of k_norm / k_norm_mix: 1 interleaved cells (vector accumulation), 0 planes
+#ifdef MVG_VULKAN
+#define SPL_VEC 0 // k_splat writes the plane layout on targets without 4-float atomics (acc_add in splat_hot.slang)
+#else
 #define SPL_VEC (splat_vec_acc() ? 1 : 0)
+#endif
 
   // k_splat, or its Slang version (vector accumulation; k_splat_s with planes)
   static void run_splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h,
@@ -1190,8 +1214,10 @@ namespace SPLAT_NS
               k_keys<<<grid(w, h, 1, blk), blk, 0, st>>>(band[side][i], w, h, lf[side][i], corner, none, S.keys[0],
               S.idxs[0]);
             size_t tb = S.sort_bytes;
-            if (cub::DeviceRadixSort::SortPairs(S.sort_tmp, tb, S.keys[0], S.keys[1], S.idxs[0], S.idxs[1], (int)n, 0,
-                  bits, st) != cudaSuccess)
+            if (gpu_sort_cells())
+              mvc_sl::sort_cells(st, S.keys[0], (int)n, none, (unsigned *)S.sort_tmp, S.keys[1], S.idxs[1]);
+            else if (cub::DeviceRadixSort::SortPairs(S.sort_tmp, tb, S.keys[0], S.keys[1], S.idxs[0], S.idxs[1], (int)n,
+                       0, bits, st) != cudaSuccess)
               return -2;
             SPL_TRY(mvc_sl::ordered((unsigned)((n + 255) / 256), 256, st, band[side][i], w, h, slang_field(lf[side][i]), corner, none, S.keys[1], S.idxs[1], S.acc))
               k_ordered<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(band[side][i], w, h, lf[side][i], corner, none,
