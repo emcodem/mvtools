@@ -35,15 +35,10 @@ namespace mvc_slang_search
     int *glob, int *freq)
   {
     static_assert(sizeof(FixArgs) == 49 * sizeof(int), "FixArgs must match the Slang struct");
-    // the source luma as one-entry tables (samples and words): the kernels read every plane through a table
+    // the source luma as a one-entry table of word views: the kernels read every plane through a table
     const void *const s0[1] = { src0 };
     mvg::Args a;
-    a.val("a", fa);
-    if (bytes == 1)
-      a.tab("src0", table<uint8_t, 1>(s0, 1));
-    else
-      a.tab("src0", table<uint16_t, 1>(s0, 1));
-    a.tab("src0w", table<unsigned, 1>(s0, 1)).tab("rw32", table<unsigned, 16>(refs, 16))
+    a.val("a", fa).tab("src0w", table<unsigned, 1>(s0, 1)).tab("rw32", table<unsigned, 16>(refs, 16))
       .tab("rw64", table<uint2, 16>(refs, 16)).rw("pay", pay).rw("glob", glob).rw("freq", freq);
     const mvg::Kernel k = wf ? (bytes == 1 ? MVG_KERNEL(k_sfix16w_u8) : MVG_KERNEL(k_sfix16w_u16))
                              : (bytes == 1 ? MVG_KERNEL(k_sfix16_u8) : MVG_KERNEL(k_sfix16_u16));

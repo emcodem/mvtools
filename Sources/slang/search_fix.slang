@@ -774,10 +774,12 @@ uint src_word<T : IInteger, let PB : int, let NS : int>(FixArgs a, BufTab<T, NS>
     const int off = (ys + row) * a.ew0 + xs + col;
     if (a.async_src != 0)
         return sw.ld(sb, off >> (PB == 1 ? 2 : 1));
-    if (PB == 1)
-        return uint(st.ld(sb, off).toInt()) | (uint(st.ld(sb, off + 1).toInt()) << 8)
-            | (uint(st.ld(sb, off + 2).toInt()) << 16) | (uint(st.ld(sb, off + 3).toInt()) << 24);
-    return uint(st.ld(sb, off).toInt()) | (uint(st.ld(sb, off + 1).toInt()) << 16);
+    // (unaligned rows: the samples through the word view, so the entries need no sample-view table)
+    uint r = 0;
+    [ForceUnroll]
+    for (int k = 0; k < 4 / PB; k++)
+        r |= uint(tab_sample<PB>(sw, sb, off + k)) << uint(k * 8 * PB);
+    return r;
 }
 
 // one of the three vectors of block bx of row blky (ln 0..8: own, up, bottom-right / up-right; x, y, sad); p3 = the
@@ -1032,13 +1034,36 @@ void fix_bad_search<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, Re
 // ---- general plans (PlaneOfBlocks::Refine for the search types and radii without a fixed plan): the refine routines of
 // mvc_search run in every thread with identical values; a batch is evaluated one candidate per wave into s_bsl / s_bsc
 // and folded in every thread in the CPU order with the semantics of CheckMV / CheckMV2 / CheckMVdir
+// the reference tables of the general-plan kernels for GenChecker::eval_one (out of line, so it cannot use the kernel
+// parameters): copied to group-shared memory once per group (as checker members they were copied into the checker,
+// in local memory, at every block)
+groupshared RefTab32<48> s_gr32;
+groupshared RefTab64<48> s_gr64;
+[ForceInline]
+void gr_store<let NR : int>(RefTab32<NR> t32, RefTab64<NR> t64)
+{
+#if defined(MVG_TAB_INDIRECT)
+    s_gr32.n = t32.n;
+    s_gr32.p = t32.p;
+    s_gr64.n = t64.n;
+    s_gr64.p = t64.p;
+#else
+    s_gr32.n = t32.n;
+    s_gr64.n = t64.n;
+    [ForceUnroll]
+    for (int k = 0; k < 48; k++)
+    {
+        s_gr32.p[k] = t32.p[k < NR ? k : 0];
+        s_gr64.p[k] = t64.p[k < NR ? k : 0];
+    }
+#endif
+}
+
 struct GenChecker<let PB : int, let EV : int, B : ISrcBuf, let NR : int> : ISearchChecker
 {
     int bx, by, min_cost, best_sad;
     int dx_min, dx_max, dy_min, dy_max, pred_x, pred_y, nlambda;
     int x0, y0, x1, y1, sbase, lane, warp;
-    RefTab32<NR> rw32;
-    RefTab64<NR> rw64;
 
     [mutating] int best_x() { return bx; }
     [mutating] int best_y() { return by; }
@@ -1050,7 +1075,7 @@ struct GenChecker<let PB : int, let EV : int, B : ISrcBuf, let NR : int> : ISear
     [noinline] [mutating] void eval_one(int c, int cx, int cy)
     {
         int sc;
-        const int sl = eval_ev<EV, PB, B>(s_lv, rw32, rw64, 0, sbase, x0, y0, x1, y1, cx, cy, lane, sc);
+        const int sl = eval_ev<EV, PB, B>(s_lv, s_gr32, s_gr64, 0, sbase, x0, y0, x1, y1, cx, cy, lane, sc);
         if (lane == 0)
         {
             s_bsl[c] = sl;
@@ -2491,11 +2516,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                 // G 3: exhaustive radius > 3 as one parallel pass where it applies (exh_fast, own block above)
                 if (!(G == 3 && a.search_type == S_EXHAUSTIVE && a.radius > 3 && nlambda >= 0 && a.pnew >= 0
                       && exh_fast(ck, rw32, a.radius)))
-                {
-                    ck.rw32 = rw32;
-                    ck.rw64 = rw64;
                     refine(ck, a.search_type, a.radius);
-                }
                 best_x = ck.bx;
                 best_y = ck.by;
                 best_sad = ck.best_sad;
@@ -2722,9 +2743,13 @@ void fix_kernel<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrc
 {
     if (G != 0)
     {
-        // the general plans' checker reads the level values from group-shared memory
+        // the general plans' checker reads the level values and the reference tables from group-shared memory
         if (tid == 0)
+        {
             s_lv = a;
+            if (G == 1 || G == 3)
+                gr_store<NR>(rw32, rw64);
+        }
         GroupMemoryBarrierWithGroupSync();
     }
     if (WF != 0)
@@ -2913,22 +2938,22 @@ void k_glob_interp_s(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, unif
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void k_sfix16_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint8_t, 1> src0, uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32,
+    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32,
     uniform RefTab64<16> rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
     uniform RWStructuredBuffer<int> freq)
 {
-    fix_kernel<uint8_t, 1, 0, 1, SrcS>(int(gtid.x), int(gid.x), a, src0, src0w, rw32, rw64, pay, glob,
+    fix_kernel<uint, 1, 0, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
         freq);
 }
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void k_sfix16_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint16_t, 1> src0, uniform BufTab<uint, 1> src0w,
+    uniform BufTab<uint, 1> src0w,
     uniform RefTab32<16> rw32, uniform RefTab64<16> rw64, uniform RWStructuredBuffer<int> pay,
     uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
 {
-    fix_kernel<uint16_t, 2, 0, 1, SrcS>(int(gtid.x), int(gid.x), a, src0, src0w, rw32, rw64, pay, glob,
+    fix_kernel<uint, 2, 0, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
         freq);
 }
 
@@ -2936,22 +2961,22 @@ void k_sfix16_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void k_sfix16w_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint8_t, 1> src0, uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32,
+    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32,
     uniform RefTab64<16> rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
     uniform RWStructuredBuffer<int> freq)
 {
-    fix_kernel<uint8_t, 1, 1, 1, SrcS>(int(gtid.x), int(gid.x), a, src0, src0w, rw32, rw64, pay, glob,
+    fix_kernel<uint, 1, 1, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
         freq);
 }
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void k_sfix16w_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint16_t, 1> src0, uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32,
+    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32,
     uniform RefTab64<16> rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
     uniform RWStructuredBuffer<int> freq)
 {
-    fix_kernel<uint16_t, 2, 1, 1, SrcS>(int(gtid.x), int(gid.x), a, src0, src0w, rw32, rw64, pay, glob,
+    fix_kernel<uint, 2, 1, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
         freq);
 }
 
