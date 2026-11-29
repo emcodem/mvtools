@@ -97,7 +97,7 @@ namespace
     int *rowbad;       // device: per block row, number of blocks that took the wide "bad vector" search
     int bad_range;     // MAnalyse badrange (> 0 UMH, < 0 exhaustive rings, 0 none)
     int try_many;      // PseudoEPZSearch with tryMany (coarse levels of MAnalyse trymany=true, level 0 with trymanyall)
-    int exh_fast;      // exhaustive radius > 3 in one parallel pass (MVCUDA_EXH_FAST=0: off): k_search<false> levels as
+    int exh_fast;      // exhaustive radius > 3 in one parallel pass (MVCUDA_EXH_FAST=0: off): levels without trymany as
                        // the Slang k_sgx_e*, k_search<true> (trymany, Refines one after the other) through
                        // AnaChecker::exhaustive_fast
     int win_cap;       // k_search: samples of dynamic shared memory after the source buffers (reference window)
@@ -2432,7 +2432,7 @@ namespace
           ck.pair = pair_chroma;
           ck.b = &b;
           if (!TM)
-            ck.refine_any(a.search_type, a.radius, s_dyn + 2 * blk_el, a.win_cap);
+            mvc_refine::refine(ck, a.search_type, a.radius); // (exhaustive radius > 3 with exh_fast: k_sgx_e*, not here)
           else
           {
             // PseudoEPZSearch with tryMany: a Refine around zero, global, the predictor and each of predictors[0..3],
@@ -6058,7 +6058,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         // trymany Refines one per wave (the Slang k_stm_e*), except the exhaustive radii > 3 (k_search<true>, the
         // Refines one after the other with exhaustive_fast over the whole CTA)
         a.tm_par = (tm_par_allowed && a.try_many && !(a.search_type == mvc_refine::S_EXHAUSTIVE && a.radius > 3)) ? 1 : 0;
-        if (a.exh_fast)
+        if (a.exh_fast && a.try_many)
         {
           static const int smem_max = [] {
             int dev = 0, v = 0;
@@ -6066,13 +6066,11 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
             cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
 #if MVC_ANALYSE_SPLIT
             const int dyn = v - MVC_AN_PARTS::search_tm_static_smem() - 256;
-            cudaFuncSetAttribute(k_search<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn);
             MVC_AN_PARTS::search_tm_set_dyn(dyn);
 #else
             cudaFuncAttributes fa = {};
             cudaFuncGetAttributes(&fa, k_search<true>);
             const int dyn = v - (int)fa.sharedSizeBytes - 256;
-            cudaFuncSetAttribute(k_search<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn);
             cudaFuncSetAttribute(k_search<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn);
 #endif
             return dyn;
@@ -6126,10 +6124,9 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
           }
         }
         prev_fix = fix_level;
-        if (a.try_many && a.tm_par && mvc_slang_search::trymany_available() && a.ticket == a.bad_flag + 1)
+        if (a.try_many && a.tm_par)
         {
-          // trymany with the Refines one per wave: the Slang kernels (built without MVTOOLS_SLANG: k_search<true>, the
-          // Refines one after the other)
+          // trymany with the Refines one per wave: the Slang kernels
           const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
           mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), 2, st, fa, (const void *const *)a.src,
             (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
@@ -6188,10 +6185,9 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
             }
           }
 #endif
-          else if (a.exh_fast && mvc_slang_search::exh_available() && a.ticket == a.bad_flag + 1)
+          else if (a.exh_fast)
           {
-            // k_search<false> with the parallel exhaustive pass of radius > 3: the Slang kernels (built without
-            // MVTOOLS_SLANG: the hand k_search below)
+            // the parallel exhaustive pass of radius > 3: the Slang kernels
             const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
             mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), 3, st, fa, (const void *const *)a.src,
               (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
