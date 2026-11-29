@@ -1,5 +1,5 @@
 // Host launchers of the MFlowFps kernels written in Slang (Sources/slang/flow.slang; see mvcuda_flow_slang.h), written
-// against the mvg launch layer; MVC_SLANG=flow switches them on.
+// against the mvg launch layer.
 #include "mvcuda_flow_slang.h"
 
 #ifdef MVC_SLANG
@@ -13,12 +13,6 @@
 
 namespace mvc_slang_flow
 {
-  bool on()
-  {
-    static const bool v = mvg::slang_on("flow");
-    return v;
-  }
-
   // element offset of p inside the scratch buffer at tmp (elements of sizeof(T) bytes)
   template <class T> static int eoff(const void *tmp, const T *p)
   {
@@ -188,7 +182,6 @@ namespace mvc_slang_flow
 #else
 namespace mvc_slang_flow
 {
-  bool on() { return false; }
   void small(dim3, dim3, cudaStream_t, const void *, const int *, SmallArgs, short *, short *, short *, short *) {}
   void occ_zero(dim3, dim3, cudaStream_t, int *, int) {}
   bool occ(dim3, dim3, cudaStream_t, const void *, const int *, SmallArgs, int *, int, int, int, double) { return false; }
