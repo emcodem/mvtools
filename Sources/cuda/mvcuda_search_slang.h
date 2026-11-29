@@ -10,8 +10,6 @@
 
 namespace mvc_slang_search
 {
-  // the MRecalculate kernels are compiled (MVTOOLS_SLANG); they are the only form
-  bool recalc_available();
   // true when MVC_SLANG names the module (always false without MVTOOLS_SLANG)
   bool on_search();
   // trymany with the Refines one per wave -> k_stm_e* (search_fix_any gen 2), the only form when compiled

@@ -74,8 +74,6 @@ static int recalc_dev(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp,
     return -4;
   if (!mvc::use_device())
     return -1;
-  if (!mvc_slang_search::recalc_available())
-    return -4; // (built without MVTOOLS_SLANG: no kernels)
 
   const bool timing = getenv("MVCUDA_TIMING") != nullptr;
   auto t0 = std::chrono::steady_clock::now();

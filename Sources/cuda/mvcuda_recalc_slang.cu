@@ -3,14 +3,11 @@
 
 #include <cstdint>
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "search_recalc_slang.cu"
 
 namespace mvc_slang_search
 {
-  bool recalc_available() { return true; }
-
   template <class P>
   static void recalc_t(const mvg::Kernel &k, int groups, cudaStream_t st, const RecalcArgs &ra, const void *const src[3],
     const void *const refs[48], const int *old_vec, int *out)
@@ -37,11 +34,3 @@ namespace mvc_slang_search
       recalc_t<uint16_t>(MVG_KERNEL(k_recalc_u16), groups, st, a, src, refs, old_vec, out);
   }
 }
-#else
-namespace mvc_slang_search
-{
-  bool recalc_available() { return false; }
-  void recalc(int, int, cudaStream_t, const RecalcArgs &, const void *const[3], const void *const[48], const int *,
-    int *) {}
-}
-#endif
