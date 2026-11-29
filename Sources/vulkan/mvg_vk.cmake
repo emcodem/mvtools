@@ -11,6 +11,7 @@ set(MVG_VK_DIR "${CMAKE_CURRENT_LIST_DIR}" CACHE INTERNAL "Sources/vulkan")
 set(MVG_VK_PYTHON "${Python3_EXECUTABLE}" CACHE INTERNAL "Python 3 of the kernel tools")
 set(MVG_VK_SLANGC "${SLANGC_EXECUTABLE}" CACHE INTERNAL "slangc of the kernel tools")
 set(MVG_VK_SLANG_OPT "-O3" CACHE STRING "slangc optimisation flag of the SPIR-V kernels")
+option(MVG_VK_DEFLATE "store the SPIR-V of the kernel tables compressed (raw deflate, inflated when a pipeline is made)" ON)
 
 function(mvg_vk_kernels target name src inc)
   cmake_parse_arguments(A "PRECISE" "" "DEPENDS" ${ARGN})
@@ -20,6 +21,9 @@ function(mvg_vk_kernels target name src inc)
   set(flags "--opt=${MVG_VK_SLANG_OPT}")
   if(A_PRECISE)
     list(APPEND flags --precise)
+  endif()
+  if(MVG_VK_DEFLATE)
+    list(APPEND flags --deflate)
   endif()
   add_custom_command(OUTPUT "${out}"
     COMMAND "${MVG_VK_PYTHON}" "${MVG_VK_DIR}/tools/slang_spv.py" "${MVG_VK_SLANGC}" "${src}" "${inc}" "${out}"
@@ -46,7 +50,8 @@ extern const mvg::vk::KernelTable *const mvg_vk_tables[] = {
 ${list}};
 extern const int mvg_vk_ntables = (int)(sizeof(mvg_vk_tables) / sizeof(mvg_vk_tables[0]));
 ")
-  target_sources(${target} PRIVATE "${MVG_VK_DIR}/mvg_vk.cpp" "${MVG_VK_VOLK_DIR}/volk.c" "${tables}")
+  target_sources(${target} PRIVATE "${MVG_VK_DIR}/mvg_vk.cpp" "${MVG_VK_DIR}/mvg_vk_inflate.cpp" "${MVG_VK_VOLK_DIR}/volk.c"
+    "${tables}")
   target_include_directories(${target} BEFORE PRIVATE "${MVG_VK_DIR}/compat" "${MVG_VK_DIR}" "${MVG_VK_DIR}/../cuda"
     "${MVG_VK_HEADERS}" "${MVG_VK_VOLK_DIR}")
   target_compile_definitions(${target} PRIVATE MVG_VULKAN VK_NO_PROTOTYPES)

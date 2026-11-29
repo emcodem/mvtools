@@ -1215,8 +1215,11 @@ namespace
       std::fprintf(stderr, "mvtools_gpu: kernel %s needs 32-lane subgroups\n", k.name);
       return false;
     }
-    const uint32_t *words = k.spv;
+    std::vector<uint32_t> unpacked;
+    const uint32_t *words = mvg::vk::kernel_spv(k, unpacked); // (inflated when the table stores it compressed)
     const size_t nwords = k.words;
+    if (!words)
+      return false;
     std::vector<uint32_t> patched;
     if (pc_big || (d.pc_ubo && k.push_bytes && pc_dynamic(words, nwords)))
     {
