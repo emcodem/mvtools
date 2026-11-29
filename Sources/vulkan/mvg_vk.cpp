@@ -1202,7 +1202,9 @@ namespace
     for (uint16_t i = 0; i < k.nparam; i++)
       if (k.param[i].kind == mvg::vk::KParam::UBO)
         P.type[k.param[i].a] = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    if (P.nbuf + 1 > d.max_push_desc || k.push_bytes > d.max_push)
+    // plain values beyond the device's push-constant size go to a uniform buffer (pc_to_ubo below)
+    const bool pc_big = k.push_bytes > d.max_push;
+    if (P.nbuf + 1 > d.max_push_desc)
     {
       std::fprintf(stderr, "mvtools_gpu: kernel %s needs %u buffers / %u push-constant bytes (device: %u / %u)\n", k.name,
         P.nbuf, k.push_bytes, d.max_push_desc, d.max_push);
@@ -1216,10 +1218,16 @@ namespace
     const uint32_t *words = k.spv;
     const size_t nwords = k.words;
     std::vector<uint32_t> patched;
-    if (d.pc_ubo && k.push_bytes && pc_dynamic(words, nwords))
+    if (pc_big || (d.pc_ubo && k.push_bytes && pc_dynamic(words, nwords)))
     {
       patched = pc_to_ubo(words, nwords, P.nbuf);
       P.ubo = !patched.empty();
+      if (pc_big && !P.ubo)
+      {
+        std::fprintf(stderr, "mvtools_gpu: kernel %s needs %u push-constant bytes (device: %u)\n", k.name, k.push_bytes,
+          d.max_push);
+        return false;
+      }
     }
     if (cross_group_kernel(k.name))
     {
@@ -1605,7 +1613,14 @@ namespace mvg
       warn_once(std::string("g:") + k.name, std::string("kernel ") + k.name + ": grid beyond the device limits");
       return fail(cudaErrorInvalidValue);
     }
-    alignas(16) unsigned char push[256];
+    // the plain values (push constants, or the uniform buffer of pc_to_ubo when they exceed the device's push size)
+    alignas(16) unsigned char push[1024];
+    if (K.push_bytes > sizeof push)
+    {
+      warn_once(std::string("pb:") + k.name, std::string("kernel ") + k.name + ": " + std::to_string(K.push_bytes) +
+        " bytes of plain values (at most 1024)");
+      return fail(cudaErrorInvalidValue);
+    }
     std::memset(push, 0, sizeof push);
     VkDescriptorBufferInfo bi[64];
     VkWriteDescriptorSet wr[64];
