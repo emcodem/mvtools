@@ -2,7 +2,6 @@
 // against the mvg launch layer.
 #include "mvcuda_flow_slang.h"
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "flow_slang.cu"
 #include "mvcuda_slang_table.h"
@@ -179,17 +178,3 @@ namespace mvc_slang_flow
     mvg::dispatch(MVG_KERNEL(k_fl_mat_mask), g, b, st, a);
   }
 }
-#else
-namespace mvc_slang_flow
-{
-  void small(dim3, dim3, cudaStream_t, const void *, const int *, SmallArgs, short *, short *, short *, short *) {}
-  void occ_zero(dim3, dim3, cudaStream_t, int *, int) {}
-  bool occ(dim3, dim3, cudaStream_t, const void *, const int *, SmallArgs, int *, int, int, int, double) { return false; }
-  void occ_pack(dim3, dim3, cudaStream_t, const int *, SmallArgs, const void *, unsigned char *) {}
-  bool flow(dim3, dim3, cudaStream_t, int, const FlowLaunch &) { return false; }
-  void mat_vec(dim3, dim3, cudaStream_t, const void *, const short *, int, int, int, int, int, int, int, int, short *,
-    bool) {}
-  void mat_mask(dim3, dim3, cudaStream_t, const void *, const unsigned char *, int, int, int, int, int, int, int, int,
-    unsigned char *) {}
-}
-#endif

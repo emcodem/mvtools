@@ -1,5 +1,5 @@
-// Launchers of the MCompensate / MDegrain kernels written in Slang (Sources/slang/comp.slang, MVTOOLS_SLANG=ON), called
-// by mvcuda_comp.cu (the only form of these kernels): the blocks kernels and the pel-2 sub-pel planes.
+// Launchers of the MCompensate / MDegrain kernels written in Slang (Sources/slang/comp.slang), called by mvcuda_comp.cu
+// (the only form of these kernels): the blocks kernels and the pel-2 sub-pel planes.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -29,8 +29,6 @@ namespace mvc_slang_comp
     void *dst;
   };
 
-  // false without MVTOOLS_SLANG (no kernels: the caller reports the filter as unsupported)
-  bool available();
   // false: not launched (unsupported values)
   bool blocks(dim3 g, dim3 b, cudaStream_t st, const BlocksLaunch &l);
   bool subpel(dim3 g, dim3 b, cudaStream_t st, const SubpelLaunch &l);

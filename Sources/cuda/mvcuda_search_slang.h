@@ -1,25 +1,16 @@
-// Launchers of the motion search kernels written in Slang (Sources/slang/search_*.slang, compiled to CUDA at build time,
-// MVTOOLS_SLANG=ON). MRecalculate (mvcuda_recalc.cu) uses them only; the hand-written search calls them instead of its
-// own kernels for the modules named in the environment variable MVC_SLANG (mvg.h): search (MAnalyse: the slice search
-// of luma-only 16x16 blocks with fixed plans, k_search_fix<1, false>). The exhaustive search of radius > 3 of
-// k_search<false> and trymany with the Refines one per wave run as k_sgx_e* / k_stm_e* only (exh_available,
-// trymany_available).
+// Launchers of the motion search kernels written in Slang (Sources/slang/search_*.slang, compiled to CUDA at build time).
+// MRecalculate (mvcuda_recalc.cu) uses them only; the exhaustive search of radius > 3 without trymany and trymany with
+// the Refines one per wave run as k_sgx_e* / k_stm_e* only; the hand-written search calls them instead of its own
+// kernels for the modules named in the environment variable MVC_SLANG (mvg.h): search (MAnalyse: the slice search of
+// luma-only 16x16 blocks with fixed plans, k_search_fix<1, false>).
 #pragma once
 
 #include <cuda_runtime.h>
 
 namespace mvc_slang_search
 {
-  // the MRecalculate kernels are compiled (MVTOOLS_SLANG); they are the only form
-  bool recalc_available();
-  // true when MVC_SLANG names the module (always false without MVTOOLS_SLANG)
+  // true when MVC_SLANG names the module
   bool on_search();
-  // trymany with the Refines one per wave -> k_stm_e* (search_fix_any gen 2), the only form when compiled
-  // (MVTOOLS_SLANG)
-  bool trymany_available();
-  // k_search<false> with exhaustive radius > 3 -> k_sgx_e* (search_fix_any gen 3), the only form when compiled
-  // (MVTOOLS_SLANG); without it the hand k_search runs
-  bool exh_available();
 
   // the plain values of one MRecalculate call, field by field as the Slang struct RecalcArgs
   struct RecalcArgs
@@ -73,8 +64,8 @@ namespace mvc_slang_search
   // gen: k_sgen_e<ev>_*, the same with the general plans (PlaneOfBlocks::Refine, k_search without trymany), ev 0 .. 5
   // (the packed 32x32 geometries with chroma of ev 0 run as instances 7 / 8, blocks of more than 512 source words as
   // the large-buffer instance 0); gen 2: k_stm_e<ev>_*, the general plans with trymany (the 7 Refines one per wave,
-  // k_search<true> with tm_par; not the exhaustive radii > 3); gen 3: k_sgx_e<ev>_*, the general plans with the
-  // parallel exhaustive pass of radius > 3 (k_search<false> with exh_fast)
+  // the levels with tm_par; not the exhaustive radii > 3); gen 3: k_sgx_e<ev>_*, the general plans with the
+  // parallel exhaustive pass of radius > 3 (the levels without trymany with exh_fast)
   void search_fix_any(int bytes, int ev, int gen, cudaStream_t st, const FixArgs &a, const void *const src[3],
     const void *const refs[48], int *pay, int *glob, int *freq);
 

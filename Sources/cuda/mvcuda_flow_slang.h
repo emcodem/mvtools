@@ -1,5 +1,5 @@
-// Launchers of the MFlowFps kernels written in Slang (Sources/slang/flow.slang, MVTOOLS_SLANG=ON), called by
-// mvcuda_flow.cu (the only form of these kernels; without MVTOOLS_SLANG the stubs fail and the filter runs on the CPU).
+// Launchers of the MFlowFps kernels written in Slang (Sources/slang/flow.slang), called by mvcuda_flow.cu (the only form
+// of these kernels).
 #pragma once
 
 #include <cuda_runtime.h>
