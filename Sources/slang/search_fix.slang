@@ -830,12 +830,25 @@ int fetch_pred<let WF : int>(FixArgs a, RWStructuredBuffer<int> pay, int blky, i
 int p3_index(FixArgs a, int blky, int bx, int dir, bool is_top, bool is_bottom)
 {
     const int id = blky * a.n_blk_x + bx;
-    const bool side = (dir == 1 && bx < a.n_blk_x - 1) || (dir == -1 && bx > 0);
-    if (!is_bottom && a.smallest == 0 && side)
-        return id + a.n_blk_x + dir;
-    if (!is_top && side)
-        return id - a.n_blk_x + dir;
-    return -1;
+    __target_switch
+    {
+    case cuda:
+    {
+        const bool side = (dir == 1 && bx < a.n_blk_x - 1) || (dir == -1 && bx > 0);
+        if (!is_bottom && a.smallest == 0 && side)
+            return id + a.n_blk_x + dir;
+        if (!is_top && side)
+            return id - a.n_blk_x + dir;
+        return -1;
+    }
+    default:
+    {
+        // branch-free form
+        const bool side = ((dir == 1) & (bx < a.n_blk_x - 1)) | ((dir == -1) & (bx > 0));
+        return select(!is_bottom & (a.smallest == 0) & side, id + a.n_blk_x + dir,
+                      select(!is_top & side, id - a.n_blk_x + dir, -1));
+    }
+    }
 }
 
 int pen(int p, int s) { return mul_shr8(p, s); }
