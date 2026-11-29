@@ -37,19 +37,66 @@ if(MVTOOLS_SLANG)
   set(_slang_dir "${CMAKE_CURRENT_SOURCE_DIR}/../slang")
   file(GLOB _slang_all CONFIGURE_DEPENDS "${_slang_dir}/*.slang")
   file(GLOB _slang_modules CONFIGURE_DEPENDS "${_slang_dir}/mvc_*.slang")
+  # Modules whose generated source is one huge compilation unit (every kernel is a large fully unrolled body, ptxas takes
+  # many minutes on it): "<slang file name>:<launcher .cu>:<number of units>". The generated source is cut into that
+  # many units by group of kernels, which ninja builds in parallel; the launcher includes only the declarations. The
+  # machine code of each kernel is the same as from the single unit.
+  set(MVTOOLS_SLANG_SPLIT "search_wave:mvcuda_wave_slang.cu:12" "search_fix:mvcuda_search_slang.cu:8"
+    CACHE STRING "Slang modules compiled as several units (name:launcher:units); empty = no splitting")
+  foreach(_s IN LISTS MVTOOLS_SLANG_SPLIT)
+    string(REPLACE ":" ";" _f "${_s}")
+    list(GET _f 0 _sn)
+    list(GET _f 1 _split_launcher_${_sn})
+    list(GET _f 2 _split_parts_${_sn})
+  endforeach()
   set(_slang_outs)
+  set(_slang_split_units)
   foreach(_src IN LISTS _slang_all)
     if(_src IN_LIST _slang_modules)
       continue()
     endif()
     get_filename_component(_name "${_src}" NAME_WE)
     set(_out "${CMAKE_CURRENT_BINARY_DIR}/${_name}_slang.cu")
-    add_custom_command(OUTPUT "${_out}"
-      COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda ${_slang_flags} -o "${_out}"
-      DEPENDS "${_src}" ${_slang_modules}
-      COMMENT "slangc: ${_name}.slang -> CUDA")
-    list(APPEND _slang_outs "${_out}")
+    if(DEFINED _split_launcher_${_name})
+      # a module with a few huge kernel units: slangc writes the whole source to a temporary file, then
+      # cmake/MvtoolsSlangSplit.cmake cuts it into one compilation unit per group of kernels (see MVTOOLS_SLANG_SPLIT)
+      set(_launcher "${CMAKE_CURRENT_SOURCE_DIR}/${_split_launcher_${_name}}")
+      set(_parts ${_split_parts_${_name}})
+      set(_full "${CMAKE_CURRENT_BINARY_DIR}/split/${_name}_slang_full.cu")
+      file(STRINGS "${_launcher}" _lines REGEX "^#include \"(mvg\.h|mvc_slang_prelude[^\"]*)\"")
+      set(_incs)
+      foreach(_l IN LISTS _lines)
+        string(REGEX REPLACE "^#include \"([^\"]*)\".*$" "\\1" _h "${_l}")
+        list(APPEND _incs "${_h}")
+      endforeach()
+      set(_split_outs "${_out}")
+      set(_split_units)
+      math(EXPR _pm "${_parts} - 1")
+      foreach(_i RANGE 0 ${_pm})
+        list(APPEND _split_outs "${CMAKE_CURRENT_BINARY_DIR}/${_name}_slang_p${_i}.cu")
+        list(APPEND _split_units "${CMAKE_CURRENT_BINARY_DIR}/mvcuda_${_name}_slang_p${_i}.cu")
+      endforeach()
+      add_custom_command(OUTPUT ${_split_outs} ${_split_units}
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/split"
+        COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda ${_slang_flags} -o "${_full}"
+        COMMAND "${CMAKE_COMMAND}" "-DIN=${_full}" "-DNAME=${_name}" "-DPARTS=${_parts}"
+          "-DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}" "-DLAUNCHER_INCLUDES=${_incs}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
+        DEPENDS "${_src}" ${_slang_modules} "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
+        COMMENT "slangc: ${_name}.slang -> CUDA, ${_parts} units")
+      list(APPEND _slang_outs ${_split_outs} ${_split_units})
+      list(APPEND _slang_split_units ${_split_units})
+    else()
+      add_custom_command(OUTPUT "${_out}"
+        COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda ${_slang_flags} -o "${_out}"
+        DEPENDS "${_src}" ${_slang_modules}
+        COMMENT "slangc: ${_name}.slang -> CUDA")
+      list(APPEND _slang_outs "${_out}")
+    endif()
   endforeach()
+  target_sources(mvtools_cuda PRIVATE ${_slang_split_units})
+  # the generated units of split modules include mvg.h and the preludes from the source folder
+  target_include_directories(mvtools_cuda PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   add_custom_target(mvtools_cuda_slang DEPENDS ${_slang_outs})
   add_dependencies(mvtools_cuda mvtools_cuda_slang)
   target_include_directories(mvtools_cuda PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
