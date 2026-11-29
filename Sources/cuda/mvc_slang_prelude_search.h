@@ -202,3 +202,8 @@ __device__ __forceinline__ int mvc_ip_sum(int w1, int w2, int w3, int w4, int s1
 #define k_sgx_e7_u16(...) __launch_bounds__(256, 1) k_sgx_e7_u16(__VA_ARGS__)
 #define k_sgx_e8_u8(...) __launch_bounds__(256, 1) k_sgx_e8_u8(__VA_ARGS__)
 #define k_sgx_e8_u16(...) __launch_bounds__(256, 1) k_sgx_e8_u16(__VA_ARGS__)
+
+// the wavefront slice search: (256, 1) as well (ptxas otherwise picks 64 or 88 registers depending on unrelated source
+// details; the 88-register form was 4-7 % faster)
+#define k_sfix16w_u8(...) __launch_bounds__(256, 1) k_sfix16w_u8(__VA_ARGS__)
+#define k_sfix16w_u16(...) __launch_bounds__(256, 1) k_sfix16w_u16(__VA_ARGS__)
