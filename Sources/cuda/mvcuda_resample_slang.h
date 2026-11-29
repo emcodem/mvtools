@@ -1,6 +1,5 @@
-// Launchers of the resampling kernels written in Slang (Sources/slang/resample.slang, compiled to CUDA at build time,
-// MVTOOLS_SLANG=ON), and the launch descriptions shared with the hand-written kernels of mvcuda_resample.cu. The Slang
-// kernels run instead of the hand-written ones when the environment variable MVC_SLANG names "resample" (mvg.h).
+// Launchers of the resampling kernels written in Slang (Sources/slang/resample.slang, compiled to CUDA at build time)
+// and their launch descriptions (mvcuda_resample.cu fills them).
 #pragma once
 
 #include <cuda_runtime.h>
@@ -47,9 +46,7 @@ namespace mvc_rs
 
 namespace mvc_slang_rs
 {
-  // true when MVC_SLANG names "resample" (false without MVTOOLS_SLANG)
-  bool on();
-  // all planes of one pass in one launch (the shapes of mvcuda_resample.cu's rs_launch)
+  // all planes of one pass in one launch
   void launch(const mvc_rs::RsPlanes &r, int planes, int bytes_per_sample, bool horizontal, cudaStream_t st);
   // the three back-blend kernels
   void backblend(const mvc_rs::BbParams &b, int planes, int bytes_per_sample, int max_w, int max_h, cudaStream_t st);

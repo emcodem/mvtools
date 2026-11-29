@@ -1,10 +1,10 @@
 // Host launchers of the Slang SplatFps kernels (see mvcuda_splat_slang.h), written against the mvg launch layer
 #include "mvcuda_splat_slang.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 // slangc writes no launch bounds for [numthreads]: give the 256-thread strip refinement the same bound as the CUDA
 // kernel (ptxas then keeps more values in registers: 54 instead of 40, fewer address recomputations)
@@ -16,13 +16,33 @@
 
 namespace mvc_slang
 {
-  unsigned mask()
+  bool vec_acc()
   {
-    // MVC_SLANG: "splat" (all four) or single kernels k_splat, k_refine, k_assign, k_boxs_h
-    static const unsigned m = (mvg::slang_on("splat") ? SPLAT | REFINE | ASSIGN | BOXS_H : 0u) |
-      (mvg::slang_on("k_splat") ? SPLAT : 0u) | (mvg::slang_on("k_refine") ? REFINE : 0u) |
-      (mvg::slang_on("k_assign") ? ASSIGN : 0u) | (mvg::slang_on("k_boxs_h") ? BOXS_H : 0u);
-    return m;
+#ifdef MVG_VULKAN
+    // k_splat (with the in-place parts) on every Vulkan device; it writes the plane layout there (acc_add in
+    // splat_hot.slang), so the normalisation reads planes (SPL_VEC 0 in mvcuda_splat.cuh)
+    return true;
+#else
+    static int v = -1;
+    if (v < 0)
+    {
+      cudaFuncAttributes a = {};
+      v = cudaFuncGetAttributes(&a, (const void *)&k_splat) == cudaSuccess && a.ptxVersion >= 90 ? 1 : 0;
+    }
+    return v == 1;
+#endif
+  }
+
+  void refused(const char *what)
+  {
+    std::fprintf(stderr, "SplatFps: launch refused (arguments outside the kernels' range): %s\n", what);
+#ifdef MVG_VULKAN
+    mvg::hand_kernel_missing(what); // records a launch failure as the thread's last error
+#else
+    // an invalid runtime call leaves its error as the thread's last error
+    cudaFuncAttributes a;
+    cudaFuncGetAttributes(&a, (const void *)nullptr);
+#endif
   }
 
   // the Slang structs LevelField and Bias, field by field
@@ -92,10 +112,10 @@ namespace mvc_slang
   {
     // one entry point per row capacity (w + size - 1 floats in group-shared memory)
     const int need = w + size - 1;
-    const mvg::Kernel k = need <= 1088 ? MVG_KERNEL(k_boxs_h_1k) : need <= 2112 ? MVG_KERNEL(k_boxs_h_2k)
-                                                                                : MVG_KERNEL(k_boxs_h_4k);
-    if (need > 4160)
+    if (need > 12288)
       return false;
+    const mvg::Kernel k = need <= 1088 ? MVG_KERNEL(k_boxs_h_1k) : need <= 2112 ? MVG_KERNEL(k_boxs_h_2k)
+                        : need <= 4160 ? MVG_KERNEL(k_boxs_h_4k) : MVG_KERNEL(k_boxs_h_12k);
     mvg::Args a;
     a.ro("in", in).val("w", w).val("h", h).val("size", size).val("average", average).val("max_val", max_val)
       .rw("out", out);
@@ -103,15 +123,3 @@ namespace mvc_slang
     return true;
   }
 }
-#else
-namespace mvc_slang
-{
-  unsigned mask() { return 0; }
-  void splat(dim3, dim3, cudaStream_t, const float *, const float *, int, int, Field, Field, float *) {}
-  void refine_strip7(dim3, dim3, cudaStream_t, const float *, const float *, const float *, const float *, int, int, int,
-    float, float, float *) {}
-  void assign(dim3, dim3, cudaStream_t, const float *, const float *, const float *, const float *, int, int, int,
-    const float *, float, float, float, float, float *, float *) {}
-  bool boxs_h(cudaStream_t, const float *, int, int, int, int, int, float, float *) { return false; }
-}
-#endif

@@ -1,9 +1,9 @@
 // SplatFps fast-variant kernels in Slang: the bilinear forward splat with vector accumulation (k_splat), the box
 // refinement with a fixed radius of 7 (k_refine_strip7), the vector assignment (k_assign) and the horizontal sliding
-// box sum (k_boxs_h_*). Same arithmetic and launch shapes as the CUDA kernels of the same names in
-// Sources/cuda/mvcuda_splat*.cuh (fast variant). Written with buffer resources (no pointers) so the file also compiles
-// for SPIR-V, Metal and HLSL; the CUDA build compiles it with slangc -target cuda and launches it from the same host
-// code. Index arithmetic is 32-bit: every buffer here has fewer than 2^32 elements.
+// box sum (k_boxs_h_*), launched by the fast variant's host code (Sources/cuda/mvcuda_splat*.cuh through
+// mvcuda_splat_slang.cu). Written with buffer resources (no pointers) so the file also compiles for SPIR-V, Metal and
+// HLSL; the CUDA build compiles it with slangc -target cuda. Index arithmetic is 32-bit: every buffer here has fewer
+// than 2^32 elements.
 
 import mvc_common;
 
@@ -484,6 +484,7 @@ void boxs_h_body<let CAP : int>(int ltid, int row_i, int plane, StructuredBuffer
 groupshared float bh_row1k[1088];
 groupshared float bh_row2k[2112];
 groupshared float bh_row4k[4160];
+groupshared float bh_row12k[12288];
 
 [shader("compute")]
 [numthreads(BOX_H_THREADS, 1, 1)]
@@ -510,4 +511,14 @@ void k_boxs_h_4k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
     uniform RWStructuredBuffer<float> outp)
 {
     boxs_h_body<4160>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, outp, bh_row4k);
+}
+
+// rows up to 12288 floats (48 KB of group-shared memory; wide ME pictures)
+[shader("compute")]
+[numthreads(BOX_H_THREADS, 1, 1)]
+void k_boxs_h_12k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp,
+    uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
+    uniform RWStructuredBuffer<float> outp)
+{
+    boxs_h_body<12288>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, outp, bh_row12k);
 }

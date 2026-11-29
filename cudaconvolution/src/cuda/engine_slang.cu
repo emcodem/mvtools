@@ -4,14 +4,13 @@
 
 #include <cstdlib>
 #include <cstring>
-#include <string>
 #include <vector>
 
 #ifdef MVG_VULKAN
 // the Vulkan engine (CudaConvolution_vk): the kernels are SPIR-V, launched through mvg by entry-point name
 #include "mvg.h"
 #include <cstdint>
-#elif defined(CUDACONVOLUTION_SLANG)
+#else
 // buffers of the generated code are plain pointers (no element count); a launch passes the pointer values
 #define SLANG_CUDA_STRUCTURED_BUFFER_NO_COUNT
 #include "conv_slang.cu"
@@ -36,18 +35,15 @@ struct Launch {
 
 }  // namespace
 
-bool on() {
+cudaError_t preload(int bps) {
 #ifdef MVG_VULKAN
-  return true;  // the only kernels of the Vulkan engine
-#elif defined(CUDACONVOLUTION_SLANG)
-  static const bool v = [] {
-    const char* s = std::getenv("MVC_SLANG");
-    const std::string l = "," + std::string(s ? s : "") + ",";
-    return l.find(",all,") != std::string::npos || l.find(",conv,") != std::string::npos;
-  }();
-  return v;
+  (void)bps;
+  return cudaSuccess;  // pipelines are made at the first dispatch
 #else
-  return false;
+  cudaFuncAttributes attr;
+  cudaError_t e = cudaFuncGetAttributes(&attr, bps == 1 ? (const void*)&k_cc_h_u8 : (const void*)&k_cc_h_u16);
+  if (e == cudaSuccess) e = cudaFuncGetAttributes(&attr, bps == 1 ? (const void*)&k_cc_v_u8 : (const void*)&k_cc_v_u16);
+  return e;
 #endif
 }
 
@@ -127,7 +123,7 @@ void v_pass(int bps, dim3 grid, cudaStream_t st, const float* inter, int dw, int
   const dim3 g2(grid.x, (nrows + 1) / 2);
   mvg::dispatch(bps == 1 ? MVG_KERNEL(k_cc_v_u8) : MVG_KERNEL(k_cc_v_u16), g2, dim3(128), st, a);
 }
-#elif defined(CUDACONVOLUTION_SLANG)
+#else
 void h_pass(int bps, dim3 grid, cudaStream_t st, const void* src, int src_off, int sw, int sh, float* inter, int dw,
             int factor, const Tables& t, int kernel, const Params& p) {
   const int krec = kernel * kRecInts, kw = kernel * kRecFloats;
@@ -146,9 +142,6 @@ void v_pass(int bps, dim3 grid, cudaStream_t st, const float* inter, int dw, int
   const dim3 g2(grid.x, (nrows + 1) / 2);
   cudaLaunchKernel(bps == 1 ? (const void*)&k_cc_v_u8 : (const void*)&k_cc_v_u16, g2, dim3(128), a.ptr, 0, st);
 }
-#else
-void h_pass(int, dim3, cudaStream_t, const void*, int, int, int, float*, int, int, const Tables&, int, const Params&) {}
-void v_pass(int, dim3, cudaStream_t, const float*, int, int, void*, int, int, int, int, int, const Tables&, const Params&) {}
 #endif
 
 }  // namespace slang

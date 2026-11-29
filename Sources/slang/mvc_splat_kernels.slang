@@ -3,8 +3,8 @@
 // (SPLAT_EXACT 1, k_<name>_x) #include after `import mvc_common;`. It is named mvc_* so the build does not compile it on
 // its own and rebuilds both files when it changes.
 //
-// Same arithmetic, the same order of float operations and the same launch shapes as the CUDA kernels of the same names
-// (Sources/cuda/mvcuda_splat.cuh, mvcuda_splat_me.cuh, mvcuda_splat_mo.cuh, mvcuda_splat_ctx.cuh). Exact variant:
+// Launched by the host code of Sources/cuda/mvcuda_splat.cuh, mvcuda_splat_me.cuh, mvcuda_splat_mo.cuh and
+// mvcuda_splat_ctx.cuh (algorithm descriptions there and in splatfps/core). Exact variant:
 // float operations in source order, compiled without a * b + c contraction (the launcher's translation unit), exp
 // through double on CUDA, IEEE division and square root: bit-identical with the exact CPU path. Fast variant:
 // contraction, the single-precision exp, atomic splats in any order.
@@ -701,7 +701,7 @@ void KN(k_ordered)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float
     const uint k = ld_plain(key, j);
     if (k == none || (j > 0 && ld_plain(key, j - 1) == k))
         return;
-    // the loop in two versions on the uniform field kind (as the hand compiler unswitched it)
+    // the loop in two versions on the uniform field kind (unswitched by hand: the compiler does not)
     if (f.stride != 0)
         ordered_group<1>(j, k, pic, w, h, G, f, corner, key, idx, acc);
     else
@@ -728,7 +728,7 @@ struct AccCells : IAcc
 // out: ow x oh planes holding sample (ox + x', oy + y') at (x', y')
 // (entry points k_norm: plane accumulator, k_norm_v: interleaved cells)
 groupshared float nm_t[3 * UPT_N];
-// HASC: a coarser level exists (the body is instantiated for both, as the hand kernel's compiler versions it)
+// HASC: a coarser level exists (the body is instantiated for both)
 void norm_body2<A : IAcc, let HASC : bool>(uint3 gt, uint3 gid, A acc, StructuredBuffer<float> P,
     StructuredBuffer<float> N, int w, int h, float d, StructuredBuffer<float> coarser, int cw, int ch,
     int clamp, float hole, RWStructuredBuffer<float> outp, int ow, int oh, int ox, int oy)
@@ -1425,7 +1425,7 @@ void KN(k_solve)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform S
 // box-summed there (sliding sums along rows, then along columns) and solved, so the 5 term planes never travel through
 // device memory. Same zero padding outside the picture as the box sums. Block 32 x 8. Group-shared capacity: one entry
 // point per box radius R (k_refine_fused_r<R>, R = 0 .. 12 except the strip kernel's 7) with its exact capacity
-// 5 (16 + 2 R)(32 + 2 R) floats (the hand kernel's dynamic size, so the same tiles fit per SM) and R as a compile-time
+// 5 (16 + 2 R)(32 + 2 R) floats (so as many tiles fit per SM as the radius allows) and R as a compile-time
 // constant; larger radii take the plane-wise path.
 static const int RF_T = 16;
 interface IRfSh

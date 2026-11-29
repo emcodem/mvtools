@@ -3,18 +3,11 @@
 
 #include <cstdint>
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "super_slang.cu"
 
 namespace mvc_slang_su
 {
-  bool on()
-  {
-    static const bool v = mvg::slang_on("super");
-    return v;
-  }
-
   namespace
   {
     const dim3 BLOCK(32, 8);
@@ -75,15 +68,3 @@ namespace mvc_slang_su
   }
 #undef SU_K
 }
-#else
-namespace mvc_slang_su
-{
-  bool on() { return false; }
-  void level0(int, cudaStream_t, void *, const MvCudaPlaneDims &, const void *, int) {}
-  void level(int, cudaStream_t, void *, const MvCudaPlaneDims &, const void *, const MvCudaPlaneDims &, int) {}
-  void wiener3(int, cudaStream_t, void *, void *, void *, const void *, int, int, int) {}
-  void wiener_h(int, cudaStream_t, void *, const void *, int, int, int) {}
-  void wiener_v(int, cudaStream_t, void *, const void *, int, int, int) {}
-  void quarter(int, cudaStream_t, void *const[16], int, int) {}
-}
-#endif

@@ -1,5 +1,6 @@
-// CUDA kernels of the resampler. Compiled with --fmad=false: the only FMAs are the explicit __fmaf_rn per tap, in
-// ascending tap order, exactly as std::fma in the CPU engine; all other float ops are explicit _rn intrinsics.
+// GPU engine of the resampler: buffers, streams, uploads / downloads and the zero-copy path; the kernels are written in
+// Slang (src/slang/conv.slang, launched by engine_slang.cu): the only FMAs are the explicit fma_rn per tap, in ascending
+// tap order, exactly as std::fma in the CPU engine. Compiled with --fmad=false like the kernels.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -13,136 +14,27 @@
 namespace cudaconvolution {
 namespace {
 
-struct Taps {
-  int first, n;
-  float t[kMaxTaps];
-};
-
-// edge kernels of an H pass (see EdgeKernel); passed by value like Taps (kernel parameter space, < 4 KB in total)
-struct EdgeTaps {
-  int nl, nr;
-  int first[2][kMaxEdgeCols], n[2][kMaxEdgeCols];
-  float t[2][kMaxEdgeCols][kMaxEdgeTaps];
-};
-
-struct Params {
-  float offset_f, ilo, ihi;
-  int offset, olo, ohi;
-  int trunc_rule;  // 1: trunc(o + 0.5) (measured reference), 0: floor(o + 0.5)
-  int mirror;      // 0: replicate, 1: mirror without edge repeat
-  int lo8, hi8;    // 8-bit samples: output limits after rounding to 8 bit
-};
-
-__device__ __forceinline__ int border_index(int i, int n, int mirror) {
-  if (!mirror) return min(max(i, 0), n - 1);
-  if (n == 1) return 0;
-  if (i < 0) i = -i;
-  if (i > n - 1) i = 2 * (n - 1) - i;
-  return min(max(i, 0), n - 1);
-}
-
-// source sample as a float level of the arithmetic: 8-bit samples enter the 10-bit arithmetic as v x 4 (exact)
-__device__ __forceinline__ float load_sample(uint16_t v) { return __uint2float_rn(v); }
-__device__ __forceinline__ float load_sample(uint8_t v) { return __uint2float_rn(static_cast<unsigned>(v) << 2); }
-
-// v: output level of the arithmetic, already within its storage range (>= 0). 8 bit: rounded half up to 8 bit
-// (at most 255), then limited to lo8..hi8.
-__device__ __forceinline__ uint16_t store_sample(int v, const Params&, uint16_t*) { return static_cast<uint16_t>(v); }
-__device__ __forceinline__ uint8_t store_sample(int v, const Params& p, uint8_t*) {
-  return static_cast<uint8_t>(min(max(min((v + 2) >> 2, 255), p.lo8), p.hi8));
-}
-
-// one thread per intermediate sample: row r of the source, output column x
-template <class T>
-__global__ void h_pass(const T* __restrict__ src, int sw, int sh, float* __restrict__ inter, int dw, int factor,
-                       Taps h, EdgeTaps e, Params p) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
-  if (x >= dw || r >= sh) return;
-  const T* row = src + static_cast<size_t>(r) * sw;
-  float acc = 0.0f;
-  const int side = x < e.nl ? 0 : (dw - 1 - x < e.nr ? 1 : -1);
-  if (side >= 0) {  // edge column: own kernel on in-plane sources
-    const int i = side == 0 ? x : dw - 1 - x;
-    const int first = side == 0 ? e.first[0][i] : sw + e.first[1][i];
-    for (int t = 0; t < e.n[side][i]; ++t)
-      acc = __fmaf_rn(e.t[side][i][t], __fsub_rn(load_sample(row[first + t]), p.offset_f), acc);
-  } else {
-    const int base = x * factor + h.first;
-    for (int t = 0; t < h.n; ++t) {
-      const float v = __fsub_rn(load_sample(row[border_index(base + t, sw, p.mirror)]), p.offset_f);
-      acc = __fmaf_rn(h.t[t], v, acc);
-    }
-  }
-  inter[static_cast<size_t>(r) * dw + x] = fminf(fmaxf(acc, p.ilo), p.ihi);
-}
-
-// one thread per output sample of rows row_first + j * row_step
-template <class T>
-__global__ void v_pass(const float* __restrict__ inter, int dw, int sh, T* __restrict__ dst, int row_first,
-                       int row_step, int nrows, int factor_v, Taps v, Params p) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x, j = blockIdx.y;
-  if (x >= dw || j >= nrows) return;
-  const int y = row_first + j * row_step;
-  const int base = y * factor_v + v.first;
-  float acc = 0.0f;
-  for (int t = 0; t < v.n; ++t)
-    acc = __fmaf_rn(v.t[t], inter[static_cast<size_t>(border_index(base + t, sh, p.mirror)) * dw + x], acc);
-  // o + 0.5 is exact in float32 for |o| < 2^22, so this equals the CPU output rule
-  const float r = __fadd_rn(acc, 0.5f);
-  const int q = static_cast<int>(p.trunc_rule ? truncf(r) : floorf(r));
-  dst[static_cast<size_t>(y) * dw + x] = store_sample(min(max(p.offset + q, p.olo), p.ohi), p, dst);
-}
-
 void check(cudaError_t e, const char* what) {
   if (e != cudaSuccess) throw CudaError(std::string("CUDA error in ") + what + ": " + cudaGetErrorString(e));
 }
 
-Taps make_taps(const Kernel& k) {
-  Taps t{};
-  t.first = k.first;
-  t.n = static_cast<int>(k.taps.size());
-  std::memcpy(t.t, k.taps.data(), k.taps.size() * sizeof(float));
-  return t;
-}
-
-EdgeTaps make_edges(const Kernel& k) {
-  EdgeTaps e{};
-  e.nl = static_cast<int>(k.left.size());
-  e.nr = static_cast<int>(k.right.size());
-  for (int side = 0; side < 2; ++side) {
-    const auto& list = side == 0 ? k.left : k.right;
-    for (std::size_t i = 0; i < list.size(); ++i) {
-      e.first[side][i] = list[i].src_first;
-      e.n[side][i] = static_cast<int>(list[i].taps.size());
-      std::memcpy(e.t[side][i], list[i].taps.data(), list[i].taps.size() * sizeof(float));
-    }
-  }
-  return e;
-}
-
-Params make_params(const Preset& p, const std::optional<EightBit>& eight) {
-  Params q{};
+// the arithmetic parameters of the kernels
+slang::Params make_params(const Preset& p, const std::optional<EightBit>& eight) {
+  slang::Params q{};
   q.offset_f = static_cast<float>(p.offset);
   q.ilo = p.has_intermediate_clip ? static_cast<float>(p.intermediate_lo - p.offset) : -INFINITY;
   q.ihi = p.has_intermediate_clip ? static_cast<float>(p.intermediate_hi - p.offset) : INFINITY;
   q.offset = p.offset;
   q.olo = p.output_lo;
   q.ohi = p.output_hi;
-  q.trunc_rule = p.arith == Arith::F32FmaTrunc;
-  q.mirror = p.border == Border::Mirror;
-  q.lo8 = eight ? eight->lo : 0;
+  q.trunc_rule = p.arith == Arith::F32FmaTrunc;  // 1: trunc(o + 0.5) (measured reference), 0: floor(o + 0.5)
+  q.mirror = p.border == Border::Mirror;         // 0: replicate, 1: mirror without edge repeat
+  q.lo8 = eight ? eight->lo : 0;                 // 8-bit samples: output limits after rounding to 8 bit
   q.hi8 = eight ? eight->hi : 255;
   return q;
 }
 
 template <class T> std::size_t plane_samples(const BasicPlane<T>& pl) { return static_cast<std::size_t>(pl.width) * pl.height; }
-
-slang::Params slang_params(const Params& q) {
-  slang::Params s;
-  static_assert(sizeof(s) == sizeof(q), "the Slang Params mirror engine_cuda.cu's Params");
-  std::memcpy(&s, &q, sizeof(s));
-  return s;
-}
 
 }  // namespace
 
@@ -199,22 +91,13 @@ struct CudaEngine::Context {
 CudaEngine::CudaEngine(int device, Preset p, std::optional<EightBit> eight_bit)
     : device_(device), p_(std::move(p)), eight_(eight_bit) {
   check(cudaSetDevice(device_), "cudaSetDevice");
+  slang::Tables tb = slang::make_tables(p_);
+  if (!tb.ti) throw CudaError("cannot upload the kernel tables");
+  slang_ti_ = tb.ti;
+  slang_tw_ = tb.tw;
   // load the kernels now: with lazy module loading the first launch would load them, possibly on another library's
   // stream-submitting thread (zero-copy path), where a module load can stall all its work
-  if (slang::on()) {
-    slang::Tables tb = slang::make_tables(p_);
-    if (!tb.ti) throw CudaError("cannot upload the kernel tables of the Slang kernels");
-    slang_ti_ = tb.ti;
-    slang_tw_ = tb.tw;
-  }
-  cudaFuncAttributes attr;
-  if (eight_) {
-    check(cudaFuncGetAttributes(&attr, h_pass<uint8_t>), "loading the kernels");
-    check(cudaFuncGetAttributes(&attr, v_pass<uint8_t>), "loading the kernels");
-  } else {
-    check(cudaFuncGetAttributes(&attr, h_pass<uint16_t>), "loading the kernels");
-    check(cudaFuncGetAttributes(&attr, v_pass<uint16_t>), "loading the kernels");
-  }
+  check(slang::preload(eight_ ? 1 : 2), "loading the kernels");
 }
 
 CudaEngine::~CudaEngine() {
@@ -304,8 +187,8 @@ void CudaEngine::process(const BasicFrame<const T>& first, const BasicFrame<cons
   // run while the next plane is packed; its download is unpacked while later planes still compute.
   constexpr std::size_t kChunkBytes = std::size_t(4) << 20;
   constexpr int kBlock = 128;
-  const Params prm = make_params(p_, eight_);
-  const Taps tv = make_taps(p_.v);
+  const slang::Params sp = make_params(p_, eight_);
+  const slang::Tables tb{slang_ti_, slang_tw_};
   const BasicFrame<const T>* srcs[2] = {&first, &second};
   const int frames = p_.interlaced ? 2 : 1;
   T* const dst_dev = reinterpret_cast<T*>(ctx->dst);
@@ -327,9 +210,6 @@ void CudaEngine::process(const BasicFrame<const T>& first, const BasicFrame<cons
         check(cudaMemcpyAsync(dev + off, h + off, n * sizeof(T), cudaMemcpyHostToDevice, st), "upload");
       }
     }
-    const Kernel& kh = i == 0 ? p_.luma_h : p_.chroma_h;
-    const Taps th = make_taps(kh);
-    const EdgeTaps eh = make_edges(kh);
     for (int f = 0; f < frames; ++f) {
       // interlaced: frame f feeds the rows of parity (first field parity) xor f
       const int row_first = p_.interlaced ? ((p_.tff ? 0 : 1) ^ f) : 0;
@@ -337,19 +217,10 @@ void CudaEngine::process(const BasicFrame<const T>& first, const BasicFrame<cons
       const int nrows = (d.height - row_first + row_step - 1) / row_step;
       const dim3 grid_h((d.width + kBlock - 1) / kBlock, s0.height);
       const dim3 grid_v((d.width + kBlock - 1) / kBlock, nrows);
-      if (slang_ti_) {
-        const slang::Tables tb{slang_ti_, slang_tw_};
-        const slang::Params sp = slang_params(prm);
-        slang::h_pass(sizeof(T), grid_h, st, ctx->src[f], static_cast<int>(src_off), s0.width, s0.height, ctx->inter,
-                      d.width, p_.factor_h, tb, i == 0 ? 0 : 1, sp);
-        slang::v_pass(sizeof(T), grid_v, st, ctx->inter, d.width, s0.height, ctx->dst, static_cast<int>(dst_off), row_first,
-                      row_step, nrows, p_.factor_v, tb, sp);
-        continue;
-      }
-      h_pass<T><<<grid_h, kBlock, 0, st>>>(reinterpret_cast<const T*>(ctx->src[f]) + src_off, s0.width, s0.height,
-                                           ctx->inter, d.width, p_.factor_h, th, eh, prm);
-      v_pass<T><<<grid_v, kBlock, 0, st>>>(ctx->inter, d.width, s0.height, dst_dev + dst_off, row_first, row_step, nrows,
-                                           p_.factor_v, tv, prm);
+      slang::h_pass(sizeof(T), grid_h, st, ctx->src[f], static_cast<int>(src_off), s0.width, s0.height, ctx->inter,
+                    d.width, p_.factor_h, tb, i == 0 ? 0 : 1, sp);
+      slang::v_pass(sizeof(T), grid_v, st, ctx->inter, d.width, s0.height, ctx->dst, static_cast<int>(dst_off), row_first,
+                    row_step, nrows, p_.factor_v, tb, sp);
     }
     check(cudaGetLastError(), "kernel launch");
     check(cudaMemcpyAsync(dst_host + dst_off, dst_dev + dst_off, plane_samples(d) * sizeof(T), cudaMemcpyDeviceToHost, st),
@@ -422,15 +293,12 @@ int CudaEngine::launch_device(DeviceJob& job, const DevicePlanes& first, const D
   auto run = [&](auto sample) -> int {
     using T = decltype(sample);
     constexpr int kBlock = 128;
-    const Params prm = make_params(p_, eight_);
-    const Taps tv = make_taps(p_.v);
+    const slang::Params sp = make_params(p_, eight_);
+    const slang::Tables tb{slang_ti_, slang_tw_};
     const DevicePlanes* srcs[2] = {&first, &second};
     const int frames = p_.interlaced ? 2 : 1;
     std::size_t dst_off = 0;
     for (int i = 0; i < 3; ++i) {
-      const Kernel& kh = i == 0 ? p_.luma_h : p_.chroma_h;
-      const Taps th = make_taps(kh);
-      const EdgeTaps eh = make_edges(kh);
       const int dw = job.dw[i], dh = job.dh[i], sw = job.sw[i], sh = job.sh[i];
       T* dst = out_dev ? static_cast<T*>(out_dev[i]) : reinterpret_cast<T*>(job.ctx->dst) + dst_off;
       for (int f = 0; f < frames; ++f) {
@@ -439,19 +307,10 @@ int CudaEngine::launch_device(DeviceJob& job, const DevicePlanes& first, const D
         const int nrows = (dh - row_first + row_step - 1) / row_step;
         const dim3 grid_h((dw + kBlock - 1) / kBlock, sh);
         const dim3 grid_v((dw + kBlock - 1) / kBlock, nrows);
-        if (slang_ti_) {
-          // zero-copy planes: each plane is its own buffer start (element offset 0)
-          const slang::Tables tb{slang_ti_, slang_tw_};
-          const slang::Params sp = slang_params(prm);
-          slang::h_pass(sizeof(T), grid_h, st, srcs[f]->plane[i], 0, sw, sh, job.ctx->inter, dw, p_.factor_h, tb,
-                        i == 0 ? 0 : 1, sp);
-          slang::v_pass(sizeof(T), grid_v, st, job.ctx->inter, dw, sh, dst, 0, row_first, row_step, nrows, p_.factor_v, tb,
-                        sp);
-          continue;
-        }
-        h_pass<T><<<grid_h, kBlock, 0, st>>>(static_cast<const T*>(srcs[f]->plane[i]), sw, sh, job.ctx->inter, dw,
-                                             p_.factor_h, th, eh, prm);
-        v_pass<T><<<grid_v, kBlock, 0, st>>>(job.ctx->inter, dw, sh, dst, row_first, row_step, nrows, p_.factor_v, tv, prm);
+        // zero-copy planes: each plane is its own buffer start (element offset 0)
+        slang::h_pass(sizeof(T), grid_h, st, srcs[f]->plane[i], 0, sw, sh, job.ctx->inter, dw, p_.factor_h, tb,
+                      i == 0 ? 0 : 1, sp);
+        slang::v_pass(sizeof(T), grid_v, st, job.ctx->inter, dw, sh, dst, 0, row_first, row_step, nrows, p_.factor_v, tb, sp);
       }
       const std::size_t n = static_cast<std::size_t>(dw) * dh;
       if (!out_dev && cudaMemcpyAsync(reinterpret_cast<T*>(job.ctx->host_dst) + dst_off, dst, n * sizeof(T),

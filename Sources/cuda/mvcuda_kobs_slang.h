@@ -1,7 +1,5 @@
 // Launchers of the MaskTools / RgTools / fused QTGMC kernels written in Slang (Sources/slang/kobs.slang, compiled to
-// CUDA at build time, MVTOOLS_SLANG=ON), and the launch descriptions shared with the hand-written kernels of
-// mvcuda_kobs.cu. The Slang kernels run instead of the hand-written ones when the environment variable MVC_SLANG names
-// "kobs" (mvg.h).
+// CUDA at build time) and their launch descriptions (mvcuda_kobs.cu fills them).
 #pragma once
 
 #include <cuda_runtime.h>
@@ -55,9 +53,7 @@ namespace mvc_ko
 
 namespace mvc_slang_ko
 {
-  // true when MVC_SLANG names "kobs" (false without MVTOOLS_SLANG)
-  bool on();
-  // the kernels with the grids of the hand launches; planes: planes of the frames, bps: bytes per sample
+  // the kernels on the grids mvcuda_kobs.cu computes; planes: planes of the frames, bps: bytes per sample
   void rg(const mvc_ko::RgPlanes &g, int planes, int bps, dim3 grid, cudaStream_t st);
   void mt(const mvc_ko::MtPlanes &m, int planes, int bps, dim3 grid, cudaStream_t st);
   void kobs(const mvc_ko::KobsPlanes &k, int planes, int bps, dim3 grid, cudaStream_t st);
