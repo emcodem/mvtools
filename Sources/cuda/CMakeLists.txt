@@ -107,6 +107,7 @@ target_compile_options(mvtools_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Wno-depr
 # driver loads (minor version compatibility, R525+). "size" / "balance" write a newer compression format that drivers
 # older than the CUDA 12.4 release (R550: Windows 551.61, Linux 550.54.14) cannot load; "size" makes the full
 # architecture set's DLL about a quarter of the default size (decompressed once when the driver loads the module).
+# Releases (full set) and nightly builds stay uncompressed: they must load on any CUDA 12 driver.
 set(MVTOOLS_CUDA_COMPRESS "" CACHE STRING
   "fatbinary compression of mvtools_cuda: empty (toolkit default, any CUDA 12 driver), size or balance (driver R550+), none")
 set_property(CACHE MVTOOLS_CUDA_COMPRESS PROPERTY STRINGS "" size balance none)
