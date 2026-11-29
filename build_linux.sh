@@ -10,6 +10,9 @@
 #                         /usr/local/cuda-12.8, the PATH, /usr/local/cuda, ~/opt/cuda. NVCC=none skips it
 #   CUDA_HOST_CXX         host compiler for nvcc when the default g++ is newer than CUDA 12 accepts (12.9: GCC 14 and
 #                         older), e.g. CUDA_HOST_CXX=g++-14
+#   SLANG_DIR             Slang release folder (bin/slangc), needed with CUDA: the GPU kernels are compiled from Slang at
+#                         build time (nothing of Slang is needed at run time). Default: slangc from the PATH, else CMake
+#                         downloads the pinned release (cmake/MvtoolsSlang.cmake; -DMVTOOLS_SLANG_DOWNLOAD=OFF disables)
 #   CUDA_ARCH             e.g. "120-real" (local GPU only, much faster); default: the list of CUDA_ARCH_SET
 #   CUDA_ARCH_SET         nightly (default: one machine code per GPU generation, ~30 % less build time) or full (releases)
 #   BUILD_TYPE            Release (default), RelWithDebInfo, Debug

@@ -20,7 +20,9 @@ Pascal code).
 
 Requirements: Visual Studio 2022 (C++ workload, its bundled CMake and Ninja work), CUDA Toolkit 12.8 / 12.9
 (release builds use 12.9 so the DLL runs on R525+ drivers, e.g. the A4000 machines with 537.70; optional: without it
-the CPU-only DLL is built). Toolkit as a conda env:
+the CPU-only DLL is built). The CUDA engine also needs slangc (its kernels are written in Slang, `src/slang`, and
+compiled at build time; nothing of Slang is needed at run time): `SLANG_DIR`, the PATH, or CMake downloads the pinned
+release (`../cmake/MvtoolsSlang.cmake`). Toolkit as a conda env:
 `mamba create -p <env folder> -c nvidia -c conda-forge cuda-nvcc=12.9.* cuda-cudart-dev=12.9.* cuda-cudart-static=12.9.* cuda-version=12.9`
 
 ```

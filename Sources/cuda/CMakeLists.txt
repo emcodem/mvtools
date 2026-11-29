@@ -26,7 +26,7 @@ add_library(mvtools_cuda SHARED ${MVCUDA_SOURCES} ${MVCUDA_SLANG_LAUNCHERS})
 # (mvc_*.slang, imported by the others) to <name>_slang.cu in the build folder at build time. The one .cu file of a
 # module that launches its kernels includes mvg.h and then the generated source. Modules whose hand-written CUDA is
 # deleted have only their Slang kernels; the others still choose at run time with MVC_SLANG (mvg.h). slangc is
-# required (SLANG_DIR, the PATH, or C:/dev/tools/slang/v2026.23).
+# required at build time only (cmake/MvtoolsSlang.cmake: SLANG_DIR, the PATH, or the pinned release downloaded).
 option(MVTOOLS_SLANG "kernels from the Slang sources (needs slangc; required)" ON)
 if(NOT MVTOOLS_SLANG)
   message(FATAL_ERROR "mvtools_cuda needs its Slang kernels (MVTOOLS_SLANG=ON and slangc): several modules have no "
@@ -35,7 +35,8 @@ endif()
 if(MVTOOLS_SLANG)
   set(MVTOOLS_SLANG_FLAGS "-O3" CACHE STRING "slangc flags of the Slang kernels")
   separate_arguments(_slang_flags NATIVE_COMMAND "${MVTOOLS_SLANG_FLAGS}")
-  find_program(SLANGC_EXECUTABLE slangc HINTS "$ENV{SLANG_DIR}/bin" "C:/dev/tools/slang/v2026.23/bin" REQUIRED)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlang.cmake")
+  mvtools_find_slangc()
   set(_slang_dir "${CMAKE_CURRENT_SOURCE_DIR}/../slang")
   file(GLOB _slang_all CONFIGURE_DEPENDS "${_slang_dir}/*.slang")
   file(GLOB _slang_modules CONFIGURE_DEPENDS "${_slang_dir}/mvc_*.slang")

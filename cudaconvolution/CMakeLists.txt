@@ -146,13 +146,11 @@ if(CUDACONVOLUTION_HAVE_CUDA)
                              "CUDACONVOLUTION_BUILD_ARCHS=\"${_cc_text}\"")
   target_compile_definitions(cudaconvolution_core PUBLIC CUDACONVOLUTION_HAVE_CUDA=1)
   # the kernels are written in Slang (src/slang/conv.slang): slangc -> CUDA source in the build folder, included by
-  # src/cuda/engine_slang.cu (slangc from SLANG_DIR or the PATH)
+  # src/cuda/engine_slang.cu. slangc at build time only (../cmake/MvtoolsSlang.cmake: SLANG_DIR, the PATH, or the pinned
+  # release downloaded); without it: CUDACONVOLUTION_CUDA=OFF builds the CPU engine
   target_sources(cudaconvolution_cuda PRIVATE src/cuda/engine_slang.cu)
-  find_program(SLANGC_EXECUTABLE slangc HINTS "$ENV{SLANG_DIR}/bin" "C:/dev/tools/slang/v2026.23/bin")
-  if(NOT SLANGC_EXECUTABLE)
-    message(FATAL_ERROR "The CUDA engine of CudaConvolution needs slangc (Slang compiler) for its kernels: set SLANG_DIR "
-      "or put slangc on the PATH, or build the CPU engine only (CUDACONVOLUTION_CUDA=OFF)")
-  endif()
+  include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/MvtoolsSlang.cmake")
+  mvtools_find_slangc()
   set(_cc_slang_out ${_cc_gen}/conv_slang.cu)
   add_custom_command(OUTPUT ${_cc_slang_out}
     COMMAND "${SLANGC_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/src/slang/conv.slang -target cuda -O3 -o ${_cc_slang_out}
