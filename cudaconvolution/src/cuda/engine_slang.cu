@@ -98,7 +98,20 @@ void h_pass(int bps, dim3 grid, cudaStream_t st, const void* src, int src_off, i
   else a.ro("src", static_cast<const uint16_t*>(src));
   a.val("src_off", src_off).val("sw", sw).val("sh", sh).rw("inter", inter).val("dw", dw).val("factor", factor)
       .ro("ti", t.ti).ro("tw", t.tw).val("krec", krec).val("kw", kw).val("p", p);
-  mvg::dispatch(bps == 1 ? MVG_KERNEL(k_cc_h_u8) : MVG_KERNEL(k_cc_h_u16), grid, dim3(128), st, a);
+  // two columns per thread (k_cc_h2: each source sample loaded once for both sums), except at factor 1 on integrated
+  // GPUs (measured: RTX 5090 h pass 0.020 -> 0.013 ms per 1080 frame at factor 1, Intel iGPU 4.39 -> 3.65 ms per
+  // UHD frame at factor 2 but 0.33 -> 0.37 ms at factor 1). MVC_CONV_H1=0/1 forces one.
+  static const int force = std::getenv("MVC_CONV_H1") ? (std::getenv("MVC_CONV_H1")[0] == '1' ? 1 : 0) : -1;
+  static const bool integrated = [] {
+    cudaDeviceProp prop = {};
+    return cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.integrated != 0;
+  }();
+  const bool one = force >= 0 ? force == 1 : (factor == 1 && integrated);
+  if (one)
+    mvg::dispatch(bps == 1 ? MVG_KERNEL(k_cc_h_u8) : MVG_KERNEL(k_cc_h_u16), grid, dim3(128), st, a);
+  else
+    mvg::dispatch(bps == 1 ? MVG_KERNEL(k_cc_h2_u8) : MVG_KERNEL(k_cc_h2_u16), dim3((dw + 255) / 256, grid.y, grid.z),
+                  dim3(128), st, a);
 }
 
 void v_pass(int bps, dim3 grid, cudaStream_t st, const float* inter, int dw, int sh, void* dst, int dst_off,
