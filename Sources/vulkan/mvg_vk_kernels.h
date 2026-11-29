@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace mvg
 {
@@ -29,6 +30,8 @@ namespace mvg
       uint16_t nparam;
       const KParam *param;
       const char *why; // not null: the entry point is not available on Vulkan (spv null), and why
+      const uint8_t *z; // spv null, z not null: the SPIR-V as raw deflate (zbytes bytes; words after inflating)
+      uint32_t zbytes;
     };
 
     struct KernelTable
@@ -36,5 +39,9 @@ namespace mvg
       const KernelInfo *k; // sorted by name
       int n;
     };
+
+    // the SPIR-V words of k: k.spv, or k.z inflated into store (mvg_vk_inflate.cpp); null when k has none or the data
+    // is damaged
+    const uint32_t *kernel_spv(const KernelInfo &k, std::vector<uint32_t> &store);
   }
 }

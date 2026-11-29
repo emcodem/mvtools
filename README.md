@@ -70,7 +70,7 @@ Options: `MVTOOLS_CUDA_ARCH` (CUDA architectures, e.g. `120-real` for a fast bui
 `MVTOOLS_CUDA_ARCH_SET`), `MVTOOLS_CUDA_ARCH_SET` (`nightly`, the default: machine code for compute capability 6.0,
 7.0, 8.0, 9.0 and 12.0 plus PTX for newer GPUs, the other GPUs run the code of the nearest lower version of their
 generation, about 30 % less build time; `full` for releases: machine code for 6.1 .. 12.0 plus PTX for 6.0 and newer
-GPUs, `build_windows.ps1 -CudaArchSet full`, `CUDA_ARCH_SET=full ./build_linux.sh`), `MVTOOLS_CUDA_FLAGS` (extra nvcc flags), `MVTOOLS_STATIC_CRT` (MSVC,
+GPUs, `build_windows.ps1 -CudaArchSet full`, `CUDA_ARCH_SET=full ./build_linux.sh`), `MVTOOLS_CUDA_FLAGS` (extra nvcc flags), `MVTOOLS_CUDA_COMPRESS` (empty: the toolkit's fatbinary compression, loads on every CUDA 12 driver, R525+; `size`: about a quarter of the DLL size, but needs driver R550 or newer, Windows 551.61 / Linux 550.54.14), `MVTOOLS_STATIC_CRT` (MSVC,
 default ON: `/MT`, no Visual C++ redistributable needed), `MVTOOLS_DIST_DIR` (the collect folder), `ENABLE_INTEL_SIMD` /
 `ENABLE_NEON_SIMD` (set from the target processor; both OFF gives a C-only build for testing).
 
