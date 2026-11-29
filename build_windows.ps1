@@ -16,6 +16,9 @@
     nvcc     CUDA 12.8 .. 12.x only (12.9 recommended; CUDA 13 has no Pascal / Volta targets): -Nvcc, %CUDA_PATH_V12_9%,
              %CUDA_PATH_V12_8%, the newest 12.x under "NVIDIA GPU Computing Toolkit", %CUDA_PATH%, the PATH;
              -NoCuda skips mvtools_cuda
+    slangc   with CUDA: the GPU kernels are compiled from Slang at build time (nothing of Slang is needed at run time):
+             %SLANG_DIR%\bin, the PATH, else CMake downloads the pinned release into the build folder
+             (cmake/MvtoolsSlang.cmake; -CMakeArgs -DMVTOOLS_SLANG_DOWNLOAD=OFF disables, -DSLANGC_EXECUTABLE=... sets it)
 
 .EXAMPLE
   .\build_windows.ps1

@@ -51,7 +51,15 @@ This is the only build this branch maintains and tests.
 | `mvtools_vsbridge.dll` / `libmvtools_vsbridge.so` | VapourSynth host for the plugins (`-DMVTOOLS_VAPOURSYNTH=OFF` skips it) | nothing extra (headers vendored) |
 | `cudafilters.dll` / `libcudafilters.so` | GPU filters (AviSynth+; VapourSynth `cuda`) | nothing extra (`-DMVTOOLS_GPU=OFF` skips it) |
 | `MovingPattern.dll` / `libmovingpattern.so` | synthetic moving test clips (AviSynth+ source filter; `-DMVTOOLS_MOVINGPATTERN=OFF` skips it) | C++17 compiler |
-| `mvtools_cuda.dll` / `libmvtools_cuda.so` | CUDA backend, loaded at run time | CUDA 12.8 .. 12.x, 12.9 recommended (`CMAKE_CUDA_COMPILER`); Windows: MSVC 14.4x (v143) as host compiler; `-DMVTOOLS_CUDA=OFF` skips it |
+| `mvtools_cuda.dll` / `libmvtools_cuda.so` | CUDA backend, loaded at run time | CUDA 12.8 .. 12.x, 12.9 recommended (`CMAKE_CUDA_COMPILER`); Windows: MSVC 14.4x (v143) as host compiler; slangc (see below); `-DMVTOOLS_CUDA=OFF` skips it |
+| `CudaConvolution.dll` | GPU interlacing downscaler (AviSynth+, Windows) | with its CUDA engine: the same as mvtools_cuda |
+
+The GPU kernels are written in Slang (`Sources/slang`, `cudaconvolution/src/slang`) and compiled to CUDA C++ by
+`slangc` at build time; nothing of Slang is needed at run time (no extra DLL). CMake takes slangc from
+`-DSLANGC_EXECUTABLE=...`, `SLANG_DIR` (CMake variable or environment variable: the release folder with `bin/slangc`) or
+the PATH; when none has it, it downloads the pinned release (`MVTOOLS_SLANG_VERSION`, 2026.23, Windows x64 / Linux x64,
+hash-checked) from https://github.com/shader-slang/slang/releases into the build folder (`-DMVTOOLS_SLANG_DOWNLOAD=OFF`
+turns that off). Another slangc version works but gives a warning: the kernels are tested with the pinned one.
 
 The CUDA part is built with CUDA 12 only: CUDA 13 has no Pascal (GTX 10xx) or Volta targets any more. CMake checks the
 toolkit (and on Windows the MSVC version) and builds everything else without mvtools_cuda, with a warning, when they do
