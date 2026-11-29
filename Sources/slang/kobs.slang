@@ -1,7 +1,7 @@
 // MaskTools / RgTools building blocks and the fused QTGMC stages on device frames in Slang: RemoveGrain 12 / 20 (k_rg),
 // the single masktools-style operations (k_mt), QTGMC_KeepOnlyBobShimmerFixes in one kernel (k_kobs) and QTGMC's
-// binomial + resharp + sharpness limit (k_qtgmc_sharp). The same integer steps and launch shapes as the CUDA kernels of
-// the same names in Sources/cuda/mvcuda_kobs.cu (bit for bit with the CPU filters, see there).
+// binomial + resharp + sharpness limit (k_qtgmc_sharp), bit for bit with the CPU filters (the integer steps are listed at
+// the top of Sources/cuda/mvcuda_kobs.cu, which also computes the launch grids).
 //
 // All frames of one launch have one format: one buffer each (first plane start) plus the plane offsets. A two-input
 // table (mt_lutxy) is one buffer with the luma table at 0 and the chroma table at an element offset.
