@@ -1,7 +1,6 @@
 // MRecalculate block search, bit-exact against PlaneOfBlocks::recalculate_mv_slice for the configurations the host
 // admits: every search type within the radius limits, smooth 0/1, pel 1 / 2 / 4, 8- and 16-bit samples, luma (+ chroma)
-// SAD. Same arithmetic and launch shape as the hand-written CUDA kernel k_recalc (one 32-lane wave per block of the
-// picture, 4 waves per group).
+// SAD. One 32-lane wave per block of the picture, 4 waves per group (host side: Sources/cuda/mvcuda_recalc.cu).
 //
 // Every block is independent (it starts from the interpolated vector of the previous analysis and never reads neighbour
 // results of the current pass). The CPU code evaluates candidates with early exits (cost so far >= best cost => skip);

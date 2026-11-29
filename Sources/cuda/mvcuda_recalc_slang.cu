@@ -9,11 +9,7 @@
 
 namespace mvc_slang_search
 {
-  bool on_recalc()
-  {
-    static const bool on = mvg::slang_on("recalc");
-    return on;
-  }
+  bool recalc_available() { return true; }
 
   template <class P>
   static void recalc_t(const mvg::Kernel &k, int groups, cudaStream_t st, const RecalcArgs &ra, const void *const src[3],
@@ -44,7 +40,7 @@ namespace mvc_slang_search
 #else
 namespace mvc_slang_search
 {
-  bool on_recalc() { return false; }
+  bool recalc_available() { return false; }
   void recalc(int, int, cudaStream_t, const RecalcArgs &, const void *const[3], const void *const[48], const int *,
     int *) {}
 }

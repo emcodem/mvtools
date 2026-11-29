@@ -1,15 +1,16 @@
 // Launchers of the motion search kernels written in Slang (Sources/slang/search_*.slang, compiled to CUDA at build time,
-// MVTOOLS_SLANG=ON). The hand-written search calls them instead of its own kernels for the modules named in the
-// environment variable MVC_SLANG (mvg.h): recalc (MRecalculate), search (MAnalyse: the slice search of luma-only
-// 16x16 blocks with fixed plans, k_search_fix<1, false>).
+// MVTOOLS_SLANG=ON). MRecalculate (mvcuda_recalc.cu) uses them only; the hand-written search calls them instead of its
+// own kernels for the modules named in the environment variable MVC_SLANG (mvg.h): search (MAnalyse: the slice search
+// of luma-only 16x16 blocks with fixed plans, k_search_fix<1, false>), trymany, exh.
 #pragma once
 
 #include <cuda_runtime.h>
 
 namespace mvc_slang_search
 {
+  // the MRecalculate kernels are compiled (MVTOOLS_SLANG); they are the only form
+  bool recalc_available();
   // true when MVC_SLANG names the module (always false without MVTOOLS_SLANG)
-  bool on_recalc();
   bool on_search();
   bool on_trymany(); // MVC_SLANG=trymany: k_search<true> (trymany) -> k_stm_e* (search_fix_any gen 2)
   bool on_exh();     // MVC_SLANG=exh: k_search<false> with exhaustive radius > 3 -> k_sgx_e* (search_fix_any gen 3)
