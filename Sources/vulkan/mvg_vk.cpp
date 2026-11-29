@@ -1134,7 +1134,7 @@ namespace
       return true;
     if (e && std::strcmp(e, "0") == 0)
       return false;
-    for (const char *p : { "k_wave", "k_sfix16w_", "k_wfix16_" })
+    for (const char *p : { "k_wave", "k_wavg", "k_sfix16w_", "k_wfix16_" })
       if (std::strncmp(name, p, std::strlen(p)) == 0)
         return true;
     return false;
