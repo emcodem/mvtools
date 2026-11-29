@@ -1,6 +1,5 @@
-// MAnalyse wavefront search with fixed candidate plans (meander=false; one launch for all levels): the Slang form of
-// the hand-written CUDA kernel k_wave<GW, BSY, CHH, false> (no general refine, no trymany, no temporal predictor clips:
-// the host keeps the CUDA kernel for calls that need them). Bit-exact against the CPU's
+// MAnalyse wavefront search (meander=false; one launch for all levels). k_wave: the fixed candidate plans; k_wavg:
+// every search type (general plans through Refine), trymany and the temporal predictor clips. Bit-exact against the CPU's
 // PlaneOfBlocks::search_mv_slice with meander=false and one slice. Same protocol as the CUDA kernel: one group of
 // 4 waves per block row, rows of all levels (coarsest first) handed out by one ticket; a row of a finer level starts
 // when the coarser level is complete and its global vector is written; block x of a row waits until the row above
@@ -51,12 +50,18 @@ struct WaveCallS
     int words;      // payload words (pay[0 .. words - 1]); its header is written by the first ticket
     int host_on;    // 1: the group that finishes last copies payload + bad flag to hout and clears the state
     int state_off, state_words, bad_word, fin_off;
+    // k_wavg only: bit l of tm_mask: level l runs trymany; bit 2 * l + k of pr_mask: level l uses temporal predictor
+    // clip k (0 zero, 1 global), whose planes are the source table entries W_PR_BASE + (2 * l + k) * 3 + plane; the
+    // clips' SADadj
+    int tm_mask, pr_mask;
+    float pr_adj0, pr_adj1;
     WaveLv lv[W_LEVELS];
 };
 
 // the planes are buffer tables (mvc_common BufTab, read through .ld(k, i)): the sub-pel planes of the reference as
 // 4-byte (8-bit samples) or 8-byte words (16-bit samples), the source planes as 4-byte words
 
+static const int W_PR_BASE = 36; // k_wavg: the predictor clip planes in the source table (after 3 * W_LEVELS)
 static const int WP_GEN = 0;
 static const int WP_RING = 1;
 static const int WP_HEX = 2;
@@ -1060,10 +1065,901 @@ void bad_search_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(
         bad_ring_w<PB, GW>(r32, r64, g, st, tid, i, 1, mvx, mvy, px, py, nl);
 }
 
+// ---- general plans, trymany and temporal predictor clips (the k_wavg kernels) ---------------------------------------
+// The general Refine (mvc_search refine) runs through checkers whose batch code is out of line (one copy per batch
+// size instead of one per call site). Out of line they cannot read the kernel parameters, and a table passed to them
+// would be copied to local memory: the reference tables are copied to group-shared memory once per group instead.
+static const int W_REFS = 84;
+groupshared BufTab<uint, W_REFS> w_g32;
+groupshared BufTab<uint2, W_REFS> w_g64;
+
+[ForceInline]
+void w_gtab_store<let N32 : int, let N64 : int>(BufTab<uint, N32> t32, BufTab<uint2, N64> t64, int tid)
+{
+#if defined(MVG_TAB_INDIRECT)
+    if (tid == 0)
+    {
+        w_g32.n = t32.n;
+        w_g32.p = t32.p;
+        w_g64.n = t64.n;
+        w_g64.p = t64.p;
+    }
+#else
+    if (tid == 0)
+    {
+        w_g32.n = t32.n;
+        w_g64.n = t64.n;
+    }
+    for (int k = tid; k < W_REFS; k += WN)
+    {
+        if (N32 > 1)
+            w_g32.p[k] = t32.p[k < N32 ? k : 0];
+        if (N64 > 1)
+            w_g64.p[k] = t64.p[k < N64 ? k : 0];
+    }
+#endif
+}
+
+// element i of reference plane k of the group-shared tables, read in place (a table passed as an argument is copied
+// whole to local memory at every call site)
+[ForceInline]
+uint wg_ld32(int k, int i)
+{
+#if defined(MVG_TAB_INDIRECT)
+    uint *q = bit_cast<uint *>(w_g32.p[k]);
+    return q[i];
+#else
+    return w_g32.p[k][i];
+#endif
+}
+[ForceInline]
+uint2 wg_ld64(int k, int i)
+{
+#if defined(MVG_TAB_INDIRECT)
+    uint2 *q = bit_cast<uint2 *>(w_g64.p[k]);
+    return q[i];
+#else
+    return w_g64.p[k][i];
+#endif
+}
+// sample e of reference plane k (group-shared tables)
+[ForceInline]
+int wg_smp<let PB : int>(int k, int e)
+{
+    if (PB == 1)
+        return int((wg_ld32(k, e >> 2) >> uint(8 * (e & 3))) & 0xffu);
+    const uint2 w = wg_ld64(k, e >> 2);
+    const uint x = (e & 2) != 0 ? w.y : w.x;
+    return int((x >> uint(16 * (e & 1))) & 0xffffu);
+}
+
+// eval_grp with run-time rows, reading the group-shared tables (the out-of-line checkers)
+[ForceInline]
+void eval_grp_g<let PB : int, let GW : int>(WGeo g, int cx, int cy, int col, bool valid, out int sl, out int sc)
+{
+    int sum_l = 0, sum_c = 0;
+    if (valid)
+    {
+        const int xp = g.x0 * w_a.pel + cx, yp = g.y0 * w_a.pel + cy;
+        const int sub = (xp & (w_a.pel - 1)) | ((yp & (w_a.pel - 1)) << w_a.log_pel);
+        const int rx = xp >> w_a.log_pel, ry = yp >> w_a.log_pel;
+        if (col < w_a.bs_x)
+        {
+            const int k = w_a.rbase + sub;
+            const int e0 = ry * w_a.ew0 + rx + col;
+            for (int row = 0; row < w_a.bs_y; row++)
+                sum_l += abs(ws_smp<PB>(row * w_a.bs_x + col) - wg_smp<PB>(k, e0 + row * w_a.ew0));
+        }
+        if (w_a.cw != 0)
+        {
+            const int xpc = g.x1 * w_a.pel + mv_to_chroma(cx, w_a.log_x_uv);
+            const int ypc = g.y1 * w_a.pel + mv_to_chroma(cy, w_a.log_y_uv);
+            const int subc = (xpc & (w_a.pel - 1)) | ((ypc & (w_a.pel - 1)) << w_a.log_pel);
+            const int rxc = xpc >> w_a.log_pel, ryc = ypc >> w_a.log_pel;
+            const int nl = w_a.bs_x * w_a.bs_y;
+            if (2 * w_a.cw <= GW)
+            {
+                if (col < 2 * w_a.cw)
+                {
+                    const int pl = col < w_a.cw ? 1 : 2, cc = col < w_a.cw ? col : col - w_a.cw;
+                    const int k = w_a.rbase + pl * w_a.rpl + subc;
+                    const int ew = pl == 1 ? w_a.ew1 : w_a.ew2;
+                    const int e0 = ryc * ew + rxc + cc, s0 = nl + (pl - 1) * w_a.cw * w_a.ch + cc;
+                    for (int row = 0; row < w_a.ch; row++)
+                        sum_c += abs(ws_smp<PB>(s0 + row * w_a.cw) - wg_smp<PB>(k, e0 + row * ew));
+                }
+            }
+            else if (col < w_a.cw)
+            {
+                for (int pl = 1; pl < 3; pl++)
+                {
+                    const int k = w_a.rbase + pl * w_a.rpl + subc;
+                    const int ew = pl == 1 ? w_a.ew1 : w_a.ew2;
+                    const int e0 = ryc * ew + rxc + col, s0 = nl + (pl - 1) * w_a.cw * w_a.ch + col;
+                    for (int row = 0; row < w_a.ch; row++)
+                        sum_c += abs(ws_smp<PB>(s0 + row * w_a.cw) - wg_smp<PB>(k, e0 + row * ew));
+                }
+            }
+        }
+    }
+    sum_l = grp_sum<GW>(sum_l);
+    sum_c = grp_sum<GW>(sum_c);
+    sl = sum_l;
+    sc = scale_chroma(sum_c, w_a.chroma_scale);
+}
+
+// value u (0 .. 6) of a 7-entry register array (constant indices: a run-time index would put the array in local memory)
+int w_pick7(int v[7], int u)
+{
+    int r = v[0];
+    [ForceUnroll]
+    for (int j = 1; j < 7; j++)
+        r = j == u ? v[j] : r;
+    return r;
+}
+
+// offset of candidate c (0 .. 47, radius <= 3) of ExpandingSearch(1 .. r) from its centre (rings of 8, 16, 24)
+void w_ring_offset(int c, out int dx, out int dy)
+{
+    const int ri = 1 + (c >= 8 ? 1 : 0) + (c >= 24 ? 1 : 0);
+    expanding_point(ri, c - 4 * ri * (ri - 1), dx, dy);
+}
+
+// word i of a block of planes (the source or a predictor clip, same geometry; planes at table entries base + plane)
+[ForceInline]
+uint w_block_word<let PB : int, let NSRC : int>(BufTab<uint, NSRC> srcw, int base, WGeo g, int x2, int y2, int i)
+{
+    const int SPW = 4 / PB;
+    const int nl = w_a.bs_x * w_a.bs_y, nc = w_a.cw * w_a.ch;
+    uint wv = 0;
+    [ForceUnroll]
+    for (int q = 0; q < SPW; q++)
+    {
+        const int s = i * SPW + q;
+        if (s < nl + 2 * nc)
+        {
+            int pl = 0, ss = s, w = w_a.bs_x, ew = w_a.ew0, bx0 = g.x0, by0 = g.y0;
+            if (s >= nl)
+            {
+                ss = s - nl;
+                pl = 1;
+                w = w_a.cw;
+                ew = w_a.ew1;
+                bx0 = g.x1;
+                by0 = g.y1;
+                if (ss >= nc)
+                {
+                    ss -= nc;
+                    pl = 2;
+                    ew = w_a.ew2;
+                    bx0 = x2;
+                    by0 = y2;
+                }
+            }
+            const int r = ss / w, cl = ss - r * w;
+            wv |= uint(src_smp<PB>(srcw, base + pl, (by0 + r) * ew + bx0 + cl)) << uint(q * 8 * PB);
+        }
+    }
+    return wv;
+}
+
+// a block of planes into the group-shared source block; barriers before (every thread is done with the buffer) and
+// after. A predictor clip's block replaces the source block while its candidate is measured or refined, then the
+// source block is loaded again: the SAD and refine code stays as it is.
+[ForceInline]
+void w_load_block<let PB : int, let NSRC : int>(BufTab<uint, NSRC> srcw, int base, WGeo g, int x2, int y2, int tid)
+{
+    const int SPW = 4 / PB;
+    const int nw = (w_a.bs_x * w_a.bs_y + 2 * w_a.cw * w_a.ch + SPW - 1) / SPW;
+    GroupMemoryBarrierWithGroupSync();
+    for (int i = tid; i < nw; i += WN)
+        ws_st<PB>(i, w_block_word<PB>(srcw, base, g, x2, y2, i));
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// the SAD of the luma at vector (vx, vy) plus the chroma at (cvx, cvy) (they differ only for the zero vector with a
+// field shift) with the block of planes at base as the source block (the shared source block holds it after)
+[ForceInline]
+int w_pr_sad<let PB : int, let GW : int, let NSRC : int, let N32 : int, let N64 : int>(BufTab<uint, NSRC> srcw,
+    int base, BufTab<uint, N32> r32, BufTab<uint2, N64> r64, WGeo g, int x2, int y2, int tid, int vx, int vy, int cvx,
+    int cvy)
+{
+    w_load_block<PB>(srcw, base, g, x2, y2, tid);
+    const bool two = cvx != vx || cvy != vy;
+    if (tid == 0)
+    {
+        w_xs[0] = vx;
+        w_ys[0] = vy;
+        w_xs[1] = cvx;
+        w_ys[1] = cvy;
+        w_n = two ? 2 : 1;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    WFold f = {};
+    w_eval<PB, GW, 0, 0, 0>(r32, r64, g, tid, false, f); // ends with a barrier
+    return w_sl[0] + w_sc[two ? 1 : 0];
+}
+
+// the SAD of a predictor clip corrected by its SADadj: (int)(sad * adj) in float, truncated, as the CPU
+int w_pr_adj_sad(int sad, float adj)
+{
+    return int(float(sad) * adj);
+}
+
+// PlaneOfBlocks::PrClipScale: the result of a refine on a predictor clip corrected by adj; the cost recomputed with
+// the candidate's penalty when the vector is still the candidate (ax, ay), else only the SAD part changes
+void w_pr_scale(int bx, int by, inout int sad, inout int cost, float adj, int ax, int ay, int penalty)
+{
+    if (adj == 1.0f)
+        return;
+    const int old_sad = sad, new_sad = w_pr_adj_sad(old_sad, adj);
+    sad = new_sad;
+    if (bx == ax && by == ay)
+        cost = new_sad + mul_shr8(penalty, new_sad);
+    else
+        cost += new_sad - old_sad;
+}
+
+// Candidate checker of the general Refine run by the whole group (every thread with identical values): a batch is
+// copied to the candidate list (inline, per list size), then evaluated by the groups of GW lanes with the fused fold
+// (the first smallest cost below the minimum, or the sequential fold when a cost part is out of range) and taken out
+// of line (one copy of the SAD code for all list sizes).
+struct WaveGenChecker<let PB : int, let GW : int> : ISearchChecker
+{
+    int bx, by, min_cost, best_sad, pred_x, pred_y, nlambda, tid;
+    WGeo g;
+
+    [mutating] int best_x() { return bx; }
+    [mutating] int best_y() { return by; }
+    [mutating] void set_best(int x, int y) { bx = x; by = y; }
+    [mutating] bool ok(int cx, int cy) { return w_ok(cx, cy, g.dx_min, g.dx_max, g.dy_min, g.dy_max); }
+
+    [ForceInline] [mutating] void run_batch<let N : int>(int mode, int n, inout int xs[N], inout int ys[N],
+        inout int vals[N], inout int dir)
+    {
+        // (the previous batch ended with a barrier: the list is free)
+        for (int k = tid; k < n; k += WN)
+        {
+            const int kk = min(k, N - 1);
+            w_xs[k] = xs[kk];
+            w_ys[k] = ys[kk];
+        }
+        int c = -1;
+        batch(mode, n, c);
+        if (mode != M_CHECK && c >= 0)
+            dir = vals[min(c, N - 1)];
+    }
+
+    // the batch in w_xs / w_ys (n candidates); c: the index of the last candidate taken (unchanged when none)
+    [noinline] [mutating] void batch(int mode, int n, inout int c)
+    {
+        if (tid == 0)
+        {
+            w_n = n;
+            w_kmin = 0xffffffffu;
+            w_odd = 0;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        WFold f;
+        f.pred_x = pred_x;
+        f.pred_y = pred_y;
+        f.nlambda = nlambda;
+        f.min_cost = min_cost;
+        const int G = WN / GW;
+        const int grp = tid / GW, col = tid % GW;
+        for (int base = 0; base < n; base += G)
+        {
+            const int cc = base + grp;
+            const int ci = min(cc, MAX_BATCH - 1);
+            const int cx = w_xs[ci], cy = w_ys[ci];
+            const bool valid = (cc < n) & w_ok(cx, cy, g.dx_min, g.dx_max, g.dy_min, g.dy_max);
+            int sl, sc;
+            eval_grp_g<PB, GW>(g, cx, cy, col, valid, sl, sc);
+            if (valid && col == 0)
+                w_put<1>(cc, sl, sc, f);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        w_fold_take(g, mode, n, c, bx, by, min_cost, best_sad, pred_x, pred_y, nlambda);
+        GroupMemoryBarrierWithGroupSync(); // the next batch overwrites the candidate list and the SADs
+    }
+}
+
+// the SADs of G candidates by one wave (lane = luma column; chroma U columns then V columns, paired when 2 * cw <= 32,
+// else every lane < cw takes both planes) from the group-shared source block, the loads of all G in flight per row
+[ForceInline]
+void w_eval_wave<let PB : int, let G : int>(WGeo g, int cx[G], int cy[G], int lane, out int sl[G], out int sc[G])
+{
+    int kl[G], el[G], kc[G], yc[G], xc[G], suml[G], sumc[G];
+    [ForceUnroll]
+    for (int k = 0; k < G; k++)
+    {
+        const int xp = g.x0 * w_a.pel + cx[k], yp = g.y0 * w_a.pel + cy[k];
+        kl[k] = w_a.rbase + ((xp & (w_a.pel - 1)) | ((yp & (w_a.pel - 1)) << w_a.log_pel));
+        el[k] = (yp >> w_a.log_pel) * w_a.ew0 + (xp >> w_a.log_pel) + lane;
+        const int xpc = g.x1 * w_a.pel + mv_to_chroma(cx[k], w_a.log_x_uv);
+        const int ypc = g.y1 * w_a.pel + mv_to_chroma(cy[k], w_a.log_y_uv);
+        kc[k] = w_a.rbase + ((xpc & (w_a.pel - 1)) | ((ypc & (w_a.pel - 1)) << w_a.log_pel));
+        yc[k] = ypc >> w_a.log_pel;
+        xc[k] = xpc >> w_a.log_pel;
+        suml[k] = 0;
+        sumc[k] = 0;
+    }
+    if (lane < w_a.bs_x)
+    {
+        for (int row = 0; row < w_a.bs_y; row++)
+        {
+            const int s = ws_smp<PB>(row * w_a.bs_x + lane);
+            int rv[G];
+            [ForceUnroll]
+            for (int k = 0; k < G; k++)
+                rv[k] = wg_smp<PB>(kl[k], el[k] + row * w_a.ew0);
+            [ForceUnroll]
+            for (int k = 0; k < G; k++)
+                suml[k] += abs(s - rv[k]);
+        }
+    }
+    if (w_a.cw != 0)
+    {
+        const int nl = w_a.bs_x * w_a.bs_y;
+        if (2 * w_a.cw <= 32)
+        {
+            if (lane < 2 * w_a.cw)
+            {
+                const int pl = lane < w_a.cw ? 1 : 2, cc = lane < w_a.cw ? lane : lane - w_a.cw;
+                const int ew = pl == 1 ? w_a.ew1 : w_a.ew2, s0 = nl + (pl - 1) * w_a.cw * w_a.ch + cc;
+                for (int row = 0; row < w_a.ch; row++)
+                {
+                    const int s = ws_smp<PB>(s0 + row * w_a.cw);
+                    int rv[G];
+                    [ForceUnroll]
+                    for (int k = 0; k < G; k++)
+                        rv[k] = wg_smp<PB>(kc[k] + pl * w_a.rpl, (yc[k] + row) * ew + xc[k] + cc);
+                    [ForceUnroll]
+                    for (int k = 0; k < G; k++)
+                        sumc[k] += abs(s - rv[k]);
+                }
+            }
+        }
+        else if (lane < w_a.cw)
+        {
+            for (int pl = 1; pl < 3; pl++)
+            {
+                const int ew = pl == 1 ? w_a.ew1 : w_a.ew2, s0 = nl + (pl - 1) * w_a.cw * w_a.ch + lane;
+                for (int row = 0; row < w_a.ch; row++)
+                {
+                    const int s = ws_smp<PB>(s0 + row * w_a.cw);
+                    int rv[G];
+                    [ForceUnroll]
+                    for (int k = 0; k < G; k++)
+                        rv[k] = wg_smp<PB>(kc[k] + pl * w_a.rpl, (yc[k] + row) * ew + xc[k] + lane);
+                    [ForceUnroll]
+                    for (int k = 0; k < G; k++)
+                        sumc[k] += abs(s - rv[k]);
+                }
+            }
+        }
+    }
+    [ForceUnroll]
+    for (int k = 0; k < G; k++)
+    {
+        sl[k] = grp_sum<32>(suml[k]);
+        sc[k] = scale_chroma(grp_sum<32>(sumc[k]), w_a.chroma_scale);
+    }
+}
+
+// pk_ld reading the group-shared tables (the out-of-line per-wave checker): the reference words of one candidate
+[ForceInline]
+void pk_ld_g<let PB : int, let GW : int, let BSY : int, let CHH : int>(WGeo g, int cx, int cy, int col,
+    inout WPk<BSY * PB / 2 + 1, CHH * PB / 2 + 1> e)
+{
+    const int xp = g.x0 * w_a.pel + cx, yp = g.y0 * w_a.pel + cy;
+    const int sub = (xp & (w_a.pel - 1)) | ((yp & (w_a.pel - 1)) << w_a.log_pel);
+    const int rx = xp >> w_a.log_pel, ry = yp >> w_a.log_pel;
+    {
+        const int cg = col % (GW / 4), rg = col / (GW / 4);
+        const int el = (ry + rg) * w_a.ew0 + rx + 4 * cg;
+        const int b = el >> 2;
+        e.shl = PB * (el & 3);
+        const int k = w_a.rbase + sub;
+        [ForceUnroll]
+        for (int i = 0; i < BSY / 4; i++)
+        {
+            if (PB == 1)
+            {
+                e.l[2 * i] = wg_ld32(k, b + i * w_a.ew0);
+                e.l[2 * i + 1] = wg_ld32(k, b + i * w_a.ew0 + 1);
+            }
+            else
+            {
+                const uint2 u0 = wg_ld64(k, b + i * w_a.ew0), u1 = wg_ld64(k, b + i * w_a.ew0 + 1);
+                e.l[4 * i] = u0.x;
+                e.l[4 * i + 1] = u0.y;
+                e.l[4 * i + 2] = u1.x;
+                e.l[4 * i + 3] = u1.y;
+            }
+        }
+        e.l[BSY * PB / 2] = 0;
+    }
+    e.shc = 0;
+    e.c[CHH * PB / 2] = 0;
+    if (CHH > 0)
+    {
+        const int xpc = g.x1 * w_a.pel + mv_to_chroma(cx, w_a.log_x_uv);
+        const int ypc = g.y1 * w_a.pel + mv_to_chroma(cy, w_a.log_y_uv);
+        const int subc = (xpc & (w_a.pel - 1)) | ((ypc & (w_a.pel - 1)) << w_a.log_pel);
+        const int rxc = xpc >> w_a.log_pel, ryc = ypc >> w_a.log_pel;
+        const int pl = col < GW / 2 ? 1 : 2, cc = col % (GW / 2), cg = cc % (GW / 8), rg = cc / (GW / 8);
+        const int ew = pl == 1 ? w_a.ew1 : w_a.ew2;
+        const int el = (ryc + rg) * ew + rxc + 4 * cg;
+        const int b = el >> 2;
+        e.shc = PB * (el & 3);
+        const int k = w_a.rbase + pl * w_a.rpl + subc;
+        [ForceUnroll]
+        for (int i = 0; i < CHH / 4; i++)
+        {
+            if (PB == 1)
+            {
+                e.c[2 * i] = wg_ld32(k, b + i * ew);
+                e.c[2 * i + 1] = wg_ld32(k, b + i * ew + 1);
+            }
+            else
+            {
+                const uint2 u0 = wg_ld64(k, b + i * ew), u1 = wg_ld64(k, b + i * ew + 1);
+                e.c[4 * i] = u0.x;
+                e.c[4 * i + 1] = u0.y;
+                e.c[4 * i + 2] = u1.x;
+                e.c[4 * i + 3] = u1.y;
+            }
+        }
+    }
+}
+
+// the SADs of 8 candidates by one wave, packed geometries (LevelArgs::packed, bs_x == GW, BSY / CHH the level's rows):
+// 32 / GW candidates per round (one per group of GW lanes, the packed lane layout of k_wave), the reference words of up
+// to 4 rounds loaded before any of them is summed; every lane gets every SAD
+[ForceInline]
+void w_eval_wave_pk<let PB : int, let GW : int, let BSY : int, let CHH : int>(WGeo g, int cx[8], int cy[8], int lane,
+    out int sl[8], out int sc[8])
+{
+    const int P = 32 / GW, R = 8 / P, RF = R < 4 ? R : 4;
+    const int grp = lane / GW, col = lane % GW;
+    [ForceUnroll]
+    for (int r0 = 0; r0 < R; r0 += RF)
+    {
+        WPk<BSY * PB / 2 + 1, CHH * PB / 2 + 1> e[RF];
+        [ForceUnroll]
+        for (int r = 0; r < RF; r++)
+        {
+            int x = cx[(r0 + r) * P], y = cy[(r0 + r) * P];
+            [ForceUnroll]
+            for (int j = 1; j < P; j++)
+            {
+                x = grp == j ? cx[(r0 + r) * P + j] : x;
+                y = grp == j ? cy[(r0 + r) * P + j] : y;
+            }
+            pk_ld_g<PB, GW, BSY, CHH>(g, x, y, col, e[r]);
+        }
+        [ForceUnroll]
+        for (int r = 0; r < RF; r++)
+        {
+            int a, b;
+            pk_sm<PB, GW, BSY, CHH>(col, true, e[r], a, b);
+            [ForceUnroll]
+            for (int j = 0; j < P; j++)
+            {
+                sl[(r0 + r) * P + j] = wave_read(a, j * GW);
+                sc[(r0 + r) * P + j] = wave_read(b, j * GW);
+            }
+        }
+    }
+}
+
+// the SADs of 8 candidates by one wave: the packed form for the luma-only 16 / 32 geometries (with chroma it was slower
+// than w_eval_wave: more registers in the kernel), else w_eval_wave
+[ForceInline]
+void w_eval_wave8<let PB : int>(WGeo g, int cx[8], int cy[8], int lane, out int sl[8], out int sc[8])
+{
+    if (w_a.packed != 0 && w_a.bs_x == 16 && w_a.bs_y == 16 && w_a.ch == 0)
+        w_eval_wave_pk<PB, 16, 16, 0>(g, cx, cy, lane, sl, sc);
+    else if (w_a.packed != 0 && w_a.bs_x == 32 && w_a.bs_y == 32 && w_a.ch == 0)
+        w_eval_wave_pk<PB, 32, 32, 0>(g, cx, cy, lane, sl, sc);
+    else
+        w_eval_wave<PB, 8>(g, cx, cy, lane, sl, sc);
+}
+
+// the candidate lists of the per-wave checkers, one slice per wave
+groupshared int w_wxs[4 * MAX_BATCH], w_wys[4 * MAX_BATCH];
+
+// Candidate checker of one trymany Refine, run by one wave: a batch is copied to the wave's slice of w_wxs / w_wys
+// (inline, per list size); out of line, lane j takes entry b0 + j of a chunk of 32, groups of 8 go by lane shuffles to
+// w_eval_wave (loads of the group in flight), then the CheckMV fold in the CPU's order. Out-of-range vectors are never
+// evaluated (they may point outside the padded planes): the best vector at the group's start (always in range) stands
+// in for them, and the fold skips them.
+struct TmWaveChecker<let PB : int> : ISearchChecker
+{
+    int bx, by, min_cost, best_sad, pred_x, pred_y, nlambda, lane, warp;
+    WGeo g;
+
+    [mutating] int best_x() { return bx; }
+    [mutating] int best_y() { return by; }
+    [mutating] void set_best(int x, int y) { bx = x; by = y; }
+    [mutating] bool ok(int cx, int cy) { return w_ok(cx, cy, g.dx_min, g.dx_max, g.dy_min, g.dy_max); }
+
+    [mutating] int motion_cost(int cx, int cy)
+    {
+        const int dxp = pred_x - cx, dyp = pred_y - cy;
+        const int dist = int(uint(dxp * dxp) + uint(dyp * dyp));
+        return int(uint(nlambda) * uint(dist)) >> (16 - w_a.bits);
+    }
+
+    [ForceInline] [mutating] void run_batch<let N : int>(int mode, int n, inout int xs[N], inout int ys[N],
+        inout int vals[N], inout int dir)
+    {
+        const int base = warp * MAX_BATCH;
+        wave_sync(); // every lane is done with the previous list
+        for (int k = lane; k < n; k += 32)
+        {
+            const int kk = min(k, N - 1);
+            w_wxs[base + k] = xs[kk];
+            w_wys[base + k] = ys[kk];
+        }
+        wave_sync();
+        int c = -1;
+        batch(mode, n, c);
+        if (mode != M_CHECK && c >= 0)
+            dir = vals[min(c, N - 1)];
+    }
+
+    // the batch in this wave's slice (n candidates); c: the index of the last candidate taken (unchanged when none)
+    [noinline] [mutating] void batch(int mode, int n, inout int c)
+    {
+        const int base = warp * MAX_BATCH;
+        for (int b0 = 0; b0 < n; b0 += 32)
+        {
+            const int j = min(b0 + lane, n - 1);
+            const int lx = w_wxs[base + j], ly = w_wys[base + j], lv = j;
+            const int nc = min(n - b0, 32);
+            for (int c0 = 0; c0 < nc; c0 += 8)
+            {
+                const int m = min(nc - c0, 8);
+                int cx[8], cy[8], dv[8];
+                bool v[8];
+                [ForceUnroll]
+                for (int k = 0; k < 8; k++)
+                {
+                    cx[k] = wave_read(lx, (c0 + k) & 31);
+                    cy[k] = wave_read(ly, (c0 + k) & 31);
+                    dv[k] = wave_read(lv, (c0 + k) & 31);
+                    v[k] = (k < m) & ok(cx[k], cy[k]);
+                    if (!v[k])
+                    {
+                        cx[k] = bx;
+                        cy[k] = by;
+                    }
+                }
+                int sl[8], sc[8];
+                w_eval_wave8<PB>(g, cx, cy, lane, sl, sc);
+                [ForceUnroll]
+                for (int k = 0; k < 8; k++)
+                {
+                    // the CheckMV cost chain: accepted when every partial sum is below the minimum
+                    const int c1 = motion_cost(cx[k], cy[k]);
+                    const int c2 = c1 + sl[k] + mul_shr8(w_a.pnew, sl[k]);
+                    const int cost = c2 + sc[k] + mul_shr8(w_a.pnew, sc[k]);
+                    if (v[k] & (c1 < min_cost) & (c2 < min_cost) & (cost < min_cost))
+                    {
+                        if (mode != M_CHECKDIR)
+                        {
+                            bx = cx[k];
+                            by = cy[k];
+                        }
+                        min_cost = cost;
+                        best_sad = sl[k] + sc[k];
+                        c = dv[k];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// the Refines out of line, one copy per checker (inlined at each call site, every copy kept its own candidate arrays in
+// the kernel's stack frame)
+[noinline]
+void wg_refine<let PB : int, let GW : int>(inout WaveGenChecker<PB, GW> ck, int type, int radius)
+{
+    refine(ck, type, radius);
+}
+[noinline]
+void tm_refine<let PB : int>(inout TmWaveChecker<PB> ck, int type, int radius)
+{
+    refine(ck, type, radius);
+}
+
+groupshared int w_tm[7 * 4];                  // trymany: per Refine the vector, its SAD and its cost
+groupshared int w_tsl[7 * 48], w_tsc[7 * 48]; // trymany, exhaustive radius <= 3: the ring SADs of each distinct start
+
+// The trymany search of one block (PseudoEPZSearch with tryMany), called by every thread of the group with identical
+// values. Start states as the CPU: zero and global with their penalties, the predictor at its plain SAD (all three
+// taken unconditionally); Refine m >= 3 starts from predictor m - 3 when CheckMV0 takes it against verybigSAD + 1,
+// else from Refine m - 1's result with that cost: such a dependent Refine runs after the others, in order, in wave 0.
+// The independent Refines run one per wave (Refine m in wave m % 4). sl7 / sc7: the phase A SADs (zero, global,
+// predictor, predictors[0..3]); sad0: the zero vector's SAD (field shift: chroma at (0, 0)); vx / vy: the 7 start
+// candidates. Leaves each Refine's result in w_tm; returns the selection in bx / by / best_sad / min_cost.
+[ForceInline]
+void tm_wave<let PB : int, let GW : int, let N32 : int, let N64 : int>(BufTab<uint, N32> r32, BufTab<uint2, N64> r64,
+    WGeo g, int tid, int pred_x, int pred_y, int nlambda, int sl7[7], int sc7[7], int sad0, int vx[7], int vy[7],
+    out int bx, out int by, out int best_sad, out int min_cost)
+{
+    const int warp = tid >> 5, lane = tid & 31;
+    TmWaveChecker<PB> ck;
+    ck.bx = 0;
+    ck.by = 0;
+    ck.min_cost = 0;
+    ck.best_sad = 0;
+    ck.pred_x = pred_x;
+    ck.pred_y = pred_y;
+    ck.nlambda = nlambda;
+    ck.lane = lane;
+    ck.warp = warp;
+    ck.g = g;
+    const int verybig = (3 * w_a.bs_x * w_a.bs_y) << w_a.bits; // PlaneOfBlocks::verybigSAD
+    int st_x[7], st_y[7], st_s[7], st_c[7];
+    uint dep = 0;
+    st_x[0] = vx[0];
+    st_y[0] = vy[0];
+    st_s[0] = sad0;
+    st_c[0] = sad0 + mul_shr8(w_a.pzero, sad0);
+    st_x[1] = vx[1];
+    st_y[1] = vy[1];
+    st_s[1] = sl7[1] + sc7[1];
+    st_c[1] = st_s[1] + mul_shr8(w_a.pglobal, st_s[1]);
+    st_x[2] = vx[2];
+    st_y[2] = vy[2];
+    st_s[2] = sl7[2] + sc7[2];
+    st_c[2] = st_s[2];
+    [ForceUnroll]
+    for (int i = 0; i < 4; i++)
+    {
+        const int m = 3 + i, cx = vx[m], cy = vy[m];
+        bool taken = false;
+        if (ck.ok(cx, cy))
+        {
+            int cost = ck.motion_cost(cx, cy);
+            if (cost < verybig + 1)
+            {
+                cost += sl7[m];
+                if (cost < verybig + 1)
+                {
+                    cost += sc7[m];
+                    if (cost < verybig + 1)
+                    {
+                        taken = true;
+                        st_x[m] = cx;
+                        st_y[m] = cy;
+                        st_s[m] = sl7[m] + sc7[m];
+                        st_c[m] = cost;
+                    }
+                }
+            }
+        }
+        if (!taken)
+        {
+            dep |= 1u << uint(m);
+            st_x[m] = 0;
+            st_y[m] = 0;
+            st_s[m] = 0;
+            st_c[m] = verybig + 1;
+        }
+    }
+    if (w_a.search_type == S_EXHAUSTIVE && w_a.radius <= 3)
+    {
+        // Exhaustive Refine (the default coarse type): its candidates depend only on the start vector, and the start
+        // vectors often coincide. The SADs of each distinct start vector's rings are made once by the whole group
+        // (batches of the candidate list) into w_tsl / w_tsc; then each Refine folds its own CheckMV sequence (from
+        // its start cost) over its vector's entries in the CPU order.
+        const int r = w_a.radius, n = 4 * r * (r + 1);
+        int ux[7], uy[7], uid[7];
+        int nu = 0;
+        [ForceUnroll]
+        for (int m = 0; m < 7; m++)
+        {
+            ux[m] = 0;
+            uy[m] = 0;
+        }
+        [ForceUnroll]
+        for (int m = 0; m < 7; m++)
+        {
+            uid[m] = 0;
+            if (((dep >> uint(m)) & 1u) == 0)
+            {
+                int f = -1;
+                [ForceUnroll]
+                for (int j = 0; j < 7; j++)
+                    if ((j < nu) & (f < 0) & (ux[j] == st_x[m]) & (uy[j] == st_y[m]))
+                        f = j;
+                if (f < 0)
+                {
+                    [ForceUnroll]
+                    for (int j = 0; j < 7; j++)
+                        if (j == nu)
+                        {
+                            ux[j] = st_x[m];
+                            uy[j] = st_y[m];
+                        }
+                    f = nu;
+                    nu++;
+                }
+                uid[m] = f;
+            }
+        }
+        const int total = nu * n;
+        for (int t0 = 0; t0 < total; t0 += MAX_BATCH)
+        {
+            const int batch = min(total - t0, MAX_BATCH);
+            for (int k = tid; k < batch; k += WN)
+            {
+                const int t = t0 + k, u = t / n, cc = t - u * n;
+                int dx, dy;
+                w_ring_offset(cc, dx, dy);
+                w_xs[k] = w_pick7(ux, u) + dx;
+                w_ys[k] = w_pick7(uy, u) + dy;
+            }
+            if (tid == 0)
+                w_n = batch;
+            GroupMemoryBarrierWithGroupSync();
+            WFold f = {};
+            w_eval<PB, GW, 0, 0, 0>(r32, r64, g, tid, true, f); // out-of-range candidates are never folded
+            for (int k = tid; k < batch; k += WN)
+            {
+                w_tsl[t0 + k] = w_sl[k];
+                w_tsc[t0 + k] = w_sc[k];
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        for (int m = warp; m < 7; m += 4)
+        {
+            if (((dep >> uint(m)) & 1u) != 0)
+                continue;
+            const int u = w_pick7(uid, m), mvx = w_pick7(ux, u), mvy = w_pick7(uy, u);
+            int cbx = w_pick7(st_x, m), cby = w_pick7(st_y, m), csad = w_pick7(st_s, m), cmin = w_pick7(st_c, m);
+            // lane-parallel: the CPU's CheckMV sequence ends at the earliest candidate with the lowest cost below the
+            // start cost when every cost chain is monotone (no overflow); else the sequential fold below
+            int best = 0x7fffffff, bidx = 1 << 20;
+            bool mono = true;
+            [ForceUnroll]
+            for (int h = 0; h < 2; h++)
+            {
+                const int c = lane + 32 * h;
+                if (c < n)
+                {
+                    int dx, dy;
+                    w_ring_offset(c, dx, dy);
+                    const int cx = mvx + dx, cy = mvy + dy;
+                    if (ck.ok(cx, cy))
+                    {
+                        const int sl = w_tsl[u * n + c], sc = w_tsc[u * n + c];
+                        const int c1 = ck.motion_cost(cx, cy);
+                        const int c2 = c1 + sl + mul_shr8(w_a.pnew, sl);
+                        const int cost = c2 + sc + mul_shr8(w_a.pnew, sc);
+                        mono = mono & (c1 >= 0) & (c2 >= c1) & (cost >= c2);
+                        if ((cost < cmin) & (cost < best))
+                        {
+                            best = cost;
+                            bidx = c;
+                        }
+                    }
+                }
+            }
+            const bool par = wave_all(mono);
+            if (par)
+            {
+                const int mb = wave_min_ri(best);
+                const int c = wave_min_ri(best == mb ? bidx : 1 << 20);
+                if (mb < cmin)
+                {
+                    int dx, dy;
+                    w_ring_offset(c, dx, dy);
+                    cbx = mvx + dx;
+                    cby = mvy + dy;
+                    cmin = mb;
+                    csad = w_tsl[u * n + c] + w_tsc[u * n + c];
+                }
+            }
+            for (int c = 0; !par && c < n; c++)
+            {
+                int dx, dy;
+                w_ring_offset(c, dx, dy);
+                const int cx = mvx + dx, cy = mvy + dy;
+                if (ck.ok(cx, cy))
+                {
+                    const int sl = w_tsl[u * n + c], sc = w_tsc[u * n + c];
+                    const int c1 = ck.motion_cost(cx, cy);
+                    const int c2 = c1 + sl + mul_shr8(w_a.pnew, sl);
+                    const int cost = c2 + sc + mul_shr8(w_a.pnew, sc);
+                    if ((c1 < cmin) & (c2 < cmin) & (cost < cmin))
+                    {
+                        cbx = cx;
+                        cby = cy;
+                        cmin = cost;
+                        csad = sl + sc;
+                    }
+                }
+            }
+            if (lane == 0)
+            {
+                w_tm[4 * m + 0] = cbx;
+                w_tm[4 * m + 1] = cby;
+                w_tm[4 * m + 2] = csad;
+                w_tm[4 * m + 3] = cmin;
+            }
+        }
+    }
+    else
+    {
+        // the independent Refines, one per wave
+        for (int m = warp; m < 7; m += 4)
+        {
+            if (((dep >> uint(m)) & 1u) != 0)
+                continue;
+            ck.bx = w_pick7(st_x, m);
+            ck.by = w_pick7(st_y, m);
+            ck.best_sad = w_pick7(st_s, m);
+            ck.min_cost = w_pick7(st_c, m);
+            tm_refine<PB>(ck, w_a.search_type, w_a.radius);
+            if (lane == 0)
+            {
+                w_tm[4 * m + 0] = ck.bx;
+                w_tm[4 * m + 1] = ck.by;
+                w_tm[4 * m + 2] = ck.best_sad;
+                w_tm[4 * m + 3] = ck.min_cost;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (dep != 0)
+    {
+        if (warp == 0)
+            for (int m = 3; m < 7; m++)
+            {
+                if (((dep >> uint(m)) & 1u) == 0)
+                    continue;
+                ck.bx = w_tm[4 * (m - 1) + 0];
+                ck.by = w_tm[4 * (m - 1) + 1];
+                ck.best_sad = w_tm[4 * (m - 1) + 2];
+                ck.min_cost = verybig + 1;
+                tm_refine<PB>(ck, w_a.search_type, w_a.radius);
+                wave_sync();
+                if (lane == 0)
+                {
+                    w_tm[4 * m + 0] = ck.bx;
+                    w_tm[4 * m + 1] = ck.by;
+                    w_tm[4 * m + 2] = ck.best_sad;
+                    w_tm[4 * m + 3] = ck.min_cost;
+                }
+                wave_sync();
+            }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    // no saved cost below verybigSAD + 1: the CPU keeps workarea.bestMV, the last Refine's result
+    bx = w_tm[4 * 6 + 0];
+    by = w_tm[4 * 6 + 1];
+    best_sad = w_tm[4 * 6 + 2];
+    min_cost = verybig + 1;
+    for (int m = 0; m < 7; m++)
+        if (w_tm[4 * m + 3] < min_cost)
+        {
+            bx = w_tm[4 * m + 0];
+            by = w_tm[4 * m + 1];
+            best_sad = w_tm[4 * m + 2];
+            min_cost = w_tm[4 * m + 3];
+        }
+}
+
 // ---- the kernel body ---------------------------------------------------------------------------------------------
 [ForceInline]
-void wave_body<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int>(int tid,
-    ValBlock<WaveCallS> c, BufTab<uint, 36> srcw, BufTab<uint, N32> r32, BufTab<uint2, N64> r64,
+void wave_body<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int, let NSRC : int,
+    let GEN : int>(int tid, ValBlock<WaveCallS> c, BufTab<uint, NSRC> srcw, BufTab<uint, N32> r32, BufTab<uint2, N64> r64,
     RWStructuredBuffer<int> pay, RWStructuredBuffer<int> freq, RWStructuredBuffer<int> hout)
 {
     const int SPW = 4 / PB;
@@ -1071,6 +1967,8 @@ void wave_body<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32
     const int NS = ((GW * (BSY > 0 ? BSY : 32) * 3) / SPW + WN - 1) / WN;
     int cur = -1; // level of the previous row of this group
     int ring_n = 0, plan = WP_GEN;
+    if (GEN != 0)
+        w_gtab_store<N32, N64>(r32, r64, tid); // (published by the first ticket barrier)
     for (;;)
     {
         if (tid == 0)
@@ -1414,13 +2312,73 @@ void wave_body<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32
             w_eval<PB, GW, BSY, CHH, 0>(r32, r64, g, tid, false, f0);
             const int sc_zero = w_a.fshift != 0 ? w_sc[7] : w_sc[0];
 
+            // GEN: temporal predictor clips, the zero and the global candidate with the clip's block as the source
+            // block. The global clip is skipped where the global vector is zero and a zero clip is given
+            // (GroupOfPlanes::SearchMVs). Clip k of level l: table entries W_PR_BASE + (2 * l + k) * 3 + plane.
+            bool use_pz = false, use_pg = false;
+            int s_pz = 0, s_pg = 0;
+            const bool tm = GEN != 0 && ((c.tm_mask >> uint(level)) & 1) != 0;
+            if (GEN != 0)
+            {
+                use_pz = ((c.pr_mask >> uint(2 * level)) & 1) != 0;
+                use_pg = ((c.pr_mask >> uint(2 * level + 1)) & 1) != 0
+                    && !(use_pz && ld_cg(pay, w_a.glob_off) == 0 && ld_cg(pay, w_a.glob_off + 1) == 0);
+                if (use_pz || use_pg)
+                {
+                    int sl7[7], sc7[7]; // the phase A SADs (the evaluations below overwrite them)
+                    [ForceUnroll]
+                    for (int i = 0; i < 7; i++)
+                    {
+                        sl7[i] = w_sl[i];
+                        sc7[i] = w_sc[i];
+                    }
+                    if (use_pz)
+                        s_pz = w_pr_sad<PB, GW>(srcw, W_PR_BASE + 6 * level, r32, r64, g, x2, y2, tid, 0, w_a.fshift, 0,
+                            0);
+                    if (use_pg)
+                        s_pg = w_pr_sad<PB, GW>(srcw, W_PR_BASE + 6 * level + 3, r32, r64, g, x2, y2, tid, glob.x, glob.y,
+                            glob.x, glob.y);
+                    w_load_block<PB>(srcw, w_a.sbase, g, x2, y2, tid); // the source block again
+                    if (tid < 7)
+                    {
+                        w_sl[tid] = w_pick7(sl7, tid);
+                        w_sc[tid] = w_pick7(sc7, tid);
+                    }
+                    GroupMemoryBarrierWithGroupSync();
+                }
+            }
+
             int best_x, best_y, best_sad, min_cost;
+            // predictor clip k (0 zero, 1 global) whose candidate is the current best without trymany (-1: none), its
+            // corrected cost and uncorrected values (the final refine runs on the clip); tm_pr: with trymany, the
+            // refine on clip k runs
+            int pr_k = -1, pr_cost_adj = 0, pr_raw_sad0 = 0, pr_raw_sad1 = 0, pr_raw_cost0 = 0, pr_raw_cost1 = 0;
+            bool tm_pr0 = false, tm_pr1 = false;
             {
                 const int sad = w_sl[0] + sc_zero;
                 best_x = 0;
                 best_y = w_a.fshift;
                 best_sad = sad;
                 min_cost = sad + mul_shr8(w_a.pzero, sad);
+                const int cost_zero = min_cost;
+                if (use_pz)
+                {
+                    const int s_adj = w_pr_adj_sad(s_pz, c.pr_adj0);
+                    const int cost_adj = s_adj + mul_shr8(w_a.pzero, s_adj);
+                    pr_raw_sad0 = s_pz;
+                    pr_raw_cost0 = s_pz + mul_shr8(w_a.pzero, s_pz);
+                    if (cost_adj < cost_zero)
+                    {
+                        tm_pr0 = true;
+                        if (!tm)
+                        {
+                            best_sad = s_adj; // the vector stays zero
+                            min_cost = cost_adj;
+                            pr_k = 0;
+                            pr_cost_adj = cost_adj;
+                        }
+                    }
+                }
                 const int sadg = w_sl[1] + w_sc[1];
                 const int costg = sadg + mul_shr8(w_a.pglobal, sadg);
                 if (costg < min_cost)
@@ -1429,6 +2387,28 @@ void wave_body<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32
                     best_y = glob.y;
                     best_sad = sadg;
                     min_cost = costg;
+                }
+                if (use_pg)
+                {
+                    const int s_adj = w_pr_adj_sad(s_pg, c.pr_adj1);
+                    const int cost_adj = s_adj + mul_shr8(w_a.pglobal, s_adj);
+                    pr_raw_sad1 = s_pg;
+                    pr_raw_cost1 = s_pg + mul_shr8(w_a.pglobal, s_pg);
+                    // with trymany against the global vector's own cost, else against the current best
+                    const int target = tm ? costg : min(costg, min_cost);
+                    if (cost_adj < target)
+                    {
+                        tm_pr1 = true;
+                        if (!tm)
+                        {
+                            best_x = glob.x;
+                            best_y = glob.y;
+                            best_sad = s_adj;
+                            min_cost = cost_adj;
+                            pr_k = 1;
+                            pr_cost_adj = cost_adj;
+                        }
+                    }
                 }
                 const int sadp = w_sl[2] + w_sc[2];
                 if (sadp < min_cost)
@@ -1462,6 +2442,35 @@ void wave_body<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32
             // (no barrier: the phase A fold only reads the SADs; the next writes to them follow the barrier after the
             // next candidate list)
 
+            // a predictor clip's candidate that is still the best (no later candidate was strictly better): the final
+            // refine runs on that clip from its uncorrected values, then the correction (PseudoEPZSearch without
+            // trymany)
+            const bool pr_refine = GEN != 0 && pr_k >= 0 && min_cost == pr_cost_adj
+                && best_x == (pr_k == 0 ? 0 : glob.x) && best_y == (pr_k == 0 ? w_a.fshift : glob.y);
+            if (pr_refine)
+            {
+                w_load_block<PB>(srcw, W_PR_BASE + 6 * level + 3 * pr_k, g, x2, y2, tid);
+                WaveGenChecker<PB, GW> ck;
+                ck.bx = best_x;
+                ck.by = best_y;
+                ck.min_cost = pr_k == 0 ? pr_raw_cost0 : pr_raw_cost1;
+                ck.best_sad = pr_k == 0 ? pr_raw_sad0 : pr_raw_sad1;
+                ck.pred_x = pred.x;
+                ck.pred_y = pred.y;
+                ck.nlambda = nlambda;
+                ck.tid = tid;
+                ck.g = g;
+                wg_refine<PB, GW>(ck, w_a.search_type, w_a.radius);
+                w_pr_scale(ck.bx, ck.by, ck.best_sad, ck.min_cost, pr_k == 0 ? c.pr_adj0 : c.pr_adj1,
+                    pr_k == 0 ? 0 : glob.x, pr_k == 0 ? w_a.fshift : glob.y, pr_k == 0 ? w_a.pzero : w_a.pglobal);
+                best_x = ck.bx;
+                best_y = ck.by;
+                best_sad = ck.best_sad;
+                min_cost = ck.min_cost;
+                w_load_block<PB>(srcw, w_a.sbase, g, x2, y2, tid); // the source block again
+            }
+            else if (GEN == 0 || (plan != WP_GEN && !tm))
+            {
             // fixed batches: [WP_UMH: cross + hex grid] [WP_HEX, WP_UMH: hexagon] the ring around the vector so far
             for (int stage = plan == WP_UMH ? 0 : plan == WP_HEX ? 1 : 2;; stage++)
             {
@@ -1496,6 +2505,100 @@ void wave_body<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32
                     best_x += w_fix_dx[20 + dir];
                     best_y += w_fix_dy[20 + dir];
                 }
+            }
+            }
+            else if (tm)
+            {
+                // PseudoEPZSearch with tryMany: the 7 Refines, one per wave
+                int sl7[7], sc7[7], vx[7], vy[7];
+                [ForceUnroll]
+                for (int i = 0; i < 7; i++)
+                {
+                    sl7[i] = w_sl[i];
+                    sc7[i] = w_sc[i];
+                }
+                vx[0] = 0; vy[0] = w_a.fshift;
+                vx[1] = glob.x; vy[1] = glob.y;
+                vx[2] = pred.x; vy[2] = pred.y;
+                vx[3] = p0.x; vy[3] = p0.y;
+                vx[4] = p1.x; vy[4] = p1.y;
+                vx[5] = p2.x; vy[5] = p2.y;
+                vx[6] = p3.x; vy[6] = p3.y;
+                tm_wave<PB, GW>(r32, r64, g, tid, pred.x, pred.y, nlambda, sl7, sc7, w_sl[0] + sc_zero, vx, vy, best_x,
+                    best_y, best_sad, min_cost);
+                if (tm_pr0 || tm_pr1)
+                {
+                    // predictor clips: the refine around the zero / global candidate on the clip, corrected; it
+                    // replaces that Refine's result if its cost is lower; then the selection again (first strict
+                    // minimum, else the last Refine's result)
+                    int t[28];
+                    [ForceUnroll]
+                    for (int i = 0; i < 28; i++)
+                        t[i] = w_tm[i];
+                    [ForceUnroll]
+                    for (int k = 0; k < 2; k++)
+                    {
+                        if (k == 0 ? tm_pr0 : tm_pr1)
+                        {
+                        w_load_block<PB>(srcw, W_PR_BASE + 6 * level + 3 * k, g, x2, y2, tid);
+                        WaveGenChecker<PB, GW> ck;
+                        ck.bx = k == 0 ? 0 : glob.x;
+                        ck.by = k == 0 ? w_a.fshift : glob.y;
+                        ck.min_cost = k == 0 ? pr_raw_cost0 : pr_raw_cost1;
+                        ck.best_sad = k == 0 ? pr_raw_sad0 : pr_raw_sad1;
+                        ck.pred_x = pred.x;
+                        ck.pred_y = pred.y;
+                        ck.nlambda = nlambda;
+                        ck.tid = tid;
+                        ck.g = g;
+                        wg_refine<PB, GW>(ck, w_a.search_type, w_a.radius);
+                        w_pr_scale(ck.bx, ck.by, ck.best_sad, ck.min_cost, k == 0 ? c.pr_adj0 : c.pr_adj1,
+                            k == 0 ? 0 : glob.x, k == 0 ? w_a.fshift : glob.y, k == 0 ? w_a.pzero : w_a.pglobal);
+                        if (ck.min_cost < t[4 * k + 3])
+                        {
+                            t[4 * k + 0] = ck.bx;
+                            t[4 * k + 1] = ck.by;
+                            t[4 * k + 2] = ck.best_sad;
+                            t[4 * k + 3] = ck.min_cost;
+                        }
+                        }
+                    }
+                    w_load_block<PB>(srcw, w_a.sbase, g, x2, y2, tid); // the source block again
+                    const int verybig = (3 * w_a.bs_x * w_a.bs_y) << w_a.bits; // PlaneOfBlocks::verybigSAD
+                    best_x = t[24];
+                    best_y = t[25];
+                    best_sad = t[26];
+                    int sel_cost = verybig + 1;
+                    [ForceUnroll]
+                    for (int m = 0; m < 7; m++)
+                        if (t[4 * m + 3] < sel_cost)
+                        {
+                            best_x = t[4 * m + 0];
+                            best_y = t[4 * m + 1];
+                            best_sad = t[4 * m + 2];
+                            sel_cost = t[4 * m + 3];
+                        }
+                    min_cost = sel_cost;
+                }
+            }
+            else
+            {
+                // the general plans: Refine (mvc_search) with the whole group
+                WaveGenChecker<PB, GW> ck;
+                ck.bx = best_x;
+                ck.by = best_y;
+                ck.min_cost = min_cost;
+                ck.best_sad = best_sad;
+                ck.pred_x = pred.x;
+                ck.pred_y = pred.y;
+                ck.nlambda = nlambda;
+                ck.tid = tid;
+                ck.g = g;
+                wg_refine<PB, GW>(ck, w_a.search_type, w_a.radius);
+                best_x = ck.bx;
+                best_y = ck.by;
+                best_sad = ck.best_sad;
+                min_cost = ck.min_cost;
             }
 
             // bad vector (PseudoEPZSearch): the threshold grows with badcount, the number of earlier bad blocks in
@@ -1585,14 +2688,14 @@ void NAME##_u8(uint3 gtid : SV_GroupThreadID, uniform ValBlock<WaveCallS> c, uni
     uniform BufTab<uint, 84> r32, uniform BufTab<uint2, 1> r64, uniform RWStructuredBuffer<int> pay, \
     uniform RWStructuredBuffer<int> freq, uniform RWStructuredBuffer<int> hout) \
 { \
-    wave_body<1, GW, BSY, CHH, 84, 1>(int(gtid.x), c, srcw, r32, r64, pay, freq, hout); \
+    wave_body<1, GW, BSY, CHH, 84, 1, 36, 0>(int(gtid.x), c, srcw, r32, r64, pay, freq, hout); \
 } \
 [shader("compute")] [numthreads(128, 1, 1)] \
 void NAME##_u16(uint3 gtid : SV_GroupThreadID, uniform ValBlock<WaveCallS> c, uniform BufTab<uint, 36> srcw, \
     uniform BufTab<uint, 1> r32, uniform BufTab<uint2, 84> r64, uniform RWStructuredBuffer<int> pay, \
     uniform RWStructuredBuffer<int> freq, uniform RWStructuredBuffer<int> hout) \
 { \
-    wave_body<2, GW, BSY, CHH, 1, 84>(int(gtid.x), c, srcw, r32, r64, pay, freq, hout); \
+    wave_body<2, GW, BSY, CHH, 1, 84, 36, 0>(int(gtid.x), c, srcw, r32, r64, pay, freq, hout); \
 }
 
 WAVE_ENTRY(k_wave4_0_0, 4, 0, 0)
@@ -1605,3 +2708,26 @@ WAVE_ENTRY(k_wave32_0_0, 32, 0, 0)
 WAVE_ENTRY(k_wave32_32_0, 32, 32, 0)
 WAVE_ENTRY(k_wave32_32_16, 32, 32, 16)
 WAVE_ENTRY(k_wave32_32_32, 32, 32, 32)
+
+// ---- entry points of the general kernels: k_wavg<GW>_u8 / _u16 (run-time rows; general plans through Refine, trymany,
+// temporal predictor clips). The source table holds the source planes (entries 0 .. 35) and the clip planes (from
+// W_PR_BASE); the reference planes as in k_wave, but without the other sample size's table, which would take the
+// kernel parameters past 4 KB on CUDA: a one-entry placeholder made from the buffer `none` (never read) stands in.
+[ForceInline]
+BufTab<T, 1> tab_none<T>(StructuredBuffer<T> none)
+{
+#if defined(MVG_TAB_INDIRECT)
+    T *np = nullptr;
+    return BufTab<T, 1>(0, bit_cast<uint2 *>(np));
+#else
+    StructuredBuffer<T> a[1] = { none };
+    return BufTab<T, 1>(0, a);
+#endif
+}
+
+#define WAVG_ENTRY(NAME, GW) [shader("compute")] [numthreads(128, 1, 1)] void NAME##_u8(uint3 gtid : SV_GroupThreadID, uniform ValBlock<WaveCallS> c, uniform BufTab<uint, 108> srcw,     uniform BufTab<uint, 84> r32, uniform StructuredBuffer<uint2> none, uniform RWStructuredBuffer<int> pay,     uniform RWStructuredBuffer<int> freq, uniform RWStructuredBuffer<int> hout) {     wave_body<1, GW, 0, 0, 84, 1, 108, 1>(int(gtid.x), c, srcw, r32, tab_none<uint2>(none), pay, freq, hout); } [shader("compute")] [numthreads(128, 1, 1)] void NAME##_u16(uint3 gtid : SV_GroupThreadID, uniform ValBlock<WaveCallS> c, uniform BufTab<uint, 108> srcw,     uniform StructuredBuffer<uint> none, uniform BufTab<uint2, 84> r64, uniform RWStructuredBuffer<int> pay,     uniform RWStructuredBuffer<int> freq, uniform RWStructuredBuffer<int> hout) {     wave_body<2, GW, 0, 0, 1, 84, 108, 1>(int(gtid.x), c, srcw, tab_none<uint>(none), r64, pay, freq, hout); }
+
+WAVG_ENTRY(k_wavg4, 4)
+WAVG_ENTRY(k_wavg8, 8)
+WAVG_ENTRY(k_wavg16, 16)
+WAVG_ENTRY(k_wavg32, 32)
