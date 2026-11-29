@@ -813,15 +813,30 @@ int fetch_pred<let WF : int>(FixArgs a, RWStructuredBuffer<int> pay, int blky, i
     if (ln < 9)
     {
         const int id = blky * a.n_blk_x + bx, k = ln / 3, e = ln - 3 * k;
-        int src = -1;
-        if (k == 0)
-            src = id;
-        else if (k == 1)
-            src = is_top ? -1 : id - a.n_blk_x;
-        else
-            src = p3;
-        if (src >= 0)
-            v = WF != 0 ? ld_cg(pay, a.vec_off + 3 * src + e) : pay[a.vec_off + 3 * src + e];
+        __target_switch
+        {
+        case cuda:
+        {
+            int src = -1;
+            if (k == 0)
+                src = id;
+            else if (k == 1)
+                src = is_top ? -1 : id - a.n_blk_x;
+            else
+                src = p3;
+            if (src >= 0)
+                v = WF != 0 ? ld_cg(pay, a.vec_off + 3 * src + e) : pay[a.vec_off + 3 * src + e];
+            break;
+        }
+        default:
+        {
+            // branch-free: the clamped index is always inside the buffer, the load is unconditional
+            const int src = select(k == 0, id, select(k == 1, select(is_top, -1, id - a.n_blk_x), p3));
+            const int loaded = WF != 0 ? ld_cg(pay, a.vec_off + 3 * max(src, 0) + e) : pay[a.vec_off + 3 * max(src, 0) + e];
+            v = select(src >= 0, loaded, 0);
+            break;
+        }
+        }
     }
     return v;
 }
@@ -2483,15 +2498,32 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                 best_sad = sads[0];
                 best_x = 0;
                 best_y = fsh;
-                [ForceUnroll]
-                for (int c = 1; c < 7; c++)
-                    if (cst[c] < min_cost)
+                __target_switch
+                {
+                case cuda:
+                    [ForceUnroll]
+                    for (int c = 1; c < 7; c++)
+                        if (cst[c] < min_cost)
+                        {
+                            min_cost = cst[c];
+                            best_sad = sads[c];
+                            best_x = vx[c];
+                            best_y = vy[c];
+                        }
+                    break;
+                default:
+                    // branch-free fold
+                    [ForceUnroll]
+                    for (int c = 1; c < 7; c++)
                     {
-                        min_cost = cst[c];
-                        best_sad = sads[c];
-                        best_x = vx[c];
-                        best_y = vy[c];
+                        const bool b = cst[c] < min_cost;
+                        min_cost = select(b, cst[c], min_cost);
+                        best_sad = select(b, sads[c], best_sad);
+                        best_x = select(b, vx[c], best_x);
+                        best_y = select(b, vy[c], best_y);
                     }
+                    break;
+                }
             }
 
             // ---- fixed batches before the ring: UMH = CrossSearch +-1 and one hex grid ring (20 CheckMV), Hex2 = the
@@ -2673,21 +2705,42 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                     const int cx = best_x + rdx[k], cy = best_y + rdy[k];
                     const int sl = f_slR[min(c, 47)];
                     const int sc = LUMA ? 0 : f_scR[min(c, 47)];
-                    if ((c < ring_n) & mv_ok(cx, cy, dx_min, dx_max, dy_min, dy_max))
+                    __target_switch
                     {
+                    case cuda:
+                        if ((c < ring_n) & mv_ok(cx, cy, dx_min, dx_max, dy_min, dy_max))
+                        {
+                            const int dxp = pred.x - cx, dyp = pred.y - cy;
+                            const int dist = int(uint(dxp * dxp) + uint(dyp * dyp));
+                            int t = (int(uint(nlambda) * uint(dist)) >> (16 - a.bits)) + sl + pen(a.pnew, sl);
+                            if (!LUMA)
+                                t += sc + pen(a.pnew, sc);
+                            if (t < min(min_cost, lc))
+                            {
+                                lc = t;
+                                li = c;
+                                ldx = rdx[k];
+                                ldy = rdy[k];
+                                lsad = sl + sc;
+                            }
+                        }
+                        break;
+                    default:
+                    {
+                        // branch-free: the cost is computed for every lane (all operands are in range), then selected
                         const int dxp = pred.x - cx, dyp = pred.y - cy;
                         const int dist = int(uint(dxp * dxp) + uint(dyp * dyp));
                         int t = (int(uint(nlambda) * uint(dist)) >> (16 - a.bits)) + sl + pen(a.pnew, sl);
                         if (!LUMA)
                             t += sc + pen(a.pnew, sc);
-                        if (t < min(min_cost, lc))
-                        {
-                            lc = t;
-                            li = c;
-                            ldx = rdx[k];
-                            ldy = rdy[k];
-                            lsad = sl + sc;
-                        }
+                        const bool b = (c < ring_n) & mv_ok(cx, cy, dx_min, dx_max, dy_min, dy_max) & (t < min(min_cost, lc));
+                        lc = select(b, t, lc);
+                        li = select(b, c, li);
+                        ldx = select(b, rdx[k], ldx);
+                        ldy = select(b, rdy[k], ldy);
+                        lsad = select(b, sl + sc, lsad);
+                        break;
+                    }
                     }
                 }
                 int m = 0;
