@@ -31,10 +31,10 @@ extern "C" int mvcuda_device_count()
 }
 
 // the features with Vulkan kernels (the plugins take the CPU path or report an error for the others); for tests,
-// MVG_VK_FEATURES (a number, e.g. 0x7fff, or "all") replaces the set
+// MVCUDA_FEATURES (a number, e.g. 0x7fff, or "all") replaces the set
 extern "C" unsigned mvcuda_features(void)
 {
-  if (const char *e = std::getenv("MVG_VK_FEATURES"))
+  if (const char *e = std::getenv("MVCUDA_FEATURES"))
     return std::strcmp(e, "all") == 0 ? ~0u : (unsigned)std::strtoul(e, nullptr, 0);
   // checked against the CPU filters (identical output, QTGMC SD Fast / HD Slow on the 5090 and an Intel iGPU); the
   // search (MSuper / MAnalyse / MRecalculate / MCompensate / MDegrain / MFlowFps chain) and the QTGMC helpers follow

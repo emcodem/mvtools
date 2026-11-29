@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -70,7 +71,10 @@ extern "C" int mvcuda_device_count()
 
 extern "C" unsigned mvcuda_features(void)
 {
-  return ~0u; // all (the hardware engines report their own availability)
+  // all (the hardware engines report their own availability); MVCUDA_FEATURES (a number) limits them for tests
+  if (const char *e = std::getenv("MVCUDA_FEATURES"))
+    return (unsigned)std::strtoul(e, nullptr, 0);
+  return ~0u;
 }
 
 extern "C" int mvcuda_device_info(int device, char *name, int name_len, int *cc_major, int *cc_minor,
