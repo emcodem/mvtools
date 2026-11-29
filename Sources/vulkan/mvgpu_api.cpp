@@ -36,10 +36,12 @@ extern "C" unsigned mvcuda_features(void)
 {
   if (const char *e = std::getenv("MVCUDA_FEATURES"))
     return std::strcmp(e, "all") == 0 ? ~0u : (unsigned)std::strtoul(e, nullptr, 0);
-  // checked against the CPU filters (identical output, QTGMC SD Fast / HD Slow on the 5090 and an Intel iGPU); the
-  // search (MSuper / MAnalyse / MRecalculate / MCompensate / MDegrain / MFlowFps chain) and the QTGMC helpers follow
-  return MVCUDA_FEAT_FRAMES | MVCUDA_FEAT_SPLAT | MVCUDA_FEAT_RESAMPLE | MVCUDA_FEAT_TEMPORAL | MVCUDA_FEAT_MERGE |
-    MVCUDA_FEAT_KOBS | MVCUDA_FEAT_REMOVEGRAIN | MVCUDA_FEAT_MT | MVCUDA_FEAT_NNEDI3;
+  // checked against the CPU filters (identical output, QTGMC SD Fast / HD Slow with the search clip, NNEDI3 and the
+  // output side on the GPU, on an RTX 5090 and an Intel iGPU); the motion search (MAnalyse / MRecalculate) and MFlowFps
+  // follow
+  return MVCUDA_FEAT_FRAMES | MVCUDA_FEAT_SPLAT | MVCUDA_FEAT_SUPER | MVCUDA_FEAT_COMPENSATE | MVCUDA_FEAT_DEGRAIN |
+    MVCUDA_FEAT_RESAMPLE | MVCUDA_FEAT_TEMPORAL | MVCUDA_FEAT_MERGE | MVCUDA_FEAT_KOBS | MVCUDA_FEAT_REMOVEGRAIN |
+    MVCUDA_FEAT_MT | MVCUDA_FEAT_NNEDI3 | MVCUDA_FEAT_QTGMC;
 }
 
 // device 0: the Vulkan device in use (compute capability 0.0: not a CUDA device); -1 without one
