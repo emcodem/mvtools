@@ -1738,15 +1738,21 @@ namespace
     cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpi.stage.module = sm;
     cpi.stage.pName = k.name;
-    // k_sfix16_u8: padding group-shared memory (constant 0, in 32-bit words) makes the NVIDIA driver allocate 122 instead
-    // of 64 registers, which is 3.4 % faster there; on Intel the same padding costs 35 % (the default of 1 = none)
-    int pad_words = d.props.vendorID == 0x10de ? 3072 : 1;
-    if (const char *pe = std::getenv("MVG_VK_SFIX_PAD"))
-      pad_words = std::atoi(pe) > 0 ? std::atoi(pe) : 1; // (tests)
-    VkSpecializationMapEntry pad_entry{ 0, 0, sizeof(int) };
-    VkSpecializationInfo pad_info{ 1, &pad_entry, sizeof(int), &pad_words };
-    if (std::strcmp(k.name, "k_sfix16_u8") == 0)
-      cpi.stage.pSpecializationInfo = &pad_info;
+    // k_sfix16_u8 / k_sfix16w_u8 specialization constants (the other kernels have none; unknown ids are ignored):
+    // 0: group-shared padding in 32-bit words (k_sfix16_u8): it makes the NVIDIA driver allocate 122 instead of 64
+    //    registers (3.4 % faster there); on Intel the same padding costs 35 % (the default of 1 = none)
+    // 1: the 16 reference sub-plane addresses in group-shared memory and a base pointer for the loads: 2 % faster on
+    //    NVIDIA, 3.5 % slower on Intel (the default of 0 = from the table in global memory)
+    const bool nv = d.props.vendorID == 0x10de;
+    int sc[2] = { nv ? 3072 : 1, nv ? 1 : 0 };
+    if (const char *pe = std::getenv("MVG_VK_SFIX_PAD")) // (tests)
+      sc[0] = std::atoi(pe) > 0 ? std::atoi(pe) : 1;
+    if (const char *pe = std::getenv("MVG_VK_SFIX_TAB16")) // (tests)
+      sc[1] = std::atoi(pe);
+    const VkSpecializationMapEntry sc_entries[2] = { { 0, 0, sizeof(int) }, { 1, sizeof(int), sizeof(int) } };
+    VkSpecializationInfo sc_info{ 2, sc_entries, sizeof sc, sc };
+    if (std::strncmp(k.name, "k_sfix16_u8", 11) == 0 || std::strncmp(k.name, "k_sfix16w_u8", 12) == 0)
+      cpi.stage.pSpecializationInfo = &sc_info;
     cpi.layout = P.pl;
     const auto t0 = std::chrono::steady_clock::now();
     if (env_on("MVG_VK_LOG"))

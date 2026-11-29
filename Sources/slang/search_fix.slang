@@ -72,6 +72,12 @@ TabEntry<T> tab_entry<T, let N : int>(BufTab<T, N> t, int k)
 #endif
 
 groupshared FixArgs s_lv; // k_wfix16: the values of the current level
+#if defined(MVG_TAB_INDIRECT)
+groupshared uint2 s_rtab16[16]; // the 16 reference sub-plane addresses of k_sfix16_u8 / k_sfix16w_u8 (fix_kernel)
+// 1: those kernels read the sub-plane address from s_rtab16 and the four words through one base pointer (-2 % on NVIDIA
+// GPUs); 0: from the table in global memory (Intel: +3.5 % with s_rtab16). Set by the backend per vendor.
+[vk::constant_id(1)] const int SFIX_TAB16 = 0;
+#endif
 
 static const int THREADS = 256;    // 8 waves
 static const int NL_MAX = 1024;    // longest row whose nLambda values are computed ahead (s_nl)
@@ -398,8 +404,25 @@ int eval16<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR
     uint sum = 0;
     if (PB == 1)
     {
+#if defined(MVG_TAB_INDIRECT)
+        uint w0, w1, w2, w3;
+        if (NR == 16 && SFIX_TAB16 != 0)
+        {
+            // the sub-plane address from the group-shared copy of the 16-entry table (fix_kernel), then one 64-bit
+            // address with constant offsets for the four loads
+            uint *P0 = bit_cast<uint *>(s_rtab16[rb + sub]) + b;
+            uint *P1 = P0 + sw;
+            w0 = P0[0], w1 = P0[1], w2 = P1[0], w3 = P1[1];
+        }
+        else
+        {
+            const TabEntry<uint> R = tab_entry(rw32, rb + sub);
+            w0 = R.ld(b), w1 = R.ld(b + 1), w2 = R.ld(b + sw), w3 = R.ld(b + sw + 1);
+        }
+#else
         const TabEntry<uint> R = tab_entry(rw32, rb + sub);
         const uint w0 = R.ld(b), w1 = R.ld(b + 1), w2 = R.ld(b + sw), w3 = R.ld(b + sw + 1);
+#endif
         const uint sh = uint(8 * (off & 3));
         const int q = sbase + rg * 4 + cg;
         sum = sad_u8x4(funnel_r(w0, w1, sh), src16_ld<PB>(q));
@@ -2765,6 +2788,15 @@ void fix_kernel<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrc
         slice = s_last;
         GroupMemoryBarrierWithGroupSync();
     }
+#if defined(MVG_TAB_INDIRECT)
+    if (PB == 1 && NR == 16 && SFIX_TAB16 != 0)
+    {
+        // eval16 reads the sub-plane address from group-shared memory instead of with a dependent global load
+        if (tid < 16)
+            s_rtab16[tid] = rw32.p[tid];
+        GroupMemoryBarrierWithGroupSync();
+    }
+#endif
     fix_body<T, PB, WF, EV, B, NR, G, NS>(a, tid, slice, st, sw, 0, rw32, rw64, 0, pay, glob, 0);
     // the global vector of the next finer level by the group that finishes last: every group has read glob at its
     // start, and thread 0 wrote all of its group's vectors (fenced before the ticket)
