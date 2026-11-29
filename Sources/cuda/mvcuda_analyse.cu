@@ -97,9 +97,11 @@ namespace
     int *rowbad;       // device: per block row, number of blocks that took the wide "bad vector" search
     int bad_range;     // MAnalyse badrange (> 0 UMH, < 0 exhaustive rings, 0 none)
     int try_many;      // PseudoEPZSearch with tryMany (coarse levels of MAnalyse trymany=true, level 0 with trymanyall)
-    int exh_fast;      // k_search: exhaustive radius > 3 through AnaChecker::exhaustive_fast (MVCUDA_EXH_FAST=0: off)
+    int exh_fast;      // exhaustive radius > 3 in one parallel pass (MVCUDA_EXH_FAST=0: off): k_search<false> levels as
+                       // the Slang k_sgx_e*, k_search<true> (trymany, Refines one after the other) through
+                       // AnaChecker::exhaustive_fast
     int win_cap;       // k_search: samples of dynamic shared memory after the source buffers (reference window)
-    int tm_par;        // k_search trymany: the 7 Refines in parallel warps (WarpChecker; MVCUDA_TM_PAR=0: one after the other)
+    int tm_par;        // trymany: the 7 Refines one per wave (the Slang k_stm_e*); 0: k_search<true>, one after the other
     // MAnalyse on separated fields (level 0 only, else 0): the zero vector is (0, fshift), the global predictor is shifted
     // by it, and the zero candidate's chroma SAD is taken at (0, 0) (PlaneOfBlocks: zeroMVfieldShifted, ChromaSAD(0, 0))
     int fshift;
@@ -539,7 +541,6 @@ namespace
     int ring_dx[MAX_CAND], ring_dy[MAX_CAND];
     int nlambda;
     int prev_x, prev_y, prev_sad; // result of the previous block of the row (left predictor), passed without a global round trip
-    int tm[7][4];                 // trymany: result of each Refine (x, y, sad, cost), see k_search
   };
 
   // 4-byte asynchronous global -> shared copy (no registers, completes in the background). cp.async needs compute
@@ -2098,7 +2099,6 @@ namespace
   {
     extern __shared__ __align__(16) pix s_dyn[];
     __shared__ BlockShared b;
-    __shared__ TmIn s_tmin; // trymany: inputs of trymany_par (TM instance only)
     __shared__ LevelArgs s_args; // copy of the kernel argument for the mvc_refine path: taking the address of the by-value argument would make every field access a slow generic load
     // nLambda of every block of the current row (levels other than the smallest, see row_nl)
     __shared__ int s_nl[SEARCH_NL_MAX];
@@ -2399,38 +2399,6 @@ namespace
             min_cost = cost;
           }
         }
-        if (TM && a.tm_par && tid == 0)
-        {
-          // trymany_par's inputs (published by the barrier below)
-          WarpChecker &wk = s_tmin.wk;
-          wk.dx_min = dx_min;
-          wk.dx_max = dx_max;
-          wk.dy_min = dy_min;
-          wk.dy_max = dy_max;
-          wk.pred_x = pred.x;
-          wk.pred_y = pred.y;
-          wk.nlambda = nlambda;
-          wk.a = &s_args;
-          wk.s_y = s_y;
-          wk.s_u = s_u;
-          wk.s_v = s_v;
-          wk.x0 = x0[0];
-          wk.y0 = y0[0];
-          wk.x1 = x0[1];
-          wk.y1 = y0[1];
-          wk.pair = pair_chroma;
-          for (int i = 0; i < 7; i++)
-          {
-            s_tmin.sl7[i] = sl7[i];
-            s_tmin.sc7[i] = sc7[i];
-          }
-          s_tmin.glob = glob;
-          s_tmin.pred = pred;
-          s_tmin.pv[0] = p0;
-          s_tmin.pv[1] = p1;
-          s_tmin.pv[2] = p2;
-          s_tmin.pv[3] = p3;
-        }
         __syncthreads(); // everybody has read the phase A results before phase B overwrites them
         PH(2);
 
@@ -2465,25 +2433,6 @@ namespace
           ck.b = &b;
           if (!TM)
             ck.refine_any(a.search_type, a.radius, s_dyn + 2 * blk_el, a.win_cap);
-          else if (a.tm_par)
-          {
-            // PseudoEPZSearch with tryMany, the 7 Refines at the same time (trymany_par; inputs in s_tmin)
-            const TmOut o = trymany_par(s_tmin, s_args, lane, warp, nwarps, b.tm,
-              (int (*)[2])(((size_t)(s_dyn + 2 * blk_el) + 15) & ~(size_t)15));
-            ck.bx = o.bx;
-            ck.by = o.by;
-            ck.best_sad = o.sad;
-            ck.min_cost = o.cost;
-            const int ndep = o.info;
-            (void)ndep;
-#ifdef MVC_PHASE_PROF
-            if (tid == 0)
-            {
-              atomicAdd(&g_prof[bk][6], (unsigned long long)(ndep & 255));
-              atomicAdd(&g_prof[bk][7], (unsigned long long)(ndep >> 8));
-            }
-#endif
-          }
           else
           {
             // PseudoEPZSearch with tryMany: a Refine around zero, global, the predictor and each of predictors[0..3],
@@ -6102,13 +6051,13 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       {
         size_t shm = 2 * ((size_t)a.bs_x * a.bs_y + 2 * (size_t)a.cw * a.ch) * sizeof(pix); // double-buffered source block
         // exhaustive radius > 3: room for the reference window of AnaChecker::exhaustive_fast when it fits the device
+        // (k_search<true>; the k_search<false> levels run as k_sgx_e*, which have their own window)
         static const bool exh_allowed = [] { const char *e = getenv("MVCUDA_EXH_FAST"); return !(e && e[0] == '0'); }();
         a.exh_fast = (exh_allowed && a.search_type == mvc_refine::S_EXHAUSTIVE && a.radius > 3) ? 1 : 0;
         a.win_cap = 0;
-        // trymany Refines one per warp (WarpChecker), except the exhaustive radii > 3 (exhaustive_fast needs the whole CTA)
+        // trymany Refines one per wave (the Slang k_stm_e*), except the exhaustive radii > 3 (k_search<true>, the
+        // Refines one after the other with exhaustive_fast over the whole CTA)
         a.tm_par = (tm_par_allowed && a.try_many && !(a.search_type == mvc_refine::S_EXHAUSTIVE && a.radius > 3)) ? 1 : 0;
-        if (a.tm_par && a.search_type == mvc_refine::S_EXHAUSTIVE)
-          shm += 7 * TM_RING_MAX * 2 * sizeof(int) + 16; // trymany_par's SAD table (16: its alignment)
         if (a.exh_fast)
         {
           static const int smem_max = [] {
@@ -6177,9 +6126,10 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
           }
         }
         prev_fix = fix_level;
-        if (a.try_many && a.tm_par && mvc_slang_search::on_trymany() && a.ticket == a.bad_flag + 1)
+        if (a.try_many && a.tm_par && mvc_slang_search::trymany_available() && a.ticket == a.bad_flag + 1)
         {
-          // the Slang form of k_search<true> with the Refines one per wave (MVC_SLANG=trymany)
+          // trymany with the Refines one per wave: the Slang kernels (built without MVTOOLS_SLANG: k_search<true>, the
+          // Refines one after the other)
           const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
           mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), 2, st, fa, (const void *const *)a.src,
             (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
@@ -6238,9 +6188,10 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
             }
           }
 #endif
-          else if (a.exh_fast && mvc_slang_search::on_exh() && a.ticket == a.bad_flag + 1)
+          else if (a.exh_fast && mvc_slang_search::exh_available() && a.ticket == a.bad_flag + 1)
           {
-            // the Slang form of k_search<false> with the parallel exhaustive pass of radius > 3 (MVC_SLANG=exh)
+            // k_search<false> with the parallel exhaustive pass of radius > 3: the Slang kernels (built without
+            // MVTOOLS_SLANG: the hand k_search below)
             const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
             mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), 3, st, fa, (const void *const *)a.src,
               (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
