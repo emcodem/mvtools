@@ -291,6 +291,17 @@ namespace
     off = a - it->first;
     return it->second;
   }
+  // a device address, or a page-locked host address (cudaHostAlloc: a host-visible buffer the shaders can write, as a
+  // kernel writes mapped pinned memory on CUDA); host is set for the latter
+  Alloc *find_any(const void *p, VkDeviceSize &off, bool &host)
+  {
+    host = false;
+    if (Alloc *a = find_dev(p, off))
+      return a;
+    Alloc *a = find_host(p, off);
+    host = a != nullptr;
+    return a;
+  }
 
   void barrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkAccessFlags sa, VkPipelineStageFlags dst,
     VkAccessFlags da)
@@ -530,8 +541,10 @@ struct MvgVkStream
   bool submit()
   {
     Dev &d = D();
-    if (!cb)
-      return true;
+    // nothing recorded: no submission, unless waits are pending (cudaStreamWaitEvent): an event recorded or a host wait
+    // now must include them (the stream's next value then completes only after what it waits for, as on CUDA)
+    if (!cb && (waits.empty() || !rec()))
+      return waits.empty();
     // results are visible to the host once the timeline value is reached
     barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
       VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT);
@@ -1558,6 +1571,7 @@ namespace mvg
     int tab_i[8], ntab = 0, blk_i[8], nblk = 0;
     VkBuffer rdb[160], wrb[160]; // buffers the launch reads / writes (hazard tracking)
     int nrd = 0, nwr = 0;
+    bool host_wr = false; // the launch writes a page-locked host buffer: a barrier to host reads follows it
     for (int i = 0; i < K.nparam; i++)
     {
       const vk::KParam &kp = K.param[i];
@@ -1569,7 +1583,10 @@ namespace mvg
         const void *p;
         std::memcpy(&p, a.data(i), sizeof p);
         VkDeviceSize off = 0;
-        Alloc *al = p ? find_dev(p, off) : &d.dummy;
+        bool hb = false;
+        Alloc *al = p ? find_any(p, off, hb) : &d.dummy;
+        if (hb && kp.b)
+          host_wr = true;
         if (!al)
         {
           warn_once(std::string("p:") + k.name + a.name(i), std::string("kernel ") + k.name + ", argument " + a.name(i) +
@@ -1628,9 +1645,12 @@ namespace mvg
         for (int e = 0; e < a.tab_size(i) && e < 64; e++)
         {
           VkDeviceSize off = 0;
-          Alloc *al = find_dev(a.tab_entry(i, e), off);
+          bool hb = false;
+          Alloc *al = find_any(a.tab_entry(i, e), off, hb);
           if (!al)
             continue;
+          if (hb && kp.kind == vk::KParam::TABW)
+            host_wr = true;
           VkBuffer *set = kp.kind == vk::KParam::TABW ? wrb : rdb;
           int &cnt = kp.kind == vk::KParam::TABW ? nwr : nrd;
           if (cnt < 160 && std::find(set, set + cnt, al->buf) == set + cnt)
@@ -1656,7 +1676,14 @@ namespace mvg
           return fail(cudaErrorMemoryAllocation);
         for (int e = 0; e < N; e++)
         {
-          const uint64_t v = (uint64_t)(uintptr_t)a.tab_entry(i, e);
+          // device addresses as they are; a page-locked host address becomes its buffer's device address
+          const void *p = a.tab_entry(i, e);
+          uint64_t v = (uint64_t)(uintptr_t)p;
+          VkDeviceSize off = 0;
+          bool hb = false;
+          if (p && !find_dev(p, off))
+            if (Alloc *al = find_any(p, off, hb))
+              v = al->addr + off;
           std::memcpy(h + 8 * e, &v, 8);
         }
         std::memcpy(push + K.param[i].b, &addr, 8);
@@ -1713,6 +1740,9 @@ namespace mvg
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, prof().pool, ps);
       }
       vkCmdDispatch(cb, g.x, g.y, g.z);
+      if (host_wr)
+        barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+          VK_ACCESS_HOST_READ_BIT);
       if (prof().on)
       {
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, prof().pool, ps + 1);
