@@ -5527,14 +5527,16 @@ static mvc_slang_search::FixArgs slang_fix_args(const LevelArgs &a, const int *p
   return fa;
 }
 
-// the fixed-plan wavefront call (k_wave<GW, BSY, CHH, false>) as the Slang kernel of search_wave.slang (MVC_SLANG=search):
-// the levels as offsets into the payload buffer pay, the planes as tables (mvcuda_wave_slang.h)
-static void slang_wave(const WaveCall &wc, int gw, const int *pay, cudaStream_t st)
+// the wavefront call as the Slang kernels of search_wave.slang (MVC_SLANG=search): k_wave (fixed plans) or, with gen,
+// k_wavg (general plans, trymany, temporal predictor clips); the levels as offsets into the payload buffer pay, the planes
+// as tables (mvcuda_wave_slang.h)
+static void slang_wave(const WaveCall &wc, int gw, bool gen, const int *pay, cudaStream_t st)
 {
   using namespace mvc_slang_wave;
   static_assert(W_LEVELS == MVCUDA_MAX_LEVELS && MVCUDA_MAX_SUB == 16, "level / plane tables");
+  static_assert(W_SRCG == W_PR_BASE + W_LEVELS * 6, "clip plane table");
   WaveCallArg c = {};
-  const void *src[W_SRC] = {};
+  const void *src[W_SRCG] = {};
   const void *refs[W_REFS] = {};
   c.nl = wc.nl;
   c.use_global = wc.use_global;
@@ -5574,6 +5576,19 @@ static void slang_wave(const WaveCall &wc, int gw, const int *pay, cudaStream_t 
       w.c_blk_x = wc.lv[l + 1].n_blk_x;
       w.c_blk_y = wc.lv[l + 1].n_blk_y;
     }
+    if (gen)
+    {
+      // the general kernels: trymany and the temporal predictor clips of this level
+      if (a.try_many)
+        c.tm_mask |= 1 << l;
+      for (int k = 0; k < 2; k++)
+        if (wc.pr[l][k][0])
+        {
+          c.pr_mask |= 1 << (2 * l + k);
+          for (int p = 0; p < 3; p++)
+            src[W_PR_BASE + (2 * l + k) * 3 + p] = wc.pr[l][k][p];
+        }
+    }
     w.rbase = l == 0 ? 0 : 45 + 3 * l;
     w.rpl = l == 0 ? 16 : 1;
     w.sbase = 3 * l;
@@ -5587,6 +5602,8 @@ static void slang_wave(const WaveCall &wc, int gw, const int *pay, cudaStream_t 
         refs[45 + 3 * l + p] = a.ref[p][0];
     }
   }
+  c.pr_adj0 = wc.pr_adj[0];
+  c.pr_adj1 = wc.pr_adj[1];
   // the instance launch_wave picks
   const LevelArgs &a = wc.lv[0];
   int bsy = 0, chh = 0;
@@ -5595,7 +5612,7 @@ static void slang_wave(const WaveCall &wc, int gw, const int *pay, cudaStream_t 
     bsy = gw;
     chh = a.ch;
   }
-  wave((int)sizeof(pix), gw, bsy, chh, st, c, src, refs, const_cast<int *>(pay), wc.freq, wc.host_out ? wc.host_out : const_cast<int *>(pay));
+  wave((int)sizeof(pix), gw, bsy, chh, gen, st, c, src, refs, const_cast<int *>(pay), wc.freq, wc.host_out ? wc.host_out : const_cast<int *>(pay));
 }
 
 static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, const std::shared_ptr<mvc::DevFrame> &fs,
@@ -6136,7 +6153,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         }
         else if (a.try_many)
 #if defined(MVG_VULKAN)
-          return -2; // trymany without the per-wave Refines has no Slang form: the CPU search does the frame
+          return -2; // no Slang form for this call: the CPU search does the frame
 #elif MVC_ANALYSE_SPLIT
           MVC_AN_PARTS::search_tm_launch(&a, a.n_slices, shm, st);
 #else
@@ -6245,7 +6262,9 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         wc.tim = d_tim;
       }
 #endif
-      if (wave_by_pointer())
+      // the Slang kernels take their call as kernel parameters below 4 KB on every device (MVC_SLANG=search)
+      const bool slang_wv = mvc_slang_wave::on_wave();
+      if (!slang_wv && wave_by_pointer())
       {
         // code for devices below 7.0: the call does not fit the kernel parameters, it goes to device memory (copied from
         // pinned memory when there is some, else from wc, which a pageable copy reads before returning)
@@ -6257,12 +6276,11 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
           *h_wc = wc;
         AN_CHECK(cudaMemcpyAsync(d_wc, h_wc ? h_wc : &wc, sizeof(WaveCall), cudaMemcpyHostToDevice, st));
       }
-      if (!wave_gen && !d_wc && mvc_slang_wave::on_wave())
-        slang_wave(wc, wave_gw, d_pay, st); // the Slang form of the fixed-plan k_wave (MVC_SLANG=search)
+      if (slang_wv)
+        slang_wave(wc, wave_gw, wave_gen, d_pay, st); // the Slang form of k_wave (fixed plans) / k_wavg (general)
 #ifdef MVG_VULKAN
       else
-        return -2; // the general wavefront kernel (trymany, predictor clips, general plans) has no Slang form: the CPU
-                   // search does the frame
+        return -2; // MVC_SLANG without "search": no wavefront kernel on this backend, the CPU search does the frame
 #else
       else
       switch (wave_gw)

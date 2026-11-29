@@ -135,6 +135,17 @@ __device__ __forceinline__ void mvc_poll_pause()
 #define k_wave32_32_32_u8(...) __maxnreg__(96) k_wave32_32_32_u8(__VA_ARGS__)
 #define k_wave32_32_32_u16(...) __maxnreg__(96) k_wave32_32_32_u16(__VA_ARGS__)
 
+// the general wavefront kernels k_wavg (search_wave.slang): no register cap (one group per SM in practice: the grid
+// is the rows of the finest level), 128 threads
+#define k_wavg4_u8(...) __launch_bounds__(128, 1) k_wavg4_u8(__VA_ARGS__)
+#define k_wavg4_u16(...) __launch_bounds__(128, 1) k_wavg4_u16(__VA_ARGS__)
+#define k_wavg8_u8(...) __launch_bounds__(128, 1) k_wavg8_u8(__VA_ARGS__)
+#define k_wavg8_u16(...) __launch_bounds__(128, 1) k_wavg8_u16(__VA_ARGS__)
+#define k_wavg16_u8(...) __launch_bounds__(128, 1) k_wavg16_u8(__VA_ARGS__)
+#define k_wavg16_u16(...) __launch_bounds__(128, 1) k_wavg16_u16(__VA_ARGS__)
+#define k_wavg32_u8(...) __launch_bounds__(128, 1) k_wavg32_u8(__VA_ARGS__)
+#define k_wavg32_u16(...) __launch_bounds__(128, 1) k_wavg32_u16(__VA_ARGS__)
+
 // (w1 * s1 + w2 * s2 + w3 * s3 + w4 * s4 + add) / div >> sh in 64-bit integers (search_wave.slang ip_sum)
 __device__ __forceinline__ int mvc_ip_sum(int w1, int w2, int w3, int w4, int s1, int s2, int s3, int s4, int add, int div,
   int sh)
