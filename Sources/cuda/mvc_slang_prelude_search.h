@@ -144,3 +144,23 @@ __device__ __forceinline__ int mvc_ip_sum(int w1, int w2, int w3, int w4, int s1
     t /= div;
   return (int)(t >> sh);
 }
+
+// launch bounds of the exhaustive-radius > 3 kernels: as the hand-written k_search, __launch_bounds__(256, 1)
+#define k_sgx_e0_u8(...) __launch_bounds__(256, 1) k_sgx_e0_u8(__VA_ARGS__)
+#define k_sgx_e0_u16(...) __launch_bounds__(256, 1) k_sgx_e0_u16(__VA_ARGS__)
+#define k_sgx_e0l_u8(...) __launch_bounds__(256, 1) k_sgx_e0l_u8(__VA_ARGS__)
+#define k_sgx_e0l_u16(...) __launch_bounds__(256, 1) k_sgx_e0l_u16(__VA_ARGS__)
+#define k_sgx_e1_u8(...) __launch_bounds__(256, 1) k_sgx_e1_u8(__VA_ARGS__)
+#define k_sgx_e1_u16(...) __launch_bounds__(256, 1) k_sgx_e1_u16(__VA_ARGS__)
+#define k_sgx_e2_u8(...) __launch_bounds__(256, 1) k_sgx_e2_u8(__VA_ARGS__)
+#define k_sgx_e2_u16(...) __launch_bounds__(256, 1) k_sgx_e2_u16(__VA_ARGS__)
+#define k_sgx_e3_u8(...) __launch_bounds__(256, 1) k_sgx_e3_u8(__VA_ARGS__)
+#define k_sgx_e3_u16(...) __launch_bounds__(256, 1) k_sgx_e3_u16(__VA_ARGS__)
+#define k_sgx_e4_u8(...) __launch_bounds__(256, 1) k_sgx_e4_u8(__VA_ARGS__)
+#define k_sgx_e4_u16(...) __launch_bounds__(256, 1) k_sgx_e4_u16(__VA_ARGS__)
+#define k_sgx_e5_u8(...) __launch_bounds__(256, 1) k_sgx_e5_u8(__VA_ARGS__)
+#define k_sgx_e5_u16(...) __launch_bounds__(256, 1) k_sgx_e5_u16(__VA_ARGS__)
+#define k_sgx_e7_u8(...) __launch_bounds__(256, 1) k_sgx_e7_u8(__VA_ARGS__)
+#define k_sgx_e7_u16(...) __launch_bounds__(256, 1) k_sgx_e7_u16(__VA_ARGS__)
+#define k_sgx_e8_u8(...) __launch_bounds__(256, 1) k_sgx_e8_u8(__VA_ARGS__)
+#define k_sgx_e8_u16(...) __launch_bounds__(256, 1) k_sgx_e8_u16(__VA_ARGS__)
