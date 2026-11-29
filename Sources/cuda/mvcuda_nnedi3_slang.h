@@ -1,6 +1,5 @@
-// Launchers of the NNEDI3 kernels written in Slang (Sources/slang/nnedi3.slang, compiled to CUDA at build time,
-// MVTOOLS_SLANG=ON). mvcuda_nnedi3.cu calls them instead of its own kernels when the environment variable MVC_SLANG
-// names "nnedi3" (mvg.h).
+// Launchers of the NNEDI3 kernels written in Slang (Sources/slang/nnedi3.slang, compiled to CUDA at build time), called
+// by mvcuda_nnedi3.cu.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -27,10 +26,8 @@ namespace mvc_slang_nn
     int width[3], height[3], interp[3], vmin[3], vmax[3];
   };
 
-  // true when MVC_SLANG names "nnedi3" (false without MVTOOLS_SLANG)
-  bool on();
-  // k_nn_pre (grid of the hand launch), then the predictor (tensor core kernel when n.mma); counts[cidx] is this call's
-  // queue counter, counts[cnext] the next call's
+  // k_nn_pre (grid: 128 output columns per CTA, one row, one plane), then the predictor (tensor core kernel when
+  // n.mma); counts[cidx] is this call's queue counter, counts[cnext] the next call's
   void run(const Net &n, const Planes &pl, int planes, int bps, int off, dim3 grid, unsigned *queue, unsigned *counts,
     int cidx, int cnext, cudaStream_t st);
 }
