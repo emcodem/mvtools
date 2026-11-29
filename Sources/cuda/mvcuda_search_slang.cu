@@ -22,13 +22,14 @@ namespace mvc_slang_search
     return on;
   }
 
-  // the Slang tables RefTab32 / RefTab64 / SrcTab (BufTab<T, N>): the same device pointers in each element view
+  // the Slang tables RefTab32 / RefTab64 / SrcTab (BufTab<T, N>): the same device pointers in each element view; unused
+  // (null) entries take entry 0, a valid buffer on every backend
   template <class P, int N> static mvg::BufTab<P, N> table(const void *const *p, int count)
   {
     mvg::BufTab<P, N> t = {};
     t.n = count;
     for (int i = 0; i < N; i++)
-      t.p[i] = (const P *)p[i < count ? i : 0];
+      t.p[i] = (const P *)p[i < count && p[i] ? i : 0];
     return t;
   }
 
@@ -36,13 +37,15 @@ namespace mvc_slang_search
     int *glob, int *freq)
   {
     static_assert(sizeof(FixArgs) == 49 * sizeof(int), "FixArgs must match the Slang struct");
+    // the source luma as one-entry tables (samples and words): the kernels read every plane through a table
+    const void *const s0[1] = { src0 };
     mvg::Args a;
     a.val("a", fa);
     if (bytes == 1)
-      a.ro("src0", (const uint8_t *)src0);
+      a.tab("src0", table<uint8_t, 1>(s0, 1));
     else
-      a.ro("src0", (const uint16_t *)src0);
-    a.ro("src0w", (const unsigned *)src0).tab("rw32", table<unsigned, 16>(refs, 16))
+      a.tab("src0", table<uint16_t, 1>(s0, 1));
+    a.tab("src0w", table<unsigned, 1>(s0, 1)).tab("rw32", table<unsigned, 16>(refs, 16))
       .tab("rw64", table<uint2, 16>(refs, 16)).rw("pay", pay).rw("glob", glob).rw("freq", freq);
     const mvg::Kernel k = wf ? (bytes == 1 ? MVG_KERNEL(k_sfix16w_u8) : MVG_KERNEL(k_sfix16w_u16))
                              : (bytes == 1 ? MVG_KERNEL(k_sfix16_u8) : MVG_KERNEL(k_sfix16_u16));
@@ -59,9 +62,10 @@ namespace mvc_slang_search
   void search_fix_any(int bytes, int ev, int gen, cudaStream_t st, const FixArgs &fa, const void *const src[3],
     const void *const refs[48], int *pay, int *glob, int *freq)
   {
+    // the source planes Y, U, V as one table of word views (luma only: U, V repeat Y, never read)
+    const void *const s3[3] = { src[0], src[1] ? src[1] : src[0], src[2] ? src[2] : src[0] };
     mvg::Args a;
-    a.val("a", fa).ro("src0w", (const unsigned *)src[0]).ro("src1w", (const unsigned *)src[1])
-      .ro("src2w", (const unsigned *)src[2]).tab("rw32", table<unsigned, 48>(refs, 48))
+    a.val("a", fa).tab("srcw", table<unsigned, 3>(s3, 3)).tab("rw32", table<unsigned, 48>(refs, 48))
       .tab("rw64", table<uint2, 48>(refs, 48)).rw("pay", pay).rw("glob", glob).rw("freq", freq);
     mvg::Kernel k = MVG_KERNEL(k_sfix_e0_u8);
     // the packed 32x32 geometries with chroma of instance 0 have kernels of their own (7: 16x32 chroma, 8: 16x16)
