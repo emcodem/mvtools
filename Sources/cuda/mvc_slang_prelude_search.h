@@ -110,3 +110,37 @@ __device__ __forceinline__ void mvc_poll_pause()
 #define k_stm_e7_u16(...) __launch_bounds__(256, 1) k_stm_e7_u16(__VA_ARGS__)
 #define k_stm_e8_u8(...) __launch_bounds__(256, 1) k_stm_e8_u8(__VA_ARGS__)
 #define k_stm_e8_u16(...) __launch_bounds__(256, 1) k_stm_e8_u16(__VA_ARGS__)
+
+// Register cap of the wavefront kernels of search_wave.slang (as the hand-written fixed-plan wavefront kernel: 96
+// registers measured 17-19 % faster than the compiler's choice in QTGMC, more groups resident with several analyses
+// in flight); function-like macros, so only the kernel definitions expand (see above).
+#define k_wave4_0_0_u8(...) __maxnreg__(96) k_wave4_0_0_u8(__VA_ARGS__)
+#define k_wave4_0_0_u16(...) __maxnreg__(96) k_wave4_0_0_u16(__VA_ARGS__)
+#define k_wave8_0_0_u8(...) __maxnreg__(96) k_wave8_0_0_u8(__VA_ARGS__)
+#define k_wave8_0_0_u16(...) __maxnreg__(96) k_wave8_0_0_u16(__VA_ARGS__)
+#define k_wave16_0_0_u8(...) __maxnreg__(96) k_wave16_0_0_u8(__VA_ARGS__)
+#define k_wave16_0_0_u16(...) __maxnreg__(96) k_wave16_0_0_u16(__VA_ARGS__)
+#define k_wave16_16_0_u8(...) __maxnreg__(96) k_wave16_16_0_u8(__VA_ARGS__)
+#define k_wave16_16_0_u16(...) __maxnreg__(96) k_wave16_16_0_u16(__VA_ARGS__)
+#define k_wave16_16_8_u8(...) __maxnreg__(96) k_wave16_16_8_u8(__VA_ARGS__)
+#define k_wave16_16_8_u16(...) __maxnreg__(96) k_wave16_16_8_u16(__VA_ARGS__)
+#define k_wave16_16_16_u8(...) __maxnreg__(96) k_wave16_16_16_u8(__VA_ARGS__)
+#define k_wave16_16_16_u16(...) __maxnreg__(96) k_wave16_16_16_u16(__VA_ARGS__)
+#define k_wave32_0_0_u8(...) __maxnreg__(96) k_wave32_0_0_u8(__VA_ARGS__)
+#define k_wave32_0_0_u16(...) __maxnreg__(96) k_wave32_0_0_u16(__VA_ARGS__)
+#define k_wave32_32_0_u8(...) __maxnreg__(96) k_wave32_32_0_u8(__VA_ARGS__)
+#define k_wave32_32_0_u16(...) __maxnreg__(96) k_wave32_32_0_u16(__VA_ARGS__)
+#define k_wave32_32_16_u8(...) __maxnreg__(96) k_wave32_32_16_u8(__VA_ARGS__)
+#define k_wave32_32_16_u16(...) __maxnreg__(96) k_wave32_32_16_u16(__VA_ARGS__)
+#define k_wave32_32_32_u8(...) __maxnreg__(96) k_wave32_32_32_u8(__VA_ARGS__)
+#define k_wave32_32_32_u16(...) __maxnreg__(96) k_wave32_32_32_u16(__VA_ARGS__)
+
+// (w1 * s1 + w2 * s2 + w3 * s3 + w4 * s4 + add) / div >> sh in 64-bit integers (search_wave.slang ip_sum)
+__device__ __forceinline__ int mvc_ip_sum(int w1, int w2, int w3, int w4, int s1, int s2, int s3, int s4, int add, int div,
+  int sh)
+{
+  long long t = (long long)w1 * s1 + (long long)w2 * s2 + (long long)w3 * s3 + (long long)w4 * s4 + add;
+  if (div != 1)
+    t /= div;
+  return (int)(t >> sh);
+}
