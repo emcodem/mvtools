@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 #define SPLAT_SL_EXACT 1
 #define SPLK(n) MVG_KERNEL(n##_x)

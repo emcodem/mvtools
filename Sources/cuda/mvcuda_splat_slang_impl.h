@@ -68,6 +68,22 @@ void field_reduce2(dim3 g, dim3 b, cudaStream_t st, const float *F, int w, int h
   mvg::dispatch(SPLK(k_field_reduce2), g, b, st, a);
 }
 
+#if SPLAT_SL_EXACT
+// the vector assignment (k_assign_x; the fast variant uses k_assign of splat_hot.slang). bias32: 32 costs (the Slang
+// struct Bias); rb null: forward side only
+void assign(dim3 g, dim3 b, cudaStream_t st, const float *rf, const float *ef, const float *rb, const float *eb, int n,
+  int w, int h, const float *bias32, float lam, float thresh, float ratio, float lenc, float *fwd, float *bwd)
+{
+  struct BiasArg { float b[32]; } bias;
+  std::memcpy(bias.b, bias32, sizeof bias.b);
+  mvg::Args a;
+  a.ro("rf", rf).ro("ef", ef).ro("rb", rb ? rb : rf).ro("eb", eb).val("has_b", rb ? 1 : 0).val("n", n).val("w", w)
+    .val("h", h).val("bias", bias).val("lam", lam).val("thresh", thresh).val("ratio", ratio).val("lenc", lenc)
+    .rw("fwd", fwd).rw("bwd", bwd);
+  mvg::dispatch(SPLK(k_assign), g, b, st, a);
+}
+#endif
+
 void inplace(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, mvc_slang::Field fp,
   mvc_slang::Field fn, float *acc)
 {
@@ -87,6 +103,69 @@ void splat_s(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, in
   mvg::dispatch(SPLK(k_splat_s), g, b, st, a);
 }
 #else
+// the counting sort of k_keys' output (k_sc_* in mvc_splat_kernels.slang): the order of cub's stable radix sort of
+// (key, idx) for idx[i] = i. tmp: sort_cells_words(n, none + 1) words
+static const size_t SC_BLOCK_N = 1024;
+static size_t sc_levels(size_t n) // words of the scan totals of all levels of an n-element scan
+{
+  size_t w = 0;
+  while (n > 1)
+  {
+    n = (n + SC_BLOCK_N - 1) / SC_BLOCK_N;
+    w += n;
+  }
+  return w + 1;
+}
+size_t sort_cells_words(size_t n, size_t ncells)
+{
+  return 2 * (ncells + 1) + n + sc_levels(ncells + 1 > n ? ncells + 1 : n);
+}
+// exclusive scan of sc[off .. off + n) in place; level totals from sc[soff] on (sc_levels(n) words)
+static void sc_scan(cudaStream_t st, unsigned *sc, int off, int n, int soff)
+{
+  const int nb = (int)((n + SC_BLOCK_N - 1) / SC_BLOCK_N);
+  {
+    mvg::Args x;
+    x.rw("sc", sc).val("off", off).val("n", n).val("soff", soff);
+    mvg::dispatch(SPLK(k_sc_scan), dim3((unsigned)nb), dim3(256), st, x);
+  }
+  if (nb > 1)
+  {
+    sc_scan(st, sc, soff, nb, soff + nb);
+    mvg::Args x;
+    x.rw("sc", sc).val("off", off).val("n", n).val("soff", soff);
+    mvg::dispatch(SPLK(k_sc_add), dim3((unsigned)((n + 255) / 256)), dim3(256), st, x);
+  }
+}
+void sort_cells(cudaStream_t st, const unsigned *key, int n, unsigned none, unsigned *tmp, unsigned *key_out,
+  unsigned *idx_out)
+{
+  // tmp: counts / starts [nc + 1], slots used [nc + 1], flags of the pixels without a cell [n], scan totals
+  const int nc = (int)none + 1;
+  const int cnt = 0, used = nc + 1, nf = 2 * (nc + 1), sums = nf + n;
+  cudaMemsetAsync(tmp, 0, sizeof(unsigned) * 2 * (nc + 1), st);
+  const dim3 gn((unsigned)((n + 255) / 256));
+  {
+    mvg::Args x;
+    x.ro("key", key).val("n", n).val("none", none).rw("sc", tmp).val("cnt", cnt).val("nf", nf);
+    mvg::dispatch(SPLK(k_sc_count), gn, dim3(256), st, x);
+  }
+  // cell starts (the none group last: its count stays 0, its start is the number of placed pixels), flag ranks
+  sc_scan(st, tmp, cnt, nc + 1, sums);
+  sc_scan(st, tmp, nf, n, sums);
+  {
+    mvg::Args x;
+    x.ro("key", key).val("n", n).val("none", none).rw("sc", tmp).val("start", cnt).val("nfs", nf).val("used", used)
+      .rw("key_out", key_out).rw("idx_out", idx_out);
+    mvg::dispatch(SPLK(k_sc_place), gn, dim3(256), st, x);
+  }
+  {
+    mvg::Args x;
+    x.val("none", none).ro("sc", tmp).val("start", cnt).rw("idx_out", idx_out);
+    mvg::dispatch(SPLK(k_sc_order), dim3((unsigned)((none + 255) / 256)), dim3(256), st, x);
+  }
+}
+
 void keys(dim3 g, dim3 b, cudaStream_t st, const float *pic, int w, int h, mvc_slang::Field f, int corner,
   unsigned none, unsigned *key, unsigned *idx)
 {

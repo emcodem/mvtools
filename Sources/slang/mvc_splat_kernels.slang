@@ -565,6 +565,128 @@ void ordered_group<let SM : int>(int j, uint k, StructuredBuffer<float> pic, int
     acc[ki] = s0; acc[an + ki] = s1; acc[2 * an + ki] = s2; acc[3 * an + ki] = s3;
 }
 
+// ---- the stable sort of k_keys' output by cell on the GPU (the Vulkan exact path; cub's radix sort on CUDA): a
+// counting sort. key_out / idx_out get the source pixels grouped by cell in increasing key order and, within a cell,
+// in raster order (idx = the source pixel, as k_keys writes it): the order of a stable sort of (key, raster index).
+//   1. k_sc_count: per-cell counts (atomic) and the flags of the pixels without a cell (key none)
+//   2. exclusive scans of the counts (cell starts) and of the flags (k_sc_scan / k_sc_add, multi-level)
+//   3. k_sc_place: pixels without a cell at start[none] + their flag rank (raster order); the others at start[key] +
+//      an atomic slot (any order within the cell)
+//   4. k_sc_order: every cell's group (a few pixels) sorted by raster index (insertion sort)
+static const int SC_NT = 256, SC_PER = 4, SC_BLOCK = SC_NT * SC_PER;
+groupshared uint sc_tot[SC_NT];
+
+// All counters, flags and scan totals live in one scratch buffer sc (element offsets: buffers bind at 16-byte aligned
+// offsets only on Vulkan)
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void KN(k_sc_count)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<uint> key, uniform int n, uniform uint none,
+    uniform RWStructuredBuffer<uint> sc, uniform int cnt, uniform int nf)
+{
+    const int i = int(t.x);
+    if (i >= n)
+        return;
+    const uint k = key[i];
+    uint o;
+    if (k != none)
+        InterlockedAdd(sc[cnt + int(k)], 1u, o);
+    sc[nf + i] = k == none ? 1u : 0u;
+}
+
+// exclusive scan of sc[off .. off + n) in place, SC_BLOCK elements per group; the group's total into sc[soff + group]
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void KN(k_sc_scan)(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<uint> sc,
+    uniform int off, uniform int n, uniform int soff)
+{
+    const int lt = int(tid.x), b0 = int(gid.x) * SC_BLOCK + lt * SC_PER;
+    uint v[SC_PER];
+    uint run = 0u;
+    [ForceUnroll]
+    for (int u = 0; u < SC_PER; u++)
+    {
+        v[u] = b0 + u < n ? sc[off + b0 + u] : 0u;
+        run += v[u];
+    }
+    sc_tot[lt] = run;
+    GroupMemoryBarrierWithGroupSync();
+    // Hillis-Steele inclusive scan of the 256 thread totals
+    for (int d = 1; d < SC_NT; d <<= 1)
+    {
+        const uint add = lt >= d ? sc_tot[lt - d] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        sc_tot[lt] += add;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint pre = lt > 0 ? sc_tot[lt - 1] : 0u;
+    [ForceUnroll]
+    for (int u = 0; u < SC_PER; u++)
+    {
+        if (b0 + u < n)
+            sc[off + b0 + u] = pre;
+        pre += v[u];
+    }
+    if (lt == SC_NT - 1)
+        sc[soff + int(gid.x)] = sc_tot[lt];
+}
+
+// adds the scanned group totals: sc[off + j] += sc[soff + j / SC_BLOCK]
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void KN(k_sc_add)(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<uint> sc, uniform int off, uniform int n,
+    uniform int soff)
+{
+    const int j = int(t.x);
+    if (j < n)
+        sc[off + j] += sc[soff + j / SC_BLOCK];
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void KN(k_sc_place)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<uint> key, uniform int n, uniform uint none,
+    uniform RWStructuredBuffer<uint> sc, uniform int start, uniform int nfs, uniform int used,
+    uniform RWStructuredBuffer<uint> key_out, uniform RWStructuredBuffer<uint> idx_out)
+{
+    const int i = int(t.x);
+    if (i >= n)
+        return;
+    const uint k = key[i];
+    uint pos;
+    if (k == none)
+        pos = sc[start + int(none)] + sc[nfs + i];
+    else
+    {
+        uint r;
+        InterlockedAdd(sc[used + int(k)], 1u, r);
+        pos = sc[start + int(k)] + r;
+    }
+    key_out[pos] = k;
+    idx_out[pos] = uint(i);
+}
+
+// cell k's group [start[k], start[k + 1]) sorted by source pixel (cells 0 .. none - 1)
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void KN(k_sc_order)(uint3 t : SV_DispatchThreadID, uniform uint none, uniform StructuredBuffer<uint> sc,
+    uniform int start, uniform RWStructuredBuffer<uint> idx_out)
+{
+    const uint k = t.x;
+    if (k >= none)
+        return;
+    const int b = int(sc[start + int(k)]), e = int(sc[start + int(k) + 1]);
+    for (int q = b + 1; q < e; q++)
+    {
+        const uint v = idx_out[q];
+        int r = q - 1;
+        while (r >= b && idx_out[r] > v)
+        {
+            idx_out[r + 1] = idx_out[r];
+            r--;
+        }
+        idx_out[r + 1] = v;
+    }
+}
+
 // one thread per sorted position; the first of each cell's group adds the whole group in order
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -1817,3 +1939,19 @@ void KN(k_s11c_u16)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, unifor
     CodesOut16 o = { codes };
     s11_body<true>(t, gz, inp, f, o);
 }
+
+#if SPLAT_EXACT
+// ---- the vector assignment, exact variant (the fast one is k_assign in splat_hot.slang) -----------------------------
+#include "mvc_splat_assign.slang"
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_assign)(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform StructuredBuffer<float> rf, uniform StructuredBuffer<float> ef, uniform StructuredBuffer<float> rb,
+    uniform StructuredBuffer<float> eb, uniform int has_b, uniform int n, uniform int w, uniform int h,
+    uniform Bias bias, uniform float lam, uniform float thresh, uniform float ratio, uniform float lenc,
+    uniform RWStructuredBuffer<float> fwd, uniform RWStructuredBuffer<float> bwd)
+{
+    assign_body(gtid, gid, rf, ef, rb, eb, has_b, n, w, h, bias, lam, thresh, ratio, lenc, fwd, bwd);
+}
+#endif
