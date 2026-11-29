@@ -1,8 +1,9 @@
 // SplatFps phase correlation in Slang (entry names k_pc_*, k_wp*): block phase correlation of the ME pictures (windowed
 // blocks, mixed-radix float FFT passes, normalised cross power, inverse transform, highest peaks, per-pixel candidate
-// fields) and the whole-picture correlation. Same operations in the same order and the same launch shapes as the CUDA
-// kernels of Sources/cuda/mvcuda_splat_mo.cuh (exact variant): bit-identical with the exact CPU path on CUDA, where
-// the launcher's translation unit is compiled without a * b + c contraction. Both SplatFps variants use these kernels.
+// fields) and the whole-picture correlation, launched by Sources/cuda/mvcuda_splat_mo.cuh (exact variant) through
+// mvcuda_splatpc_slang.cu: the same operations in the same order as splatfps/core/splat_pcorr.cpp, bit-identical with
+// the exact CPU path on CUDA, where the launcher's translation unit is compiled without a * b + c contraction. Both
+// SplatFps variants use these kernels.
 //
 // FFT: radix-8 / 4 / 2 passes (pocketfft's pass structure), one line per group of L lines in group-shared memory,
 // ping-pong between two halves, the work items of a pass spread over the threads.
@@ -281,13 +282,16 @@ void k_pc_fft_i(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWS
 
 // ---- block spectra -------------------------------------------------------------------------------------------------
 // windowed mean of block gid.x: one thread per row sums its row, thread 0 the rows (the CPU's order); NT = min(S, 128)
-// threads (entry points k_pc_mean_32 / _64 / _128), S <= PC_MEAN_MAX
-static const int PC_MEAN_MAX = 128;
+// threads (entry points k_pc_mean_16 / _32 / _64 / _128), S = NT below 128, S <= PC_MEAN_MAX for 128 (block stages up
+// to 128 << 2: CAP row sums in group-shared memory)
+static const int PC_MEAN_MAX = 512;
+groupshared float pc_rs16[16];
 groupshared float pc_rs32[32];
 groupshared float pc_rs64[64];
-groupshared float pc_rs128[128];
-void mean_body<let NT : int>(uint3 gt, uint3 gid, StructuredBuffer<float> pic, int pw, int S, int fx, int fy, int nx,
-    StructuredBuffer<float> win, float sw, RWStructuredBuffer<float> mean, __ref groupshared float pc_rs[NT])
+groupshared float pc_rs128[PC_MEAN_MAX];
+void mean_body<let NT : int, let CAP : int>(uint3 gt, uint3 gid, StructuredBuffer<float> pic, int pw, int S, int fx,
+    int fy, int nx, StructuredBuffer<float> win, float sw, RWStructuredBuffer<float> mean,
+    __ref groupshared float pc_rs[CAP])
 {
     const int b = int(gid.x), x0 = fx + (b % nx) * (S / 2), y0 = fy + (b / nx) * (S / 2);
     const int tid = int(gt.x);
@@ -320,18 +324,19 @@ void mean_body<let NT : int>(uint3 gt, uint3 gid, StructuredBuffer<float> pic, i
     }
 }
 
-#define PC_MEAN(NT)                                                                                                    \
+#define PC_MEAN(NT, CAP)                                                                                               \
 [shader("compute")]                                                                                                   \
 [numthreads(NT, 1, 1)]                                                                                                \
 void k_pc_mean_##NT(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> pic,         \
     uniform int pw, uniform int S, uniform int fx, uniform int fy, uniform int nx, uniform StructuredBuffer<float> win,\
     uniform float sw, uniform RWStructuredBuffer<float> mean)                                                         \
 {                                                                                                                     \
-    mean_body<NT>(gt, gid, pic, pw, S, fx, fy, nx, win, sw, mean, pc_rs##NT);                                                    \
+    mean_body<NT, CAP>(gt, gid, pic, pw, S, fx, fy, nx, win, sw, mean, pc_rs##NT);                                   \
 }
-PC_MEAN(32)
-PC_MEAN(64)
-PC_MEAN(128)
+PC_MEAN(16, 16)
+PC_MEAN(32, 32)
+PC_MEAN(64, 64)
+PC_MEAN(128, PC_MEAN_MAX)
 
 // tile z: block 2 t windowed (mean removed) in the real part, block 2 t + 1 (if any) in the imaginary part
 [shader("compute")]

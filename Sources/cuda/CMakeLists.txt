@@ -17,7 +17,7 @@ set(MVCUDA_SOURCES
   mvcuda_flow_8.cu mvcuda_flow_16.cu mvcuda_nvof_vec_8.cu mvcuda_nvof_vec_16.cu mvcuda_nvenc_vec_8.cu mvcuda_nvenc_vec_16.cu
   mvcuda_splat.cu mvcuda_splat_exact.cu mvcuda_splat_fast.cu mvg_cuda.cu)
 
-# launchers of Slang kernels: mvcuda_<module>_slang.cu (compiled in both builds; without MVTOOLS_SLANG they are stubs)
+# launchers of Slang kernels: mvcuda_<module>_slang.cu
 file(GLOB MVCUDA_SLANG_LAUNCHERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mvcuda_*_slang.cu")
 
 add_library(mvtools_cuda SHARED ${MVCUDA_SOURCES} ${MVCUDA_SLANG_LAUNCHERS})

@@ -1,9 +1,8 @@
 // Host launchers of the SplatFps fast-variant kernels written in Slang (Sources/slang/splat_fast.slang; see
-// mvcuda_splat_slang.h), written against the mvg launch layer; MVC_SLANG=splat_rest switches them on. Also the shared
-// device copies of small constant tables of all Slang modules (mvcuda_slang_table.h).
+// mvcuda_splat_slang.h), written against the mvg launch layer. Also the shared device copies of small constant tables
+// of all Slang modules (mvcuda_slang_table.h).
 #include "mvcuda_splat_slang.h"
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "splat_fast_slang.cu"
 
@@ -41,11 +40,5 @@ namespace mvc_slang
 #define SPLK(n) MVG_KERNEL(n##_f)
 namespace mvc_slang_f
 {
-  bool on()
-  {
-    static const bool v = mvg::slang_on("splat_rest");
-    return v;
-  }
 #include "mvcuda_splat_slang_impl.h"
 }
-#endif
