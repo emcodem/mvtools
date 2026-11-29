@@ -40,7 +40,8 @@ struct WaveLv
     int sbase;      // source planes: table entry sbase + plane
 };
 
-// one call: all levels (lv[nl - 1] is the coarsest) and the call's buffers as offsets into pay
+// one call: all levels (lv[nl - 1] is the coarsest) and the call's buffers as offsets into pay (2.4 KB: a
+// ValBlock, a kernel parameter on CUDA, a constant buffer on the other targets)
 struct WaveCallS
 {
     int nl, use_global, grid;
@@ -53,18 +54,8 @@ struct WaveCallS
     WaveLv lv[W_LEVELS];
 };
 
-// the sub-pel planes of the reference as 4-byte (8-bit samples) or 8-byte words (16-bit samples): a plain field first
-// (the CUDA compiler then indexes the kernel parameter in place)
-struct WRef32<let N : int>
-{
-    int n;
-    StructuredBuffer<uint> p[N];
-};
-struct WRef64<let N : int>
-{
-    int n;
-    StructuredBuffer<uint2> p[N];
-};
+// the planes are buffer tables (mvc_common BufTab, read through .ld(k, i)): the sub-pel planes of the reference as
+// 4-byte (8-bit samples) or 8-byte words (16-bit samples), the source planes as 4-byte words
 
 static const int WP_GEN = 0;
 static const int WP_RING = 1;
@@ -145,22 +136,22 @@ int ws_smp<let PB : int>(int s)
 
 // sample e of reference plane k
 [ForceInline]
-int wr_smp<let PB : int, let N32 : int, let N64 : int>(WRef32<N32> r32, WRef64<N64> r64, int k, int e)
+int wr_smp<let PB : int, let N32 : int, let N64 : int>(BufTab<uint, N32> r32, BufTab<uint2, N64> r64, int k, int e)
 {
     if (PB == 1)
-        return int((r32.p[k][e >> 2] >> uint(8 * (e & 3))) & 0xffu);
-    const uint2 w = r64.p[k][e >> 2];
+        return int((r32.ld(k, e >> 2) >> uint(8 * (e & 3))) & 0xffu);
+    const uint2 w = r64.ld(k, e >> 2);
     const uint x = (e & 2) != 0 ? w.y : w.x;
     return int((x >> uint(16 * (e & 1))) & 0xffffu);
 }
 
 // sample e of source plane k (word view)
 [ForceInline]
-int src_smp<let PB : int, let NS : int>(WRef32<NS> srcw, int k, int e)
+int src_smp<let PB : int, let NS : int>(BufTab<uint, NS> srcw, int k, int e)
 {
     if (PB == 1)
-        return int((srcw.p[k][e >> 2] >> uint(8 * (e & 3))) & 0xffu);
-    return int((srcw.p[k][e >> 1] >> uint(16 * (e & 1))) & 0xffffu);
+        return int((srcw.ld(k, e >> 2) >> uint(8 * (e & 3))) & 0xffu);
+    return int((srcw.ld(k, e >> 1) >> uint(16 * (e & 1))) & 0xffffu);
 }
 
 // (w1 * s1 + w2 * s2 + w3 * s3 + w4 * s4 + add) / div >> sh in 64-bit integers (the interpolated predictor's SAD):
@@ -430,8 +421,8 @@ void w_put<let FOLD : int>(int c, int sl, int sc, WFold f)
 // one candidate per group, any geometry (run-time row loops unless BSY / CHH are given): luma column col, chroma
 // U columns then V columns (paired when 2 * cw <= GW, else every lane < cw takes both planes)
 [ForceInline]
-void eval_grp<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int>(WRef32<N32> r32,
-    WRef64<N64> r64, WGeo g, int cx, int cy, int col, bool valid, out int sl, out int sc)
+void eval_grp<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int>(
+    BufTab<uint, N32> r32, BufTab<uint2, N64> r64, WGeo g, int cx, int cy, int col, bool valid, out int sl, out int sc)
 {
     int sum_l = 0, sum_c = 0;
     if (valid)
@@ -522,7 +513,7 @@ struct WPk<let NL : int, let NC : int>
 
 [ForceInline]
 void pk_ld<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int>(
-    WRef32<N32> r32, WRef64<N64> r64, WGeo g, int cx, int cy, int col, bool valid,
+    BufTab<uint, N32> r32, BufTab<uint2, N64> r64, WGeo g, int cx, int cy, int col, bool valid,
     inout WPk<BSY * PB / 2 + 1, CHH * PB / 2 + 1> e)
 {
     if (!valid)
@@ -549,21 +540,19 @@ void pk_ld<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : i
         const int k = w_a.rbase + sub;
         if (PB == 1)
         {
-            const StructuredBuffer<uint> R = r32.p[k];
             [ForceUnroll]
             for (int i = 0; i < BSY / 4; i++)
             {
-                e.l[2 * i] = R[b + i * w_a.ew0];
-                e.l[2 * i + 1] = R[b + i * w_a.ew0 + 1];
+                e.l[2 * i] = r32.ld(k, b + i * w_a.ew0);
+                e.l[2 * i + 1] = r32.ld(k, b + i * w_a.ew0 + 1);
             }
         }
         else
         {
-            const StructuredBuffer<uint2> R = r64.p[k];
             [ForceUnroll]
             for (int i = 0; i < BSY / 4; i++)
             {
-                const uint2 u0 = R[b + i * w_a.ew0], u1 = R[b + i * w_a.ew0 + 1];
+                const uint2 u0 = r64.ld(k, b + i * w_a.ew0), u1 = r64.ld(k, b + i * w_a.ew0 + 1);
                 e.l[4 * i] = u0.x;
                 e.l[4 * i + 1] = u0.y;
                 e.l[4 * i + 2] = u1.x;
@@ -585,21 +574,19 @@ void pk_ld<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : i
         const int k = w_a.rbase + pl * w_a.rpl + subc;
         if (PB == 1)
         {
-            const StructuredBuffer<uint> R = r32.p[k];
             [ForceUnroll]
             for (int i = 0; i < CHH / 4; i++)
             {
-                e.c[2 * i] = R[b + i * ew];
-                e.c[2 * i + 1] = R[b + i * ew + 1];
+                e.c[2 * i] = r32.ld(k, b + i * ew);
+                e.c[2 * i + 1] = r32.ld(k, b + i * ew + 1);
             }
         }
         else
         {
-            const StructuredBuffer<uint2> R = r64.p[k];
             [ForceUnroll]
             for (int i = 0; i < CHH / 4; i++)
             {
-                const uint2 u0 = R[b + i * ew], u1 = R[b + i * ew + 1];
+                const uint2 u0 = r64.ld(k, b + i * ew), u1 = r64.ld(k, b + i * ew + 1);
                 e.c[4 * i] = u0.x;
                 e.c[4 * i + 1] = u0.y;
                 e.c[4 * i + 2] = u1.x;
@@ -675,8 +662,8 @@ struct WSp<let BSY : int, let CHH : int>
 };
 
 [ForceInline]
-void sp_ld<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int>(WRef32<N32> r32,
-    WRef64<N64> r64, WGeo g, int cx, int cy, int col, bool valid, inout WSp<BSY, CHH> e)
+void sp_ld<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int>(
+    BufTab<uint, N32> r32, BufTab<uint2, N64> r64, WGeo g, int cx, int cy, int col, bool valid, inout WSp<BSY, CHH> e)
 {
     if (!valid)
     {
@@ -751,7 +738,8 @@ void sp_sm<let PB : int, let GW : int, let BSY : int, let CHH : int>(int col, bo
 // R rounds of G candidates per pass, all their loads before any sum (the memory latency once per R rounds)
 [ForceInline]
 void w_rounds_pk<let PB : int, let GW : int, let BSY : int, let CHH : int, let FOLD : int, let R : int, let N32 : int,
-    let N64 : int>(WRef32<N32> r32, WRef64<N64> r64, WGeo g, int n, int grp, int col, bool range_test, WFold f)
+    let N64 : int>(
+    BufTab<uint, N32> r32, BufTab<uint2, N64> r64, WGeo g, int n, int grp, int col, bool range_test, WFold f)
 {
     const int G = WN / GW;
     for (int base = 0; base < n; base += G * R)
@@ -783,7 +771,8 @@ void w_rounds_pk<let PB : int, let GW : int, let BSY : int, let CHH : int, let F
 
 [ForceInline]
 void w_rounds_sp<let PB : int, let GW : int, let BSY : int, let CHH : int, let FOLD : int, let R : int, let N32 : int,
-    let N64 : int>(WRef32<N32> r32, WRef64<N64> r64, WGeo g, int n, int grp, int col, bool range_test, WFold f)
+    let N64 : int>(
+    BufTab<uint, N32> r32, BufTab<uint2, N64> r64, WGeo g, int n, int grp, int col, bool range_test, WFold f)
 {
     const int G = WN / GW;
     for (int base = 0; base < n; base += G * R)
@@ -817,7 +806,7 @@ void w_rounds_sp<let PB : int, let GW : int, let BSY : int, let CHH : int, let F
 // skipped; their entries are never read); ends with a group barrier. Called by every thread.
 [ForceInline]
 void w_eval<let PB : int, let GW : int, let BSY : int, let CHH : int, let FOLD : int, let N32 : int, let N64 : int>(
-    WRef32<N32> r32, WRef64<N64> r64, WGeo g, int tid, bool range_test, WFold f)
+    BufTab<uint, N32> r32, BufTab<uint2, N64> r64, WGeo g, int tid, bool range_test, WFold f)
 {
     const int G = WN / GW;
     const int grp = tid / GW, col = tid % GW;
@@ -926,7 +915,7 @@ struct WBad
 };
 
 [ForceInline]
-void bad_run_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(WRef32<N32> r32, WRef64<N64> r64,
+void bad_run_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(BufTab<uint, N32> r32, BufTab<uint2, N64> r64,
     WGeo g, inout WBad st, int tid, int mode, int n, int vbase, inout int dir, int pred_x, int pred_y, int nlambda)
 {
     if (tid == 0)
@@ -939,7 +928,7 @@ void bad_run_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(WRef32<
 }
 
 [ForceInline]
-void bad_add_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(WRef32<N32> r32, WRef64<N64> r64,
+void bad_add_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(BufTab<uint, N32> r32, BufTab<uint2, N64> r64,
     WGeo g, inout WBad st, int tid, int x, int y, int pred_x, int pred_y, int nlambda)
 {
     if (tid == 0) // published by bad_run_w's first barrier
@@ -957,7 +946,8 @@ void bad_add_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(WRef32<
 }
 
 [ForceInline]
-void bad_flush_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(WRef32<N32> r32, WRef64<N64> r64,
+void bad_flush_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(
+    BufTab<uint, N32> r32, BufTab<uint2, N64> r64,
     WGeo g, inout WBad st, int tid, int pred_x, int pred_y, int nlambda)
 {
     if (st.n != 0)
@@ -970,7 +960,7 @@ void bad_flush_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(WRef3
 
 // ExpandingSearch(r, s, mvx, mvy) in the CPU order, one batch
 [ForceInline]
-void bad_ring_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(WRef32<N32> r32, WRef64<N64> r64,
+void bad_ring_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(BufTab<uint, N32> r32, BufTab<uint2, N64> r64,
     WGeo g, inout WBad st, int tid, int r, int s, int mvx, int mvy, int px, int py, int nl)
 {
     for (int i = -r + s; i < r; i += s)
@@ -994,7 +984,8 @@ void bad_ring_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(WRef32
 // rings, Hex2Search with its closing ExpandingSearch(1, 1)), ExpandingSearch rings around (0, 0) until a good vector
 // is found for badrange < 0, then the small sub-pel rings around the result
 [ForceInline]
-void bad_search_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(WRef32<N32> r32, WRef64<N64> r64,
+void bad_search_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(
+    BufTab<uint, N32> r32, BufTab<uint2, N64> r64,
     WGeo g, inout WBad st, int tid, int px, int py, int nl)
 {
     const int found = st.best_sad;
@@ -1072,8 +1063,8 @@ void bad_search_w<let PB : int, let GW : int, let N32 : int, let N64 : int>(WRef
 // ---- the kernel body ---------------------------------------------------------------------------------------------
 [ForceInline]
 void wave_body<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32 : int, let N64 : int>(int tid,
-    WaveCallS c, WRef32<36> srcw, WRef32<N32> r32, WRef64<N64> r64, RWStructuredBuffer<int> pay,
-    RWStructuredBuffer<int> freq, RWStructuredBuffer<int> hout)
+    ValBlock<WaveCallS> c, BufTab<uint, 36> srcw, BufTab<uint, N32> r32, BufTab<uint2, N64> r64,
+    RWStructuredBuffer<int> pay, RWStructuredBuffer<int> freq, RWStructuredBuffer<int> hout)
 {
     const int SPW = 4 / PB;
     // source words one thread copies (registers): the largest block of the instance (chroma at most GW wide)
@@ -1258,7 +1249,7 @@ void wave_body<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32
                         }
                         const int r = ss / w, cl = ss - r * w;
                         const int e = (by0 + r) * ew + bx0 + cl;
-                        wv = srcw.p[w_a.sbase + pl][e / SPW];
+                        wv = srcw.ld(w_a.sbase + pl, e / SPW);
                     }
                     else
                     {
@@ -1590,16 +1581,16 @@ void wave_body<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32
 // table has one unused entry).
 #define WAVE_ENTRY(NAME, GW, BSY, CHH) \
 [shader("compute")] [numthreads(128, 1, 1)] \
-void NAME##_u8(uint3 gtid : SV_GroupThreadID, uniform WaveCallS c, uniform WRef32<36> srcw, uniform WRef32<84> r32, \
-    uniform WRef64<1> r64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> freq, \
-    uniform RWStructuredBuffer<int> hout) \
+void NAME##_u8(uint3 gtid : SV_GroupThreadID, uniform ValBlock<WaveCallS> c, uniform BufTab<uint, 36> srcw, \
+    uniform BufTab<uint, 84> r32, uniform BufTab<uint2, 1> r64, uniform RWStructuredBuffer<int> pay, \
+    uniform RWStructuredBuffer<int> freq, uniform RWStructuredBuffer<int> hout) \
 { \
     wave_body<1, GW, BSY, CHH, 84, 1>(int(gtid.x), c, srcw, r32, r64, pay, freq, hout); \
 } \
 [shader("compute")] [numthreads(128, 1, 1)] \
-void NAME##_u16(uint3 gtid : SV_GroupThreadID, uniform WaveCallS c, uniform WRef32<36> srcw, uniform WRef32<1> r32, \
-    uniform WRef64<84> r64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> freq, \
-    uniform RWStructuredBuffer<int> hout) \
+void NAME##_u16(uint3 gtid : SV_GroupThreadID, uniform ValBlock<WaveCallS> c, uniform BufTab<uint, 36> srcw, \
+    uniform BufTab<uint, 1> r32, uniform BufTab<uint2, 84> r64, uniform RWStructuredBuffer<int> pay, \
+    uniform RWStructuredBuffer<int> freq, uniform RWStructuredBuffer<int> hout) \
 { \
     wave_body<2, GW, BSY, CHH, 1, 84>(int(gtid.x), c, srcw, r32, r64, pay, freq, hout); \
 }

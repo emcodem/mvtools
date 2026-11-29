@@ -24,10 +24,11 @@ namespace mvc_slang_search
     mvg::BufTab<P, 48> t = {};
     t.n = 48;
     for (int i = 0; i < 48; i++)
-      t.p[i] = (const P *)refs[i];
+      t.p[i] = (const P *)(refs[i] ? refs[i] : refs[0]); // (unused entries: a valid buffer on every backend)
     mvg::Args a;
-    a.val("a", ra).ro("src0", (const P *)src[0]).ro("src1", (const P *)src[1]).ro("src2", (const P *)src[2])
-      .tab("refs", t).ro("old_vec", old_vec).rw("outv", out);
+    // the source planes Y, U, V as one table (luma only: U, V repeat Y, never read)
+    const P *sp[3] = { (const P *)src[0], (const P *)(src[1] ? src[1] : src[0]), (const P *)(src[2] ? src[2] : src[0]) };
+    a.val("a", ra).tab<3>("src", sp, 3).tab("refs", t).ro("old_vec", old_vec).rw("outv", out);
     mvg::dispatch(k, dim3(groups), dim3(128), st, a);
   }
 

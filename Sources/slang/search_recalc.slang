@@ -29,20 +29,12 @@ struct RecalcArgs
     int has_chroma;
 };
 
-// the sub-pel planes of the reference, refs.p[p * MAX_SUB + sub]: a buffer table (mvc_common BufTab; the host passes
-// it with mvg::Args::tab). The checker keeps the entries as buffers and hands one to block_sad, which the CUDA layout
-// of BufTab allows; the indirect layout of the SPIR-V / Metal builds holds addresses only, so those builds keep the
-// descriptor-array form until block_sad reads through BufTab.ld(k, i). (Reading through ld on a copy of the table
-// held in the checker made the CUDA compiler copy the whole table at every load: 104 -> 176 registers.)
-#if defined(MVG_TAB_INDIRECT)
-struct RefPlanes<T>
-{
-    int n;
-    StructuredBuffer<T> p[3 * MAX_SUB];
-};
-#else
+// the sub-pel planes of the reference, entry p * MAX_SUB + sub, and the source planes Y, U, V: buffer tables
+// (mvc_common BufTab; the host passes them with mvg::Args::tab). On CUDA the checker keeps the entries as buffers and
+// hands them to block_sad (reading through ld on a copy of the table held in the checker made the CUDA compiler copy
+// the whole table at every load: 104 -> 176 registers); the other targets hold the tables themselves (one address
+// each) and read through BufTab.ld(k, i) (block_sad_t).
 typealias RefPlanes<T> = BufTab<T, 3 * MAX_SUB>;
-#endif
 
 // sum of absolute differences of a w x h block of src (top-left x0, y0) against the reference block at the sample
 // position (rx, ry) of sub-pel plane rp, both with row stride ew; the lanes of the wave share the samples, every lane
@@ -59,6 +51,19 @@ int block_sad<T : IInteger>(StructuredBuffer<T> src, StructuredBuffer<T> rp, int
     return wave_sum(s);
 }
 
+// the same with the planes as entries of tables (source plane sp of st, reference plane rk of rt)
+int block_sad_t<T : IInteger>(BufTab<T, 3> st, int sp, RefPlanes<T> rt, int rk, int ew, int x0, int y0, int w, int h,
+    int rx, int ry, int lane)
+{
+    int s = 0;
+    for (int i = lane; i < w * h; i += 32)
+    {
+        const int r = i / w, c = i - r * w;
+        s += abs(st.ld(sp, (y0 + r) * ew + x0 + c).toInt() - rt.ld(rk, (ry + r) * ew + rx + c).toInt());
+    }
+    return wave_sum(s);
+}
+
 struct RecalcChecker<T : IInteger> : ISearchChecker
 {
     int bx, by, min_cost, best_sad;
@@ -67,8 +72,13 @@ struct RecalcChecker<T : IInteger> : ISearchChecker
     int x0[3], y0[3];
     int cw, ch;
     RecalcArgs a;
+#if defined(MVG_TAB_INDIRECT)
+    BufTab<T, 3> srct;
+    RefPlanes<T> reft;
+#else
     StructuredBuffer<T> src[3];
     StructuredBuffer<T> refs[3 * MAX_SUB];
+#endif
 
     [mutating] int best_x() { return bx; }
     [mutating] int best_y() { return by; }
@@ -79,8 +89,13 @@ struct RecalcChecker<T : IInteger> : ISearchChecker
     [mutating] int plane_sad(int p, int ew, int w, int h, int xp, int yp)
     {
         const int sub = (xp & (a.pel - 1)) | ((yp & (a.pel - 1)) << a.log_pel);
+#if defined(MVG_TAB_INDIRECT)
+        return block_sad_t<T>(srct, p, reft, p * MAX_SUB + sub, ew, x0[p], y0[p], w, h, xp >> a.log_pel,
+            yp >> a.log_pel, lane);
+#else
         return block_sad<T>(src[p], refs[p * MAX_SUB + sub], ew, x0[p], y0[p], w, h, xp >> a.log_pel,
             yp >> a.log_pel, lane);
+#endif
     }
     [mutating] int luma(int cx, int cy)
     {
@@ -144,9 +159,8 @@ struct RecalcChecker<T : IInteger> : ISearchChecker
     }
 }
 
-void recalc_body<T : IInteger>(int idx, int lane, RecalcArgs a, StructuredBuffer<T> src0, StructuredBuffer<T> src1,
-    StructuredBuffer<T> src2, RefPlanes<T> refs, StructuredBuffer<int> old_vec,
-    RWStructuredBuffer<int> outv)
+void recalc_body<T : IInteger>(int idx, int lane, RecalcArgs a, BufTab<T, 3> src, RefPlanes<T> refs,
+    StructuredBuffer<int> old_vec, RWStructuredBuffer<int> outv)
 {
     if (idx >= a.n_blk_x * a.n_blk_y)
         return;
@@ -155,12 +169,17 @@ void recalc_body<T : IInteger>(int idx, int lane, RecalcArgs a, StructuredBuffer
     RecalcChecker<T> ck;
     ck.a = a;
     ck.lane = lane;
-    ck.src[0] = src0;
-    ck.src[1] = src1;
-    ck.src[2] = src2;
+#if defined(MVG_TAB_INDIRECT)
+    ck.srct = src;
+    ck.reft = refs;
+#else
+    [ForceUnroll]
+    for (int i = 0; i < 3; i++)
+        ck.src[i] = src.p[i];
     [ForceUnroll]
     for (int i = 0; i < 3 * MAX_SUB; i++)
         ck.refs[i] = refs.p[i];
+#endif
 
     const int step_x = a.blk_x - a.ov_x, step_y = a.blk_y - a.ov_y;
     ck.x0[0] = a.hpad0 + blkx * step_x;
@@ -255,19 +274,17 @@ void recalc_body<T : IInteger>(int idx, int lane, RecalcArgs a, StructuredBuffer
 [shader("compute")]
 [numthreads(128, 1, 1)]
 void k_recalc_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RecalcArgs a,
-    uniform StructuredBuffer<uint8_t> src0, uniform StructuredBuffer<uint8_t> src1, uniform StructuredBuffer<uint8_t> src2,
-    uniform RefPlanes<uint8_t> refs, uniform StructuredBuffer<int> old_vec,
+    uniform BufTab<uint8_t, 3> src, uniform RefPlanes<uint8_t> refs, uniform StructuredBuffer<int> old_vec,
     uniform RWStructuredBuffer<int> outv)
 {
-    recalc_body<uint8_t>(int(gid.x) * 4 + int(gtid.x >> 5), int(gtid.x & 31), a, src0, src1, src2, refs, old_vec, outv);
+    recalc_body<uint8_t>(int(gid.x) * 4 + int(gtid.x >> 5), int(gtid.x & 31), a, src, refs, old_vec, outv);
 }
 
 [shader("compute")]
 [numthreads(128, 1, 1)]
 void k_recalc_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RecalcArgs a,
-    uniform StructuredBuffer<uint16_t> src0, uniform StructuredBuffer<uint16_t> src1,
-    uniform StructuredBuffer<uint16_t> src2, uniform RefPlanes<uint16_t> refs,
+    uniform BufTab<uint16_t, 3> src, uniform RefPlanes<uint16_t> refs,
     uniform StructuredBuffer<int> old_vec, uniform RWStructuredBuffer<int> outv)
 {
-    recalc_body<uint16_t>(int(gid.x) * 4 + int(gtid.x >> 5), int(gtid.x & 31), a, src0, src1, src2, refs, old_vec, outv);
+    recalc_body<uint16_t>(int(gid.x) * 4 + int(gtid.x >> 5), int(gtid.x & 31), a, src, refs, old_vec, outv);
 }
