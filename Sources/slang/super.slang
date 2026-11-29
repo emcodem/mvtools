@@ -1,6 +1,5 @@
-// MSuper in Slang: pyramid reduction (rfilter 4 / 2) with padding and the Wiener sub-pel planes of pel 2 / 4, the same
-// integer arithmetic and launch shapes as the CUDA kernels of the same names in Sources/cuda/mvcuda_super.cu, so the
-// planes stay bit-exact with the CPU (MVPlane.cpp, Interpolation.cpp, Padding.cpp). Samples are 8-bit (uint8_t) or
+// MSuper in Slang (launched by Sources/cuda/mvcuda_super.cu): pyramid reduction (rfilter 4 / 2) with padding and the
+// Wiener sub-pel planes of pel 2 / 4 in integer arithmetic, bit-exact with the CPU (MVPlane.cpp, Interpolation.cpp, Padding.cpp). Samples are 8-bit (uint8_t) or
 // 16-bit containers (uint16_t, 9..16-bit data); entry points k_su_<name>_u8 / _u16.
 //
 // Plane layout: packed rows, ew = w + 2 * hpad samples per row, eh = h + 2 * vpad rows. Every plane buffer starts at its
