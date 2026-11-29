@@ -101,6 +101,7 @@ namespace
     uint32_t subgroup = 0; // default subgroup size
     bool budget = false;   // VK_EXT_memory_budget
     bool pstats = false;   // MVG_VK_PIPESTATS: VK_KHR_pipeline_executable_properties enabled (diagnostics)
+    bool fault = false;    // VK_EXT_device_fault enabled: what the device reports when it is lost
     bool host_import = false; // VK_EXT_external_memory_host (detected; uploads use staging copies)
     bool coop = false;        // VK_KHR_cooperative_matrix with int8 16 x 8 x 32 (subgroup): <kernel>_cm entry points
     bool uma = false;      // integrated GPU
@@ -142,12 +143,16 @@ namespace
       t_err = e;
     return e;
   }
+  void report_device_fault();
   cudaError_t vkfail(VkResult r)
   {
     if (r == VK_ERROR_DEVICE_LOST)
     {
       if (!D().lost.exchange(true))
+      {
         std::fprintf(stderr, "mvtools_gpu: the Vulkan device was lost\n");
+        report_device_fault();
+      }
     }
     return fail(r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY ? cudaErrorMemoryAllocation
                                                                                       : cudaErrorLaunchFailure);
@@ -306,6 +311,71 @@ namespace
     off = a - it->first;
     return it->second;
   }
+  // the last dispatches (kernel, queue, stream timeline value it will signal), for the device-loss report
+  struct RecentDispatch
+  {
+    const char *name;
+    int queue;
+    uint64_t value;
+  };
+  RecentDispatch g_recent[64];
+  std::atomic<uint32_t> g_recent_n{ 0 };
+
+  // on device loss (VK_EXT_device_fault): the device's description, the faulting addresses (with the allocation that
+  // contains each, if any) and the vendor infos; then the last dispatches
+  void report_device_fault()
+  {
+    Dev &d = D();
+    if (d.fault)
+    {
+      VkDeviceFaultCountsEXT fc{ VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT };
+      if (vkGetDeviceFaultInfoEXT(d.dev, &fc, nullptr) >= 0)
+      {
+        std::vector<VkDeviceFaultAddressInfoEXT> ai(fc.addressInfoCount);
+        std::vector<VkDeviceFaultVendorInfoEXT> vi(fc.vendorInfoCount);
+        VkDeviceFaultInfoEXT fi{ VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT };
+        fi.pAddressInfos = ai.data();
+        fi.pVendorInfos = vi.data();
+        fc.vendorBinarySize = 0;
+        if (vkGetDeviceFaultInfoEXT(d.dev, &fc, &fi) >= 0)
+        {
+          std::fprintf(stderr, "mvtools_gpu: device fault: %s\n", fi.description);
+          for (const auto &a : ai)
+          {
+            std::fprintf(stderr, "mvtools_gpu:   address type %d at 0x%llx (precision %llu)", (int)a.addressType,
+              (unsigned long long)a.reportedAddress, (unsigned long long)a.addressPrecision);
+            std::lock_guard<std::mutex> lk(d.amu);
+            auto it = d.by_addr.upper_bound(a.reportedAddress);
+            if (it != d.by_addr.begin())
+            {
+              --it;
+              if (a.reportedAddress < it->first + it->second->size)
+                std::fprintf(stderr, " inside a live buffer at 0x%llx (+%llu of %llu)", (unsigned long long)it->first,
+                  (unsigned long long)(a.reportedAddress - it->first), (unsigned long long)it->second->size);
+              else
+                std::fprintf(stderr, " not in a live buffer (nearest below ends at 0x%llx)",
+                  (unsigned long long)(it->first + it->second->size));
+            }
+            std::fprintf(stderr, "\n");
+          }
+          for (const auto &v : vi)
+            std::fprintf(stderr, "mvtools_gpu:   vendor: %s code 0x%llx data 0x%llx\n", v.description,
+              (unsigned long long)v.vendorFaultCode, (unsigned long long)v.vendorFaultData);
+        }
+      }
+    }
+    else
+      std::fprintf(stderr, "mvtools_gpu: (no VK_EXT_device_fault on this device)\n");
+    const uint32_t n = g_recent_n.load();
+    for (uint32_t i = n > 64 ? n - 64 : 0; i < n; i++)
+    {
+      const RecentDispatch &r = g_recent[i % 64];
+      std::fprintf(stderr, "mvtools_gpu:   recent dispatch %u: %s queue %d value %llu\n", i, r.name ? r.name : "?", r.queue,
+        (unsigned long long)r.value);
+    }
+    std::fflush(stderr);
+  }
+
   // a device address, or a page-locked host address (cudaHostAlloc: a host-visible buffer the shaders can write, as a
   // kernel writes mapped pinned memory on CUDA); host is set for the latter
   Alloc *find_any(const void *p, VkDeviceSize &off, bool &host)
@@ -927,6 +997,23 @@ namespace
       pef.pNext = afe.pNext;
       afe.pNext = &pef;
     }
+    // VK_EXT_device_fault where the device has it: the faulting addresses and the vendor's fault infos when the device
+    // is lost (report_device_fault)
+    VkPhysicalDeviceFaultFeaturesEXT dff{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT };
+    if (has_ext(ext, VK_EXT_DEVICE_FAULT_EXTENSION_NAME))
+    {
+      VkPhysicalDeviceFaultFeaturesEXT q{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT };
+      VkPhysicalDeviceFeatures2 qf{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+      qf.pNext = &q;
+      vkGetPhysicalDeviceFeatures2(d.pd, &qf);
+      if (q.deviceFault)
+      {
+        dff.deviceFault = VK_TRUE;
+        dff.pNext = afe.pNext;
+        afe.pNext = &dff;
+        d.fault = true;
+      }
+    }
     VkPhysicalDeviceVulkan13Features e13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     e13.pNext = &afe;
     e13.subgroupSizeControl = f13.subgroupSizeControl;
@@ -989,6 +1076,8 @@ namespace
       en.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (d.pstats)
       en.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+    if (d.fault)
+      en.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
     VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.pNext = &e2;
     di.queueCreateInfoCount = 1;
@@ -2135,6 +2224,10 @@ namespace mvg
         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, prof().pool, ps);
       }
       vkCmdDispatch(cb, g.x, g.y, g.z);
+      {
+        const uint32_t ri = g_recent_n.fetch_add(1);
+        g_recent[ri % 64] = { K.name, s->qi, s->submitted + 1 };
+      }
       if (host_wr)
         barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
           VK_ACCESS_HOST_READ_BIT);
