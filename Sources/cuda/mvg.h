@@ -242,4 +242,45 @@ namespace mvg
     return cudaSuccess;
 #endif
   }
+
+  // n dispatch sequences recorded interleaved on one stream: round r records step r of every sequence that has one, in
+  // the order 0 .. n-1. Sequences on different buffers then run together (no ordering between them); each sequence keeps
+  // its own order.
+#ifdef MVG_VULKAN
+  cudaError_t vk_dispatch_multi(int n, const Kernel *const *k, dim3 b, Stream s, const Args *const *a, const Seq *const *q);
+#endif
+  inline cudaError_t dispatch_seq_multi(int n, const Kernel *const *k, dim3 b, Stream s, Args *const *a, const Seq *const *q)
+  {
+    int rounds = 0;
+    for (int i = 0; i < n; i++)
+    {
+      if (!a[i]->ok())
+        return cudaErrorInvalidValue;
+      const int vi = a[i]->index_of(q[i]->val);
+      if (vi < 0 || a[i]->kind(vi) != Args::VAL || q[i]->off1 + sizeof(int) > a[i]->size(vi) ||
+          q[i]->off0 + sizeof(int) > a[i]->size(vi))
+        return cudaErrorInvalidValue;
+      rounds = q[i]->n > rounds ? q[i]->n : rounds;
+    }
+#ifdef MVG_VULKAN
+    (void)rounds;
+    return vk_dispatch_multi(n, k, b, s, (const Args *const *)a, q);
+#else
+    for (int r = 0; r < rounds; r++)
+      for (int i = 0; i < n; i++)
+      {
+        if (r >= q[i]->n || q[i]->steps[r].groups <= 0)
+          continue;
+        unsigned char *blob = (unsigned char *)a[i]->ptrs()[a[i]->index_of(q[i]->val)];
+        std::memcpy(blob + q[i]->off0, &q[i]->steps[r].v0, sizeof(int));
+        std::memcpy(blob + q[i]->off1, &q[i]->steps[r].v1, sizeof(int));
+        if (dump_enabled)
+          dump(*k[i], dim3(q[i]->steps[r].groups), b, s, *a[i]);
+        const cudaError_t e = cudaLaunchKernel(k[i]->fn, dim3(q[i]->steps[r].groups), b, a[i]->ptrs(), 0, s);
+        if (e != cudaSuccess)
+          return e;
+      }
+    return cudaSuccess;
+#endif
+  }
 }

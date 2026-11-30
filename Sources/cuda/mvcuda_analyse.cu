@@ -17,6 +17,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -517,6 +518,12 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
 
   int bad = 0;
   bool self_finish = false, fresh = false;
+  // MVG_SDIAG_DUP=k (experiment): k - 1 shadow searches interleaved with every diag level search of this call
+  static const int dup_k = [] {
+    const char *e = getenv("MVG_SDIAG_DUP");
+    return e && e[0] ? std::min(8, std::max(1, atoi(e))) : 1;
+  }();
+  int *dup_pay[8] = {}, *dup_glob[8] = {}, *dup_freq[8] = {};
   // Everything up to the copy of the result, queued without a host wait: the super frames (cache), the buffers, the
   // kernels, the copy. 0 or the error.
   auto issue = [&]() -> int {
@@ -620,6 +627,18 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
     }
     bool wave_gen = false;
     bool prev_fix = false; // slice path: the coarser level ran k_search_fix (with glob_tail)
+    if (diag && dup_k > 1)
+    {
+      for (int i = 0; i + 1 < dup_k; i++)
+      {
+        dup_pay[i] = (int *)mvc::dev_alloc(pay_alloc);
+        dup_glob[i] = (int *)mvc::dev_alloc(2 * sizeof(int));
+        dup_freq[i] = (int *)mvc::dev_alloc(freq_bytes);
+        if (!dup_pay[i] || !dup_glob[i] || !dup_freq[i])
+          return -2;
+      }
+      mvc_slang_search::diag_dup_set(dup_k, dup_pay, dup_glob, dup_freq, pay_alloc);
+    }
 
     for (int l = nl - 1; l >= 0; l--)
     {
@@ -886,6 +905,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       slang_wave(wc, wave_gw, wave_gen, d_pay, st);
       AN_CHECK(cudaGetLastError());
     }
+    mvc_slang_search::diag_dup_set(1, nullptr, nullptr, nullptr, 0);
     if (self_finish)
       ; // the wavefront kernel hands the result over itself
     else if (h_stage)
@@ -944,6 +964,12 @@ done:
     mvc::dev_free(d_pay, pay_alloc);
   mvc::dev_free(d_freq, freq_bytes);
   mvc::pin_free(h_stage, pay_alloc);
+  for (int i = 0; i < 8; i++)
+  {
+    mvc::dev_free(dup_pay[i], pay_alloc);
+    mvc::dev_free(dup_glob[i], 2 * sizeof(int));
+    mvc::dev_free(dup_freq[i], freq_bytes);
+  }
   if (!wave)
     mvc::dev_free(d_glob, 2 * sizeof(int));
   return rc;

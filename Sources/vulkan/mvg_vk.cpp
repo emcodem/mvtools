@@ -461,6 +461,7 @@ struct MvgVkStream
   bool full_pending = false;       // the last command's buffers are unknown: the next command orders after it
   std::vector<VkBuffer> rd_set, wr_set; // buffers read / written since the last barrier
   VkPipeline bound = VK_NULL_HANDLE;
+  uint64_t bound_prep = 0; // the prepared launch whose descriptors are pushed (vk_record)
   std::vector<std::pair<VkSemaphore, uint64_t>> waits; // for the next submission
   bool legacy = false; // stream 0
   struct Pending
@@ -562,6 +563,7 @@ struct MvgVkStream
     rd_set.clear();
     wr_set.clear();
     bound = VK_NULL_HANDLE;
+    bound_prep = 0;
     return cb;
   }
   // (lock held) before a command: the previous one has finished (in-order stream)
@@ -2093,7 +2095,29 @@ namespace mvg
     return 0;
   }
 
-  cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream st, const Args &a, const Seq *seq)
+  // a launch with its arguments parsed (vk_prepare), recorded once or many times (vk_record); not movable once prepared
+  // (the descriptor writes point into it)
+  struct VkPrep
+  {
+    const Kernel *k = nullptr;
+    const Args *a = nullptr;
+    Pipe *P = nullptr;
+    uint64_t id = 0; // distinct per preparation: a stream keeps its descriptors bound while the same one records
+    int seq_arg = -1;
+    size_t off0 = 0, off1 = 0;
+    alignas(16) unsigned char push[1024];
+    VkDescriptorBufferInfo bi[64];
+    VkWriteDescriptorSet wr[64];
+    int tab_i[8], ntab = 0, blk_i[8], nblk = 0;
+    VkBuffer rdb[160], wrb[160]; // buffers the launch reads / writes (hazard tracking)
+    int nrd = 0, nwr = 0;
+    bool host_wr = false;        // the launch writes a page-locked host buffer: a barrier to host reads follows it
+    uint64_t staged_for = ~0ull; // the stream's submission count when the tables were staged (staging is per recording)
+  };
+  std::atomic<uint64_t> g_prep_id{ 1 };
+
+  // the checks and the argument parsing of a launch; seq: the plain-value argument patched per dispatch (or null)
+  cudaError_t vk_prepare(const Kernel &k, dim3 b, const Args &a, const Seq *seq, VkPrep &pr)
   {
     if (!ready())
       return fail(cudaErrorNoDevice);
@@ -2101,6 +2125,10 @@ namespace mvg
     if (!P->ok)
       return fail(cudaErrorInvalidValue);
     const vk::KernelInfo &K = *P->k;
+    pr.k = &k;
+    pr.a = &a;
+    pr.P = P;
+    pr.id = g_prep_id.fetch_add(1);
     if (a.count() != K.nparam)
     {
       warn_once(std::string("n:") + k.name, std::string("kernel ") + k.name + ": " + std::to_string(a.count()) +
@@ -2111,9 +2139,7 @@ namespace mvg
       warn_once(std::string("b:") + k.name, std::string("kernel ") + k.name + ": launched with block " +
         std::to_string(b.x) + "x" + std::to_string(b.y) + "x" + std::to_string(b.z) + ", its group is " +
         std::to_string(K.group[0]) + "x" + std::to_string(K.group[1]) + "x" + std::to_string(K.group[2]));
-    if (!seq && (!g.x || !g.y || !g.z))
-      return cudaSuccess;
-    int seq_arg = -1;
+    int &seq_arg = pr.seq_arg;
     if (seq)
     {
       // a dispatch sequence: the plain-value argument whose two ints change per dispatch (push constants only)
@@ -2121,25 +2147,21 @@ namespace mvg
       if (seq_arg < 0 || K.param[seq_arg].kind != vk::KParam::VAL || seq->off0 + 4 > K.param[seq_arg].b ||
           seq->off1 + 4 > K.param[seq_arg].b)
         return fail(cudaErrorInvalidValue);
+      pr.off0 = seq->off0;
+      pr.off1 = seq->off1;
     }
     Dev &d = D();
-    const uint32_t *gl = d.props.limits.maxComputeWorkGroupCount;
-    if (g.x > gl[0] || g.y > gl[1] || g.z > gl[2])
-    {
-      warn_once(std::string("g:") + k.name, std::string("kernel ") + k.name + ": grid beyond the device limits");
-      return fail(cudaErrorInvalidValue);
-    }
     // the plain values (push constants, or the uniform buffer of pc_to_ubo when they exceed the device's push size)
-    alignas(16) unsigned char push[1024];
-    if (K.push_bytes > sizeof push)
+    unsigned char *push = pr.push;
+    if (K.push_bytes > sizeof pr.push)
     {
       warn_once(std::string("pb:") + k.name, std::string("kernel ") + k.name + ": " + std::to_string(K.push_bytes) +
         " bytes of plain values (at most 1024)");
       return fail(cudaErrorInvalidValue);
     }
-    std::memset(push, 0, sizeof push);
-    VkDescriptorBufferInfo bi[64];
-    VkWriteDescriptorSet wr[64];
+    std::memset(push, 0, sizeof pr.push);
+    VkDescriptorBufferInfo *bi = pr.bi;
+    VkWriteDescriptorSet *wr = pr.wr;
     const VkDeviceSize align = d.props.limits.minStorageBufferOffsetAlignment;
     for (uint32_t j = 0; j < P->nbuf; j++)
     {
@@ -2151,10 +2173,10 @@ namespace mvg
       wr[j].descriptorType = P->type[j];
       wr[j].pBufferInfo = &bi[j];
     }
-    int tab_i[8], ntab = 0, blk_i[8], nblk = 0;
-    VkBuffer rdb[160], wrb[160]; // buffers the launch reads / writes (hazard tracking)
-    int nrd = 0, nwr = 0;
-    bool host_wr = false; // the launch writes a page-locked host buffer: a barrier to host reads follows it
+    int *tab_i = pr.tab_i, &ntab = pr.ntab, *blk_i = pr.blk_i, &nblk = pr.nblk;
+    VkBuffer *rdb = pr.rdb, *wrb = pr.wrb;
+    int &nrd = pr.nrd, &nwr = pr.nwr;
+    bool &host_wr = pr.host_wr;
     for (int i = 0; i < K.nparam; i++)
     {
       const vk::KParam &kp = K.param[i];
@@ -2241,126 +2263,188 @@ namespace mvg
         }
       }
     }
-    MvgVkStream *s = S(st);
-    const int nsteps = seq ? seq->n : 1;
-    uint64_t staged_for = ~0ull; // the stream's submission count when the tables were staged (staging is per recording)
+    return cudaSuccess;
+  }
+
+  // (stream lock held) one dispatch of a prepared launch: g groups, or step (groups, patched ints) of its sequence
+  cudaError_t vk_record(VkPrep &pr, MvgVkStream *s, dim3 g, const SeqStep *step, cudaStream_t st)
+  {
+    Dev &d = D();
+    const Kernel &k = *pr.k;
+    const Args &a = *pr.a;
+    Pipe *P = pr.P;
+    const vk::KernelInfo &K = *P->k;
+    const uint32_t *gl = d.props.limits.maxComputeWorkGroupCount;
+    unsigned char *push = pr.push;
+    VkDescriptorBufferInfo *bi = pr.bi;
+    VkWriteDescriptorSet *wr = pr.wr;
+    if (step)
     {
-      std::lock_guard<std::mutex> lk(s->m);
-      for (int si = 0; si < nsteps; si++)
+      g = dim3(step->groups, 1, 1);
+      std::memcpy(push + K.param[pr.seq_arg].a + pr.off0, &step->v0, 4);
+      std::memcpy(push + K.param[pr.seq_arg].a + pr.off1, &step->v1, 4);
+    }
+    if (!g.x || !g.y || !g.z)
+      return cudaSuccess;
+    if (g.x > gl[0] || g.y > gl[1] || g.z > gl[2])
+    {
+      warn_once(std::string("g:") + k.name, std::string("kernel ") + k.name + ": grid beyond the device limits");
+      return fail(cudaErrorInvalidValue);
+    }
+    for (uint32_t j = 0; j < 64; j++)
+      wr[j].pBufferInfo = &bi[j];
+    const int ntab = pr.ntab, nblk = pr.nblk;
+    const int *tab_i = pr.tab_i, *blk_i = pr.blk_i;
+    VkCommandBuffer cb = s->rec();
+    if (!cb)
+      return fail(cudaErrorLaunchFailure);
+    // the tables and blocks go into staging memory of the recording: again after a submission in the sequence
+    if (pr.staged_for != s->submitted)
+    {
+      pr.staged_for = s->submitted;
+      for (int t = 0; t < ntab; t++)
       {
-        if (seq)
+        // the table: the N entries' device addresses in staging memory, its address in the push constants
+        const int i = tab_i[t], N = a.tab_size(i);
+        char *h;
+        VkBuffer sb;
+        VkDeviceSize so;
+        uint64_t addr;
+        if (!s->stage(sizeof(uint64_t) * N, h, sb, so, addr))
+          return fail(cudaErrorMemoryAllocation);
+        for (int e = 0; e < N; e++)
         {
-          g = dim3(seq->steps[si].groups, 1, 1);
-          if (!g.x)
-            continue;
-          if (g.x > gl[0])
-            return fail(cudaErrorInvalidValue);
-          std::memcpy(push + K.param[seq_arg].a + seq->off0, &seq->steps[si].v0, 4);
-          std::memcpy(push + K.param[seq_arg].a + seq->off1, &seq->steps[si].v1, 4);
+          // device addresses as they are; a page-locked host address becomes its buffer's device address
+          const void *p = a.tab_entry(i, e);
+          uint64_t v = (uint64_t)(uintptr_t)p;
+          VkDeviceSize off = 0;
+          bool hb = false;
+          if (p && !find_dev(p, off))
+            if (Alloc *al = find_any(p, off, hb))
+              v = al->addr + off;
+          std::memcpy(h + 8 * e, &v, 8);
         }
-        VkCommandBuffer cb = s->rec();
-        if (!cb)
-          return fail(cudaErrorLaunchFailure);
-        // the tables and blocks go into staging memory of the recording: again after a submission in the sequence
-        if (staged_for != s->submitted)
-        {
-          staged_for = s->submitted;
-          for (int t = 0; t < ntab; t++)
-          {
-            // the table: the N entries' device addresses in staging memory, its address in the push constants
-            const int i = tab_i[t], N = a.tab_size(i);
-            char *h;
-            VkBuffer sb;
-            VkDeviceSize so;
-            uint64_t addr;
-            if (!s->stage(sizeof(uint64_t) * N, h, sb, so, addr))
-              return fail(cudaErrorMemoryAllocation);
-            for (int e = 0; e < N; e++)
-            {
-              // device addresses as they are; a page-locked host address becomes its buffer's device address
-              const void *p = a.tab_entry(i, e);
-              uint64_t v = (uint64_t)(uintptr_t)p;
-              VkDeviceSize off = 0;
-              bool hb = false;
-              if (p && !find_dev(p, off))
-                if (Alloc *al = find_any(p, off, hb))
-                  v = al->addr + off;
-              std::memcpy(h + 8 * e, &v, 8);
-            }
-            std::memcpy(push + K.param[i].b, &addr, 8);
-          }
-          for (int t = 0; t < nblk; t++)
-          {
-            const int i = blk_i[t];
-            const vk::KParam &kp = K.param[i];
-            char *h;
-            VkBuffer ub;
-            VkDeviceSize uo;
-            uint64_t addr;
-            const size_t ua = (size_t)std::max<VkDeviceSize>(16, d.props.limits.minUniformBufferOffsetAlignment);
-            if (!s->stage(kp.b, h, ub, uo, addr, ua))
-              return fail(cudaErrorMemoryAllocation);
-            std::memcpy(h, a.data(i), kp.b);
-            bi[kp.a] = { ub, uo, kp.b };
-          }
-        }
-        uint32_t nw = P->nbuf;
-        if (P->ubo)
-        {
-          // the plain values as a uniform buffer in staging memory
-          char *h;
-          VkBuffer ub;
-          VkDeviceSize uo;
-          uint64_t addr;
-          const size_t ua = (size_t)std::max<VkDeviceSize>(16, d.props.limits.minUniformBufferOffsetAlignment);
-          if (!s->stage(K.push_bytes, h, ub, uo, addr, ua))
-            return fail(cudaErrorMemoryAllocation);
-          std::memcpy(h, push, K.push_bytes);
-          bi[nw] = { ub, uo, K.push_bytes };
-          wr[nw] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-          wr[nw].dstBinding = nw;
-          wr[nw].descriptorCount = 1;
-          wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-          wr[nw].pBufferInfo = &bi[nw];
-          nw++;
-        }
-        s->order(rdb, nrd, wrb, nwr);
-        // the descriptors stay bound across the steps of a sequence (same recording, same pipeline), unless they change
-        const bool rebind = s->bound != P->p;
-        if (rebind)
-        {
-          vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, P->p);
-          s->bound = P->p;
-        }
-        if (nw && (rebind || si == 0 || P->ubo))
-          vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, P->pl, 0, nw, wr);
-        if (K.push_bytes && !P->ubo)
-          vkCmdPushConstants(cb, P->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, K.push_bytes, push);
-        uint32_t ps = 0;
-        if (prof().on)
-        {
-          ps = (prof().next.fetch_add(2) % PROF_SLOTS) & ~1u;
-          vkCmdResetQueryPool(cb, prof().pool, ps, 2);
-          vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, prof().pool, ps);
-        }
-        vkCmdDispatch(cb, g.x, g.y, g.z);
-        {
-          const uint32_t ri = g_recent_n.fetch_add(1);
-          g_recent[ri % 64] = { K.name, s->qi, s->submitted + 1 };
-        }
-        if (host_wr)
-          barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-            VK_ACCESS_HOST_READ_BIT);
-        if (prof().on)
-        {
-          vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, prof().pool, ps + 1);
-          s->rec_prof.push_back({ K.name, ps });
-        }
-        s->counted();
-        if (dump_on())
-          dump_dispatch(k, a, st, push, K.push_bytes);
+        std::memcpy(push + K.param[i].b, &addr, 8);
+      }
+      for (int t = 0; t < nblk; t++)
+      {
+        const int i = blk_i[t];
+        const vk::KParam &kp = K.param[i];
+        char *h;
+        VkBuffer ub;
+        VkDeviceSize uo;
+        uint64_t addr;
+        const size_t ua = (size_t)std::max<VkDeviceSize>(16, d.props.limits.minUniformBufferOffsetAlignment);
+        if (!s->stage(kp.b, h, ub, uo, addr, ua))
+          return fail(cudaErrorMemoryAllocation);
+        std::memcpy(h, a.data(i), kp.b);
+        bi[kp.a] = { ub, uo, kp.b };
       }
     }
+    uint32_t nw = P->nbuf;
+    if (P->ubo)
+    {
+      // the plain values as a uniform buffer in staging memory
+      char *h;
+      VkBuffer ub;
+      VkDeviceSize uo;
+      uint64_t addr;
+      const size_t ua = (size_t)std::max<VkDeviceSize>(16, d.props.limits.minUniformBufferOffsetAlignment);
+      if (!s->stage(K.push_bytes, h, ub, uo, addr, ua))
+        return fail(cudaErrorMemoryAllocation);
+      std::memcpy(h, push, K.push_bytes);
+      bi[nw] = { ub, uo, K.push_bytes };
+      wr[nw] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+      wr[nw].dstBinding = nw;
+      wr[nw].descriptorCount = 1;
+      wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+      wr[nw].pBufferInfo = &bi[nw];
+      nw++;
+    }
+    s->order(pr.rdb, pr.nrd, pr.wrb, pr.nwr);
+    // the descriptors stay bound across the steps of a sequence (same recording, same pipeline), unless they change
+    const bool rebind = s->bound != P->p;
+    if (rebind)
+    {
+      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, P->p);
+      s->bound = P->p;
+    }
+    if (nw && (rebind || s->bound_prep != pr.id || P->ubo))
+      vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, P->pl, 0, nw, wr);
+    s->bound_prep = pr.id;
+    if (K.push_bytes && !P->ubo)
+      vkCmdPushConstants(cb, P->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, K.push_bytes, push);
+    uint32_t ps = 0;
+    if (prof().on)
+    {
+      ps = (prof().next.fetch_add(2) % PROF_SLOTS) & ~1u;
+      vkCmdResetQueryPool(cb, prof().pool, ps, 2);
+      vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, prof().pool, ps);
+    }
+    vkCmdDispatch(cb, g.x, g.y, g.z);
+    {
+      const uint32_t ri = g_recent_n.fetch_add(1);
+      g_recent[ri % 64] = { K.name, s->qi, s->submitted + 1 };
+    }
+    if (pr.host_wr)
+      barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        VK_ACCESS_HOST_READ_BIT);
+    if (prof().on)
+    {
+      vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, prof().pool, ps + 1);
+      s->rec_prof.push_back({ K.name, ps });
+    }
+    s->counted();
+    if (dump_on())
+      dump_dispatch(k, a, st, push, K.push_bytes);
+    return cudaSuccess;
+  }
+
+  cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream st, const Args &a, const Seq *seq)
+  {
+    if (!ready())
+      return fail(cudaErrorNoDevice);
+    if (!seq && (!g.x || !g.y || !g.z))
+      return cudaSuccess;
+    std::unique_ptr<VkPrep> pr(new VkPrep);
+    const cudaError_t e = vk_prepare(k, b, a, seq, *pr);
+    if (e != cudaSuccess)
+      return e;
+    MvgVkStream *s = S(st);
+    std::lock_guard<std::mutex> lk(s->m);
+    for (int si = 0; si < (seq ? seq->n : 1); si++)
+    {
+      const cudaError_t r = vk_record(*pr, s, g, seq ? &seq->steps[si] : nullptr, st);
+      if (r != cudaSuccess)
+        return r;
+    }
+    return cudaSuccess;
+  }
+
+  cudaError_t vk_dispatch_multi(int n, const Kernel *const *k, dim3 b, Stream st, const Args *const *a, const Seq *const *q)
+  {
+    if (!ready())
+      return fail(cudaErrorNoDevice);
+    std::vector<std::unique_ptr<VkPrep>> pr(n);
+    int rounds = 0;
+    for (int i = 0; i < n; i++)
+    {
+      pr[i].reset(new VkPrep);
+      const cudaError_t e = vk_prepare(*k[i], b, *a[i], q[i], *pr[i]);
+      if (e != cudaSuccess)
+        return e;
+      rounds = std::max(rounds, q[i]->n);
+    }
+    MvgVkStream *s = S(st);
+    std::lock_guard<std::mutex> lk(s->m);
+    for (int r = 0; r < rounds; r++)
+      for (int i = 0; i < n; i++)
+        if (r < q[i]->n)
+        {
+          const cudaError_t e = vk_record(*pr[i], s, dim3(1), &q[i]->steps[r], st);
+          if (e != cudaSuccess)
+            return e;
+        }
     return cudaSuccess;
   }
 

@@ -63,6 +63,9 @@ namespace mvc_slang_search
 
   // MVG_SDIAG_STATS=1: counts one finished analyse call that used the anti-diagonal search (bad: it asks for the CPU)
   void diag_stats_call(bool bad);
+  // experiment (MVG_SDIAG_DUP): k - 1 shadow searches recorded interleaved with every diag level search of the calls that
+  // follow, on these buffers (pay_bytes copied from the real payload first); k <= 1: off
+  void diag_dup_set(int k, int *const *pay, int *const *glob, int *const *freq, size_t pay_bytes);
 
   // k_glob_interp_s: the global vector of a level (into glob) and its interpolated predictions (into pay at a.vec_off) from
   // the coarser level's vectors (pay at a.coarse_off, a.c_blk_x x a.c_blk_y blocks); freq: the estimate's scratch

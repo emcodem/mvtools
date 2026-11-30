@@ -62,6 +62,26 @@ namespace mvc_slang_search
     }
   }
 
+  // MVG_SDIAG_DUP shadows (set by the issuing thread around its call)
+  static struct
+  {
+    int k = 0;
+    int *pay[8], *glob[8], *freq[8];
+    size_t bytes = 0;
+  } g_dup;
+
+  void diag_dup_set(int k, int *const *pay, int *const *glob, int *const *freq, size_t pay_bytes)
+  {
+    g_dup.k = k > 8 ? 8 : k;
+    for (int i = 0; i + 1 < g_dup.k; i++)
+    {
+      g_dup.pay[i] = pay[i];
+      g_dup.glob[i] = glob[i];
+      g_dup.freq[i] = freq[i];
+    }
+    g_dup.bytes = pay_bytes;
+  }
+
   void diag_stats_call(bool bad)
   {
     DiagStats &d = ds();
@@ -183,7 +203,27 @@ namespace mvc_slang_search
       a.val("a", d).tab("src0w", table<unsigned, 1>(s0, 1)).tab("rw32", table<unsigned, 16>(refs, 16))
         .tab("rw64", table<uint2, 16>(refs, 16)).rw("pay", pay).rw("glob", glob).rw("freq", freq);
       const mvg::Seq q = { "a", offsetof(FixArgs, prog_off), offsetof(FixArgs, rticket_off), steps.data(), (int)steps.size() };
-      mvg::dispatch_seq(kern, dim3(256), st, a, q);
+      if (g_dup.k > 1)
+      {
+        // the shadows start from this call's state (interpolated predictions, global vector), then run interleaved
+        mvg::Args sa[8];
+        mvg::Args *ap[8] = { &a };
+        const mvg::Kernel *kp[8] = { &kern };
+        const mvg::Seq *qp[8] = { &q };
+        for (int i = 0; i + 1 < g_dup.k; i++)
+        {
+          cudaMemcpyAsync(g_dup.pay[i], pay, g_dup.bytes, cudaMemcpyDeviceToDevice, st);
+          cudaMemcpyAsync(g_dup.glob[i], glob, 2 * sizeof(int), cudaMemcpyDeviceToDevice, st);
+          sa[i].val("a", d).tab("src0w", table<unsigned, 1>(s0, 1)).tab("rw32", table<unsigned, 16>(refs, 16))
+            .tab("rw64", table<uint2, 16>(refs, 16)).rw("pay", g_dup.pay[i]).rw("glob", g_dup.glob[i]).rw("freq", g_dup.freq[i]);
+          ap[i + 1] = &sa[i];
+          kp[i + 1] = &kern;
+          qp[i + 1] = &q;
+        }
+        mvg::dispatch_seq_multi(g_dup.k, kp, dim3(256), st, ap, qp);
+      }
+      else
+        mvg::dispatch_seq(kern, dim3(256), st, a, q);
     }
     diag_stats_search(false, (int)steps.size(), t0);
     return (int)steps.size();
