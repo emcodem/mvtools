@@ -1033,8 +1033,8 @@ void bad_ring<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64
 // barrier interval, it was last read before the previous call's barrier.
 bool bad_any<let BR : int>(bool c, int tm, int tid, inout int u)
 {
-    if (BR == 0)
-        return c;
+    if (BR <= 1)
+        return c; // one team: c is the same in every thread
     if (tm == 0 && tid == 0)
         s_gany[(u + 1) % 3] = 0;
     if (c)
@@ -2301,7 +2301,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
     const int band_b = a.prog_off + slice; // BR > 0: the band of this group; its tile index is rticket_off - band_b
     int dgy = a.prog_off + slice;
     int seg_x0 = (diag && BR == 0) ? a.rticket_off - diag_index(a, 0, dgy) : 0; // first block of the segment
-    const int seg_n = diag ? 1 : a.n_blk_x;                                    // blocks of the segment in each row
+    int seg_n = diag ? 1 : a.n_blk_x;                                          // blocks of the segment in each row
     if (BR == 0 && diag && (seg_x0 < 0 || seg_x0 >= a.n_blk_x))
         return; // this row has no block on this diagonal (the whole group returns, before any barrier)
     int beg = WF == 2 ? (diag ? dgy : 0) : slice * a.n_blk_y / max(a.n_slices, 1);
@@ -2367,13 +2367,29 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
             }
         }
 
-    const int nsteps = BR > 0 ? a.n_slices : 1;
+    // BR 1: the tile is one run of consecutive blocks of one row, searched as a row segment (the next block's source and
+    // predictors are loaded during the current block); BR > 1: one step per diagonal
+    const int nsteps = BR > 1 ? a.n_slices : 1;
     int gu = 0;                // bad_any calls so far
     int cur_t = a.rticket_off; // the diagonal being searched
     bool act = true;           // this team has a block on the diagonal
     for (int stp = 0; stp < nsteps; stp++)
     {
-        if (BR > 0)
+        if (BR == 1)
+        {
+            const int y = band_b;
+            const int t0 = (a.rticket_off - band_b) * a.n_slices;
+            const int d0 = diag_index(a, 0, min(y, a.n_blk_y - 1));
+            const int xa = max(t0 - d0, 0), xb = min(t0 + a.n_slices - d0, a.n_blk_x);
+            if (y >= a.n_blk_y || xa >= xb)
+                return; // no block of this row in the tile (the whole group returns, before any barrier)
+            dgy = y;
+            seg_x0 = xa;
+            seg_n = xb - xa;
+            beg = y;
+            end = y + 1;
+        }
+        else if (BR > 1)
         {
             cur_t = (a.rticket_off - band_b) * nsteps + stp;
             bool any = false;
@@ -2444,7 +2460,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
         }
         if (row_nl)
             for (int bx = seg_x0 + tid; bx < seg_x0 + seg_n; bx += THREADS)
-                s_nl[BR > 0 ? tm : bx] = calc_nlambda(a.lambda_level, a.lsad, pay[a.vec_off + 3 * (blky * a.n_blk_x + bx) + 2],
+                s_nl[BR > 1 ? tm : bx] = calc_nlambda(a.lambda_level, a.lsad, pay[a.vec_off + 3 * (blky * a.n_blk_x + bx) + 2],
                     is_top ? 1 : 0);
         GroupMemoryBarrierWithGroupSync(); // the first source block, its predictors and s_nl
         int prev_x = 0, prev_y = 0, prev_sad = 0; // left predictor (the previous block's result, in every thread)
@@ -2520,7 +2536,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
             const Vec gv = clip_mv(dx_min, dx_max, dy_min, dy_max, glob_x, glob_y, 0);
             int nlambda = 0;
             if (row_nl)
-                nlambda = s_nl[BR > 0 ? tm : blkx];
+                nlambda = s_nl[BR > 1 ? tm : blkx];
             else if (tid == 0)
                 // smallest level (or very long rows): thread 0 computes it, published by the phase A barrier
                 f_nlambda[tm] = calc_nlambda(a.lambda_level, a.lsad, pred.sad, is_top ? 1 : 0);
@@ -2894,7 +2910,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                         {
                             lo += ld_cg(pay, a.rowbad_off + r);
                             if (diag)
-                                unfinished += a.n_blk_x - clamp(cur_t - dk * r, 0, a.n_blk_x);
+                                unfinished += a.n_blk_x - clamp(diag_index(a, blkx, blky) - dk * r, 0, a.n_blk_x);
                         }
                         const int64_t bs = int64_t(a.bad_sad);
                         const int64_t thr_lo = bs + bs * int64_t(lo) / 16;
@@ -2914,7 +2930,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                 GroupMemoryBarrierWithGroupSync();
                 const int badcount = s_bcnt[tm];
                 const bool live = bad_c && (WF == 2 ? badcount == 1 : best_sad > a.bad_sad + a.bad_sad * badcount / 16); // BADCOUNT_LIMIT
-                if (BR > 0 || live)
+                if (BR > 1 || live)
                 {
                     if (live)
                         row_bad++;
@@ -2977,7 +2993,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
             prev_sad = best_sad;
         }
     }
-    if (BR > 0)
+    if (BR > 1)
         AllMemoryBarrierWithGroupSync(); // the vectors of this diagonal are read by the next one (the row below, the next block)
     }
 }

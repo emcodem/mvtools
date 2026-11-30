@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 #include "mvg.h"
@@ -39,12 +40,34 @@ namespace mvc_slang_search
       kern = R == 1 ? MVG_KERNEL(k_sband16_u8_r1) : R == 2 ? MVG_KERNEL(k_sband16_u8_r2) : MVG_KERNEL(k_sband16_u8_r4);
     else
       kern = R == 1 ? MVG_KERNEL(k_sband16_u16_r1) : R == 2 ? MVG_KERNEL(k_sband16_u16_r2) : MVG_KERNEL(k_sband16_u16_r4);
-    // dispatch dd runs the tiles (band b, tile dd - b); a group is a band
+    // dispatch dd runs the tiles (band b, tile dd - b); a group is a band. MVG_SDIAG_SKIP=0: also the bands without a
+    // block in their tile (they return at once), else only the bands whose diagonal range meets the tile
+    static const bool skip = [] {
+      const char *e = getenv("MVG_SDIAG_SKIP");
+      return !(e && e[0] == '0');
+    }();
+    auto dg = [&](int y) { return k * y + (bshift && y == nby - 1 ? 1 : 0); }; // diagonal of block (0, y)
     std::vector<mvg::SeqStep> steps;
     steps.reserve(nW + nB);
     for (int dd = 0; dd <= nW + nB - 2; dd++)
     {
-      const int b0 = std::max(0, dd - nW + 1), b1 = std::min(nB - 1, dd);
+      int b0 = std::max(0, dd - nW + 1), b1 = std::min(nB - 1, dd);
+      if (skip)
+      {
+        int lo = b1 + 1, hi = b0 - 1;
+        for (int b = b0; b <= b1; b++)
+        {
+          const int t0 = (dd - b) * W, t1 = t0 + W - 1;
+          const int y0 = b * R, y1 = std::min(b * R + R - 1, nby - 1);
+          if (dg(y0) <= t1 && dg(y1) + nbx - 1 >= t0)
+          {
+            lo = std::min(lo, b);
+            hi = std::max(hi, b);
+          }
+        }
+        b0 = lo;
+        b1 = hi;
+      }
       if (b0 <= b1)
         steps.push_back({ b1 - b0 + 1, b0, dd });
     }
