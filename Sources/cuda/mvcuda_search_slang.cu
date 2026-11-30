@@ -1,7 +1,14 @@
 // Host launcher of the Slang MAnalyse slice search (Sources/slang/search_fix.slang), see mvcuda_search_slang.h
 #include "mvcuda_search_slang.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <vector>
+#include <algorithm>
+#include <cstdlib>
 
 #include "mvg.h"
 #include "mvc_slang_prelude_search.h"
@@ -18,6 +25,50 @@ namespace mvc_slang_search
     for (int i = 0; i < N; i++)
       t.p[i] = (const P *)p[i < count && p[i] ? i : 0];
     return t;
+  }
+
+  // MVG_SDIAG_STATS=1: counters of the anti-diagonal search, printed at exit
+  namespace
+  {
+    struct DiagStats
+    {
+      bool on = getenv("MVG_SDIAG_STATS") && getenv("MVG_SDIAG_STATS")[0] == '1';
+      std::atomic<long long> calls{ 0 }, tails{ 0 }, disp{ 0 }, host_ns{ 0 }, an_calls{ 0 }, an_bad{ 0 };
+      ~DiagStats()
+      {
+        if (!on || !an_calls)
+          return;
+        std::fprintf(stderr,
+          "sdiag stats: analyse calls %lld (flagged bad -> CPU %lld = %.2f %%); level searches %lld (%lld tail), dispatches %lld "
+          "(%.1f per analyse call), host time in the launcher %.1f ms = %.2f us per dispatch, %.1f us per analyse call\n",
+          an_calls.load(), an_bad.load(), 100.0 * an_bad / an_calls, calls.load(), tails.load(), disp.load(),
+          (double)disp / an_calls, host_ns / 1e6, disp ? host_ns / 1e3 / disp : 0.0, host_ns / 1e3 / an_calls);
+      }
+    };
+    DiagStats &ds()
+    {
+      static DiagStats d;
+      return d;
+    }
+    void diag_stats_search(bool tail, int n, std::chrono::steady_clock::time_point t0)
+    {
+      DiagStats &d = ds();
+      if (!d.on)
+        return;
+      d.calls++;
+      d.tails += tail;
+      d.disp += n;
+      d.host_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    }
+  }
+
+  void diag_stats_call(bool bad)
+  {
+    DiagStats &d = ds();
+    if (!d.on)
+      return;
+    d.an_calls++;
+    d.an_bad += bad;
   }
 
   void search_fix16(int bytes, bool wf, cudaStream_t st, const FixArgs &fa, const void *src0, const void *const refs[16], int *pay,
@@ -53,6 +104,12 @@ namespace mvc_slang_search
     }();
     const bool tail = tail_blocks >= 0 ? nbx * nby <= tail_blocks : nbx * nby <= 2 * diags;
     const mvg::Kernel kern = bytes == 1 ? MVG_KERNEL(k_sdiag16_u8) : MVG_KERNEL(k_sdiag16_u16);
+    // MVG_SDIAG_O1=0: one Args build per dispatch (the first form), to compare the host cost
+    static const bool once = [] {
+      const char *e = getenv("MVG_SDIAG_O1");
+      return !(e && e[0] == '0');
+    }();
+    const auto t0 = std::chrono::steady_clock::now();
     auto launch = [&](const FixArgs &x, int groups) {
       mvg::Args a;
       a.val("a", x).tab("src0w", table<unsigned, 1>(s0, 1)).tab("rw32", table<unsigned, 16>(refs, 16))
@@ -63,32 +120,57 @@ namespace mvc_slang_search
     {
       d.n_slices = 1;
       launch(d, 1);
+      diag_stats_search(true, 1, t0);
       return 1;
     }
     d.n_slices = 0;
-    int n = 0;
+    // the block rows with a block on diagonal t: x = t - k * y - (bottom row ? bshift : 0) in [0, nbx)
+    std::vector<mvg::SeqStep> steps;
+    steps.reserve(diags);
     for (int t = 0; t <= last; t++)
     {
-      // the block rows with a block on diagonal t: x = t - k * y - (bottom row ? bshift : 0) in [0, nbx)
       int lo = nby, hi = -1;
-      for (int y = 0; y < nby; y++)
+      if (nby > 1)
       {
-        const int x = t - k * y - (y == nby - 1 ? bshift : 0);
-        if (x >= 0 && x < nbx)
+        // rows 0 .. nby - 2: t - k y in [0, nbx - 1]
+        const int ylo = t - nbx + 1 > 0 ? (t - nbx + k) / k : 0;
+        const int yhi = std::min(nby - 2, t / k);
+        if (ylo <= yhi)
         {
-          if (y < lo)
-            lo = y;
-          hi = y;
+          lo = ylo;
+          hi = yhi;
         }
+      }
+      const int xb = t - k * (nby - 1) - bshift;
+      if (xb >= 0 && xb < nbx)
+      {
+        lo = std::min(lo, nby - 1);
+        hi = nby - 1;
       }
       if (hi < 0)
         continue;
-      d.rticket_off = t;
-      d.prog_off = lo;
-      launch(d, hi - lo + 1);
-      n++;
+      steps.push_back({ hi - lo + 1, lo, t });
     }
-    return n;
+    if (!once)
+    {
+      for (const mvg::SeqStep &q : steps)
+      {
+        d.prog_off = q.v0;
+        d.rticket_off = q.v1;
+        launch(d, q.groups);
+      }
+    }
+    else
+    {
+      // the Args once; each dispatch patches the first block row (prog_off) and the diagonal (rticket_off)
+      mvg::Args a;
+      a.val("a", d).tab("src0w", table<unsigned, 1>(s0, 1)).tab("rw32", table<unsigned, 16>(refs, 16))
+        .tab("rw64", table<uint2, 16>(refs, 16)).rw("pay", pay).rw("glob", glob).rw("freq", freq);
+      const mvg::Seq q = { "a", offsetof(FixArgs, prog_off), offsetof(FixArgs, rticket_off), steps.data(), (int)steps.size() };
+      mvg::dispatch_seq(kern, dim3(256), st, a, q);
+    }
+    diag_stats_search(false, (int)steps.size(), t0);
+    return (int)steps.size();
   }
 
   void glob_interp(cudaStream_t st, const FixArgs &fa, int *pay, int *freq, int *glob)

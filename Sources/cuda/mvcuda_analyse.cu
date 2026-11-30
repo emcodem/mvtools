@@ -929,6 +929,8 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   }
   lap("analysis kernels");
   {
+    if (diag)
+      mvc_slang_search::diag_stats_call(bad != 0);
     if (bad)
       rc = MVCUDA_NEEDS_CPU;
   }

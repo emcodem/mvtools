@@ -55,6 +55,9 @@ namespace mvc_slang_search
   int search_diag16(int bytes, cudaStream_t st, const FixArgs &a, const void *src0, const void *const refs[16], int *pay,
     int *glob, int *freq);
 
+  // MVG_SDIAG_STATS=1: counts one finished analyse call that used the anti-diagonal search (bad: it asks for the CPU)
+  void diag_stats_call(bool bad);
+
   // k_glob_interp_s: the global vector of a level (into glob) and its interpolated predictions (into pay at a.vec_off) from
   // the coarser level's vectors (pay at a.coarse_off, a.c_blk_x x a.c_blk_y blocks); freq: the estimate's scratch
   void glob_interp(cudaStream_t st, const FixArgs &a, int *pay, int *freq, int *glob);

@@ -123,6 +123,14 @@ namespace mvg
     int count() const { return n_; }
     Kind kind(int i) const { return kind_[i]; }
     const char *name(int i) const { return name_[i]; }
+    // the index of the argument called name, -1 when there is none
+    int index_of(const char *name) const
+    {
+      for (int i = 0; i < n_; i++)
+        if (std::strcmp(name_[i], name) == 0)
+          return i;
+      return -1;
+    }
     const void *data(int i) const { return ptr_[i]; }
     size_t size(int i) const { return size_[i]; }
     // TAB arguments: the number of entries (N) and entry k (a device pointer)
@@ -176,8 +184,23 @@ namespace mvg
   void dump(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a);
   extern bool dump_enabled;
 
+  // one step of a dispatch sequence: the group count and the two ints patched into the plain-value struct
+  struct SeqStep
+  {
+    int groups, v0, v1;
+  };
+  // a sequence of dispatches of one kernel that share every argument except two ints of one plain-value argument (val):
+  // dispatch i patches the ints at byte offsets off0 / off1 of the struct to steps[i].v0 / v1 and uses steps[i].groups
+  // groups (0: skipped). The arguments are parsed once; a step costs a push-constant update and a dispatch.
+  struct Seq
+  {
+    const char *val;
+    size_t off0, off1;
+    const SeqStep *steps;
+    int n;
+  };
 #ifdef MVG_VULKAN
-  cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a);
+  cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a, const Seq *seq = nullptr);
 #endif
 
   inline cudaError_t dispatch(const Kernel &k, dim3 g, dim3 b, Stream s, Args &a)
@@ -190,6 +213,33 @@ namespace mvg
     if (dump_enabled)
       dump(k, g, b, s, a);
     return cudaLaunchKernel(k.fn, g, b, a.ptrs(), 0, s);
+#endif
+  }
+
+  inline cudaError_t dispatch_seq(const Kernel &k, dim3 b, Stream s, Args &a, const Seq &q)
+  {
+    if (!a.ok())
+      return cudaErrorInvalidValue;
+    const int vi = a.index_of(q.val);
+    if (vi < 0 || a.kind(vi) != Args::VAL || q.off1 + sizeof(int) > a.size(vi) || q.off0 + sizeof(int) > a.size(vi))
+      return cudaErrorInvalidValue;
+#ifdef MVG_VULKAN
+    return vk_dispatch(k, dim3(1), b, s, a, &q);
+#else
+    unsigned char *blob = (unsigned char *)a.ptrs()[vi];
+    for (int i = 0; i < q.n; i++)
+    {
+      if (q.steps[i].groups <= 0)
+        continue;
+      std::memcpy(blob + q.off0, &q.steps[i].v0, sizeof(int));
+      std::memcpy(blob + q.off1, &q.steps[i].v1, sizeof(int));
+      if (dump_enabled)
+        dump(k, dim3(q.steps[i].groups), b, s, a);
+      const cudaError_t e = cudaLaunchKernel(k.fn, dim3(q.steps[i].groups), b, a.ptrs(), 0, s);
+      if (e != cudaSuccess)
+        return e;
+    }
+    return cudaSuccess;
 #endif
   }
 }
