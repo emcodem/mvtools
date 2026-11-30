@@ -55,6 +55,12 @@ namespace mvc_slang_search
   int search_diag16(int bytes, cudaStream_t st, const FixArgs &a, const void *src0, const void *const refs[16], int *pay,
     int *glob, int *freq);
 
+  // k_sband16_*: the band walker (search_band.slang): groups of R teams, each team one block row, W diagonals per
+  // dispatch; the same arguments and results as search_diag16 (levels too small for it use the single-group tail there).
+  // R = 1, 2, 4. Returns the dispatch count.
+  int search_band16(int bytes, cudaStream_t st, const FixArgs &a, const void *src0, const void *const refs[16], int *pay,
+    int *glob, int *freq, int R, int W);
+
   // MVG_SDIAG_STATS=1: counts one finished analyse call that used the anti-diagonal search (bad: it asks for the CPU)
   void diag_stats_call(bool bad);
 

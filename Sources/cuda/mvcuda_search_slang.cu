@@ -123,6 +123,22 @@ namespace mvc_slang_search
       diag_stats_search(true, 1, t0);
       return 1;
     }
+    // MVG_SDIAG_R / MVG_SDIAG_W: the band walker (R teams = block rows per group, W diagonals per tile) for the levels that
+    // are not searched by the single-group tail; R 0 = one block per group, one diagonal per dispatch
+    static const int band_r = [] {
+      const char *e = getenv("MVG_SDIAG_R");
+      return e && e[0] ? atoi(e) : 0;
+    }();
+    static const int band_w = [] {
+      const char *e = getenv("MVG_SDIAG_W");
+      return e && e[0] ? std::max(1, atoi(e)) : 1;
+    }();
+    if (band_r > 0)
+    {
+      const int n = search_band16(bytes, st, d, src0, refs, pay, glob, freq, band_r, band_w);
+      diag_stats_search(false, n, t0);
+      return n;
+    }
     d.n_slices = 0;
     // the block rows with a block on diagonal t: x = t - k * y - (bottom row ? bshift : 0) in [0, nbx)
     std::vector<mvg::SeqStep> steps;
