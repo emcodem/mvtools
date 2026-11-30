@@ -39,7 +39,9 @@
 
 #include <cstddef>
 #include <cstring>
+#include <memory>
 #include <type_traits>
+#include <vector>
 
 namespace mvg
 {
@@ -78,6 +80,28 @@ namespace mvg
     // the kernel parameter limit of the oldest CUDA architecture built (sm_61: 4 KB); a multi-level search launch passes
     // about 3.2 KB (level block + buffer tables)
     static constexpr size_t MAX_BYTES = 4096;
+
+    Args() = default;
+    // a copy points into its own bytes
+    Args(const Args &o) { *this = o; }
+    Args &operator=(const Args &o)
+    {
+      if (this == &o)
+        return *this;
+      std::memcpy(blob_, o.blob_, o.used_);
+      for (int i = 0; i < o.n_; i++)
+      {
+        ptr_[i] = blob_ + ((const unsigned char *)o.ptr_[i] - o.blob_);
+        name_[i] = o.name_[i];
+        size_[i] = o.size_[i];
+        tab_n_[i] = o.tab_n_[i];
+        kind_[i] = o.kind_[i];
+      }
+      used_ = o.used_;
+      n_ = o.n_;
+      ok_ = o.ok_;
+      return *this;
+    }
 
     template <class T> Args &ro(const char *name, const T *p) { return put(name, RO, &p, sizeof p, alignof(T *)); }
     template <class T> Args &rw(const char *name, T *p) { return put(name, RW, &p, sizeof p, alignof(T *)); }
@@ -203,10 +227,46 @@ namespace mvg
   cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a, const Seq *seq = nullptr);
 #endif
 
+  // one launch (seq == false: grid groups) or dispatch sequence (seq == true: steps, patching val at off0 / off1) of a
+  // chain, see run_chain
+  struct ChainOp
+  {
+    Kernel k;
+    dim3 grid, block;
+    Args args;
+    bool seq = false;
+    const char *val = nullptr;
+    size_t off0 = 0, off1 = 0;
+    std::vector<SeqStep> steps;
+  };
+  using Chain = std::vector<std::unique_ptr<ChainOp>>;
+  // while set (per thread), dispatch / dispatch_seq append to this chain instead of recording on their stream
+  inline Chain *&collecting()
+  {
+    static thread_local Chain *c = nullptr;
+    return c;
+  }
+#ifdef MVG_VULKAN
+  // Runs a chain of dependent launches (each after the previous one, as on one stream) on the merger's stream, step
+  // by step interleaved with the other threads' chains (independent buffers: they run together), after the event
+  // `after`; returns when the chain has finished on the device.
+  cudaError_t run_chain(Chain &c, cudaEvent_t after);
+#endif
+
   inline cudaError_t dispatch(const Kernel &k, dim3 g, dim3 b, Stream s, Args &a)
   {
     if (!a.ok())
       return cudaErrorInvalidValue;
+    if (Chain *c = collecting())
+    {
+      std::unique_ptr<ChainOp> op(new ChainOp);
+      op->k = k;
+      op->grid = g;
+      op->block = b;
+      op->args = a;
+      c->push_back(std::move(op));
+      return cudaSuccess;
+    }
 #ifdef MVG_VULKAN
     return vk_dispatch(k, g, b, s, a);
 #else
@@ -223,6 +283,20 @@ namespace mvg
     const int vi = a.index_of(q.val);
     if (vi < 0 || a.kind(vi) != Args::VAL || q.off1 + sizeof(int) > a.size(vi) || q.off0 + sizeof(int) > a.size(vi))
       return cudaErrorInvalidValue;
+    if (Chain *c = collecting())
+    {
+      std::unique_ptr<ChainOp> op(new ChainOp);
+      op->k = k;
+      op->block = b;
+      op->args = a;
+      op->seq = true;
+      op->val = q.val;
+      op->off0 = q.off0;
+      op->off1 = q.off1;
+      op->steps.assign(q.steps, q.steps + q.n);
+      c->push_back(std::move(op));
+      return cudaSuccess;
+    }
 #ifdef MVG_VULKAN
     return vk_dispatch(k, dim3(1), b, s, a, &q);
 #else

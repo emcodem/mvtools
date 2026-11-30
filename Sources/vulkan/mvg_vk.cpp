@@ -29,6 +29,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <thread>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -447,11 +449,15 @@ namespace
   }
 }
 
+// set when the chain merger (run_chain) has its stream: that stream keeps the last queue to itself (2+ queues)
+static std::atomic<bool> g_merge_lane{ false };
+
 struct MvgVkStream
 {
   std::mutex m;
   int qi = 0; // its queue (Dev::q); with MVG_VK_QROLES chosen per submission
   bool analysis = false; // leased analysis stream (long submissions); the others are short-work streams
+  bool merge_lane = false; // the chain merger's stream: the last queue
   VkCommandPool pool = VK_NULL_HANDLE;
   VkSemaphore tl = VK_NULL_HANDLE;
   uint64_t submitted = 0; // value signalled by the last submission
@@ -640,8 +646,14 @@ struct MvgVkStream
   {
     Dev &d = D();
     static const bool roles = !std::getenv("MVG_VK_QROLES") || std::atoi(std::getenv("MVG_VK_QROLES")) != 0;
+    if (roles && d.nq >= 2 && merge_lane)
+      return d.nq - 1;
     if (!roles || d.nq < 2 || !analysis)
       return roles && d.nq >= 2 ? 0 : qi;
+    // with the merger: queues 1 .. nq - 2 (none with 2 queues: queue 0, next to the short work)
+    const int last = g_merge_lane.load() ? d.nq - 2 : d.nq - 1;
+    if (last < 1)
+      return 0;
     int busy[8] = {};
     {
       std::lock_guard<std::mutex> lk(d.stmu);
@@ -655,7 +667,7 @@ struct MvgVkStream
         }
     }
     int best = 1;
-    for (int q = 2; q < d.nq; q++)
+    for (int q = 2; q <= last; q++)
       if (busy[q] < busy[best])
         best = q;
     return (busy[best] > 0 && busy[0] == 0) ? 0 : best;
@@ -2446,6 +2458,205 @@ namespace mvg
             return e;
         }
     return cudaSuccess;
+  }
+
+  // ---- the chain merger (run_chain): one thread and one analysis stream per process. Every round records the next
+  // step of each active chain (chains use separate buffers: the hazard tracking puts no barrier between them, one per
+  // round between a chain's steps), so independent chains share each dispatch slot of the device. A chunk of rounds is
+  // one submission; a chain that ends in it gets its event there.
+  namespace
+  {
+    struct MergeJob
+    {
+      Chain *c = nullptr;
+      cudaEvent_t after = nullptr;
+      std::vector<std::unique_ptr<VkPrep>> prep;
+      size_t op = 0, step = 0;
+      cudaEvent_t done = nullptr; // recorded after the chain's last step
+      cudaError_t err = cudaSuccess;
+      bool recorded = false;
+      std::mutex m;
+      std::condition_variable cv;
+    };
+
+    struct Merger
+    {
+      std::mutex m;
+      std::condition_variable cv;
+      std::vector<MergeJob *> in; // chains handed over, not admitted yet
+      cudaStream_t st = nullptr;
+      cudaEvent_t ring[16] = {}; // one per submitted chunk (the last 16)
+      unsigned long long chunk = 0;
+      int rounds = 24; // rounds per submission (MVG_AN_MERGE_C)
+      int ahead = 2;  // submitted chunks the device has not finished, at most (MVG_AN_MERGE_AHEAD): a chain handed
+                      // over joins the rounds this close to the device
+      std::atomic<unsigned long long> n_rounds{ 0 }, n_steps{ 0 }, n_chains{ 0 }, n_chunks{ 0 };
+    };
+
+    // skips ops without a step; true when the chain has ended
+    bool merge_skip(MergeJob &j)
+    {
+      while (j.op < j.c->size() && (*j.c)[j.op]->seq && j.step >= (*j.c)[j.op]->steps.size())
+      {
+        j.op++;
+        j.step = 0;
+      }
+      return j.op >= j.c->size();
+    }
+
+    void merge_finish(Merger &g, MergeJob *j)
+    {
+      if (cudaEventCreateWithFlags(&j->done, cudaEventDisableTiming) != cudaSuccess ||
+          cudaEventRecord(j->done, g.st) != cudaSuccess)
+      {
+        if (j->done)
+          cudaEventDestroy(j->done);
+        j->done = nullptr;
+        cudaStreamSynchronize(g.st); // the caller frees the chain's buffers when it returns
+        if (j->err == cudaSuccess)
+          j->err = cudaErrorLaunchFailure;
+      }
+      std::lock_guard<std::mutex> lk(j->m);
+      j->recorded = true;
+      j->cv.notify_all();
+    }
+
+    void merger_run(Merger &g)
+    {
+      std::vector<MergeJob *> act, fresh, fin;
+      for (;;)
+      {
+        {
+          std::unique_lock<std::mutex> lk(g.m);
+          if (act.empty())
+            g.cv.wait(lk, [&] { return !g.in.empty(); });
+          fresh.swap(g.in);
+        }
+        for (MergeJob *j : fresh)
+        {
+          j->prep.resize(j->c->size());
+          for (size_t i = 0; i < j->c->size() && j->err == cudaSuccess; i++)
+          {
+            const ChainOp &o = *(*j->c)[i];
+            const Seq q = { o.val, o.off0, o.off1, nullptr, 0 };
+            j->prep[i].reset(new VkPrep);
+            j->err = vk_prepare(o.k, o.block, o.args, o.seq ? &q : nullptr, *j->prep[i]);
+          }
+          if (j->err == cudaSuccess && j->after && cudaStreamWaitEvent(g.st, j->after, 0) != cudaSuccess)
+            j->err = cudaErrorLaunchFailure;
+          if (j->err != cudaSuccess || merge_skip(*j))
+            fin.push_back(j);
+          else
+            act.push_back(j);
+          g.n_chains++;
+        }
+        fresh.clear();
+        {
+          MvgVkStream *s = S(g.st);
+          std::lock_guard<std::mutex> lk(s->m);
+          for (int r = 0; r < g.rounds && !act.empty(); r++)
+          {
+            g.n_rounds++;
+            for (size_t i = 0; i < act.size();)
+            {
+              MergeJob *j = act[i];
+              const ChainOp &o = *(*j->c)[j->op];
+              const cudaError_t e = o.seq ? vk_record(*j->prep[j->op], s, dim3(1), &o.steps[j->step], g.st)
+                                          : vk_record(*j->prep[j->op], s, o.grid, nullptr, g.st);
+              g.n_steps++;
+              if (o.seq)
+                j->step++;
+              else
+                j->op++;
+              if (e != cudaSuccess)
+                j->err = e;
+              if (e != cudaSuccess || merge_skip(*j))
+              {
+                fin.push_back(j);
+                act.erase(act.begin() + i);
+              }
+              else
+                i++;
+            }
+          }
+        }
+        // the end of the chunk: an event per ended chain (each record submits) and the chunk's event; then wait until the
+        // device is at most `ahead` chunks behind
+        g.n_chunks++;
+        for (MergeJob *j : fin)
+          merge_finish(g, j);
+        fin.clear();
+        cudaEventRecord(g.ring[g.chunk % 16], g.st);
+        g.chunk++;
+        if (g.chunk > (unsigned long long)g.ahead)
+          cudaEventSynchronize(g.ring[(g.chunk - 1 - g.ahead) % 16]);
+      }
+    }
+
+    Merger &merger()
+    {
+      static Merger *g = [] {
+        Merger *m = new Merger; // never destroyed: its thread lives as long as the process
+        if (cudaStreamCreateWithFlags(&m->st, cudaStreamNonBlocking | MVG_STREAM_ANALYSIS) != cudaSuccess)
+          m->st = nullptr;
+        for (cudaEvent_t &e : m->ring)
+          cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
+        if (const char *e = std::getenv("MVG_AN_MERGE_C"))
+          if (std::atoi(e) > 0)
+            m->rounds = std::atoi(e);
+        if (const char *e = std::getenv("MVG_AN_MERGE_AHEAD"))
+          m->ahead = std::min(15, std::max(1, std::atoi(e)));
+        if (env_on("MVG_AN_MERGE_STATS"))
+          std::atexit([] {
+            Merger &x = merger();
+            const double r = (double)x.n_rounds.load();
+            std::fprintf(stderr, "merge stats: chains %llu, rounds %llu, steps %llu (%.2f chains per round), submissions %llu\n",
+              x.n_chains.load(), x.n_rounds.load(), x.n_steps.load(), r > 0 ? x.n_steps.load() / r : 0.0, x.n_chunks.load());
+          });
+        if (m->st)
+        {
+          {
+            std::lock_guard<std::mutex> lk(S(m->st)->m);
+            S(m->st)->merge_lane = true;
+          }
+          g_merge_lane = true;
+          std::thread([m] { merger_run(*m); }).detach();
+        }
+        return m;
+      }();
+      return *g;
+    }
+  }
+
+  cudaError_t run_chain(Chain &c, cudaEvent_t after)
+  {
+    if (!ready())
+      return fail(cudaErrorNoDevice);
+    if (c.empty())
+      return cudaSuccess;
+    Merger &g = merger();
+    if (!g.st)
+      return fail(cudaErrorLaunchFailure);
+    MergeJob j;
+    j.c = &c;
+    j.after = after;
+    {
+      std::lock_guard<std::mutex> lk(g.m);
+      g.in.push_back(&j);
+    }
+    g.cv.notify_one();
+    {
+      std::unique_lock<std::mutex> lk(j.m);
+      j.cv.wait(lk, [&] { return j.recorded; });
+    }
+    cudaError_t e = j.err;
+    if (j.done)
+    {
+      if (cudaEventSynchronize(j.done) != cudaSuccess && e == cudaSuccess)
+        e = cudaErrorLaunchFailure;
+      cudaEventDestroy(j.done);
+    }
+    return e;
   }
 
   // name of the device in use, or why there is none (for the library's info entry points)

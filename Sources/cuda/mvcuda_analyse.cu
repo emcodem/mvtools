@@ -14,6 +14,7 @@
 #include "mvcuda_refine.cuh"
 #include "mvcuda_search_slang.h"
 #include "mvcuda_wave_slang.h"
+#include "mvg.h"
 
 #include <cuda_runtime.h>
 
@@ -524,6 +525,24 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
     return e && e[0] ? std::min(8, std::max(1, atoi(e))) : 1;
   }();
   int *dup_pay[8] = {}, *dup_glob[8] = {}, *dup_freq[8] = {};
+  // the anti-diagonal levels and the result copy as a chain for the merger (mvg::run_chain: recorded interleaved with
+  // the other threads' calls, which then share the dispatches); MVG_AN_MERGE=0: recorded on the call's stream
+#ifdef MVG_VULKAN
+  static const bool merge_allowed = [] {
+    const char *e = getenv("MVG_AN_MERGE");
+    const char *r = getenv("MVG_SDIAG_R");
+    return !(e && e[0] == '0') && !(r && atoi(r) > 0);
+  }();
+  const bool merge = diag && merge_allowed && h_stage && dup_k <= 1;
+#else
+  const bool merge = false;
+#endif
+  mvg::Chain chain;
+  cudaEvent_t pre_done = nullptr; // the call's stream after the work before the chain
+  struct CollectOff
+  {
+    ~CollectOff() { mvg::collecting() = nullptr; }
+  };
   // Everything up to the copy of the result, queued without a host wait: the super frames (cache), the buffers, the
   // kernels, the copy. 0 or the error.
   auto issue = [&]() -> int {
@@ -627,6 +646,9 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
     }
     bool wave_gen = false;
     bool prev_fix = false; // slice path: the coarser level ran k_search_fix (with glob_tail)
+    CollectOff collect_off; // (also on the early returns)
+    if (merge)
+      mvg::collecting() = &chain;
     if (diag && dup_k > 1)
     {
       for (int i = 0; i + 1 < dup_k; i++)
@@ -919,6 +941,12 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       AN_CHECK(cudaMemcpyAsync(payload, d_pay, pay_bytes, cudaMemcpyDeviceToHost, st));
       AN_CHECK(cudaMemcpyAsync(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost, st));
     }
+    if (merge)
+    {
+      mvg::collecting() = nullptr;
+      AN_CHECK(cudaEventCreateWithFlags(&pre_done, cudaEventDisableTiming));
+      AN_CHECK(cudaEventRecord(pre_done, st));
+    }
   }
   return 0;
 #undef AN_CHECK
@@ -942,6 +970,14 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   });
   if (rc)
     goto done;
+#ifdef MVG_VULKAN
+  if (merge && mvg::run_chain(chain, pre_done) != cudaSuccess)
+  {
+    std::fprintf(stderr, "mvcuda: merged search chain failed\n");
+    rc = -2;
+    goto done;
+  }
+#endif
   if (h_stage)
   {
     memcpy(payload, h_stage, pay_bytes);
@@ -956,6 +992,8 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   }
 
 done:
+  if (pre_done)
+    cudaEventDestroy(pre_done);
   // leased_call has waited for the stream in every case: the buffers can go back
   // a buffer of a completed self-finishing call has its state cleared: back to the wave pool (else the general pool)
   if (self_finish && d_pay && (rc == 0 || rc == MVCUDA_NEEDS_CPU))
