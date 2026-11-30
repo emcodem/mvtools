@@ -37,6 +37,7 @@
 #include "mvc_slang_prelude.h"
 #endif
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <cstdlib>
@@ -281,9 +282,9 @@ namespace mvg
   // Kernels whose groups wait for other groups of the same launch (a group polls a counter that an earlier group
   // raises) only finish when every group they wait for keeps running. CUDA guarantees that for a cooperative launch
   // (every group resident at once), not for a plain one. Such a kernel takes its work by ticket, so it runs with any
-  // number of groups: coop_groups is the most the device holds at once (0: no cooperative launch on this device),
-  // dispatch_coop the launch with at most that many groups. MVG_COOP=0 (comparisons only): plain launches, no limit.
-  // MVG_COOP_MAX=n (tests only): coop_groups at most n.
+  // number of groups: coop_groups is the grid to use (at most what the device holds at once; 0: no cooperative launch
+  // on this device), dispatch_coop the launch. MVG_COOP=0 (comparisons only): plain launches, no limit.
+  // MVG_COOP_MAX=n (tests only): n groups instead of the default.
   inline bool coop_off()
   {
     static const bool off = [] {
@@ -334,10 +335,17 @@ namespace mvg
       && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess
       && cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k.fn, threads, 0) == cudaSuccess)
       n = per * sms;
-    // MVG_COOP_MAX=n (tests only): at most n groups, as on a small device
+    // A cooperative launch starts only when all its groups fit at once: a grid that fills the device waits until the
+    // device is nearly empty, so the searches of the frames in flight stop overlapping (QTGMC on a 20-SM device: -13 %
+    // HD / -17 % SD with the full grid). About 0.4 groups per SM (at least 8) was the fastest there (+5 % HD / +18 % SD
+    // against the plain launch) and costs nothing on a 170-SM device.
+    const int want = std::max(8, sms * 2 / 5);
+    if (n > want)
+      n = want;
+    // MVG_COOP_MAX=n (tests only): at most n groups instead (still at most what the device holds)
     if (const char *e = std::getenv("MVG_COOP_MAX"))
-      if (std::atoi(e) > 0 && std::atoi(e) < n)
-        n = std::atoi(e);
+      if (std::atoi(e) > 0 && n > 0)
+        n = std::min(std::atoi(e), per * sms);
     cache.push_back({ k.fn, threads, n });
     return n;
 #endif
