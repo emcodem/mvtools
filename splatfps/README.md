@@ -78,10 +78,12 @@ twice); fields 126 -> 8.2 (assignment 49 -> 1.5, local fallback 12 -> 1.7); buil
 
 `CudaSplatFps(clip, num, den, exact=false)`: a device context in mvtools_cuda (`mvcuda_splat_ctx_*`: source pictures
 uploaded and analysed once, fields kept per picture). exact=true gives the frames of the exact CPU path; exact=false
-(FMA, single-precision exp, atomic splats) differs by a few dozen codes +-1 per frame. Kernels: build in
-`Sources/cuda/mvcuda_splat.cuh`, ME pictures / match errors / local fallback / pair-statistic sums in
-`mvcuda_splat_me.cuh`, phase correlation / refinement / assignment in `mvcuda_splat_mo.cuh`, compiled twice as
-`mvcuda_splat_exact.cu` (`-fmad=false`) and `mvcuda_splat_fast.cu`. Returns normal frames (no device-token output
+(FMA, single-precision exp, atomic splats) differs by a few dozen codes +-1 per frame. Kernels: written in Slang
+(`Sources/slang/splat_exact.slang`, `splat_fast.slang`, `splat_hot.slang`, phase correlation in `splat_pcorr.slang`,
+shared code in `mvc_splat_*.slang`); the host driver is `Sources/cuda/mvcuda_splat.cuh` (build), `mvcuda_splat_me.cuh`
+(ME pictures, match errors, local fallback, pair-statistic sums) and `mvcuda_splat_mo.cuh` (phase correlation,
+refinement, assignment), compiled twice as `mvcuda_splat_exact.cu` (`-fmad=false`) and `mvcuda_splat_fast.cu`.
+Returns normal frames (no device-token output
 yet). Speed at 1080p 50 -> 59.94 (RTX 5090, High priority): about 200 fps, host-bound; GPU time per source picture
 (kernels only) about 2.4 ms. MT_SERIALIZED.
 

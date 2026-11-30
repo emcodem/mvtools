@@ -10,7 +10,8 @@ reference .md files (links to online resources are fine).
 
 - `mvtools2.dll` / `libmvtools2.so`: the mvtools filters; the GPU versions are separate names (CudaMSuper, CudaMAnalyse,
   CudaMRecalculate, CudaMCompensate, CudaMDegrain1..6 / N, CudaMFlowFps; same parameters, D8); M* are pure CPU.
-- `mvtools_cuda.dll` / `libmvtools_cuda.so`: every CUDA kernel, the device frame registry, NVOFA. C API in
+- `mvtools_cuda.dll` / `libmvtools_cuda.so`: every GPU kernel (written in Slang, compiled to CUDA at build time; see
+  "Kernels in Slang"), the device frame registry, NVOFA. C API in
   `Sources/cuda/mvcuda.h` (no CUDA types in the plugins), static CUDA runtime (only the driver is needed). Loaded at run
   time; missing library, no device (cc < 6) or an API mismatch = the Cuda* filters cannot run (creation error, or the
   CPU path with `cuda_cpu_fallback`).
@@ -20,7 +21,40 @@ reference .md files (links to online resources are fine).
 - `avstp.dll`: thread pool. With it the CPU search runs in `min(threads, 64, blkY / 4)` slices, which changes vectors at
   slice borders; the GPU uses the same count. Without a pool (VapourSynth, Linux) CPU and GPU use 1 slice.
 - `mvtools_vsbridge`: AviSynth+ API shim for VapourSynth (below).
-- **Library API version** (`MVCUDA_API_VERSION`, now 23) is checked at load; every bump needs all DLLs from one build.
+- **Library API version** (`MVCUDA_API_VERSION`, now 34) is checked at load; every bump needs all DLLs from one build.
+
+## Kernels in Slang (`Sources/slang`, `cudaconvolution/src/slang`; DECISIONS.md D13)
+
+- Every kernel has one Slang source; the hand-written CUDA kernels were deleted after each Slang module matched them
+  (same output, kernel time within a few per cent). slangc turns each `<module>.slang` into `<module>_slang.cu` in the
+  build folder; shared code sits in `mvc_*.slang` modules (imported, not compiled alone). The generated source is
+  included by one launcher `.cu` per module (`Sources/cuda/mvcuda_*_slang.cu`), after `mvg.h`.
+- `mvg` (`Sources/cuda/mvg.h`) is the launch layer: a kernel, a grid, a block, a stream and an argument list in the
+  order of the entry point's parameters (`Args::ro / rw / val / tab / block`). On CUDA a dispatch is one
+  `cudaLaunchKernel` (no extra cost; buffer parameters are plain device pointers, `SLANG_CUDA_STRUCTURED_BUFFER_NO_COUNT`).
+  The same sources also compile to SPIR-V for an experimental Vulkan backend (`Sources/vulkan`, `MVTOOLS_VULKAN`, default
+  off, not shipped): buffers become bindings / device addresses, plain values a push-constant block.
+- CUDA-only code paths inside a Slang source use `__target_switch` (warp intrinsics without Slang's mask tracking,
+  64-bit sums, tensor-core NNEDI3); other targets get portable forms with the same results.
+- `slangc` is needed at build time only (`cmake/MvtoolsSlang.cmake`: `SLANGC_EXECUTABLE`, `SLANG_DIR`, the PATH, else the
+  pinned release is downloaded and hash-checked); the kernels are tested with the pinned version.
+
+## Groups that wait for each other (cooperative launch; DECISIONS.md D14)
+
+- Some search kernels let a group wait for rows that other groups write (wavefront progress counters, tickets):
+  `k_sfix16w_*` (fine levels, persistent rows by ticket), `k_wfix16_*` (coarse levels), `k_wave` / `k_wavg`
+  (`search_wave.slang`). Such a wait only ends when every group it waits for keeps running, which CUDA guarantees only
+  for a cooperative launch (all groups resident at once). So these kernels run through `mvg::dispatch_coop` with the grid
+  from `mvg::coop_groups`: about 0.4 groups per SM, at least 8, at most what the device holds at once; the kernels take
+  their rows by ticket, so any grid gives the same result. Nothing else waits on another group.
+- Without a cooperative launch (the Vulkan backend, which gives no forward-progress guarantee between groups, or a
+  device without it) the `meander=false` search with fixed plans (16x16 blocks, the QTGMC presets up to Slow) runs as an
+  anti-diagonal schedule instead (`k_sdiag16_*`, `search_fix.slang`): one dispatch per anti-diagonal of blocks, no
+  waits, the same vectors. The `k_wave` / `k_wavg` cases (ChromaMotion, trymany, predictor clips, Slower and up) go to the
+  CPU there (exact). The slice search (`meander=true`, one group per slice) never waits on another group.
+- Switches (tests and comparisons only): `MVG_COOP=0` plain launches (unsafe), `MVG_COOP_MAX=n` grid, `MVCUDA_WAVE_DIAG=0/1`
+  forces the anti-diagonal path off / on. The band walker (`k_sband16_*`, `MVG_SDIAG_R` / `MVG_SDIAG_W`) is an
+  experiment, off by default.
 
 ## Exactness rule
 
@@ -77,7 +111,13 @@ reference .md files (links to online resources are fine).
 - Results go to pinned host memory written by kernels through UVA (`host_out`, `k_pay_out`): no D2H copies.
 - Fused QTGMC kernels cut launches (`k_kobs`, `k_sharp_limit`, Binomial0, BackBlend).
 
-## Search kernels (`Sources/cuda/mvcuda_analyse.cu`, `mvcuda_refine.cuh`)
+## Search kernels (host: `Sources/cuda/mvcuda_analyse.cu`; kernels: `Sources/slang/search_*.slang`, `mvc_search.slang`)
+
+The names below are the kernels as first written in CUDA; their Slang forms keep the structure, shared-memory protocol
+and launch shape. Slang entry points (`search_fix.slang`): k_search_fix EV 1 (luma 16x16) = `k_sfix16_*`, its other
+block geometries = `k_sfix_e*`, its fine-level wavefront form = `k_sfix16w_*`, k_wfix = `k_wfix16_*`; the general-plan
+slice search with trymany = `k_stm_*`, with exhaustive radius > 3 = `k_sgx_*`; k_wave (fixed plans) and k_wavg
+(general plans, trymany, predictor clips) in `search_wave.slang`.
 
 - Bit-exact port of PseudoEPZSearch / Refine: a candidate wins only with strictly lower cost, first on ties. Batches
   around a fixed centre are evaluated in parallel and folded in CPU order. nLambda math IEEE-exact, no FMA contraction.
@@ -109,12 +149,12 @@ reference .md files (links to online resources are fine).
   launch by about 12 %). Per block about 2.6x faster than k_wave (2026-11-26: HD L0 1.69 vs 4.4 us per block).
   `MVCUDA_WAVE_FIX=0` forces k_wave.
 - **Packed SADs** (`pk_row`): a lane takes 4 columns of every 4th / 8th row; 8 bit `__vsadu4`, 16 bit `__vsadu2`.
-  `MVCUDA_WAVE_PACK=0` / `MVCUDA_SEARCH_PACK=0` for A/B.
+  `MVCUDA_WAVE_PACK=0` for A/B (`MVCUDA_SEARCH_PACK` went with the hand-written slice kernel).
 - **exhaustive_fast** (k_search, radius > 3): one block-wide minimum of (cost << 15 | ring index) when every cost part is
   >= 0, else sequential batches; reference window in shared memory, pruning by vector cost. `MVCUDA_EXH_FAST=0`.
 - **trymany_par**: the 7 Refines in parallel warps (inputs via shared `TmIn`); dependent Refines afterwards in warp 0;
   exhaustive radius <= 3 shares one SAD table per distinct start vector; other types through `WarpChecker`. Also in
-  k_wave GEN. `MVCUDA_TM_PAR=0` = old forms.
+  k_wave GEN (the sequential old forms were removed with the hand-written CUDA).
 - search_coarse / trymanyall: refine type per level (`lvl_type[l]`), try_many at level 0 with 2+ levels.
 - MRecalculate (`mvcuda_recalc.cu`): blocks independent (one warp each); slices only change the first rows' nLambda.
 - Limits (`GpuBackend::search_supported`, `mvc_refine::max_param`): exhaustive radius 1..64, other types 24 (one
@@ -158,7 +198,9 @@ reference .md files (links to online resources are fine).
 
 - CMake only (`build_windows.ps1`, `build_linux.sh`); upstream's `mvtools.sln` / vcxproj are not maintained here and
   have no GPU or VapourSynth parts. CUDA 12.8-12.x (12.9; CUDA 13 dropped Pascal / Volta); MSVC 14.4x toolset.
-  Default archs: SASS 6.1-12.0 plus PTX 6.0 / 8.0.
+  Arch sets: `-CudaArchSet full` (releases: SASS 6.1-12.0 plus PTX 6.0 / 8.0) and `nightly` (default: one SASS per
+  generation, faster build). The fatbinary stays uncompressed (compressed ones need R550+ drivers). slangc runs before
+  nvcc (see "Kernels in Slang").
 - Linux: export only the entry points (`cmake/plugin_exports.map`; exporting everything makes `AVS_linkage` resolve to
   libavisynth's copy and crash). `dynlib::open` refuses truncated ELF files (glibc dlopen SIGBUS). Release builds in
   docker ubuntu:22.04 with dynamic libstdc++: static libstdc++ aborts when AviSynth errors cross .so boundaries.

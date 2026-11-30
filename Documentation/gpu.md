@@ -41,6 +41,8 @@ This page describes what the functions do now (library API version 33). Design n
 | `mvtools_cuda.dll` | root CMake (CUDA 12.9 toolkit; on Windows with the MSVC 14.4x toolset, v143. CUDA 13 is not used: it has no Pascal / Volta targets) | Must sit next to `mvtools2.dll`. Static CUDA runtime: only the NVIDIA driver is needed at run time |
 | `cudafilters.dll` | root CMake | Optional. Must sit in the same folder as the other two |
 
+The GPU kernels are written in Slang and compiled to CUDA when `mvtools_cuda` is built, so the build needs `slangc`
+(CMake finds it or downloads the pinned release, README "Build Instructions"); nothing of Slang is needed at run time.
 Build with `build_windows.ps1` or `build_linux.sh` (README "Build Instructions"); on Linux the files are
 `libmvtools2.so`, `libmvtools_cuda.so`, `libcudafilters.so`. Upstream's `mvtools.sln` / vcxproj files have no GPU or
 VapourSynth parts.
@@ -567,9 +569,9 @@ Read once per process.
 | `MVCUDA_SPIN` | Waits for the GPU spin a CPU core instead of sleeping |
 | `MVCUDA_TIMING` | Kernel timings to stderr |
 
-For comparisons only (same output, older or slower code forms): `MVCUDA_TM_PAR=0` (trymany refines one after the
-other), `MVCUDA_EXH_FAST=0` (no parallel exhaustive pass), `MVCUDA_SEARCH_PACK=0` / `MVCUDA_WAVE_PACK=0` (no packed
-SADs), `MVCUDA_SEARCH_FIX=0` (the general slice kernel also for the ring / hexagon / UMH searches of the QTGMC presets),
+For comparisons only (same output, older or slower code forms): `MVCUDA_EXH_FAST=0` (no parallel exhaustive pass),
+`MVCUDA_WAVE_PACK=0` (no packed SADs in the wavefront search), `MVCUDA_NNEDI3_MMA=0` (CudaNNEDI3 without the tensor
+cores), `MVCUDA_SEARCH_FIX=0` (the general slice kernel also for the ring / hexagon / UMH searches of the QTGMC presets),
 `MVCUDA_WAVE_FIX=0` (`meander=false` with the fixed searches of the QTGMC presets on the general wavefront kernel instead of
 the faster one),
 `MVCUDA_NOPIN` (no pinned host staging).

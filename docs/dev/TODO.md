@@ -60,6 +60,20 @@ Mark an item done by deleting it here (the commit message says what was done). *
   CPU where nnedi3 does not take its AVX2 + FMA path (AVX-512, older CPUs), stops with the CudaNNEDI3 / lookup-table
   creation error unless the script sets it.
 
+## Slang kernels / cooperative launch / Vulkan (DECISIONS D13, D14)
+
+- Cooperative launch on Pascal (sm_61) and older drivers: untested (needs such a card; the release build has the code).
+- HD QTGMC Slow about 3 % slower with the cooperative launch on the RTX 5090 (SD unchanged): not explained.
+- Release 2026-12-01 timing against 2026-11-27: Fast / Slow / Slower equal or faster, Placebo PAL 11.4 -> 11.6 s,
+  HD 8.5 -> 9.0 s (Placebo is dominated by the CPU noise clip and noisy; check with repeated runs).
+- Dead code from the port: `mvg::slang_on` / the `MVC_SLANG` module switch has no callers any more; its comments in
+  `mvg.h`, `mvg_cuda.cu` and `Sources/cuda/CMakeLists.txt` still describe the hand-CUDA transition.
+- Vulkan (not shipped): the anti-diagonal search is exact but slower than CUDA (QTGMC SD Fast 2.27 vs 1.38 ms, HD Slow
+  8.6 vs 5.7 ms per frame on an RTX 5090); speed work paused. `k_wave` / `k_wavg` (ChromaMotion, Slower and up) have no
+  wait-free form yet and run on the CPU there. More than 2 queues: **User**.
+- `mvtools_cuda.dll` grew from 263 to 402 MB (full arch set, uncompressed by decision); look at what the Slang
+  instances add if size matters.
+
 ## SplatFps (branch splatfps, own DLL splatfps.dll)
 
 1. Modular split (D12), left over: the NVOFA raw grid as a vector source; `CudaSplatAnalyse` with token candidate
