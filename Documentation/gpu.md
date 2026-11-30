@@ -11,7 +11,7 @@ This page covers the CUDA part of this mvtools build:
 Until 2026-11-02 the mvtools2 GPU paths were switched on with a `gpu=true` parameter on MSuper, MAnalyse, ...; that
 parameter is gone. MSuper, MAnalyse and the other M* functions are the CPU filters, as upstream.
 
-This page describes what the functions do now (library API version 33). Design notes for developers:
+This page describes what the functions do now (library API version 34). Design notes for developers:
 `docs/dev/ARCHITECTURE.md`.
 
 ## Principles
@@ -40,6 +40,24 @@ This page describes what the functions do now (library API version 33). Design n
 | `mvtools2.dll` | root CMake | The plugin as before |
 | `mvtools_cuda.dll` | root CMake (CUDA 12.9 toolkit; on Windows with the MSVC 14.4x toolset, v143. CUDA 13 is not used: it has no Pascal / Volta targets) | Must sit next to `mvtools2.dll`. Static CUDA runtime: only the NVIDIA driver is needed at run time |
 | `cudafilters.dll` | root CMake | Optional. Must sit in the same folder as the other two |
+| `mvtools_gpu.dll` | root CMake with `-DMVTOOLS_VULKAN=ON` | Optional, experimental: the same kernels on Vulkan, for GPUs without CUDA (see "Vulkan") |
+
+### Vulkan (experimental)
+
+`mvtools_gpu.dll` (`libmvtools_gpu.so`) is the GPU library built from the same Slang kernels for Vulkan 1.3. The plugins
+use it only when `mvtools_cuda` finds no usable NVIDIA GPU (AMD, Intel, or an NVIDIA card without a CUDA driver);
+`MVTOOLS_GPU_BACKEND=vulkan` forces it, `MVTOOLS_GPU_BACKEND=cuda` forces CUDA. With an NVIDIA GPU and its driver
+nothing changes.
+
+- Same output as CUDA and the CPU (checked on an RTX 5090 and an Intel integrated GPU; AMD GPUs are not tested yet).
+- Every `Cuda*` function of mvtools2 and cudafilters, except the NVIDIA hardware paths (`CudaNVOFAnalyse`, nvencmv's
+  `CudaNVENCAnalyse`). MAnalyse searches without a Vulkan kernel (ChromaMotion, trymany, temporal predictor clips: QTGMC
+  Slower and up) compute those frames on the CPU, with the same vectors.
+- Slower than CUDA on the same NVIDIA card (RTX 5090, QTGMC SD Fast about 2.3 instead of 1.4 ms per frame).
+- Device: the first suitable discrete GPU, else any suitable one; `MVG_VK_DEVICE` (index or part of the name) picks one.
+  `mvtools_gpu: using Vulkan device ...` on stderr shows the choice.
+- CudaConvolution has its own Vulkan build, `CudaConvolution_vk.dll`: load it instead of `CudaConvolution.dll`, never
+  both (they register the same functions).
 
 The GPU kernels are written in Slang and compiled to CUDA when `mvtools_cuda` is built, so the build needs `slangc`
 (CMake finds it or downloads the pinned release, README "Build Instructions"); nothing of Slang is needed at run time.
@@ -563,6 +581,8 @@ Read once per process.
 
 | Variable | Effect |
 |---|---|
+| `MVTOOLS_GPU_BACKEND` | `cuda` or `vulkan`: which GPU library the plugins load (default: `mvtools_cuda` when it finds an NVIDIA GPU, else `mvtools_gpu`, see "Vulkan") |
+| `MVG_VK_DEVICE` | Vulkan library only: the device to use, by index or part of its name |
 | `MVCUDA_DEVICE=n` | Use CUDA device n (it must have compute capability 6.0 or newer) |
 | `MVCUDA_CACHE_MB=n` | Fixed byte budget of the device frame registry (token frames, uploaded pictures and the super pyramids kept with them), in MB. Default: automatic; starts at 256 MB (or 128 frames, whichever is larger, at most 1024 MB) and grows while frames have to be made again, up to a third of the free device memory at first use, at most 4096 |
 | `MVCUDA_WAVE=0` | MAnalyse with `meander=false` uses the slice kernel instead of the wavefront kernel (for comparisons) |

@@ -54,6 +54,7 @@ This is the only build this branch maintains and tests.
 | `cudafilters.dll` / `libcudafilters.so` | GPU filters (AviSynth+; VapourSynth `cuda`) | nothing extra (`-DMVTOOLS_GPU=OFF` skips it) |
 | `MovingPattern.dll` / `libmovingpattern.so` | synthetic moving test clips (AviSynth+ source filter; `-DMVTOOLS_MOVINGPATTERN=OFF` skips it) | C++17 compiler |
 | `mvtools_cuda.dll` / `libmvtools_cuda.so` | CUDA backend, loaded at run time | CUDA 12.8 .. 12.x, 12.9 recommended (`CMAKE_CUDA_COMPILER`); Windows: MSVC 14.4x (v143) as host compiler; slangc (see below); `-DMVTOOLS_CUDA=OFF` skips it |
+| `mvtools_gpu.dll` / `libmvtools_gpu.so`, `CudaConvolution_vk.dll` | experimental Vulkan GPU library (used when no NVIDIA GPU is found) and CudaConvolution on Vulkan (`-DMVTOOLS_VULKAN=ON`, default off) | slangc, Python 3; Vulkan headers and volk are fetched (`MVTOOLS_VULKAN_ROOT`), no Vulkan SDK |
 | `CudaConvolution.dll` | GPU interlacing downscaler (AviSynth+, Windows) | with its CUDA engine: the same as mvtools_cuda |
 
 The GPU kernels are written in Slang (`Sources/slang`, `cudaconvolution/src/slang`) and compiled to CUDA C++ by
@@ -240,6 +241,9 @@ the CPU filter instead, with the same output. Needs an NVIDIA GPU with compute c
 `mvtools2.dll` (built with CUDA 12.9, "Build Instructions"). Pascal / Volta are verified only as PTX 6.1 on an RTX 50xx,
 not yet on real 6.x / 7.0 hardware. On Windows, turn on hardware-accelerated GPU scheduling (Settings > System >
 Display > Graphics): with it off, the GPU work of parallel frames runs one after another and is several times slower.
+Experimental: `mvtools_gpu.dll` runs the same kernels on Vulkan 1.3 for GPUs without CUDA (AMD, Intel; same output,
+tested on an RTX 5090 and an Intel integrated GPU, not yet on AMD). The plugins load it only when `mvtools_cuda` finds
+no NVIDIA GPU (`MVTOOLS_GPU_BACKEND=vulkan` / `cuda` forces one); see `Documentation/gpu.md` "Vulkan".
 
 * Reference of every `Cuda*` function, the `cudafilters` plugin, the CPU fallback and the environment variables:
   `Documentation/gpu.md`.

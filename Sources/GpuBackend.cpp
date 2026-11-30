@@ -425,7 +425,7 @@ GpuBackend::GpuBackend()
     _why = "the GPU library does not match this mvtools2 build (API version): use the DLLs of one release together";
   else if (count() <= 0)
     _why = std::strcmp(lib_name, dynlib::gpu_lib_name) == 0
-      ? "the Vulkan GPU library (mvtools_gpu) has no motion search / compensation yet (needs mvtools_cuda and an NVIDIA GPU)"
+      ? "no usable GPU (no NVIDIA GPU for mvtools_cuda, no Vulkan 1.3 device with the needed features for mvtools_gpu)"
       : "no usable NVIDIA GPU (needs compute capability 6.0 or newer and a current driver)";
   if (!exports_ok || version() != MVCUDA_API_VERSION || count() <= 0)
   {
