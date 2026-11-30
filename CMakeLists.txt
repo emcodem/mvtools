@@ -256,9 +256,16 @@ if(MVTOOLS_CUDACONVOLUTION)
   endif()
 endif()
 
+# CudaBM3D (BM3D / V-BM3D denoising on the GPU token frames), its own plugin with its own CUDA runtime; needs the
+# CUDA toolkit of mvtools_cuda. Windows x64 + MSVC only (AviSynth+).
+option(MVTOOLS_BM3DCUDA "Build CudaBM3D (MSVC + CUDA only)" ON)
+if(MVTOOLS_BM3DCUDA AND MVTOOLS_GPU AND _mv_cuda_ok AND MSVC)
+  add_subdirectory("bm3dcuda")
+endif()
+
 # Everything the plugins load from their own folder, in one place: <build>/bin (copied after each build).
 set(MVTOOLS_DIST_DIR "${CMAKE_BINARY_DIR}/bin" CACHE PATH "Folder that receives all plugin libraries after the build")
-set(_mv_dist_targets mvtools2 depan depanestimate mvtools_vsbridge cudafilters mvtools_cuda splatfps nvencmv CudaConvolution
+set(_mv_dist_targets mvtools2 depan depanestimate mvtools_vsbridge cudafilters mvtools_cuda splatfps nvencmv CudaConvolution CudaBM3D
   movingpattern mvtools_gpu CudaConvolution_vk)
 set(_mv_dist_cmds "")
 set(_mv_dist_deps "")

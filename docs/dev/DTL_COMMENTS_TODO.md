@@ -433,3 +433,8 @@ The release notes also contain a short MDegrain1 version of the script (delta 1 
 24. Reference commit found (17dfdb5, see above); level handling answered by the release notes / 98397ea. Still
     open: read the a.31..a.32 diff in PlaneOfBlocks.cpp before designing item 23 (how the predictor clip's src
     block enters the refine, with ALIGN_SOURCE_BLOCK and trymany).
+
+## DTL post #40: BM3D_CUDA on token frames (doom9 t=187172, 2026-11-30)
+
+Second-stage BM3D after CudaMDegrainN on the same GPU (today a separate pass via FFV1). New filter CudaBM3D, branch
+bm3d-cuda. Details, state and TODO: DTL_TODO_BM3D.md (this folder).
