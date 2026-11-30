@@ -435,6 +435,25 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
     wf = !tm && fsh == 0 && !(type == mvc_refine::S_EXHAUSTIVE && radius > 3)
       && ((type == mvc_refine::S_EXHAUSTIVE && radius <= 3) || wave_plan(type, radius) != WP_GEN);
   }
+  // MVCUDA_WAVE_DIAG: the wavefront search as anti-diagonal dispatches (k_sdiag16, no group waits for another one): 1 on, 0
+  // off; default on for the Vulkan backend (no inter-group forward progress there: a spinning kernel can hang), off on CUDA
+  static const bool diag_allowed = [] {
+    const char *e = getenv("MVCUDA_WAVE_DIAG");
+    if (e && e[0])
+      return e[0] != '0';
+#ifdef MVG_VULKAN
+    return true;
+#else
+    return false;
+#endif
+  }();
+#ifdef MVG_VULKAN
+  // the spinning kernels k_wave / k_wavg (cases the anti-diagonal form does not cover yet) never run on this backend: the
+  // CPU search (exact)
+  if (wave && !wf && diag_allowed)
+    return MVCUDA_NEEDS_CPU;
+#endif
+  const bool diag = wf && diag_allowed;
   if (wf)
     wave = false; // the slice path's launches and buffers
   int row_off[MVCUDA_MAX_LEVELS], rows_total = 0;
@@ -484,7 +503,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   // k_wfix (7.0+: the call as a kernel parameter) for the levels from wf_lo up (at most 48 block rows each); the finer
   // levels as k_search_fix<EV, true> launches
   int wf_lo = nl;
-  if (wf)
+  if (wf && !diag)
     while (wf_lo > 0 && nby[wf_lo - 1] <= 48)
       wf_lo--;
   const bool wf_one = wf_lo < nl;
@@ -776,11 +795,11 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         const bool fix_level = !a.try_many && fix_allowed && !a.exh_fast && a.fshift == 0
           && ((a.search_type == mvc_refine::S_EXHAUSTIVE && a.radius <= 3) || wave_plan(a.search_type, a.radius) != WP_GEN);
         a.freq = d_freq;
-        a.glob_tail = (fix_level && l > 0) ? 1 : 0;
+        a.glob_tail = (fix_level && l > 0 && !diag) ? 1 : 0;
         a.interp_head = 0;
         if (l < nl - 1)
         {
-          if (fix_level && prev_fix)
+          if (fix_level && prev_fix && !diag)
           {
             a.interp_head = 1;
             a.coarse = d_pay + offs[l + 1];
@@ -813,8 +832,12 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
           if (fix_level && fix_eval_id(a) == 1)
           {
             const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, wf);
-            mvc_slang_search::search_fix16((int)sizeof(pix), wf, st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
-              const_cast<int *>(a.glob), a.freq);
+            if (diag)
+              mvc_slang_search::search_diag16((int)sizeof(pix), st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
+                const_cast<int *>(a.glob), a.freq);
+            else
+              mvc_slang_search::search_fix16((int)sizeof(pix), wf, st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
+                const_cast<int *>(a.glob), a.freq);
           }
           else if (fix_level)
           {

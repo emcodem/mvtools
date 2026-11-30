@@ -28,6 +28,9 @@ struct FixArgs
     int prog_off;    // pay[prog_off + row]: finished blocks of each row of this level (release / acquire)
     int rticket_off; // pay[rticket_off]: next block row to hand out
     int rowbad_off;  // pay[rowbad_off + row]: blocks of each row that took the wide "bad vector" search
+    // anti-diagonal form (k_sdiag16, no cross-group waits; n_slices = 0: one block per group, 1: the whole level in
+    // group 0): prog_off = the first block row y_lo of this dispatch, rticket_off = the diagonal index t (neither is a
+    // payload offset there); rowbad_off as above, written after every block
     int bad_range;   // MAnalyse badrange (> 0 UMH, < 0 exhaustive rings, 0 none)
     // chroma (instances with chroma SADs) and the geometry choice of the any-geometry instance
     int cw, ch, log_x_uv, log_y_uv, ew1, hpad1, vpad1, chroma_scale, packed_s;
@@ -875,12 +878,21 @@ bool mv_ok(int cx, int cy, int dx_min, int dx_max, int dy_min, int dy_max)
     return (cx >= dx_min) & (cy >= dy_min) & (cx < dx_max) & (cy < dy_max);
 }
 
+// anti-diagonal form: the dispatch index of block (x, y): the left block (x - 1, y) is one dispatch earlier, the blocks
+// (x .. x + lag - 1, y - 1) of the row above at least one earlier, the bottom-right block (x + 1, y + 1), whose
+// interpolated vector is read, later. Smallest level (lag 2 everywhere): 3 per row, else 2 per row with the bottom row
+// (lag 2) one later.
+int diag_index(FixArgs a, int x, int y)
+{
+    return x + (a.smallest != 0 ? 3 : 2) * y + ((a.smallest == 0 && y == a.n_blk_y - 1) ? 1 : 0);
+}
+
 // WF: the calling wave waits until the row above has finished the blocks that block bx reads (every lane polls the
 // same counter, one request per wave); seen: the progress last read by this thread
 void wf_wait<let WF : int>(FixArgs a, RWStructuredBuffer<int> pay, int blky, int bx, int lag, bool is_top,
     inout int seen)
 {
-    if (WF != 0 && !is_top)
+    if (WF == 1 && !is_top)
     {
         const int need = bx + lag < a.n_blk_x ? bx + lag : a.n_blk_x;
         seen = wait_at_least(pay, a.prog_off + blky - 1, need, seen);
@@ -2233,7 +2245,16 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
     }
     const int plan = wave_plan(a.search_type, a.radius);
     const bool row_nl = a.smallest == 0 && a.n_blk_x <= NL_MAX;
-    const int beg = slice * a.n_blk_y / a.n_slices, end = (slice + 1) * a.n_blk_y / a.n_slices;
+    // WF 2 (anti-diagonal form): n_slices 0: the single block of this group (row y_lo + slice, x from the diagonal index),
+    // else (1): all rows of the level in raster order, in this group
+    const bool diag = WF == 2 && a.n_slices == 0;
+    const int dgy = a.prog_off + slice;
+    const int seg_x0 = diag ? a.rticket_off - diag_index(a, 0, dgy) : 0; // first block of the segment
+    const int seg_n = diag ? 1 : a.n_blk_x;                              // blocks of the segment in each row
+    if (diag && (seg_x0 < 0 || seg_x0 >= a.n_blk_x))
+        return; // this row has no block on this diagonal (the whole group returns, before any barrier)
+    const int beg = WF == 2 ? (diag ? dgy : 0) : slice * a.n_blk_y / max(a.n_slices, 1);
+    const int end = WF == 2 ? (diag ? dgy + 1 : a.n_blk_y) : (slice + 1) * a.n_blk_y / max(a.n_slices, 1);
     const int step_x = a.bs_x - a.ov_x, step_y = a.bs_y - a.ov_y;
     const int h_scaled = a.hpad0 >> a.log_scale, v_scaled = a.vpad0 >> a.log_scale;
     // general plan: Refine (the fixed plans keep their batches); G 2 (trymany): always the Refines
@@ -2275,7 +2296,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
     // published by the first row barrier below
     // (WF: also the row below, the bottom-right predictors of this row, past L1)
     const int ip_end = (WF != 0 && end < a.n_blk_y) ? end + 1 : end;
-    if (a.interp_head != 0)
+    if (WF != 2 && a.interp_head != 0)
         for (int i = beg * a.n_blk_x + tid; i < ip_end * a.n_blk_x; i += THREADS)
         {
             const Vec v = interp_pred(a, pay, i);
@@ -2296,11 +2317,12 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
     for (int blky = beg; blky < end; blky++)
     {
         const int dir = (blky % 2 == 0 || a.meander == 0) ? 1 : -1;
-        const int start = (dir == 1) ? 0 : a.n_blk_x - 1;
+        const int start = WF == 2 ? seg_x0 : (dir == 1) ? 0 : a.n_blk_x - 1;
         const bool is_top = WF != 0 ? blky == 0 : blky == beg;
         const bool is_bottom = WF != 0 ? blky == a.n_blk_y - 1 : blky == end - 1;
         const int lag = (a.smallest != 0 || is_bottom) ? 2 : 1; // WF: blocks of the row above that block x needs, beyond x
-        int row_bad = 0;                                        // WF: blocks of this row that took the wide search
+        // WF: blocks of this row that took the wide search (WF 2: those of the blocks to the left, from earlier dispatches)
+        int row_bad = (WF == 2 && seg_x0 > 0) ? ld_cg(pay, a.rowbad_off + blky) : 0;
         int seen = 0;                                           // WF: progress of the row above as last read
         // the previous row's last vector (thread 0's store) is read below as the up predictor, and the previous row's
         // last reads of s_nl and of both source buffers are done
@@ -2342,13 +2364,21 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                         : src_word_g<PB>(a, sw, sb, tid + n * THREADS, start, blky));
         }
         if (row_nl)
-            for (int bx = tid; bx < a.n_blk_x; bx += THREADS)
+            for (int bx = seg_x0 + tid; bx < seg_x0 + seg_n; bx += THREADS)
                 s_nl[bx] = calc_nlambda(a.lambda_level, a.lsad, pay[a.vec_off + 3 * (blky * a.n_blk_x + bx) + 2],
                     is_top ? 1 : 0);
         GroupMemoryBarrierWithGroupSync(); // the first source block, its predictors and s_nl
         int prev_x = 0, prev_y = 0, prev_sad = 0; // left predictor (the previous block's result, in every thread)
+        if (WF == 2 && seg_x0 > 0)
+        {
+            // the left block was searched by an earlier dispatch
+            const int li = a.vec_off + 3 * (blky * a.n_blk_x + seg_x0 - 1);
+            prev_x = ld_cg(pay, li);
+            prev_y = ld_cg(pay, li + 1);
+            prev_sad = ld_cg(pay, li + 2);
+        }
 
-        for (int it = 0; it < a.n_blk_x; it++)
+        for (int it = 0; it < seg_n; it++)
         {
             const int blkx = start + it * dir;
             const int idx = blky * a.n_blk_x + blkx;
@@ -2369,7 +2399,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
             // barrier
             uint stage = 0;
             uint stg[6] = {};
-            const bool has_next = it + 1 < a.n_blk_x;
+            const bool has_next = it + 1 < seg_n;
             if (EV == 1)
             {
                 if (has_next && tid < BW)
@@ -2393,7 +2423,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
             const Vec own_c = clip_mv(dx_min, dx_max, dy_min, dy_max, own_x, own_y, own_s);
             const Vec zero_shifted = clip_mv(dx_min, dx_max, dy_min, dy_max, 0, fsh, 0);
             Vec p1 = zero_shifted, p2 = zero_shifted, p3 = zero_shifted, p0;
-            if (it > 0)
+            if (WF == 2 ? blkx > 0 : it > 0)
                 p1 = clip_mv(dx_min, dx_max, dy_min, dy_max, prev_x, prev_y, prev_sad);
             if (use_up)
                 p2 = clip_mv(dx_min, dx_max, dy_min, dy_max, up_x, up_y, up_s);
@@ -2763,17 +2793,45 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                 if (tid == 0)
                 {
                     int cnt = row_bad;
-                    if (blky > 0)
+                    if (WF == 1 && blky > 0)
                     {
                         wait_at_least(pay, a.prog_off + blky - 1, a.n_blk_x, 0);
                         for (int r = 0; r < blky; r++)
                             cnt += ld_cg(pay, a.rowbad_off + r);
                     }
-                    s_bcnt = cnt;
+                    if (WF == 2)
+                    {
+                        // the rows above: the blocks of earlier dispatches are final (their counts are in rowbad), the others
+                        // may still be searched (or be running right now), so the count of earlier bad blocks lies in
+                        // [lo, hi]. The threshold never falls with the count: best_sad above the threshold of hi is bad for
+                        // sure, at or below that of lo not bad; in between it is undecided and the CPU decides (bad flag).
+                        // The whole level in this group (not diag): all rows above are complete, lo = hi.
+                        const int dk = a.smallest != 0 ? 3 : 2;
+                        int lo = cnt, unfinished = 0;
+                        for (int r = 0; r < blky; r++)
+                        {
+                            lo += ld_cg(pay, a.rowbad_off + r);
+                            if (diag)
+                                unfinished += a.n_blk_x - clamp(a.rticket_off - dk * r, 0, a.n_blk_x);
+                        }
+                        const int64_t bs = int64_t(a.bad_sad);
+                        const int64_t thr_lo = bs + bs * int64_t(lo) / 16;
+                        const int64_t thr_hi = bs + bs * int64_t(lo + unfinished) / 16;
+                        // 0: not bad, 1: bad, 2: undecided
+                        const int dec = int64_t(best_sad) > thr_hi ? 1 : (int64_t(best_sad) > thr_lo ? 2 : 0);
+                        if (dec == 2)
+                        {
+                            int o;
+                            InterlockedExchange(pay[a.bad_off], 1, o);
+                        }
+                        s_bcnt = dec;
+                    }
+                    else
+                        s_bcnt = cnt;
                 }
                 GroupMemoryBarrierWithGroupSync();
                 const int badcount = s_bcnt;
-                if (best_sad > a.bad_sad + a.bad_sad * badcount / 16) // BADCOUNT_LIMIT
+                if (WF == 2 ? badcount == 1 : best_sad > a.bad_sad + a.bad_sad * badcount / 16) // BADCOUNT_LIMIT
                 {
                     row_bad++;
                     BadState st;
@@ -2808,10 +2866,20 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                     int o;
                     InterlockedExchange(pay[a.bad_off], 1, o);
                 }
-                pay[a.vec_off + 3 * idx + 0] = best_x;
-                pay[a.vec_off + 3 * idx + 1] = best_y;
-                pay[a.vec_off + 3 * idx + 2] = best_sad;
-                if (WF != 0)
+                if (WF == 2)
+                {
+                    st_cg(pay, a.vec_off + 3 * idx + 0, best_x);
+                    st_cg(pay, a.vec_off + 3 * idx + 1, best_y);
+                    st_cg(pay, a.vec_off + 3 * idx + 2, best_sad);
+                    st_cg(pay, a.rowbad_off + blky, row_bad);
+                }
+                else
+                {
+                    pay[a.vec_off + 3 * idx + 0] = best_x;
+                    pay[a.vec_off + 3 * idx + 1] = best_y;
+                    pay[a.vec_off + 3 * idx + 2] = best_sad;
+                }
+                if (WF == 1)
                 {
                     if (it == a.n_blk_x - 1)
                         pay[a.rowbad_off + blky] = row_bad; // published by the release below (the row's last one)
@@ -2841,7 +2909,7 @@ void fix_kernel<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrc
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    if (WF != 0)
+    if (WF == 1)
     {
         // rows handed out in order by a ticket: a row only waits for a row whose group is already running
         if (tid == 0)
@@ -2868,7 +2936,7 @@ void fix_kernel<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrc
     // start, and thread 0 wrote all of its group's vectors (fenced before the ticket)
     if (a.glob_tail != 0)
     {
-        if (WF != 0 && tid == 32)
+        if (WF == 1 && tid == 32)
             device_fence(); // WF: thread 32 wrote the vectors
         GroupMemoryBarrierWithGroupSync();
         if (tid == 0)
@@ -3091,6 +3159,31 @@ void k_sfix16w_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, unifor
     uniform RWStructuredBuffer<int> freq)
 {
     fix_kernel<uint, 2, 1, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
+        freq);
+}
+
+// anti-diagonal form of the wavefront search (meander=false): the blocks of one diagonal, one block per group (grid =
+// the block rows that have a block on the diagonal, see FixArgs), or (n_slices 1) a whole small level in group 0. No
+// group waits for another one: dispatches are ordered by the stream (queue) only.
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sdiag16_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32,
+    uniform RefTab64<16> rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
+    uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 1, 2, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
+        freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sdiag16_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32,
+    uniform RefTab64<16> rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
+    uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 2, 2, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
         freq);
 }
 

@@ -49,6 +49,12 @@ namespace mvc_slang_search
   void search_fix16(int bytes, bool wf, cudaStream_t st, const FixArgs &a, const void *src0, const void *const refs[16], int *pay,
     int *glob, int *freq);
 
+  // k_sdiag16_u8 / _u16: the anti-diagonal form of the meander=false wavefront (no waits between groups, one dispatch per
+  // diagonal, or one group for a small level), the same vectors as k_sfix16w. The level's global vector and interpolated
+  // predictions must be made before (glob_interp; a.interp_head = a.glob_tail = 0). Returns the dispatch count.
+  int search_diag16(int bytes, cudaStream_t st, const FixArgs &a, const void *src0, const void *const refs[16], int *pay,
+    int *glob, int *freq);
+
   // k_glob_interp_s: the global vector of a level (into glob) and its interpolated predictions (into pay at a.vec_off) from
   // the coarser level's vectors (pay at a.coarse_off, a.c_blk_x x a.c_blk_y blocks); freq: the estimate's scratch
   void glob_interp(cudaStream_t st, const FixArgs &a, int *pay, int *freq, int *glob);

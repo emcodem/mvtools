@@ -34,6 +34,63 @@ namespace mvc_slang_search
     mvg::dispatch(k, dim3(fa.n_slices), dim3(256), st, a);
   }
 
+  int search_diag16(int bytes, cudaStream_t st, const FixArgs &fa, const void *src0, const void *const refs[16], int *pay,
+    int *glob, int *freq)
+  {
+    const void *const s0[1] = { src0 };
+    FixArgs d = fa;
+    d.meander = 0;
+    d.interp_head = 0;
+    d.glob_tail = 0;
+    const int nbx = d.n_blk_x, nby = d.n_blk_y, k = d.smallest ? 3 : 2;
+    const int bshift = d.smallest ? 0 : 1; // the bottom row of the levels with lag 1 comes one diagonal later
+    const int last = nbx - 1 + k * (nby - 1) + bshift;
+    const int diags = last + 1;
+    // a small level in one group (rows in raster order, no dispatch per diagonal) when that is cheaper
+    static const int tail_blocks = [] {
+      const char *e = getenv("MVG_SDIAG_TAIL");
+      return e && e[0] ? atoi(e) : -1;
+    }();
+    const bool tail = tail_blocks >= 0 ? nbx * nby <= tail_blocks : nbx * nby <= 2 * diags;
+    const mvg::Kernel kern = bytes == 1 ? MVG_KERNEL(k_sdiag16_u8) : MVG_KERNEL(k_sdiag16_u16);
+    auto launch = [&](const FixArgs &x, int groups) {
+      mvg::Args a;
+      a.val("a", x).tab("src0w", table<unsigned, 1>(s0, 1)).tab("rw32", table<unsigned, 16>(refs, 16))
+        .tab("rw64", table<uint2, 16>(refs, 16)).rw("pay", pay).rw("glob", glob).rw("freq", freq);
+      mvg::dispatch(kern, dim3(groups), dim3(256), st, a);
+    };
+    if (tail)
+    {
+      d.n_slices = 1;
+      launch(d, 1);
+      return 1;
+    }
+    d.n_slices = 0;
+    int n = 0;
+    for (int t = 0; t <= last; t++)
+    {
+      // the block rows with a block on diagonal t: x = t - k * y - (bottom row ? bshift : 0) in [0, nbx)
+      int lo = nby, hi = -1;
+      for (int y = 0; y < nby; y++)
+      {
+        const int x = t - k * y - (y == nby - 1 ? bshift : 0);
+        if (x >= 0 && x < nbx)
+        {
+          if (y < lo)
+            lo = y;
+          hi = y;
+        }
+      }
+      if (hi < 0)
+        continue;
+      d.rticket_off = t;
+      d.prog_off = lo;
+      launch(d, hi - lo + 1);
+      n++;
+    }
+    return n;
+  }
+
   void glob_interp(cudaStream_t st, const FixArgs &fa, int *pay, int *freq, int *glob)
   {
     mvg::Args a;
