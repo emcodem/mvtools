@@ -166,7 +166,12 @@ namespace mvc
         return;
       }
     }
-    if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess)
+#ifdef MVG_STREAM_ANALYSIS
+    const unsigned fl = cudaStreamNonBlocking | MVG_STREAM_ANALYSIS;
+#else
+    const unsigned fl = cudaStreamNonBlocking;
+#endif
+    if (cudaStreamCreateWithFlags(&s, fl) != cudaSuccess)
       s = nullptr; // falls back to the legacy default stream
   }
 

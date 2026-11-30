@@ -450,7 +450,8 @@ namespace
 struct MvgVkStream
 {
   std::mutex m;
-  int qi = 0; // its queue (Dev::q)
+  int qi = 0; // its queue (Dev::q); with MVG_VK_QROLES chosen per submission
+  bool analysis = false; // leased analysis stream (long submissions); the others are short-work streams
   VkCommandPool pool = VK_NULL_HANDLE;
   VkSemaphore tl = VK_NULL_HANDLE;
   uint64_t submitted = 0; // value signalled by the last submission
@@ -628,6 +629,35 @@ struct MvgVkStream
     cur->used = at + bytes;
     return true;
   }
+
+  // (lock held) MVG_VK_QROLES: queue for the next submission. Short-work streams (pipeline, uploads, copies) stay on
+  // queue 0; analysis streams go to the queue with the fewest unfinished submissions of analysis streams, queue 0 only
+  // when every other queue is busy and queue 0 has none. A stream may change queues: its order comes from the wait on
+  // its own timeline semaphore.
+  int pick_queue()
+  {
+    Dev &d = D();
+    static const bool roles = !std::getenv("MVG_VK_QROLES") || std::atoi(std::getenv("MVG_VK_QROLES")) != 0;
+    if (!roles || d.nq < 2 || !analysis)
+      return roles && d.nq >= 2 ? 0 : qi;
+    int busy[8] = {};
+    {
+      std::lock_guard<std::mutex> lk(d.stmu);
+      for (MvgVkStream *o : d.streams)
+        if (o != this && o->analysis && o->submitted)
+        {
+          uint64_t done = 0;
+          vkGetSemaphoreCounterValue(d.dev, o->tl, &done);
+          if (done < o->submitted)
+            busy[o->qi]++;
+        }
+    }
+    int best = 1;
+    for (int q = 2; q < d.nq; q++)
+      if (busy[q] < busy[best])
+        best = q;
+    return (busy[best] > 0 && busy[0] == 0) ? 0 : best;
+  }
   // (lock held) submits the recording; false on failure
   bool submit()
   {
@@ -693,8 +723,12 @@ struct MvgVkStream
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &tl;
     VkResult r;
+    qi = pick_queue();
     {
-      std::lock_guard<std::mutex> lk(d.qmu[qi]);
+      // one lock around every vkQueueSubmit of all queues (workaround for a driver problem with concurrent submits to
+      // several queues); MVG_VK_SUBMIT_LOCK=0: one lock per queue
+      static const bool one_lock = !std::getenv("MVG_VK_SUBMIT_LOCK") || std::atoi(std::getenv("MVG_VK_SUBMIT_LOCK")) != 0;
+      std::lock_guard<std::mutex> lk(d.qmu[one_lock ? 0 : qi]);
       r = vkQueueSubmit(d.q[qi], 1, &si, VK_NULL_HANDLE);
     }
     if (r != VK_SUCCESS)
@@ -2540,12 +2574,14 @@ cudaError_t cudaMemsetAsync(void *p, int value, size_t bytes, cudaStream_t s)
 cudaError_t cudaMemset(void *p, int value, size_t bytes) { return memset_impl(p, value, bytes, nullptr, true); }
 
 cudaError_t cudaStreamCreate(cudaStream_t *s) { return cudaStreamCreateWithFlags(s, 0); }
-cudaError_t cudaStreamCreateWithFlags(cudaStream_t *s, unsigned)
+cudaError_t cudaStreamCreateWithFlags(cudaStream_t *s, unsigned flags)
 {
   *s = nullptr;
   if (!ready())
     return fail(cudaErrorNoDevice);
   *s = new_stream();
+  if (*s)
+    (*s)->analysis = (flags & MVG_STREAM_ANALYSIS) != 0;
   return *s ? cudaSuccess : fail(cudaErrorLaunchFailure);
 }
 cudaError_t cudaStreamDestroy(cudaStream_t s)

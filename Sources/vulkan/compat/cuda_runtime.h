@@ -65,6 +65,7 @@ typedef MvgVkEvent *cudaEvent_t;
 
 #define cudaStreamDefault 0x00
 #define cudaStreamNonBlocking 0x01
+#define MVG_STREAM_ANALYSIS 0x100 // mvg only: a stream for long analysis calls (queue choice per submission)
 #define cudaEventDefault 0x00
 #define cudaEventBlockingSync 0x01
 #define cudaEventDisableTiming 0x02
