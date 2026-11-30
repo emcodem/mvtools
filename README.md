@@ -5,11 +5,13 @@ Supporting Y, YUV 4:2:0, 4:2:2, 4:4:4 (also 4:1:0, 4:1:1, 4:4:0, with or without
 Upstream (pinterf/mvtools) also builds Windows XP (v141_xp), x86 and ARM64 versions with its Visual Studio solution.\
 From December 20, 2020: Linux port; since 2.7.48 also Linux aarch64 (ARM64) with NEON optimizations.
 
-This branch (gpu_work): NVIDIA GPU paths for AviSynth+ on Windows x64 and Linux (the `Cuda*` functions such as
+This branch (slang-port): NVIDIA GPU paths for AviSynth+ on Windows x64 and Linux (the `Cuda*` functions such as
 `CudaMAnalyse`, the `cudafilters` plugin and
 QTGMC on the GPU, see "GPU" below); VapourSynth support for mvtools2 and cudafilters through `mvtools_vsbridge`
 (namespaces `mvpf` and `cuda`, output bit-identical with AviSynth+; Linux and Windows; see "VapourSynth" below). It is
-built with CMake only (see "Build Instructions").
+built with CMake only (see "Build Instructions"). The GPU kernels are written in Slang and compiled to CUDA at build
+time. Development continues on this branch (slang-port, the default branch); the branch gpu_work stays at the state of
+the 2026-11-27 release (hand-written CUDA kernels).
 
 Files: mvtools2.dll, and the DePan plugins depan.dll, depanestimate.dll (see README_depans.txt)
 

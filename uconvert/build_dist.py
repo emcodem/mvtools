@@ -33,7 +33,7 @@ REPO_DOCS = {
     "nvencmv": MVTOOLS_DOCS + ["Documentation/nvencmv.md"],
 }
 # where each component comes from (written to licences/<name>/SOURCE.txt): public download locations only
-MVTOOLS_URL = "https://github.com/emcodem/mvtools (branch gpu_work)"
+MVTOOLS_URL = "https://github.com/emcodem/mvtools (branch slang-port)"
 AVS_STUFF = "https://github.com/realfinder/AVS-Stuff/blob/master/avs%202.6%20and%20up/"
 SOURCES = {
     "mvtools2": MVTOOLS_URL,

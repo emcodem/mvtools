@@ -15,7 +15,7 @@
 # runs the CPU chain (QTGMC, MVTools MBlockFps, mt_convolution). Inside the GPU chain, single stages that have no GPU
 # path for a format (e.g. greyscale or alpha in QTGMC) run on the CPU with the same result (cuda_cpu_fallback).
 #
-# Required plugins: MxfSource, LSMASHSource, ffms2, MVTools fork gpu_work (mvtools2 + mvtools_cuda + avstp, cudafilters,
+# Required plugins: MxfSource, LSMASHSource, ffms2, MVTools fork slang-port (mvtools2 + mvtools_cuda + avstp, cudafilters,
 # splatfps; one build, one folder), CudaConvolution 0.10+, masktools2, RgTools, plugins_JPSDR, NNEDI3CL, avsresize,
 # QTGMC_gpu.avsi + Zs_RF_Shared.avsi. In the redistributable folder (build_dist.py) they sit in dlls\ next to this
 # file and are loaded from there; otherwise the caller loads them (load_plugins.avs).
