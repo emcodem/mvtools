@@ -2998,47 +2998,15 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
     }
 }
 
+// one slice (WF 1: one block row) of fix_kernel, then the global vector of the next finer level by the group that
+// finishes the level's last slice: every slice has read glob at its start, and thread 0 wrote all of its slice's vectors
+// (fenced before the count)
 [ForceInline]
-void fix_kernel<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBuf, let NR : int, let G : int = 0,
+void fix_slice<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBuf, let NR : int, let G : int = 0,
     let NS : int>(int tid, int slice, FixArgs a, BufTab<T, NS> st, BufTab<uint, NS> sw, RefTab32<NR> rw32, RefTab64<NR> rw64, RWStructuredBuffer<int> pay, RWStructuredBuffer<int> glob,
     RWStructuredBuffer<int> freq)
 {
-    if (G != 0)
-    {
-        // the general plans' checker reads the level values and the reference tables from group-shared memory
-        if (tid == 0)
-        {
-            s_lv = a;
-            if (G == 1 || G == 3)
-                gr_store<NR>(rw32, rw64);
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (WF == 1)
-    {
-        // rows handed out in order by a ticket: a row only waits for a row whose group is already running
-        if (tid == 0)
-        {
-            int t;
-            InterlockedAdd(pay[a.rticket_off], 1, t);
-            s_last = t;
-        }
-        GroupMemoryBarrierWithGroupSync();
-        slice = s_last;
-        GroupMemoryBarrierWithGroupSync();
-    }
-#if defined(MVG_TAB_INDIRECT)
-    if (PB == 1 && NR == 16 && SFIX_TAB16 != 0)
-    {
-        // eval16 reads the sub-plane address from group-shared memory instead of with a dependent global load
-        if (tid < 16)
-            s_rtab16[tid] = rw32.p[tid];
-        GroupMemoryBarrierWithGroupSync();
-    }
-#endif
     fix_body<T, PB, WF, EV, B, NR, G, NS>(a, tid, 0, slice, st, sw, 0, rw32, rw64, 0, pay, glob, 0);
-    // the global vector of the next finer level by the group that finishes last: every group has read glob at its
-    // start, and thread 0 wrote all of its group's vectors (fenced before the ticket)
     if (a.glob_tail != 0)
     {
         if (WF == 1 && tid == 32)
@@ -3059,6 +3027,57 @@ void fix_kernel<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrc
             if (tid == 0)
                 pay[a.bad_off + 1] = 0; // for the next level's kernel (stream order)
         }
+    }
+}
+
+[ForceInline]
+void fix_kernel<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBuf, let NR : int, let G : int = 0,
+    let NS : int>(int tid, int slice, FixArgs a, BufTab<T, NS> st, BufTab<uint, NS> sw, RefTab32<NR> rw32, RefTab64<NR> rw64, RWStructuredBuffer<int> pay, RWStructuredBuffer<int> glob,
+    RWStructuredBuffer<int> freq)
+{
+    if (G != 0)
+    {
+        // the general plans' checker reads the level values and the reference tables from group-shared memory
+        if (tid == 0)
+        {
+            s_lv = a;
+            if (G == 1 || G == 3)
+                gr_store<NR>(rw32, rw64);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+#if defined(MVG_TAB_INDIRECT)
+    if (PB == 1 && NR == 16 && SFIX_TAB16 != 0)
+    {
+        // eval16 reads the sub-plane address from group-shared memory instead of with a dependent global load
+        if (tid < 16)
+            s_rtab16[tid] = rw32.p[tid];
+        GroupMemoryBarrierWithGroupSync();
+    }
+#endif
+    if (WF != 1)
+    {
+        fix_slice<T, PB, WF, EV, B, NR, G, NS>(tid, slice, a, st, sw, rw32, rw64, pay, glob, freq);
+        return;
+    }
+    // WF: the block rows handed out in order by a ticket, each group takes rows until they run out. A row only waits for
+    // rows of earlier tickets, whose groups are running; the grid may be smaller than the rows (a cooperative launch with
+    // every group resident: then each wait is guaranteed to end).
+    for (;;)
+    {
+        if (tid == 0)
+        {
+            int t;
+            InterlockedAdd(pay[a.rticket_off], 1, t);
+            s_last = t;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        const int row = s_last;
+        GroupMemoryBarrierWithGroupSync();
+        if (row >= a.n_slices)
+            return;
+        fix_slice<T, PB, WF, EV, B, NR, G, NS>(tid, row, a, st, sw, rw32, rw64, pay, glob, freq);
+        GroupMemoryBarrierWithGroupSync(); // s_last and the body's shared memory are reused
     }
 }
 
@@ -3245,7 +3264,8 @@ void k_sfix16_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
         freq);
 }
 
-// wavefront form (meander=false, one slice): one group per block row of the level (grid = n_blk_y), rows by ticket
+// wavefront form (meander=false, one slice): block rows by ticket (grid = n_blk_y, or fewer groups: each takes rows until
+// they run out)
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void k_sfix16w_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,

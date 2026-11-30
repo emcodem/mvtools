@@ -39,7 +39,9 @@
 
 #include <cstddef>
 #include <cstring>
+#include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -273,6 +275,87 @@ namespace mvg
     if (dump_enabled)
       dump(k, g, b, s, a);
     return cudaLaunchKernel(k.fn, g, b, a.ptrs(), 0, s);
+#endif
+  }
+
+  // Kernels whose groups wait for other groups of the same launch (a group polls a counter that an earlier group
+  // raises) only finish when every group they wait for keeps running. CUDA guarantees that for a cooperative launch
+  // (every group resident at once), not for a plain one. Such a kernel takes its work by ticket, so it runs with any
+  // number of groups: coop_groups is the most the device holds at once (0: no cooperative launch on this device),
+  // dispatch_coop the launch with at most that many groups. MVG_COOP=0 (comparisons only): plain launches, no limit.
+  // MVG_COOP_MAX=n (tests only): coop_groups at most n.
+  inline bool coop_off()
+  {
+    static const bool off = [] {
+      const char *e = std::getenv("MVG_COOP");
+      return e && e[0] == '0';
+    }();
+    return off;
+  }
+
+  // true when the device can launch cooperatively (CUDA backend; false on the others, which have no such guarantee)
+  inline bool coop_device()
+  {
+#ifdef MVG_VULKAN
+    return false;
+#else
+    static const bool ok = [] {
+      int dev = 0, c = 0;
+      return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&c, cudaDevAttrCooperativeLaunch, dev) == cudaSuccess
+        && c != 0;
+    }();
+    return ok || coop_off();
+#endif
+  }
+
+  inline int coop_groups(const Kernel &k, dim3 b)
+  {
+#ifdef MVG_VULKAN
+    (void)k;
+    (void)b;
+    return 1 << 30;
+#else
+    if (coop_off())
+      return 1 << 30;
+    struct Entry
+    {
+      const void *fn;
+      int threads, n;
+    };
+    static std::mutex m;
+    static std::vector<Entry> cache;
+    const int threads = (int)(b.x * b.y * b.z);
+    std::lock_guard<std::mutex> lk(m);
+    for (const Entry &e : cache)
+      if (e.fn == k.fn && e.threads == threads)
+        return e.n;
+    int n = 0, dev = 0, sms = 0, per = 0;
+    if (coop_device() && cudaGetDevice(&dev) == cudaSuccess
+      && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess
+      && cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k.fn, threads, 0) == cudaSuccess)
+      n = per * sms;
+    // MVG_COOP_MAX=n (tests only): at most n groups, as on a small device
+    if (const char *e = std::getenv("MVG_COOP_MAX"))
+      if (std::atoi(e) > 0 && std::atoi(e) < n)
+        n = std::atoi(e);
+    cache.push_back({ k.fn, threads, n });
+    return n;
+#endif
+  }
+
+  // g.x is capped to coop_groups by the caller (a larger grid fails with cudaErrorCooperativeLaunchTooLarge)
+  inline cudaError_t dispatch_coop(const Kernel &k, dim3 g, dim3 b, Stream s, Args &a)
+  {
+#ifdef MVG_VULKAN
+    return dispatch(k, g, b, s, a);
+#else
+    if (coop_off())
+      return dispatch(k, g, b, s, a);
+    if (!a.ok())
+      return cudaErrorInvalidValue;
+    if (dump_enabled)
+      dump(k, g, b, s, a);
+    return cudaLaunchCooperativeKernel(k.fn, g, b, a.ptrs(), 0, s);
 #endif
   }
 

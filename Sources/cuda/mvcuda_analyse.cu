@@ -437,24 +437,22 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
     wf = !tm && fsh == 0 && !(type == mvc_refine::S_EXHAUSTIVE && radius > 3)
       && ((type == mvc_refine::S_EXHAUSTIVE && radius <= 3) || wave_plan(type, radius) != WP_GEN);
   }
+  // The wavefront kernels (k_sfix16w, k_wfix16, k_wave, k_wavg) let groups wait for other groups. That is only
+  // guaranteed to end when every group is resident: a cooperative launch (CUDA, mvg::dispatch_coop). Without one (the
+  // Vulkan backend, or a device without cooperative launch) the waits could hang.
   // MVCUDA_WAVE_DIAG: the wavefront search as anti-diagonal dispatches (k_sdiag16, no group waits for another one): 1 on, 0
-  // off; default on for the Vulkan backend (no inter-group forward progress there: a spinning kernel can hang), off on CUDA
-  static const bool diag_allowed = [] {
+  // off; default on where the cooperative launch is missing
+  const bool coop = mvg::coop_device();
+  static const bool diag_allowed = [coop] {
     const char *e = getenv("MVCUDA_WAVE_DIAG");
     if (e && e[0])
       return e[0] != '0';
-#ifdef MVG_VULKAN
-    return true;
-#else
-    return false;
-#endif
+    return !coop;
   }();
-#ifdef MVG_VULKAN
-  // the spinning kernels k_wave / k_wavg (cases the anti-diagonal form does not cover yet) never run on this backend: the
-  // CPU search (exact)
-  if (wave && !wf && diag_allowed)
+  // the waiting kernels k_wave / k_wavg (cases the anti-diagonal form does not cover yet) never run without the
+  // cooperative launch: the CPU search (exact). MVCUDA_WAVE_DIAG=0 runs them anyway (comparisons only).
+  if (wave && !wf && diag_allowed && !coop)
     return MVCUDA_NEEDS_CPU;
-#endif
   const bool diag = wf && diag_allowed;
   if (wf)
     wave = false; // the slice path's launches and buffers

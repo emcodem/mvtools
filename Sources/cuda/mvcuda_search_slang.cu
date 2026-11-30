@@ -102,7 +102,14 @@ namespace mvc_slang_search
       .tab("rw64", table<uint2, 16>(refs, 16)).rw("pay", pay).rw("glob", glob).rw("freq", freq);
     const mvg::Kernel k = wf ? (bytes == 1 ? MVG_KERNEL(k_sfix16w_u8) : MVG_KERNEL(k_sfix16w_u16))
                              : (bytes == 1 ? MVG_KERNEL(k_sfix16_u8) : MVG_KERNEL(k_sfix16_u16));
-    mvg::dispatch(k, dim3(fa.n_slices), dim3(256), st, a);
+    if (wf)
+    {
+      // groups wait for the rows above: a cooperative launch of at most the groups the device holds at once
+      const int g = std::min(fa.n_slices, mvg::coop_groups(k, dim3(256)));
+      mvg::dispatch_coop(k, dim3(g), dim3(256), st, a);
+    }
+    else
+      mvg::dispatch(k, dim3(fa.n_slices), dim3(256), st, a);
   }
 
   int search_diag16(int bytes, cudaStream_t st, const FixArgs &fa, const void *src0, const void *const refs[16], int *pay,
@@ -356,6 +363,7 @@ namespace mvc_slang_search
     a.tab("srcw", table<unsigned, 16>(src, WF_LEVELS)).tab("rw32", table<unsigned, 28>(r, 28))
       .tab("rw64", table<uint2, 28>(r, 28)).rw("pay", pay).rw("glob", glob).rw("freq", freq);
     const mvg::Kernel k = bytes == 1 ? MVG_KERNEL(k_wfix16_u8) : MVG_KERNEL(k_wfix16_u16);
-    mvg::dispatch(k, dim3(grid), dim3(256), st, a);
+    // groups wait for the coarser levels: a cooperative launch of at most the groups the device holds at once
+    mvg::dispatch_coop(k, dim3(std::min(grid, mvg::coop_groups(k, dim3(256)))), dim3(256), st, a);
   }
 }
