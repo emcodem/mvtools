@@ -240,6 +240,21 @@ know whether a setting fits before porting it.
 | 7 | GPU speed v2: tiles, shared cells, batched searches, one command buffer; measured against 50 us per search | |
 | 8 | Intel / AMD runs, per-vendor settings, test suites, docs, QTGMC integration | |
 
+### Implementation route (decided 2026-12-01)
+
+- **C++ first, then Slang; no hand-written CUDA.** The CPU prototype is a new MAnalyse search mode, so QTGMC can use
+  it at once. It is written in the pass structure of the GPU version: each pass is a function over all blocks that
+  reads only the previous pass's buffers, integer only, fixed rounding, no scan order. The port is then mostly
+  mechanical.
+- **Slang for the GPU**, as all kernels in this branch: one source gives CUDA and Vulkan. Vulkan is the primary test
+  target (speed targets, dispatch latency); CUDA comes from the same source and serves as a second md5 check and for
+  profiling.
+- **Not** Slang's own CPU target as a shared source: slow generated C++, hard to debug, and the stock CPU build would
+  need slangc on every platform. CPU == GPU md5 keeps the two in step instead.
+- **CPU speed check first (step 0b).** A minimal finest-level search in C++ (candidates, small window, final SAD, AVX2
+  SAD, threads) on HD gives ms per search. If CPU tuning runs turn out too slow, each pass is ported to Slang as soon
+  as its design is stable, so long test runs use the GPU while the CPU stays the reference.
+
 ## 9. Later: one motion engine for QTGMC and frame-rate conversion
 
 In a deinterlace + frame-rate conversion chain, QTGMC's delta-1 search at double rate measures exactly the frame
