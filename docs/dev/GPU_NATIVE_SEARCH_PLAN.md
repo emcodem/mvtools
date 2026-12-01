@@ -270,6 +270,9 @@ The existing exact mode stays and gets its own speed work, all md5-identical:
 
 ## 12. DTL's reply (2026-12-01): skip the overlap search, interpolate the overlap
 
+Status: kept in reserve. We only dive into this if the real overlap search does not reach the speed targets of
+section 1; the first prototype searches the full overlap.
+
 DTL suggests, if some quality loss is acceptable: search without overlap (or with 2x overlap only) and fill in the
 missing overlap vectors by a fast interpolation step, with or without a SAD check of the new vectors. His versions,
 fastest first:
@@ -295,5 +298,5 @@ How this meets the plan (assessment, not measured):
   change outside MAnalyse and is parked until the search itself is settled.
 - MDegrain weights by SAD, so an interpolated SAD is a risk for the weighting; the SAD check (B / E) costs one SAD per
   new vector, which with shared cells is cheap. The prototype measures both.
-- To do in the CPU prototype (steps 1 / 4): option "overlap from interpolation" (D and E), compared with the real
+- Only if more speed is needed: option "overlap from interpolation" (D and E) in the CPU prototype, compared with the real
   overlap search for quality and work count.
