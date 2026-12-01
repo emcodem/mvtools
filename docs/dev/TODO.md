@@ -71,6 +71,10 @@ Mark an item done by deleting it here (the commit message says what was done). *
 - Vulkan (not shipped): the anti-diagonal search is exact but slower than CUDA (QTGMC SD Fast 2.27 vs 1.38 ms, HD Slow
   8.6 vs 5.7 ms per frame on an RTX 5090); speed work paused. `k_wave` / `k_wavg` (ChromaMotion, Slower and up) have no
   wait-free form yet and run on the CPU there. More than 2 queues: **User**.
+- VapourSynth, Windows: when an `avstp.dll` can be found through the DLL search path (e.g. the working directory),
+  the CPU mvtools search runs in avstp slices while the GPU assumes one slice, so `Cuda*` and CPU results differ
+  (seen 2026-12-01 with the bundle's examples run from a folder holding avstp.dll; the 2026-11-27 bundle does the
+  same). Fix: load avstp only from the plugin's own folder, or give the GPU the same slice count.
 - `mvtools_cuda.dll` grew from 263 to 402 MB (full arch set, uncompressed by decision); look at what the Slang
   instances add if size matters.
 
