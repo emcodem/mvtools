@@ -350,6 +350,7 @@ GpuBackend::GpuBackend()
   : cache_clear(nullptr)
   , analyse_token(nullptr)
   , recalc_token(nullptr)
+  , gnsearch_token(nullptr)
   , flow_token(nullptr)
   , flow_token_host(nullptr)
   , frame_upload_keyed(nullptr)
@@ -404,6 +405,7 @@ GpuBackend::GpuBackend()
   cache_clear = reinterpret_cast<decltype(cache_clear)>(dynlib::symbol(lib, "mvcuda_cache_clear"));
   analyse_token = reinterpret_cast<decltype(analyse_token)>(dynlib::symbol(lib, "mvcuda_analyse_token"));
   recalc_token = reinterpret_cast<decltype(recalc_token)>(dynlib::symbol(lib, "mvcuda_recalc_token"));
+  gnsearch_token = reinterpret_cast<decltype(gnsearch_token)>(dynlib::symbol(lib, "mvcuda_gnsearch_token"));
   flow_token = reinterpret_cast<decltype(flow_token)>(dynlib::symbol(lib, "mvcuda_flow_token"));
   flow_token_host = reinterpret_cast<decltype(flow_token_host)>(dynlib::symbol(lib, "mvcuda_flow_token_host"));
   frame_upload_keyed = reinterpret_cast<decltype(frame_upload_keyed)>(dynlib::symbol(lib, "mvcuda_frame_upload_keyed"));

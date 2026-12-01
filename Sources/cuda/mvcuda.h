@@ -55,6 +55,7 @@ MVCUDA_API int mvcuda_selftest();
 #define MVCUDA_FEAT_QTGMC (1u << 15)      // CudaQtgmcSharpLimit / BackBlend / AddNoise
 #define MVCUDA_FEAT_NVOF (1u << 16)       // CudaNVOFAnalyse (NVIDIA optical-flow hardware)
 #define MVCUDA_FEAT_NVENC (1u << 17)      // CudaNVENCAnalyse (NVIDIA encoder hardware)
+#define MVCUDA_FEAT_GNSEARCH (1u << 18)  // CudaMAnalyseP (mvcuda_gnsearch_token)
 MVCUDA_API unsigned mvcuda_features(void);
 
 
@@ -175,6 +176,26 @@ MVCUDA_API int mvcuda_analyse_host(const MvCudaSuperParams *sp, const MvCudaAnal
 // upload; the super frames are kept with the device frames (made on first use, counted in the registry budget).
 // MVCUDA_TOKEN_GONE when a token was evicted (make it again and retry).
 MVCUDA_API int mvcuda_analyse_token(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, unsigned long long src_token,
+  unsigned long long ref_token, int *payload, int payload_words);
+
+// ---- CudaMAnalyseP: the parallel block search (MAnalyseP), see mvcuda_gnsearch_slang.cu -------------------------------
+// Optional export (feature MVCUDA_FEAT_GNSEARCH): a library without it has no CudaMAnalyseP.
+typedef struct
+{
+  int blk_x, blk_y, overlap_x, overlap_y; // block geometry of level 0
+  int n_blk_x, n_blk_y;                   // number of blocks of level 0
+  int n_levels;                           // pyramid levels searched (== levels of the super frame)
+  int lambda;                             // as MAnalyseP (not scaled by the block area)
+  int lsad;                               // already scaled by the block area (lsad * blkarea / 64)
+  int pnew, pzero, pglobal, plevel;       // as MAnalyseP
+  int use_global;                         // MAnalyseP global=true
+  int radius;                             // refine radius of the regularisation, 0..8
+} MvCudaGnParams;
+
+// The whole search of one frame on the GPU, with the vector payload exactly as MAnalyseP writes it (the MAnalyse layout:
+// int32 [total words, 1], then per level, coarse to fine, [size, (vx, vy, sad) * blocks]). The pictures are device
+// frames (tokens); 8-bit luma only (sp->chroma 0, bits 8), pel 1 or 2. MVCUDA_TOKEN_GONE when a token was evicted.
+MVCUDA_API int mvcuda_gnsearch_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, unsigned long long src_token,
   unsigned long long ref_token, int *payload, int payload_words);
 
 // ---- vectors from NVIDIA's optical flow accelerator (cudafilters' CudaNVOFAnalyse, API 17), see mvcuda_nvof_vec.cu ------

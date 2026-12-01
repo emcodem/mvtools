@@ -1,0 +1,319 @@
+// CudaMAnalyseP on the GPU (mvcuda_gnsearch_token): the host side of the parallel block search, whose kernels are in
+// Sources/slang/gnsearch.slang (one dispatch per pass and level, all on the call's stream, no host wait inside a search).
+// The passes, their order and their buffers are those of the CPU filter MAnalyseP (Sources/GnSearch.cpp), so the vector
+// payload is identical. 8-bit luma only, square or rectangular blocks, pel 1 or 2, no edgepad.
+//
+// Per level, coarsest first:
+//   coarsest: k_gn_coarse_b (exhaustive window), global vector (k_gn_gcount / k_gn_gpart / k_gn_gfinal), k_gn_coarse_sel
+//   finer:    global vector from the level above, k_gn_a (candidates), k_gn_b (local search)
+//   all:      k_gn_c (C1), k_gn_c (C2), k_gn_d, k_gn_c (C3); level 0: k_gn_e (pel 2), k_gn_f; k_gn_write
+// then the payload goes to pinned host memory (k_pay_out_s).
+#define MVC_PIX8 1
+#include "mvcuda_internal.h"
+#include "mvcuda_search_slang.h"
+
+#include "mvg.h"
+#include "gnsearch_slang.cu"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+namespace
+{
+  // the Slang struct GnArgs, field by field
+  struct GnArgs
+  {
+    int nbx, nby, nblk;
+    int blk_x, blk_y, step_x, step_y;
+    int pel;
+    int ew, hpad, vpad;
+    int area_w, area_h, hpad_s, vpad_s;
+    int lambda, lsad, pnew, pzero, pglobal, use_global;
+    int radius;
+    int K;
+    int r_b;
+    int mode;
+    int words;
+    int o_in, o_out;
+    int o_top, o_ntop, o_cand, o_ncand, o_pred, o_edge, o_changed, o_flag, o_csad, o_glob;
+    int o_u, u_nbx, u_nby, u_nblk, scale;
+    int o_key, o_part, nparts;
+    int o_pay;
+  };
+  static_assert(sizeof(GnArgs) == 47 * sizeof(int), "GnArgs layout");
+
+  const int TOPN = 4, R0 = 8, W0 = 2 * R0 + 1, GROUP = 64, NPARTS = 256;
+
+  // workspace offsets (ints) of one level
+  struct LvBuf
+  {
+    int nbx, nby, nblk, pel, K;
+    int vec[2], top, ntop, cand, ncand, pred, edge, changed, flag, csad, glob;
+  };
+
+  int groups(int n) { return (n + GROUP - 1) / GROUP; }
+
+  // the dispatches of one search, recorded on st
+  struct Search
+  {
+    cudaStream_t st;
+    const uint8_t *src;
+    mvg::BufTab<uint8_t, 4> refs;
+    int *ws;
+    cudaError_t err = cudaSuccess;
+
+    void run(const mvg::Kernel &k, int n, const GnArgs &a, bool planes)
+    {
+      if (err != cudaSuccess || n <= 0)
+        return;
+      mvg::Args g;
+      g.val("a", a);
+      if (planes)
+        g.ro("src", src).tab("refs", refs);
+      g.rw("ws", ws);
+      err = mvg::dispatch(k, dim3(groups(n)), dim3(GROUP), st, g);
+    }
+  };
+}
+
+static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, const std::shared_ptr<mvc::DevFrame> &fs,
+  const std::shared_ptr<mvc::DevFrame> &fr, int *payload, int payload_words)
+{
+  if (!sp || !gp || !fs || !fr || !payload)
+    return -4;
+  const int nl = gp->n_levels;
+  if (sp->bits_per_pixel != 8 || sp->chroma != 0 || (sp->pel != 1 && sp->pel != 2) || sp->levels != nl || nl < 1
+    || nl > MVCUDA_MAX_LEVELS || gp->blk_x < 1 || gp->blk_y < 1 || gp->overlap_x < 0 || gp->overlap_y < 0
+    || gp->overlap_x >= gp->blk_x || gp->overlap_y >= gp->blk_y || gp->n_blk_x < 1 || gp->n_blk_y < 1
+    || gp->radius < 0 || gp->radius > 8 || gp->plevel < 0 || gp->plevel > 2)
+    return -4;
+  if (!mvc::super_fits(*fs, *sp, 1) || !mvc::super_fits(*fr, *sp, 1))
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+
+  // levels and workspace layout (as GnSearch: block counts of the coarser levels from the covered size)
+  const int step_x = gp->blk_x - gp->overlap_x, step_y = gp->blk_y - gp->overlap_y;
+  const int w_b = step_x * gp->n_blk_x + gp->overlap_x, h_b = step_y * gp->n_blk_y + gp->overlap_y;
+  LvBuf lv[MVCUDA_MAX_LEVELS];
+  size_t ws_ints = 0;
+  auto take = [&](size_t n) {
+    const int o = (int)ws_ints;
+    ws_ints += (n + 63) & ~(size_t)63;
+    return o;
+  };
+  int words = 2, pay_off[MVCUDA_MAX_LEVELS], max_nblk = 1;
+  for (int l = nl - 1; l >= 0; l--)
+  {
+    LvBuf &L = lv[l];
+    L.nbx = l == 0 ? gp->n_blk_x : ((w_b >> l) - gp->overlap_x) / step_x;
+    L.nby = l == 0 ? gp->n_blk_y : ((h_b >> l) - gp->overlap_y) / step_y;
+    if (L.nbx < 1 || L.nby < 1)
+      return -4;
+    L.nblk = L.nbx * L.nby;
+    L.pel = l == 0 ? sp->pel : 1;
+    L.K = l == 0 ? 8 : 16;
+    pay_off[l] = words;
+    words += 1 + L.nblk * 3;
+    max_nblk = std::max(max_nblk, L.nblk);
+  }
+  if (payload_words < words)
+    return -4;
+  for (int l = 0; l < nl; l++)
+  {
+    LvBuf &L = lv[l];
+    const size_t n = (size_t)L.nblk;
+    L.vec[0] = take(3 * n);
+    L.vec[1] = take(3 * n);
+    L.top = take(3 * TOPN * n);
+    L.ntop = take(n);
+    L.cand = take(2 * (size_t)L.K * n);
+    L.ncand = take(n);
+    L.pred = take(3 * n);
+    L.edge = take(n);
+    L.changed = take(n);
+    L.flag = take(n);
+    L.csad = l == nl - 1 ? take((size_t)W0 * W0 * n) : 0;
+    L.glob = take(2);
+  }
+  const int o_key = take(2 * (size_t)max_nblk), o_part = take(2 * NPARTS);
+  const size_t ws_bytes = ws_ints * sizeof(int), pay_bytes = (size_t)words * sizeof(int);
+
+  int *d_ws = (int *)mvc::dev_alloc(ws_bytes);
+  int *d_pay = (int *)mvc::dev_alloc(pay_bytes);
+  int *h_stage = (int *)mvc::pin_alloc(pay_bytes);
+  std::shared_ptr<mvc::DevSuper> s_src, s_ref;
+  int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
+  const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
+  if (!rc)
+    rc = mvc::leased_call(in, 2, [&](cudaStream_t st) -> int {
+      int r = mvc::frame_super(&mvc8::super_build_dev, fs, *sp, st, s_src);
+      if (!r)
+        r = mvc::frame_super(&mvc8::super_build_dev, fr, *sp, st, s_ref);
+      if (r)
+        return r;
+      Search S;
+      S.st = st;
+      S.ws = d_ws;
+      for (int l = nl - 1; l >= 0 && S.err == cudaSuccess; l--)
+      {
+        LvBuf &L = lv[l];
+        const mvc::DevPlane &ps = s_src->pl[l * 3], &pr = s_ref->pl[l * 3];
+        S.src = (const uint8_t *)ps.sub[0];
+        const uint8_t *refs[4];
+        const int nsub = l == 0 ? sp->pel * sp->pel : 1;
+        for (int i = 0; i < nsub; i++)
+          refs[i] = (const uint8_t *)pr.sub[i];
+        S.refs = mvg::BufTab<uint8_t, 4>{};
+        S.refs.n = nsub;
+        for (int i = 0; i < 4; i++)
+          S.refs.p[i] = refs[i < nsub ? i : 0];
+
+        GnArgs a = {};
+        a.nbx = L.nbx;
+        a.nby = L.nby;
+        a.nblk = L.nblk;
+        a.blk_x = gp->blk_x;
+        a.blk_y = gp->blk_y;
+        a.step_x = step_x;
+        a.step_y = step_y;
+        a.pel = L.pel;
+        a.ew = pr.d.ew;
+        a.hpad = pr.d.hpad;
+        a.vpad = pr.d.vpad;
+        // search limits as MAnalyse: the plane or the block grid, whichever is larger, plus hpad >> level
+        a.area_w = std::max(ps.d.w, L.nbx * step_x + gp->overlap_x);
+        a.area_h = std::max(ps.d.h, L.nby * step_y + gp->overlap_y);
+        a.hpad_s = ps.d.hpad >> l;
+        a.vpad_s = ps.d.vpad >> l;
+        // lambda / pel^2, plevel scales by the level size
+        int lam = gp->lambda / (L.pel * L.pel);
+        if (gp->plevel == 1)
+          lam *= (1 << l);
+        else if (gp->plevel == 2)
+          lam *= (1 << (2 * l));
+        a.lambda = lam;
+        a.lsad = gp->lsad;
+        a.pnew = gp->pnew;
+        a.pzero = gp->pzero;
+        a.pglobal = gp->pglobal;
+        a.use_global = gp->use_global ? 1 : 0;
+        a.radius = gp->radius;
+        a.K = L.K;
+        a.r_b = (l == nl - 2) ? 2 : 1;
+        a.words = words;
+        a.o_top = L.top;
+        a.o_ntop = L.ntop;
+        a.o_cand = L.cand;
+        a.o_ncand = L.ncand;
+        a.o_pred = L.pred;
+        a.o_edge = L.edge;
+        a.o_changed = L.changed;
+        a.o_flag = L.flag;
+        a.o_csad = L.csad;
+        a.o_glob = L.glob;
+        a.o_key = o_key;
+        a.o_part = o_part;
+        a.nparts = NPARTS;
+        int cur = 0;
+
+        // the global vector of this level from the vectors at o_u (u_nbx x u_nby blocks), times scale
+        auto global = [&](int o_u, int u_nbx, int u_nby, int scale) {
+          if (!a.use_global)
+            return;
+          GnArgs g = a;
+          g.o_u = o_u;
+          g.u_nbx = u_nbx;
+          g.u_nby = u_nby;
+          g.u_nblk = u_nbx * u_nby;
+          g.scale = scale;
+          S.run(MVG_KERNEL(k_gn_gcount), g.u_nblk, g, false);
+          S.run(MVG_KERNEL(k_gn_gpart), NPARTS, g, false);
+          S.run(MVG_KERNEL(k_gn_gfinal), 1, g, false);
+        };
+
+        if (l == nl - 1)
+        {
+          a.o_out = L.vec[cur];
+          S.run(MVG_KERNEL(k_gn_coarse_b), L.nblk, a, true);
+          global(L.vec[cur], L.nbx, L.nby, 1);
+          S.run(MVG_KERNEL(k_gn_coarse_sel), L.nblk, a, true);
+        }
+        else
+        {
+          const LvBuf &U = lv[l + 1];
+          global(U.vec[0], U.nbx, U.nby, 2 * L.pel); // the final vectors of every level are in vec[0] (below)
+          a.o_u = U.vec[0];
+          a.u_nbx = U.nbx;
+          a.u_nby = U.nby;
+          a.u_nblk = U.nblk;
+          a.scale = 2 * L.pel;
+          S.run(MVG_KERNEL(k_gn_a), L.nblk, a, false);
+          a.o_out = L.vec[cur];
+          S.run(MVG_KERNEL(k_gn_b), L.nblk, a, true);
+        }
+        // C1, C2, D, C3 (ping-pong between vec[0] and vec[1])
+        auto step = [&](const mvg::Kernel &k, int mode) {
+          a.mode = mode;
+          a.o_in = L.vec[cur];
+          a.o_out = L.vec[cur ^ 1];
+          S.run(k, L.nblk, a, true);
+          cur ^= 1;
+        };
+        step(MVG_KERNEL(k_gn_c), 0);
+        step(MVG_KERNEL(k_gn_c), 1);
+        step(MVG_KERNEL(k_gn_d), 0);
+        step(MVG_KERNEL(k_gn_c), 2);
+        if (l == 0)
+        {
+          if (L.pel == 2)
+            step(MVG_KERNEL(k_gn_e), 0);
+          a.o_in = L.vec[cur];
+          S.run(MVG_KERNEL(k_gn_f), L.nblk, a, true);
+        }
+        // levels above 0 take 4 ping-pong steps: their final vectors are in vec[0], where the finer level reads them
+        a.o_in = L.vec[cur];
+        a.o_pay = pay_off[l];
+        if (S.err == cudaSuccess)
+        {
+          mvg::Args g;
+          g.val("a", a).rw("ws", d_ws).rw("pay", d_pay);
+          S.err = mvg::dispatch(MVG_KERNEL(k_gn_write), dim3(groups(L.nblk)), dim3(GROUP), st, g);
+        }
+      }
+      if (S.err == cudaSuccess)
+        mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage, d_pay, words);
+      if (S.err == cudaSuccess)
+        S.err = cudaGetLastError();
+      if (S.err != cudaSuccess)
+      {
+        std::fprintf(stderr, "mvcuda: gnsearch dispatch failed: %s\n", cudaGetErrorString(S.err));
+        return -2;
+      }
+      return 0;
+    });
+  if (!rc)
+    std::memcpy(payload, h_stage, pay_bytes);
+  // leased_call has waited for the stream in every case
+  mvc::dev_free(d_ws, ws_bytes);
+  mvc::dev_free(d_pay, pay_bytes);
+  mvc::pin_free(h_stage, pay_bytes);
+  return rc;
+}
+
+// The search with the source and reference pictures given as device frames (tokens). MVCUDA_TOKEN_GONE when a token was
+// evicted.
+extern "C" int mvcuda_gnsearch_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp,
+  unsigned long long src_token, unsigned long long ref_token, int *payload, int payload_words)
+{
+  if (!sp || !gp || !payload)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  auto fs = mvc::frame_get(src_token), fr = mvc::frame_get(ref_token);
+  if (!fs || !fr)
+    return MVCUDA_TOKEN_GONE;
+  return gnsearch_dev(sp, gp, fs, fr, payload, payload_words);
+}

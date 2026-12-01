@@ -1,6 +1,7 @@
 // MAnalyseP: the parallel block motion search (GnSearch) as an AviSynth filter. It takes the same super clip as
 // MAnalyse and returns the normal vector clip (all levels, the MAnalyse layout), so the vector consumers work
-// unchanged. CPU only, 8 bit luma.
+// unchanged. 8 bit luma. CudaMAnalyseP is the same filter on the GPU (mvcuda_gnsearch_token, the Slang kernels of
+// gnsearch.slang): the same vector clip, bit for bit; a frame the GPU cannot do is searched on the CPU.
 //
 // This program is free software; you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -25,7 +26,7 @@ class MVAnalyseP
 {
 public:
   MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew, int pzero,
-    int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, int threads, IScriptEnvironment *env);
+    int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, int threads, bool gpu, IScriptEnvironment *env);
   ~MVAnalyseP();
 
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override;
@@ -36,10 +37,18 @@ public:
 
 private:
   void load(MVGroupOfFrames &gof, PVideoFrame &f);
+  void cpu_init();     // the CPU search and its frames (made on first use when the GPU path is on)
+  bool gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int nsrc, int nref, int *payload,
+    IScriptEnvironment *env);
 
   MVAnalysisData _ad;
   int _header_size;
   bool _debug;
+  GnParams _gp;
+  int _threads;
+  bool _super_lite = false;
+  bool _gpu_ok = false;
+  int _gpu_rfilter = 0;
   std::unique_ptr<GnSearch> _search;
   MVGroupOfFrames *_src_gof = nullptr;
   MVGroupOfFrames *_ref_gof = nullptr;
