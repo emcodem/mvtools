@@ -22,8 +22,10 @@ So the target is 2 searches per output frame: 10000 fps (Fast) = 20000 searches/
 
 ## 2. Interface
 
-- New MAnalyse / CudaMAnalyse parameter `searchmode` (int): 0 = today's search (default), 1 = the new parallel search.
-  Name open (section 9). All other parameters keep their names; section 6 says how each is used.
+- A new filter in mvtools2: `MAnalyseP` (CPU) and `CudaMAnalyseP` (GPU: Vulkan or CUDA), P for parallel. It takes the
+  same super clip as MAnalyse. MAnalyse stays as it is, so the exact search cannot be broken by this work.
+  Parameters shared with MAnalyse keep their names and meaning; section 6 lists them. QTGMC picks it through its
+  `QTGMC_MAnalyse` wrapper with a global, as it does for the optical-flow and encoder searches.
 - Output: the normal MVTools vector clip (all levels, same layout), so every consumer works unchanged. Vectors of the
   coarse levels are the new search's results on those levels.
 - The SAD stored per block is the plain SAD at the chosen vector, by the MAnalyse definition (section 4, pass F), so
@@ -93,7 +95,7 @@ only if the mode is not good enough.
 
 ## 6. How the MAnalyse parameters are used
 
-| parameter | in searchmode 1 |
+| MAnalyse parameter | in MAnalyseP |
 |---|---|
 | blksize, overlap, levels, pel, delta, isb, chroma, dct=0 | as today |
 | lambda | weight of the vector penalty in B, C, E: (lambda_eff x \|v - p\|^2) >> 8, p = predictor (B) or median (C); lambda and lsad renormalised by block area as MAnalyse does (value given for 8x8, x blkarea / 64) |
@@ -102,8 +104,8 @@ only if the mode is not good enough.
 | plevel | lambda scaling per level (0 = same on all levels, as today) |
 | global | global vector candidate on / off |
 | pzero, pglobal | penalties on the zero / global candidates (as today) |
-| search, searchparam | ignored for the search type; searchparam = radius of the refine in C and E (*tune*: QTGMC passes 2) |
-| truemotion, meander, trymany, temporal | ignored (the new mode has no scan order; temporal is its own switch) |
+| search, searchparam | not taken; the refine radius in C and E is MAnalyseP's own parameter (*tune*, v0 = 2) |
+| truemotion, meander, trymany, temporal | not taken (no scan order; temporal candidate is its own parameter) |
 | dct 1-10 (SATD etc.) | v1: plan section 4.6 options 1 and 2; v0 = SAD only |
 | badSAD, badrange | replaced by pass D |
 
@@ -119,13 +121,13 @@ only if the mode is not good enough.
 ## 8. Code layout (CPU prototype)
 
 - `Sources/GnSearch*.{h,cpp}`: one function per pass, signature (level buffers in, level buffers out, block range).
-  MVAnalyse calls it when searchmode = 1. Threads over block ranges.
+  A new filter class for MAnalyseP (own parameter parsing, same vector clip header as MVAnalyse). Threads over block
+  ranges.
 - The SAD at any position through the existing SADFunctions (AVX2) - the prototype is not scalar.
 - A debug switch writes per-block buffers (candidates, costs, flags) of every pass for inspection.
 
 ## 9. Open decisions
 
-- Name of the switch (`searchmode=1` is a placeholder).
 - Temporal candidate: frames would depend on each other under Prefetch; off in v0.
 - Coarsest-level radius and K / window per level: set by the window experiment (plan section 7).
 - Whether coarse-level vectors in the output must keep any meaning for consumers (no QTGMC consumer reads them).

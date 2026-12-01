@@ -205,7 +205,7 @@ know whether a setting fits before porting it.
 
 - **Integer only in all decisions** (SAD, costs, lambda terms, global fit in fixed point), so the result is the same
   on NVIDIA, Intel, AMD, Apple and CUDA.
-- **CPU first.** The algorithm is built as a CPU prototype (a new MAnalyse mode in mvtools2, multi-threaded over
+- **CPU first.** The algorithm is built as a CPU prototype (a new filter MAnalyseP in mvtools2, multi-threaded over
   blocks), the quality is judged there, and it is ported to the GPU only when it is right. **CPU and GPU must give
   bit-identical vectors.** One short written spec (passes, data formats, candidate list, cost formula, tie-break)
   that both follow.
@@ -242,8 +242,9 @@ know whether a setting fits before porting it.
 
 ### Implementation route (decided 2026-12-01)
 
-- **C++ first, then Slang; no hand-written CUDA.** The CPU prototype is a new MAnalyse search mode, so QTGMC can use
-  it at once. It is written in the pass structure of the GPU version: each pass is a function over all blocks that
+- **C++ first, then Slang; no hand-written CUDA.** The CPU prototype is a new filter MAnalyseP (GPU: CudaMAnalyseP) in
+  mvtools2 with the same super clip input and vector clip output as MAnalyse, so QTGMC can use it at once through
+  its MAnalyse wrapper, and MAnalyse's exact search is not touched. It is written in the pass structure of the GPU version: each pass is a function over all blocks that
   reads only the previous pass's buffers, integer only, fixed rounding, no scan order. The port is then mostly
   mechanical.
 - **Slang for the GPU**, as all kernels in this branch: one source gives CUDA and Vulkan. Vulkan is the primary test
