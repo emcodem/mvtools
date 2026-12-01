@@ -256,6 +256,22 @@ know whether a setting fits before porting it.
   SAD, threads) on HD gives ms per search. If CPU tuning runs turn out too slow, each pass is ported to Slang as soon
   as its design is stable, so long test runs use the GPU while the CPU stays the reference.
 
+### Revised 2026-12-01 (after gate 1): GPU only
+
+The CPU prototype (MAnalyseP in C++) passed the quality gate: by eye equal to MAnalyse inside QTGMC Fast / Slow on
+clean and hard material. A permanent CPU version would double every change and constrain the design, for users who
+already have MAnalyse on the CPU. So:
+
+1. Slang port v1 (simple: one dispatch per pass, no barriers, no subgroup operations), checked once md5-identical
+   against the C++ MAnalyseP at 8 bit, pel 1 and 2. Then the C++ version is removed (git history keeps it).
+2. 10/16-bit in Slang only, checked by the shift test: an 8-bit clip shifted left by 8 gives SADs exactly 256x
+   larger; with thresholds scaled to match, the vectors must equal the 8-bit run.
+3. The v1 kernels stay as the reference for the fast kernels of step 7 (md5). They are also the only kernels Slang
+   can compile for the CPU (its C++ target rejects group barriers and subgroup operations, tested with slangc
+   2026.23), so a CPU build of them remains possible later if a CPU fallback is wanted.
+4. Determinism stays a rule: integer only, fixed tie-breaks, identical vectors on Vulkan and CUDA, on every vendor
+   and run to run.
+
 ## 9. Later: one motion engine for QTGMC and frame-rate conversion
 
 In a deinterlace + frame-rate conversion chain, QTGMC's delta-1 search at double rate measures exactly the frame
