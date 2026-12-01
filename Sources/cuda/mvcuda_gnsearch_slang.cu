@@ -7,6 +7,8 @@
 //   coarsest: k_gn_coarse_b (exhaustive window), global vector (k_gn_gcount / k_gn_gpart / k_gn_gfinal), k_gn_coarse_sel
 //   finer:    global vector from the level above, k_gn_a (candidates), k_gn_b (local search)
 //   all:      k_gn_c (C1), k_gn_c (C2), k_gn_d, k_gn_c (C3); level 0: k_gn_e (pel 2), k_gn_f; k_gn_write
+// Pass D is k_gn_dflag (flags, list of flagged blocks) + k_gn_dsearch (one group per listed block), the counters of all
+// levels cleared once by k_gn_dz; MVG_GNS_REF=1 selects the one-dispatch reference form k_gn_d.
 // then the payload goes to pinned host memory (k_pay_out_s).
 #define MVC_PIX8 1
 #include "mvcuda_internal.h"
@@ -18,6 +20,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace
@@ -41,16 +44,28 @@ namespace
     int o_u, u_nbx, u_nby, u_nblk, scale;
     int o_key, o_part, nparts;
     int o_pay;
+    int o_list, o_dcnt;
   };
-  static_assert(sizeof(GnArgs) == 47 * sizeof(int), "GnArgs layout");
+  static_assert(sizeof(GnArgs) == 49 * sizeof(int), "GnArgs layout");
 
-  const int TOPN = 4, R0 = 8, W0 = 2 * R0 + 1, GROUP = 64, NPARTS = 256;
+  // DGRID: the groups of k_gn_dsearch (the constant of the kernel)
+  const int TOPN = 4, R0 = 8, W0 = 2 * R0 + 1, GROUP = 64, NPARTS = 256, DGRID = 256;
+
+  // MVG_GNS_REF=1: pass D as the single-dispatch reference form k_gn_d (one thread per block) instead of the list form
+  bool pass_d_ref()
+  {
+    static const bool r = [] {
+      const char *e = std::getenv("MVG_GNS_REF");
+      return e && e[0] == '1';
+    }();
+    return r;
+  }
 
   // workspace offsets (ints) of one level
   struct LvBuf
   {
     int nbx, nby, nblk, pel, K;
-    int vec[2], top, ntop, cand, ncand, pred, edge, changed, flag, csad, glob;
+    int vec[2], top, ntop, cand, ncand, pred, edge, changed, flag, csad, glob, list;
   };
 
   int groups(int n) { return (n + GROUP - 1) / GROUP; }
@@ -137,8 +152,10 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
     L.flag = take(n);
     L.csad = l == nl - 1 ? take((size_t)W0 * W0 * n) : 0;
     L.glob = take(2);
+    L.list = take(n);
   }
-  const int o_key = take(2 * (size_t)max_nblk), o_part = take(2 * NPARTS);
+  const int o_key = take(2 * (size_t)max_nblk), o_part = take(2 * NPARTS), o_dcnt = take(nl);
+  const bool d_ref = pass_d_ref();
   const size_t ws_bytes = ws_ints * sizeof(int), pay_bytes = (size_t)words * sizeof(int);
 
   int *d_ws = (int *)mvc::dev_alloc(ws_bytes);
@@ -157,6 +174,14 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
       Search S;
       S.st = st;
       S.ws = d_ws;
+      if (!d_ref)
+      {
+        // the flagged-block counters of all levels
+        GnArgs z = {};
+        z.nblk = nl;
+        z.o_dcnt = o_dcnt;
+        S.run(MVG_KERNEL(k_gn_dz), nl, z, false);
+      }
       for (int l = nl - 1; l >= 0 && S.err == cudaSuccess; l--)
       {
         LvBuf &L = lv[l];
@@ -264,7 +289,28 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
         };
         step(MVG_KERNEL(k_gn_c), 0);
         step(MVG_KERNEL(k_gn_c), 1);
-        step(MVG_KERNEL(k_gn_d), 0);
+        if (d_ref)
+          step(MVG_KERNEL(k_gn_d), 0);
+        else
+        {
+          a.mode = 0;
+          a.o_in = L.vec[cur];
+          a.o_out = L.vec[cur ^ 1];
+          a.o_list = L.list;
+          a.o_dcnt = o_dcnt + l;
+          S.run(MVG_KERNEL(k_gn_dflag), L.nblk, a, false);
+          if (S.err == cudaSuccess)
+          {
+            mvg::BufTab<uint32_t, 4> r32 = {};
+            r32.n = S.refs.n;
+            for (int i = 0; i < 4; i++)
+              r32.p[i] = (const uint32_t *)S.refs.p[i];
+            mvg::Args g;
+            g.val("a", a).ro("src", (const uint32_t *)S.src).tab("refs", r32).rw("ws", d_ws);
+            S.err = mvg::dispatch(MVG_KERNEL(k_gn_dsearch), dim3(DGRID), dim3(GROUP), st, g);
+          }
+          cur ^= 1;
+        }
         step(MVG_KERNEL(k_gn_c), 2);
         if (l == 0)
         {

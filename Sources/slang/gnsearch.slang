@@ -41,6 +41,7 @@ struct GnArgs
     int o_u, u_nbx, u_nby, u_nblk, scale; // the level above (pass A, global vector): vectors, blocks, scale
     int o_key, o_part, nparts;    // global vector scratch
     int o_pay;                    // k_gn_write: word offset of the level's size word in the payload
+    int o_list, o_dcnt;           // pass D fast form: flagged-block list and its counter
 };
 
 // one block: index, position and search limits (exclusive upper bounds), as GnSearch::compute_limits
@@ -806,6 +807,308 @@ void k_gn_d(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform Structur
     }
     st_vec(ws, a.o_out, b, wx, wy, wsad);
     ws[a.o_edge + b] = edge;
+}
+
+// ---- pass D, fast form ---------------------------------------------------------------------------------------------
+// The same pass as k_gn_d in three dispatches: k_gn_dz clears the flagged-block counters of all levels (once per
+// search), k_gn_dflag flags the blocks (one thread per block) and appends the flagged ones to a list, k_gn_dsearch
+// searches each listed block with one group of DG threads: the window positions spread over the threads, the SADs with
+// 4-byte loads, the argmin by the same packed key in group-shared memory. Every key carries its own unique candidate
+// index, so the lowest key is the winner of the serial loop of k_gn_d whatever the order; the list order does not
+// matter either (each block writes only its own results).
+
+static const int DG = 64;       // threads per group of k_gn_dsearch
+static const int DGRID = 256;   // groups of k_gn_dsearch (the host dispatches exactly this many)
+static const int DSRC = 1024;   // source block words in group-shared memory (the 4-byte path: blocks up to 4096 pixels)
+
+groupshared uint d_src[DSRC];
+groupshared uint64_t d_key[DG];
+groupshared int d_sad[DG];
+groupshared int d_sadm;
+
+// the counters at o_dcnt (nblk of them) to zero
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_dz(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform RWStructuredBuffer<int> ws)
+{
+    const int b = int(dtid.x);
+    if (b < a.nblk)
+        ws[a.o_dcnt + b] = 0;
+}
+
+// the flags of pass D (as k_gn_d); unflagged blocks keep their vector, flagged ones go to the list at o_list (count at
+// o_dcnt)
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_dflag(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform RWStructuredBuffer<int> ws)
+{
+    const int b = int(dtid.x);
+    if (b >= a.nblk)
+        return;
+    Blk k = blk_of(a, b);
+    const int step = a.pel;
+    const int3 own = ld_vec(ws, a.o_in, b);
+    bool outlier = true;
+    int n4 = 0;
+    for (int q = 0; q < 4; q++)
+    {
+        const int x = k.bx + NB_DX[q], y = k.by + NB_DY[q];
+        if (x < 0 || y < 0 || x >= a.nbx || y >= a.nby)
+            continue;
+        const int3 v = ld_vec(ws, a.o_in, y * a.nbx + x);
+        n4++;
+        if (max(abs(v.x - own.x), abs(v.y - own.y)) <= 4 * step)
+            outlier = false;
+    }
+    if (n4 == 0)
+        outlier = false;
+    int as_[8];
+    int nn = 0;
+    for (int q = 0; q < 8; q++)
+    {
+        const int x = k.bx + NB_DX[q], y = k.by + NB_DY[q];
+        if (x < 0 || y < 0 || x >= a.nbx || y >= a.nby)
+            continue;
+        as_[nn] = ws[a.o_in + 3 * (y * a.nbx + x) + 2];
+        nn++;
+    }
+    bool bad = false;
+    if (nn > 0)
+        bad = int64_t(own.z) > 2 * int64_t(lower_median(as_, nn)) + 4 * int64_t(a.blk_x * a.blk_y);
+    const int fl = (ws[a.o_edge + b] != 0 ? 1 : 0) | (outlier ? 2 : 0) | (bad ? 4 : 0);
+    ws[a.o_flag + b] = fl;
+    if (fl == 0)
+    {
+        st_vec(ws, a.o_out, b, own.x, own.y, own.z);
+        return;
+    }
+    int slot;
+    InterlockedAdd(ws[a.o_dcnt], 1, slot);
+    ws[a.o_list + slot] = b;
+}
+
+// 4 bytes from byte offset o of a buffer read as 4-byte words (only the words that hold these bytes are read)
+uint ld4(StructuredBuffer<uint> p, int o)
+{
+    const int w = o >> 2, sh = (o & 3) * 8;
+    const uint lo = p[w];
+    return sh == 0 ? lo : ((lo >> uint(sh)) | (p[w + 1] << uint(32 - sh)));
+}
+
+// byte o of a buffer read as 4-byte words
+int ld1(StructuredBuffer<uint> p, int o) { return int((p[o >> 2] >> uint((o & 3) * 8)) & 255u); }
+int ld1t(BufTab<uint, 4> t, int s, int o) { return int((t.ld(s, o >> 2) >> uint((o & 3) * 8)) & 255u); }
+
+int sad4(uint p, uint q)
+{
+    int s = 0;
+    for (int i = 0; i < 32; i += 8)
+        s += abs(int((p >> uint(i)) & 255u) - int((q >> uint(i)) & 255u));
+    return s;
+}
+
+// gn_sad on word buffers; wide: the source block is in d_src (wpr words per row)
+int gn_sad_w(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> refs, int x, int y, bool wide, int wpr)
+{
+    const int sx = a.hpad + k.xb, sy = a.vpad + k.yb;
+    int rx, ry, s;
+    if (a.pel == 2)
+    {
+        const int X = (sx << 1) + x, Y = (sy << 1) + y;
+        s = (X & 1) | ((Y & 1) << 1);
+        rx = X >> 1;
+        ry = Y >> 1;
+    }
+    else
+    {
+        s = 0;
+        rx = sx + x;
+        ry = sy + y;
+    }
+    int sum = 0;
+    if (wide)
+    {
+        for (int j = 0; j < a.blk_y; j++)
+        {
+            const int pr = (ry + j) * a.ew + rx;
+            const int w0 = pr >> 2, sh = (pr & 3) * 8;
+            if (sh == 0)
+            {
+                for (int g = 0; g < wpr; g++)
+                    sum += sad4(d_src[j * wpr + g], refs.ld(s, w0 + g));
+            }
+            else
+            {
+                uint lo = refs.ld(s, w0);
+                for (int g = 0; g < wpr; g++)
+                {
+                    const uint hi = refs.ld(s, w0 + g + 1);
+                    sum += sad4(d_src[j * wpr + g], (lo >> uint(sh)) | (hi << uint(32 - sh)));
+                    lo = hi;
+                }
+            }
+        }
+    }
+    else
+    {
+        for (int j = 0; j < a.blk_y; j++)
+        {
+            const int ps = (sy + j) * a.ew + sx, pr = (ry + j) * a.ew + rx;
+            for (int i = 0; i < a.blk_x; i++)
+                sum += abs(ld1(src, ps + i) - ld1t(refs, s, pr + i));
+        }
+    }
+    return sum;
+}
+
+// the re-search of the listed blocks (count at o_dcnt, list at o_list), group g taking entries g, g + DGRID, ...
+// Candidate idx (as k_gn_d): 0 the block's own vector, 1 + ci * 81 + window position; work item 0 of a group is the SAD
+// at the neighbours' median, item idx >= 1 the window position of that idx.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_dsearch(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    const int t = int(gtid.x);
+    const int cnt = ws[a.o_dcnt];
+    const int R = 4, WR = 2 * R + 1, NW = WR * WR, step = a.pel;
+    const int wpr = a.blk_x >> 2;
+    const bool wide = (a.blk_x & 3) == 0 && wpr * a.blk_y <= DSRC;
+    const int2 g = ld_glob(a, ws);
+    const bool gon = a.use_global != 0;
+    for (int i = int(gid.x); i < cnt; i += DGRID)
+    {
+        const int b = ws[a.o_list + i];
+        Blk k = blk_of(a, b);
+        const int3 own = ld_vec(ws, a.o_in, b);
+        int ax[8], ay[8];
+        int nn = 0;
+        for (int q = 0; q < 8; q++)
+        {
+            const int x = k.bx + NB_DX[q], y = k.by + NB_DY[q];
+            if (x < 0 || y < 0 || x >= a.nbx || y >= a.nby)
+                continue;
+            const int3 v = ld_vec(ws, a.o_in, y * a.nbx + x);
+            ax[nn] = v.x;
+            ay[nn] = v.y;
+            nn++;
+        }
+        Known kn;
+        kn.init();
+        kn.add(own.x, own.y, own.z);
+        const int nt = ws[a.o_ntop + b];
+        int cx1 = own.x, cy1 = own.y;
+        int nc = 1;
+        for (int q = 0; q < nt; q++)
+        {
+            const int3 tv = ld_vec(ws, a.o_top, b * TOPN + q);
+            kn.add(tv.x, tv.y, tv.z);
+            if (nc == 1 && (tv.x != own.x || tv.y != own.y))
+            {
+                cx1 = tv.x;
+                cy1 = tv.y;
+                nc = 2;
+            }
+        }
+        int mx = own.x, my = own.y;
+        if (nn > 0)
+        {
+            mx = k.cx(lower_median(ax, nn));
+            my = k.cy(lower_median(ay, nn));
+        }
+        if (wide)
+        {
+            const int sx = a.hpad + k.xb, sy = a.vpad + k.yb;
+            for (int w = t; w < wpr * a.blk_y; w += DG)
+            {
+                const int j = w / wpr, c = w - j * wpr;
+                d_src[w] = ld4(src, (sy + j) * a.ew + sx + 4 * c);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        // the SADs of this thread's items (t, t + DG, t + 2 DG; at most 1 + 2 * 81 items); -1: not a candidate
+        const int nit = 1 + nc * NW;
+        int sv[3];
+        for (int r = 0; r < 3; r++)
+        {
+            const int it = t + r * DG;
+            sv[r] = -1;
+            int x, y;
+            if (it == 0)
+            {
+                x = mx;
+                y = my;
+            }
+            else if (it < nit)
+            {
+                const int p = it - 1, ci = p / NW, w = p - ci * NW;
+                const int dy = w / WR - R, dx = w - (w / WR) * WR - R;
+                x = (ci == 0 ? own.x : cx1) + dx * step;
+                y = (ci == 0 ? own.y : cy1) + dy * step;
+                if (!k.ok(x, y))
+                    continue;
+            }
+            else
+                continue;
+            const int ks = kn.find(x, y);
+            sv[r] = ks >= 0 ? ks : gn_sad_w(a, k, src, refs, x, y, wide, wpr);
+        }
+        if (t == 0)
+            d_sadm = sv[0];
+        GroupMemoryBarrierWithGroupSync();
+        const int lam = lambda_fade(a, a.lambda, d_sadm);
+        uint64_t best = ~uint64_t(0);
+        int bsad = 0;
+        if (t == 0)
+        {
+            best = pack_key(gn_cost(a, gon, g.x, g.y, own.x, own.y, own.z, mx, my, lam), own.x, own.y, 0);
+            bsad = own.z;
+        }
+        for (int r = 0; r < 3; r++)
+        {
+            const int it = t + r * DG;
+            if (it == 0 || sv[r] < 0)
+                continue;
+            const int p = it - 1, ci = p / NW, w = p - ci * NW;
+            const int dy = w / WR - R, dx = w - (w / WR) * WR - R;
+            const int x = (ci == 0 ? own.x : cx1) + dx * step, y = (ci == 0 ? own.y : cy1) + dy * step;
+            const uint64_t key = pack_key(gn_cost(a, gon, g.x, g.y, x, y, sv[r], mx, my, lam), x, y, it);
+            if (key < best)
+            {
+                best = key;
+                bsad = sv[r];
+            }
+        }
+        d_key[t] = best;
+        d_sad[t] = bsad;
+        GroupMemoryBarrierWithGroupSync();
+        for (int off = DG / 2; off > 0; off >>= 1)
+        {
+            if (t < off && d_key[t + off] < d_key[t])
+            {
+                d_key[t] = d_key[t + off];
+                d_sad[t] = d_sad[t + off];
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (t == 0)
+        {
+            // the winner from the candidate index in the low 10 bits of its key
+            const int it = int(d_key[0] & 1023u);
+            int wx = own.x, wy = own.y, edge = 0;
+            if (it != 0)
+            {
+                const int p = it - 1, ci = p / NW, w = p - ci * NW;
+                const int dy = w / WR - R, dx = w - (w / WR) * WR - R;
+                wx = (ci == 0 ? own.x : cx1) + dx * step;
+                wy = (ci == 0 ? own.y : cy1) + dy * step;
+                edge = max(abs(dx), abs(dy)) == R ? 1 : 0;
+            }
+            st_vec(ws, a.o_out, b, wx, wy, d_sad[0]);
+            ws[a.o_edge + b] = edge;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
 }
 
 // pass E (finest level, pel 2): the 8 half-pel positions around the integer winner, cost as in C. Reads o_in, writes
