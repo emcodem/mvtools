@@ -1,6 +1,7 @@
 # GPU-native search: spec v0 (QTGMC Fast / Slow, HD)
 
-Status 2026-12-01: v0, the starting point for the CPU prototype (plan step 1). All numbers marked *tune* are first
+Status 2026-12-01: v0.1 = v0 plus the changes from the first CPU prototype (section 10). Implemented as MAnalyseP
+(Sources/GnSearch*). The starting point for the quality loop. All numbers marked *tune* are first
 guesses for the quality loop (step 4). Settings source: QTGMC_SEARCH_SETTINGS.md in this folder.
 
 ## 1. What QTGMC asks for
@@ -131,3 +132,27 @@ only if the mode is not good enough.
 - Temporal candidate: frames would depend on each other under Prefetch; off in v0.
 - Coarsest-level radius and K / window per level: set by the window experiment (plan section 7).
 - Whether coarse-level vectors in the output must keep any meaning for consumers (no QTGMC consumer reads them).
+
+## 10. Changes in v0.1 (from the first CPU prototype)
+
+1. Pass D edge flag: only a winner that the refine in C moved to its outer ring counts. With the +-1 windows of B
+   every non-centre position is on the edge, so the v0 rule flagged 40-57 % of the blocks.
+2. Coarsest level: no lambda in B (no predictor); zero costs pzero, other positions pnew. The global re-run
+   re-selects from the stored exhaustive SADs and measures the global vector only when it lies outside the window.
+3. lambda is not scaled by block area (MAnalyse scales only lsad, by area / 64); lambda / pel^2 per level, plevel as
+   MAnalyse.
+4. Cost by the lowest applicable rule: predictor / median = plain SAD, zero = pzero, global = pglobal, otherwise
+   lambda penalty plus pnew.
+5. Median = lower median per component (element (n-1)/2). The median itself is a candidate in C, D and E; its SAD is
+   measured once per block for the lsad fade.
+6. K cap in A: own vector, zero and global are always kept; only the 8 neighbours from the level above are ranked by
+   their SAD there.
+7. Pass D: "more than 4 px away" uses max(|dx|, |dy|); the 2 vectors re-searched are the current one and the best
+   other one from B's top 4; cost against the neighbours' median.
+8. Refine radius in C = parameter `radius` (default 2, square window). C and D run on all levels.
+9. v0.1 limits: 8-bit luma only (chroma=false), square blocks, all levels, no edgepad, no field-based clips; no
+   per-block debug dump yet (counters and timing only).
+
+Measured (CrowdRun / ParkJoy 1080p50, pel 2, 24 threads): about 61 positions per block at the finest level, pass D
+flags about 0.5 % of the blocks, 4.2-5.0 ms per search (overhead, not SAD work: the bench does the SAD part in
+0.5 ms). Vectors identical for 1, 3 and 24 threads.
