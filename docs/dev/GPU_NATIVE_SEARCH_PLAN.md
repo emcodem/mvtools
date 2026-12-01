@@ -267,3 +267,33 @@ The existing exact mode stays and gets its own speed work, all md5-identical:
   your experience, or have you seen content where a big window on the finest level clearly wins?
 - Is on-the-fly sub-pel interpolation (pel=4) something you would use by default?
 - Which clips show clear failures of the current search and should be in the test set?
+
+## 12. DTL's reply (2026-12-01): skip the overlap search, interpolate the overlap
+
+DTL suggests, if some quality loss is acceptable: search without overlap (or with 2x overlap only) and fill in the
+missing overlap vectors by a fast interpolation step, with or without a SAD check of the new vectors. His versions,
+fastest first:
+
+| # | search | new vectors | MC filter cost |
+|---|---|---|---|
+| A | 2x diagonal overlap, rest interpolated | interpolated SAD only | 2x less than full 4x overlap |
+| B | 2x diagonal overlap, rest interpolated | real SAD check of the new set | 2x less |
+| C | real 2x diagonal overlap search (2x faster than 4x) | searched | 2x less; needs the new overlap mode in all MC filters |
+| D | no overlap search, 4x overlap interpolated | interpolated SAD only | unchanged |
+| E | no overlap search, 4x overlap interpolated | real SAD check of the 3/4 new vectors | unchanged |
+
+He estimates about 4x less ME work with simple interpolation.
+
+How this meets the plan (assessment, not measured):
+
+- With shared 8x8 cell SADs (section 5) the overlap blocks already cost little arithmetic: each cell SAD is used by 4
+  blocks. What overlap still costs us is the candidate / regularisation / sub-pel work per block, which grows with the
+  block count. Searching only the non-overlapped grid and deriving the rest cuts that part about 4x (D / E), or 2x
+  (A / B).
+- D / E keep the MVTools vector format and every MC filter unchanged, so they fit steps 1-4 directly as a search
+  option. A-C change what the MC filters receive (fewer vectors, faster MDegrain etc.); that is a separate, larger
+  change outside MAnalyse and is parked until the search itself is settled.
+- MDegrain weights by SAD, so an interpolated SAD is a risk for the weighting; the SAD check (B / E) costs one SAD per
+  new vector, which with shared cells is cheap. The prototype measures both.
+- To do in the CPU prototype (steps 1 / 4): option "overlap from interpolation" (D and E), compared with the real
+  overlap search for quality and work count.
