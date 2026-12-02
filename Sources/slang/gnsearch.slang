@@ -45,6 +45,8 @@ struct GnArgs
     int sg;                       // fast forms of B, C, E: lanes per block (8, 16, 32 or 64)
     int o_gtab, gt_n;             // global vector fast form: hash table (gt_n slots of 3 ints, power of 2)
     int bshift;                   // bits per sample - 8: SADs are in sample units, the cost terms scale by 2^bshift
+    int satd;                     // 1: the search passes measure SATD instead of SAD (pass F: plain SAD); 2: k_gn_s
+    int satd_margin;              // k_gn_s: per cent
 };
 
 // one block: index, position and search limits (exclusive upper bounds),
@@ -74,7 +76,7 @@ Blk blk_of(GnArgs a, int b)
 
 // plain luma SAD of vector (x, y) (level units) of block k: the source block against the reference plane (pel 2: the
 // sub-pel plane of the position, as MVPlane::GetAbsolutePointerPel<1>)
-int gn_sad<T : IInteger>(GnArgs a, Blk k, StructuredBuffer<T> src, BufTab<T, 4> refs, int x, int y)
+int gn_sad_plain<T : IInteger>(GnArgs a, Blk k, StructuredBuffer<T> src, BufTab<T, 4> refs, int x, int y)
 {
     const int sx = a.hpad + k.xb, sy = a.vpad + k.yb;
     int rx, ry, s;
@@ -99,6 +101,69 @@ int gn_sad<T : IInteger>(GnArgs a, Blk k, StructuredBuffer<T> src, BufTab<T, 4> 
             sum += abs(src[ps + i].toInt() - refs.ld(s, pr + i).toInt());
     }
     return sum;
+}
+
+// the reference position of vector (x, y) of block k as in gn_sad_plain: x, y of the first sample and the sub-pel plane
+int3 ref_pos(GnArgs a, Blk k, int x, int y)
+{
+    const int sx = a.hpad + k.xb, sy = a.vpad + k.yb;
+    if (a.pel == 2)
+    {
+        const int X = (sx << 1) + x, Y = (sy << 1) + y;
+        return int3(X >> 1, Y >> 1, (X & 1) | ((Y & 1) << 1));
+    }
+    return int3(sx + x, sy + y, 0);
+}
+
+// SATD of one 4x4 tile of differences d (row major): the sum of the absolute values of its 4x4 Hadamard transform,
+// halved (the sum is always even), as the 4x4 SATD of MAnalyse dct=5. The block SATD is the sum over its 4x4 tiles.
+int satd_tile(int d[16])
+{
+    int t[16];
+    for (int j = 0; j < 4; j++)
+    {
+        const int s01 = d[4 * j] + d[4 * j + 1], d01 = d[4 * j] - d[4 * j + 1];
+        const int s23 = d[4 * j + 2] + d[4 * j + 3], d23 = d[4 * j + 2] - d[4 * j + 3];
+        t[4 * j] = s01 + s23;
+        t[4 * j + 1] = s01 - s23;
+        t[4 * j + 2] = d01 + d23;
+        t[4 * j + 3] = d01 - d23;
+    }
+    int sum = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        const int s01 = t[i] + t[4 + i], d01 = t[i] - t[4 + i];
+        const int s23 = t[8 + i] + t[12 + i], d23 = t[8 + i] - t[12 + i];
+        sum += abs(s01 + s23) + abs(s01 - s23) + abs(d01 + d23) + abs(d01 - d23);
+    }
+    return sum >> 1;
+}
+
+// SATD of vector (x, y) of block k (block sizes multiples of 4), in sample units as the SAD
+int gn_satd<T : IInteger>(GnArgs a, Blk k, StructuredBuffer<T> src, BufTab<T, 4> refs, int x, int y)
+{
+    const int sx = a.hpad + k.xb, sy = a.vpad + k.yb;
+    const int3 r = ref_pos(a, k, x, y);
+    int sum = 0;
+    for (int j0 = 0; j0 < a.blk_y; j0 += 4)
+        for (int i0 = 0; i0 < a.blk_x; i0 += 4)
+        {
+            int d[16];
+            for (int j = 0; j < 4; j++)
+            {
+                const int ps = (sy + j0 + j) * a.ew + sx + i0, pr = (r.y + j0 + j) * a.ew + r.x + i0;
+                for (int i = 0; i < 4; i++)
+                    d[4 * j + i] = src[ps + i].toInt() - refs.ld(r.z, pr + i).toInt();
+            }
+            sum += satd_tile(d);
+        }
+    return sum;
+}
+
+// the distance of the search passes: plain SAD, or SATD with satd 1
+int gn_sad<T : IInteger>(GnArgs a, Blk k, StructuredBuffer<T> src, BufTab<T, 4> refs, int x, int y)
+{
+    return a.satd == 1 ? gn_satd(a, k, src, refs, x, y) : gn_sad_plain(a, k, src, refs, x, y);
 }
 
 // argmin key: cost (saturated to its 40 bits; only reachable with 16-bit samples, a very large lambda and very long
@@ -1211,7 +1276,44 @@ int gn_sad_w<let PB : int>(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<u
     int x, int y, bool wide, int wpr,
     int sb)
 {
+    if (a.satd == 1)
+        return gn_satd_w<PB>(a, k, src, refs, x, y, wide, wpr, sb);
     return gn_sad_rows<PB>(a, k, src, refs, x, y, wide, wpr, sb, 0, 1);
+}
+
+// gn_satd on word buffers (wide: the source block from d_src as in gn_sad_rows)
+int gn_satd_w<let PB : int>(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> refs,
+    int x, int y, bool wide, int wpr,
+    int sb)
+{
+    const int sx = a.hpad + k.xb, sy = a.vpad + k.yb;
+    const int3 r = ref_pos(a, k, x, y);
+    const int spw = 4 / PB; // samples per word
+    int sum = 0;
+    for (int j0 = 0; j0 < a.blk_y; j0 += 4)
+        for (int i0 = 0; i0 < a.blk_x; i0 += 4)
+        {
+            int d[16];
+            for (int j = 0; j < 4; j++)
+            {
+                const int ps = (sy + j0 + j) * a.ew + sx + i0, pr = (r.y + j0 + j) * a.ew + r.x + i0;
+                for (int i = 0; i < 4; i++)
+                {
+                    int sv;
+                    if (wide)
+                    {
+                        const int c = i0 + i;
+                        const uint w = d_src[sb + (j0 + j) * wpr + c / spw];
+                        sv = int((w >> uint((c % spw) * 8 * PB)) & (PB == 1 ? 255u : 0xFFFFu));
+                    }
+                    else
+                        sv = ld1<PB>(src, ps + i);
+                    d[4 * j + i] = sv - ld1t<PB>(refs, r.z, pr + i);
+                }
+            }
+            sum += satd_tile(d);
+        }
+    return sum;
 }
 
 // the part of gn_sad_w of the rows j0, j0 + js, ...
@@ -1968,7 +2070,7 @@ void gn_body_fw<T : IInteger>(uint3 dtid, GnArgs a, StructuredBuffer<T> src, Buf
         return;
     Blk k = blk_of(a, b);
     const int3 v = ld_vec(ws, a.o_in, b);
-    ws[a.o_in + 3 * b + 2] = gn_sad(a, k, src, refs, v.x, v.y);
+    ws[a.o_in + 3 * b + 2] = gn_sad_plain(a, k, src, refs, v.x, v.y);
     if (b == 0)
     {
         pay[0] = a.words;
@@ -2047,7 +2149,98 @@ void gn_body_f<T : IInteger>(uint3 dtid, GnArgs a, StructuredBuffer<T> src, BufT
         return;
     Blk k = blk_of(a, b);
     const int3 v = ld_vec(ws, a.o_in, b);
-    ws[a.o_in + 3 * b + 2] = gn_sad(a, k, src, refs, v.x, v.y);
+    ws[a.o_in + 3 * b + 2] = gn_sad_plain(a, k, src, refs, v.x, v.y);
+}
+
+// pass S (finest level, satd 2, after pass F): the SAD winner (the block's vector) against the SATD winner of its best
+// positions: the vector and the best positions of pass B, at most 4 in all, each by its SATD cost against the
+// neighbours' median (lambda faded by the SATD at the median), as the cost of pass E. When the two winners differ, the
+// SATD winner is taken only if its plain SAD is at most the SAD winner's plain SAD times (1 + satd_margin / 100). Reads
+// o_in (plain SADs), writes o_out and the payload level at o_pay (with the two header words by block 0).
+void gn_body_s<T : IInteger>(uint3 dtid, GnArgs a, StructuredBuffer<T> src, BufTab<T, 4> refs,
+    RWStructuredBuffer<int> ws, RWStructuredBuffer<int> pay)
+{
+    const int b = int(dtid.x);
+    if (b >= a.nblk)
+        return;
+    Blk k = blk_of(a, b);
+    const int3 own = ld_vec(ws, a.o_in, b);
+    const int2 g = ld_glob(a, ws);
+    const bool gon = a.use_global != 0;
+    int ax[8], ay[8];
+    int nn = 0;
+    for (int q = 0; q < 8; q++)
+    {
+        const int x = k.bx + NB_DX[q], y = k.by + NB_DY[q];
+        if (x < 0 || y < 0 || x >= a.nbx || y >= a.nby)
+            continue;
+        const int3 v = ld_vec(ws, a.o_in, y * a.nbx + x);
+        ax[nn] = v.x;
+        ay[nn] = v.y;
+        nn++;
+    }
+    int mx = own.x, my = own.y;
+    if (nn > 0)
+    {
+        mx = k.cx(lower_median(ax, nn));
+        my = k.cy(lower_median(ay, nn));
+    }
+    // the candidates: the vector (index 0), then the best positions of pass B that differ from the earlier ones
+    int cx[4], cy[4];
+    cx[0] = own.x;
+    cy[0] = own.y;
+    int nc = 1;
+    const int nt = ws[a.o_ntop + b];
+    for (int i = 0; i < nt && nc < 4; i++)
+    {
+        const int3 t = ld_vec(ws, a.o_top, b * TOPN + i);
+        if (!k.ok(t.x, t.y))
+            continue;
+        bool dup = false;
+        for (int j = 0; j < nc; j++)
+            if (cx[j] == t.x && cy[j] == t.y)
+                dup = true;
+        if (dup)
+            continue;
+        cx[nc] = t.x;
+        cy[nc] = t.y;
+        nc++;
+    }
+    int wx = own.x, wy = own.y, wsad = own.z;
+    if (nc > 1)
+    {
+        const int satd_m = gn_satd(a, k, src, refs, mx, my);
+        const int lam = lambda_fade(a, a.lambda, satd_m);
+        uint64_t best = 0xFFFFFFFFFFFFFFFFull;
+        int wi = 0;
+        for (int i = 0; i < nc; i++)
+        {
+            const int s = gn_satd(a, k, src, refs, cx[i], cy[i]);
+            const uint64_t key = pack_key(gn_cost(a, gon, g.x, g.y, cx[i], cy[i], s, mx, my, lam), cx[i], cy[i], i);
+            if (key < best)
+            {
+                best = key;
+                wi = i;
+            }
+        }
+        if (wi != 0)
+        {
+            const int sp = gn_sad_plain(a, k, src, refs, cx[wi], cy[wi]);
+            if (int64_t(sp) * 100 <= int64_t(own.z) * (100 + a.satd_margin))
+            {
+                wx = cx[wi];
+                wy = cy[wi];
+                wsad = sp;
+            }
+        }
+    }
+    st_vec(ws, a.o_out, b, wx, wy, wsad);
+    if (b == 0)
+    {
+        pay[0] = a.words;
+        pay[1] = 1;
+    }
+    pay_put(ws, pay, a.o_out, a.nblk, a.o_pay, b);
 }
 
 // the vectors of the level (o_in) into the payload (MAnalyse layout): the size word at o_pay, then the triples; the
@@ -2231,6 +2424,22 @@ void k_gn_f_16(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform Struc
     uniform BufTab<uint16_t, 4> refs, uniform RWStructuredBuffer<int> ws)
 {
     gn_body_f(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_s(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
+    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws, uniform RWStructuredBuffer<int> pay)
+{
+    gn_body_s(dtid, a, src, refs, ws, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_s_16(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint16_t> src,
+    uniform BufTab<uint16_t, 4> refs, uniform RWStructuredBuffer<int> ws, uniform RWStructuredBuffer<int> pay)
+{
+    gn_body_s(dtid, a, src, refs, ws, pay);
 }
 
 [shader("compute")]

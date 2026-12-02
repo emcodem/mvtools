@@ -20,7 +20,7 @@
 #include <cstring>
 
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
-  int pzero, int pglobal, bool global, int plevel, bool chroma, int radius, bool debug,
+  int pzero, int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, int satd, int satd_margin,
   IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _debug(debug)
@@ -36,6 +36,10 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: radius must be 0..8", me);
   if (plevel < 0 || plevel > 2)
     env->ThrowError("%s: plevel must be 0..2", me);
+  if (satd < 0 || satd > 2)
+    env->ThrowError("%s: satd must be 0..2", me);
+  if (satd_margin < 0 || satd_margin > 1000)
+    env->ThrowError("%s: satd_margin must be 0..1000", me);
   if (vi.IsFieldBased())
     env->ThrowError("%s: field-based clips are not supported for now", me);
 
@@ -48,6 +52,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: super clips with edgepad are not supported for now", me);
   if (blksize < 4 || blksize > 64)
     env->ThrowError("%s: blksize must be 4..64", me);
+  if (satd != 0 && (blksize & 3))
+    env->ThrowError("%s: satd needs a block size that is a multiple of 4", me);
   if (overlap < 0 || overlap > blksize / 2 || (overlap & 1))
     env->ThrowError("%s: overlap must be even and at most half the block size", me);
 
@@ -121,6 +127,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   gp.plevel = plevel;
   gp.global = global;
   gp.radius = radius;
+  gp.satd = satd;
+  gp.satd_margin = satd_margin;
   gp.debug = debug;
   _gp = gp;
 
@@ -224,6 +232,8 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   gp.plevel = _gp.plevel;
   gp.use_global = _gp.global ? 1 : 0;
   gp.radius = _gp.radius;
+  gp.satd = _gp.satd;
+  gp.satd_margin = _gp.satd_margin;
 
   const int words = _payload_words;
   int rc = -1;
@@ -305,7 +315,7 @@ PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
 AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnvironment *env)
 {
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
-  // [radius]i[debug]b[threads]i (threads: ignored, kept so that old scripts load)
+  // [radius]i[debug]b[threads]i[satd]i[satd_margin]i (threads: ignored, kept so that old scripts load)
   // defaults as MAnalyse (truemotion=true)
   const int blksize = args[3].AsInt(8);
   const int pnew = args[7].AsInt(50);
@@ -325,5 +335,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[12].AsBool(false),                      // chroma (false only for now)
     args[13].AsInt(2),                           // radius: refine radius of the regularisation
     args[14].AsBool(false),                      // debug: timing on stderr
+    args[16].AsInt(0),                           // satd: 0 SAD, 1 search with SATD, 2 SAD search + SATD check
+    args[17].AsInt(10),                          // satd_margin (satd=2): per cent of the SAD winner's SAD
     env);
 }

@@ -33,6 +33,8 @@ struct GnParams
   int plevel;           // lambda scaling per level: 0 none, 1 x2 per level, 2 x4 per level
   bool global;          // global vector candidate
   int radius;           // refine radius of the regularisation (level units)
+  int satd;             // 0 SAD; 1 search costs with SATD (output SAD); 2 SAD search, SATD check of the best positions
+  int satd_margin;      // satd 2: the SATD winner's SAD may exceed the SAD winner's by this many per cent
   bool debug;           // timing on stderr
 };
 
@@ -41,7 +43,8 @@ class MVAnalyseP
 {
 public:
   MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew, int pzero,
-    int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, IScriptEnvironment *env);
+    int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, int satd, int satd_margin,
+    IScriptEnvironment *env);
   ~MVAnalyseP();
 
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override;

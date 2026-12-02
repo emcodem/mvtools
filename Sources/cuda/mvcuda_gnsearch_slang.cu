@@ -64,8 +64,9 @@ namespace
     int sg;
     int o_gtab, gt_n;
     int bshift;
+    int satd, satd_margin;
   };
-  static_assert(sizeof(GnArgs) == 53 * sizeof(int), "GnArgs layout");
+  static_assert(sizeof(GnArgs) == 55 * sizeof(int), "GnArgs layout");
 
   // DGRID: the groups of k_gn_dsearch (the constant of the kernel)
   // BITEMS: the key slots of a group of k_gn_bf (the constant of the kernel)
@@ -235,7 +236,8 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
   if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || sp->chroma != 0 || (sp->pel != 1 && sp->pel != 2) || sp->levels != nl || nl < 1
     || nl > MVCUDA_MAX_LEVELS || gp->blk_x < 1 || gp->blk_y < 1 || gp->overlap_x < 0 || gp->overlap_y < 0
     || gp->overlap_x >= gp->blk_x || gp->overlap_y >= gp->blk_y || gp->n_blk_x < 1 || gp->n_blk_y < 1
-    || gp->radius < 0 || gp->radius > 8 || gp->plevel < 0 || gp->plevel > 2)
+    || gp->radius < 0 || gp->radius > 8 || gp->plevel < 0 || gp->plevel > 2 || gp->satd < 0 || gp->satd > 2
+    || gp->satd_margin < 0 || gp->satd_margin > 1000 || (gp->satd != 0 && ((gp->blk_x | gp->blk_y) & 3)))
     return -4;
   const bool px16 = sp->bits_per_pixel > 8; // 16-bit samples: the kernels *_16
   const int esize = px16 ? 2 : 1;
@@ -367,6 +369,8 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
         a.lambda = lam;
         a.lsad = gp->lsad;
         a.bshift = sp->bits_per_pixel - 8;
+        a.satd = gp->satd;
+        a.satd_margin = gp->satd_margin;
         a.pnew = gp->pnew;
         a.pzero = gp->pzero;
         a.pglobal = gp->pglobal;
@@ -526,11 +530,19 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
               a.o_in = L.vec[cur];
               a.o_out = L.vec[cur ^ 1];
               S.run_w(GN_PIX_KERNEL(k_gn_ef), fgroups(L.nblk), a, true);
+              cur ^= 1; // level 0 is the last level: only the SATD check below reads it
             }
             else
             {
               a.o_in = L.vec[cur];
               S.run(GN_PIX_KERNEL(k_gn_fw), L.nblk, a, true, true);
+            }
+            if (a.satd == 2)
+            {
+              // the SATD check of the best positions (one thread per block, as in the reference path)
+              a.o_in = L.vec[cur];
+              a.o_out = L.vec[cur ^ 1];
+              S.run(GN_PIX_KERNEL(k_gn_s), L.nblk, a, true, true);
             }
           }
           continue;
@@ -541,6 +553,14 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
             step(GN_PIX_KERNEL(k_gn_e), 0);
           a.o_in = L.vec[cur];
           S.run(GN_PIX_KERNEL(k_gn_f), L.nblk, a, true);
+          if (a.satd == 2)
+          {
+            a.o_pay = pay_off[0];
+            a.o_in = L.vec[cur];
+            a.o_out = L.vec[cur ^ 1];
+            S.run(GN_PIX_KERNEL(k_gn_s), L.nblk, a, true, true);
+            cur ^= 1;
+          }
         }
         // levels above 0 take 4 ping-pong steps: their final vectors are in vec[0], where the finer level reads them
         a.o_in = L.vec[cur];
