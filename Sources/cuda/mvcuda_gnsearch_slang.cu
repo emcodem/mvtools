@@ -8,7 +8,8 @@
 //   finer:    global vector from the level above, k_gn_a (candidates), k_gn_b (local search)
 //   all:      k_gn_c (C1), k_gn_c (C2), k_gn_d, k_gn_c (C3); level 0: k_gn_e (pel 2), k_gn_f; k_gn_write
 // Pass D is k_gn_dflag (flags, list of flagged blocks) + k_gn_dsearch (one group per listed block), the counters of all
-// levels cleared once by k_gn_dz; MVG_GNS_REF=1 selects the one-dispatch reference form k_gn_d.
+// levels cleared once by k_gn_dz. Passes B, C and E run in their fast forms k_gn_bf / k_gn_cf / k_gn_ef (a sub-group of
+// lanes per block). MVG_GNS_REF=1 selects the one-thread-per-block reference forms k_gn_b, k_gn_c, k_gn_d and k_gn_e.
 // then the payload goes to pinned host memory (k_pay_out_s).
 #define MVC_PIX8 1
 #include "mvcuda_internal.h"
@@ -45,13 +46,15 @@ namespace
     int o_key, o_part, nparts;
     int o_pay;
     int o_list, o_dcnt;
+    int sg;
   };
-  static_assert(sizeof(GnArgs) == 49 * sizeof(int), "GnArgs layout");
+  static_assert(sizeof(GnArgs) == 50 * sizeof(int), "GnArgs layout");
 
   // DGRID: the groups of k_gn_dsearch (the constant of the kernel)
-  const int TOPN = 4, R0 = 8, W0 = 2 * R0 + 1, GROUP = 64, NPARTS = 256, DGRID = 256;
+  // BITEMS: the key slots of a group of k_gn_bf (the constant of the kernel)
+  const int TOPN = 4, R0 = 8, W0 = 2 * R0 + 1, GROUP = 64, NPARTS = 256, DGRID = 256, BITEMS = 512;
 
-  // MVG_GNS_REF=1: pass D as the single-dispatch reference form k_gn_d (one thread per block) instead of the list form
+  // MVG_GNS_REF=1: passes B, C, D and E in their reference forms (one thread per block) instead of the fast forms
   bool pass_d_ref()
   {
     static const bool r = [] {
@@ -89,6 +92,20 @@ namespace
         g.ro("src", src).tab("refs", refs);
       g.rw("ws", ws);
       err = mvg::dispatch(k, dim3(groups(n)), dim3(GROUP), st, g);
+    }
+
+    // a fast-form kernel (k_gn_bf / k_gn_cf / k_gn_ef / k_gn_dsearch): planes as 4-byte words, ngroups groups
+    void run_w(const mvg::Kernel &k, int ngroups, const GnArgs &a)
+    {
+      if (err != cudaSuccess || ngroups <= 0)
+        return;
+      mvg::BufTab<uint32_t, 4> r32 = {};
+      r32.n = refs.n;
+      for (int i = 0; i < 4; i++)
+        r32.p[i] = (const uint32_t *)refs.p[i];
+      mvg::Args g;
+      g.val("a", a).ro("src", (const uint32_t *)src).tab("refs", r32).rw("ws", ws);
+      err = mvg::dispatch(k, dim3(ngroups), dim3(GROUP), st, g);
     }
   };
 }
@@ -239,6 +256,15 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
         a.o_flag = L.flag;
         a.o_csad = L.csad;
         a.o_glob = L.glob;
+        // fast forms: lanes per block, more on small levels so that they still spread over many threads; pass B keeps
+        // its key slots (K candidates + TOPN windows) within the group's BITEMS
+        a.sg = L.nblk >= 4096 ? 16 : (L.nblk >= 1024 ? 32 : 64);
+        {
+          const int wb = 2 * ((l == nl - 2) ? 2 : 1) + 1;
+          while (a.sg < GROUP && L.K + TOPN * wb * wb > BITEMS / (GROUP / a.sg))
+            a.sg *= 2;
+        }
+        auto fgroups = [&](int n) { return (n + GROUP / a.sg - 1) / (GROUP / a.sg); };
         a.o_key = o_key;
         a.o_part = o_part;
         a.nparts = NPARTS;
@@ -277,7 +303,10 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
           a.scale = 2 * L.pel;
           S.run(MVG_KERNEL(k_gn_a), L.nblk, a, false);
           a.o_out = L.vec[cur];
-          S.run(MVG_KERNEL(k_gn_b), L.nblk, a, true);
+          if (d_ref)
+            S.run(MVG_KERNEL(k_gn_b), L.nblk, a, true);
+          else
+            S.run_w(MVG_KERNEL(k_gn_bf), fgroups(L.nblk), a);
         }
         // C1, C2, D, C3 (ping-pong between vec[0] and vec[1])
         auto step = [&](const mvg::Kernel &k, int mode) {
@@ -287,8 +316,21 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
           S.run(k, L.nblk, a, true);
           cur ^= 1;
         };
-        step(MVG_KERNEL(k_gn_c), 0);
-        step(MVG_KERNEL(k_gn_c), 1);
+        auto step_w = [&](const mvg::Kernel &k, int mode) {
+          a.mode = mode;
+          a.o_in = L.vec[cur];
+          a.o_out = L.vec[cur ^ 1];
+          S.run_w(k, fgroups(L.nblk), a);
+          cur ^= 1;
+        };
+        auto pass_c = [&](int mode) {
+          if (d_ref)
+            step(MVG_KERNEL(k_gn_c), mode);
+          else
+            step_w(MVG_KERNEL(k_gn_cf), mode);
+        };
+        pass_c(0);
+        pass_c(1);
         if (d_ref)
           step(MVG_KERNEL(k_gn_d), 0);
         else
@@ -299,23 +341,19 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
           a.o_list = L.list;
           a.o_dcnt = o_dcnt + l;
           S.run(MVG_KERNEL(k_gn_dflag), L.nblk, a, false);
-          if (S.err == cudaSuccess)
-          {
-            mvg::BufTab<uint32_t, 4> r32 = {};
-            r32.n = S.refs.n;
-            for (int i = 0; i < 4; i++)
-              r32.p[i] = (const uint32_t *)S.refs.p[i];
-            mvg::Args g;
-            g.val("a", a).ro("src", (const uint32_t *)S.src).tab("refs", r32).rw("ws", d_ws);
-            S.err = mvg::dispatch(MVG_KERNEL(k_gn_dsearch), dim3(DGRID), dim3(GROUP), st, g);
-          }
+          S.run_w(MVG_KERNEL(k_gn_dsearch), DGRID, a);
           cur ^= 1;
         }
-        step(MVG_KERNEL(k_gn_c), 2);
+        pass_c(2);
         if (l == 0)
         {
           if (L.pel == 2)
-            step(MVG_KERNEL(k_gn_e), 0);
+          {
+            if (d_ref)
+              step(MVG_KERNEL(k_gn_e), 0);
+            else
+              step_w(MVG_KERNEL(k_gn_ef), 0);
+          }
           a.o_in = L.vec[cur];
           S.run(MVG_KERNEL(k_gn_f), L.nblk, a, true);
         }
