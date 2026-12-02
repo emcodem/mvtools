@@ -308,9 +308,15 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
         if (l == nl - 1)
         {
           a.o_out = L.vec[cur];
-          S.run(MVG_KERNEL(k_gn_coarse_b), L.nblk, a, true);
+          if (d_ref)
+            S.run(MVG_KERNEL(k_gn_coarse_b), L.nblk, a, true);
+          else
+            S.run(MVG_KERNEL(k_gn_coarse_bf), L.nblk * GROUP, a, true); // one group per block
           global(L.vec[cur], L.nbx, L.nby, 1);
-          S.run(MVG_KERNEL(k_gn_coarse_sel), L.nblk, a, true);
+          if (d_ref)
+            S.run(MVG_KERNEL(k_gn_coarse_sel), L.nblk, a, true);
+          else
+            S.run(MVG_KERNEL(k_gn_coarse_self), L.nblk * GROUP, a, true);
         }
         else
         {

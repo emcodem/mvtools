@@ -292,7 +292,60 @@ void k_gn_coarse_b(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform S
     st_vec(ws, a.o_out, b, bx, by, bs);
 }
 
-// the coarsest level again with the global rule; the global vector itself is measured when it lies outside the window
+groupshared uint64_t gt_red[64];
+
+// the smallest of the 64 keys in gt_red into gt_red[0]
+void gt_reduce(int t)
+{
+    GroupMemoryBarrierWithGroupSync();
+    for (int s = 32; s > 0; s >>= 1)
+    {
+        if (t < s && gt_red[t + s] < gt_red[t])
+            gt_red[t] = gt_red[t + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+// fast form of k_gn_coarse_b: one group of 64 per block, the window positions spread over the lanes; the keys are unique
+// (window index), so the group minimum is the winner of k_gn_coarse_b (zero when no position is valid)
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_coarse_bf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint8_t> src, uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    const int b = int(gid.x), t = int(gtid.x);
+    Blk k = blk_of(a, b);
+    const int o = a.o_csad + b * W0 * W0;
+    uint64_t best = ~uint64_t(0);
+    int bx = 0, by = 0, bs = 0;
+    for (int i = t; i < W0 * W0; i += 64)
+    {
+        const int dy = i / W0 - R0, dx = i % W0 - R0;
+        if (!k.ok(dx, dy))
+        {
+            ws[o + i] = -1;
+            continue;
+        }
+        const int s = gn_sad(a, k, src, refs, dx, dy);
+        ws[o + i] = s;
+        const int idx = (dx == 0 && dy == 0) ? 0 : 1 + i;
+        const uint64_t key = pack_key(gn_cost(a, false, 0, 0, dx, dy, s, NOPRED, 0, 0), dx, dy, idx);
+        if (key < best)
+        {
+            best = key;
+            bx = dx;
+            by = dy;
+            bs = s;
+        }
+    }
+    gt_red[t] = best;
+    gt_reduce(t);
+    const uint64_t win = gt_red[0];
+    if (win == ~uint64_t(0) ? t == 0 : best == win)
+        st_vec(ws, a.o_out, b, bx, by, bs);
+}
+
+// the coarsest level again with the global rule;the global vector itself is measured when it lies outside the window
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void k_gn_coarse_sel(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
@@ -330,6 +383,70 @@ void k_gn_coarse_sel(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform
         st_vec(ws, a.o_top, b * TOPN + i, top.vx[i], top.vy[i], top.vs[i]);
     st_vec(ws, a.o_out, b, top.vx[0], top.vy[0], top.vs[0]);
     ws[a.o_edge + b] = top.ve[0];
+}
+
+// fast form of k_gn_coarse_sel: one group of 64 per block, each lane keeps the best of its window positions, then TOPN
+// rounds take the smallest head key of the group (the keys are unique, so this is the TOPN smallest as one list)
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_coarse_self(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint8_t> src, uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    const int b = int(gid.x), t = int(gtid.x);
+    Blk k = blk_of(a, b);
+    const int o = a.o_csad + b * W0 * W0;
+    const int2 g = ld_glob(a, ws);
+    const bool gon = a.use_global != 0;
+    TopList top;
+    top.init();
+    const int gx = k.cx(g.x), gy = k.cy(g.y);
+    const bool g_in = abs(gx) <= R0 && abs(gy) <= R0;
+    if (t == 0 && gon && !g_in)
+    {
+        const int s = gn_sad(a, k, src, refs, gx, gy);
+        top.offer(pack_key(gn_cost(a, gon, g.x, g.y, gx, gy, s, NOPRED, 0, 0), gx, gy, 1), gx, gy, s, 0);
+    }
+    for (int i = t; i < W0 * W0; i += 64)
+    {
+        const int s = ws[o + i];
+        if (s < 0)
+            continue;
+        const int dy = i / W0 - R0, dx = i % W0 - R0;
+        const int idx = (dx == 0 && dy == 0) ? 0 : ((dx == gx && dy == gy) ? 1 : 2 + i);
+        const int on_edge = max(abs(dx), abs(dy)) == R0 ? 1 : 0;
+        top.offer(pack_key(gn_cost(a, gon, g.x, g.y, dx, dy, s, NOPRED, 0, 0), dx, dy, idx), dx, dy, s, on_edge);
+    }
+    int h = 0, n = 0;
+    for (int r = 0; r < TOPN; r++)
+    {
+        const uint64_t mine = h < top.n ? top.key[h] : ~uint64_t(0);
+        gt_red[t] = mine;
+        gt_reduce(t);
+        const uint64_t win = gt_red[0];
+        GroupMemoryBarrierWithGroupSync();
+        if (win == ~uint64_t(0))
+            break;
+        n++;
+        if (mine == win)
+        {
+            st_vec(ws, a.o_top, b * TOPN + r, top.vx[h], top.vy[h], top.vs[h]);
+            if (r == 0)
+            {
+                st_vec(ws, a.o_out, b, top.vx[h], top.vy[h], top.vs[h]);
+                ws[a.o_edge + b] = top.ve[h];
+            }
+            h++;
+        }
+    }
+    if (t == 0)
+    {
+        ws[a.o_ntop + b] = n;
+        if (n == 0)
+        {
+            st_vec(ws, a.o_out, b, 0, 0, 0);
+            ws[a.o_edge + b] = 0;
+        }
+    }
 }
 
 // ---- global vector: the mode of the vectors of a level (ties to the smaller |vx| + |vy|, then the first block) -----
@@ -436,20 +553,6 @@ void k_gn_ghist(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform RWSt
             return;
         }
         h = (h + 1) & m;
-    }
-}
-
-groupshared uint64_t gt_red[64];
-
-// the smallest of the 64 keys in gt_red into gt_red[0]
-void gt_reduce(int t)
-{
-    GroupMemoryBarrierWithGroupSync();
-    for (int s = 32; s > 0; s >>= 1)
-    {
-        if (t < s && gt_red[t + s] < gt_red[t])
-            gt_red[t] = gt_red[t + s];
-        GroupMemoryBarrierWithGroupSync();
     }
 }
 
