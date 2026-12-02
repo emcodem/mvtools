@@ -47,8 +47,9 @@ namespace
     int o_pay;
     int o_list, o_dcnt;
     int sg;
+    int o_gtab, gt_n;
   };
-  static_assert(sizeof(GnArgs) == 50 * sizeof(int), "GnArgs layout");
+  static_assert(sizeof(GnArgs) == 52 * sizeof(int), "GnArgs layout");
 
   // DGRID: the groups of k_gn_dsearch (the constant of the kernel)
   // BITEMS: the key slots of a group of k_gn_bf (the constant of the kernel)
@@ -171,7 +172,12 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
     L.glob = take(2);
     L.list = take(n);
   }
-  const int o_key = take(2 * (size_t)max_nblk), o_part = take(2 * NPARTS), o_dcnt = take(nl);
+  // the hash table of the global vector fast form right after the pass D counters (k_gn_dz clears both), for the vectors
+  // of level 1 (the largest level a global vector is taken from) or of the only level
+  int gt_n = 64;
+  while (gt_n < 2 * lv[nl > 1 ? 1 : 0].nblk)
+    gt_n *= 2;
+  const int o_key = take(2 * (size_t)max_nblk), o_part = take(2 * NPARTS), o_dcnt = take(nl), o_gtab = take(3 * (size_t)gt_n);
   const bool d_ref = pass_d_ref();
   const size_t ws_bytes = ws_ints * sizeof(int), pay_bytes = (size_t)words * sizeof(int);
 
@@ -195,7 +201,7 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
       {
         // the flagged-block counters of all levels
         GnArgs z = {};
-        z.nblk = nl;
+        z.nblk = o_gtab + 3 * gt_n - o_dcnt;
         z.o_dcnt = o_dcnt;
         S.run(MVG_KERNEL(k_gn_dz), nl, z, false);
       }
@@ -280,9 +286,23 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
           g.u_nby = u_nby;
           g.u_nblk = u_nbx * u_nby;
           g.scale = scale;
-          S.run(MVG_KERNEL(k_gn_gcount), g.u_nblk, g, false);
-          S.run(MVG_KERNEL(k_gn_gpart), NPARTS, g, false);
-          S.run(MVG_KERNEL(k_gn_gfinal), 1, g, false);
+          if (d_ref)
+          {
+            S.run(MVG_KERNEL(k_gn_gcount), g.u_nblk, g, false);
+            S.run(MVG_KERNEL(k_gn_gpart), NPARTS, g, false);
+            S.run(MVG_KERNEL(k_gn_gfinal), 1, g, false);
+          }
+          else
+          {
+            // the table at twice the vector count (k_gn_gscan clears it again), k_gn_gsel is one group
+            g.o_gtab = o_gtab;
+            g.gt_n = 64;
+            while (g.gt_n < 2 * g.u_nblk)
+              g.gt_n *= 2;
+            S.run(MVG_KERNEL(k_gn_ghist), g.u_nblk, g, false);
+            S.run(MVG_KERNEL(k_gn_gscan), std::min(g.gt_n, NPARTS * GROUP), g, false);
+            S.run(MVG_KERNEL(k_gn_gsel), 1, g, false);
+          }
         };
 
         if (l == nl - 1)

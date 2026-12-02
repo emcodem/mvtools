@@ -43,6 +43,7 @@ struct GnArgs
     int o_pay;                    // k_gn_write: word offset of the level's size word in the payload
     int o_list, o_dcnt;           // pass D fast form: flagged-block list and its counter
     int sg;                       // fast forms of B, C, E: lanes per block (8, 16, 32 or 64)
+    int o_gtab, gt_n;             // global vector fast form: hash table (gt_n slots of 3 ints, power of 2)
 };
 
 // one block: index, position and search limits (exclusive upper bounds), as GnSearch::compute_limits
@@ -402,6 +403,113 @@ void k_gn_gfinal(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform RWS
     const int i = int(uint(best & 0xFFFFFFu));
     ws[a.o_glob] = ws[a.o_u + 3 * i] * a.scale;
     ws[a.o_glob + 1] = ws[a.o_u + 3 * i + 1] * a.scale;
+}
+
+// fast form of the global vector: the distinct vectors in a hash table (open addressing, linear probing) of gt_n slots
+// at o_gtab, each (tag, count, 0x7FFFFFFF - first block); tag 0 = empty (no vector has both components -32768). The
+// counts and first blocks are order-free atomics, so the result is the same as k_gn_gcount / k_gn_gpart / k_gn_gfinal.
+uint gt_tag(int x, int y)
+{
+    return (uint(y + 32768) << 16) | uint(x + 32768);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_ghist(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform RWStructuredBuffer<int> ws)
+{
+    const int i = int(dtid.x);
+    if (i >= a.u_nblk)
+        return;
+    const int t = int(gt_tag(ws[a.o_u + 3 * i], ws[a.o_u + 3 * i + 1]));
+    const uint m = uint(a.gt_n - 1);
+    uint h = ((uint(t) * 0x9E3779B1u) >> 12) & m;
+    for (int n = 0; n < a.gt_n; n++)
+    {
+        const int o = a.o_gtab + 3 * int(h);
+        int old;
+        InterlockedCompareExchange(ws[o], 0, t, old);
+        if (old == 0 || old == t)
+        {
+            int dummy;
+            InterlockedAdd(ws[o + 1], 1, dummy);
+            InterlockedMax(ws[o + 2], 0x7FFFFFFF - i, dummy);
+            return;
+        }
+        h = (h + 1) & m;
+    }
+}
+
+groupshared uint64_t gt_red[64];
+
+// the smallest of the 64 keys in gt_red into gt_red[0]
+void gt_reduce(int t)
+{
+    GroupMemoryBarrierWithGroupSync();
+    for (int s = 32; s > 0; s >>= 1)
+    {
+        if (t < s && gt_red[t + s] < gt_red[t])
+            gt_red[t] = gt_red[t + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+// per group (at most nparts of them, the threads striding over the table): the smallest key (as k_gn_gcount) of its
+// slots into o_part; the slots are cleared for the next use of the table
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_gscan(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
+    uniform GnArgs a, uniform RWStructuredBuffer<int> ws)
+{
+    const int t = int(gtid.x);
+    const int nthr = min(a.gt_n, a.nparts * 64);
+    uint64_t best = ~uint64_t(0);
+    for (int h = int(dtid.x); h < a.gt_n; h += nthr)
+    {
+        const int o = a.o_gtab + 3 * h;
+        const uint tag = uint(ws[o]);
+        if (tag == 0)
+            continue;
+        const int cnt = ws[o + 1], i = 0x7FFFFFFF - ws[o + 2];
+        const int x = int(tag & 0xFFFFu) - 32768, y = int(tag >> 16) - 32768;
+        const uint64_t key = (uint64_t(0xFFFFF - cnt) << 44) | (uint64_t(abs(x) + abs(y)) << 24) | uint64_t(i);
+        if (key < best)
+            best = key;
+        ws[o] = 0;
+        ws[o + 1] = 0;
+        ws[o + 2] = 0;
+    }
+    gt_red[t] = best;
+    gt_reduce(t);
+    if (t == 0)
+    {
+        const int p = int(gid.x);
+        ws[a.o_part + 2 * p] = int(uint(gt_red[0] & 0xFFFFFFFFu));
+        ws[a.o_part + 2 * p + 1] = int(uint(gt_red[0] >> 32));
+    }
+}
+
+// one group: the smallest of the k_gn_gscan keys at o_part, the global vector (times scale) into o_glob
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_gsel(uint3 gtid : SV_GroupThreadID, uniform GnArgs a, uniform RWStructuredBuffer<int> ws)
+{
+    const int t = int(gtid.x);
+    const int np = (min(a.gt_n, a.nparts * 64) + 63) / 64;
+    uint64_t best = ~uint64_t(0);
+    for (int p = t; p < np; p += 64)
+    {
+        const uint64_t k = ld_key(ws, a.o_part, p);
+        if (k < best)
+            best = k;
+    }
+    gt_red[t] = best;
+    gt_reduce(t);
+    if (t == 0)
+    {
+        const int i = int(uint(gt_red[0] & 0xFFFFFFu));
+        ws[a.o_glob] = ws[a.o_u + 3 * i] * a.scale;
+        ws[a.o_glob + 1] = ws[a.o_u + 3 * i + 1] * a.scale;
+    }
 }
 
 // ---- finer levels -------------------------------------------------------------------------------------------------
