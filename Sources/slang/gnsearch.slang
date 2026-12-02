@@ -44,6 +44,7 @@ struct GnArgs
     int o_list, o_dcnt;           // pass D fast form: flagged-block list and its counter
     int sg;                       // fast forms of B, C, E: lanes per block (8, 16, 32 or 64)
     int o_gtab, gt_n;             // global vector fast form: hash table (gt_n slots of 3 ints, power of 2)
+    int bshift;                   // bits per sample - 8: SADs are in sample units, the cost terms scale by 2^bshift
 };
 
 // one block: index, position and search limits (exclusive upper bounds),
@@ -73,7 +74,7 @@ Blk blk_of(GnArgs a, int b)
 
 // plain luma SAD of vector (x, y) (level units) of block k: the source block against the reference plane (pel 2: the
 // sub-pel plane of the position, as MVPlane::GetAbsolutePointerPel<1>)
-int gn_sad(GnArgs a, Blk k, StructuredBuffer<uint8_t> src, BufTab<uint8_t, 4> refs, int x, int y)
+int gn_sad<T : IInteger>(GnArgs a, Blk k, StructuredBuffer<T> src, BufTab<T, 4> refs, int x, int y)
 {
     const int sx = a.hpad + k.xb, sy = a.vpad + k.yb;
     int rx, ry, s;
@@ -95,14 +96,18 @@ int gn_sad(GnArgs a, Blk k, StructuredBuffer<uint8_t> src, BufTab<uint8_t, 4> re
     {
         const int ps = (sy + j) * a.ew + sx, pr = (ry + j) * a.ew + rx;
         for (int i = 0; i < a.blk_x; i++)
-            sum += abs(int(src[ps + i]) - int(refs.ld(s, pr + i)));
+            sum += abs(src[ps + i].toInt() - refs.ld(s, pr + i).toInt());
     }
     return sum;
 }
 
-// argmin key: cost, then |vx| + |vy|, then candidate index (lower wins in each)
+// argmin key: cost (saturated to its 40 bits; only reachable with 16-bit samples, a very large lambda and very long
+// vectors), then |vx| + |vy|, then candidate index (lower wins in each)
 uint64_t pack_key(int64_t cost, int vx, int vy, int idx)
 {
+    const int64_t CMAX = (int64_t(1) << 40) - 1;
+    if (cost > CMAX)
+        cost = CMAX;
     const uint64_t len = uint64_t(min(abs(vx) + abs(vy), 16383));
     const uint64_t id = uint64_t(min(idx, 1023));
     return (uint64_t(cost) << 24) | (len << 10) | id;
@@ -112,29 +117,35 @@ int64_t min64(int64_t p, int64_t q) { return p < q ? p : q; }
 
 // cost of vector v with plain SAD sad against predictor p (px == NOPRED: none) with the faded lambda lam; the lowest
 // applicable rule. gon: the global rule is on, (gx, gy) the global vector.
+// More than 8 bits (bshift = bits - 8): the SAD is in sample units and the lambda term scales by 2^bshift (as
+// MAnalyse's lambda * dist >> (16 - bits)); every term is rounded at the 8-bit scale and shifted back, so samples
+// that are 8-bit values shifted left give exactly the 8-bit costs times 2^bshift.
 int64_t gn_cost(GnArgs a, bool gon, int gx, int gy, int vx, int vy, int sad, int px, int py, int lam)
 {
     const int64_t s = int64_t(sad);
+    const int sh = 8 + a.bshift;
     int64_t c;
     if (px == NOPRED)
-        c = s + ((int64_t(a.pnew) * s) >> 8);
+        c = s + (((int64_t(a.pnew) * s) >> sh) << a.bshift);
     else
     {
         if (vx == px && vy == py)
             return s;
         const int64_t dx = int64_t(vx - px), dy = int64_t(vy - py);
-        c = s + ((int64_t(lam) * (dx * dx + dy * dy)) >> 8) + ((int64_t(a.pnew) * s) >> 8);
+        c = s + (((int64_t(lam) * (dx * dx + dy * dy)) >> 8) << a.bshift) + (((int64_t(a.pnew) * s) >> sh) << a.bshift);
     }
     if (vx == 0 && vy == 0)
-        c = min64(c, s + ((int64_t(a.pzero) * s) >> 8));
+        c = min64(c, s + (((int64_t(a.pzero) * s) >> sh) << a.bshift));
     if (gon && vx == gx && vy == gy)
-        c = min64(c, s + ((int64_t(a.pglobal) * s) >> 8));
+        c = min64(c, s + (((int64_t(a.pglobal) * s) >> sh) << a.bshift));
     return c;
 }
 
-// lambda * f^2, f = lsad / (lsad + (sad_p >> 1)) in Q16 rounded to nearest, the product rounded to nearest
+// lambda * f^2, f = lsad / (lsad + (sad_p >> 1)) in Q16 rounded to nearest, the product rounded to nearest; lsad is
+// given at the 8-bit scale (MAnalyse: lsad << (bits - 8) against the SAD), the SAD is taken to that scale
 int lambda_fade(GnArgs a, int lambda, int sad_p)
 {
+    sad_p >>= a.bshift;
     if (a.lsad <= 0 || lambda <= 0)
         return 0;
     const uint64_t d = uint64_t(a.lsad) + uint64_t(int64_t(sad_p >> 1));
@@ -247,7 +258,7 @@ struct Known
     }
 };
 
-int sad_k(GnArgs a, Blk k, StructuredBuffer<uint8_t> src, BufTab<uint8_t, 4> refs, Known kn, int x, int y)
+int sad_k<T : IInteger>(GnArgs a, Blk k, StructuredBuffer<T> src, BufTab<T, 4> refs, Known kn, int x, int y)
 {
     const int s = kn.find(x, y);
     return s >= 0 ? s : gn_sad(a, k, src, refs, x, y);
@@ -256,10 +267,8 @@ int sad_k(GnArgs a, Blk k, StructuredBuffer<uint8_t> src, BufTab<uint8_t, 4> ref
 // ---- coarsest level -----------------------------------------------------------------------------------------------
 
 // pass B of the coarsest level: exhaustive +-R0 around zero, all SADs kept; winners without the global rule
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_coarse_b(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
-    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+void gn_body_coarse_b<T : IInteger>(uint3 dtid, GnArgs a, StructuredBuffer<T> src, BufTab<T, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
     const int b = int(dtid.x);
     if (b >= a.nblk)
@@ -308,10 +317,8 @@ void gt_reduce(int t)
 
 // fast form of k_gn_coarse_b: one group of 64 per block, the window positions spread over the lanes; the keys are unique
 // (window index), so the group minimum is the winner of k_gn_coarse_b (zero when no position is valid)
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_coarse_bf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
-    uniform StructuredBuffer<uint8_t> src, uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+void gn_body_coarse_bf<T : IInteger>(uint3 gid, uint3 gtid, GnArgs a, StructuredBuffer<T> src, BufTab<T, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
     const int b = int(gid.x), t = int(gtid.x);
     Blk k = blk_of(a, b);
@@ -346,10 +353,8 @@ void k_gn_coarse_bf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 }
 
 // the coarsest level again with the global rule;the global vector itself is measured when it lies outside the window
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_coarse_sel(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
-    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+void gn_body_coarse_sel<T : IInteger>(uint3 dtid, GnArgs a, StructuredBuffer<T> src, BufTab<T, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
     const int b = int(dtid.x);
     if (b >= a.nblk)
@@ -387,10 +392,8 @@ void k_gn_coarse_sel(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform
 
 // fast form of k_gn_coarse_sel: one group of 64 per block, each lane keeps the best of its window positions, then TOPN
 // rounds take the smallest head key of the group (the keys are unique, so this is the TOPN smallest as one list)
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_coarse_self(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
-    uniform StructuredBuffer<uint8_t> src, uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+void gn_body_coarse_self<T : IInteger>(uint3 gid, uint3 gtid, GnArgs a, StructuredBuffer<T> src, BufTab<T, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
     const int b = int(gid.x), t = int(gtid.x);
     Blk k = blk_of(a, b);
@@ -785,10 +788,8 @@ void pass_a(GnArgs a, RWStructuredBuffer<int> ws, int b)
 
 // pass B: the candidates measured against the predictor, then windows (+-r_b, integer positions) around the 4 best;
 // the 4 best distinct positions are kept for C and D
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_b(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
-    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+void gn_body_b<T : IInteger>(uint3 dtid, GnArgs a, StructuredBuffer<T> src, BufTab<T, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
     const int b = int(dtid.x);
     if (b >= a.nblk)
@@ -854,10 +855,8 @@ void k_gn_b(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform Structur
 // pass C: regularisation. Each block chooses among its current vector (index 0), the median m of its neighbours, its
 // best positions of pass B and the current vectors of its 8 neighbours, by cost against m (lambda faded by the SAD of m
 // at this block), then a refine of the winner (+-radius). Reads o_in, writes o_out.
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_c(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
-    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+void gn_body_c<T : IInteger>(uint3 dtid, GnArgs a, StructuredBuffer<T> src, BufTab<T, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
     const int b = int(dtid.x);
     if (b >= a.nblk)
@@ -985,10 +984,8 @@ void k_gn_c(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform Structur
 // all its direct neighbours, or when its SAD is above 2 x the lower median SAD of its 8 neighbours + 4 x block area;
 // flagged blocks are searched again, +-4 pixels around their best 2 vectors, by cost against the neighbours' median.
 // Reads o_in, writes o_out.
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_d(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
-    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+void gn_body_d<T : IInteger>(uint3 dtid, GnArgs a, StructuredBuffer<T> src, BufTab<T, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
     const int b = int(dtid.x);
     if (b >= a.nblk)
@@ -1025,7 +1022,7 @@ void k_gn_d(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform Structur
     }
     bool bad = false;
     if (nn > 0)
-        bad = int64_t(own.z) > 2 * int64_t(lower_median(as_, nn)) + 4 * int64_t(a.blk_x * a.blk_y);
+        bad = int64_t(own.z) > 2 * int64_t(lower_median(as_, nn)) + ((4 * int64_t(a.blk_x * a.blk_y)) << a.bshift);
     const int fl = (ws[a.o_edge + b] != 0 ? 1 : 0) | (outlier ? 2 : 0) | (bad ? 4 : 0);
     ws[a.o_flag + b] = fl;
     if (fl == 0)
@@ -1164,7 +1161,7 @@ int d_flag(GnArgs a, RWStructuredBuffer<int> ws, int b)
     }
     bool bad = false;
     if (nn > 0)
-        bad = int64_t(own.z) > 2 * int64_t(lower_median(as_, nn)) + 4 * int64_t(a.blk_x * a.blk_y);
+        bad = int64_t(own.z) > 2 * int64_t(lower_median(as_, nn)) + ((4 * int64_t(a.blk_x * a.blk_y)) << a.bshift);
     const int fl = (ws[a.o_edge + b] != 0 ? 1 : 0) | (outlier ? 2 : 0) | (bad ? 4 : 0);
     ws[a.o_flag + b] = fl;
     if (fl == 0)
@@ -1173,34 +1170,53 @@ int d_flag(GnArgs a, RWStructuredBuffer<int> ws, int b)
 }
 
 // 4 bytes from byte offset o of a buffer read as 4-byte words (only the words that hold these bytes are read)
-uint ld4(StructuredBuffer<uint> p, int o)
+uint ld4<let PB : int>(StructuredBuffer<uint> p, int o)
 {
-    const int w = o >> 2, sh = (o & 3) * 8;
+    const int w = o >> (PB == 1 ? 2 : 1), sh = (o & (PB == 1 ? 3 : 1)) * 8 * PB;
     const uint lo = p[w];
     return sh == 0 ? lo : ((lo >> uint(sh)) | (p[w + 1] << uint(32 - sh)));
 }
 
 // byte o of a buffer read as 4-byte words
-int ld1(StructuredBuffer<uint> p, int o) { return int((p[o >> 2] >> uint((o & 3) * 8)) & 255u); }
-int ld1t(BufTab<uint, 4> t, int s, int o) { return int((t.ld(s, o >> 2) >> uint((o & 3) * 8)) & 255u); }
+int ld1<let PB : int>(StructuredBuffer<uint> p, int o)
+{
+    if (PB == 1)
+        return int((p[o >> 2] >> uint((o & 3) * 8)) & 255u);
+    return int((p[o >> 1] >> uint((o & 1) * 16)) & 0xFFFFu);
+}
+int ld1t<let PB : int>(BufTab<uint, 4> t, int s, int o)
+{
+    if (PB == 1)
+        return int((t.ld(s, o >> 2) >> uint((o & 3) * 8)) & 255u);
+    return int((t.ld(s, o >> 1) >> uint((o & 1) * 16)) & 0xFFFFu);
+}
 
-int sad4(uint p, uint q)
+int sad4<let PB : int>(uint p, uint q)
 {
     int s = 0;
-    for (int i = 0; i < 32; i += 8)
-        s += abs(int((p >> uint(i)) & 255u) - int((q >> uint(i)) & 255u));
+    if (PB == 1)
+    {
+        for (int i = 0; i < 32; i += 8)
+            s += abs(int((p >> uint(i)) & 255u) - int((q >> uint(i)) & 255u));
+    }
+    else
+    {
+        s = abs(int(p & 0xFFFFu) - int(q & 0xFFFFu)) + abs(int(p >> 16u) - int(q >> 16u));
+    }
     return s;
 }
 
 // gn_sad on word buffers; wide: the source block is in d_src from word sb on (wpr words per row)
-int gn_sad_w(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> refs, int x, int y, bool wide, int wpr,
+int gn_sad_w<let PB : int>(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> refs,
+    int x, int y, bool wide, int wpr,
     int sb)
 {
-    return gn_sad_rows(a, k, src, refs, x, y, wide, wpr, sb, 0, 1);
+    return gn_sad_rows<PB>(a, k, src, refs, x, y, wide, wpr, sb, 0, 1);
 }
 
 // the part of gn_sad_w of the rows j0, j0 + js, ...
-int gn_sad_rows(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> refs, int x, int y, bool wide, int wpr,
+int gn_sad_rows<let PB : int>(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> refs,
+    int x, int y, bool wide, int wpr,
     int sb, int j0, int js)
 {
     const int sx = a.hpad + k.xb, sy = a.vpad + k.yb;
@@ -1224,11 +1240,11 @@ int gn_sad_rows(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> ref
         for (int j = j0; j < a.blk_y; j += js)
         {
             const int pr = (ry + j) * a.ew + rx;
-            const int w0 = pr >> 2, sh = (pr & 3) * 8;
+            const int w0 = pr >> (PB == 1 ? 2 : 1), sh = (pr & (PB == 1 ? 3 : 1)) * 8 * PB;
             if (sh == 0)
             {
                 for (int g = 0; g < wpr; g++)
-                    sum += sad4(d_src[sb + j * wpr + g], refs.ld(s, w0 + g));
+                    sum += sad4<PB>(d_src[sb + j * wpr + g], refs.ld(s, w0 + g));
             }
             else
             {
@@ -1236,7 +1252,7 @@ int gn_sad_rows(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> ref
                 for (int g = 0; g < wpr; g++)
                 {
                     const uint hi = refs.ld(s, w0 + g + 1);
-                    sum += sad4(d_src[sb + j * wpr + g], (lo >> uint(sh)) | (hi << uint(32 - sh)));
+                    sum += sad4<PB>(d_src[sb + j * wpr + g], (lo >> uint(sh)) | (hi << uint(32 - sh)));
                     lo = hi;
                 }
             }
@@ -1248,7 +1264,7 @@ int gn_sad_rows(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> ref
         {
             const int ps = (sy + j) * a.ew + sx, pr = (ry + j) * a.ew + rx;
             for (int i = 0; i < a.blk_x; i++)
-                sum += abs(ld1(src, ps + i) - ld1t(refs, s, pr + i));
+                sum += abs(ld1<PB>(src, ps + i) - ld1t<PB>(refs, s, pr + i));
         }
     }
     return sum;
@@ -1257,15 +1273,13 @@ int gn_sad_rows(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> ref
 // the re-search of the listed blocks (count at o_dcnt, list at o_list), group g taking entries g, g + DGRID, ...
 // Candidate idx (as k_gn_d): 0 the block's own vector, 1 + ci * 81 + window position; work item 0 of a group is the SAD
 // at the neighbours' median, item idx >= 1 the window position of that idx.
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_dsearch(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
-    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+void gn_body_dsearch<let PB : int>(uint3 gid, uint3 gtid, GnArgs a, StructuredBuffer<uint> src, BufTab<uint, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
     const int t = int(gtid.x);
     const int cnt = ws[a.o_dcnt];
     for (int i = int(gid.x); i < cnt; i += DGRID)
-        d_block(a, t, ws[a.o_list + i], src, refs, ws);
+        d_block<PB>(a, t, ws[a.o_list + i], src, refs, ws);
 }
 
 // pass D, flags and re-search in one dispatch: group g takes the DCH blocks from g * DCH, flags them (as k_gn_dflag)
@@ -1275,10 +1289,8 @@ static const int DCH = 1;
 groupshared int dm_cnt;
 groupshared int dm_list[DCH];
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_dm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
-    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+void gn_body_dm<let PB : int>(uint3 gid, uint3 gtid, GnArgs a, StructuredBuffer<uint> src, BufTab<uint, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
     const int t = int(gtid.x);
     if (t == 0)
@@ -1294,15 +1306,16 @@ void k_gn_dm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
     GroupMemoryBarrierWithGroupSync();
     const int cnt = dm_cnt;
     for (int i = 0; i < cnt; i++)
-        d_block(a, t, dm_list[i], src, refs, ws);
+        d_block<PB>(a, t, dm_list[i], src, refs, ws);
 }
 
 // the re-search of block b by the 64 threads of a group (thread t); all of them call it
-void d_block(GnArgs a, int t, int b, StructuredBuffer<uint> src, BufTab<uint, 4> refs, RWStructuredBuffer<int> ws)
+void d_block<let PB : int>(GnArgs a, int t, int b, StructuredBuffer<uint> src, BufTab<uint, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
     const int R = 4, WR = 2 * R + 1, NW = WR * WR, step = a.pel;
-    const int wpr = a.blk_x >> 2;
-    const bool wide = (a.blk_x & 3) == 0 && wpr * a.blk_y <= DSRC;
+    const int wpr = (a.blk_x * PB) >> 2;
+    const bool wide = ((a.blk_x * PB) & 3) == 0 && wpr * a.blk_y <= DSRC;
     const int2 g = ld_glob(a, ws);
     const bool gon = a.use_global != 0;
     {
@@ -1349,7 +1362,7 @@ void d_block(GnArgs a, int t, int b, StructuredBuffer<uint> src, BufTab<uint, 4>
             for (int w = t; w < wpr * a.blk_y; w += DG)
             {
                 const int j = w / wpr, c = w - j * wpr;
-                d_src[w] = ld4(src, (sy + j) * a.ew + sx + 4 * c);
+                d_src[w] = ld4<PB>(src, (sy + j) * a.ew + sx + (4 / PB) * c);
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -1378,7 +1391,7 @@ void d_block(GnArgs a, int t, int b, StructuredBuffer<uint> src, BufTab<uint, 4>
             else
                 continue;
             const int ks = kn.find(x, y);
-            sv[r] = ks >= 0 ? ks : gn_sad_w(a, k, src, refs, x, y, wide, wpr, 0);
+            sv[r] = ks >= 0 ? ks : gn_sad_w<PB>(a, k, src, refs, x, y, wide, wpr, 0);
         }
         if (t == 0)
             d_sadm = sv[0];
@@ -1483,7 +1496,7 @@ struct Fg
     bool act, wide;
 };
 
-Fg fg_of(GnArgs a, uint gid, uint gtid)
+Fg fg_of<let PB : int>(GnArgs a, uint gid, uint gtid)
 {
     Fg f;
     f.t = int(gtid);
@@ -1495,13 +1508,13 @@ Fg fg_of(GnArgs a, uint gid, uint gtid)
     f.act = f.b < a.nblk;
     const int sl = DSRC / G;
     f.sb = f.sub * sl;
-    f.wpr = a.blk_x >> 2;
-    f.wide = (a.blk_x & 3) == 0 && f.wpr * a.blk_y <= sl;
+    f.wpr = (a.blk_x * PB) >> 2;
+    f.wide = ((a.blk_x * PB) & 3) == 0 && f.wpr * a.blk_y <= sl;
     return f;
 }
 
 // the source block of k into d_src (wide path only, when on), then a barrier
-void fg_src(GnArgs a, Fg f, Blk k, StructuredBuffer<uint> src, bool on)
+void fg_src<let PB : int>(GnArgs a, Fg f, Blk k, StructuredBuffer<uint> src, bool on)
 {
     if (on && f.wide)
     {
@@ -1509,26 +1522,24 @@ void fg_src(GnArgs a, Fg f, Blk k, StructuredBuffer<uint> src, bool on)
         for (int w = f.lane; w < f.wpr * a.blk_y; w += f.sg)
         {
             const int j = w / f.wpr, c = w - j * f.wpr;
-            d_src[f.sb + w] = ld4(src, (sy + j) * a.ew + sx + 4 * c);
+            d_src[f.sb + w] = ld4<PB>(src, (sy + j) * a.ew + sx + (4 / PB) * c);
         }
     }
     GroupMemoryBarrierWithGroupSync();
 }
 
-int sad_f(GnArgs a, Fg f, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> refs, Known kn, int x, int y)
+int sad_f<let PB : int>(GnArgs a, Fg f, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> refs, Known kn, int x, int y)
 {
     const int s = kn.find(x, y);
-    return s >= 0 ? s : gn_sad_w(a, k, src, refs, x, y, f.wide, f.wpr, f.sb);
+    return s >= 0 ? s : gn_sad_w<PB>(a, k, src, refs, x, y, f.wide, f.wpr, f.sb);
 }
 
 // pass B, fast form. Slot i of the block's key slots: candidate i (i < K), K + ci * wr^2 + window position (the index
 // of k_gn_b); unmeasured slots hold the empty key.
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_bf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
-    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+void gn_body_bf<let PB : int>(uint3 gid, uint3 gtid, GnArgs a, StructuredBuffer<uint> src, BufTab<uint, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
-    const Fg f = fg_of(a, gid.x, gtid.x);
+    const Fg f = fg_of<PB>(a, gid.x, gtid.x);
     const int b = f.act ? f.b : 0;
     Blk k = blk_of(a, b);
     const int2 g = ld_glob(a, ws);
@@ -1540,7 +1551,7 @@ void k_gn_bf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
     const int r = a.r_b, step = a.pel, wr = 2 * r + 1, w2 = wr * wr;
     const int kb = f.sub * (BITEMS / (DG / f.sg));
     const uint64_t NONE = ~uint64_t(0);
-    fg_src(a, f, k, src, f.act);
+    fg_src<PB>(a, f, k, src, f.act);
     for (int i = f.lane; i < a.K; i += f.sg)
     {
         uint64_t key = NONE;
@@ -1548,7 +1559,7 @@ void k_gn_bf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
         if (i < n)
         {
             const int x = ws[oc + 2 * i], y = ws[oc + 2 * i + 1];
-            s = gn_sad_w(a, k, src, refs, x, y, f.wide, f.wpr, f.sb);
+            s = gn_sad_w<PB>(a, k, src, refs, x, y, f.wide, f.wpr, f.sb);
             key = pack_key(gn_cost(a, gon, g.x, g.y, x, y, s, p.x, p.y, lam), x, y, i);
         }
         b_key[kb + i] = key;
@@ -1605,7 +1616,7 @@ void k_gn_bf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
             }
             if (!seen)
             {
-                s = gn_sad_w(a, k, src, refs, x, y, f.wide, f.wpr, f.sb);
+                s = gn_sad_w<PB>(a, k, src, refs, x, y, f.wide, f.wpr, f.sb);
                 key = pack_key(gn_cost(a, gon, g.x, g.y, x, y, s, p.x, p.y, lam), x, y, a.K + it);
             }
         }
@@ -1708,12 +1719,10 @@ int3 c_item_ws(GnArgs a, RWStructuredBuffer<int> ws, Blk k, int b, int it, int n
 
 // pass C, fast form: the candidates (at most 13, two per lane for a.sg >= 8), their argmin, then the refine window
 // around the winner over the lanes, the argmin again
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_cf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
-    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+void gn_body_cf<let PB : int>(uint3 gid, uint3 gtid, GnArgs a, StructuredBuffer<uint> src, BufTab<uint, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
-    const Fg f = fg_of(a, gid.x, gtid.x);
+    const Fg f = fg_of<PB>(a, gid.x, gtid.x);
     const int b = f.act ? f.b : 0;
     Blk k = blk_of(a, b);
     bool skip = false;
@@ -1762,7 +1771,7 @@ void k_gn_cf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
         mx = k.cx(lower_median(nbx_, nn));
         my = k.cy(lower_median(nby_, nn));
     }
-    fg_src(a, f, k, src, on);
+    fg_src<PB>(a, f, k, src, on);
     const int n1 = 1 + nt + nn;
     int sv[2];
     for (int r = 0; r < 2; r++)
@@ -1772,7 +1781,7 @@ void k_gn_cf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
         if (on && it < n1)
         {
             const int3 c = c_item_ws(a, ws, k, b, it, nt, mx, my);
-            sv[r] = sad_f(a, f, k, src, refs, kn, c.x, c.y);
+            sv[r] = sad_f<PB>(a, f, k, src, refs, kn, c.x, c.y);
         }
     }
     if (f.lane == 0)
@@ -1819,7 +1828,7 @@ void k_gn_cf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
         const int x = w0x + dx * step, y = w0y + dy * step;
         if (!k.ok(x, y))
             continue;
-        const int s = sad_f(a, f, k, src, refs, kn, x, y);
+        const int s = sad_f<PB>(a, f, k, src, refs, kn, x, y);
         const uint64_t key = pack_key(gn_cost(a, gon, g.x, g.y, x, y, s, mx, my, lam), x, y, IR + it);
         if (key < best2)
         {
@@ -1849,13 +1858,10 @@ void k_gn_cf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
 }
 
 // pass E, fast form: item 0 the SAD at the neighbours' median, items 1..8 the half-pel positions (index = item)
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_ef(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
-    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws,
-    uniform RWStructuredBuffer<int> pay)
+void gn_body_ef<let PB : int>(uint3 gid, uint3 gtid, GnArgs a, StructuredBuffer<uint> src, BufTab<uint, 4> refs,
+    RWStructuredBuffer<int> ws, RWStructuredBuffer<int> pay)
 {
-    const Fg f = fg_of(a, gid.x, gtid.x);
+    const Fg f = fg_of<PB>(a, gid.x, gtid.x);
     const int b = f.act ? f.b : 0;
     Blk k = blk_of(a, b);
     const int3 own = ld_vec(ws, a.o_in, b);
@@ -1884,7 +1890,7 @@ void k_gn_ef(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
         mx = k.cx(lower_median(ax, nn));
         my = k.cy(lower_median(ay, nn));
     }
-    fg_src(a, f, k, src, f.act);
+    fg_src<PB>(a, f, k, src, f.act);
     int sv[2];
     for (int r = 0; r < 2; r++)
     {
@@ -1901,7 +1907,7 @@ void k_gn_ef(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
             if (!k.ok(x, y))
                 continue;
         }
-        sv[r] = sad_f(a, f, k, src, refs, kn, x, y);
+        sv[r] = sad_f<PB>(a, f, k, src, refs, kn, x, y);
     }
     if (f.lane == 0)
         c_sadm[f.sub] = sv[0];
@@ -1935,7 +1941,7 @@ void k_gn_ef(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
     }
     // pass F: the plain luma SAD at the winner (rows spread over the lanes), then the vector into the payload level at
     // o_pay (with the two header words by block 0)
-    f_sad[f.t] = f.act ? gn_sad_rows(a, k, src, refs, wx, wy, f.wide, f.wpr, f.sb, f.lane, f.sg) : 0;
+    f_sad[f.t] = f.act ? gn_sad_rows<PB>(a, k, src, refs, wx, wy, f.wide, f.wpr, f.sb, f.lane, f.sg) : 0;
     GroupMemoryBarrierWithGroupSync();
     if (f.act && f.lane == 0)
     {
@@ -1954,10 +1960,8 @@ void k_gn_ef(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
 
 // pass F of the finest level with pel 1 (as k_gn_f), then the vector into the payload level at o_pay (with the two
 // header words by block 0), as k_gn_write
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_fw(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
-    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws, uniform RWStructuredBuffer<int> pay)
+void gn_body_fw<T : IInteger>(uint3 dtid, GnArgs a, StructuredBuffer<T> src, BufTab<T, 4> refs,
+    RWStructuredBuffer<int> ws, RWStructuredBuffer<int> pay)
 {
     const int b = int(dtid.x);
     if (b >= a.nblk)
@@ -1975,10 +1979,8 @@ void k_gn_fw(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform Structu
 
 // pass E (finest level, pel 2): the 8 half-pel positions around the integer winner, cost as in C. Reads o_in, writes
 // o_out.
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_e(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
-    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+void gn_body_e<T : IInteger>(uint3 dtid, GnArgs a, StructuredBuffer<T> src, BufTab<T, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
     const int b = int(dtid.x);
     if (b >= a.nblk)
@@ -2037,10 +2039,8 @@ void k_gn_e(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform Structur
 }
 
 // pass F (finest level): the plain luma SAD at the chosen vector, in place in o_in
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_f(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
-    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+void gn_body_f<T : IInteger>(uint3 dtid, GnArgs a, StructuredBuffer<T> src, BufTab<T, 4> refs,
+    RWStructuredBuffer<int> ws)
 {
     const int b = int(dtid.x);
     if (b >= a.nblk)
@@ -2069,4 +2069,248 @@ void k_gn_write(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform RWSt
     pay[a.o_pay + 1 + 3 * b] = ws[a.o_in + 3 * b];
     pay[a.o_pay + 2 + 3 * b] = ws[a.o_in + 3 * b + 1];
     pay[a.o_pay + 3 + 3 * b] = ws[a.o_in + 3 * b + 2];
+}
+
+// ---- entry points: 8-bit samples (k_*) and 9..16-bit samples (k_*_16) ----------------------------------------------
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_coarse_b(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
+    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_coarse_b(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_coarse_b_16(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint16_t> src,
+    uniform BufTab<uint16_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_coarse_b(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_coarse_bf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint8_t> src, uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_coarse_bf(gid, gtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_coarse_bf_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint16_t> src, uniform BufTab<uint16_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_coarse_bf(gid, gtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_coarse_sel(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
+    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_coarse_sel(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_coarse_sel_16(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint16_t> src,
+    uniform BufTab<uint16_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_coarse_sel(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_coarse_self(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint8_t> src, uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_coarse_self(gid, gtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_coarse_self_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint16_t> src, uniform BufTab<uint16_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_coarse_self(gid, gtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_b(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
+    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_b(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_b_16(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint16_t> src,
+    uniform BufTab<uint16_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_b(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_c(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
+    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_c(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_c_16(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint16_t> src,
+    uniform BufTab<uint16_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_c(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_d(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
+    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_d(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_d_16(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint16_t> src,
+    uniform BufTab<uint16_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_d(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_fw(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
+    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws, uniform RWStructuredBuffer<int> pay)
+{
+    gn_body_fw(dtid, a, src, refs, ws, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_fw_16(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint16_t> src,
+    uniform BufTab<uint16_t, 4> refs, uniform RWStructuredBuffer<int> ws, uniform RWStructuredBuffer<int> pay)
+{
+    gn_body_fw(dtid, a, src, refs, ws, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_e(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
+    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_e(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_e_16(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint16_t> src,
+    uniform BufTab<uint16_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_e(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_f(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
+    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_f(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_f_16(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint16_t> src,
+    uniform BufTab<uint16_t, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_f(dtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_dsearch(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_dsearch<1>(gid, gtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_dsearch_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_dsearch<2>(gid, gtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_dm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_dm<1>(gid, gtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_dm_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_dm<2>(gid, gtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_bf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_bf<1>(gid, gtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_bf_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_bf<2>(gid, gtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_cf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_cf<1>(gid, gtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_cf_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    gn_body_cf<2>(gid, gtid, a, src, refs, ws);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_ef(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws,
+    uniform RWStructuredBuffer<int> pay)
+{
+    gn_body_ef<1>(gid, gtid, a, src, refs, ws, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_ef_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws,
+    uniform RWStructuredBuffer<int> pay)
+{
+    gn_body_ef<2>(gid, gtid, a, src, refs, ws, pay);
 }

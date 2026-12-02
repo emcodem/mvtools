@@ -1,6 +1,6 @@
 // CudaMAnalyseP: the parallel block motion search on the GPU (mvcuda_gnsearch_token, the Slang kernels of
 // gnsearch.slang) as an AviSynth filter. It takes the same super clip as MAnalyse and returns the normal vector clip
-// (all levels, the MAnalyse layout), so the vector consumers work unchanged. 8 bit luma. There is no CPU search: a
+// (all levels, the MAnalyse layout), so the vector consumers work unchanged. 8..16 bit luma (SADs in sample units, as MAnalyse). There is no CPU search: a
 // configuration or a frame the GPU cannot do is an error. MAnalyseP is an alias of CudaMAnalyseP (the same filter and
 // parameters, the thread count of the old CPU search is ignored). The kernels have a one-thread-per-block reference
 // form (environment variable MVG_GNS_REF=1) that gives the same vectors.

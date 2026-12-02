@@ -26,8 +26,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   , _debug(debug)
 {
   const char *me = "CudaMAnalyseP";
-  if (vi.ComponentSize() != 1 || !vi.IsPlanar() || !ClipFnc::is_yuv_any(vi))
-    env->ThrowError("%s: only 8 bit planar YUV or Y super clips for now", me);
+  if ((vi.ComponentSize() != 1 && vi.ComponentSize() != 2) || !vi.IsPlanar() || !ClipFnc::is_yuv_any(vi))
+    env->ThrowError("%s: only 8..16 bit planar YUV or Y super clips for now", me);
   if (chroma)
     env->ThrowError("%s: only chroma=false for now", me);
   if (delta < 1)
@@ -73,8 +73,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     _ad.xRatioUV = 1;
   }
   _ad.chromaSADScale = 0;
-  _ad.pixelsize = 1;
-  _ad.bits_per_pixel = 8;
+  _ad.pixelsize = vi.ComponentSize();
+  _ad.bits_per_pixel = vi.BitsPerComponent();
   _ad.nHPadding = sp.nHPad;
   _ad.nVPadding = sp.nVPad;
   if (overlap % _ad.xRatioUV || overlap % _ad.yRatioUV)
@@ -112,7 +112,9 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   gp.levels = _ad.nLvCount;
   gp.pel = sp.nPel;
   gp.lambda = lambda;
-  gp.lsad = lsad * (blksize * blksize) / 64; // as MAnalyse: lsad is given for 8x8
+  // as MAnalyse: lsad is given for 8x8 blocks (and 8 bits); the kernels scale it and the other cost terms to the bit
+  // depth (MAnalyse: lsad << (bits - 8), lambda * dist >> (16 - bits)), the SADs are in sample units
+  gp.lsad = lsad * (blksize * blksize) / 64;
   gp.pnew = pnew;
   gp.pzero = pzero;
   gp.pglobal = pglobal;
@@ -201,7 +203,7 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   sp.vpad = _ad.nVPadding;
   sp.pel = _ad.nPel;
   sp.levels = _ad.nLvCount;
-  sp.bits_per_pixel = 8;
+  sp.bits_per_pixel = _ad.bits_per_pixel;
   sp.chroma = 0;
   sp.rfilter = _gpu_rfilter;
   sp.sharp = 2;
@@ -247,7 +249,7 @@ void MVAnalyseP::write_default_payload(int *out) const
   out[0] = _payload_words;
   out[1] = 0;
   int *o = out + 2;
-  const int verybig = 3 * _gp.blk_x * _gp.blk_y * 256;
+  const int verybig = 3 * _gp.blk_x * _gp.blk_y * (1 << _ad.bits_per_pixel); // as MAnalyse
   for (int l = _ad.nLvCount - 1; l >= 0; l--)
   {
     const int nblk = _level_nblk[l];

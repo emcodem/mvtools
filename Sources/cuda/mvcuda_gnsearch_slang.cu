@@ -1,7 +1,7 @@
 // CudaMAnalyseP on the GPU (mvcuda_gnsearch_token): the host side of the parallel block search, whose kernels are in
 // Sources/slang/gnsearch.slang (one dispatch per pass and level, all on the call's stream, no host wait inside a search).
 // The passes, their order and their buffers are those of the one-thread-per-block reference kernels, so the vector
-// payload of the fast kernels is identical. 8-bit luma only, square or rectangular blocks, pel 1 or 2, no edgepad.
+// payload of the fast kernels is identical. 8-bit luma, or 9..16-bit luma (16-bit samples, the kernels *_16), square or rectangular blocks, pel 1 or 2, no edgepad.
 //
 // Per level, coarsest first:
 //   coarsest: k_gn_coarse_b (exhaustive window), global vector (k_gn_gcount / k_gn_gpart / k_gn_gfinal), k_gn_coarse_sel
@@ -16,6 +16,13 @@
 // On CUDA the dispatch sequence of a search runs as a graph (graph_run; MVG_GNS_GRAPH=0: direct launches).
 #define MVC_PIX8 1
 #include "mvcuda_internal.h"
+
+namespace mvc16
+{
+  // the 16-bit sample builder (mvcuda_super.cu built with 16-bit samples)
+  int super_build_dev(const MvCudaSuperParams &p, const void *const src[3], const int src_pitch_bytes[3], mvc::DevSuper &out,
+    cudaStream_t s);
+}
 #include "mvcuda_search_slang.h"
 
 #include "mvg.h"
@@ -28,6 +35,9 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+// a kernel that reads the planes: the 8-bit or the 16-bit sample form (px16 in scope)
+#define GN_PIX_KERNEL(k) (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k))
 
 namespace
 {
@@ -53,8 +63,9 @@ namespace
     int o_list, o_dcnt;
     int sg;
     int o_gtab, gt_n;
+    int bshift;
   };
-  static_assert(sizeof(GnArgs) == 52 * sizeof(int), "GnArgs layout");
+  static_assert(sizeof(GnArgs) == 53 * sizeof(int), "GnArgs layout");
 
   // DGRID: the groups of k_gn_dsearch (the constant of the kernel)
   // BITEMS: the key slots of a group of k_gn_bf (the constant of the kernel)
@@ -221,12 +232,14 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
   if (!sp || !gp || !fs || !fr || !payload)
     return -4;
   const int nl = gp->n_levels;
-  if (sp->bits_per_pixel != 8 || sp->chroma != 0 || (sp->pel != 1 && sp->pel != 2) || sp->levels != nl || nl < 1
+  if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || sp->chroma != 0 || (sp->pel != 1 && sp->pel != 2) || sp->levels != nl || nl < 1
     || nl > MVCUDA_MAX_LEVELS || gp->blk_x < 1 || gp->blk_y < 1 || gp->overlap_x < 0 || gp->overlap_y < 0
     || gp->overlap_x >= gp->blk_x || gp->overlap_y >= gp->blk_y || gp->n_blk_x < 1 || gp->n_blk_y < 1
     || gp->radius < 0 || gp->radius > 8 || gp->plevel < 0 || gp->plevel > 2)
     return -4;
-  if (!mvc::super_fits(*fs, *sp, 1) || !mvc::super_fits(*fr, *sp, 1))
+  const bool px16 = sp->bits_per_pixel > 8; // 16-bit samples: the kernels *_16
+  const int esize = px16 ? 2 : 1;
+  if (!mvc::super_fits(*fs, *sp, esize) || !mvc::super_fits(*fr, *sp, esize))
     return -4;
   if (!mvc::use_device())
     return -1;
@@ -293,9 +306,10 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
   if (!rc)
     rc = mvc::leased_call(in, 2, [&](cudaStream_t st) -> int {
-      int r = mvc::frame_super(&mvc8::super_build_dev, fs, *sp, st, s_src);
+      const mvc::SuperBuildFn build = px16 ? &mvc16::super_build_dev : &mvc8::super_build_dev;
+      int r = mvc::frame_super(build, fs, *sp, st, s_src);
       if (!r)
-        r = mvc::frame_super(&mvc8::super_build_dev, fr, *sp, st, s_ref);
+        r = mvc::frame_super(build, fr, *sp, st, s_ref);
       if (r)
         return r;
       Search S;
@@ -352,6 +366,7 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
           lam *= (1 << (2 * l));
         a.lambda = lam;
         a.lsad = gp->lsad;
+        a.bshift = sp->bits_per_pixel - 8;
         a.pnew = gp->pnew;
         a.pzero = gp->pzero;
         a.pglobal = gp->pglobal;
@@ -422,14 +437,14 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
         {
           a.o_out = L.vec[cur];
           if (d_ref)
-            S.run(MVG_KERNEL(k_gn_coarse_b), L.nblk, a, true);
+            S.run(GN_PIX_KERNEL(k_gn_coarse_b), L.nblk, a, true);
           else
-            S.run(MVG_KERNEL(k_gn_coarse_bf), L.nblk * GROUP, a, true); // one group per block
+            S.run(GN_PIX_KERNEL(k_gn_coarse_bf), L.nblk * GROUP, a, true); // one group per block
           global(L.vec[cur], L.nbx, L.nby, 1);
           if (d_ref)
-            S.run(MVG_KERNEL(k_gn_coarse_sel), L.nblk, a, true);
+            S.run(GN_PIX_KERNEL(k_gn_coarse_sel), L.nblk, a, true);
           else
-            S.run(MVG_KERNEL(k_gn_coarse_self), L.nblk * GROUP, a, true);
+            S.run(GN_PIX_KERNEL(k_gn_coarse_self), L.nblk * GROUP, a, true);
         }
         else
         {
@@ -444,7 +459,7 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
           if (d_ref)
           {
             S.run(MVG_KERNEL(k_gn_a), L.nblk, a, false);
-            S.run(MVG_KERNEL(k_gn_b), L.nblk, a, true);
+            S.run(GN_PIX_KERNEL(k_gn_b), L.nblk, a, true);
           }
           else
           {
@@ -452,7 +467,7 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
             a.o_pay = pay_off[l + 1];
             S.run(MVG_KERNEL(k_gn_aw), L.nblk, a, false, true);
             a.o_pay = 0;
-            S.run_w(MVG_KERNEL(k_gn_bf), fgroups(L.nblk), a);
+            S.run_w(GN_PIX_KERNEL(k_gn_bf), fgroups(L.nblk), a);
           }
         }
         // C1, C2, D, C3 (ping-pong between vec[0] and vec[1])
@@ -472,14 +487,14 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
         };
         auto pass_c = [&](int mode) {
           if (d_ref)
-            step(MVG_KERNEL(k_gn_c), mode);
+            step(GN_PIX_KERNEL(k_gn_c), mode);
           else
-            step_w(MVG_KERNEL(k_gn_cf), mode);
+            step_w(GN_PIX_KERNEL(k_gn_cf), mode);
         };
         pass_c(0);
         pass_c(1);
         if (d_ref)
-          step(MVG_KERNEL(k_gn_d), 0);
+          step(GN_PIX_KERNEL(k_gn_d), 0);
         else
         {
           a.mode = 0;
@@ -487,13 +502,13 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
           a.o_out = L.vec[cur ^ 1];
 #ifdef MVG_VULKAN
           // one dispatch (one group per block: flag, then the re-search of a flagged block), fewer dispatches to record
-          S.run_w(MVG_KERNEL(k_gn_dm), L.nblk, a);
+          S.run_w(GN_PIX_KERNEL(k_gn_dm), L.nblk, a);
 #else
           // flags and list, then DGRID groups over the list: less GPU time, and the dispatches cost little in a graph
           a.o_list = L.list;
           a.o_dcnt = o_dcnt + l;
           S.run(MVG_KERNEL(k_gn_dflag), L.nblk, a, false);
-          S.run_w(MVG_KERNEL(k_gn_dsearch), DGRID, a);
+          S.run_w(GN_PIX_KERNEL(k_gn_dsearch), DGRID, a);
 #endif
           cur ^= 1;
         }
@@ -510,12 +525,12 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
               a.mode = 0;
               a.o_in = L.vec[cur];
               a.o_out = L.vec[cur ^ 1];
-              S.run_w(MVG_KERNEL(k_gn_ef), fgroups(L.nblk), a, true);
+              S.run_w(GN_PIX_KERNEL(k_gn_ef), fgroups(L.nblk), a, true);
             }
             else
             {
               a.o_in = L.vec[cur];
-              S.run(MVG_KERNEL(k_gn_fw), L.nblk, a, true, true);
+              S.run(GN_PIX_KERNEL(k_gn_fw), L.nblk, a, true, true);
             }
           }
           continue;
@@ -523,9 +538,9 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
         if (l == 0)
         {
           if (L.pel == 2)
-            step(MVG_KERNEL(k_gn_e), 0);
+            step(GN_PIX_KERNEL(k_gn_e), 0);
           a.o_in = L.vec[cur];
-          S.run(MVG_KERNEL(k_gn_f), L.nblk, a, true);
+          S.run(GN_PIX_KERNEL(k_gn_f), L.nblk, a, true);
         }
         // levels above 0 take 4 ping-pong steps: their final vectors are in vec[0], where the finer level reads them
         a.o_in = L.vec[cur];
