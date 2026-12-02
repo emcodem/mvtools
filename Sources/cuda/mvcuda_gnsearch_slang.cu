@@ -53,7 +53,8 @@ namespace
 
   // DGRID: the groups of k_gn_dsearch (the constant of the kernel)
   // BITEMS: the key slots of a group of k_gn_bf (the constant of the kernel)
-  const int TOPN = 4, R0 = 8, W0 = 2 * R0 + 1, GROUP = 64, NPARTS = 256, DGRID = 256, BITEMS = 512;
+  // GONE: the largest level whose global vector is taken in one group (k_gn_gone)
+  const int TOPN = 4, R0 = 8, W0 = 2 * R0 + 1, GROUP = 64, NPARTS = 256, DGRID = 256, BITEMS = 512, GONE = 512;
 
   // MVG_GNS_REF=1: passes B, C, D and E in their reference forms (one thread per block) instead of the fast forms
   bool pass_d_ref()
@@ -299,9 +300,14 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
             g.gt_n = 64;
             while (g.gt_n < 2 * g.u_nblk)
               g.gt_n *= 2;
-            S.run(MVG_KERNEL(k_gn_ghist), g.u_nblk, g, false);
-            S.run(MVG_KERNEL(k_gn_gscan), std::min(g.gt_n, NPARTS * GROUP), g, false);
-            S.run(MVG_KERNEL(k_gn_gsel), 1, g, false);
+            if (g.u_nblk <= GONE)
+              S.run(MVG_KERNEL(k_gn_gone), 1, g, false); // small levels: all in one group, one dispatch
+            else
+            {
+              S.run(MVG_KERNEL(k_gn_ghist), g.u_nblk, g, false);
+              S.run(MVG_KERNEL(k_gn_gscan), std::min(g.gt_n, NPARTS * GROUP), g, false);
+              S.run(MVG_KERNEL(k_gn_gsel), 1, g, false);
+            }
           }
         };
 

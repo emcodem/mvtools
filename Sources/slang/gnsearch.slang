@@ -530,13 +530,9 @@ uint gt_tag(int x, int y)
     return (uint(y + 32768) << 16) | uint(x + 32768);
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void k_gn_ghist(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform RWStructuredBuffer<int> ws)
+// the vector of block i into the table
+void gt_insert(GnArgs a, RWStructuredBuffer<int> ws, int i)
 {
-    const int i = int(dtid.x);
-    if (i >= a.u_nblk)
-        return;
     const int t = int(gt_tag(ws[a.o_u + 3 * i], ws[a.o_u + 3 * i + 1]));
     const uint m = uint(a.gt_n - 1);
     uint h = ((uint(t) * 0x9E3779B1u) >> 12) & m;
@@ -550,12 +546,56 @@ void k_gn_ghist(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform RWSt
             int dummy;
             InterlockedAdd(ws[o + 1], 1, dummy);
             InterlockedMax(ws[o + 2], 0x7FFFFFFF - i, dummy);
-            return;
+            break;
         }
         h = (h + 1) & m;
     }
 }
 
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_ghist(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform RWStructuredBuffer<int> ws)
+{
+    const int i = int(dtid.x);
+    if (i < a.u_nblk)
+        gt_insert(a, ws, i);
+}
+
+// the global vector of a small level in one group: k_gn_ghist, k_gn_gscan and k_gn_gsel in one dispatch; the table is
+// read (and cleared) with atomic exchanges after the group barrier
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_gone(uint3 gtid : SV_GroupThreadID, uniform GnArgs a, uniform RWStructuredBuffer<int> ws)
+{
+    const int t = int(gtid.x);
+    for (int i = t; i < a.u_nblk; i += 64)
+        gt_insert(a, ws, i);
+    AllMemoryBarrierWithGroupSync();
+    uint64_t best = ~uint64_t(0);
+    for (int h = t; h < a.gt_n; h += 64)
+    {
+        const int o = a.o_gtab + 3 * h;
+        int tag, cnt, nf;
+        InterlockedExchange(ws[o], 0, tag);
+        if (tag == 0)
+            continue;
+        InterlockedExchange(ws[o + 1], 0, cnt);
+        InterlockedExchange(ws[o + 2], 0, nf);
+        const int i = 0x7FFFFFFF - nf;
+        const int x = int(uint(tag) & 0xFFFFu) - 32768, y = int(uint(tag) >> 16) - 32768;
+        const uint64_t key = (uint64_t(0xFFFFF - cnt) << 44) | (uint64_t(abs(x) + abs(y)) << 24) | uint64_t(i);
+        if (key < best)
+            best = key;
+    }
+    gt_red[t] = best;
+    gt_reduce(t);
+    if (t == 0)
+    {
+        const int i = int(uint(gt_red[0] & 0xFFFFFFu));
+        ws[a.o_glob] = ws[a.o_u + 3 * i] * a.scale;
+        ws[a.o_glob + 1] = ws[a.o_u + 3 * i + 1] * a.scale;
+    }
+}
 // per group (at most nparts of them, the threads striding over the table): the smallest key (as k_gn_gcount) of its
 // slots into o_part; the slots are cleared for the next use of the table
 [shader("compute")]
