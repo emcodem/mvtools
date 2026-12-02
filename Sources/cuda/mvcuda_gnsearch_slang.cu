@@ -35,6 +35,10 @@ namespace mvc16
 #include <cstring>
 #include <string>
 #include <vector>
+#ifndef MVG_VULKAN
+#include <condition_variable>
+#include <mutex>
+#endif
 
 // a kernel that reads the planes: the 8-bit or the 16-bit sample form (px16 in scope)
 #define GN_PIX_KERNEL(k) (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k))
@@ -103,51 +107,138 @@ namespace
     return r;
   }
 
-  // The dispatches of issue() on st through a CUDA graph per calling thread and configuration (key): the first call of
-  // a configuration issues them directly (the kernels are loaded then), the next one captures them into an executable
-  // graph, later calls replay it while ptrs (the buffers and planes the dispatches were recorded with) are the same, and
-  // capture again and update it when they differ. A failed capture or instantiation issues directly and turns the graph
-  // off for that configuration.
-  template <class F>
-  cudaError_t graph_run(cudaStream_t st, const std::string &key, const std::vector<const void *> &ptrs, F &&issue)
+  // One in-flight search of a configuration: its own workspace, payload and pinned stage buffers and its own executable
+  // graph. A context belongs to one search from acquire to release; the search's stream has finished by the release
+  // (leased_call waits for it), so the next search that takes the context may update and relaunch its graph and reuse its
+  // buffers at once. Searches running at the same time have different contexts: they share no writable memory, and none
+  // updates or relaunches a graph that is still running (that would make cudaGraphLaunch wait for the earlier run and
+  // serialise all searches).
+  struct GnCtx
   {
-    struct Slot
+    int *ws = nullptr, *pay = nullptr, *stage = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    std::vector<const void *> ptrs; // the buffers and planes exec was recorded with
+    bool busy = false;
+  };
+
+  // The contexts of one configuration (key: the super and search parameters, which fix the buffer sizes). warm: the
+  // kernels were issued directly once (they are loaded); off: graph capture failed, direct dispatches only.
+  struct GnPool
+  {
+    std::string key;
+    size_t ws_bytes = 0, pay_bytes = 0;
+    std::vector<GnCtx *> ctx;
+    bool warm = false, off = false;
+  };
+
+  // up to this many searches of one configuration in flight; one more waits for a context to be released
+  const int POOL_CAP = 16;
+
+  std::mutex g_pool_mu;
+  std::condition_variable g_pool_cv;
+  // allocated on first use and never destroyed at process exit (the CUDA context may be gone then); emptied by
+  // gnsearch_pool_clear when the last GPU filter goes away
+  std::vector<GnPool *> *g_pools = nullptr;
+
+  void ctx_free(GnCtx *c, size_t ws_bytes, size_t pay_bytes)
+  {
+    if (c->exec)
+      cudaGraphExecDestroy(c->exec);
+    if (c->ws)
+      mvc::dev_free(c->ws, ws_bytes);
+    if (c->pay)
+      mvc::dev_free(c->pay, pay_bytes);
+    if (c->stage)
+      mvc::pin_free(c->stage, pay_bytes);
+    delete c;
+  }
+
+  // An idle context of the configuration key (a new one while fewer than POOL_CAP exist, else waits for a release);
+  // nullptr when the buffers cannot be allocated.
+  GnCtx *ctx_acquire(const std::string &key, size_t ws_bytes, size_t pay_bytes, GnPool *&pool)
+  {
+    std::unique_lock<std::mutex> lk(g_pool_mu);
+    if (!g_pools)
+      g_pools = new std::vector<GnPool *>();
+    GnPool *p = nullptr;
+    for (GnPool *x : *g_pools)
+      if (x->key == key)
+        p = x;
+    if (!p)
     {
-      std::string key;
-      std::vector<const void *> ptrs;
-      cudaGraphExec_t exec = nullptr;
-      bool warm = false, off = false;
-    };
-    thread_local std::vector<Slot> slots;
+      p = new GnPool();
+      p->key = key;
+      p->ws_bytes = ws_bytes;
+      p->pay_bytes = pay_bytes;
+      g_pools->push_back(p);
+    }
+    for (;;)
+    {
+      for (GnCtx *c : p->ctx)
+        if (!c->busy)
+        {
+          c->busy = true;
+          pool = p;
+          return c;
+        }
+      if ((int)p->ctx.size() < POOL_CAP)
+      {
+        GnCtx *c = new GnCtx();
+        c->ws = (int *)mvc::dev_alloc(ws_bytes);
+        c->pay = (int *)mvc::dev_alloc(pay_bytes);
+        c->stage = (int *)mvc::pin_alloc(pay_bytes);
+        if (!c->ws || !c->pay || !c->stage)
+        {
+          ctx_free(c, ws_bytes, pay_bytes);
+          return nullptr;
+        }
+        c->busy = true;
+        p->ctx.push_back(c);
+        pool = p;
+        return c;
+      }
+      g_pool_cv.wait(lk);
+    }
+  }
+
+  // call once the search's stream has finished
+  void ctx_release(GnCtx *c)
+  {
+    {
+      std::lock_guard<std::mutex> lk(g_pool_mu);
+      c->busy = false;
+    }
+    g_pool_cv.notify_one();
+  }
+
+  // The dispatches of issue() on st through the executable graph of context c of pool p: the first call of a
+  // configuration issues them directly (the kernels are loaded then); later calls replay c's graph while ptrs (the
+  // buffers and planes the dispatches were recorded with) are the same, and capture again and update it when they
+  // differ. A failed capture or instantiation issues directly and turns the graph off for that configuration.
+  template <class F>
+  cudaError_t graph_run(cudaStream_t st, GnPool *p, GnCtx *c, const std::vector<const void *> &ptrs, F &&issue)
+  {
     if (!graph_on())
       return issue();
-    Slot *s = nullptr;
-    for (Slot &x : slots)
-      if (x.key == key)
-        s = &x;
-    if (!s)
+    auto set_off = [&] {
+      std::lock_guard<std::mutex> lk(g_pool_mu);
+      p->off = true;
+    };
     {
-      if (slots.size() >= 8)
+      std::unique_lock<std::mutex> lk(g_pool_mu);
+      if (p->off || !p->warm)
       {
-        if (slots.front().exec)
-          cudaGraphExecDestroy(slots.front().exec);
-        slots.erase(slots.begin());
+        p->warm = true;
+        lk.unlock();
+        return issue();
       }
-      slots.push_back(Slot());
-      s = &slots.back();
-      s->key = key;
     }
-    if (s->off || !s->warm)
-    {
-      s->warm = true;
-      return issue();
-    }
-    if (s->exec && s->ptrs == ptrs)
-      return cudaGraphLaunch(s->exec, st);
+    if (c->exec && c->ptrs == ptrs)
+      return cudaGraphLaunch(c->exec, st);
     if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
     {
       cudaGetLastError();
-      s->off = true;
+      set_off();
       return issue();
     }
     const cudaError_t e = issue();
@@ -158,30 +249,30 @@ namespace
       if (g)
         cudaGraphDestroy(g);
       cudaGetLastError();
-      s->off = true;
+      set_off();
       return issue();
     }
-    if (s->exec)
+    if (c->exec)
     {
       cudaGraphExecUpdateResultInfo info;
-      if (cudaGraphExecUpdate(s->exec, g, &info) != cudaSuccess)
+      if (cudaGraphExecUpdate(c->exec, g, &info) != cudaSuccess)
       {
         cudaGetLastError();
-        cudaGraphExecDestroy(s->exec);
-        s->exec = nullptr;
+        cudaGraphExecDestroy(c->exec);
+        c->exec = nullptr;
       }
     }
-    if (!s->exec && cudaGraphInstantiate(&s->exec, g, 0) != cudaSuccess)
+    if (!c->exec && cudaGraphInstantiate(&c->exec, g, 0) != cudaSuccess)
     {
       cudaGetLastError();
-      s->exec = nullptr;
+      c->exec = nullptr;
       cudaGraphDestroy(g);
-      s->off = true;
+      set_off();
       return issue();
     }
     cudaGraphDestroy(g);
-    s->ptrs = ptrs;
-    return cudaGraphLaunch(s->exec, st);
+    c->ptrs = ptrs;
+    return cudaGraphLaunch(c->exec, st);
   }
 #endif
 
@@ -300,9 +391,20 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
   const bool d_ref = pass_d_ref();
   const size_t ws_bytes = ws_ints * sizeof(int), pay_bytes = (size_t)words * sizeof(int);
 
+#ifdef MVG_VULKAN
   int *d_ws = (int *)mvc::dev_alloc(ws_bytes);
   int *d_pay = (int *)mvc::dev_alloc(pay_bytes);
   int *h_stage = (int *)mvc::pin_alloc(pay_bytes);
+#else
+  // CUDA: the buffers and the executable graph of a pooled context of this configuration
+  std::string key((const char *)sp, sizeof *sp);
+  key.append((const char *)gp, sizeof *gp);
+  GnPool *pool = nullptr;
+  GnCtx *ctx = ctx_acquire(key, ws_bytes, pay_bytes, pool);
+  int *d_ws = ctx ? ctx->ws : nullptr;
+  int *d_pay = ctx ? ctx->pay : nullptr;
+  int *h_stage = ctx ? ctx->stage : nullptr;
+#endif
   std::shared_ptr<mvc::DevSuper> s_src, s_ref;
   int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
@@ -589,9 +691,7 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
           (const void *)(intptr_t)ps.d.h, (const void *)(intptr_t)pr.d.ew, (const void *)(intptr_t)pr.d.hpad,
           (const void *)(intptr_t)pr.d.vpad, (const void *)(intptr_t)ps.d.hpad, (const void *)(intptr_t)ps.d.vpad });
       }
-      std::string key((const char *)sp, sizeof *sp);
-      key.append((const char *)gp, sizeof *gp);
-      S.err = d_ref ? issue() : graph_run(st, key, ptrs, issue);
+      S.err = d_ref ? issue() : graph_run(st, pool, ctx, ptrs, issue);
 #endif
       if (S.err == cudaSuccess)
         S.err = cudaGetLastError();
@@ -605,10 +705,42 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
   if (!rc)
     std::memcpy(payload, h_stage, pay_bytes);
   // leased_call has waited for the stream in every case
+#ifdef MVG_VULKAN
   mvc::dev_free(d_ws, ws_bytes);
   mvc::dev_free(d_pay, pay_bytes);
   mvc::pin_free(h_stage, pay_bytes);
+#else
+  if (ctx)
+    ctx_release(ctx);
+#endif
   return rc;
+}
+
+// Frees the pooled search contexts (buffers and executable graphs); called when the last GPU filter goes away. A context
+// still in use (not expected then) and its pool are kept.
+void mvc::gnsearch_pool_clear()
+{
+#ifndef MVG_VULKAN
+  std::lock_guard<std::mutex> lk(g_pool_mu);
+  if (!g_pools)
+    return;
+  std::vector<GnPool *> keep;
+  for (GnPool *p : *g_pools)
+  {
+    std::vector<GnCtx *> busy;
+    for (GnCtx *c : p->ctx)
+      if (c->busy)
+        busy.push_back(c);
+      else
+        ctx_free(c, p->ws_bytes, p->pay_bytes);
+    p->ctx = busy;
+    if (busy.empty())
+      delete p;
+    else
+      keep.push_back(p);
+  }
+  *g_pools = keep;
+#endif
 }
 
 // The search with the source and reference pictures given as device frames (tokens). MVCUDA_TOKEN_GONE when a token was

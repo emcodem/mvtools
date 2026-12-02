@@ -263,6 +263,8 @@ namespace mvc
   // a host picture (planes of p's format) as a transient device frame (for the host-memory test entry points); nullptr on failure
   // forgets the upload keys (mvcuda_frame_upload_keyed): the clips they name may be gone, and a new clip may get the address
   void keyed_clear();
+  // frees the pooled contexts (buffers, executable graphs) of CudaMAnalyseP's search (mvcuda_gnsearch_slang.cu)
+  void gnsearch_pool_clear();
   std::shared_ptr<DevFrame> upload_picture(const MvCudaSuperParams &p, int esize, const void *const src[3], const int pitch[3]);
 }
 
