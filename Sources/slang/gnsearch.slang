@@ -1,5 +1,5 @@
-// MAnalyseP on the GPU (CudaMAnalyseP): the parallel block search of Sources/GnSearch.cpp, pass by pass, with the same
-// buffers, candidate orders, packed-key argmin and tie-breaks, so the vectors and SADs are identical to the CPU filter.
+// CudaMAnalyseP: the parallel block search, pass by pass, with fixed buffers, candidate orders, packed-key argmin and
+// tie-breaks, so the vectors and SADs do not depend on the schedule (the reference kernels are the one-thread-per-block forms).
 // Host side: Sources/cuda/mvcuda_gnsearch_slang.cu.
 //
 // Simple form (v1): one thread per block, one dispatch per pass, no group barriers, no wave operations, no atomics,
@@ -46,7 +46,7 @@ struct GnArgs
     int o_gtab, gt_n;             // global vector fast form: hash table (gt_n slots of 3 ints, power of 2)
 };
 
-// one block: index, position and search limits (exclusive upper bounds), as GnSearch::compute_limits
+// one block: index, position and search limits (exclusive upper bounds),
 struct Blk
 {
     int b, bx, by, xb, yb;
@@ -111,7 +111,7 @@ uint64_t pack_key(int64_t cost, int vx, int vy, int idx)
 int64_t min64(int64_t p, int64_t q) { return p < q ? p : q; }
 
 // cost of vector v with plain SAD sad against predictor p (px == NOPRED: none) with the faded lambda lam; the lowest
-// applicable rule (GnSearch::cost). gon: the global rule is on, (gx, gy) the global vector.
+// applicable rule. gon: the global rule is on, (gx, gy) the global vector.
 int64_t gn_cost(GnArgs a, bool gon, int gx, int gy, int vx, int vy, int sad, int px, int py, int lam)
 {
     const int64_t s = int64_t(sad);

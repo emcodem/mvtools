@@ -1,7 +1,7 @@
 // CudaMAnalyseP on the GPU (mvcuda_gnsearch_token): the host side of the parallel block search, whose kernels are in
 // Sources/slang/gnsearch.slang (one dispatch per pass and level, all on the call's stream, no host wait inside a search).
-// The passes, their order and their buffers are those of the CPU filter MAnalyseP (Sources/GnSearch.cpp), so the vector
-// payload is identical. 8-bit luma only, square or rectangular blocks, pel 1 or 2, no edgepad.
+// The passes, their order and their buffers are those of the one-thread-per-block reference kernels, so the vector
+// payload of the fast kernels is identical. 8-bit luma only, square or rectangular blocks, pel 1 or 2, no edgepad.
 //
 // Per level, coarsest first:
 //   coarsest: k_gn_coarse_b (exhaustive window), global vector (k_gn_gcount / k_gn_gpart / k_gn_gfinal), k_gn_coarse_sel
@@ -231,7 +231,7 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
   if (!mvc::use_device())
     return -1;
 
-  // levels and workspace layout (as GnSearch: block counts of the coarser levels from the covered size)
+  // levels and workspace layout (block counts of the coarser levels from the covered size)
   const int step_x = gp->blk_x - gp->overlap_x, step_y = gp->blk_y - gp->overlap_y;
   const int w_b = step_x * gp->n_blk_x + gp->overlap_x, h_b = step_y * gp->n_blk_y + gp->overlap_y;
   LvBuf lv[MVCUDA_MAX_LEVELS];

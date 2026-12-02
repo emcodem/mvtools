@@ -1,7 +1,9 @@
-// MAnalyseP: the parallel block motion search (GnSearch) as an AviSynth filter. It takes the same super clip as
-// MAnalyse and returns the normal vector clip (all levels, the MAnalyse layout), so the vector consumers work
-// unchanged. 8 bit luma. CudaMAnalyseP is the same filter on the GPU (mvcuda_gnsearch_token, the Slang kernels of
-// gnsearch.slang): the same vector clip, bit for bit; a frame the GPU cannot do is searched on the CPU.
+// CudaMAnalyseP: the parallel block motion search on the GPU (mvcuda_gnsearch_token, the Slang kernels of
+// gnsearch.slang) as an AviSynth filter. It takes the same super clip as MAnalyse and returns the normal vector clip
+// (all levels, the MAnalyse layout), so the vector consumers work unchanged. 8 bit luma. There is no CPU search: a
+// configuration or a frame the GPU cannot do is an error. MAnalyseP is an alias of CudaMAnalyseP (the same filter and
+// parameters, the thread count of the old CPU search is ignored). The kernels have a one-thread-per-block reference
+// form (environment variable MVG_GNS_REF=1) that gives the same vectors.
 //
 // This program is free software; you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -11,22 +13,35 @@
 #ifndef __MV_GNSEARCHFILTER__
 #define __MV_GNSEARCHFILTER__
 
-#include "GnSearch.h"
 #include "MVAnalysisData.h"
 #include "avisynth.h"
 
 #include <cstdint>
-#include <memory>
 #include <mutex>
 
-class MVGroupOfFrames;
+struct GnParams
+{
+  int blk_x, blk_y;     // block size
+  int ov_x, ov_y;       // overlap
+  int levels;           // number of levels
+  int pel;              // 1 or 2 (finest level)
+  int lambda;           // as MAnalyse: weight of the vector penalty, given for the block size in use
+  int lsad;             // lambda fade limit, already scaled to the block area (lsad * blkarea / 64)
+  int pnew;             // penalty of a candidate that is not the predictor, /256
+  int pzero;            // penalty of the zero vector, /256
+  int pglobal;          // penalty of the global vector, /256
+  int plevel;           // lambda scaling per level: 0 none, 1 x2 per level, 2 x4 per level
+  bool global;          // global vector candidate
+  int radius;           // refine radius of the regularisation (level units)
+  bool debug;           // timing on stderr
+};
 
 class MVAnalyseP
   : public GenericVideoFilter
 {
 public:
   MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew, int pzero,
-    int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, int threads, bool gpu, IScriptEnvironment *env);
+    int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, IScriptEnvironment *env);
   ~MVAnalyseP();
 
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override;
@@ -36,8 +51,7 @@ public:
   }
 
 private:
-  void load(MVGroupOfFrames &gof, PVideoFrame &f);
-  void cpu_init();     // the CPU search and its frames (made on first use when the GPU path is on)
+  void write_default_payload(int *out) const;
   bool gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int nsrc, int nref, int *payload,
     IScriptEnvironment *env);
 
@@ -45,15 +59,11 @@ private:
   int _header_size;
   bool _debug;
   GnParams _gp;
-  int _threads;
-  bool _super_lite = false;
-  bool _gpu_ok = false;
   int _gpu_rfilter = 0;
-  std::unique_ptr<GnSearch> _search;
-  MVGroupOfFrames *_src_gof = nullptr;
-  MVGroupOfFrames *_ref_gof = nullptr;
-  std::mutex _m; // one search at a time per instance (shared buffers)
-  // timing (debug)
+  int _payload_words = 0;
+  int _level_nblk[16] = {};
+  bool _gpu_added = false;
+  std::mutex _m; // timing counters (debug)
   double _ms_sum = 0.0;
   int _searches = 0;
 };

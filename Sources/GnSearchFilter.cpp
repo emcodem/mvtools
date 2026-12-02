@@ -1,4 +1,4 @@
-// MAnalyseP filter, see GnSearchFilter.h
+// CudaMAnalyseP filter (MAnalyseP is an alias), see GnSearchFilter.h
 //
 // This program is free software; you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -10,12 +10,7 @@
 #include "ClipFnc.h"
 #include "cpu.h"
 #include "GpuBackend.h"
-#include "MVFrame.h"
-#include "MVGroupOfFrames.h"
 #include "MVInterface.h"
-#include "MVPlane.h"
-#include "MVSuper.h"
-#include "SADFunctions.h"
 #include "SuperParams.h"
 #include "SuperParams64Bits.h"
 
@@ -23,15 +18,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <thread>
 
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
-  int pzero, int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, int threads, bool gpu,
+  int pzero, int pglobal, bool global, int plevel, bool chroma, int radius, bool debug,
   IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _debug(debug)
 {
-  const char *me = gpu ? "CudaMAnalyseP" : "MAnalyseP";
+  const char *me = "CudaMAnalyseP";
   if (vi.ComponentSize() != 1 || !vi.IsPlanar() || !ClipFnc::is_yuv_any(vi))
     env->ThrowError("%s: only 8 bit planar YUV or Y super clips for now", me);
   if (chroma)
@@ -46,10 +40,6 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: field-based clips are not supported for now", me);
 
   const SuperParams sp = GetSuperParams(vi);
-  // a super clip of CudaMSuper (picture only): CudaMAnalyseP only (completed for frames searched on the CPU)
-  if (!gpu)
-    MV_REJECT_LITE_SUPER(sp, "MAnalyseP", env);
-  _super_lite = MV_SUPER_IS_LITE(sp);
   if (sp.nHeight <= 0 || sp.nHPad < 0 || sp.nVPad < 0 || sp.nPel < 1 || sp.nLevels < 1)
     env->ThrowError("%s: wrong super clip (pseudoaudio) parameters", me);
   if (sp.nPel != 1 && sp.nPel != 2)
@@ -109,19 +99,10 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     ++levels_max;
   _ad.nLvCount = levels_max;
   if (_ad.nLvCount > sp.nLevels)
-    env->ThrowError("%s: it is not enough levels in super clip (%d), while MAnalyseP asks %d", me, sp.nLevels, _ad.nLvCount);
+    env->ThrowError("%s: it is not enough levels in super clip (%d), while CudaMAnalyseP asks %d", me, sp.nLevels, _ad.nLvCount);
 
   const int cpu = conv_cpuf_flags_to_cpu(env->GetCPUFlags());
   _ad.nFlags = MOTION_USE_ISSE | (isb ? MOTION_IS_BACKWARD : 0) | cpu;
-
-  arch_t arch = NO_SIMD;
-  if (cpu & CPU_AVX2) arch = USE_AVX2;
-  else if (cpu & CPU_AVX) arch = USE_AVX;
-  else if (cpu & CPU_SSE4) arch = USE_SSE41;
-  else if (cpu & CPU_SSE2) arch = USE_SSE2;
-  SADFunction *sad = get_sad_function(blksize, blksize, 8, arch);
-  if (sad == nullptr)
-    env->ThrowError("%s: no SAD function for block size %d", me, blksize);
 
   GnParams gp;
   gp.blk_x = blksize;
@@ -141,33 +122,38 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   gp.debug = debug;
   _gp = gp;
 
-  // CudaMAnalyseP: the GPU search for the configurations its kernels reproduce bit for bit
-  if (gpu)
+  // the GPU search reproduces its configurations bit for bit; anything else is an error (there is no CPU search)
   {
     // rfilter 2 / 4, sharp 2, no pelclip, written by our MSuper (the GPU rebuilds the pyramid from the picture)
     const bool super_ok = super_param_gpu_rebuildable(sp);
     _gpu_rfilter = super_ok ? super_param_rfilter(sp) : 0;
     GpuBackend &g = GpuBackend::instance();
-    GpuCheck c("CudaMAnalyseP", "MAnalyseP");
+    GpuCheck c("CudaMAnalyseP", "");
     c.need(g.gnsearch_token != nullptr, "the GPU library has no CudaMAnalyseP: use the DLLs of one build together")
       .need(super_ok, "the super clip must come from CudaMSuper (or MSuper of this build) with rfilter 2 or 4, sharp 2 and no pelclip")
       .need(_ad.nLvCount <= MVCUDA_MAX_LEVELS, "more than 12 levels are not supported");
-    _gpu_ok = c.decide(env);
-    if (_gpu_ok)
-      g.add_user();
+    if (!c.ok())
+      env->ThrowError("CudaMAnalyseP: cannot run on the GPU (the new search has no CPU version): %s.", c.why());
+    g.add_user();
+    _gpu_added = true;
   }
 
-  // the CPU search: all threads, or one when it only takes the frames the GPU cannot do (no idle worker threads per
-  // instance)
-  if (threads <= 0)
-    threads = _gpu_ok ? 1 : (int)std::max(1u, std::thread::hardware_concurrency());
-  _threads = threads;
-  _search = std::make_unique<GnSearch>(gp, nbx, nby, sad, threads);
-  if (!_gpu_ok)
-    cpu_init();
+  // payload size: size word, validity word, then per level a size word and 3 words per block (block counts of the
+  // coarser levels from the covered size)
+  _payload_words = 2;
+  {
+    const int step_x = blksize - overlap;
+    for (int l = 0; l < _ad.nLvCount; l++)
+    {
+      const int nbx_l = l == 0 ? nbx : ((w_b >> l) - overlap) / step_x;
+      const int nby_l = l == 0 ? nby : ((h_b >> l) - overlap) / step_x;
+      _level_nblk[l] = nbx_l * nby_l;
+      _payload_words += 1 + _level_nblk[l] * 3;
+    }
+  }
 
   _header_size = std::max(int(4 + sizeof(_ad)), 256);
-  const int width_bytes = _header_size + _search->payload_words() * 4;
+  const int width_bytes = _header_size + _payload_words * 4;
   ClipFnc::format_vector_clip(vi, true, nbx, "rgb32", width_bytes, "MAnalyseP", env);
 
   // the consumers find the analysis data through this pointer (as MAnalyse)
@@ -180,39 +166,24 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
 #endif
 
   if (_debug)
-    std::fprintf(stderr, "MAnalyseP: %dx%d blocks, %d levels, pel %d, %d threads\n", nbx, nby, _ad.nLvCount, sp.nPel,
-      _search->threads());
+    std::fprintf(stderr, "CudaMAnalyseP: %dx%d blocks, %d levels, pel %d\n", nbx, nby, _ad.nLvCount, sp.nPel);
 }
 
 MVAnalyseP::~MVAnalyseP()
 {
   if (_debug && _searches > 0)
-    std::fprintf(stderr, "MAnalyseP: %d searches, %.3f ms per search\n", _searches, _ms_sum / _searches);
-  delete _src_gof;
-  delete _ref_gof;
-  if (_gpu_ok)
+    std::fprintf(stderr, "CudaMAnalyseP: %d searches, %.3f ms per search\n", _searches, _ms_sum / _searches);
+  if (_gpu_added)
     GpuBackend::instance().remove_user();
 }
 
-void MVAnalyseP::cpu_init()
-{
-  if (_src_gof)
-    return;
-  const SuperParams sp = GetSuperParams(child->GetVideoInfo());
-  const int mode = YPLANE;
-  _src_gof = new MVGroupOfFrames(sp.nLevels, sp.LayoutWidth(), sp.LayoutHeight(), sp.nPel, sp.nHPad, sp.nVPad, mode,
-    true, _ad.xRatioUV, _ad.yRatioUV, 1, 8, false, sp.nWidth, sp.nHeight);
-  _ref_gof = new MVGroupOfFrames(sp.nLevels, sp.LayoutWidth(), sp.LayoutHeight(), sp.nPel, sp.nHPad, sp.nVPad, mode,
-    true, _ad.xRatioUV, _ad.yRatioUV, 1, 8, false, sp.nWidth, sp.nHeight);
-}
-
 // The search of one frame on the GPU (source / reference: their level-0 pictures as device frames, or host pictures
-// uploaded once). False when the CPU has to do it.
+// uploaded once). False when the GPU cannot do it (the caller reports the error).
 bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int nsrc, int nref, int *payload,
   IScriptEnvironment *env)
 {
   if (GpuBackend::force_fallback())
-    return false;
+    return false; // test hook MVTOOLS_GPU_FORCE_FALLBACK: reported as an error
   GpuScope sc_total("analysep: gpu_search total");
   GpuBackend &gpu = GpuBackend::instance();
   GpuBackend::Input in[2];
@@ -252,7 +223,7 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   gp.use_global = _gp.global ? 1 : 0;
   gp.radius = _gp.radius;
 
-  const int words = _search->payload_words();
+  const int words = _payload_words;
   int rc = -1;
   try
   {
@@ -266,14 +237,29 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
     rc = -2;
   }
   if (GpuBackend::log_enabled())
-    std::fprintf(stderr, "CudaMAnalyseP gpu frame %d rc=%d%s\n", nsrc, rc, rc == 0 ? "" : " -> CPU");
+    std::fprintf(stderr, "CudaMAnalyseP gpu frame %d rc=%d%s\n", nsrc, rc, rc == 0 ? "" : " -> error");
   return rc == 0 && payload[0] == words;
 }
 
-void MVAnalyseP::load(MVGroupOfFrames &gof, PVideoFrame &f)
+// The vectors of a frame without a reference: zero vectors with a very big SAD, the validity word 0.
+void MVAnalyseP::write_default_payload(int *out) const
 {
-  gof.Update(YPLANE, (BYTE *)f->GetReadPtr(PLANAR_Y), f->GetPitch(PLANAR_Y),
-    (BYTE *)f->GetReadPtr(PLANAR_U), f->GetPitch(PLANAR_U), (BYTE *)f->GetReadPtr(PLANAR_V), f->GetPitch(PLANAR_U));
+  out[0] = _payload_words;
+  out[1] = 0;
+  int *o = out + 2;
+  const int verybig = 3 * _gp.blk_x * _gp.blk_y * 256;
+  for (int l = _ad.nLvCount - 1; l >= 0; l--)
+  {
+    const int nblk = _level_nblk[l];
+    o[0] = nblk * 3 + 1;
+    for (int b = 0; b < nblk; b++)
+    {
+      o[1 + b * 3] = 0;
+      o[2 + b * 3] = 0;
+      o[3 + b * 3] = verybig;
+    }
+    o += o[0];
+  }
 }
 
 PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
@@ -291,73 +277,33 @@ PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
 
   if (nref < 0 || nref >= nframes)
   {
-    _search->write_default(payload);
+    write_default_payload(payload);
     return dst;
   }
 
   PVideoFrame src = child->GetFrame(n, env);
   PVideoFrame ref = child->GetFrame(nref, env);
 
-  if (_gpu_ok)
-  {
-    const auto t0 = std::chrono::steady_clock::now();
-    if (gpu_search(src, ref, n, nref, payload, env))
-    {
-      if (_debug)
-      {
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::lock_guard<std::mutex> lk(_m);
-        _ms_sum += ms;
-        _searches++;
-        std::fprintf(stderr, "CudaMAnalyseP frame %d ref %d: %.3f ms\n", n, nref, ms);
-      }
-      return dst;
-    }
-  }
-
-  std::lock_guard<std::mutex> lk(_m);
-  cpu_init();
-  if (_super_lite)
-  {
-    src = MVSuper::CompleteLite(src, child->GetVideoInfo(), false, env);
-    ref = MVSuper::CompleteLite(ref, child->GetVideoInfo(), false, env);
-  }
-  load(*_src_gof, src);
-  load(*_ref_gof, ref);
-  std::vector<GnLevelPlanes> planes(_ad.nLvCount);
-  for (int l = 0; l < _ad.nLvCount; l++)
-  {
-    planes[l].src = _src_gof->GetFrame(l)->GetPlane(YPLANE);
-    planes[l].ref = _ref_gof->GetFrame(l)->GetPlane(YPLANE);
-  }
   const auto t0 = std::chrono::steady_clock::now();
-  _search->search(planes.data(), payload);
-  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-
+  if (!gpu_search(src, ref, n, nref, payload, env))
+    env->ThrowError("CudaMAnalyseP: the GPU search of frame %d failed (a GPU error, or an input the GPU cannot take); "
+      "the new search has no CPU version", n);
   if (_debug)
   {
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::lock_guard<std::mutex> lk(_m);
     _ms_sum += ms;
     _searches++;
-    std::fprintf(stderr, "MAnalyseP frame %d ref %d: %.3f ms\n", n, nref, ms);
-    for (int l = _ad.nLvCount - 1; l >= 0; l--)
-    {
-      std::fprintf(stderr, "  level %d (%dx%d blocks, flagged %d: edge %d outlier %d badsad %d):", l,
-        _search->level_blk_x(l), _search->level_blk_y(l), _search->flagged(l, 0), _search->flagged(l, 1),
-        _search->flagged(l, 2), _search->flagged(l, 3));
-      for (int ps = 0; ps < GnSearch::P_COUNT; ps++)
-        std::fprintf(stderr, " %s %llu/%llu", GnSearch::pass_name(ps), (unsigned long long)_search->work_pos(l, ps),
-          (unsigned long long)_search->work_diff(l, ps));
-      std::fprintf(stderr, "\n");
-    }
+    std::fprintf(stderr, "CudaMAnalyseP frame %d ref %d: %.3f ms\n", n, nref, ms);
   }
   return dst;
 }
 
-// user_data != nullptr: CudaMAnalyseP
+// CudaMAnalyseP, and MAnalyseP as its alias
 AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnvironment *env)
 {
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
-  // [radius]i[debug]b[threads]i
+  // [radius]i[debug]b[threads]i (threads: ignored, kept so that old scripts load)
   // defaults as MAnalyse (truemotion=true)
   const int blksize = args[3].AsInt(8);
   const int pnew = args[7].AsInt(50);
@@ -376,8 +322,6 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[11].AsInt(1),                           // plevel
     args[12].AsBool(false),                      // chroma (false only for now)
     args[13].AsInt(2),                           // radius: refine radius of the regularisation
-    args[14].AsBool(false),                      // debug: work counters and timing on stderr
-    args[15].AsInt(0),                           // threads (0: all logical CPUs; CudaMAnalyseP: 1)
-    user_data != nullptr,                        // gpu: CudaMAnalyseP
+    args[14].AsBool(false),                      // debug: timing on stderr
     env);
 }

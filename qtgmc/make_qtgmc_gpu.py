@@ -109,7 +109,7 @@ def main():
             'global QTGMC_gpu_nvof_preset = 2 # with QTGMC_gpu_nvof: 1 fast, 2 medium, 3 slow\n'
             'global QTGMC_gpu_nvenc = false # with QTGMC_gpu: MAnalyse vectors from the video encoder (CudaNVENCAnalyse of nvencmv.dll, not bit-exact); pel 4 and GPUs without NVENC ME use the exact search; QTGMC_gpu_nvof wins when both are set\n'
             'global QTGMC_gpu_nvenc_args = "" # with QTGMC_gpu_nvenc: further CudaNVENCAnalyse arguments, e.g. """, channels="yuv", qp=20"""\n'
-            'global QTGMC_searchp = false # true = MAnalyse vectors from the parallel block search MAnalyseP (CudaMAnalyseP with QTGMC_gpu); luma only, 8 bit\n'
+            'global QTGMC_searchp = false # true = MAnalyse vectors from the parallel block search CudaMAnalyseP (GPU only: needs QTGMC_gpu = true, else an error); luma only, 8 bit\n'
             'global QTGMC_gpu_search = false # with QTGMC_gpu: true = the search clip is made by cudafilters.dll (needs LoadPlugin of it)\n'
             'global QTGMC_gpu_tokens = true # with QTGMC_gpu_search: the search clip stays on the device, MSuper / MAnalyse read it there\n'
             'global QTGMC_gpu_edi = false # with QTGMC_gpu: NNEDI3 by cudafilters.dll CudaNNEDI3 (needs LoadPlugin of it)\n'
@@ -149,9 +149,10 @@ def main():
                 '\t       && FunctionExists("CudaNVOFAvailable") && CudaNVOFAvailable()\n'
                 '\tnvenc = !nvof && QTGMC_gpu && QTGMC_gpu_nvenc && IsClip(nv_clip) && nv_pel <= 2 \\\n'
                 '\t       && FunctionExists("CudaNVENCAvailable") && CudaNVENCAvailable()\n'
-                '\treturn nvof ? %s \\\n\t     : nvenc ? %s \\\n\t             : QTGMC_searchp ? ( QTGMC_gpu ? %s \\\n\t                                         : %s ) \\\n'
+                '\tAssert(!QTGMC_searchp || QTGMC_gpu, \\\n\t       "QTGMC: QTGMC_searchp = true needs the GPU (QTGMC_gpu = true): the new search has no CPU version")\n'
+                '\treturn nvof ? %s \\\n\t     : nvenc ? %s \\\n\t             : QTGMC_searchp ? %s \\\n'
                 '\t             : QTGMC_gpu ? %s \\\n\t                       : %s\n}\n'
-                % (decl, nv, ne, pcall('CudaMAnalyseP'), pcall('MAnalyseP'),
+                % (decl, nv, ne, pcall('CudaMAnalyseP'),
                    call('CudaMAnalyse', {'meander': 'QTGMC_gpu_wave_only()'}), call('MAnalyse', {})))
 
     def wrapper(name, clips, params, gpu_extra=None):
