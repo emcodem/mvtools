@@ -113,11 +113,21 @@ namespace
   // buffers at once. Searches running at the same time have different contexts: they share no writable memory, and none
   // updates or relaunches a graph that is still running (that would make cudaGraphLaunch wait for the earlier run and
   // serialise all searches).
+  // A recorded dispatch of the graph: its node, kernel, grid, block and the argument bytes the node holds now.
+  struct GnNode
+  {
+    cudaGraphNode_t node = nullptr;
+    const void *fn = nullptr;
+    dim3 grid, block;
+    std::vector<unsigned char> arg; // the arguments one after the other (sizes fixed by the kernel)
+  };
+
   struct GnCtx
   {
     int *ws = nullptr, *pay = nullptr, *stage = nullptr;
+    cudaGraph_t graph = nullptr; // kept: exec's nodes are addressed through the nodes of the graph it was made from
     cudaGraphExec_t exec = nullptr;
-    std::vector<const void *> ptrs; // the buffers and planes exec was recorded with
+    std::vector<GnNode> nodes;
     bool busy = false;
   };
 
@@ -144,6 +154,8 @@ namespace
   {
     if (c->exec)
       cudaGraphExecDestroy(c->exec);
+    if (c->graph)
+      cudaGraphDestroy(c->graph);
     if (c->ws)
       mvc::dev_free(c->ws, ws_bytes);
     if (c->pay)
@@ -212,11 +224,14 @@ namespace
   }
 
   // The dispatches of issue() on st through the executable graph of context c of pool p: the first call of a
-  // configuration issues them directly (the kernels are loaded then); later calls replay c's graph while ptrs (the
-  // buffers and planes the dispatches were recorded with) are the same, and capture again and update it when they
-  // differ. A failed capture or instantiation issues directly and turns the graph off for that configuration.
+  // configuration issues them directly (the kernels are loaded then). Later calls collect the dispatches as a list
+  // (host-side argument packing only, no capture), and relaunch c's graph after patching only the kernel nodes whose
+  // arguments changed (the plane pointers of the new pictures; the context's own buffers never change), so a call
+  // costs a few node parameter writes and one graph launch. The graph is built once per context from the list (one
+  // kernel node per dispatch, in stream order) and again only if the list stops matching it. A failed build issues
+  // directly and turns the graph off for that configuration.
   template <class F>
-  cudaError_t graph_run(cudaStream_t st, GnPool *p, GnCtx *c, const std::vector<const void *> &ptrs, F &&issue)
+  cudaError_t graph_run(cudaStream_t st, GnPool *p, GnCtx *c, F &&issue)
   {
     if (!graph_on())
       return issue();
@@ -233,45 +248,97 @@ namespace
         return issue();
       }
     }
-    if (c->exec && c->ptrs == ptrs)
-      return cudaGraphLaunch(c->exec, st);
-    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
+    // the dispatches of this search as a list (nothing is issued while mvg collects)
+    mvg::Chain ops;
     {
-      cudaGetLastError();
-      set_off();
-      return issue();
+      mvg::Chain *const prev = mvg::collecting();
+      mvg::collecting() = &ops;
+      const cudaError_t e = issue();
+      mvg::collecting() = prev;
+      if (e != cudaSuccess)
+        return e;
     }
-    const cudaError_t e = issue();
-    cudaGraph_t g = nullptr;
-    const cudaError_t ec = cudaStreamEndCapture(st, &g);
-    if (e != cudaSuccess || ec != cudaSuccess || !g)
-    {
-      if (g)
-        cudaGraphDestroy(g);
-      cudaGetLastError();
-      set_off();
-      return issue();
-    }
-    if (c->exec)
-    {
-      cudaGraphExecUpdateResultInfo info;
-      if (cudaGraphExecUpdate(c->exec, g, &info) != cudaSuccess)
+    auto args_of = [](mvg::Args &a, std::vector<unsigned char> &out) {
+      out.clear();
+      for (int i = 0; i < a.count(); i++)
       {
-        cudaGetLastError();
-        cudaGraphExecDestroy(c->exec);
-        c->exec = nullptr;
+        const unsigned char *d = (const unsigned char *)a.data(i);
+        out.insert(out.end(), d, d + a.size(i));
       }
+    };
+    auto same_shape = [](const dim3 &x, const dim3 &y) { return x.x == y.x && x.y == y.y && x.z == y.z; };
+    auto params = [](mvg::ChainOp &op) {
+      cudaKernelNodeParams kp = {};
+      kp.func = (void *)op.k.fn;
+      kp.gridDim = op.grid;
+      kp.blockDim = op.block;
+      kp.sharedMemBytes = 0;
+      kp.kernelParams = op.args.ptrs();
+      kp.extra = nullptr;
+      return kp;
+    };
+    std::vector<unsigned char> bytes;
+    // the same kernels and launch shapes as recorded (the configuration fixes them): patch the nodes whose arguments
+    // differ (the planes of the new pictures) in the executable graph, then launch it
+    bool fits = c->exec && ops.size() == c->nodes.size();
+    for (size_t i = 0; fits && i < ops.size(); i++)
+      fits = !ops[i]->seq && ops[i]->k.fn == c->nodes[i].fn && same_shape(ops[i]->grid, c->nodes[i].grid)
+        && same_shape(ops[i]->block, c->nodes[i].block);
+    if (fits)
+    {
+      for (size_t i = 0; fits && i < ops.size(); i++)
+      {
+        args_of(ops[i]->args, bytes);
+        if (bytes == c->nodes[i].arg)
+          continue;
+        const cudaKernelNodeParams kp = params(*ops[i]);
+        if (cudaGraphExecKernelNodeSetParams(c->exec, c->nodes[i].node, &kp) != cudaSuccess)
+        {
+          cudaGetLastError();
+          fits = false;
+        }
+        else
+          c->nodes[i].arg.swap(bytes);
+      }
+      if (fits)
+        return cudaGraphLaunch(c->exec, st);
     }
-    if (!c->exec && cudaGraphInstantiate(&c->exec, g, 0) != cudaSuccess)
+    // (re)build: one kernel node per dispatch, each after the previous one (the order of the stream)
+    if (c->exec)
+      cudaGraphExecDestroy(c->exec);
+    if (c->graph)
+      cudaGraphDestroy(c->graph);
+    c->exec = nullptr;
+    c->graph = nullptr;
+    c->nodes.clear();
+    bool ok = cudaGraphCreate(&c->graph, 0) == cudaSuccess;
+    for (size_t i = 0; ok && i < ops.size(); i++)
+    {
+      GnNode n;
+      n.fn = ops[i]->k.fn;
+      n.grid = ops[i]->grid;
+      n.block = ops[i]->block;
+      args_of(ops[i]->args, n.arg);
+      const cudaKernelNodeParams kp = params(*ops[i]);
+      const cudaGraphNode_t dep = i ? c->nodes.back().node : nullptr;
+      ok = !ops[i]->seq && cudaGraphAddKernelNode(&n.node, c->graph, i ? &dep : nullptr, i ? 1 : 0, &kp) == cudaSuccess;
+      c->nodes.push_back(std::move(n));
+    }
+    if (ok)
+      ok = cudaGraphInstantiate(&c->exec, c->graph, 0) == cudaSuccess;
+    if (!ok)
     {
       cudaGetLastError();
+      if (c->exec)
+        cudaGraphExecDestroy(c->exec);
+      if (c->graph)
+        cudaGraphDestroy(c->graph);
       c->exec = nullptr;
-      cudaGraphDestroy(g);
+      c->graph = nullptr;
+      c->nodes.clear();
       set_off();
       return issue();
     }
-    cudaGraphDestroy(g);
-    c->ptrs = ptrs;
     return cudaGraphLaunch(c->exec, st);
   }
 #endif
@@ -681,17 +748,8 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
 #ifdef MVG_VULKAN
       S.err = issue();
 #else
-      // CUDA: the fixed dispatch sequence as a graph, replayed while the planes and buffers stay the same (new pictures
-      // have new planes: the graph is captured again and the executable graph updated, still cheaper than the launches)
-      std::vector<const void *> ptrs = { d_ws, d_pay, h_stage };
-      for (int l = 0; l < nl; l++)
-      {
-        const mvc::DevPlane &ps = s_src->pl[l * 3], &pr = s_ref->pl[l * 3];
-        ptrs.insert(ptrs.end(), { ps.sub[0], pr.sub[0], pr.sub[1], pr.sub[2], pr.sub[3], (const void *)(intptr_t)ps.d.w,
-          (const void *)(intptr_t)ps.d.h, (const void *)(intptr_t)pr.d.ew, (const void *)(intptr_t)pr.d.hpad,
-          (const void *)(intptr_t)pr.d.vpad, (const void *)(intptr_t)ps.d.hpad, (const void *)(intptr_t)ps.d.vpad });
-      }
-      S.err = d_ref ? issue() : graph_run(st, pool, ctx, ptrs, issue);
+      // CUDA: the fixed dispatch sequence as the context's graph, relaunched with the planes of the new pictures patched in
+      S.err = d_ref ? issue() : graph_run(st, pool, ctx, issue);
 #endif
       if (S.err == cudaSuccess)
         S.err = cudaGetLastError();
