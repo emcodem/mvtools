@@ -11,6 +11,9 @@
 // levels cleared once by k_gn_dz. Passes B, C and E run in their fast forms k_gn_bf / k_gn_cf / k_gn_ef (a sub-group of
 // lanes per block). MVG_GNS_REF=1 selects the one-thread-per-block reference forms k_gn_b, k_gn_c, k_gn_d and k_gn_e.
 // then the payload goes to pinned host memory (k_pay_out_s).
+// The fast forms take fewer dispatches: no k_gn_write (k_gn_aw writes the level above while it runs pass A, k_gn_ef
+// runs pass F and writes level 0, k_gn_fw is pass F + write with pel 1); on Vulkan pass D is the one dispatch k_gn_dm.
+// On CUDA the dispatch sequence of a search runs as a graph (graph_run; MVG_GNS_GRAPH=0: direct launches).
 #define MVC_PIX8 1
 #include "mvcuda_internal.h"
 #include "mvcuda_search_slang.h"
@@ -23,6 +26,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace
 {
@@ -75,16 +80,109 @@ namespace
 
   int groups(int n) { return (n + GROUP - 1) / GROUP; }
 
+#ifndef MVG_VULKAN
+  // MVG_GNS_GRAPH=0: the CUDA path issues every dispatch of a search itself instead of replaying a graph
+  bool graph_on()
+  {
+    static const bool r = [] {
+      const char *e = std::getenv("MVG_GNS_GRAPH");
+      return !(e && e[0] == '0');
+    }();
+    return r;
+  }
+
+  // The dispatches of issue() on st through a CUDA graph per calling thread and configuration (key): the first call of
+  // a configuration issues them directly (the kernels are loaded then), the next one captures them into an executable
+  // graph, later calls replay it while ptrs (the buffers and planes the dispatches were recorded with) are the same, and
+  // capture again and update it when they differ. A failed capture or instantiation issues directly and turns the graph
+  // off for that configuration.
+  template <class F>
+  cudaError_t graph_run(cudaStream_t st, const std::string &key, const std::vector<const void *> &ptrs, F &&issue)
+  {
+    struct Slot
+    {
+      std::string key;
+      std::vector<const void *> ptrs;
+      cudaGraphExec_t exec = nullptr;
+      bool warm = false, off = false;
+    };
+    thread_local std::vector<Slot> slots;
+    if (!graph_on())
+      return issue();
+    Slot *s = nullptr;
+    for (Slot &x : slots)
+      if (x.key == key)
+        s = &x;
+    if (!s)
+    {
+      if (slots.size() >= 8)
+      {
+        if (slots.front().exec)
+          cudaGraphExecDestroy(slots.front().exec);
+        slots.erase(slots.begin());
+      }
+      slots.push_back(Slot());
+      s = &slots.back();
+      s->key = key;
+    }
+    if (s->off || !s->warm)
+    {
+      s->warm = true;
+      return issue();
+    }
+    if (s->exec && s->ptrs == ptrs)
+      return cudaGraphLaunch(s->exec, st);
+    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
+    {
+      cudaGetLastError();
+      s->off = true;
+      return issue();
+    }
+    const cudaError_t e = issue();
+    cudaGraph_t g = nullptr;
+    const cudaError_t ec = cudaStreamEndCapture(st, &g);
+    if (e != cudaSuccess || ec != cudaSuccess || !g)
+    {
+      if (g)
+        cudaGraphDestroy(g);
+      cudaGetLastError();
+      s->off = true;
+      return issue();
+    }
+    if (s->exec)
+    {
+      cudaGraphExecUpdateResultInfo info;
+      if (cudaGraphExecUpdate(s->exec, g, &info) != cudaSuccess)
+      {
+        cudaGetLastError();
+        cudaGraphExecDestroy(s->exec);
+        s->exec = nullptr;
+      }
+    }
+    if (!s->exec && cudaGraphInstantiate(&s->exec, g, 0) != cudaSuccess)
+    {
+      cudaGetLastError();
+      s->exec = nullptr;
+      cudaGraphDestroy(g);
+      s->off = true;
+      return issue();
+    }
+    cudaGraphDestroy(g);
+    s->ptrs = ptrs;
+    return cudaGraphLaunch(s->exec, st);
+  }
+#endif
+
   // the dispatches of one search, recorded on st
   struct Search
   {
     cudaStream_t st;
     const uint8_t *src;
     mvg::BufTab<uint8_t, 4> refs;
-    int *ws;
+    int *ws, *pay;
     cudaError_t err = cudaSuccess;
 
-    void run(const mvg::Kernel &k, int n, const GnArgs &a, bool planes)
+    void run(const mvg::Kernel &k, int n, const GnArgs &a, bool planes, bool with_pay = false)
     {
       if (err != cudaSuccess || n <= 0)
         return;
@@ -93,11 +191,14 @@ namespace
       if (planes)
         g.ro("src", src).tab("refs", refs);
       g.rw("ws", ws);
+      if (with_pay)
+        g.rw("pay", pay);
       err = mvg::dispatch(k, dim3(groups(n)), dim3(GROUP), st, g);
     }
 
-    // a fast-form kernel (k_gn_bf / k_gn_cf / k_gn_ef / k_gn_dsearch): planes as 4-byte words, ngroups groups
-    void run_w(const mvg::Kernel &k, int ngroups, const GnArgs &a)
+    // a fast-form kernel (k_gn_bf / k_gn_cf / k_gn_ef / k_gn_dm / k_gn_dsearch): planes as 4-byte words, ngroups
+    // groups; with_pay: the kernel also writes the payload
+    void run_w(const mvg::Kernel &k, int ngroups, const GnArgs &a, bool with_pay = false)
     {
       if (err != cudaSuccess || ngroups <= 0)
         return;
@@ -107,6 +208,8 @@ namespace
         r32.p[i] = (const uint32_t *)refs.p[i];
       mvg::Args g;
       g.val("a", a).ro("src", (const uint32_t *)src).tab("refs", r32).rw("ws", ws);
+      if (with_pay)
+        g.rw("pay", pay);
       err = mvg::dispatch(k, dim3(ngroups), dim3(GROUP), st, g);
     }
   };
@@ -198,13 +301,17 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
       Search S;
       S.st = st;
       S.ws = d_ws;
+      S.pay = d_pay;
+      // the dispatches of the search, from the workspace clear to the payload copy
+      auto issue = [&]() -> cudaError_t {
+      S.err = cudaSuccess;
       if (!d_ref)
       {
-        // the flagged-block counters of all levels
+        // the flagged-block counters of all levels and the global vector table
         GnArgs z = {};
         z.nblk = o_gtab + 3 * gt_n - o_dcnt;
         z.o_dcnt = o_dcnt;
-        S.run(MVG_KERNEL(k_gn_dz), nl, z, false);
+        S.run(MVG_KERNEL(k_gn_dz), z.nblk, z, false);
       }
       for (int l = nl - 1; l >= 0 && S.err == cudaSuccess; l--)
       {
@@ -333,12 +440,20 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
           a.u_nby = U.nby;
           a.u_nblk = U.nblk;
           a.scale = 2 * L.pel;
-          S.run(MVG_KERNEL(k_gn_a), L.nblk, a, false);
           a.o_out = L.vec[cur];
           if (d_ref)
+          {
+            S.run(MVG_KERNEL(k_gn_a), L.nblk, a, false);
             S.run(MVG_KERNEL(k_gn_b), L.nblk, a, true);
+          }
           else
+          {
+            // k_gn_aw also writes the payload level of the level above
+            a.o_pay = pay_off[l + 1];
+            S.run(MVG_KERNEL(k_gn_aw), L.nblk, a, false, true);
+            a.o_pay = 0;
             S.run_w(MVG_KERNEL(k_gn_bf), fgroups(L.nblk), a);
+          }
         }
         // C1, C2, D, C3 (ping-pong between vec[0] and vec[1])
         auto step = [&](const mvg::Kernel &k, int mode) {
@@ -370,22 +485,45 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
           a.mode = 0;
           a.o_in = L.vec[cur];
           a.o_out = L.vec[cur ^ 1];
+#ifdef MVG_VULKAN
+          // one dispatch (one group per block: flag, then the re-search of a flagged block), fewer dispatches to record
+          S.run_w(MVG_KERNEL(k_gn_dm), L.nblk, a);
+#else
+          // flags and list, then DGRID groups over the list: less GPU time, and the dispatches cost little in a graph
           a.o_list = L.list;
           a.o_dcnt = o_dcnt + l;
           S.run(MVG_KERNEL(k_gn_dflag), L.nblk, a, false);
           S.run_w(MVG_KERNEL(k_gn_dsearch), DGRID, a);
+#endif
           cur ^= 1;
         }
         pass_c(2);
+        if (!d_ref)
+        {
+          // fast path: the finest level's last pass (k_gn_ef with pass F, or k_gn_fw) writes its payload level; the
+          // levels above are written by the k_gn_aw of the level below
+          if (l == 0)
+          {
+            a.o_pay = pay_off[0];
+            if (L.pel == 2)
+            {
+              a.mode = 0;
+              a.o_in = L.vec[cur];
+              a.o_out = L.vec[cur ^ 1];
+              S.run_w(MVG_KERNEL(k_gn_ef), fgroups(L.nblk), a, true);
+            }
+            else
+            {
+              a.o_in = L.vec[cur];
+              S.run(MVG_KERNEL(k_gn_fw), L.nblk, a, true, true);
+            }
+          }
+          continue;
+        }
         if (l == 0)
         {
           if (L.pel == 2)
-          {
-            if (d_ref)
-              step(MVG_KERNEL(k_gn_e), 0);
-            else
-              step_w(MVG_KERNEL(k_gn_ef), 0);
-          }
+            step(MVG_KERNEL(k_gn_e), 0);
           a.o_in = L.vec[cur];
           S.run(MVG_KERNEL(k_gn_f), L.nblk, a, true);
         }
@@ -401,6 +539,25 @@ static int gnsearch_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, c
       }
       if (S.err == cudaSuccess)
         mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage, d_pay, words);
+      return S.err;
+      };
+#ifdef MVG_VULKAN
+      S.err = issue();
+#else
+      // CUDA: the fixed dispatch sequence as a graph, replayed while the planes and buffers stay the same (new pictures
+      // have new planes: the graph is captured again and the executable graph updated, still cheaper than the launches)
+      std::vector<const void *> ptrs = { d_ws, d_pay, h_stage };
+      for (int l = 0; l < nl; l++)
+      {
+        const mvc::DevPlane &ps = s_src->pl[l * 3], &pr = s_ref->pl[l * 3];
+        ptrs.insert(ptrs.end(), { ps.sub[0], pr.sub[0], pr.sub[1], pr.sub[2], pr.sub[3], (const void *)(intptr_t)ps.d.w,
+          (const void *)(intptr_t)ps.d.h, (const void *)(intptr_t)pr.d.ew, (const void *)(intptr_t)pr.d.hpad,
+          (const void *)(intptr_t)pr.d.vpad, (const void *)(intptr_t)ps.d.hpad, (const void *)(intptr_t)ps.d.vpad });
+      }
+      std::string key((const char *)sp, sizeof *sp);
+      key.append((const char *)gp, sizeof *gp);
+      S.err = d_ref ? issue() : graph_run(st, key, ptrs, issue);
+#endif
       if (S.err == cudaSuccess)
         S.err = cudaGetLastError();
       if (S.err != cudaSuccess)

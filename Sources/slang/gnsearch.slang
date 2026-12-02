@@ -665,8 +665,36 @@ void k_gn_gsel(uint3 gtid : SV_GroupThreadID, uniform GnArgs a, uniform RWStruct
 void k_gn_a(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform RWStructuredBuffer<int> ws)
 {
     const int b = int(dtid.x);
-    if (b >= a.nblk)
-        return;
+    if (b < a.nblk)
+        pass_a(a, ws, b);
+}
+
+// pass A (as k_gn_a), and the final vectors of the level above (o_u) into its payload level at o_pay: block j of the
+// level above by thread j (the level above never has more blocks)
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_aw(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform RWStructuredBuffer<int> ws,
+    uniform RWStructuredBuffer<int> pay)
+{
+    const int b = int(dtid.x);
+    if (b < a.u_nblk)
+        pay_put(ws, pay, a.o_u, a.u_nblk, a.o_pay, b);
+    if (b < a.nblk)
+        pass_a(a, ws, b);
+}
+
+// the vector triple of block j of the vectors at o_v (nb blocks) into the payload level at o_pay (the size word with j 0)
+void pay_put(RWStructuredBuffer<int> ws, RWStructuredBuffer<int> pay, int o_v, int nb, int o_pay, int j)
+{
+    if (j == 0)
+        pay[o_pay] = nb * 3 + 1;
+    pay[o_pay + 1 + 3 * j] = ws[o_v + 3 * j];
+    pay[o_pay + 2 + 3 * j] = ws[o_v + 3 * j + 1];
+    pay[o_pay + 3 + 3 * j] = ws[o_v + 3 * j + 2];
+}
+
+void pass_a(GnArgs a, RWStructuredBuffer<int> ws, int b)
+{
     Blk k = blk_of(a, b);
     const int ux = min(k.bx, 2 * a.u_nbx - 1) / 2, uy = min(k.by, 2 * a.u_nby - 1) / 2;
     const int3 own = ld_vec(ws, a.o_u, uy * a.u_nbx + ux);
@@ -1097,6 +1125,16 @@ void k_gn_dflag(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform RWSt
     const int b = int(dtid.x);
     if (b >= a.nblk)
         return;
+    if (d_flag(a, ws, b) == 0)
+        return;
+    int slot;
+    InterlockedAdd(ws[a.o_dcnt], 1, slot);
+    ws[a.o_list + slot] = b;
+}
+
+// the flags of pass D of block b into o_flag; an unflagged block keeps its vector (o_in to o_out)
+int d_flag(GnArgs a, RWStructuredBuffer<int> ws, int b)
+{
     Blk k = blk_of(a, b);
     const int step = a.pel;
     const int3 own = ld_vec(ws, a.o_in, b);
@@ -1130,13 +1168,8 @@ void k_gn_dflag(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform RWSt
     const int fl = (ws[a.o_edge + b] != 0 ? 1 : 0) | (outlier ? 2 : 0) | (bad ? 4 : 0);
     ws[a.o_flag + b] = fl;
     if (fl == 0)
-    {
         st_vec(ws, a.o_out, b, own.x, own.y, own.z);
-        return;
-    }
-    int slot;
-    InterlockedAdd(ws[a.o_dcnt], 1, slot);
-    ws[a.o_list + slot] = b;
+    return fl;
 }
 
 // 4 bytes from byte offset o of a buffer read as 4-byte words (only the words that hold these bytes are read)
@@ -1163,6 +1196,13 @@ int sad4(uint p, uint q)
 int gn_sad_w(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> refs, int x, int y, bool wide, int wpr,
     int sb)
 {
+    return gn_sad_rows(a, k, src, refs, x, y, wide, wpr, sb, 0, 1);
+}
+
+// the part of gn_sad_w of the rows j0, j0 + js, ...
+int gn_sad_rows(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> refs, int x, int y, bool wide, int wpr,
+    int sb, int j0, int js)
+{
     const int sx = a.hpad + k.xb, sy = a.vpad + k.yb;
     int rx, ry, s;
     if (a.pel == 2)
@@ -1181,7 +1221,7 @@ int gn_sad_w(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> refs, 
     int sum = 0;
     if (wide)
     {
-        for (int j = 0; j < a.blk_y; j++)
+        for (int j = j0; j < a.blk_y; j += js)
         {
             const int pr = (ry + j) * a.ew + rx;
             const int w0 = pr >> 2, sh = (pr & 3) * 8;
@@ -1204,7 +1244,7 @@ int gn_sad_w(GnArgs a, Blk k, StructuredBuffer<uint> src, BufTab<uint, 4> refs, 
     }
     else
     {
-        for (int j = 0; j < a.blk_y; j++)
+        for (int j = j0; j < a.blk_y; j += js)
         {
             const int ps = (sy + j) * a.ew + sx, pr = (ry + j) * a.ew + rx;
             for (int i = 0; i < a.blk_x; i++)
@@ -1224,14 +1264,48 @@ void k_gn_dsearch(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 {
     const int t = int(gtid.x);
     const int cnt = ws[a.o_dcnt];
+    for (int i = int(gid.x); i < cnt; i += DGRID)
+        d_block(a, t, ws[a.o_list + i], src, refs, ws);
+}
+
+// pass D, flags and re-search in one dispatch: group g takes the DCH blocks from g * DCH, flags them (as k_gn_dflag)
+// into a group list, then re-searches the listed ones (as k_gn_dsearch); the result of a block does not depend on the
+// order
+static const int DCH = 1;
+groupshared int dm_cnt;
+groupshared int dm_list[DCH];
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_dm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
+    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+{
+    const int t = int(gtid.x);
+    if (t == 0)
+        dm_cnt = 0;
+    GroupMemoryBarrierWithGroupSync();
+    const int bt = int(gid.x) * DCH + t;
+    if (t < DCH && bt < a.nblk && d_flag(a, ws, bt) != 0)
+    {
+        int slot;
+        InterlockedAdd(dm_cnt, 1, slot);
+        dm_list[slot] = bt;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const int cnt = dm_cnt;
+    for (int i = 0; i < cnt; i++)
+        d_block(a, t, dm_list[i], src, refs, ws);
+}
+
+// the re-search of block b by the 64 threads of a group (thread t); all of them call it
+void d_block(GnArgs a, int t, int b, StructuredBuffer<uint> src, BufTab<uint, 4> refs, RWStructuredBuffer<int> ws)
+{
     const int R = 4, WR = 2 * R + 1, NW = WR * WR, step = a.pel;
     const int wpr = a.blk_x >> 2;
     const bool wide = (a.blk_x & 3) == 0 && wpr * a.blk_y <= DSRC;
     const int2 g = ld_glob(a, ws);
     const bool gon = a.use_global != 0;
-    for (int i = int(gid.x); i < cnt; i += DGRID)
     {
-        const int b = ws[a.o_list + i];
         Blk k = blk_of(a, b);
         const int3 own = ld_vec(ws, a.o_in, b);
         int ax[8], ay[8];
@@ -1778,7 +1852,8 @@ void k_gn_cf(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void k_gn_ef(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnArgs a,
-    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws)
+    uniform StructuredBuffer<uint> src, uniform BufTab<uint, 4> refs, uniform RWStructuredBuffer<int> ws,
+    uniform RWStructuredBuffer<int> pay)
 {
     const Fg f = fg_of(a, gid.x, gtid.x);
     const int b = f.act ? f.b : 0;
@@ -1850,18 +1925,52 @@ void k_gn_ef(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform GnAr
     }
     int s1;
     const uint64_t k1 = sg_argmin(f.t, f.lane, f.sg, best, bs, s1);
+    const int it = int(k1 & 1023u);
+    int wx = own.x, wy = own.y;
+    if (it != 0)
+    {
+        const int q = it - 1, q2 = q < 4 ? q : q + 1;
+        wx = own.x + (q2 % 3 - 1);
+        wy = own.y + (q2 / 3 - 1);
+    }
+    // pass F: the plain luma SAD at the winner (rows spread over the lanes), then the vector into the payload level at
+    // o_pay (with the two header words by block 0)
+    f_sad[f.t] = f.act ? gn_sad_rows(a, k, src, refs, wx, wy, f.wide, f.wpr, f.sb, f.lane, f.sg) : 0;
+    GroupMemoryBarrierWithGroupSync();
     if (f.act && f.lane == 0)
     {
-        const int it = int(k1 & 1023u);
-        int wx = own.x, wy = own.y;
-        if (it != 0)
+        int sp = 0;
+        for (int i = 0; i < f.sg; i++)
+            sp += f_sad[f.t + i];
+        st_vec(ws, a.o_out, b, wx, wy, sp);
+        if (b == 0)
         {
-            const int q = it - 1, q2 = q < 4 ? q : q + 1;
-            wx = own.x + (q2 % 3 - 1);
-            wy = own.y + (q2 / 3 - 1);
+            pay[0] = a.words;
+            pay[1] = 1;
         }
-        st_vec(ws, a.o_out, b, wx, wy, s1);
+        pay_put(ws, pay, a.o_out, a.nblk, a.o_pay, b);
     }
+}
+
+// pass F of the finest level with pel 1 (as k_gn_f), then the vector into the payload level at o_pay (with the two
+// header words by block 0), as k_gn_write
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_gn_fw(uint3 dtid : SV_DispatchThreadID, uniform GnArgs a, uniform StructuredBuffer<uint8_t> src,
+    uniform BufTab<uint8_t, 4> refs, uniform RWStructuredBuffer<int> ws, uniform RWStructuredBuffer<int> pay)
+{
+    const int b = int(dtid.x);
+    if (b >= a.nblk)
+        return;
+    Blk k = blk_of(a, b);
+    const int3 v = ld_vec(ws, a.o_in, b);
+    ws[a.o_in + 3 * b + 2] = gn_sad(a, k, src, refs, v.x, v.y);
+    if (b == 0)
+    {
+        pay[0] = a.words;
+        pay[1] = 1;
+    }
+    pay_put(ws, pay, a.o_in, a.nblk, a.o_pay, b);
 }
 
 // pass E (finest level, pel 2): the 8 half-pel positions around the integer winner, cost as in C. Reads o_in, writes
