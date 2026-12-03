@@ -14,19 +14,20 @@
 //     neighbours, zero, the global vector), then the +-1 box around the best
 //   large levels and level 0 (k_g1_cells): tiles of 8x8 blocks per group: the union of the tile's candidates (the UP most
 //     frequent) measured once on shared 8x8 cells (a 16x16 block is 2x2 cells), then the +-1 box of each block
-// Cost of a vector: SAD + lambda * |v - p|^2 / 256 (p: 2 x the parent vector, clamped) + pzero * SAD / 256 at v = 0;
-// the keys hold the cost and the vector code, so every minimum is unique and independent of the evaluation order.
+// Cost of a vector (cost_key): the candidate cost rules of MAnalyse (PlaneOfBlocks), see the comment there. The keys
+// hold the cost and the vector code, so every minimum is unique and independent of the evaluation order.
 // Global vector of a level: the most frequent vector within +-GR of its blocks (ties: smaller |vx| + |vy|, then smaller
 // vy, then smaller vx), counted with 32-bit atomics into a histogram and one packed maximum, both order-free.
 // No grid-wide synchronisation and no waits on other groups: every dependency is a dispatch boundary.
 
 import mvc_common;
+import mvc_search;
 
-static const int GR = 32;   // global vector histogram: |vx|, |vy| <= GR
+static const int GR = 32;  // global vector histogram: |vx|, |vy| <= GR
 static const int GW = 2 * GR + 1;
 static const int RT = 4;     // dense radius of the coarsest level
 static const int UP = 16;    // union vectors measured per tile
-static const int HS = 512;   // hash slots per tile (64 blocks x 7 candidates fit)
+static const int HS = 512;   // hash slots per tile (64 blocks x 8 candidates fit)
 static const int GS = 4;     // positions in flight per wave
 
 // the plain values of a level dispatch, field by field as the host struct G1Args (mvcuda_gnsearch1_slang.cu)
@@ -37,8 +38,11 @@ struct G1Args
     int hpad, vpad;                    // padding of the plane (samples)
     int nbx, nby;                     // blocks of the level
     int area_w, area_h, hpad_s, vpad_s; // search limits (MAnalyse)
-    int lambda;                        // vector penalty, already scaled to the sample depth
-    int pzero;                         // zero vector penalty, /256
+    int lambda;                        // lambda of the level (MAnalyse: lambda / pel^2, plevel scaling), 8-bit units
+    int lsad;                          // lsad scaled by the block area and the sample depth (MAnalyse)
+    int pnew, pzero, pglobal;          // penalties (/256) of a new vector, the zero vector, the global vector
+    int gon;                           // 1: the global vector rule is on (MAnalyse global=true)
+    int mdsh;                          // lambda term shift: 8 (8-bit samples) or 16 - bits
     int o_pay;                         // payload word offset of the level's size word
     int o_cpay, cnbx, cnby;            // the level above: payload offset, blocks (o_cpay < 0: coarsest level)
     int o_bins, o_gk;                  // this level's histogram and global key (payload buffer words; o_bins < 0: none)
@@ -73,13 +77,82 @@ Lim lim_of(G1Args a, int x0, int y0)
     return k;
 }
 
-uint64_t mkkey(G1Args a, uint sad, int vx, int vy, int px, int py)
+// The cost rules of one block, as MAnalyse (PlaneOfBlocks::PseudoEPZSearch, CheckMV0, CheckMV, FetchPredictors):
+//   predictor p (the block's vector interpolated from the level above, InterpolatePrediction, clamped): SAD
+//   zero vector: SAD + pzero * SAD / 256
+//   global vector g (clamped): SAD + pglobal * SAD / 256
+//   spatial predictors (CheckMV0) and the zero vector (MAnalyse's fifth predictor without a temporal one):
+//     SAD + nlam * |v - p|^2 >> mdsh
+//   any other vector, a new vector (CheckMV, the refine steps): SAD + nlam * |v - p|^2 >> mdsh + pnew * SAD / 256
+//   nlam = lambda * (lsad / (lsad + (sad_p >> 1)))^2 in IEEE double, truncated (sad_p: the SAD interpolated with p);
+//     0 on the first block row of a level (MAnalyse: the first row of a slice, one slice per frame)
+// MAnalyse keeps the first of the lowest costs it meets on its search path, where a vector can be met in several roles;
+// here a vector's cost is the lowest of all rules that apply to it, so the minimum does not depend on the order.
+// How engine 1 maps onto them:
+//   - spatial predictors: MAnalyse takes the left / top / top-right blocks of the same level (searched before the
+//     block); here the 2 x the parent block's vector and 2 x the vectors of its 4 neighbours (the level above), so every
+//     block of a level runs in parallel
+//   - the vectors of the tile candidate union that are none of the block's own predictors, and the +-1 box around the
+//     best one, are new vectors (MAnalyse's refine search pays pnew for every vector it meets)
+//   - coarsest level: no block of it is searched before another, so every block uses the predictor MAnalyse gives a
+//     block without searched neighbours (the zero vector, SAD 0) and the global vector of the coarsest level (zero);
+//     the dense box positions are new vectors
+//   - global vector of a finer level: the most frequent vector of the level above, doubled (MAnalyse estimates it from the
+//     level above's vectors), zero when the level above has no vector within +-GR
+// The cost is evaluated in 64 bits and kept within [0, 2^40 - 1] (MAnalyse's 32-bit cost would overflow there).
+struct BCtx
 {
-    const int64_t dx = vx - px, dy = vy - py;
-    uint64_t cost = uint64_t(sad) + uint64_t((int64_t(a.lambda) * (dx * dx + dy * dy)) >> 8);
-    if ((vx | vy) == 0)
-        cost += (uint64_t(sad) * uint64_t(a.pzero)) >> 8;
-    return (cost << 24) | uint64_t(vcode(vx, vy));
+    int px, py;    // predictor (clamped)
+    int nlam;      // faded lambda of the block
+    int gx, gy;    // global vector (clamped; used when a.gon != 0)
+    int n;         // spatial predictors
+    int c[5];      // their vector codes (clamped)
+
+    bool has(int vx, int vy)
+    {
+        const int k = vcode(vx, vy);
+        bool r = false;
+        for (int i = 0; i < n; i++)
+            r = r || c[i] == k;
+        return r;
+    }
+};
+
+int64_t min64(int64_t p, int64_t q) { return p < q ? p : q; }
+
+uint64_t cost_key(G1Args a, BCtx b, uint sad, int vx, int vy)
+{
+    const int64_t s = int64_t(sad);
+    const int64_t dx = vx - b.px, dy = vy - b.py;
+    const int64_t md = (int64_t(b.nlam) * (dx * dx + dy * dy)) >> a.mdsh;
+    int64_t cost = s + md + ((int64_t(a.pnew) * s) >> 8);
+    const bool zero = (vx | vy) == 0;
+    if (zero || b.has(vx, vy))
+        cost = min64(cost, s + md);
+    if (vx == b.px && vy == b.py)
+        cost = min64(cost, s);
+    if (zero)
+        cost = min64(cost, s + ((int64_t(a.pzero) * s) >> 8));
+    if (a.gon != 0 && vx == b.gx && vy == b.gy)
+        cost = min64(cost, s + ((int64_t(a.pglobal) * s) >> 8));
+    const int64_t CMAX = (int64_t(1) << 40) - 1;
+    cost = cost < 0 ? int64_t(0) : (cost > CMAX ? CMAX : cost);
+    return (uint64_t(cost) << 24) | uint64_t(vcode(vx, vy));
+}
+
+// the cost rules of a block of the coarsest level (by: its block row)
+BCtx top_ctx(G1Args a, int by)
+{
+    BCtx b;
+    b.px = 0;
+    b.py = 0;
+    b.nlam = calc_nlambda_int(a.lambda, a.lsad, 0, by == 0 ? 1 : 0);
+    b.gx = 0;
+    b.gy = 0;
+    b.n = 0;
+    [ForceUnroll] for (int i = 0; i < 5; i++)
+        b.c[i] = -1;
+    return b;
 }
 
 int key_code(uint64_t k) { return int(uint(k & 0xFFFFFFull)); }
@@ -119,23 +192,76 @@ void hist_add(G1Args a, RWStructuredBuffer<int> pay, int c, int n)
     InterlockedMax(pay[a.o_gk], gkey(old + n, vx, vy));
 }
 
-// the candidates of block (bx, by) (at most 7, clamped to the limits, without duplicates) and its predictor
+// the predictor of block (bx, by) interpolated from the vectors and SADs of the level above as MAnalyse's
+// InterpolatePrediction (blocks 16, overlap 8, pel 1: weights 2 / 0 for odd, 1 / 1 for even block indices, including
+// its handling of the picture edges), not yet clamped
+void interp_pred(G1Args a, RWStructuredBuffer<int> pay, int bx, int by, out int px, out int py, out int ps)
+{
+    const int i = min(bx, 2 * a.cnbx - 1), j = min(by, 2 * a.cnby - 1);
+    const int offx = (i & 1) != 0 ? 1 : -1, offy = (j & 1) != 0 ? 1 : -1;
+    const int c = (j >> 1) * a.cnbx + (i >> 1);
+    const bool ei = i == 0 || i >= 2 * a.cnbx - 1, ej = j == 0 || j >= 2 * a.cnby - 1;
+    int b1 = c, b2 = c, b3 = c, b4 = c;
+    if (ei)
+    {
+        if (!ej)
+        {
+            b3 = c + offy * a.cnbx;
+            b4 = b3;
+        }
+    }
+    else if (ej)
+    {
+        b3 = c + offx;
+        b4 = b3;
+    }
+    else
+    {
+        b2 = c + offx;
+        b3 = c + offy * a.cnbx;
+        b4 = b3 + offx;
+    }
+    const int ax1 = offx > 0 ? 32 : 16, ax2 = 32 - ax1, ay1 = offy > 0 ? 32 : 16, ay2 = 32 - ay1;
+    const int a11 = ax1 * ay1, a21 = ax2 * ay1, a12 = ax1 * ay2, a22 = ax2 * ay2;
+    const int o = a.o_cpay + 1;
+    const int x = (a11 * pay[o + 3 * b1] + a21 * pay[o + 3 * b2] + a12 * pay[o + 3 * b3] + a22 * pay[o + 3 * b4]) / 64;
+    const int y = (a11 * pay[o + 3 * b1 + 1] + a21 * pay[o + 3 * b2 + 1] + a12 * pay[o + 3 * b3 + 1]
+        + a22 * pay[o + 3 * b4 + 1]) / 64;
+    const int64_t s = (int64_t(a11) * int64_t(uint(pay[o + 3 * b1 + 2])) + int64_t(a21) * int64_t(uint(pay[o + 3 * b2 + 2]))
+        + int64_t(a12) * int64_t(uint(pay[o + 3 * b3 + 2])) + int64_t(a22) * int64_t(uint(pay[o + 3 * b4 + 2]))) / 64;
+    px = x >> 3;
+    py = y >> 3;
+    ps = int(s >> 4);
+}
+
+// the candidates of block (bx, by) (at most 8, clamped to the limits, without duplicates: the predictor, 2 x the
+// parent block's vector and its 4 neighbours, zero, the global vector) and the block's cost rules
 int make_cands(G1Args a, RWStructuredBuffer<int> pay, Lim L, int gx, int gy, int bx, int by, inout int ox[8],
-    inout int oy[8], out int px, out int py)
+    inout int oy[8], out BCtx bc)
 {
     const int cbx = min(bx >> 1, a.cnbx - 1), cby = min(by >> 1, a.cnby - 1);
-    int vx[7], vy[7];
+    int vx[8], vy[8];
+    int ip, jp, ps;
+    interp_pred(a, pay, bx, by, ip, jp, ps);
     int nv = 0;
+    vx[nv] = ip; vy[nv] = jp; nv++;
     const int o = a.o_cpay + 1 + 3 * (cby * a.cnbx + cbx);
     vx[nv] = 2 * pay[o]; vy[nv] = 2 * pay[o + 1]; nv++;
     if (cbx > 0) { vx[nv] = 2 * pay[o - 3]; vy[nv] = 2 * pay[o - 2]; nv++; }
     if (cbx + 1 < a.cnbx) { vx[nv] = 2 * pay[o + 3]; vy[nv] = 2 * pay[o + 4]; nv++; }
     if (cby > 0) { const int q = o - 3 * a.cnbx; vx[nv] = 2 * pay[q]; vy[nv] = 2 * pay[q + 1]; nv++; }
     if (cby + 1 < a.cnby) { const int q = o + 3 * a.cnbx; vx[nv] = 2 * pay[q]; vy[nv] = 2 * pay[q + 1]; nv++; }
+    const int nsp = nv - 1; // the spatial predictors: vx[1 .. nsp]
     vx[nv] = 0; vy[nv] = 0; nv++;
     if (a.o_cgk >= 0) { vx[nv] = gx; vy[nv] = gy; nv++; }
-    px = clampi(vx[0], L.l0, L.l1 - 1);
-    py = clampi(vy[0], L.l2, L.l3 - 1);
+    bc.px = clampi(ip, L.l0, L.l1 - 1);
+    bc.py = clampi(jp, L.l2, L.l3 - 1);
+    bc.nlam = calc_nlambda_int(a.lambda, a.lsad, ps, by == 0 ? 1 : 0);
+    bc.gx = clampi(gx, L.l0, L.l1 - 1);
+    bc.gy = clampi(gy, L.l2, L.l3 - 1);
+    bc.n = nsp;
+    [ForceUnroll] for (int i = 0; i < 5; i++)
+        bc.c[i] = i < nsp ? vcode(clampi(vx[i + 1], L.l0, L.l1 - 1), clampi(vy[i + 1], L.l2, L.l3 - 1)) : -1;
     int n = 0;
     for (int i = 0; i < nv; i++)
     {
@@ -203,7 +329,7 @@ uint64_t wave_xor64(uint64_t v, int m)
 // one wave per block, lane = half a row (8 samples): up to GS positions (bit mask m, the same in every lane of the
 // wave), loads first, then SAD sums over the wave and keys. rb: sample index of the lane's samples at vector 0.
 void eval_group<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, G1Args a, int rb, uint4 s,
-    int qx[GS], int qy[GS], uint m, int px, int py, inout uint64_t best, inout uint bsad)
+    int qx[GS], int qy[GS], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
 {
     uint4 r[GS];
     [ForceUnroll] for (int j = 0; j < GS; j++)
@@ -216,7 +342,7 @@ void eval_group<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uin
         if (((m >> j) & 1u) != 0)
         {
             const uint sad = uint(wave_sum(int(sad4(s, r[j]))));
-            const uint64_t k = mkkey(a, sad, qx[j], qy[j], px, py);
+            const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
             if (k < best)
             {
                 best = k;
@@ -260,6 +386,7 @@ void top_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<
     const Lim L = lim_of(a, x0, y0);
     const int rb = a.org + (y0 + (lane >> 1)) * a.pitch + x0 + (lane & 1) * 8;
     const uint4 s = load8<W16>(s4, s1, rb, a.ns);
+    const BCtx bc = top_ctx(a, by);
     uint64_t best = ~0ull;
     uint bsad = 0;
     const int D = 2 * RT + 1, np = D * D;
@@ -275,7 +402,7 @@ void top_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<
             if (q < np && L.ok(dxo, dyo))
                 m |= 1u << j;
         }
-        eval_group<W16>(r4, r1, a, rb, s, qx, qy, m, 0, 0, best, bsad);
+        eval_group<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
     }
     if (lane == 0)
     {
@@ -341,8 +468,9 @@ void plain_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffe
         const Lim L = lim_of(a, x0, y0);
         int gx, gy;
         global_of(a, pay, gx, gy);
-        int cx[8], cy[8], px, py;
-        const int n = make_cands(a, pay, L, gx, gy, bx, by, cx, cy, px, py);
+        int cx[8], cy[8];
+        BCtx bc;
+        const int n = make_cands(a, pay, L, gx, gy, bx, by, cx, cy, bc);
         const int rb = a.org + (y0 + (lane >> 1)) * a.pitch + x0 + (lane & 1) * 8;
         const uint4 s = load8<W16>(s4, s1, rb, a.ns);
         uint64_t best = ~0ull;
@@ -363,7 +491,7 @@ void plain_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffe
                     m |= 1u << j;
                 }
             }
-            eval_group<W16>(r4, r1, a, rb, s, qx, qy, m, px, py, best, bsad);
+            eval_group<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
         }
         const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
         for (int base = 0; base < 9; base += GS)
@@ -378,7 +506,7 @@ void plain_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffe
                 if (q < 9 && (dxo | dyo) != 0 && L.ok(qx[j], qy[j]))
                     m |= 1u << j;
             }
-            eval_group<W16>(r4, r1, a, rb, s, qx, qy, m, px, py, best, bsad);
+            eval_group<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
         }
         code = key_code(best);
         if (lane == 0)
@@ -444,8 +572,13 @@ groupshared int c_hlist[HS];
 groupshared int c_nocc;
 groupshared uint c_csad[UP * 81];  // SAD of every 8x8 cell (9 x 9) per union vector
 groupshared int c_uvec[UP];
-groupshared int c_bpx[64];
+groupshared int c_bpx[64];        // cost rules of the tile's blocks (BCtx)
 groupshared int c_bpy[64];
+groupshared int c_blam[64];
+groupshared int c_bgx[64];
+groupshared int c_bgy[64];
+groupshared int c_bn[64];
+groupshared int c_bsp[64 * 5];
 groupshared int c_fcode[64];
 
 void hinsert(int code)
@@ -578,10 +711,17 @@ void cells_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffe
         if (tid < 64 && bx < a.nbx && by < a.nby)
         {
             const Lim L = lim_of(a, bx * 8, by * 8);
-            int cx[8], cy[8], px, py;
-            const int n = make_cands(a, pay, L, gx, gy, bx, by, cx, cy, px, py);
-            c_bpx[tid] = px;
-            c_bpy[tid] = py;
+            int cx[8], cy[8];
+            BCtx bc;
+            const int n = make_cands(a, pay, L, gx, gy, bx, by, cx, cy, bc);
+            c_bpx[tid] = bc.px;
+            c_bpy[tid] = bc.py;
+            c_blam[tid] = bc.nlam;
+            c_bgx[tid] = bc.gx;
+            c_bgy[tid] = bc.gy;
+            c_bn[tid] = bc.n;
+            [ForceUnroll] for (int i = 0; i < 5; i++)
+                c_bsp[tid * 5 + i] = bc.c[i];
             for (int j = 0; j < n; j++)
                 hinsert(vcode(cx[j], cy[j]));
         }
@@ -632,7 +772,16 @@ void cells_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffe
     const bool cvalid = cbx < a.nbx && cby < a.nby;
     const int c0 = (b >> 3) * 9 + (b & 7), x0 = cbx * 8, y0 = cby * 8;
     const Lim L = lim_of(a, x0, y0);
-    const int px = cvalid ? c_bpx[b] : 0, py = cvalid ? c_bpy[b] : 0;
+    BCtx bc;
+    bc.px = cvalid ? c_bpx[b] : 0;
+    bc.py = cvalid ? c_bpy[b] : 0;
+    bc.nlam = cvalid ? c_blam[b] : 0;
+    bc.gx = cvalid ? c_bgx[b] : 0;
+    bc.gy = cvalid ? c_bgy[b] : 0;
+    bc.n = cvalid ? c_bn[b] : 0;
+    [ForceUnroll] for (int i = 0; i < 5; i++)
+        bc.c[i] = cvalid ? c_bsp[b * 5 + i] : -1;
+    const int px = bc.px, py = bc.py;
     uint64_t best = ~0ull;
     uint bs = 0;
     if (cvalid)
@@ -643,7 +792,7 @@ void cells_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffe
                 continue;
             const int o = q * 81 + c0;
             const uint sad = c_csad[o] + c_csad[o + 1] + c_csad[o + 9] + c_csad[o + 10];
-            const uint64_t k = mkkey(a, sad, vx, vy, px, py);
+            const uint64_t k = cost_key(a, bc, sad, vx, vy);
             if (k < best)
             {
                 best = k;
@@ -676,7 +825,7 @@ void cells_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffe
                 if (((dx | dy) != 0 || none) && L.ok(vx, vy))
                 {
                     const uint sad = acc[(dy + 1) * 3 + dx + 1];
-                    const uint64_t k = mkkey(a, sad, vx, vy, px, py);
+                    const uint64_t k = cost_key(a, bc, sad, vx, vy);
                     if (k < best)
                     {
                         best = k;

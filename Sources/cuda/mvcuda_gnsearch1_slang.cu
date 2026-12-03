@@ -41,14 +41,17 @@ namespace
     int nbx, nby;
     int area_w, area_h, hpad_s, vpad_s;
     int lambda;
-    int pzero;
+    int lsad;
+    int pnew, pzero, pglobal;
+    int gon;
+    int mdsh;
     int o_pay;
     int o_cpay, cnbx, cnby;
     int o_bins, o_gk;
     int o_cgk;
     int words;
   };
-  static_assert(sizeof(G1Args) == 24 * sizeof(int), "G1Args layout");
+  static_assert(sizeof(G1Args) == 29 * sizeof(int), "G1Args layout");
 
   // the Slang struct G1ClrArgs
   struct G1ClrArgs
@@ -166,14 +169,20 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           a.area_h = std::max(ps.d.h, nby[l] * step + ov);
           a.hpad_s = ps.d.hpad >> l;
           a.vpad_s = ps.d.vpad >> l;
-          // lambda as MAnalyse (pel 1; plevel scales by the level), in the units of the sample depth
+          // cost terms as MAnalyse: lambda / pel^2 (pel 1), plevel scales by the level; the lambda term is
+          // lambda * dist >> 8 (8 bits) or >> (16 - bits); lsad (given for the block area) scales by the sample depth
           int lam = gp->lambda;
           if (gp->plevel == 1)
             lam *= (1 << l);
           else if (gp->plevel == 2)
             lam *= (1 << (2 * l));
-          a.lambda = lam << (sp->bits_per_pixel - 8);
+          a.lambda = lam;
+          a.lsad = gp->lsad << (sp->bits_per_pixel - 8);
+          a.pnew = gp->pnew;
           a.pzero = gp->pzero;
+          a.pglobal = gp->pglobal;
+          a.gon = gp->use_global ? 1 : 0;
+          a.mdsh = sp->bits_per_pixel == 8 ? 8 : 16 - sp->bits_per_pixel;
           a.o_pay = pay_off[l];
           const bool top = l == nl - 1;
           a.o_cpay = top ? -1 : pay_off[l + 1];
