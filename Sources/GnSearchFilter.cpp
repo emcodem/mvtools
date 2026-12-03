@@ -21,7 +21,8 @@
 
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
   int pzero, int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, int satd, int satd_margin,
-  int engine, IScriptEnvironment *env)
+  int engine, int search, int searchparam, int pelsearch, int search_coarse, int badSAD, int badrange, bool meander,
+  IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _debug(debug)
 {
@@ -60,6 +61,20 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: engine must be 0 or 1", me);
   if (engine == 1 && (blksize != 16 || overlap != 8 || sp.nPel != 1 || satd != 0))
     env->ThrowError("%s: engine=1 supports only blksize=16, overlap=8, pel 1 (super clip) and satd=0 for now", me);
+  // search parameters as MAnalyse (engine 1; engine 0 checks and ignores them)
+  if (search < 0 || search > 7)
+    env->ThrowError("%s: search must be between 0 and 7", me);
+  if (search_coarse < 0 || search_coarse > 7)
+    env->ThrowError("%s: search_coarse must be between 0 and 7", me);
+  if (engine == 1 && search != 3 && search != 4)
+    env->ThrowError("%s: engine=1 supports search 3 and 4 for now", me);
+  if (engine == 1 && search_coarse != 3 && search_coarse != 4)
+    env->ThrowError("%s: engine=1 supports search_coarse 3 and 4 for now", me);
+  // MAnalyse: searchparam below 1 is 1 for these search types; pelsearch 0 or less is pel
+  const int search_param = std::max(searchparam, 1);
+  const int pel_search = pelsearch <= 0 ? sp.nPel : pelsearch;
+  if (search_param > 512 || pel_search > 512 || badrange < -512 || badrange > 512)
+    env->ThrowError("%s: searchparam, pelsearch and badrange must be within -512..512", me);
 
   std::memset(&_ad, 0, sizeof(_ad));
   _ad.nMagicKey = MVAnalysisData::MOTION_MAGIC_KEY;
@@ -135,6 +150,14 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   gp.satd_margin = satd_margin;
   gp.debug = debug;
   gp.engine = engine;
+  gp.search = search;
+  gp.pel_search = pel_search;
+  gp.search_coarse = search_coarse;
+  gp.search_param = search_param;
+  // as MAnalyse: badSAD is given for 8x8 blocks and 8 bits
+  gp.bad_sad = badSAD * (blksize * blksize) / 64 * (1 << (vi.BitsPerComponent() - 8));
+  gp.bad_range = badrange;
+  gp.meander = meander;
   _gp = gp;
 
   // the GPU search reproduces its configurations bit for bit; anything else is an error (there is no CPU search)
@@ -240,6 +263,13 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   gp.satd = _gp.satd;
   gp.satd_margin = _gp.satd_margin;
   gp.engine = _gp.engine;
+  gp.search = _gp.search;
+  gp.pel_search = _gp.pel_search;
+  gp.search_coarse = _gp.search_coarse;
+  gp.search_param = _gp.search_param;
+  gp.bad_sad = _gp.bad_sad;
+  gp.bad_range = _gp.bad_range;
+  gp.meander = _gp.meander ? 1 : 0;
 
   const int words = _payload_words;
   int rc = -1;
@@ -322,6 +352,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
 {
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
   // [radius]i[debug]b[threads]i[satd]i[satd_margin]i[engine]i (threads: ignored, kept so that old scripts load)
+  // [search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b
   // defaults as MAnalyse (truemotion=true)
   const int blksize = args[3].AsInt(8);
   const int pnew = args[7].AsInt(50);
@@ -344,5 +375,12 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[16].AsInt(0),                           // satd: 0 SAD, 1 search with SATD, 2 SAD search + SATD check
     args[17].AsInt(10),                          // satd_margin (satd=2): per cent of the SAD winner's SAD
     args[18].AsInt(0),                           // engine: 0 pass-based search, 1 hierarchical tile search
+    args[19].AsInt(4),                           // search (engine 1: 3 exhaustive, 4 hexagon)
+    args[20].AsInt(2),                           // searchparam: radius at the coarser levels
+    args[21].AsInt(0),                           // pelsearch: radius at level 0 (0: pel)
+    args[22].AsInt(3),                           // search_coarse
+    args[23].AsInt(10000),                       // badSAD (8x8 blocks, 8 bits)
+    args[24].AsInt(24),                          // badrange
+    args[25].AsBool(true),                       // meander
     env);
 }

@@ -194,6 +194,11 @@ typedef struct
   int satd_margin;                        // satd 2: per cent
   int engine;                             // 0: the pass-based search; 1: the hierarchical tile search (blocks 16,
                                           // overlap 8, pel 1, satd 0)
+  // engine 1, as MAnalyse: the search type and radius at level 0 (search, pelsearch) and at the coarser levels
+  // (search_coarse, searchparam; types 3 exhaustive and 4 hexagon), the bad-block rescue after level 0 (bad_sad
+  // scaled by the block area and the sample depth; bad_range > 0 UMH, < 0 expanding search, 0 off) and its scan order
+  int search, pel_search, search_coarse, search_param;
+  int bad_sad, bad_range, meander;
 } MvCudaGnParams;
 
 // The whole search of one frame on the GPU, with the vector payload exactly as MAnalyseP writes it (the MAnalyse layout:

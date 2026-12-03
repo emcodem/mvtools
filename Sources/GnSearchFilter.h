@@ -37,6 +37,11 @@ struct GnParams
   int satd_margin;      // satd 2: the SATD winner's SAD may exceed the SAD winner's by this many per cent
   bool debug;           // timing on stderr
   int engine;           // 0: the pass-based search; 1: the hierarchical tile search (blocks 16, overlap 8, pel 1, satd 0)
+  // engine 1, as MAnalyse: search type / radius at level 0 (search, pelsearch) and at the coarser levels (search_coarse,
+  // searchparam), bad-block rescue (badSAD scaled to the block area and the sample depth, badrange) and its scan order
+  int search, pel_search, search_coarse, search_param;
+  int bad_sad, bad_range;
+  bool meander;
 };
 
 class MVAnalyseP
@@ -45,6 +50,7 @@ class MVAnalyseP
 public:
   MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew, int pzero,
     int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, int satd, int satd_margin, int engine,
+    int search, int searchparam, int pelsearch, int search_coarse, int badSAD, int badrange, bool meander,
     IScriptEnvironment *env);
   ~MVAnalyseP();
 

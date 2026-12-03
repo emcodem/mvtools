@@ -6,8 +6,10 @@
 //
 // Dispatches of one search, all on the call's stream, no host wait inside:
 //   k_g1_clear (histograms and global keys), then per level, coarsest first: k_g1_top (coarsest), k_g1_plain (levels
-//   with fewer than CELLS_MIN blocks), k_g1_cells (the others and level 0); each level writes its payload level, the
-//   next level reads its parents there; then the payload goes to pinned host memory (k_pay_out_s).
+//   with fewer than CELLS_MIN blocks), k_g1_cells / k_g1_cells_b2 / k_g1_cells_g (the others and level 0: +-1 box,
+//   +-2 box, any other search); each level writes its payload level, the next level reads its parents there; after
+//   level 0 the bad-block rescue (k_g1_bsel, k_g1_bres; badrange != 0); then the payload goes to pinned host memory
+//   (k_pay_out_s).
 // On CUDA the sequence runs as the graph of a pooled context (mvcuda_gnsearch_pool.h); on Vulkan it is recorded per call.
 #define MVC_PIX8 1
 #include "mvcuda_internal.h"
@@ -50,8 +52,13 @@ namespace
     int o_bins, o_gk;
     int o_cgk;
     int words;
+    int st, rad;
+    int bsad;
+    int brange;
+    int meander;
+    int o_list;
   };
-  static_assert(sizeof(G1Args) == 29 * sizeof(int), "G1Args layout");
+  static_assert(sizeof(G1Args) == 35 * sizeof(int), "G1Args layout");
 
   // the Slang struct G1ClrArgs
   struct G1ClrArgs
@@ -61,6 +68,7 @@ namespace
 
   // as the Slang constants
   const int GW = 65, NBINS = GW * GW;
+  const int BGRID = 128; // groups of k_g1_bres
   // levels with at least this many blocks (and level 0) run as tiles of shared cells, the others one wave per block
   const int CELLS_MIN = 4000;
 }
@@ -73,7 +81,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   const int nl = gp->n_levels;
   if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || sp->chroma != 0 || sp->pel != 1 || sp->levels != nl || nl < 1
     || nl > MVCUDA_MAX_LEVELS || gp->blk_x != 16 || gp->blk_y != 16 || gp->overlap_x != 8 || gp->overlap_y != 8
-    || gp->n_blk_x < 1 || gp->n_blk_y < 1 || gp->satd != 0 || gp->plevel < 0 || gp->plevel > 2)
+    || gp->n_blk_x < 1 || gp->n_blk_y < 1 || gp->satd != 0 || gp->plevel < 0 || gp->plevel > 2
+    || (gp->search != 3 && gp->search != 4) || (gp->search_coarse != 3 && gp->search_coarse != 4)
+    || gp->pel_search < 1 || gp->search_param < 1 || gp->pel_search > 512 || gp->search_param > 512
+    || gp->bad_range < -512 || gp->bad_range > 512)
     return -4;
   const bool px16 = sp->bits_per_pixel > 8;
   const int esize = px16 ? 2 : 1;
@@ -107,7 +118,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       return -4;
   }
   // payload buffer: the payload, then the histograms (NBINS per level) and the global keys (one per level)
-  const int o_bins = (words + 63) & ~63, o_gk = o_bins + nl * NBINS, pay_ints = o_gk + nl;
+  // and the rescue list (count, block indices of level 0)
+  const int o_bins = (words + 63) & ~63, o_gk = o_bins + nl * NBINS, o_list = o_gk + nl;
+  const int pay_ints = o_list + 1 + gp->n_blk_x * gp->n_blk_y;
+  const bool rescue = gp->bad_range != 0;
   // the kernels read the super planes in place: no workspace (the pooled context still holds a minimal one)
   const size_t ws_bytes = 256, pay_bytes = (size_t)pay_ints * sizeof(int);
 
@@ -142,7 +156,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           // clear the histograms and global keys
           G1ClrArgs ca = {};
           ca.o_zero = o_bins;
-          ca.nzero = pay_ints - o_bins;
+          ca.nzero = o_list - o_bins;
           mvg::Args g;
           g.val("p", ca).rw("pay", d_pay);
           e = mvg::dispatch(MVG_KERNEL(k_g1_clear), dim3((ca.nzero + 255) / 256), dim3(256), st, g);
@@ -193,7 +207,17 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           a.o_gk = o_gk + l;
           a.o_cgk = (glob && !top) ? o_gk + l + 1 : -1;
           a.words = l == 0 ? words : 0;
+          // the search around the best candidate: MAnalyse's search / pelsearch at level 0, search_coarse /
+          // searchparam at the coarser levels
+          a.st = l == 0 ? gp->search : gp->search_coarse;
+          a.rad = l == 0 ? gp->pel_search : gp->search_param;
+          a.bsad = gp->bad_sad;
+          a.brange = gp->bad_range;
+          a.meander = gp->meander ? 1 : 0;
+          a.o_list = o_list;
           const int nblk = nbx[l] * nby[l];
+          // cells kernels: +-1 box (type 3 or 4 with radius 1), +-2 box (type 3), any other search
+          const bool box1 = a.rad == 1, box2 = a.st == 3 && a.rad == 2;
           mvg::Args k;
           k.val("a", a)
             .ro("s4", (const uint32_t *)ps.sub[0])
@@ -207,10 +231,36 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
             e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_plain_16) : MVG_KERNEL(k_g1_plain), dim3((nblk + 7) / 8), dim3(256),
               st, k);
           else
-            e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_cells_16) : MVG_KERNEL(k_g1_cells),
-              dim3((nbx[l] + 7) / 8, (nby[l] + 7) / 8), dim3(256), st, k);
+          {
+            const dim3 grid((nbx[l] + 7) / 8, (nby[l] + 7) / 8);
+            if (box1)
+              e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_cells_16) : MVG_KERNEL(k_g1_cells), grid, dim3(256), st, k);
+            else if (box2)
+              e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_cells_b2_16) : MVG_KERNEL(k_g1_cells_b2), grid, dim3(256), st, k);
+            else
+              e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_cells_g_16) : MVG_KERNEL(k_g1_cells_g), grid, dim3(256), st, k);
+          }
           if (e != cudaSuccess)
             return e;
+          if (l == 0 && rescue)
+          {
+            // the bad-block rescue: the list (one group), then the listed blocks (BGRID groups loop over it)
+            mvg::Args ks;
+            ks.val("a", a).rw("pay", d_pay);
+            e = mvg::dispatch(MVG_KERNEL(k_g1_bsel), dim3(1), dim3(1024), st, ks);
+            if (e != cudaSuccess)
+              return e;
+            mvg::Args kr;
+            kr.val("a", a)
+              .ro("s4", (const uint32_t *)ps.sub[0])
+              .ro("s1", (const uint32_t *)ps.sub[0])
+              .ro("r4", (const uint32_t *)pr.sub[0])
+              .ro("r1", (const uint32_t *)pr.sub[0])
+              .rw("pay", d_pay);
+            e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_bres_16) : MVG_KERNEL(k_g1_bres), dim3(BGRID), dim3(64), st, kr);
+            if (e != cudaSuccess)
+              return e;
+          }
         }
         mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage, d_pay, words);
         return cudaSuccess;
