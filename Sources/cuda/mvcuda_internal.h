@@ -193,7 +193,10 @@ namespace mvc
   // ordered after the work that made the input frames (an uploaded frame: its copy on the upload stream; else the
   // pipeline op that wrote it); then waits for st. issue must not wait for the submitter. Returns issue's code, or -2 when
   // the wait fails; st has finished in every case on return.
-  int leased_call(const DevFrame *const *frames, int count, const std::function<int(cudaStream_t)> &issue);
+  // issue_here: issue runs on the calling thread (after the submitter has ordered the stream after the frames) instead
+  // of on the pipeline submitter; for issue functions that touch no pipeline state (only their own buffers and stream)
+  int leased_call(const DevFrame *const *frames, int count, const std::function<int(cudaStream_t)> &issue,
+    bool issue_here = false);
   // Device scratch shared by all pipeline ops of one kind (id), zeroed once at creation and never freed; nullptr on
   // failure. Its users run one after the other on the pipeline stream and leave it zeroed for the next one, which saves
   // a memset per op (a memset between kernels costs an engine switch on the stream).

@@ -529,6 +529,10 @@ void put_vec(G1Args a, RWStructuredBuffer<int> pay, int b, int code, uint sad)
     pay[o] = cvx(code);
     pay[o + 1] = cvy(code);
     pay[o + 2] = int(sad);
+    // level 0 with the rescue on: a block that k_g1_bsel would test (bad_cand) sets the list count word (cleared by
+    // k_g1_clear), so k_g1_bsel can skip its scan when no block is a candidate
+    if (a.words > 0 && a.brange != 0 && b > 1 && (a.bsad < 0 || int(sad) > a.bsad))
+        InterlockedOr(pay[a.o_list], 1);
 }
 
 // ---- clearing ------------------------------------------------------------------------------------------------------
@@ -730,6 +734,157 @@ void k_g1_plain_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay)
 {
     plain_body<true, false>(gid, gtid, a, s4, s1, REF_ONE, pay);
+}
+
+// ---- small coarse levels: one group per block, the positions of each step spread over the 8 waves ---------------------
+// The same positions, steps and cost keys as k_g1_plain (search_wave), so the same vectors; the positions of a step run
+// one per wave at the same time instead of one after another in one wave (the level's latency is the chain of steps,
+// not the work). For levels with few blocks (the host picks it below a block count).
+
+// one position of a wave (on: the same in every lane of the wave)
+void eval1<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, G1Args a, int rb, uint4 s, int qx,
+    int qy, bool on, BCtx bc, inout uint64_t best, inout uint bsad)
+{
+    if (!on)
+        return;
+    const uint4 r = load8<W16>(r4, r1, rb + qy * a.pitch + qx, a.ns);
+    const uint sad = uint(wave_sum(int(sad4(s, r))));
+    const uint64_t k = cost_key(a, bc, sad, qx, qy);
+    if (k < best)
+    {
+        best = k;
+        bsad = sad;
+    }
+}
+
+// the best of the group's waves, in every wave (t_key / t_sad of the coarsest level's kernel)
+void grp_min(int warp, int lane, inout uint64_t best, inout uint bsad)
+{
+    if (lane == 0)
+    {
+        t_key[warp] = best;
+        t_sad[warp] = bsad;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    [ForceUnroll] for (int i = 0; i < 8; i++)
+        if (t_key[i] < best)
+        {
+            best = t_key[i];
+            bsad = t_sad[i];
+        }
+    GroupMemoryBarrierWithGroupSync(); // every wave has read t_key before the next step writes it
+}
+
+[ForceInline] // the pair kernels call it twice: inlined, no call stack
+void pgrp_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
+    StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, RWStructuredBuffer<int> pay)
+{
+    const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31, b = int(gid.x), nblk = a.nbx * a.nby;
+    const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * 8, y0 = by * 8;
+    const Lim L = lim_of(a, x0, y0);
+    int gx, gy;
+    global_of(a, pay, gx, gy);
+    int cx[8], cy[8];
+    BCtx bc;
+    const int n = make_cands(a, pay, L, gx, gy, bx, by, cx, cy, bc);
+    const int rb = a.org + (y0 + (lane >> 1)) * a.pitch + x0 + (lane & 1) * 8;
+    const uint4 s = load8<W16>(s4, s1, rb, a.ns);
+    uint64_t best = ~0ull;
+    uint bsad = 0;
+    {
+        // the candidates (at most 8): wave w the w-th (selects, no dynamic index into the arrays)
+        int qx = 0, qy = 0;
+        [ForceUnroll] for (int j = 0; j < 8; j++)
+            if (j == warp)
+            {
+                qx = cx[j];
+                qy = cy[j];
+            }
+        eval1<W16>(r4, r1, a, rb, s, qx, qy, warp < n, bc, best, bsad);
+        grp_min(warp, lane, best, bsad);
+    }
+    if (a.st == 4 && a.rad > 1)
+    {
+        // the hexagon walk as search_wave: the 6 points, the moves (3 new points each), then the square refine
+        int cx0 = cvx(key_code(best)), cy0 = cvy(key_code(best));
+        const uint64_t k0 = best;
+        {
+            const int qx = cx0 + hex_dx(warp), qy = cy0 + hex_dy(warp);
+            eval1<W16>(r4, r1, a, rb, s, qx, qy, warp < 6 && L.ok(qx, qy), bc, best, bsad);
+            grp_min(warp, lane, best, bsad);
+        }
+        if (best != k0) // the same in every thread
+        {
+            int dir = hex_dir(cvx(key_code(best)) - cx0, cvy(key_code(best)) - cy0);
+            for (int i = 1; i < a.rad / 2; i++)
+            {
+                cx0 = cvx(key_code(best));
+                cy0 = cvy(key_code(best));
+                const uint64_t k1 = best;
+                const int d = (dir + 5 + warp) % 6;
+                const int qx = cx0 + hex_dx(d), qy = cy0 + hex_dy(d);
+                eval1<W16>(r4, r1, a, rb, s, qx, qy, warp < 3 && L.ok(qx, qy), bc, best, bsad);
+                grp_min(warp, lane, best, bsad);
+                if (best == k1)
+                    break;
+                dir = hex_dir(cvx(key_code(best)) - cx0, cvy(key_code(best)) - cy0);
+            }
+        }
+        {
+            const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
+            const int q = warp + (warp >= 4 ? 1 : 0); // 0..8 without the centre 4
+            const int qx = wx + q - (q / 3) * 3 - 1, qy = wy + q / 3 - 1;
+            eval1<W16>(r4, r1, a, rb, s, qx, qy, L.ok(qx, qy), bc, best, bsad);
+            grp_min(warp, lane, best, bsad);
+        }
+    }
+    else
+    {
+        // exhaustive +-rad around the best candidate (a fixed centre): the np - 1 positions without the centre
+        const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
+        const int D = 2 * a.rad + 1, np = D * D, nc = np >> 1;
+        for (int base = 0; base < np - 1; base += 8) // the same trip count in every thread
+        {
+            const int q0 = base + warp, q = q0 + (q0 >= nc ? 1 : 0);
+            const int qx = wx + q - (q / D) * D - a.rad, qy = wy + q / D - a.rad;
+            eval1<W16>(r4, r1, a, rb, s, qx, qy, q0 < np - 1 && L.ok(qx, qy), bc, best, bsad);
+        }
+        grp_min(warp, lane, best, bsad);
+    }
+    if (tid == 0)
+    {
+        const int c = key_code(best);
+        put_vec(a, pay, b, c, bsad);
+        if (b == 0)
+        {
+            pay[a.o_pay] = nblk * 3 + 1;
+            if (a.words > 0)
+            {
+                pay[0] = a.words;
+                pay[1] = 1;
+            }
+        }
+        if (a.o_bins >= 0)
+            hist_add(a, pay, c, 1);
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body<false>(gid, gtid, a, s4, s1, r4, r1, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body<true>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
 
 // level 0 of a pel 2 super: one wave per block as k_g1_plain, vectors in half samples, the reference read from its four
@@ -1409,6 +1564,9 @@ bool bad_cand(G1Args a, RWStructuredBuffer<int> pay, int b)
 void bsel_body(uint3 gtid, G1Args a, RWStructuredBuffer<int> pay)
 {
     const int tid = int(gtid.x), nblk = a.nbx * a.nby;
+    // no candidate at all (the flag put_vec sets at level 0): an empty list without the scan
+    if (ld_cg(pay, a.o_list) == 0)
+        return; // the same in every thread; the count word is already 0
     if (tid == 0)
         l_cnt = 0;
     for (int span = 0; span < nblk; span += 32768) // the same trip count in every thread
@@ -2063,5 +2221,35 @@ void k_g1_bres_p2_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
         bres_body<true, true>(gid, gtid, a, s4, s1, REF_ARGS, pay);
     else
         bres_body<true, true>(gid, gtid, a, r4, r1, REF_ARGS_A, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    pgrp_body<false>(gid, gtid, a, xs4, xs1, xr4, xr1, xp);
+#else
+    if (gid.z == 0)
+        pgrp_body<false>(gid, gtid, a, s4, s1, r4, r1, pay);
+    else
+        pgrp_body<false>(gid, gtid, a, r4, r1, s4, s1, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    pgrp_body<true>(gid, gtid, a, xs4, xs1, xr4, xr1, xp);
+#else
+    if (gid.z == 0)
+        pgrp_body<true>(gid, gtid, a, s4, s1, r4, r1, pay);
+    else
+        pgrp_body<true>(gid, gtid, a, r4, r1, s4, s1, pay2);
 #endif
 }

@@ -77,6 +77,16 @@ namespace
   const int BGRID = 128; // groups of k_g1_bres
   // levels with at least this many blocks (and level 0) run as tiles of shared cells, the others one wave per block
   const int CELLS_MIN = 4000;
+  // coarse levels with at most this many blocks run one group per block (k_g1_pgrp: short latency); environment
+  // MVG_GNS_PGRP: another limit (0: off)
+  int pgrp_max()
+  {
+    static const int r = [] {
+      const char *e = std::getenv("MVG_GNS_PGRP");
+      return e ? std::atoi(e) : 512;
+    }();
+    return r;
+  }
 }
 
 namespace
@@ -94,6 +104,25 @@ namespace
 #endif
     }();
     return r;
+  }
+}
+
+namespace
+{
+  // CUDA: the search issues its dispatches (graph launch) from the calling thread, not from the pipeline submitter, so
+  // the searches of several threads launch in parallel (they use only their own context's buffers and leased stream).
+  // Environment MVG_GNS_HERE=0: on the submitter (the earlier behaviour). Vulkan: always on the submitter.
+  bool issue_here()
+  {
+#ifdef MVG_VULKAN
+    return false;
+#else
+    static const bool r = [] {
+      const char *e = std::getenv("MVG_GNS_HERE");
+      return !(e && e[0] == '0');
+    }();
+    return r;
+#endif
   }
 }
 
@@ -195,7 +224,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           // clear the histograms and global keys
           G1ClrArgs ca = {};
           ca.o_zero = o_bins;
-          ca.nzero = o_list - o_bins;
+          ca.nzero = o_list + 1 - o_bins; // and the rescue list count (k_g1_bsel's candidate flag)
           mvg::Args g;
           g.val("p", ca).rw("pay", p1);
           if (x2)
@@ -298,6 +327,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
             e = mvg::dispatch(G1K(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
           else if (top)
             e = mvg::dispatch(G1K(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
+          else if (l > 0 && nblk <= pgrp_max())
+            e = mvg::dispatch(G1K(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
           else if (l > 0 && nblk < CELLS_MIN)
             e = mvg::dispatch(G1K(k_g1_plain), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
           else
@@ -373,7 +404,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         return -2;
       }
       return 0;
-    });
+    }, issue_here());
   if (!rc)
   {
     std::memcpy(payload, h_stage, (size_t)words * sizeof(int));
