@@ -332,3 +332,42 @@ How this meets the plan (assessment, not measured):
   new vector, which with shared cells is cheap. The prototype measures both.
 - Only if more speed is needed: option "overlap from interpolation" (D and E) in the CPU prototype, compared with the real
   overlap search for quality and work count.
+
+## 13. DTL's input (2026-12-03): search data sources
+
+DTL separates two things the candidate list of 4.1 mixed: vector candidates (zero, global, coarse, neighbours,
+temporal) and search data sources, which give other picture data for the source block of a check.
+
+Possible data sources:
+
+| # | source | used for |
+|---|---|---|
+| S1 | the single super clip (MVTools 2.7.45) | src and ref blocks of every check |
+| S2 | an extra src clip | replaces the src block in every check and refinement |
+| S3 | extra src clips for dedicated predictors | e.g. a zero-vector clip, a global-vector clip |
+| S4 | extra src clips for any other predictors | carries, per block, the vectors per frame delta it was averaged along |
+
+For S4 DTL proposes a compact form: not whole frames but a list of entries "block index, valid flag, block picture,
+vector list". The zero clip then needs only the picture (all vectors zero) and can leave out blocks that move, which
+also tells the search which blocks need no zero check. The global clip needs only the picture, because its vectors
+equal the current call's global vector.
+
+Use in the search: when the current predictor (for the current delta) matches a vector / delta pair of a data source,
+check and refine it also with that source's src block, and keep the best by cost. The physical idea: temporally
+filtered src blocks carry less noise, so the vectors suffer less from noise.
+
+Rules for building such clips (they belong to the predictor-clip builder, not to the search):
+
+- Leave the current ref frame out of the average. Not strict: a noisy ref only adds some correlation.
+- Protect against blocks that another object covers in one or more frames of the average. A plain blend (e.g.
+  TemporalSoften without thresholds) pulls the other object into the averaged src block; that block then matches a
+  ref with the same object, wins on cost with a too-low SAD, and the MC filters cannot reject it with thSAD. So the
+  average must drop "too different" blocks, e.g. MDegrain-style per-block thSAD (or per-sample thresholds as in
+  TemporalSoften / vsTTempSmooth), with thSAD set near the real noise level: too low drops noisy blocks, too high
+  passes moving objects.
+
+How this meets the plan (assessment): data sources add checks, so they cost speed, not save it; QTGMC's defaults use
+none. The 50 us design keeps room for them: a check reads its src block through a data-source index, so S2-S4 are
+one extra cell SAD per matching candidate. They come after the speed target is met, starting with S3 (zero clip, which
+the exact search already supports as a built-in predictor clip). Data sources follow the rule of section 6: candidates
+must win on cost, never forced.
