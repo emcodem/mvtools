@@ -21,7 +21,7 @@
 
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
   int pzero, int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, int satd, int satd_margin,
-  IScriptEnvironment *env)
+  int engine, IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _debug(debug)
 {
@@ -56,6 +56,10 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: satd needs a block size that is a multiple of 4", me);
   if (overlap < 0 || overlap > blksize / 2 || (overlap & 1))
     env->ThrowError("%s: overlap must be even and at most half the block size", me);
+  if (engine != 0 && engine != 1)
+    env->ThrowError("%s: engine must be 0 or 1", me);
+  if (engine == 1 && (blksize != 16 || overlap != 8 || sp.nPel != 1 || satd != 0))
+    env->ThrowError("%s: engine=1 supports only blksize=16, overlap=8, pel 1 (super clip) and satd=0 for now", me);
 
   std::memset(&_ad, 0, sizeof(_ad));
   _ad.nMagicKey = MVAnalysisData::MOTION_MAGIC_KEY;
@@ -130,6 +134,7 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   gp.satd = satd;
   gp.satd_margin = satd_margin;
   gp.debug = debug;
+  gp.engine = engine;
   _gp = gp;
 
   // the GPU search reproduces its configurations bit for bit; anything else is an error (there is no CPU search)
@@ -234,6 +239,7 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   gp.radius = _gp.radius;
   gp.satd = _gp.satd;
   gp.satd_margin = _gp.satd_margin;
+  gp.engine = _gp.engine;
 
   const int words = _payload_words;
   int rc = -1;
@@ -315,7 +321,7 @@ PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
 AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnvironment *env)
 {
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
-  // [radius]i[debug]b[threads]i[satd]i[satd_margin]i (threads: ignored, kept so that old scripts load)
+  // [radius]i[debug]b[threads]i[satd]i[satd_margin]i[engine]i (threads: ignored, kept so that old scripts load)
   // defaults as MAnalyse (truemotion=true)
   const int blksize = args[3].AsInt(8);
   const int pnew = args[7].AsInt(50);
@@ -337,5 +343,6 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[14].AsBool(false),                      // debug: timing on stderr
     args[16].AsInt(0),                           // satd: 0 SAD, 1 search with SATD, 2 SAD search + SATD check
     args[17].AsInt(10),                          // satd_margin (satd=2): per cent of the SAD winner's SAD
+    args[18].AsInt(0),                           // engine: 0 pass-based search, 1 hierarchical tile search
     env);
 }

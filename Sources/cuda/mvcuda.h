@@ -192,6 +192,8 @@ typedef struct
   int radius;                             // refine radius of the regularisation, 0..8
   int satd;                               // 0 SAD; 1 search costs with SATD; 2 SAD search, SATD check at level 0
   int satd_margin;                        // satd 2: per cent
+  int engine;                             // 0: the pass-based search; 1: the hierarchical tile search (blocks 16,
+                                          // overlap 8, pel 1, satd 0)
 } MvCudaGnParams;
 
 // The whole search of one frame on the GPU, with the vector payload exactly as MAnalyseP writes it (the MAnalyse layout:
