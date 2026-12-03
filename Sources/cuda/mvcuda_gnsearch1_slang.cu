@@ -12,8 +12,9 @@
 //   level 0 the bad-block rescue (k_g1_bsel, k_g1_bres; badrange != 0); then the payload goes to pinned host memory
 //   (k_pay_out_s).
 // On CUDA the sequence runs as the graph of a pooled context (mvcuda_gnsearch_pool.h); on Vulkan it is recorded per call.
-// Pair form (payload2 given): the same dispatches with grid z 2 and the _x2 kernels, group z 0 searching fs against fr,
-// z 1 fr against fs, each into its own payload buffer (the payloads equal those of two single searches).
+// Pair form (payload2 given): both searches in one launch, each into its own payload buffer (the payloads equal those of
+// two single searches): the same dispatches with grid z 2 and the _x2 kernels (group z 0 searching fs against fr, z 1 fr
+// against fs), or (CUDA default) the two dispatch sequences one after the other in one graph.
 #define MVC_PIX8 1
 #include "mvcuda_internal.h"
 
@@ -32,6 +33,7 @@ namespace mvc16
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -77,12 +79,30 @@ namespace
   const int CELLS_MIN = 4000;
 }
 
+namespace
+{
+  // a pair runs as the pair kernels (both searches in each dispatch, grid z 2), or as two single searches one after the
+  // other in the same launch. Vulkan: pair kernels; CUDA: environment MVG_GNS_PAIRK (1 pair kernels, 0 two searches)
+  bool pair_kernels()
+  {
+    static const bool r = [] {
+      const char *e = std::getenv("MVG_GNS_PAIRK");
+#ifdef MVG_VULKAN
+      return !(e && e[0] == '0');
+#else
+      return e && e[0] == '1';
+#endif
+    }();
+    return r;
+  }
+}
+
 int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, const std::shared_ptr<mvc::DevFrame> &fs,
   const std::shared_ptr<mvc::DevFrame> &fr, int *payload, int payload_words, int *payload2)
 {
   if (!sp || !gp || !fs || !fr || !payload)
     return -4;
-  // pair batch: the second search (fr against fs, into payload2) runs in the same dispatches (group z 1)
+  // pair batch: the second search (fr against fs, into payload2) runs in the same launch (see pair_kernels)
   const bool pair = payload2 != nullptr;
   const int nl = gp->n_levels;
   if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || sp->chroma != 0 || (sp->pel != 1 && sp->pel != 2) || (sp->pel == 2 && nl < 2)
@@ -152,10 +172,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 #endif
   int *const d_pay2 = d_pay && pair ? d_pay + pay_stride : nullptr;
   int *const h_stage2 = h_stage && pair ? h_stage + pay_stride : nullptr;
-  const unsigned gz = pair ? 2u : 1u;
   // the kernel of a dispatch: single or pair form, 8-bit or 16-bit samples
-#define G1K(k) (pair ? (px16 ? MVG_KERNEL(k##_x2_16) : MVG_KERNEL(k##_x2)) : (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k)))
-#define G1K8(k) (pair ? MVG_KERNEL(k##_x2) : MVG_KERNEL(k))
+#define G1K(k) (x2 ? (px16 ? MVG_KERNEL(k##_x2_16) : MVG_KERNEL(k##_x2)) : (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k)))
+#define G1K8(k) (x2 ? MVG_KERNEL(k##_x2) : MVG_KERNEL(k))
   std::shared_ptr<mvc::DevSuper> s_src, s_ref;
   int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
@@ -167,17 +186,20 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         r = mvc::frame_super(build, fr, *sp, st, s_ref);
       if (r)
         return r;
-      auto issue = [&]() -> cudaError_t {
+      // the dispatches of one search (sa against sb into p1), or with x2 of both (the pair kernels, grid z 2: sa
+      // against sb into p1, sb against sa into p2)
+      auto issue_seq = [&](bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2) -> cudaError_t {
         cudaError_t e = cudaSuccess;
+        const unsigned gz = x2 ? 2u : 1u;
         {
           // clear the histograms and global keys
           G1ClrArgs ca = {};
           ca.o_zero = o_bins;
           ca.nzero = o_list - o_bins;
           mvg::Args g;
-          g.val("p", ca).rw("pay", d_pay);
-          if (pair)
-            g.rw("pay2", d_pay2);
+          g.val("p", ca).rw("pay", p1);
+          if (x2)
+            g.rw("pay2", p2);
           e = mvg::dispatch(G1K8(k_g1_clear), dim3((ca.nzero + 255) / 256, 1, gz), dim3(256), st, g);
           if (e != cudaSuccess)
             return e;
@@ -185,7 +207,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         for (int l = nl - 1; l >= 0; l--)
         {
           // level l of both supers, read in place (the same geometry in both)
-          const mvc::DevPlane &ps = s_src->pl[l * 3], &pr = s_ref->pl[l * 3];
+          const mvc::DevPlane &ps = sa->pl[l * 3], &pr = sb->pl[l * 3];
           G1Args a = {};
           a.w = ps.d.w;
           a.h = ps.d.h;
@@ -255,7 +277,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
               .ro("r4d", (const uint32_t *)pr.sub[3])
               .ro("r1d", (const uint32_t *)pr.sub[3]);
             // pair: the sub-sample planes of the first frame (the second search's reference)
-            if (pair)
+            if (x2)
               x.ro("q4h", (const uint32_t *)ps.sub[1])
                 .ro("q1h", (const uint32_t *)ps.sub[1])
                 .ro("q4v", (const uint32_t *)ps.sub[2])
@@ -264,14 +286,14 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
                 .ro("q1d", (const uint32_t *)ps.sub[3]);
           };
           // the payload buffer(s)
-          const auto bind_pay = [&](mvg::Args &x) {
-            x.rw("pay", d_pay);
-            if (pair)
-              x.rw("pay2", d_pay2);
+          const auto binp1 = [&](mvg::Args &x) {
+            x.rw("pay", p1);
+            if (x2)
+              x.rw("pay2", p2);
           };
           if (pel == 2)
             bind_subs(k);
-          bind_pay(k);
+          binp1(k);
           if (pel == 2)
             e = mvg::dispatch(G1K(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
           else if (top)
@@ -295,7 +317,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
             // the bad-block rescue: the list (one group), then the listed blocks (BGRID groups loop over it)
             mvg::Args ks;
             ks.val("a", a);
-            bind_pay(ks);
+            binp1(ks);
             e = mvg::dispatch(G1K8(k_g1_bsel), dim3(1, 1, gz), dim3(1024), st, ks);
             if (e != cudaSuccess)
               return e;
@@ -307,7 +329,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
               .ro("r1", (const uint32_t *)pr.sub[0]);
             if (pel == 2)
               bind_subs(kr);
-            bind_pay(kr);
+            binp1(kr);
             if (pel == 2)
               e = mvg::dispatch(G1K(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, kr);
             else
@@ -316,6 +338,23 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
               return e;
           }
         }
+        return cudaSuccess;
+      };
+      auto issue = [&]() -> cudaError_t {
+        cudaError_t e;
+        if (!pair)
+          e = issue_seq(false, s_src.get(), s_ref.get(), d_pay, nullptr);
+        else if (pair_kernels())
+          e = issue_seq(true, s_src.get(), s_ref.get(), d_pay, d_pay2);
+        else
+        {
+          // the two searches one after the other in the same launch (CUDA: one graph)
+          e = issue_seq(false, s_src.get(), s_ref.get(), d_pay, nullptr);
+          if (e == cudaSuccess)
+            e = issue_seq(false, s_ref.get(), s_src.get(), d_pay2, nullptr);
+        }
+        if (e != cudaSuccess)
+          return e;
         mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage, d_pay, words);
         if (pair)
           mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage2, d_pay2, words);
