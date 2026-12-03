@@ -5,8 +5,9 @@
 // (the _16 kernels).
 //
 // Dispatches of one search, all on the call's stream, no host wait inside:
-//   k_g1_clear (histograms and global keys), then per level, coarsest first: k_g1_top (coarsest), k_g1_plain (levels
-//   with fewer than CELLS_MIN blocks), k_g1_cells / k_g1_cells_b2 / k_g1_cells_g (the others and level 0: +-1 box,
+//   k_g1_clear (histograms and global keys), then per level, coarsest first: k_g1_top (coarsest), k_g1_pgrp (levels
+//   with at most pgrp_max() blocks), k_g1_plain (fewer than cells_min() blocks; the tiles' candidate union would change
+//   their vectors), k_g1_cells / k_g1_cells_b2 / k_g1_cells_g (the others and level 0: +-1 box,
 //   +-2 box, any other search; level 0 of a pel 2 super: k_g1_plain_p2, vectors in half samples, the reference's four
 //   sub-sample planes); each level writes its payload level, the next level reads its parents there; after
 //   level 0 the bad-block rescue (k_g1_bsel, k_g1_bres; badrange != 0); then the payload goes to pinned host memory
@@ -27,10 +28,20 @@ namespace mvc16
 #include "mvcuda_search_slang.h"
 
 #include "mvg.h"
+#include "mvc_slang_prelude_search.h"
+#ifndef MVG_VULKAN
+// development: phase timers of the tile kernels (G1_PH in gnsearch1.slang), printed with environment MVG_GNS_PH=1
+__device__ unsigned long long g_g1ph[32];
+__device__ __forceinline__ void mvc_g1_ph_add(int i, unsigned long long dt)
+{
+  atomicAdd(&g_g1ph[i], dt);
+}
+#endif
 #include "gnsearch1_slang.cu"
 #include "mvcuda_gnsearch_pool.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -75,8 +86,16 @@ namespace
   // as the Slang constants
   const int GW = 65, NBINS = GW * GW;
   const int BGRID = 128; // groups of k_g1_bres
-  // levels with at least this many blocks (and level 0) run as tiles of shared cells, the others one wave per block
-  const int CELLS_MIN = 4000;
+  // levels with at least this many blocks (and level 0) run as tiles of shared cells, the others one wave per block;
+  // environment MVG_GNS_CELLS: another limit (development: other vectors; HD 1000 = level 2 as tiles, faster)
+  int cells_min()
+  {
+    static const int r = [] {
+      const char *e = std::getenv("MVG_GNS_CELLS");
+      return e ? std::atoi(e) : 4000;
+    }();
+    return r;
+  }
   // coarse levels with at most this many blocks run one group per block (k_g1_pgrp: short latency); environment
   // MVG_GNS_PGRP: another limit (0: off)
   int pgrp_max()
@@ -329,7 +348,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
             e = mvg::dispatch(G1K(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
           else if (l > 0 && nblk <= pgrp_max())
             e = mvg::dispatch(G1K(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
-          else if (l > 0 && nblk < CELLS_MIN)
+          else if (l > 0 && nblk < cells_min())
             e = mvg::dispatch(G1K(k_g1_plain), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
           else
           {
@@ -405,6 +424,24 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       }
       return 0;
     }, issue_here());
+#ifndef MVG_VULKAN
+  if (!rc && std::getenv("MVG_GNS_PH"))
+  {
+    static std::atomic<int> ncall{0};
+    const int n = ++ncall;
+    if (n % 1000 == 0)
+    {
+      unsigned long long h[32];
+      if (cudaMemcpyFromSymbol(h, g_g1ph, sizeof h) == cudaSuccess)
+      {
+        std::fprintf(stderr, "g1ph %d", n);
+        for (int i = 0; i < 32; i++)
+          std::fprintf(stderr, " %llu", h[i]);
+        std::fprintf(stderr, "\n");
+      }
+    }
+  }
+#endif
   if (!rc)
   {
     std::memcpy(payload, h_stage, (size_t)words * sizeof(int));

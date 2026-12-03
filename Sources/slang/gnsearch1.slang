@@ -45,6 +45,38 @@ static const int UP = 16;    // union vectors measured per tile
 static const int HS = 512;   // hash slots per tile (64 blocks x 8 candidates fit)
 static const int GS = 4;     // positions in flight per wave
 
+// development: phase timers of the tile kernels (CUDA only; the host prints them with environment MVG_GNS_PH=1)
+static const bool G1_PH = false;
+uint64_t g1_clock()
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "clock64()";
+    default:
+        return 0;
+    }
+}
+void g1_ph_add(int i, uint64_t dt)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "mvc_g1_ph_add($0, $1)";
+    default:
+        return;
+    }
+}
+void g1_ph(int i, int tid, inout uint64_t t)
+{
+    if (G1_PH && tid == 0)
+    {
+        const uint64_t n = g1_clock();
+        g1_ph_add(i, n - t);
+        t = n;
+    }
+}
+
 // the plain values of a level dispatch, field by field as the host struct G1Args (mvcuda_gnsearch1_slang.cu)
 struct G1Args
 {
@@ -226,7 +258,13 @@ void hist_add(G1Args a, RWStructuredBuffer<int> pay, int c, int n)
 // the predictor of block (bx, by) interpolated from the vectors and SADs of the level above as MAnalyse's
 // InterpolatePrediction (blocks 16, overlap 8, pel 1: weights 2 / 0 for odd, 1 / 1 for even block indices, including
 // its handling of the picture edges), not yet clamped; pel 2: in half samples (the shift is 2 instead of 3)
-void interp_pred(G1Args a, RWStructuredBuffer<int> pay, int bx, int by, out int px, out int py, out int ps)
+struct IpBlk
+{
+    int b1, b2, b3, b4;     // blocks of the level above
+    int a11, a21, a12, a22; // their weights
+}
+
+IpBlk interp_blocks(G1Args a, int bx, int by)
 {
     const int i = min(bx, 2 * a.cnbx - 1), j = min(by, 2 * a.cnby - 1);
     const int offx = (i & 1) != 0 ? 1 : -1, offy = (j & 1) != 0 ? 1 : -1;
@@ -253,17 +291,40 @@ void interp_pred(G1Args a, RWStructuredBuffer<int> pay, int bx, int by, out int 
         b4 = b3 + offx;
     }
     const int ax1 = offx > 0 ? 32 : 16, ax2 = 32 - ax1, ay1 = offy > 0 ? 32 : 16, ay2 = 32 - ay1;
-    const int a11 = ax1 * ay1, a21 = ax2 * ay1, a12 = ax1 * ay2, a22 = ax2 * ay2;
-    const int o = a.o_cpay + 1;
-    const int x = (a11 * pay[o + 3 * b1] + a21 * pay[o + 3 * b2] + a12 * pay[o + 3 * b3] + a22 * pay[o + 3 * b4]) / 64;
-    const int y = (a11 * pay[o + 3 * b1 + 1] + a21 * pay[o + 3 * b2 + 1] + a12 * pay[o + 3 * b3 + 1]
-        + a22 * pay[o + 3 * b4 + 1]) / 64;
-    const int64_t s = (int64_t(a11) * int64_t(uint(pay[o + 3 * b1 + 2])) + int64_t(a21) * int64_t(uint(pay[o + 3 * b2 + 2]))
-        + int64_t(a12) * int64_t(uint(pay[o + 3 * b3 + 2])) + int64_t(a22) * int64_t(uint(pay[o + 3 * b4 + 2]))) / 64;
+    IpBlk r;
+    r.b1 = b1;
+    r.b2 = b2;
+    r.b3 = b3;
+    r.b4 = b4;
+    r.a11 = ax1 * ay1;
+    r.a21 = ax2 * ay1;
+    r.a12 = ax1 * ay2;
+    r.a22 = ax2 * ay2;
+    return r;
+}
+
+// the predictor from the four blocks' vectors and SADs (interp_pred)
+void interp_of(G1Args a, IpBlk w, int x1, int y1, uint s1, int x2, int y2, uint s2, int x3, int y3, uint s3, int x4, int y4,
+    uint s4, out int px, out int py, out int ps)
+{
+    const int x = (w.a11 * x1 + w.a21 * x2 + w.a12 * x3 + w.a22 * x4) / 64;
+    const int y = (w.a11 * y1 + w.a21 * y2 + w.a12 * y3 + w.a22 * y4) / 64;
+    const int64_t s = (int64_t(w.a11) * int64_t(s1) + int64_t(w.a21) * int64_t(s2) + int64_t(w.a12) * int64_t(s3)
+        + int64_t(w.a22) * int64_t(s4)) / 64;
     const int nf = a.pel == 2 ? 2 : 3;
     px = x >> nf;
     py = y >> nf;
     ps = int(s >> 4);
+}
+
+void interp_pred(G1Args a, RWStructuredBuffer<int> pay, int bx, int by, out int px, out int py, out int ps)
+{
+    const IpBlk w = interp_blocks(a, bx, by);
+    const int b1 = w.b1, b2 = w.b2, b3 = w.b3, b4 = w.b4;
+    const int o = a.o_cpay + 1;
+    interp_of(a, w, pay[o + 3 * b1], pay[o + 3 * b1 + 1], uint(pay[o + 3 * b1 + 2]), pay[o + 3 * b2], pay[o + 3 * b2 + 1],
+        uint(pay[o + 3 * b2 + 2]), pay[o + 3 * b3], pay[o + 3 * b3 + 1], uint(pay[o + 3 * b3 + 2]), pay[o + 3 * b4],
+        pay[o + 3 * b4 + 1], uint(pay[o + 3 * b4 + 2]), px, py, ps);
 }
 
 // the candidates of block (bx, by) (at most 8, clamped to the limits, without duplicates: the predictor, 2 x the
@@ -312,10 +373,55 @@ int make_cands(G1Args a, RWStructuredBuffer<int> pay, Lim L, int gx, int gy, int
     return n;
 }
 
+// acc + the SAD of two 16-bit lanes
 uint sada(uint acc, uint s, uint r)
 {
-    const int x = int(s & 0xffffu) - int(r & 0xffffu), y = int(s >> 16) - int(r >> 16);
-    return acc + uint(abs(x) + abs(y));
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "mvc_sad_u16x2($0, $1, $2)";
+    default:
+        const int x = int(s & 0xffffu) - int(r & 0xffffu), y = int(s >> 16) - int(r >> 16);
+        return acc + uint(abs(x) + abs(y));
+    }
+}
+
+// acc + the SAD of four bytes
+uint sadb(uint acc, uint s, uint r)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "mvc_sad_u8x4($0, $1, $2)";
+    default:
+        uint t = acc;
+        [ForceUnroll] for (int k = 0; k < 32; k += 8)
+            t += uint(abs(int((s >> uint(k)) & 255u) - int((r >> uint(k)) & 255u)));
+        return t;
+    }
+}
+
+// true where 8-bit samples are compared as bytes (a 4-byte SAD instruction: CUDA); elsewhere the tile kernels widen them to
+// 16-bit lanes
+bool bytes_sad()
+{
+    __target_switch
+    {
+    case cuda:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// 8 bytes of an 8-bit plane (b1: 4-byte words, ns samples) from sample index i0 (any alignment), clamped as load8
+uint2 load8b(StructuredBuffer<uint> b1, int i0, int ns)
+{
+    const int i = clampi(i0, 0, ns - 1);
+    const int w0 = i >> 2, wl = (ns - 1) >> 2;
+    const uint sh = uint(i & 3) * 8u;
+    const uint x0 = b1[w0], x1 = b1[min(w0 + 1, wl)], x2 = b1[min(w0 + 2, wl)];
+    return uint2(funnel_r(x0, x1, sh), funnel_r(x1, x2, sh));
 }
 
 uint sad4(uint4 s, uint4 r) { return sada(sada(sada(sada(0u, s.x, r.x), s.y, r.y), s.z, r.z), s.w, r.w); }
@@ -913,7 +1019,8 @@ void k_g1_plain_p2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 
 // ---- large levels and level 0: tiles of 8x8 blocks, shared 8x8 cells, +-1 box per block -----------------------------
 
-groupshared uint c_src[72 * 36];   // the tile's source samples (72 x 72, 2 per word)
+groupshared uint c_src[72 * 36];   // the tile's source samples (72 x 72; 16-bit: 2 per word, 36 per row; 8-bit: 4 per
+                                   // word, 18 per row)
 groupshared int c_hkey[HS];        // candidate hash: vector code (-1 free), count, occupied slots
 groupshared int c_hcnt[HS];
 groupshared int c_hlist[HS];
@@ -928,6 +1035,22 @@ groupshared int c_bgy[64];
 groupshared int c_bn[64];
 groupshared int c_bsp[64 * 5];
 groupshared int c_fcode[64];
+groupshared int c_cand[64 * 8];   // candidate slots of the tile's blocks (vector codes, -1: none)
+
+// the best of the 4 threads of a block (lanes 4k .. 4k + 3; every lane of the wave calls it)
+void min4(inout uint64_t best, inout uint bs)
+{
+    [ForceUnroll] for (int m = 1; m <= 2; m <<= 1)
+    {
+        const uint64_t ok = wave_xor64(best, m);
+        const uint os = wave_xor(bs, m);
+        if (ok < best)
+        {
+            best = ok;
+            bs = os;
+        }
+    }
+}
 
 void hinsert(int code)
 {
@@ -959,6 +1082,108 @@ uint64_t rkey(int cnt, int code)
     return (uint64_t(1023 - cnt) << 40) | (uint64_t(abs(cvx(code)) + abs(cvy(code))) << 24) | uint64_t(code);
 }
 
+// five aligned words of the 20 bytes of an 8-bit plane from sample index st (st may be one or two samples before the
+// plane: the word indices are clamped, such samples are unused)
+void row20b(StructuredBuffer<uint> r1, int st, int ns, out uint A[5])
+{
+    const int w0 = st >> 2, wl = (ns - 1) >> 2;
+    const uint sh = uint(st & 3) * 8u;
+    uint x[6];
+    [ForceUnroll] for (int i = 0; i < 6; i++)
+        x[i] = r1[clampi(w0 + i, 0, wl)];
+    [ForceUnroll] for (int i = 0; i < 5; i++)
+        A[i] = funnel_r(x[i], x[i + 1], sh);
+}
+
+// refine9 for 8-bit samples as bytes (c_src 18 words per row, a block row = 4 words)
+void refine9b(StructuredBuffer<uint> r1, int rb, int pitch, int ns, int sw, inout uint acc[9])
+{
+    [ForceUnroll] for (int i = 0; i < 9; i++)
+        acc[i] = 0;
+    [ForceUnroll] for (int j = 0; j < 6; j++)
+    {
+        uint A[5];
+        row20b(r1, rb + j * pitch, ns, A);
+        uint o[3][4];
+        [ForceUnroll] for (int k = 0; k < 4; k++)
+        {
+            o[0][k] = A[k];
+            o[1][k] = funnel_r(A[k], A[k + 1], 8u);
+            o[2][k] = funnel_r(A[k], A[k + 1], 16u);
+        }
+        [ForceUnroll] for (int r = 0; r < 4; r++)
+        {
+            const int dy = j - 1 - r;
+            if (dy >= -1 && dy <= 1)
+            {
+                uint sv[4];
+                [ForceUnroll] for (int k = 0; k < 4; k++)
+                    sv[k] = c_src[sw + r * 18 + k];
+                [ForceUnroll] for (int d = 0; d < 3; d++)
+                {
+                    const int q = (dy + 1) * 3 + d;
+                    uint t = acc[q];
+                    [ForceUnroll] for (int k = 0; k < 4; k++)
+                        t = sadb(t, sv[k], o[d][k]);
+                    acc[q] = t;
+                }
+            }
+        }
+    }
+    [ForceUnroll] for (int i = 0; i < 9; i++)
+    {
+        uint v = acc[i];
+        v += wave_xor(v, 1);
+        v += wave_xor(v, 2);
+        acc[i] = v;
+    }
+}
+
+// refine25 for 8-bit samples as bytes
+void refine25b(StructuredBuffer<uint> r1, int rb, int pitch, int ns, int sw, inout uint acc[25])
+{
+    [ForceUnroll] for (int i = 0; i < 25; i++)
+        acc[i] = 0;
+    [ForceUnroll] for (int j = 0; j < 8; j++)
+    {
+        uint A[5];
+        row20b(r1, rb + j * pitch, ns, A);
+        uint o[5][4];
+        [ForceUnroll] for (int k = 0; k < 4; k++)
+        {
+            o[0][k] = A[k];
+            [ForceUnroll] for (int d = 1; d < 4; d++)
+                o[d][k] = funnel_r(A[k], A[k + 1], uint(8 * d));
+            o[4][k] = A[k + 1];
+        }
+        [ForceUnroll] for (int r = 0; r < 4; r++)
+        {
+            const int dy = j - 2 - r;
+            if (dy >= -2 && dy <= 2)
+            {
+                uint sv[4];
+                [ForceUnroll] for (int k = 0; k < 4; k++)
+                    sv[k] = c_src[sw + r * 18 + k];
+                [ForceUnroll] for (int d = 0; d < 5; d++)
+                {
+                    const int q = (dy + 2) * 5 + d;
+                    uint t = acc[q];
+                    [ForceUnroll] for (int k = 0; k < 4; k++)
+                        t = sadb(t, sv[k], o[d][k]);
+                    acc[q] = t;
+                }
+            }
+        }
+    }
+    [ForceUnroll] for (int i = 0; i < 25; i++)
+    {
+        uint v = acc[i];
+        v += wave_xor(v, 1);
+        v += wave_xor(v, 2);
+        acc[i] = v;
+    }
+}
+
 // +-1 box of one block around (wx, wy) (4 threads per block, 4 rows each): 6 reference rows of 20 samples, all 9
 // positions accumulated, partial SADs summed over the 4 threads. acc[(dy + 1) * 3 + dx + 1]. Every thread of the group
 // runs it (wave shuffles with all lanes). rb: sample index of the reference at (x0 + wx - 1, row - 1 + wy) of the
@@ -966,6 +1191,11 @@ uint64_t rkey(int cnt, int code)
 // 4-byte words, every word index clamped to the plane (a row may start one sample before it; such samples are unused).
 void refine9<let W16 : bool>(StructuredBuffer<uint> r1, int rb, int pitch, int ns, int sw, inout uint acc[9])
 {
+    if (!W16 && bytes_sad())
+    {
+        refine9b(r1, rb, pitch, ns, sw, acc);
+        return;
+    }
     [ForceUnroll] for (int i = 0; i < 9; i++)
         acc[i] = 0;
     [ForceUnroll] for (int j = 0; j < 6; j++)
@@ -1031,6 +1261,11 @@ void refine9<let W16 : bool>(StructuredBuffer<uint> r1, int rb, int pitch, int n
 // acc[(dy + 2) * 5 + dx + 2]; rb: sample index of the reference at (x0 + wx - 2, row - 2 + wy) of the thread's first row.
 void refine25<let W16 : bool>(StructuredBuffer<uint> r1, int rb, int pitch, int ns, int sw, inout uint acc[25])
 {
+    if (!W16 && bytes_sad())
+    {
+        refine25b(r1, rb, pitch, ns, sw, acc);
+        return;
+    }
     [ForceUnroll] for (int i = 0; i < 25; i++)
         acc[i] = 0;
     [ForceUnroll] for (int j = 0; j < 8; j++)
@@ -1100,6 +1335,25 @@ void refine25<let W16 : bool>(StructuredBuffer<uint> r1, int rb, int pitch, int 
 uint sad_pos<let W16 : bool>(StructuredBuffer<uint> r1, int rb, int pitch, int ns, int sw)
 {
     uint acc = 0;
+    if (!W16 && bytes_sad())
+    {
+        // 8-bit samples as bytes
+        [ForceUnroll] for (int r = 0; r < 4; r++)
+        {
+            // 16 bytes from rb + r * pitch (word indices clamped to the plane)
+            const int st = rb + r * pitch;
+            const int w0 = st >> 2, wl = (ns - 1) >> 2;
+            const uint sh = uint(st & 3) * 8u;
+            uint x[5];
+            [ForceUnroll] for (int k = 0; k < 5; k++)
+                x[k] = r1[clampi(w0 + k, 0, wl)];
+            [ForceUnroll] for (int k = 0; k < 4; k++)
+                acc = sadb(acc, c_src[sw + r * 18 + k], funnel_r(x[k], x[k + 1], sh));
+        }
+        acc += wave_xor(acc, 1);
+        acc += wave_xor(acc, 2);
+        return acc;
+    }
     [ForceUnroll] for (int r = 0; r < 4; r++)
     {
         const int st = rb + r * pitch;
@@ -1151,12 +1405,42 @@ BCtx tile_ctx(int b)
     return c;
 }
 
+// the positions of a (2R + 1)^2 box around (wx, wy) whose SADs are in acc (in every thread of the block), spread over the
+// block's 4 threads (every fourth position); the centre only when cen. The caller takes the minimum of the 4 (min4).
+void box_eval<let R : int, let NP : int>(G1Args a, int b, Lim L, uint acc[NP], int part, int wx, int wy, bool on, bool cen,
+    inout uint64_t best, inout uint bs)
+{
+    const int D = 2 * R + 1;
+    [ForceUnroll] for (int i = 0; i < (NP + 3) / 4; i++)
+    {
+        const int q = part + 4 * i;
+        uint sad = acc[0];
+        [ForceUnroll] for (int k = 1; k < NP; k++)
+            sad = q == k ? acc[k] : sad;
+        const int dy = q / D - R, dx = q - (q / D) * D - R;
+        const int vx = wx + dx, vy = wy + dy;
+        if (on && q < NP && ((dx | dy) != 0 || cen) && L.ok(vx, vy))
+        {
+            const uint64_t k = cost_key(a, tile_ctx(b), sad, vx, vy);
+            if (k < best)
+            {
+                best = k;
+                bs = sad;
+            }
+        }
+    }
+}
+
 [ForceInline] // the pair kernels call it twice: inlined, no call stack
 void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
     StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, RWStructuredBuffer<int> pay)
 {
     const int tid = int(gtid.x), tx = int(gid.x), ty = int(gid.y);
     const int X0 = tx * 64, Y0 = ty * 64;
+    const int PB = MODE * 8;
+    uint64_t tph = G1_PH ? g1_clock() : 0;
+    if (G1_PH && tid == 0)
+        g1_ph_add(PB + 7, 1);
     for (int i = tid; i < HS; i += 256)
     {
         c_hkey[i] = -1;
@@ -1167,39 +1451,137 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
     for (int i = tid; i < 72 * 9; i += 256)
     {
         const int r = i / 9, c = i - r * 9;
-        const uint4 v = load8<W16>(s4, s1, a.org + (Y0 + r) * a.pitch + X0 + c * 8, a.ns);
-        const int o = r * 36 + c * 4;
-        c_src[o] = v.x;
-        c_src[o + 1] = v.y;
-        c_src[o + 2] = v.z;
-        c_src[o + 3] = v.w;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    // candidates of the tile's blocks into the hash
-    int gx, gy;
-    global_of(a, pay, gx, gy);
-    {
-        const int bx = tx * 8 + (tid & 7), by = ty * 8 + ((tid >> 3) & 7);
-        if (tid < 64 && bx < a.nbx && by < a.nby)
+        if (W16 || !bytes_sad())
         {
-            const Lim L = lim_of(a, bx * 8, by * 8);
-            int cx[8], cy[8];
-            BCtx bc;
-            const int n = make_cands(a, pay, L, gx, gy, bx, by, cx, cy, bc);
-            c_bpx[tid] = bc.px;
-            c_bpy[tid] = bc.py;
-            c_blam[tid] = bc.nlam;
-            c_bgx[tid] = bc.gx;
-            c_bgy[tid] = bc.gy;
-            c_bn[tid] = bc.n;
-            [ForceUnroll] for (int i = 0; i < 5; i++)
-                c_bsp[tid * 5 + i] = bc.c[i];
-            for (int j = 0; j < n; j++)
-                hinsert(vcode(cx[j], cy[j]));
+            const uint4 v = load8<W16>(s4, s1, a.org + (Y0 + r) * a.pitch + X0 + c * 8, a.ns);
+            const int o = r * 36 + c * 4;
+            c_src[o] = v.x;
+            c_src[o + 1] = v.y;
+            c_src[o + 2] = v.z;
+            c_src[o + 3] = v.w;
+        }
+        else
+        {
+            const uint2 v = load8b(s1, a.org + (Y0 + r) * a.pitch + X0 + c * 8, a.ns);
+            const int o = r * 18 + c * 2;
+            c_src[o] = v.x;
+            c_src[o + 1] = v.y;
         }
     }
     GroupMemoryBarrierWithGroupSync();
+    g1_ph(PB + 0, tid, tph);
+    uint64_t tsub = tph;
+
+    // candidates of the tile's blocks into the hash. 4 threads per block gather its 8 candidate slots with one round of
+    // loads: the predictor (interpolated from 4 blocks of the level above, one per thread), 2 x the parent block's vector
+    // and its 4 neighbours, zero, the global vector (each clamped; -1: none); then each thread enters its 2 slots that no
+    // earlier slot of the block repeats (the candidate list of make_cands)
+    int gx, gy;
+    global_of(a, pay, gx, gy);
+    {
+        const int kb = tid >> 2, kp = tid & 3;
+        const int bx = tx * 8 + (kb & 7), by = ty * 8 + (kb >> 3);
+        const bool kv = bx < a.nbx && by < a.nby;
+        const Lim L = lim_of(a, bx * 8, by * 8);
+        const IpBlk w = interp_blocks(a, bx, by);
+        const int ib = kp == 0 ? w.b1 : (kp == 1 ? w.b2 : (kp == 2 ? w.b3 : w.b4));
+        const int cbx = min(bx >> 1, a.cnbx - 1), cby = min(by >> 1, a.cnby - 1);
+        const int o = a.o_cpay + 1 + 3 * (cby * a.cnbx + cbx);
+        // this thread's vector loads: the parent (thread 0), left / right (1), top / bottom (2)
+        int qa = o, qb = o;
+        bool va = kp == 0, vb = false;
+        if (kp == 1)
+        {
+            qa = o - 3;
+            va = cbx > 0;
+            qb = o + 3;
+            vb = cbx + 1 < a.cnbx;
+        }
+        else if (kp == 2)
+        {
+            qa = o - 3 * a.cnbx;
+            va = cby > 0;
+            qb = o + 3 * a.cnbx;
+            vb = cby + 1 < a.cnby;
+        }
+        int ix = 0, iy = 0, isd = 0, vax = 0, vay = 0, vbx = 0, vby = 0;
+        if (kv)
+        {
+            const int io = a.o_cpay + 1 + 3 * ib;
+            ix = pay[io];
+            iy = pay[io + 1];
+            isd = pay[io + 2];
+            if (va)
+            {
+                vax = pay[qa];
+                vay = pay[qa + 1];
+            }
+            if (vb)
+            {
+                vbx = pay[qb];
+                vby = pay[qb + 1];
+            }
+        }
+        // the other three blocks' values of the predictor into thread 0 (every lane shuffles)
+        const int x2 = int(wave_xor(uint(ix), 1)), y2 = int(wave_xor(uint(iy), 1)), s2 = int(wave_xor(uint(isd), 1));
+        const int x3 = int(wave_xor(uint(ix), 2)), y3 = int(wave_xor(uint(iy), 2)), s3 = int(wave_xor(uint(isd), 2));
+        const int x4 = int(wave_xor(uint(ix), 3)), y4 = int(wave_xor(uint(iy), 3)), s4v = int(wave_xor(uint(isd), 3));
+        const int sc = 2 * a.pel; // the level above's vectors in this level's units
+        int ca = -1, cb = -1;     // this thread's slots 2 kp, 2 kp + 1
+        if (kv)
+        {
+            if (kp == 0)
+            {
+                int ip, jp, ps;
+                interp_of(a, w, ix, iy, uint(isd), x2, y2, uint(s2), x3, y3, uint(s3), x4, y4, uint(s4v), ip, jp, ps);
+                const int px = clampi(ip, L.l0, L.l1 - 1), py = clampi(jp, L.l2, L.l3 - 1);
+                c_bpx[kb] = px;
+                c_bpy[kb] = py;
+                c_blam[kb] = calc_nlambda_int(a.lambda, a.lsad, ps, by == 0 ? 1 : 0);
+                c_bn[kb] = 5; // the spatial predictors: slots 1 .. 5 (-1: none)
+                ca = vcode(px, py);
+                cb = vcode(clampi(sc * vax, L.l0, L.l1 - 1), clampi(sc * vay, L.l2, L.l3 - 1));
+                c_bsp[kb * 5] = cb;
+            }
+            else if (kp < 3)
+            {
+                if (va)
+                    ca = vcode(clampi(sc * vax, L.l0, L.l1 - 1), clampi(sc * vay, L.l2, L.l3 - 1));
+                if (vb)
+                    cb = vcode(clampi(sc * vbx, L.l0, L.l1 - 1), clampi(sc * vby, L.l2, L.l3 - 1));
+                c_bsp[kb * 5 + 2 * kp - 1] = ca;
+                c_bsp[kb * 5 + 2 * kp] = cb;
+            }
+            else
+            {
+                const int ggx = clampi(gx, L.l0, L.l1 - 1), ggy = clampi(gy, L.l2, L.l3 - 1);
+                c_bgx[kb] = ggx;
+                c_bgy[kb] = ggy;
+                ca = vcode(clampi(0, L.l0, L.l1 - 1), clampi(0, L.l2, L.l3 - 1));
+                cb = a.o_cgk >= 0 ? vcode(ggx, ggy) : -1;
+            }
+            c_cand[kb * 8 + 2 * kp] = ca;
+            c_cand[kb * 8 + 2 * kp + 1] = cb;
+        }
+        g1_ph(16 + PB + 0, tid, tsub);
+        GroupMemoryBarrierWithGroupSync();
+        if (kv)
+        {
+            // a loop, not unrolled: hinsert inlined once (unrolled, the Vulkan compiler held ~25 more registers)
+            [loop] for (int h = 0; h < 2; h++)
+            {
+                const int sl = 2 * kp + h, c = h == 0 ? ca : cb;
+                bool dup = c < 0;
+                [ForceUnroll] for (int j = 0; j < 7; j++)
+                    dup = dup || (j < sl && c_cand[kb * 8 + j] == c);
+                if (!dup)
+                    hinsert(c);
+            }
+        }
+        g1_ph(16 + PB + 1, tid, tsub);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    g1_ph(PB + 1, tid, tph);
 
     // the UP most frequent candidates (rank by key comparison: the order of the hash list does not matter)
     const int nocc = c_nocc;
@@ -1217,6 +1599,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             c_uvec[r] = c_hkey[s];
     }
     GroupMemoryBarrierWithGroupSync();
+    g1_ph(PB + 2, tid, tph);
     const int nu = min(nocc, UP);
 
     // cell SADs of the union vectors
@@ -1231,14 +1614,26 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             acc = 0;
             for (int k = 0; k < 8; k++)
             {
-                const uint4 r = load8<W16>(r4, r1, (ya + k) * a.pitch + xa, a.ns);
-                const int sb = (cy * 8 + k) * 36 + cx * 4;
-                acc = sada(sada(sada(sada(acc, c_src[sb], r.x), c_src[sb + 1], r.y), c_src[sb + 2], r.z), c_src[sb + 3], r.w);
+                if (W16 || !bytes_sad())
+                {
+                    const uint4 r = load8<W16>(r4, r1, (ya + k) * a.pitch + xa, a.ns);
+                    const int sb = (cy * 8 + k) * 36 + cx * 4;
+                    acc = sada(sada(sada(sada(acc, c_src[sb], r.x), c_src[sb + 1], r.y), c_src[sb + 2], r.z), c_src[sb + 3],
+                        r.w);
+                }
+                else
+                {
+                    const uint2 r = load8b(r1, (ya + k) * a.pitch + xa, a.ns);
+                    const int sb = (cy * 8 + k) * 18 + cx * 2;
+                    acc = sadb(sadb(acc, c_src[sb], r.x), c_src[sb + 1], r.y);
+                }
             }
         }
         c_csad[item] = acc;
     }
     GroupMemoryBarrierWithGroupSync();
+    g1_ph(PB + 3, tid, tph);
+    tsub = tph;
 
     // best union vector of each block (4 threads per block)
     const int b = tid >> 2, part = tid & 3, cbx = tx * 8 + (b & 7), cby = ty * 8 + (b >> 3);
@@ -1263,68 +1658,31 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
                 bs = sad;
             }
         }
-    [ForceUnroll] for (int m = 1; m <= 2; m <<= 1) // all lanes
-    {
-        const uint64_t ok = wave_xor64(best, m);
-        const uint os = wave_xor(bs, m);
-        if (ok < best)
-        {
-            best = ok;
-            bs = os;
-        }
-    }
+    min4(best, bs);
     // no union vector within the block's limits: the search around its predictor, centre included
     const bool none = best == ~0ull;
     const int wx = cvalid ? (none ? px : cvx(key_code(best))) : 0;
     const int wy = cvalid ? (none ? py : cvy(key_code(best))) : 0;
-    const int sw = ((b >> 3) * 8 + part * 4) * 36 + (b & 7) * 4;
+    const bool wide = W16 || !bytes_sad(); // c_src: 16-bit lanes (36 words per row) or bytes (18)
+    const int sw = wide ? ((b >> 3) * 8 + part * 4) * 36 + (b & 7) * 4 : ((b >> 3) * 8 + part * 4) * 18 + (b & 7) * 2;
+    g1_ph(16 + PB + 2, tid, tsub);
     if (MODE == 0)
     {
         // +-1 box
         uint acc[9];
         refine9<W16>(r1, a.org + (y0 + part * 4 - 1 + wy) * a.pitch + x0 + wx - 1, a.pitch, a.ns, sw, acc);
-        if (cvalid)
-        {
-            [ForceUnroll] for (int dy = -1; dy <= 1; dy++)
-                [ForceUnroll] for (int dx = -1; dx <= 1; dx++)
-                {
-                    const int vx = wx + dx, vy = wy + dy;
-                    if (((dx | dy) != 0 || none) && L.ok(vx, vy))
-                    {
-                        const uint sad = acc[(dy + 1) * 3 + dx + 1];
-                        const uint64_t k = cost_key(a, tile_ctx(b), sad, vx, vy);
-                        if (k < best)
-                        {
-                            best = k;
-                            bs = sad;
-                        }
-                    }
-                }
-        }
+        g1_ph(16 + PB + 3, tid, tsub);
+        box_eval<1, 9>(a, b, L, acc, part, wx, wy, cvalid, none, best, bs);
+        min4(best, bs);
     }
     else if (MODE == 1)
     {
         // +-2 box (exhaustive)
         uint acc[25];
         refine25<W16>(r1, a.org + (y0 + part * 4 - 2 + wy) * a.pitch + x0 + wx - 2, a.pitch, a.ns, sw, acc);
-        if (cvalid)
-        {
-            [ForceUnroll] for (int dy = -2; dy <= 2; dy++)
-                [ForceUnroll] for (int dx = -2; dx <= 2; dx++)
-                {
-                    const int vx = wx + dx, vy = wy + dy;
-                    if (((dx | dy) != 0 || none) && L.ok(vx, vy))
-                    {
-                        const uint sad = acc[(dy + 2) * 5 + dx + 2];
-                        const uint64_t k = cost_key(a, tile_ctx(b), sad, vx, vy);
-                        if (k < best)
-                        {
-                            best = k;
-                            bs = sad;
-                        }
-                    }
-                }
-        }
+        g1_ph(16 + PB + 3, tid, tsub);
+        box_eval<2, 25>(a, b, L, acc, part, wx, wy, cvalid, none, best, bs);
+        min4(best, bs);
     }
     else
     {
@@ -1399,24 +1757,8 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             const int sx = cvalid ? cvx(key_code(best)) : 0, sy = cvalid ? cvy(key_code(best)) : 0;
             uint acc[9];
             refine9<W16>(r1, a.org + (y0 + part * 4 - 1 + sy) * a.pitch + x0 + sx - 1, a.pitch, a.ns, sw, acc);
-            if (cvalid)
-            {
-                [ForceUnroll] for (int dy = -1; dy <= 1; dy++)
-                    [ForceUnroll] for (int dx = -1; dx <= 1; dx++)
-                    {
-                        const int vx = sx + dx, vy = sy + dy;
-                        if ((dx | dy) != 0 && L.ok(vx, vy))
-                        {
-                            const uint sad = acc[(dy + 1) * 3 + dx + 1];
-                            const uint64_t k = cost_key(a, tile_ctx(b), sad, vx, vy);
-                            if (k < best)
-                            {
-                                best = k;
-                                bs = sad;
-                            }
-                        }
-                    }
-            }
+            box_eval<1, 9>(a, b, L, acc, part, sx, sy, cvalid, false, best, bs);
+            min4(best, bs);
         }
         else
         {
@@ -1439,12 +1781,18 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             }
         }
     }
+    g1_ph(16 + PB + 4, tid, tsub);
     if (part == 0)
     {
         const int code = key_code(best);
         c_fcode[b] = cvalid ? code : -1;
         if (cvalid)
             put_vec(a, pay, cby * a.nbx + cbx, code, bs);
+    }
+    if (G1_PH)
+    {
+        GroupMemoryBarrierWithGroupSync();
+        g1_ph(PB + 4, tid, tph);
     }
     if (tx == 0 && ty == 0 && tid == 0)
     {
@@ -1473,6 +1821,11 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
                 }
             if (c >= 0 && first)
                 hist_add(a, pay, c, n);
+        }
+        if (G1_PH)
+        {
+            GroupMemoryBarrierWithGroupSync();
+            g1_ph(PB + 5, tid, tph);
         }
     }
 }
