@@ -10,7 +10,7 @@ output. This is a read-only analysis of the scripts and the filter sources; noth
 |---|---|---|
 | Base script | QTGMC 3.393s (AVS-Stuff Community branch), on disk at `C:\dev\mvtools\profile\qtgmc\QTGMC_3.393.avsi` (1339 lines; byte-identical to `C:\dev\mvtools\profile\x1_parallel\stock\QTGMC.avsi`). It is not stored inside `C:\dev\vk_mv`. | `uconvert\build_dist.py:45`, `qtgmc\make_qtgmc_gpu.py:1-2` |
 | Generator | `qtgmc\make_qtgmc_gpu.py source dest` rewrites `srchClip.MSuper(`, `srchSuper.MAnalyse(`, `srchSuper.MRecalculate(` into wrapper calls and appends the wrappers | `make_qtgmc_gpu.py:42-48`, `157-167` |
-| Loader | `qtgmc\bundle\QTGMC_gpu_load.avsi` imports `scripts\QTGMC_gpu.avsi` (the generated file); `QTGMC_gpu_on()` sets QTGMC_gpu, _search, _tokens, _edi, _out to true | `QTGMC_gpu_load.avsi:31`, `43-51` |
+| Loader | `qtgmc\bundle\QTGMC_gpu_load.avsi` imports `scripts\QTGMC_gpu.avsi` (the generated file); `QTGMC_gpu_on()` sets QTGMC_gpu to true (_search, _edi, _out follow it unless set false; _tokens defaults true) | `QTGMC_gpu_load.avsi:31`, `43-51` |
 | GPU analysis | With QTGMC_gpu the wrappers call CudaMSuper / CudaMAnalyse / CudaMRecalculate with the same arguments. MAnalyse always gets `meander=QTGMC_gpu_wave_only()`, which is always `false` (wavefront search). | `make_qtgmc_gpu.py:121-147`, `161-164` |
 | Optional vector sources | QTGMC_gpu_nvof and QTGMC_gpu_nvenc replace MAnalyse; both default to false, so they are not part of the shipping default | `make_qtgmc_gpu.py:108-111`, `131-147` |
 

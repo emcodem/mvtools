@@ -29,7 +29,7 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   if ((vi.ComponentSize() != 1 && vi.ComponentSize() != 2) || !vi.IsPlanar() || !ClipFnc::is_yuv_any(vi))
     env->ThrowError("%s: only 8..16 bit planar YUV or Y super clips for now", me);
   if (chroma)
-    env->ThrowError("%s: only chroma=false for now", me);
+    env->ThrowError("%s: the parallel search is luma only (chroma=true is not supported); use chroma=false, or CudaMAnalyse for a chroma search", me);
   if (delta < 1)
     env->ThrowError("%s: delta must be 1 or more", me);
   if (radius < 0 || radius > 8)
@@ -332,7 +332,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[9].AsInt(0),                            // pglobal
     args[10].AsBool(true),                       // global
     args[11].AsInt(1),                           // plevel
-    args[12].AsBool(false),                      // chroma (false only for now)
+    args[12].AsBool(false),                      // chroma (luma only: true is an error)
     args[13].AsInt(2),                           // radius: refine radius of the regularisation
     args[14].AsBool(false),                      // debug: timing on stderr
     args[16].AsInt(0),                           // satd: 0 SAD, 1 search with SATD, 2 SAD search + SATD check
