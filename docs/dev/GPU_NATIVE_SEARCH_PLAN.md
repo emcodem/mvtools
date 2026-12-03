@@ -99,8 +99,9 @@ between blocks inside a pass, and the result does not depend on the order in whi
 - previous-pass neighbours;
 - phase-correlation peaks: a small phase correlation on a coarse level gives the global and a few regional motions
   per frame pair at almost no cost;
-- temporal (the same block in the previous frame's field), optional;
-- external predictor clips.
+- temporal (the same block in the previous frame's field), optional.
+
+External predictor clips are not vector candidates but search data sources (section 13).
 
 Duplicates are removed before searching. The weighting (spatial before temporal before random updates) follows the
 3D recursive search of de Haan et al. (IEEE 1993).
@@ -302,8 +303,10 @@ The existing exact mode stays and gets its own speed work, all md5-identical:
 
 ## 12. DTL's reply (2026-12-01): skip the overlap search, interpolate the overlap
 
-Status: kept in reserve. We only dive into this if the real overlap search does not reach the speed targets of
-section 1; the first prototype searches the full overlap.
+Status: was kept in reserve; ACTIVE since 2026-12-03. Measured search-only on CUDA (HD QTGMC Fast, 8 bit), the old
+search costs about 337 us of GPU time per search and the new one about 790 us, against a target of about 50 us
+(10000 output fps search-only, HD 10-bit 4:2:2). The overlap options are now measured next to the shared-cell design
+in the standalone level-0 prototype; D / E (MC filters unchanged) come first, A-C stay parked.
 
 DTL suggests, if some quality loss is acceptable: search without overlap (or with 2x overlap only) and fill in the
 missing overlap vectors by a fast interpolation step, with or without a SAD check of the new vectors. His versions,
