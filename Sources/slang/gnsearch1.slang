@@ -1,5 +1,9 @@
 // CudaMAnalyseP engine 1: the hierarchical block search of one frame pair in one dispatch per level (blocks 16x16,
-// overlap 8, pel 1, luma). Host side: Sources/cuda/mvcuda_gnsearch1_slang.cu.
+// overlap 8, pel 1 or 2, luma). Host side: Sources/cuda/mvcuda_gnsearch1_slang.cu.
+// pel 2 (MAnalyse's meaning): level 0's vectors, limits, predictors, global vector and search radii (pelsearch, badrange)
+// are in half samples, its lambda is lambda / 4; level 0 then runs one wave per block (k_g1_plain_p2: the block's own
+// candidates, no tile union) and reads the reference's half-sample planes of the super clip; the coarser levels are
+// pel 1 as in MAnalyse.
 //
 // Pictures: the levels of the super clip itself (MSuper / CudaMSuper: its reduction filter, padding and level sizes),
 // level k of the source and of the reference frame read in place from their padded planes (row stride ew, hpad / vpad
@@ -64,7 +68,16 @@ struct G1Args
     int brange;                        // badrange: > 0 UMH search, < 0 expanding exhaustive search, 0 off
     int meander;                       // 1: the rescue's soft limit counts the blocks in meander order
     int o_list;                        // payload buffer word of the rescue list (count, then block indices)
+    int pel;                           // 1, or 2 (level 0 of a pel 2 super): vectors and limits in half samples
 };
+
+// the reference plane's four sub-sample planes (pel 2: full, horizontal half, vertical half, both; pel 1: the plane four
+// times), each as 16-byte and as 4-byte words
+#define REF_PARAMS StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, StructuredBuffer<uint4> r4h, \
+    StructuredBuffer<uint> r1h, StructuredBuffer<uint4> r4v, StructuredBuffer<uint> r1v, StructuredBuffer<uint4> r4d, \
+    StructuredBuffer<uint> r1d
+#define REF_ARGS r4, r1, r4h, r1h, r4v, r1v, r4d, r1d
+#define REF_ONE r4, r1, r4, r1, r4, r1, r4, r1
 
 // the plain values of the clearing dispatch (host struct G1ClrArgs)
 struct G1ClrArgs
@@ -86,10 +99,11 @@ struct Lim
 Lim lim_of(G1Args a, int x0, int y0)
 {
     Lim k;
-    k.l0 = -(x0 + a.hpad_s);
-    k.l1 = a.area_w - x0 - 16 + a.hpad_s;
-    k.l2 = -(y0 + a.vpad_s);
-    k.l3 = a.area_h - y0 - 16 + a.vpad_s;
+    // in vector units (pel 2: half samples, MAnalyse's limits times pel)
+    k.l0 = -(x0 + a.hpad_s) * a.pel;
+    k.l1 = (a.area_w - x0 - 16 + a.hpad_s) * a.pel;
+    k.l2 = -(y0 + a.vpad_s) * a.pel;
+    k.l3 = (a.area_h - y0 - 16 + a.vpad_s) * a.pel;
     return k;
 }
 
@@ -181,7 +195,8 @@ int gkey(int cnt, int vx, int vy)
     return (min(cnt, 65535) << 15) | ((64 - m) << 8) | (255 - idx);
 }
 
-// the global vector of the level above, doubled (0, 0 without one)
+// the global vector of the level above, doubled (0, 0 without one), times pel (MAnalyse's global predictor in the level's
+// vector units)
 void global_of(G1Args a, RWStructuredBuffer<int> pay, out int gx, out int gy)
 {
     gx = 0;
@@ -193,8 +208,8 @@ void global_of(G1Args a, RWStructuredBuffer<int> pay, out int gx, out int gy)
         return;
     const int idx = 255 - (g & 255), m = 64 - ((g >> 8) & 127);
     const int vy = (idx >> 1) - GR, ax = m - abs(vy);
-    gx = 2 * ((idx & 1) != 0 ? ax : -ax);
-    gy = 2 * vy;
+    gx = 2 * a.pel * ((idx & 1) != 0 ? ax : -ax);
+    gy = 2 * a.pel * vy;
 }
 
 // one vote of n blocks for vector code c in this level's histogram
@@ -210,7 +225,7 @@ void hist_add(G1Args a, RWStructuredBuffer<int> pay, int c, int n)
 
 // the predictor of block (bx, by) interpolated from the vectors and SADs of the level above as MAnalyse's
 // InterpolatePrediction (blocks 16, overlap 8, pel 1: weights 2 / 0 for odd, 1 / 1 for even block indices, including
-// its handling of the picture edges), not yet clamped
+// its handling of the picture edges), not yet clamped; pel 2: in half samples (the shift is 2 instead of 3)
 void interp_pred(G1Args a, RWStructuredBuffer<int> pay, int bx, int by, out int px, out int py, out int ps)
 {
     const int i = min(bx, 2 * a.cnbx - 1), j = min(by, 2 * a.cnby - 1);
@@ -245,8 +260,9 @@ void interp_pred(G1Args a, RWStructuredBuffer<int> pay, int bx, int by, out int 
         + a22 * pay[o + 3 * b4 + 1]) / 64;
     const int64_t s = (int64_t(a11) * int64_t(uint(pay[o + 3 * b1 + 2])) + int64_t(a21) * int64_t(uint(pay[o + 3 * b2 + 2]))
         + int64_t(a12) * int64_t(uint(pay[o + 3 * b3 + 2])) + int64_t(a22) * int64_t(uint(pay[o + 3 * b4 + 2]))) / 64;
-    px = x >> 3;
-    py = y >> 3;
+    const int nf = a.pel == 2 ? 2 : 3;
+    px = x >> nf;
+    py = y >> nf;
     ps = int(s >> 4);
 }
 
@@ -262,11 +278,12 @@ int make_cands(G1Args a, RWStructuredBuffer<int> pay, Lim L, int gx, int gy, int
     int nv = 0;
     vx[nv] = ip; vy[nv] = jp; nv++;
     const int o = a.o_cpay + 1 + 3 * (cby * a.cnbx + cbx);
-    vx[nv] = 2 * pay[o]; vy[nv] = 2 * pay[o + 1]; nv++;
-    if (cbx > 0) { vx[nv] = 2 * pay[o - 3]; vy[nv] = 2 * pay[o - 2]; nv++; }
-    if (cbx + 1 < a.cnbx) { vx[nv] = 2 * pay[o + 3]; vy[nv] = 2 * pay[o + 4]; nv++; }
-    if (cby > 0) { const int q = o - 3 * a.cnbx; vx[nv] = 2 * pay[q]; vy[nv] = 2 * pay[q + 1]; nv++; }
-    if (cby + 1 < a.cnby) { const int q = o + 3 * a.cnbx; vx[nv] = 2 * pay[q]; vy[nv] = 2 * pay[q + 1]; nv++; }
+    const int sc = 2 * a.pel; // the level above's vectors in this level's units
+    vx[nv] = sc * pay[o]; vy[nv] = sc * pay[o + 1]; nv++;
+    if (cbx > 0) { vx[nv] = sc * pay[o - 3]; vy[nv] = sc * pay[o - 2]; nv++; }
+    if (cbx + 1 < a.cnbx) { vx[nv] = sc * pay[o + 3]; vy[nv] = sc * pay[o + 4]; nv++; }
+    if (cby > 0) { const int q = o - 3 * a.cnbx; vx[nv] = sc * pay[q]; vy[nv] = sc * pay[q + 1]; nv++; }
+    if (cby + 1 < a.cnby) { const int q = o + 3 * a.cnbx; vx[nv] = sc * pay[q]; vy[nv] = sc * pay[q + 1]; nv++; }
     const int nsp = nv - 1; // the spatial predictors: vx[1 .. nsp]
     vx[nv] = 0; vy[nv] = 0; nv++;
     if (a.o_cgk >= 0) { vx[nv] = gx; vy[nv] = gy; nv++; }
@@ -342,10 +359,28 @@ uint64_t wave_xor64(uint64_t v, int m)
     return (uint64_t(hi) << 32) | uint64_t(lo);
 }
 
+// 8 reference samples of a lane at vector (vx, vy) (rb: the lane's sample index at vector 0). P2 (pel 2, vectors in half
+// samples): the sub-sample plane of the vector's fractions, at the vector's whole-sample part; the plane choice is the same
+// in every lane of a wave in the callers (one position per wave), so the branch does not diverge.
+uint4 load_ref<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, int vx, int vy)
+{
+    if (!P2)
+        return load8<W16>(r4, r1, rb + vy * a.pitch + vx, a.ns);
+    const int i = rb + (vy >> 1) * a.pitch + (vx >> 1);
+    const int sub = (vx & 1) | ((vy & 1) << 1);
+    if (sub == 0)
+        return load8<W16>(r4, r1, i, a.ns);
+    if (sub == 1)
+        return load8<W16>(r4h, r1h, i, a.ns);
+    if (sub == 2)
+        return load8<W16>(r4v, r1v, i, a.ns);
+    return load8<W16>(r4d, r1d, i, a.ns);
+}
+
 static const int GB = 8; // positions in flight per wave of the one-wave-per-block searches (fewer round trips)
 
 // as eval_group, up to GB positions
-void eval_group8<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, G1Args a, int rb, uint4 s,
+void eval_group8<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, uint4 s,
     int qx[GB], int qy[GB], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
 {
     uint4 r[GB];
@@ -353,7 +388,7 @@ void eval_group8<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<ui
     {
         r[j] = uint4(0, 0, 0, 0);
         if (((m >> j) & 1u) != 0)
-            r[j] = load8<W16>(r4, r1, rb + qy[j] * a.pitch + qx[j], a.ns);
+            r[j] = load_ref<W16, P2>(REF_ARGS, a, rb, qx[j], qy[j]);
     }
     [ForceUnroll] for (int j = 0; j < GB; j++)
         if (((m >> j) & 1u) != 0)
@@ -370,7 +405,7 @@ void eval_group8<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<ui
 
 // one wave per block, lane = half a row (8 samples): up to GS positions (bit mask m, the same in every lane of the
 // wave), loads first, then SAD sums over the wave and keys. rb: sample index of the lane's samples at vector 0.
-void eval_group<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, G1Args a, int rb, uint4 s,
+void eval_group<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, uint4 s,
     int qx[GS], int qy[GS], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
 {
     uint4 r[GS];
@@ -378,7 +413,7 @@ void eval_group<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uin
     {
         r[j] = uint4(0, 0, 0, 0);
         if (((m >> j) & 1u) != 0)
-            r[j] = load8<W16>(r4, r1, rb + qy[j] * a.pitch + qx[j], a.ns);
+            r[j] = load_ref<W16, P2>(REF_ARGS, a, rb, qx[j], qy[j]);
     }
     [ForceUnroll] for (int j = 0; j < GS; j++)
         if (((m >> j) & 1u) != 0)
@@ -401,7 +436,7 @@ int hex_dy(int d) { return (d == 0 || d == 3) ? 0 : ((d == 1 || d == 2) ? 2 : -2
 int hex_dir(int dx, int dy) { return dx == -2 ? 0 : (dx == 2 ? 3 : (dy > 0 ? (dx < 0 ? 1 : 2) : (dx > 0 ? 4 : 5))); }
 
 // the 8 neighbours of the best vector (the square refine), one wave per block
-void square_wave<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, G1Args a, int rb, uint4 s, Lim L,
+void square_wave<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
     BCtx bc, inout uint64_t best, inout uint bsad)
 {
     const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
@@ -416,12 +451,12 @@ void square_wave<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<ui
         if (L.ok(qx[j], qy[j]))
             m |= 1u << j;
     }
-    eval_group8<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
+    eval_group8<W16, P2>(REF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
 }
 
 // the level's search around the best vector, one wave per block (every lane of the wave takes the same path: the
 // keys are wave sums)
-void search_wave<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, G1Args a, int rb, uint4 s, Lim L,
+void search_wave<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
     BCtx bc, inout uint64_t best, inout uint bsad)
 {
     if (a.st == 4 && a.rad > 1)
@@ -438,7 +473,7 @@ void search_wave<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<ui
                 if (j < 6 && L.ok(qx[j], qy[j]))
                     m |= 1u << j;
             }
-            eval_group8<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
+            eval_group8<W16, P2>(REF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         }
         if (best != k0)
         {
@@ -458,13 +493,13 @@ void search_wave<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<ui
                     if (j < 3 && L.ok(qx[j], qy[j]))
                         m |= 1u << j;
                 }
-                eval_group<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
+                eval_group<W16, P2>(REF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
                 if (best == k1)
                     break;
                 dir = hex_dir(cvx(key_code(best)) - cx, cvy(key_code(best)) - cy);
             }
         }
-        square_wave<W16>(r4, r1, a, rb, s, L, bc, best, bsad);
+        square_wave<W16, P2>(REF_ARGS, a, rb, s, L, bc, best, bsad);
         return;
     }
     // exhaustive +-rad around a fixed centre (type 4 with rad 1 is the same box): the np - 1 positions without the
@@ -484,7 +519,7 @@ void search_wave<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<ui
             if (q0 < np - 1 && L.ok(qx[j], qy[j]))
                 m |= 1u << j;
         }
-        eval_group8<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
+        eval_group8<W16, P2>(REF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
     }
 }
 
@@ -537,8 +572,8 @@ void top_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<
                 qx[j] = 0;
                 qy[j] = 0;
             }
-            eval_group<W16>(r4, r1, a, rb, s, qx, qy, 1u, bc, best, bsad);
-            search_wave<W16>(r4, r1, a, rb, s, L, bc, best, bsad);
+            eval_group<W16, false>(REF_ONE, a, rb, s, qx, qy, 1u, bc, best, bsad);
+            search_wave<W16, false>(REF_ONE, a, rb, s, L, bc, best, bsad);
         }
     }
     else
@@ -557,7 +592,7 @@ void top_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<
                 if (q < np && L.ok(dxo, dyo))
                     m |= 1u << j;
             }
-            eval_group<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
+            eval_group<W16, false>(REF_ONE, a, rb, s, qx, qy, m, bc, best, bsad);
         }
     }
     if (lane == 0)
@@ -612,8 +647,8 @@ void k_g1_top_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 
 groupshared int p_code[8];
 
-void plain_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
-    StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, RWStructuredBuffer<int> pay)
+void plain_body<let W16 : bool, let P2 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
+    StructuredBuffer<uint> s1, REF_PARAMS, RWStructuredBuffer<int> pay)
 {
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31;
     const int b = int(gid.x) * 8 + warp, nblk = a.nbx * a.nby;
@@ -637,9 +672,9 @@ void plain_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffe
             [ForceUnroll] for (int j = 0; j < GB; j++)
                 if (j < n)
                     m |= 1u << j;
-            eval_group8<W16>(r4, r1, a, rb, s, cx, cy, m, bc, best, bsad);
+            eval_group8<W16, P2>(REF_ARGS, a, rb, s, cx, cy, m, bc, best, bsad);
         }
-        search_wave<W16>(r4, r1, a, rb, s, L, bc, best, bsad);
+        search_wave<W16, P2>(REF_ARGS, a, rb, s, L, bc, best, bsad);
         code = key_code(best);
         if (lane == 0)
             put_vec(a, pay, b, code, bsad);
@@ -683,7 +718,7 @@ void k_g1_plain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
     uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
     uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay)
 {
-    plain_body<false>(gid, gtid, a, s4, s1, r4, r1, pay);
+    plain_body<false, false>(gid, gtid, a, s4, s1, REF_ONE, pay);
 }
 
 [shader("compute")]
@@ -692,7 +727,31 @@ void k_g1_plain_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
     uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay)
 {
-    plain_body<true>(gid, gtid, a, s4, s1, r4, r1, pay);
+    plain_body<true, false>(gid, gtid, a, s4, s1, REF_ONE, pay);
+}
+
+// level 0 of a pel 2 super: one wave per block as k_g1_plain, vectors in half samples, the reference read from its four
+// sub-sample planes
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform RWStructuredBuffer<int> pay)
+{
+    plain_body<false, true>(gid, gtid, a, s4, s1, REF_ARGS, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform RWStructuredBuffer<int> pay)
+{
+    plain_body<true, true>(gid, gtid, a, s4, s1, REF_ARGS, pay);
 }
 
 // ---- large levels and level 0: tiles of 8x8 blocks, shared 8x8 cells, +-1 box per block -----------------------------
@@ -1433,14 +1492,15 @@ BCtx bres_ctx()
 }
 
 // the full 16x16 SAD of the listed block at (vx, vy) by one thread
-uint bres_sad<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, G1Args a, int x0, int y0, int vx,
-    int vy)
+// (P2: vectors in half samples, the sub-sample plane of the vector's fractions; threads of a wave may take different
+// planes, the branch holds no wave operation or barrier)
+uint bres_sad<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int x0, int y0, int vx, int vy)
 {
     uint acc = 0;
     for (int r = 0; r < 16; r++)
     {
-        const int rb = a.org + (y0 + r + vy) * a.pitch + x0 + vx;
-        const uint4 p = load8<W16>(r4, r1, rb, a.ns), q = load8<W16>(r4, r1, rb + 8, a.ns);
+        const int rb = a.org + (y0 + r) * a.pitch + x0;
+        const uint4 p = load_ref<W16, P2>(REF_ARGS, a, rb, vx, vy), q = load_ref<W16, P2>(REF_ARGS, a, rb + 8, vx, vy);
         const int o = r * 8;
         acc += sad4(uint4(e_src[o], e_src[o + 1], e_src[o + 2], e_src[o + 3]), p);
         acc += sad4(uint4(e_src[o + 4], e_src[o + 5], e_src[o + 6], e_src[o + 7]), q);
@@ -1474,12 +1534,12 @@ void bres_min(int tid, inout uint64_t best, inout uint bsad)
 }
 
 // one position of the listed block: its key when it is within the limits and lower than best
-void bres_eval<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, G1Args a, BCtx bc, Lim L, int x0,
+void bres_eval<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, BCtx bc, Lim L, int x0,
     int y0, int vx, int vy, inout uint64_t best, inout uint bsad)
 {
     if (!L.ok(vx, vy))
         return;
-    const uint sad = bres_sad<W16>(r4, r1, a, x0, y0, vx, vy);
+    const uint sad = bres_sad<W16, P2>(REF_ARGS, a, x0, y0, vx, vy);
     const uint64_t k = cost_key(a, bc, sad, vx, vy);
     if (k < best)
     {
@@ -1494,8 +1554,8 @@ int hex4_dy(int j) { return j < 5 ? 2 - j : (j < 10 ? j - 7 : (j < 13 ? (j == 11
 
 // the rescue search of the listed blocks, one group per block at a time; the steps of a block run in order, the
 // positions of a step spread over the group. Each block writes only its own vector.
-void bres_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
-    StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, RWStructuredBuffer<int> pay)
+void bres_body<let W16 : bool, let P2 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
+    StructuredBuffer<uint> s1, REF_PARAMS, RWStructuredBuffer<int> pay)
 {
     const int tid = int(gtid.x);
     const int cnt = pay[a.o_list];
@@ -1537,8 +1597,8 @@ void bres_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer
         if (a.brange > 0)
         {
             // UMH: the uneven cross (odd distances below the radius) and the big hexagons (rings 1 .. radius / 4)
-            // around zero, then the hexagon walk of the radius from the best
-            const int R = a.brange, nc = R / 2, ng = max(1, R / 4), np = 4 * nc + 16 * ng;
+            // around zero, then the hexagon walk of the radius from the best; the radius is badrange * pel (vector units)
+            const int R = a.brange * a.pel, nc = R / 2, ng = max(1, R / 4), np = 4 * nc + 16 * ng;
             for (int q = tid; q < np; q += BG)
             {
                 int vx = 0, vy = 0;
@@ -1555,7 +1615,7 @@ void bres_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer
                     vx = hex4_dx(j) * i;
                     vy = hex4_dy(j) * i;
                 }
-                bres_eval<W16>(r4, r1, a, bc, L, x0, y0, vx, vy, best, bsad);
+                bres_eval<W16, P2>(REF_ARGS, a, bc, L, x0, y0, vx, vy, best, bsad);
             }
             bres_min(tid, best, bsad);
             if (R > 1)
@@ -1563,7 +1623,7 @@ void bres_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer
                 int cx = cvx(key_code(best)), cy = cvy(key_code(best));
                 const uint64_t k0 = best;
                 if (tid < 6)
-                    bres_eval<W16>(r4, r1, a, bc, L, x0, y0, cx + hex_dx(tid), cy + hex_dy(tid), best, bsad);
+                    bres_eval<W16, P2>(REF_ARGS, a, bc, L, x0, y0, cx + hex_dx(tid), cy + hex_dy(tid), best, bsad);
                 bres_min(tid, best, bsad);
                 if (best != k0)
                 {
@@ -1576,7 +1636,7 @@ void bres_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer
                         if (tid < 3)
                         {
                             const int d = (dir + 5 + tid) % 6;
-                            bres_eval<W16>(r4, r1, a, bc, L, x0, y0, cx + hex_dx(d), cy + hex_dy(d), best, bsad);
+                            bres_eval<W16, P2>(REF_ARGS, a, bc, L, x0, y0, cx + hex_dx(d), cy + hex_dy(d), best, bsad);
                         }
                         bres_min(tid, best, bsad);
                         if (best == k1)
@@ -1590,45 +1650,59 @@ void bres_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer
             {
                 const int q = tid + (tid >= 4 ? 1 : 0);
                 const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
-                bres_eval<W16>(r4, r1, a, bc, L, x0, y0, wx + q - (q / 3) * 3 - 1, wy + q / 3 - 1, best, bsad);
+                bres_eval<W16, P2>(REF_ARGS, a, bc, L, x0, y0, wx + q - (q / 3) * 3 - 1, wy + q / 3 - 1, best, bsad);
             }
             bres_min(tid, best, bsad);
         }
         else
         {
-            // expanding exhaustive search around zero, ring by ring, until the SAD is below a quarter of the found one
-            const int R = -a.brange;
-            for (int i = 1; i < R; i++)
+            // expanding exhaustive search around zero, ring by ring, until the SAD is below a quarter of the found one;
+            // pel 2 as MAnalyse: rings of radius 1, 3, 5 .. below 2 * -badrange, positions 2 apart along the ring
+            const int R = -a.brange * a.pel, sp = a.pel;
+            for (int i = 1; i < R; i += sp)
             {
-                for (int q = tid; q < 8 * i; q += BG)
+                const int nq = 2 * i / sp; // positions per side (its first corner included)
+                for (int q = tid; q < 4 * nq; q += BG)
                 {
                     int vx, vy;
-                    if (q < 2 * i)
+                    if (q < nq)
                     {
-                        vx = -i + q;
+                        vx = -i + sp * q;
                         vy = -i;
                     }
-                    else if (q < 4 * i)
+                    else if (q < 2 * nq)
                     {
                         vx = i;
-                        vy = -i + (q - 2 * i);
+                        vy = -i + sp * (q - nq);
                     }
-                    else if (q < 6 * i)
+                    else if (q < 3 * nq)
                     {
-                        vx = i - (q - 4 * i);
+                        vx = i - sp * (q - 2 * nq);
                         vy = i;
                     }
                     else
                     {
                         vx = -i;
-                        vy = i - (q - 6 * i);
+                        vy = i - sp * (q - 3 * nq);
                     }
-                    bres_eval<W16>(r4, r1, a, bc, L, x0, y0, vx, vy, best, bsad);
+                    bres_eval<W16, P2>(REF_ARGS, a, bc, L, x0, y0, vx, vy, best, bsad);
                 }
                 bres_min(tid, best, bsad);
                 if (bsad < found / 4u)
                     break;
             }
+        }
+        if (P2)
+        {
+            // pel 2 as MAnalyse: the 8 neighbours of the best (the half-sample ring of radius 1), every thread calls
+            // bres_min
+            if (tid < 8)
+            {
+                const int q = tid + (tid >= 4 ? 1 : 0);
+                const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
+                bres_eval<W16, P2>(REF_ARGS, a, bc, L, x0, y0, wx + q - (q / 3) * 3 - 1, wy + q / 3 - 1, best, bsad);
+            }
+            bres_min(tid, best, bsad);
         }
         if (tid == 0)
             put_vec(a, pay, b, key_code(best), bsad);
@@ -1642,7 +1716,7 @@ void k_g1_bres(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1
     uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
     uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay)
 {
-    bres_body<false>(gid, gtid, a, s4, s1, r4, r1, pay);
+    bres_body<false, false>(gid, gtid, a, s4, s1, REF_ONE, pay);
 }
 
 [shader("compute")]
@@ -1651,5 +1725,28 @@ void k_g1_bres_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
     uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay)
 {
-    bres_body<true>(gid, gtid, a, s4, s1, r4, r1, pay);
+    bres_body<true, false>(gid, gtid, a, s4, s1, REF_ONE, pay);
+}
+
+// the rescue on level 0 of a pel 2 super (vectors in half samples, the reference's four sub-sample planes)
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform RWStructuredBuffer<int> pay)
+{
+    bres_body<false, true>(gid, gtid, a, s4, s1, REF_ARGS, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform RWStructuredBuffer<int> pay)
+{
+    bres_body<true, true>(gid, gtid, a, s4, s1, REF_ARGS, pay);
 }

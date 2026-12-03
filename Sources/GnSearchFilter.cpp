@@ -48,7 +48,7 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   if (sp.nHeight <= 0 || sp.nHPad < 0 || sp.nVPad < 0 || sp.nPel < 1 || sp.nLevels < 1)
     env->ThrowError("%s: wrong super clip (pseudoaudio) parameters", me);
   if (sp.nPel != 1 && sp.nPel != 2)
-    env->ThrowError("%s: only pel 1 and 2 for now", me);
+    env->ThrowError("%s: only pel 1 and 2 for now (pel 4 is not supported)", me);
   if (sp.nEdgePadX != 0 || sp.nEdgePadY != 0)
     env->ThrowError("%s: super clips with edgepad are not supported for now", me);
   if (blksize < 4 || blksize > 64)
@@ -59,8 +59,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: overlap must be even and at most half the block size", me);
   if (engine != 0 && engine != 1)
     env->ThrowError("%s: engine must be 0 or 1", me);
-  if (engine == 1 && (blksize != 16 || overlap != 8 || sp.nPel != 1 || satd != 0))
-    env->ThrowError("%s: engine=1 supports only blksize=16, overlap=8, pel 1 (super clip) and satd=0 for now", me);
+  if (engine == 1 && (blksize != 16 || overlap != 8 || satd != 0))
+    env->ThrowError("%s: engine=1 supports only blksize=16, overlap=8 and satd=0 for now", me);
   // search parameters as MAnalyse (engine 1; engine 0 checks and ignores them)
   if (search < 0 || search > 7)
     env->ThrowError("%s: search must be between 0 and 7", me);
@@ -125,6 +125,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   _ad.nLvCount = levels_max;
   if (_ad.nLvCount > sp.nLevels)
     env->ThrowError("%s: it is not enough levels in super clip (%d), while CudaMAnalyseP asks %d", me, sp.nLevels, _ad.nLvCount);
+  if (engine == 1 && sp.nPel == 2 && _ad.nLvCount < 2)
+    env->ThrowError("%s: engine=1 with pel 2 needs at least 2 levels (a larger clip)", me);
 
   const int cpu = conv_cpuf_flags_to_cpu(env->GetCPUFlags());
   _ad.nFlags = MOTION_USE_ISSE | (isb ? MOTION_IS_BACKWARD : 0) | cpu;

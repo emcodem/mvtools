@@ -1,13 +1,14 @@
 // CudaMAnalyseP engine 1 on the GPU (mvc::gnsearch1_dev, called by mvcuda_gnsearch_token): the host side of the
-// hierarchical tile search, whose kernels are in Sources/slang/gnsearch1.slang. Blocks 16x16, overlap 8, pel 1, luma,
-// 8..16-bit samples. The kernels read the levels of the super frames (frame_super: the super clip's pyramid with its
+// hierarchical tile search, whose kernels are in Sources/slang/gnsearch1.slang. Blocks 16x16, overlap 8, pel 1 or 2,
+// luma, 8..16-bit samples. The kernels read the levels of the super frames (frame_super: the super clip's pyramid with its
 // reduction filter and padding) in place, 8-bit supers as bytes (kernels without suffix), deeper ones as 16-bit words
 // (the _16 kernels).
 //
 // Dispatches of one search, all on the call's stream, no host wait inside:
 //   k_g1_clear (histograms and global keys), then per level, coarsest first: k_g1_top (coarsest), k_g1_plain (levels
 //   with fewer than CELLS_MIN blocks), k_g1_cells / k_g1_cells_b2 / k_g1_cells_g (the others and level 0: +-1 box,
-//   +-2 box, any other search); each level writes its payload level, the next level reads its parents there; after
+//   +-2 box, any other search; level 0 of a pel 2 super: k_g1_plain_p2, vectors in half samples, the reference's four
+//   sub-sample planes); each level writes its payload level, the next level reads its parents there; after
 //   level 0 the bad-block rescue (k_g1_bsel, k_g1_bres; badrange != 0); then the payload goes to pinned host memory
 //   (k_pay_out_s).
 // On CUDA the sequence runs as the graph of a pooled context (mvcuda_gnsearch_pool.h); on Vulkan it is recorded per call.
@@ -57,8 +58,9 @@ namespace
     int brange;
     int meander;
     int o_list;
+    int pel;
   };
-  static_assert(sizeof(G1Args) == 35 * sizeof(int), "G1Args layout");
+  static_assert(sizeof(G1Args) == 36 * sizeof(int), "G1Args layout");
 
   // the Slang struct G1ClrArgs
   struct G1ClrArgs
@@ -79,7 +81,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   if (!sp || !gp || !fs || !fr || !payload)
     return -4;
   const int nl = gp->n_levels;
-  if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || sp->chroma != 0 || sp->pel != 1 || sp->levels != nl || nl < 1
+  if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || sp->chroma != 0 || (sp->pel != 1 && sp->pel != 2) || (sp->pel == 2 && nl < 2)
+    || sp->levels != nl || nl < 1
     || nl > MVCUDA_MAX_LEVELS || gp->blk_x != 16 || gp->blk_y != 16 || gp->overlap_x != 8 || gp->overlap_y != 8
     || gp->n_blk_x < 1 || gp->n_blk_y < 1 || gp->satd != 0 || gp->plevel < 0 || gp->plevel > 2
     || (gp->search != 3 && gp->search != 4) || (gp->search_coarse != 3 && gp->search_coarse != 4)
@@ -183,9 +186,12 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           a.area_h = std::max(ps.d.h, nby[l] * step + ov);
           a.hpad_s = ps.d.hpad >> l;
           a.vpad_s = ps.d.vpad >> l;
-          // cost terms as MAnalyse: lambda / pel^2 (pel 1), plevel scales by the level; the lambda term is
+          // level 0 of a pel 2 super: vectors in half samples (limits, predictors and the global vector times pel)
+          const int pel = l == 0 ? sp->pel : 1;
+          a.pel = pel;
+          // cost terms as MAnalyse: lambda / pel^2, plevel scales by the level; the lambda term is
           // lambda * dist >> 8 (8 bits) or >> (16 - bits); lsad (given for the block area) scales by the sample depth
-          int lam = gp->lambda;
+          int lam = gp->lambda / (pel * pel);
           if (gp->plevel == 1)
             lam *= (1 << l);
           else if (gp->plevel == 2)
@@ -223,9 +229,23 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
             .ro("s4", (const uint32_t *)ps.sub[0])
             .ro("s1", (const uint32_t *)ps.sub[0])
             .ro("r4", (const uint32_t *)pr.sub[0])
-            .ro("r1", (const uint32_t *)pr.sub[0])
-            .rw("pay", d_pay);
-          if (top)
+            .ro("r1", (const uint32_t *)pr.sub[0]);
+          // pel 2: the reference's sub-sample planes (horizontal half, vertical half, both)
+          const auto bind_subs = [&](mvg::Args &x) {
+            x.ro("r4h", (const uint32_t *)pr.sub[1])
+              .ro("r1h", (const uint32_t *)pr.sub[1])
+              .ro("r4v", (const uint32_t *)pr.sub[2])
+              .ro("r1v", (const uint32_t *)pr.sub[2])
+              .ro("r4d", (const uint32_t *)pr.sub[3])
+              .ro("r1d", (const uint32_t *)pr.sub[3]);
+          };
+          if (pel == 2)
+            bind_subs(k);
+          k.rw("pay", d_pay);
+          if (pel == 2)
+            e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_plain_p2_16) : MVG_KERNEL(k_g1_plain_p2), dim3((nblk + 7) / 8),
+              dim3(256), st, k);
+          else if (top)
             e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_top_16) : MVG_KERNEL(k_g1_top), dim3(nblk), dim3(256), st, k);
           else if (l > 0 && nblk < CELLS_MIN)
             e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_plain_16) : MVG_KERNEL(k_g1_plain), dim3((nblk + 7) / 8), dim3(256),
@@ -255,9 +275,15 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
               .ro("s4", (const uint32_t *)ps.sub[0])
               .ro("s1", (const uint32_t *)ps.sub[0])
               .ro("r4", (const uint32_t *)pr.sub[0])
-              .ro("r1", (const uint32_t *)pr.sub[0])
-              .rw("pay", d_pay);
-            e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_bres_16) : MVG_KERNEL(k_g1_bres), dim3(BGRID), dim3(64), st, kr);
+              .ro("r1", (const uint32_t *)pr.sub[0]);
+            if (pel == 2)
+              bind_subs(kr);
+            kr.rw("pay", d_pay);
+            if (pel == 2)
+              e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_bres_p2_16) : MVG_KERNEL(k_g1_bres_p2), dim3(BGRID), dim3(64), st,
+                kr);
+            else
+              e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_bres_16) : MVG_KERNEL(k_g1_bres), dim3(BGRID), dim3(64), st, kr);
             if (e != cudaSuccess)
               return e;
           }
