@@ -6,10 +6,10 @@
 //
 // Dispatches of one search, all on the call's stream, no host wait inside:
 //   k_g1_clear (histograms and global keys), then per level, coarsest first: k_g1_top (coarsest), k_g1_pgrp (levels
-//   with at most pgrp_max() blocks), k_g1_plain (fewer than cells_min() blocks; the tiles' candidate union would change
-//   their vectors), k_g1_cells / k_g1_cells_b2 / k_g1_cells_g (the others and level 0: +-1 box,
-//   +-2 box, any other search; level 0 of a pel 2 super: k_g1_plain_p2, vectors in half samples, the reference's four
-//   sub-sample planes); each level writes its payload level, the next level reads its parents there; after
+//   with at most pgrp_max() blocks), k_g1_plain (fewer than cells_min() blocks), k_g1_cells / k_g1_cells_b2 /
+//   k_g1_cells_g (the others and level 0: +-1 box, +-2 box, any other search; level 0 of a pel 2 super: k_g1_plain_p2,
+//   vectors in half samples, the reference's four sub-sample planes); each level writes its payload level, the next
+//   level reads its parents there; after
 //   level 0 the bad-block rescue (k_g1_bsel, k_g1_bres; badrange != 0); then the payload goes to pinned host memory
 //   (k_pay_out_s).
 // On CUDA the sequence runs as the graph of a pooled context (mvcuda_gnsearch_pool.h); on Vulkan it is recorded per call.
@@ -88,12 +88,12 @@ namespace
   const int GW = 65, NBINS = GW * GW;
   const int BGRID = 128; // groups of k_g1_bres
   // levels with at least this many blocks (and level 0) run as tiles of shared cells, the others one wave per block;
-  // environment MVG_GNS_CELLS: another limit (development: other vectors; HD 1000 = level 2 as tiles, faster)
+  // environment MVG_GNS_CELLS: another limit (development; other vectors)
   int cells_min()
   {
     static const int r = [] {
       const char *e = std::getenv("MVG_GNS_CELLS");
-      return e ? std::atoi(e) : 4000;
+      return e ? std::atoi(e) : 1000;
     }();
     return r;
   }
@@ -102,7 +102,7 @@ namespace
   // development: host time split of the calls, printed every 2000 calls with environment MVG_GNS_T=1
   struct G1Time
   {
-    std::atomic<long long> n{0}, pre{0}, iss{0}, wait{0}, post{0};
+    std::atomic<long long> n{0}, pre{0}, sup{0}, iss{0}, wait{0}, post{0};
   };
   G1Time &g1_time()
   {
@@ -224,7 +224,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   const size_t ws_bytes = 256, pay_bytes = (size_t)(pair ? 2 * pay_stride : pay_ints) * sizeof(int);
 
   const long long t_0 = g1_time_on() ? g1_now() : 0;
-  long long t_1 = 0, t_2 = 0;
+  long long t_1 = 0, t_1s = 0, t_2 = 0;
 #ifdef MVG_VULKAN
   int *d_ws = (int *)mvc::dev_alloc(ws_bytes);
   int *d_pay = (int *)mvc::dev_alloc(pay_bytes);
@@ -259,6 +259,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         r = mvc::frame_super(build, fr, *sp, st, s_ref);
       if (r)
         return r;
+      if (g1_time_on())
+        t_1s = g1_now();
       // the dispatches of one search (sa against sb into p1), or with x2 of both (the pair kernels, grid z 2: sa
       // against sb into p1, sb against sa into p2)
       auto issue_seq = [&](bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2) -> cudaError_t {
@@ -491,13 +493,14 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   {
     G1Time &t = g1_time();
     t.pre += t_1 - t_0;
-    t.iss += t_2 - t_1;
+    t.sup += t_1s - t_1;
+    t.iss += t_2 - t_1s;
     t.wait += t_3 - t_2;
     t.post += g1_now() - t_3;
     const long long n = ++t.n;
     if (n % 2000 == 0)
-      std::fprintf(stderr, "g1time %lld calls: us/call pre %.1f issue %.1f wait %.1f post %.1f\n", n, t.pre / 1e3 / n,
-        t.iss / 1e3 / n, t.wait / 1e3 / n, t.post / 1e3 / n);
+      std::fprintf(stderr, "g1time %lld calls: us/call pre %.1f supers %.1f issue %.1f wait %.1f post %.1f\n", n,
+        t.pre / 1e3 / n, t.sup / 1e3 / n, t.iss / 1e3 / n, t.wait / 1e3 / n, t.post / 1e3 / n);
   }
   return rc;
 }
