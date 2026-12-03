@@ -1,12 +1,13 @@
 // CudaMAnalyseP engine 1 on the GPU (mvc::gnsearch1_dev, called by mvcuda_gnsearch_token): the host side of the
 // hierarchical tile search, whose kernels are in Sources/slang/gnsearch1.slang. Blocks 16x16, overlap 8, pel 1, luma,
-// 8..16-bit samples (the kernels search a 16-bit pyramid of their own, built from the super clip's level 0).
+// 8..16-bit samples. The kernels read the levels of the super frames (frame_super: the super clip's pyramid with its
+// reduction filter and padding) in place, 8-bit supers as bytes (kernels without suffix), deeper ones as 16-bit words
+// (the _16 kernels).
 //
 // Dispatches of one search, all on the call's stream, no host wait inside:
-//   k_g1_pyr(_16) (pyramid of both frames; a second dispatch from level 6 for more than 7 levels), k_g1_pad (edge
-//   replication, clears the histograms), then per level, coarsest first: k_g1_top (coarsest), k_g1_plain (levels with
-//   fewer than CELLS_MIN blocks), k_g1_cells (the others and level 0); each level writes its payload level, the next
-//   level reads its parents there; then the payload goes to pinned host memory (k_pay_out_s).
+//   k_g1_clear (histograms and global keys), then per level, coarsest first: k_g1_top (coarsest), k_g1_plain (levels
+//   with fewer than CELLS_MIN blocks), k_g1_cells (the others and level 0); each level writes its payload level, the
+//   next level reads its parents there; then the payload goes to pinned host memory (k_pay_out_s).
 // On CUDA the sequence runs as the graph of a pooled context (mvcuda_gnsearch_pool.h); on Vulkan it is recorded per call.
 #define MVC_PIX8 1
 #include "mvcuda_internal.h"
@@ -34,8 +35,9 @@ namespace
   // the Slang struct G1Args, field by field
   struct G1Args
   {
-    int w, h, pitch, alloc_h;
-    int o_src, o_ref;
+    int w, h, pitch, eh;
+    int org, ns;
+    int hpad, vpad;
     int nbx, nby;
     int area_w, area_h, hpad_s, vpad_s;
     int lambda;
@@ -46,46 +48,18 @@ namespace
     int o_cgk;
     int words;
   };
-  static_assert(sizeof(G1Args) == 22 * sizeof(int), "G1Args layout");
+  static_assert(sizeof(G1Args) == 24 * sizeof(int), "G1Args layout");
 
-  // the Slang struct G1PyrArgs, field by field
-  struct G1PyrArgs
+  // the Slang struct G1ClrArgs
+  struct G1ClrArgs
   {
-    int W, H;
-    int base, nlev;
-    int ew, hpad, vpad;
-    int frame;
-    int ngx;
     int o_zero, nzero;
   };
-  static_assert(sizeof(G1PyrArgs) == 11 * sizeof(int), "G1PyrArgs layout");
 
   // as the Slang constants
-  const int PADL = 32, PADR = 96, FILL = 32, GW = 65, NBINS = GW * GW;
+  const int GW = 65, NBINS = GW * GW;
   // levels with at least this many blocks (and level 0) run as tiles of shared cells, the others one wave per block
   const int CELLS_MIN = 4000;
-
-  struct Geo
-  {
-    int w, h, pitch, alloc_h, off;
-  };
-
-  // plane k of a pyramid frame (as geo_of in the kernels)
-  Geo g1_geo(int W, int H, int k)
-  {
-    Geo g = {};
-    int off = 0;
-    for (int j = 0; j <= k; j++)
-    {
-      g.w = W >> j;
-      g.h = H >> j;
-      g.pitch = (PADL + g.w + PADR + 63) & ~63;
-      g.alloc_h = PADL + g.h + PADR;
-      g.off = off;
-      off += g.pitch * g.alloc_h;
-    }
-    return g;
-  }
 }
 
 int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, const std::shared_ptr<mvc::DevFrame> &fs,
@@ -121,19 +95,18 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   }
   if (payload_words < words)
     return -4;
-  // the pyramid planes must hold every level's blocks
-  const int W = sp->width, H = sp->height;
+  // the super's level planes must hold every level's blocks
   for (int l = 0; l < nl; l++)
   {
-    const Geo g = g1_geo(W, H, l);
-    if (g.w < nbx[l] * step + ov || g.h < nby[l] * step + ov)
+    MvCudaPlaneDims d = {};
+    mvc::plane_dims(*sp, l, 0, d);
+    if (d.w < nbx[l] * step + ov || d.h < nby[l] * step + ov)
       return -4;
   }
-  const Geo gl = g1_geo(W, H, nl - 1);
-  const int frame = gl.off + gl.pitch * gl.alloc_h; // samples per pyramid frame (a multiple of 64)
   // payload buffer: the payload, then the histograms (NBINS per level) and the global keys (one per level)
   const int o_bins = (words + 63) & ~63, o_gk = o_bins + nl * NBINS, pay_ints = o_gk + nl;
-  const size_t ws_bytes = (size_t)2 * frame * sizeof(uint16_t), pay_bytes = (size_t)pay_ints * sizeof(int);
+  // the kernels read the super planes in place: no workspace (the pooled context still holds a minimal one)
+  const size_t ws_bytes = 256, pay_bytes = (size_t)pay_ints * sizeof(int);
 
 #ifdef MVG_VULKAN
   int *d_ws = (int *)mvc::dev_alloc(ws_bytes);
@@ -160,90 +133,32 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         r = mvc::frame_super(build, fr, *sp, st, s_ref);
       if (r)
         return r;
-      const mvc::DevPlane &p0s = s_src->pl[0], &p0r = s_ref->pl[0];
-      uint16_t *pyr = (uint16_t *)d_ws;
       auto issue = [&]() -> cudaError_t {
         cudaError_t e = cudaSuccess;
-        // pyramid of both frames
-        G1PyrArgs pa = {};
-        pa.W = W;
-        pa.H = H;
-        pa.ew = p0s.d.ew;
-        pa.hpad = p0s.d.hpad;
-        pa.vpad = p0s.d.vpad;
-        pa.frame = frame;
-        for (int base = 0; base < nl - 1 && e == cudaSuccess; base += 6)
         {
-          pa.base = base;
-          pa.nlev = std::min(6, nl - 1 - base);
-          const Geo gb = g1_geo(W, H, base);
+          // clear the histograms and global keys
+          G1ClrArgs ca = {};
+          ca.o_zero = o_bins;
+          ca.nzero = pay_ints - o_bins;
           mvg::Args g;
-          g.val("p", pa);
-          if (base == 0)
-          {
-            mvg::BufTab<uint8_t, 4> t = {};
-            t.n = 2;
-            t.p[0] = (const uint8_t *)p0s.sub[0];
-            t.p[1] = (const uint8_t *)p0r.sub[0];
-            t.p[2] = t.p[0];
-            t.p[3] = t.p[0];
-            g.tab("planes", t);
-          }
-          else
-          {
-            // levels above 6 read level base of the pyramid itself (the planes are not read then)
-            mvg::BufTab<uint8_t, 4> t = {};
-            t.n = 1;
-            for (int i = 0; i < 4; i++)
-              t.p[i] = (const uint8_t *)p0s.sub[0];
-            g.tab("planes", t);
-          }
-          g.rw("pyr", pyr);
-          e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_pyr_16) : MVG_KERNEL(k_g1_pyr), dim3((gb.w + 63) / 64, (gb.h + 63) / 64, 2),
-            dim3(256), st, g);
-        }
-        if (nl == 1 && e == cudaSuccess)
-        {
-          // one level: level 0 only (the copy of the tile kernel without coarser levels)
-          pa.base = 0;
-          pa.nlev = 0;
-          mvg::BufTab<uint8_t, 4> t = {};
-          t.n = 2;
-          t.p[0] = (const uint8_t *)p0s.sub[0];
-          t.p[1] = (const uint8_t *)p0r.sub[0];
-          t.p[2] = t.p[0];
-          t.p[3] = t.p[0];
-          mvg::Args g;
-          g.val("p", pa).tab("planes", t).rw("pyr", pyr);
-          e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_pyr_16) : MVG_KERNEL(k_g1_pyr), dim3((W + 63) / 64, (H + 63) / 64, 2),
-            dim3(256), st, g);
-        }
-        if (e != cudaSuccess)
-          return e;
-        {
-          const int pad_max = 2 * FILL * (W + 2 * FILL) + H * 2 * FILL;
-          pa.base = 0;
-          pa.nlev = 0;
-          pa.ngx = (pad_max + 255) / 256;
-          pa.o_zero = o_bins;
-          pa.nzero = pay_ints - o_bins;
-          mvg::Args g;
-          g.val("p", pa).rw("pyr", pyr).rw("pay", d_pay);
-          e = mvg::dispatch(MVG_KERNEL(k_g1_pad), dim3(pa.ngx, nl, 2), dim3(256), st, g);
+          g.val("p", ca).rw("pay", d_pay);
+          e = mvg::dispatch(MVG_KERNEL(k_g1_clear), dim3((ca.nzero + 255) / 256), dim3(256), st, g);
           if (e != cudaSuccess)
             return e;
         }
         for (int l = nl - 1; l >= 0; l--)
         {
-          const Geo g = g1_geo(W, H, l);
-          const mvc::DevPlane &ps = s_src->pl[l * 3];
+          // level l of both supers, read in place (the same geometry in both)
+          const mvc::DevPlane &ps = s_src->pl[l * 3], &pr = s_ref->pl[l * 3];
           G1Args a = {};
-          a.w = g.w;
-          a.h = g.h;
-          a.pitch = g.pitch;
-          a.alloc_h = g.alloc_h;
-          a.o_src = g.off;
-          a.o_ref = frame + g.off;
+          a.w = ps.d.w;
+          a.h = ps.d.h;
+          a.pitch = ps.d.ew;
+          a.eh = ps.d.eh;
+          a.org = ps.d.vpad * ps.d.ew + ps.d.hpad;
+          a.ns = ps.d.ew * ps.d.eh;
+          a.hpad = ps.d.hpad;
+          a.vpad = ps.d.vpad;
           a.nbx = nbx[l];
           a.nby = nby[l];
           // search limits as MAnalyse: the super plane or the block grid, whichever is larger, plus hpad >> level
@@ -271,22 +186,20 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           a.words = l == 0 ? words : 0;
           const int nblk = nbx[l] * nby[l];
           mvg::Args k;
-          k.val("a", a).ro("p4", (const uint32_t *)pyr);
+          k.val("a", a)
+            .ro("s4", (const uint32_t *)ps.sub[0])
+            .ro("s1", (const uint32_t *)ps.sub[0])
+            .ro("r4", (const uint32_t *)pr.sub[0])
+            .ro("r1", (const uint32_t *)pr.sub[0])
+            .rw("pay", d_pay);
           if (top)
-          {
-            k.rw("pay", d_pay);
-            e = mvg::dispatch(MVG_KERNEL(k_g1_top), dim3(nblk), dim3(256), st, k);
-          }
+            e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_top_16) : MVG_KERNEL(k_g1_top), dim3(nblk), dim3(256), st, k);
           else if (l > 0 && nblk < CELLS_MIN)
-          {
-            k.rw("pay", d_pay);
-            e = mvg::dispatch(MVG_KERNEL(k_g1_plain), dim3((nblk + 7) / 8), dim3(256), st, k);
-          }
+            e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_plain_16) : MVG_KERNEL(k_g1_plain), dim3((nblk + 7) / 8), dim3(256),
+              st, k);
           else
-          {
-            k.ro("pw", (const uint32_t *)pyr).rw("pay", d_pay);
-            e = mvg::dispatch(MVG_KERNEL(k_g1_cells), dim3((nbx[l] + 7) / 8, (nby[l] + 7) / 8), dim3(256), st, k);
-          }
+            e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_cells_16) : MVG_KERNEL(k_g1_cells),
+              dim3((nbx[l] + 7) / 8, (nby[l] + 7) / 8), dim3(256), st, k);
           if (e != cudaSuccess)
             return e;
         }
