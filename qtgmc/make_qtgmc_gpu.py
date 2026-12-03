@@ -112,6 +112,7 @@ def main():
             'global QTGMC_gpu_nvenc_args = "" # with QTGMC_gpu_nvenc: further CudaNVENCAnalyse arguments, e.g. """, channels="yuv", qp=20"""\n'
             'global QTGMC_searchp = false # true = MAnalyse vectors from the parallel block search CudaMAnalyseP (GPU only: needs QTGMC_gpu = true, else an error); luma only, 8 bit\n'
             'global QTGMC_searchp_satd = 0 # with QTGMC_searchp: CudaMAnalyseP satd (0 SAD; 1 search with SATD, output SAD; 2 SAD search, SATD check of the best positions per block)\n'
+            'global QTGMC_searchp_engine = 0 # with QTGMC_searchp: 0 = current parallel search, 1 = hierarchical cell search; engine 1 supports only blksize 16 / overlap 8 / pel 1 / satd 0, i.e. QTGMC Fast-type settings, else CudaMAnalyseP gives its error\n'
             '# QTGMC_gpu_search, QTGMC_gpu_edi, QTGMC_gpu_out (not declared here): each part follows QTGMC_gpu unless the script sets it to false after Import\n'
             '#   _search: the search clip by cudafilters.dll (needs LoadPlugin of it); _edi: NNEDI3 by CudaNNEDI3; _out: the output side (MCompensate, MDegrain, resharp, limits, back blend, repair, noise restore)\n'
             'global QTGMC_gpu_tokens = true # with the GPU search clip: it stays on the device, MSuper / MAnalyse read it there\n'
@@ -139,7 +140,7 @@ def main():
         pp = ['isb', 'delta', 'blksize', 'overlap', 'lambda', 'lsad', 'pnew', 'pzero', 'pglobal', 'global', 'plevel']
 
         def pcall(fn):
-            return 'c.%s( %s, chroma=chroma, satd=QTGMC_searchp_satd )' % (fn, ', '.join('%s=%s' % (q, q) for q in pp))
+            return 'c.%s( %s, chroma=chroma, satd=QTGMC_searchp_satd, engine=QTGMC_searchp_engine )' % (fn, ', '.join('%s=%s' % (q, q) for q in pp))
 
         nv = ('nv_clip.CudaNVOFAnalyse( isb=isb, delta=delta, blksize=blksize, blksizeV=blksizeV, overlap=overlap, overlapV=overlapV, '
               'pel=nv_pel, hpad=nv_hpad, vpad=nv_vpad, chroma=chroma, preset=QTGMC_gpu_nvof_preset )')
