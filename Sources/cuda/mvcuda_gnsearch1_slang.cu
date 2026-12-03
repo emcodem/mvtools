@@ -45,6 +45,7 @@ __device__ __forceinline__ void mvc_g1_ph_add(int i, unsigned long long dt)
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <string>
 
@@ -98,6 +99,26 @@ namespace
   }
   // coarse levels with at most this many blocks run one group per block (k_g1_pgrp: short latency); environment
   // MVG_GNS_PGRP: another limit (0: off)
+  // development: host time split of the calls, printed every 2000 calls with environment MVG_GNS_T=1
+  struct G1Time
+  {
+    std::atomic<long long> n{0}, pre{0}, iss{0}, wait{0}, post{0};
+  };
+  G1Time &g1_time()
+  {
+    static G1Time t;
+    return t;
+  }
+  bool g1_time_on()
+  {
+    static const bool r = std::getenv("MVG_GNS_T") != nullptr;
+    return r;
+  }
+  long long g1_now()
+  {
+    return (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
   int pgrp_max()
   {
     static const int r = [] {
@@ -202,6 +223,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   const int pay_stride = (pay_ints + 63) & ~63;
   const size_t ws_bytes = 256, pay_bytes = (size_t)(pair ? 2 * pay_stride : pay_ints) * sizeof(int);
 
+  const long long t_0 = g1_time_on() ? g1_now() : 0;
+  long long t_1 = 0, t_2 = 0;
 #ifdef MVG_VULKAN
   int *d_ws = (int *)mvc::dev_alloc(ws_bytes);
   int *d_pay = (int *)mvc::dev_alloc(pay_bytes);
@@ -228,6 +251,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
   if (!rc)
     rc = mvc::leased_call(in, 2, [&](cudaStream_t st) -> int {
+      if (g1_time_on())
+        t_1 = g1_now();
       const mvc::SuperBuildFn build = px16 ? &mvc16::super_build_dev : &mvc8::super_build_dev;
       int r = mvc::frame_super(build, fs, *sp, st, s_src);
       if (!r)
@@ -415,6 +440,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 #else
       cudaError_t err = mvc_gnpool::graph_run(st, pool, ctx, issue);
 #endif
+      if (g1_time_on())
+        t_2 = g1_now();
       if (err == cudaSuccess)
         err = cudaGetLastError();
       if (err != cudaSuccess)
@@ -424,6 +451,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       }
       return 0;
     }, issue_here());
+  const long long t_3 = g1_time_on() ? g1_now() : 0;
 #ifndef MVG_VULKAN
   if (!rc && std::getenv("MVG_GNS_PH"))
   {
@@ -459,5 +487,17 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   if (ctx)
     mvc_gnpool::ctx_release(ctx);
 #endif
+  if (g1_time_on() && t_2)
+  {
+    G1Time &t = g1_time();
+    t.pre += t_1 - t_0;
+    t.iss += t_2 - t_1;
+    t.wait += t_3 - t_2;
+    t.post += g1_now() - t_3;
+    const long long n = ++t.n;
+    if (n % 2000 == 0)
+      std::fprintf(stderr, "g1time %lld calls: us/call pre %.1f issue %.1f wait %.1f post %.1f\n", n, t.pre / 1e3 / n,
+        t.iss / 1e3 / n, t.wait / 1e3 / n, t.post / 1e3 / n);
+  }
   return rc;
 }
