@@ -112,8 +112,8 @@ struct BCtx
     {
         const int k = vcode(vx, vy);
         bool r = false;
-        for (int i = 0; i < n; i++)
-            r = r || c[i] == k;
+        [ForceUnroll] for (int i = 0; i < 5; i++) // unrolled: constant indices keep c in registers
+            r = r || (i < n && c[i] == k);
         return r;
     }
 };
@@ -679,6 +679,21 @@ void refine9<let W16 : bool>(StructuredBuffer<uint> r1, int rb, int pitch, int n
     }
 }
 
+// the cost rules of block b of the tile, read from shared memory where they are used (fewer live registers)
+BCtx tile_ctx(int b)
+{
+    BCtx c;
+    c.px = c_bpx[b];
+    c.py = c_bpy[b];
+    c.nlam = c_blam[b];
+    c.gx = c_bgx[b];
+    c.gy = c_bgy[b];
+    c.n = c_bn[b];
+    [ForceUnroll] for (int i = 0; i < 5; i++)
+        c.c[i] = c_bsp[b * 5 + i];
+    return c;
+}
+
 void cells_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
     StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, RWStructuredBuffer<int> pay)
 {
@@ -772,16 +787,7 @@ void cells_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffe
     const bool cvalid = cbx < a.nbx && cby < a.nby;
     const int c0 = (b >> 3) * 9 + (b & 7), x0 = cbx * 8, y0 = cby * 8;
     const Lim L = lim_of(a, x0, y0);
-    BCtx bc;
-    bc.px = cvalid ? c_bpx[b] : 0;
-    bc.py = cvalid ? c_bpy[b] : 0;
-    bc.nlam = cvalid ? c_blam[b] : 0;
-    bc.gx = cvalid ? c_bgx[b] : 0;
-    bc.gy = cvalid ? c_bgy[b] : 0;
-    bc.n = cvalid ? c_bn[b] : 0;
-    [ForceUnroll] for (int i = 0; i < 5; i++)
-        bc.c[i] = cvalid ? c_bsp[b * 5 + i] : -1;
-    const int px = bc.px, py = bc.py;
+    const int px = cvalid ? c_bpx[b] : 0, py = cvalid ? c_bpy[b] : 0;
     uint64_t best = ~0ull;
     uint bs = 0;
     if (cvalid)
@@ -792,7 +798,7 @@ void cells_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffe
                 continue;
             const int o = q * 81 + c0;
             const uint sad = c_csad[o] + c_csad[o + 1] + c_csad[o + 9] + c_csad[o + 10];
-            const uint64_t k = cost_key(a, bc, sad, vx, vy);
+            const uint64_t k = cost_key(a, tile_ctx(b), sad, vx, vy);
             if (k < best)
             {
                 best = k;
@@ -825,7 +831,7 @@ void cells_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffe
                 if (((dx | dy) != 0 || none) && L.ok(vx, vy))
                 {
                     const uint sad = acc[(dy + 1) * 3 + dx + 1];
-                    const uint64_t k = cost_key(a, bc, sad, vx, vy);
+                    const uint64_t k = cost_key(a, tile_ctx(b), sad, vx, vy);
                     if (k < best)
                     {
                         best = k;
