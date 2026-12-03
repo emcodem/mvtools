@@ -342,6 +342,32 @@ uint64_t wave_xor64(uint64_t v, int m)
     return (uint64_t(hi) << 32) | uint64_t(lo);
 }
 
+static const int GB = 8; // positions in flight per wave of the one-wave-per-block searches (fewer round trips)
+
+// as eval_group, up to GB positions
+void eval_group8<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, G1Args a, int rb, uint4 s,
+    int qx[GB], int qy[GB], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
+{
+    uint4 r[GB];
+    [ForceUnroll] for (int j = 0; j < GB; j++)
+    {
+        r[j] = uint4(0, 0, 0, 0);
+        if (((m >> j) & 1u) != 0)
+            r[j] = load8<W16>(r4, r1, rb + qy[j] * a.pitch + qx[j], a.ns);
+    }
+    [ForceUnroll] for (int j = 0; j < GB; j++)
+        if (((m >> j) & 1u) != 0)
+        {
+            const uint sad = uint(wave_sum(int(sad4(s, r[j]))));
+            const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
+            if (k < best)
+            {
+                best = k;
+                bsad = sad;
+            }
+        }
+}
+
 // one wave per block, lane = half a row (8 samples): up to GS positions (bit mask m, the same in every lane of the
 // wave), loads first, then SAD sums over the wave and keys. rb: sample index of the lane's samples at vector 0.
 void eval_group<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, G1Args a, int rb, uint4 s,
@@ -379,21 +405,18 @@ void square_wave<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<ui
     BCtx bc, inout uint64_t best, inout uint bsad)
 {
     const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
-    for (int base = 0; base < 8; base += GS)
+    int qx[GB], qy[GB];
+    uint m = 0;
+    [ForceUnroll] for (int j = 0; j < GB; j++)
     {
-        int qx[GS], qy[GS];
-        uint m = 0;
-        [ForceUnroll] for (int j = 0; j < GS; j++)
-        {
-            const int q = base + j + (base + j >= 4 ? 1 : 0); // 0..8 without the centre 4
-            const int dyo = q / 3 - 1, dxo = q - (q / 3) * 3 - 1;
-            qx[j] = wx + dxo;
-            qy[j] = wy + dyo;
-            if (L.ok(qx[j], qy[j]))
-                m |= 1u << j;
-        }
-        eval_group<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
+        const int q = j + (j >= 4 ? 1 : 0); // 0..8 without the centre 4
+        const int dyo = q / 3 - 1, dxo = q - (q / 3) * 3 - 1;
+        qx[j] = wx + dxo;
+        qy[j] = wy + dyo;
+        if (L.ok(qx[j], qy[j]))
+            m |= 1u << j;
     }
+    eval_group8<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
 }
 
 // the level's search around the best vector, one wave per block (every lane of the wave takes the same path: the
@@ -405,19 +428,17 @@ void search_wave<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<ui
     {
         int cx = cvx(key_code(best)), cy = cvy(key_code(best));
         const uint64_t k0 = best;
-        for (int base = 0; base < 6; base += GS)
         {
-            int qx[GS], qy[GS];
+            int qx[GB], qy[GB];
             uint m = 0;
-            [ForceUnroll] for (int j = 0; j < GS; j++)
+            [ForceUnroll] for (int j = 0; j < GB; j++)
             {
-                const int d = base + j;
-                qx[j] = cx + hex_dx(d);
-                qy[j] = cy + hex_dy(d);
-                if (d < 6 && L.ok(qx[j], qy[j]))
+                qx[j] = cx + hex_dx(j);
+                qy[j] = cy + hex_dy(j);
+                if (j < 6 && L.ok(qx[j], qy[j]))
                     m |= 1u << j;
             }
-            eval_group<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
+            eval_group8<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
         }
         if (best != k0)
         {
@@ -446,22 +467,24 @@ void search_wave<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<ui
         square_wave<W16>(r4, r1, a, rb, s, L, bc, best, bsad);
         return;
     }
-    // exhaustive +-rad around a fixed centre (type 4 with rad 1 is the same box)
+    // exhaustive +-rad around a fixed centre (type 4 with rad 1 is the same box): the np - 1 positions without the
+    // centre, GB at a time
     const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
-    const int D = 2 * a.rad + 1, np = D * D;
-    for (int base = 0; base < np; base += GS)
+    const int D = 2 * a.rad + 1, np = D * D, nc = np >> 1;
+    for (int base = 0; base < np - 1; base += GB)
     {
-        int qx[GS], qy[GS];
+        int qx[GB], qy[GB];
         uint m = 0;
-        [ForceUnroll] for (int j = 0; j < GS; j++)
+        [ForceUnroll] for (int j = 0; j < GB; j++)
         {
-            const int q = base + j, dyo = q / D - a.rad, dxo = q - (q / D) * D - a.rad;
+            const int q0 = base + j, q = q0 + (q0 >= nc ? 1 : 0);
+            const int dyo = q / D - a.rad, dxo = q - (q / D) * D - a.rad;
             qx[j] = wx + dxo;
             qy[j] = wy + dyo;
-            if (q < np && (dxo | dyo) != 0 && L.ok(qx[j], qy[j]))
+            if (q0 < np - 1 && L.ok(qx[j], qy[j]))
                 m |= 1u << j;
         }
-        eval_group<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
+        eval_group8<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
     }
 }
 
@@ -608,23 +631,13 @@ void plain_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffe
         const uint4 s = load8<W16>(s4, s1, rb, a.ns);
         uint64_t best = ~0ull;
         uint bsad = 0;
-        for (int base = 0; base < n; base += GS)
         {
-            int qx[GS], qy[GS];
+            // the candidates (at most 8) in one batch
             uint m = 0;
-            [ForceUnroll] for (int j = 0; j < GS; j++)
-            {
-                const int q = base + j;
-                qx[j] = 0;
-                qy[j] = 0;
-                if (q < n)
-                {
-                    qx[j] = cx[q];
-                    qy[j] = cy[q];
+            [ForceUnroll] for (int j = 0; j < GB; j++)
+                if (j < n)
                     m |= 1u << j;
-                }
-            }
-            eval_group<W16>(r4, r1, a, rb, s, qx, qy, m, bc, best, bsad);
+            eval_group8<W16>(r4, r1, a, rb, s, cx, cy, m, bc, best, bsad);
         }
         search_wave<W16>(r4, r1, a, rb, s, L, bc, best, bsad);
         code = key_code(best);
@@ -1307,11 +1320,29 @@ groupshared uint l_mask[32];
 groupshared uint l_sad[1024];
 groupshared int l_blk[1024];
 groupshared int l_cnt;
+groupshared uint l_any;
 
-// the list of the blocks to rescue (one group): MAnalyse's scan order (rows top to bottom; with meander the odd rows
-// right to left), from the third block of the plane on; a block is rescued when its SAD exceeds
-// bsad + bsad * (blocks rescued before it) / 16. The candidates of a chunk of the scan are marked in parallel, one
-// thread walks them in scan order.
+// scan position sidx of MAnalyse's order (rows top to bottom; with meander the odd rows right to left) -> block index
+int scan_blk(G1Args a, int sidx)
+{
+    const int row = sidx / a.nbx;
+    int col = sidx - row * a.nbx;
+    if (a.meander != 0 && (row & 1) != 0)
+        col = a.nbx - 1 - col;
+    return row * a.nbx + col;
+}
+
+// a candidate of the rescue: from the third block on, SAD above bsad (the lowest threshold)
+bool bad_cand(G1Args a, RWStructuredBuffer<int> pay, int b)
+{
+    const int sad = pay[a.o_pay + 1 + 3 * b + 2];
+    return b > 1 && (a.bsad < 0 || sad > a.bsad);
+}
+
+// the list of the blocks to rescue (one group): in MAnalyse's scan order from the third block of the plane on, a block
+// is rescued when its SAD exceeds bsad + bsad * (blocks rescued before it) / 16. Each thread first tests its 32 blocks
+// of a span of 32768 scan positions with independent loads (chunk c of 1024 positions: bit c); only the chunks with
+// candidates (usually none) are then walked in scan order by one thread.
 [shader("compute")]
 [numthreads(1024, 1, 1)]
 void k_g1_bsel(uint3 gtid : SV_GroupThreadID, uniform G1Args a, uniform RWStructuredBuffer<int> pay)
@@ -1319,49 +1350,60 @@ void k_g1_bsel(uint3 gtid : SV_GroupThreadID, uniform G1Args a, uniform RWStruct
     const int tid = int(gtid.x), nblk = a.nbx * a.nby;
     if (tid == 0)
         l_cnt = 0;
-    for (int base = 0; base < nblk; base += 1024) // the same trip count in every thread
+    for (int span = 0; span < nblk; span += 32768) // the same trip count in every thread
     {
-        if (tid < 32)
-            l_mask[tid] = 0;
-        GroupMemoryBarrierWithGroupSync();
-        const int sidx = base + tid;
-        if (sidx < nblk)
+        if (tid == 0)
+            l_any = 0;
+        uint fl = 0;
+        [ForceUnroll] for (int c = 0; c < 32; c++)
         {
-            const int row = sidx / a.nbx;
-            int col = sidx - row * a.nbx;
-            if (a.meander != 0 && (row & 1) != 0)
-                col = a.nbx - 1 - col;
-            const int b = row * a.nbx + col;
-            const int sad = pay[a.o_pay + 1 + 3 * b + 2];
-            if (b > 1 && (a.bsad < 0 || sad > a.bsad))
+            const int sidx = span + c * 1024 + tid;
+            if (sidx < nblk && bad_cand(a, pay, scan_blk(a, sidx)))
+                fl |= 1u << uint(c);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (fl != 0u)
+            InterlockedOr(l_any, fl);
+        GroupMemoryBarrierWithGroupSync();
+        uint chunks = l_any; // the same in every thread
+        while (chunks != 0u)
+        {
+            const int c = int(firstbitlow(chunks));
+            chunks &= chunks - 1u;
+            if (tid < 32)
+                l_mask[tid] = 0;
+            GroupMemoryBarrierWithGroupSync();
+            if (((fl >> uint(c)) & 1u) != 0)
             {
-                l_sad[tid] = uint(sad);
+                const int b = scan_blk(a, span + c * 1024 + tid);
+                l_sad[tid] = uint(pay[a.o_pay + 1 + 3 * b + 2]);
                 l_blk[tid] = b;
                 InterlockedOr(l_mask[tid >> 5], 1u << uint(tid & 31));
             }
-        }
-        GroupMemoryBarrierWithGroupSync();
-        if (tid == 0)
-        {
-            int cnt = l_cnt;
-            for (int w = 0; w < 32; w++)
+            GroupMemoryBarrierWithGroupSync();
+            if (tid == 0)
             {
-                uint m = l_mask[w];
-                while (m != 0u)
+                int cnt = l_cnt;
+                for (int w = 0; w < 32; w++)
                 {
-                    const int i = w * 32 + int(firstbitlow(m));
-                    m &= m - 1u;
-                    const int64_t thr = int64_t(a.bsad) + (int64_t(a.bsad) * int64_t(cnt)) / 16;
-                    if (int64_t(l_sad[i]) > thr)
+                    uint m = l_mask[w];
+                    while (m != 0u)
                     {
-                        pay[a.o_list + 1 + cnt] = l_blk[i];
-                        cnt++;
+                        const int i = w * 32 + int(firstbitlow(m));
+                        m &= m - 1u;
+                        const int64_t thr = int64_t(a.bsad) + (int64_t(a.bsad) * int64_t(cnt)) / 16;
+                        if (int64_t(int(l_sad[i])) > thr)
+                        {
+                            pay[a.o_list + 1 + cnt] = l_blk[i];
+                            cnt++;
+                        }
                     }
                 }
+                l_cnt = cnt;
             }
-            l_cnt = cnt;
+            GroupMemoryBarrierWithGroupSync();
         }
-        GroupMemoryBarrierWithGroupSync();
+        GroupMemoryBarrierWithGroupSync(); // l_any read by every thread before the next span clears it
     }
     if (tid == 0)
         pay[a.o_list] = l_cnt;
