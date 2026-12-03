@@ -88,6 +88,9 @@ namespace mvc
     int esize = 2;   // bytes per sample
     DevPlane pl[MVCUDA_MAX_LEVELS * 3];
     cudaEvent_t ready = nullptr; // recorded after the build when the builder did not wait for it (pooled event)
+    // all planes in one pooled buffer (the builder's), freed as one; nullptr: every plane is its own pooled buffer
+    void *block = nullptr;
+    size_t block_bytes = 0;
     DevSuper() = default;
     DevSuper(const DevSuper &) = delete;
     DevSuper &operator=(const DevSuper &) = delete;
@@ -268,6 +271,17 @@ namespace mvc
   void keyed_clear();
   // frees the pooled contexts (buffers, executable graphs) of CudaMAnalyseP's search (mvcuda_gnsearch_slang.cu)
   void gnsearch_pool_clear();
+  // CUDA: the dispatches of issue() (mvg::dispatch calls only, nothing else) on st through an executable graph kept by
+  // the exact dispatch list (kernels, launch shapes, argument bytes): a list seen before costs one graph launch. The same
+  // list must not run on two streams at once (it writes the same buffers). Direct dispatches when MVG_SUPER_GRAPH=0,
+  // while mvg collects for an outer chain, on Vulkan, or when no graph can be made.
+#ifdef MVG_VULKAN
+  inline cudaError_t graph_cache_run(cudaStream_t, const std::function<cudaError_t()> &issue) { return issue(); }
+  inline void graph_cache_clear() {}
+#else
+  cudaError_t graph_cache_run(cudaStream_t st, const std::function<cudaError_t()> &issue);
+  void graph_cache_clear();
+#endif
   // CudaMAnalyseP engine 1 (mvcuda_gnsearch1_slang.cu): the search of one frame pair, payload as mvcuda_gnsearch_token;
   // with payload2 also the search of fr against fs (into payload2) in the same dispatches
   int gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, const std::shared_ptr<DevFrame> &fs,
