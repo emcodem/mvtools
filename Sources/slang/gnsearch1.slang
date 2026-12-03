@@ -1402,9 +1402,7 @@ bool bad_cand(G1Args a, RWStructuredBuffer<int> pay, int b)
 // is rescued when its SAD exceeds bsad + bsad * (blocks rescued before it) / 16. Each thread first tests its 32 blocks
 // of a span of 32768 scan positions with independent loads (chunk c of 1024 positions: bit c); only the chunks with
 // candidates (usually none) are then walked in scan order by one thread.
-[shader("compute")]
-[numthreads(1024, 1, 1)]
-void k_g1_bsel(uint3 gtid : SV_GroupThreadID, uniform G1Args a, uniform RWStructuredBuffer<int> pay)
+void bsel_body(uint3 gtid, G1Args a, RWStructuredBuffer<int> pay)
 {
     const int tid = int(gtid.x), nblk = a.nbx * a.nby;
     if (tid == 0)
@@ -1466,6 +1464,13 @@ void k_g1_bsel(uint3 gtid : SV_GroupThreadID, uniform G1Args a, uniform RWStruct
     }
     if (tid == 0)
         pay[a.o_list] = l_cnt;
+}
+
+[shader("compute")]
+[numthreads(1024, 1, 1)]
+void k_g1_bsel(uint3 gtid : SV_GroupThreadID, uniform G1Args a, uniform RWStructuredBuffer<int> pay)
+{
+    bsel_body(gtid, a, pay);
 }
 
 static const int BG = 64;     // threads per group of k_g1_bres
@@ -1749,4 +1754,209 @@ void k_g1_bres_p2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1d, uniform RWStructuredBuffer<int> pay)
 {
     bres_body<true, true>(gid, gtid, a, s4, s1, REF_ARGS, pay);
+}
+
+// ---- pair batch: both directions of one frame pair in one dispatch ---------------------------------------------------
+// The group's z index selects the search: z 0 searches frame A (source) against frame B (reference) into pay, z 1
+// searches B against A into pay2. The bodies are the single-search bodies (a group touches only its own search's
+// payload buffer), so each payload is bit-identical to a single search. Planes: s4 / s1 frame A's level plane, r4 / r1
+// frame B's; pel 2: r4h..r1d B's sub-sample planes, q4h..q1d A's. The branch on z is uniform within a group, so the
+// group barriers of the bodies are reached by every thread of the group.
+#define PAIR_PEL1 uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, \
+    uniform StructuredBuffer<uint4> r4, uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay, \
+    uniform RWStructuredBuffer<int> pay2
+#define PAIR_PEL2 uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, \
+    uniform StructuredBuffer<uint4> r4, uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, \
+    uniform StructuredBuffer<uint> r1h, uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, \
+    uniform StructuredBuffer<uint4> r4d, uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint4> q4h, \
+    uniform StructuredBuffer<uint> q1h, uniform StructuredBuffer<uint4> q4v, uniform StructuredBuffer<uint> q1v, \
+    uniform StructuredBuffer<uint4> q4d, uniform StructuredBuffer<uint> q1d, uniform RWStructuredBuffer<int> pay, \
+    uniform RWStructuredBuffer<int> pay2
+#define REF_ONE_A s4, s1, s4, s1, s4, s1, s4, s1
+#define REF_ARGS_A s4, s1, q4h, q1h, q4v, q1v, q4d, q1d
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_clear_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1ClrArgs p,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+    const int i = int(gid.x) * 256 + int(gtid.x);
+    if (i < p.nzero)
+    {
+        if (gid.z == 0)
+            pay[p.o_zero + i] = 0;
+        else
+            pay2[p.o_zero + i] = 0;
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+    if (gid.z == 0)
+        top_body<false>(gid, gtid, a, s4, s1, r4, r1, pay);
+    else
+        top_body<false>(gid, gtid, a, r4, r1, s4, s1, pay2);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+    if (gid.z == 0)
+        top_body<true>(gid, gtid, a, s4, s1, r4, r1, pay);
+    else
+        top_body<true>(gid, gtid, a, r4, r1, s4, s1, pay2);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+    if (gid.z == 0)
+        plain_body<false, false>(gid, gtid, a, s4, s1, REF_ONE, pay);
+    else
+        plain_body<false, false>(gid, gtid, a, r4, r1, REF_ONE_A, pay2);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+    if (gid.z == 0)
+        plain_body<true, false>(gid, gtid, a, s4, s1, REF_ONE, pay);
+    else
+        plain_body<true, false>(gid, gtid, a, r4, r1, REF_ONE_A, pay2);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL2)
+{
+    if (gid.z == 0)
+        plain_body<false, true>(gid, gtid, a, s4, s1, REF_ARGS, pay);
+    else
+        plain_body<false, true>(gid, gtid, a, r4, r1, REF_ARGS_A, pay2);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL2)
+{
+    if (gid.z == 0)
+        plain_body<true, true>(gid, gtid, a, s4, s1, REF_ARGS, pay);
+    else
+        plain_body<true, true>(gid, gtid, a, r4, r1, REF_ARGS_A, pay2);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+    if (gid.z == 0)
+        cells_body<false, 0>(gid, gtid, a, s4, s1, r4, r1, pay);
+    else
+        cells_body<false, 0>(gid, gtid, a, r4, r1, s4, s1, pay2);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+    if (gid.z == 0)
+        cells_body<true, 0>(gid, gtid, a, s4, s1, r4, r1, pay);
+    else
+        cells_body<true, 0>(gid, gtid, a, r4, r1, s4, s1, pay2);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_b2_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+    if (gid.z == 0)
+        cells_body<false, 1>(gid, gtid, a, s4, s1, r4, r1, pay);
+    else
+        cells_body<false, 1>(gid, gtid, a, r4, r1, s4, s1, pay2);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_b2_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+    if (gid.z == 0)
+        cells_body<true, 1>(gid, gtid, a, s4, s1, r4, r1, pay);
+    else
+        cells_body<true, 1>(gid, gtid, a, r4, r1, s4, s1, pay2);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_g_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+    if (gid.z == 0)
+        cells_body<false, 2>(gid, gtid, a, s4, s1, r4, r1, pay);
+    else
+        cells_body<false, 2>(gid, gtid, a, r4, r1, s4, s1, pay2);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_g_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+    if (gid.z == 0)
+        cells_body<true, 2>(gid, gtid, a, s4, s1, r4, r1, pay);
+    else
+        cells_body<true, 2>(gid, gtid, a, r4, r1, s4, s1, pay2);
+}
+
+[shader("compute")]
+[numthreads(1024, 1, 1)]
+void k_g1_bsel_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+    if (gid.z == 0)
+        bsel_body(gtid, a, pay);
+    else
+        bsel_body(gtid, a, pay2);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+    if (gid.z == 0)
+        bres_body<false, false>(gid, gtid, a, s4, s1, REF_ONE, pay);
+    else
+        bres_body<false, false>(gid, gtid, a, r4, r1, REF_ONE_A, pay2);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+    if (gid.z == 0)
+        bres_body<true, false>(gid, gtid, a, s4, s1, REF_ONE, pay);
+    else
+        bres_body<true, false>(gid, gtid, a, r4, r1, REF_ONE_A, pay2);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL2)
+{
+    if (gid.z == 0)
+        bres_body<false, true>(gid, gtid, a, s4, s1, REF_ARGS, pay);
+    else
+        bres_body<false, true>(gid, gtid, a, r4, r1, REF_ARGS_A, pay2);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL2)
+{
+    if (gid.z == 0)
+        bres_body<true, true>(gid, gtid, a, s4, s1, REF_ARGS, pay);
+    else
+        bres_body<true, true>(gid, gtid, a, r4, r1, REF_ARGS_A, pay2);
 }

@@ -15,14 +15,94 @@
 #include "SuperParams64Bits.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <list>
+#include <map>
+#include <memory>
+#include <vector>
+
+// Engine 1 pair batch. QTGMC-style scripts search the same super clip twice, isb=true (frame n against n + delta) and
+// isb=false (frame n against n - delta), as two filter instances called independently from the Prefetch threads. The
+// backward search of frame lo = n and the forward search of frame hi = lo + delta use the same two pictures with the
+// roles swapped, so they run as one launch (mvcuda_gnsearch2_token, both searches in the same dispatches): the first
+// instance that asks for either starts the job and keeps the other direction's payload for the partner instance. The
+// payloads are those of single searches (bit-identical), only the launch is shared.
+//  - pairing: instances register their key (super clip, delta, every search parameter except isb); a job runs as a pair
+//    only while instances of both directions exist with the same key, else as a single search (no extra work)
+//  - jobs: keyed by (key, lo); the stored payload belongs to the partner direction. A partner that finds its job still
+//    running waits for it, at most PAIR_WAIT_MS, then searches alone. Finished jobs whose partner never asks (seeking,
+//    the end of the clip, a partner frame served from a cache) are dropped oldest first beyond PAIR_KEEP jobs or
+//    PAIR_KEEP_BYTES of payloads; a dropped payload only costs the partner a single search.
+//  - off: filter argument batch=false or environment MVG_GNS_BATCH=0
+namespace
+{
+  const int PAIR_WAIT_MS = 2000;
+  const size_t PAIR_KEEP = 64;
+  const size_t PAIR_KEEP_BYTES = size_t(192) << 20;
+
+  struct PairJob
+  {
+    int state = 0;         // 0 running, 1 done, 2 failed
+    int dir = 0;           // the stored direction: 0 lo against hi (isb=true at lo), 1 hi against lo (isb=false at hi)
+    std::vector<int> pay;  // the stored direction's payload
+  };
+  using PairId = std::pair<std::string, int>; // (key, lo)
+
+  struct PairReg
+  {
+    std::mutex m;
+    std::condition_variable cv;
+    std::map<std::string, std::pair<int, int>> inst; // key -> instances (isb=false, isb=true)
+    std::map<PairId, std::shared_ptr<PairJob>> jobs;
+    std::list<PairId> done;                          // finished jobs, oldest first
+    size_t done_bytes = 0;
+    std::atomic<long long> n_pair{ 0 }, n_hit{ 0 }, n_single{ 0 }, n_timeout{ 0 };
+  };
+  // never destroyed (filters may be destroyed during process exit)
+  PairReg &pair_reg()
+  {
+    static PairReg *r = new PairReg();
+    return *r;
+  }
+
+  bool batch_env_on()
+  {
+    static const bool r = [] {
+      const char *e = std::getenv("MVG_GNS_BATCH");
+      return !(e && e[0] == '0');
+    }();
+    return r;
+  }
+
+  // removes job id from the map and from the finished list (call with the registry locked)
+  void pair_drop(PairReg &r, const PairId &id)
+  {
+    auto it = r.jobs.find(id);
+    if (it == r.jobs.end())
+      return;
+    if (it->second->state == 1)
+    {
+      for (auto d = r.done.begin(); d != r.done.end(); ++d)
+        if (*d == id)
+        {
+          r.done.erase(d);
+          r.done_bytes -= it->second->pay.size() * sizeof(int);
+          break;
+        }
+    }
+    r.jobs.erase(it);
+  }
+}
 
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
   int pzero, int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, int satd, int satd_margin,
   int engine, int search, int searchparam, int pelsearch, int search_coarse, int badSAD, int badrange, bool meander,
-  IScriptEnvironment *env)
+  bool batch, IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _debug(debug)
 {
@@ -205,6 +285,24 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   vi.sample_type = (int)(p & 0xffffffffUL);
 #endif
 
+  // pair batch (engine 1): register under the key shared with the other direction's instance
+  if (engine == 1 && batch && batch_env_on() && GpuBackend::instance().gnsearch2_token)
+  {
+    MvCudaSuperParams csp;
+    MvCudaGnParams cgp;
+    gpu_params(csp, cgp);
+    const void *clip = (const void *)child.operator->();
+    _pair_key.assign((const char *)&clip, sizeof clip);
+    _pair_key.append((const char *)&delta, sizeof delta);
+    _pair_key.append((const char *)&_payload_words, sizeof _payload_words);
+    _pair_key.append((const char *)&csp, sizeof csp);
+    _pair_key.append((const char *)&cgp, sizeof cgp);
+    PairReg &r = pair_reg();
+    std::lock_guard<std::mutex> lk(r.m);
+    auto &c = r.inst[_pair_key];
+    (isb ? c.second : c.first)++;
+  }
+
   if (_debug)
     std::fprintf(stderr, "CudaMAnalyseP: %dx%d blocks, %d levels, pel %d\n", nbx, nby, _ad.nLvCount, sp.nPel);
 }
@@ -213,26 +311,38 @@ MVAnalyseP::~MVAnalyseP()
 {
   if (_debug && _searches > 0)
     std::fprintf(stderr, "CudaMAnalyseP: %d searches, %.3f ms per search\n", _searches, _ms_sum / _searches);
+  if (!_pair_key.empty())
+  {
+    PairReg &r = pair_reg();
+    std::lock_guard<std::mutex> lk(r.m);
+    if (_debug)
+      std::fprintf(stderr, "CudaMAnalyseP pair batch (all instances): %lld pair launches, %lld partner hits, %lld single, "
+        "%lld wait timeouts\n", r.n_pair.load(), r.n_hit.load(), r.n_single.load(), r.n_timeout.load());
+    auto it = r.inst.find(_pair_key);
+    if (it != r.inst.end())
+    {
+      (_ad.isBackward ? it->second.second : it->second.first)--;
+      if (it->second.first <= 0 && it->second.second <= 0)
+      {
+        // the last instance of the key: drop its jobs (a running job's owner keeps its own reference)
+        r.inst.erase(it);
+        std::vector<PairId> ids;
+        for (auto &j : r.jobs)
+          if (j.first.first == _pair_key)
+            ids.push_back(j.first);
+        for (const PairId &id : ids)
+          pair_drop(r, id);
+      }
+    }
+  }
   if (_gpu_added)
     GpuBackend::instance().remove_user();
 }
 
-// The search of one frame on the GPU (source / reference: their level-0 pictures as device frames, or host pictures
-// uploaded once). False when the GPU cannot do it (the caller reports the error).
-bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int nsrc, int nref, int *payload,
-  IScriptEnvironment *env)
+// The super and search parameters of the GPU call (fixed per instance).
+void MVAnalyseP::gpu_params(MvCudaSuperParams &sp, MvCudaGnParams &gp) const
 {
-  if (GpuBackend::force_fallback())
-    return false; // test hook MVTOOLS_GPU_FORCE_FALLBACK: reported as an error
-  GpuScope sc_total("analysep: gpu_search total");
-  GpuBackend &gpu = GpuBackend::instance();
-  GpuBackend::Input in[2];
-  const VideoInfo &svi = child->GetVideoInfo();
-  if (!GpuBackend::super_input(src, svi, (const void *)child.operator->(), nsrc, in[0])
-    || !GpuBackend::super_input(ref, svi, (const void *)child.operator->(), nref, in[1]))
-    return false;
-
-  MvCudaSuperParams sp = {};
+  sp = {};
   sp.width = _ad.nWidth;
   sp.height = _ad.nHeight;
   sp.x_ratio_uv = _ad.xRatioUV;
@@ -246,7 +356,7 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   sp.rfilter = _gpu_rfilter;
   sp.sharp = 2;
 
-  MvCudaGnParams gp = {};
+  gp = {};
   gp.blk_x = _gp.blk_x;
   gp.blk_y = _gp.blk_y;
   gp.overlap_x = _gp.ov_x;
@@ -272,6 +382,26 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   gp.bad_sad = _gp.bad_sad;
   gp.bad_range = _gp.bad_range;
   gp.meander = _gp.meander ? 1 : 0;
+}
+
+// The search of one frame on the GPU (source / reference: their level-0 pictures as device frames, or host pictures
+// uploaded once). False when the GPU cannot do it (the caller reports the error).
+bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int nsrc, int nref, int *payload,
+  IScriptEnvironment *env)
+{
+  if (GpuBackend::force_fallback())
+    return false; // test hook MVTOOLS_GPU_FORCE_FALLBACK: reported as an error
+  GpuScope sc_total("analysep: gpu_search total");
+  GpuBackend &gpu = GpuBackend::instance();
+  GpuBackend::Input in[2];
+  const VideoInfo &svi = child->GetVideoInfo();
+  if (!GpuBackend::super_input(src, svi, (const void *)child.operator->(), nsrc, in[0])
+    || !GpuBackend::super_input(ref, svi, (const void *)child.operator->(), nref, in[1]))
+    return false;
+
+  MvCudaSuperParams sp;
+  MvCudaGnParams gp;
+  gpu_params(sp, gp);
 
   const int words = _payload_words;
   int rc = -1;
@@ -289,6 +419,133 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   if (GpuBackend::log_enabled())
     std::fprintf(stderr, "CudaMAnalyseP gpu frame %d rc=%d%s\n", nsrc, rc, rc == 0 ? "" : " -> error");
   return rc == 0 && payload[0] == words;
+}
+
+// Both directions of a frame pair in one launch (engine 1): fa against fb into pay_ab, fb against fa into pay_ba.
+bool MVAnalyseP::gpu_search_pair(const PVideoFrame &fa, const PVideoFrame &fb, int na, int nb, int *pay_ab,
+  int *pay_ba, IScriptEnvironment *env)
+{
+  if (GpuBackend::force_fallback())
+    return false;
+  GpuScope sc_total("analysep: gpu_search_pair total");
+  GpuBackend &gpu = GpuBackend::instance();
+  if (!gpu.gnsearch2_token)
+    return false;
+  GpuBackend::Input in[2];
+  const VideoInfo &svi = child->GetVideoInfo();
+  if (!GpuBackend::super_input(fa, svi, (const void *)child.operator->(), na, in[0])
+    || !GpuBackend::super_input(fb, svi, (const void *)child.operator->(), nb, in[1]))
+    return false;
+
+  MvCudaSuperParams sp;
+  MvCudaGnParams gp;
+  gpu_params(sp, gp);
+
+  const int words = _payload_words;
+  int rc = -1;
+  try
+  {
+    GpuScope sc_call("analysep: gnsearch2_token call");
+    rc = gpu.with_inputs(in, 2, env, [&](const unsigned long long *tk) {
+      return gpu.gnsearch2_token(&sp, &gp, tk[0], tk[1], pay_ab, pay_ba, words);
+    });
+  }
+  catch (...)
+  {
+    rc = -2;
+  }
+  if (GpuBackend::log_enabled())
+    std::fprintf(stderr, "CudaMAnalyseP gpu pair %d/%d rc=%d%s\n", na, nb, rc, rc == 0 ? "" : " -> error");
+  return rc == 0 && pay_ab[0] == words && pay_ba[0] == words;
+}
+
+// The search of frame n against nref through the pair batch (see the top of this file). True: payload written. False:
+// not shared (no partner instance, the partner's job failed or timed out, this direction is not the stored one): the
+// caller searches alone. Errors of the pair launch itself also give false (the single search then reports them).
+bool MVAnalyseP::pair_search(int n, int nref, int *payload, IScriptEnvironment *env)
+{
+  PairReg &r = pair_reg();
+  const int dir = _ad.isBackward ? 0 : 1; // 0: n = lo against hi; 1: n = hi against lo
+  const int lo = std::min(n, nref), hi = std::max(n, nref);
+  const PairId id(_pair_key, lo);
+  const size_t bytes = (size_t)_payload_words * sizeof(int);
+  std::shared_ptr<PairJob> job;
+  {
+    std::unique_lock<std::mutex> lk(r.m);
+    auto ins = r.inst.find(_pair_key);
+    if (ins == r.inst.end() || ins->second.first <= 0 || ins->second.second <= 0)
+      return false; // no instance of the other direction: single search, nothing stored
+    auto it = r.jobs.find(id);
+    if (it != r.jobs.end())
+    {
+      std::shared_ptr<PairJob> j = it->second;
+      if (j->dir != dir)
+        return false; // this direction was the owner's (asked again): search alone
+      if (j->state == 0)
+      {
+        // the partner's launch is running: wait for it (bounded), then take the payload or search alone
+        const bool ok = r.cv.wait_for(lk, std::chrono::milliseconds(PAIR_WAIT_MS), [&] { return j->state != 0; });
+        if (!ok)
+        {
+          r.n_timeout++;
+          return false;
+        }
+      }
+      if (j->state != 1)
+        return false;
+      std::memcpy(payload, j->pay.data(), bytes);
+      pair_drop(r, id);
+      r.n_hit++;
+      return true;
+    }
+    job = std::make_shared<PairJob>();
+    job->dir = 1 - dir;
+    r.jobs[id] = job;
+  }
+
+  // this thread owns the job: both directions in one launch; own payload into the frame, the partner's into the job
+  bool ok = false;
+  try
+  {
+    job->pay.resize(_payload_words);
+    PVideoFrame fl = child->GetFrame(lo, env);
+    PVideoFrame fh = child->GetFrame(hi, env);
+    int *const pay_ab = dir == 0 ? payload : job->pay.data();
+    int *const pay_ba = dir == 0 ? job->pay.data() : payload;
+    ok = gpu_search_pair(fl, fh, lo, hi, pay_ab, pay_ba, env);
+  }
+  catch (...)
+  {
+    ok = false;
+  }
+  {
+    std::lock_guard<std::mutex> lk(r.m);
+    job->state = ok ? 1 : 2;
+    auto it = r.jobs.find(id);
+    if (it != r.jobs.end() && it->second == job)
+    {
+      if (!ok)
+        r.jobs.erase(it);
+      else
+      {
+        r.done.push_back(id);
+        r.done_bytes += bytes;
+        // keep at most PAIR_KEEP finished jobs / PAIR_KEEP_BYTES: drop the oldest
+        while (!r.done.empty() && (r.done.size() > PAIR_KEEP || r.done_bytes > PAIR_KEEP_BYTES))
+        {
+          const PairId old = r.done.front();
+          const size_t before = r.done.size();
+          pair_drop(r, old);
+          if (r.done.size() == before)
+            r.done.pop_front(); // not expected: the list and the map always change together
+        }
+      }
+    }
+    if (ok)
+      r.n_pair++;
+  }
+  r.cv.notify_all();
+  return ok;
 }
 
 // The vectors of a frame without a reference: zero vectors with a very big SAD, the validity word 0.
@@ -331,11 +588,21 @@ PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
     return dst;
   }
 
-  PVideoFrame src = child->GetFrame(n, env);
-  PVideoFrame ref = child->GetFrame(nref, env);
-
   const auto t0 = std::chrono::steady_clock::now();
-  if (!gpu_search(src, ref, n, nref, payload, env))
+  bool done = false;
+  if (!_pair_key.empty())
+  {
+    done = pair_search(n, nref, payload, env);
+    if (!done)
+      pair_reg().n_single++;
+  }
+  if (!done)
+  {
+    PVideoFrame src = child->GetFrame(n, env);
+    PVideoFrame ref = child->GetFrame(nref, env);
+    done = gpu_search(src, ref, n, nref, payload, env);
+  }
+  if (!done)
     env->ThrowError("CudaMAnalyseP: the GPU search of frame %d failed (a GPU error, or an input the GPU cannot take); "
       "the new search has no CPU version", n);
   if (_debug)
@@ -354,7 +621,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
 {
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
   // [radius]i[debug]b[threads]i[satd]i[satd_margin]i[engine]i (threads: ignored, kept so that old scripts load)
-  // [search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b
+  // [search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b
   // defaults as MAnalyse (truemotion=true)
   const int blksize = args[3].AsInt(8);
   const int pnew = args[7].AsInt(50);
@@ -384,5 +651,6 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[23].AsInt(10000),                       // badSAD (8x8 blocks, 8 bits)
     args[24].AsInt(24),                          // badrange
     args[25].AsBool(true),                       // meander
+    args[26].AsBool(true),                       // batch: engine 1 pair batch with the other direction's instance
     env);
 }

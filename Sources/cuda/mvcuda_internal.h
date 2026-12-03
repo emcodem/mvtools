@@ -265,9 +265,10 @@ namespace mvc
   void keyed_clear();
   // frees the pooled contexts (buffers, executable graphs) of CudaMAnalyseP's search (mvcuda_gnsearch_slang.cu)
   void gnsearch_pool_clear();
-  // CudaMAnalyseP engine 1 (mvcuda_gnsearch1_slang.cu): the search of one frame pair, payload as mvcuda_gnsearch_token
+  // CudaMAnalyseP engine 1 (mvcuda_gnsearch1_slang.cu): the search of one frame pair, payload as mvcuda_gnsearch_token;
+  // with payload2 also the search of fr against fs (into payload2) in the same dispatches
   int gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, const std::shared_ptr<DevFrame> &fs,
-    const std::shared_ptr<DevFrame> &fr, int *payload, int payload_words);
+    const std::shared_ptr<DevFrame> &fr, int *payload, int payload_words, int *payload2 = nullptr);
   std::shared_ptr<DevFrame> upload_picture(const MvCudaSuperParams &p, int esize, const void *const src[3], const int pitch[3]);
 }
 

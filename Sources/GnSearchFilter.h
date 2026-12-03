@@ -3,7 +3,9 @@
 // (all levels, the MAnalyse layout), so the vector consumers work unchanged. 8..16 bit luma (SADs in sample units, as MAnalyse). There is no CPU search: a
 // configuration or a frame the GPU cannot do is an error. MAnalyseP is an alias of CudaMAnalyseP (the same filter and
 // parameters, the thread count of the old CPU search is ignored). The kernels have a one-thread-per-block reference
-// form (environment variable MVG_GNS_REF=1) that gives the same vectors.
+// form (environment variable MVG_GNS_REF=1) that gives the same vectors. Engine 1 runs the backward search of frame n and
+// the forward search of frame n + delta (two instances on the same super clip) as one launch (batch=true, the default;
+// batch=false or MVG_GNS_BATCH=0: one launch per search); the vectors are the same either way.
 //
 // This program is free software; you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -15,9 +17,11 @@
 
 #include "MVAnalysisData.h"
 #include "avisynth.h"
+#include "cuda/mvcuda.h"
 
 #include <cstdint>
 #include <mutex>
+#include <string>
 
 struct GnParams
 {
@@ -50,7 +54,7 @@ class MVAnalyseP
 public:
   MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew, int pzero,
     int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, int satd, int satd_margin, int engine,
-    int search, int searchparam, int pelsearch, int search_coarse, int badSAD, int badrange, bool meander,
+    int search, int searchparam, int pelsearch, int search_coarse, int badSAD, int badrange, bool meander, bool batch,
     IScriptEnvironment *env);
   ~MVAnalyseP();
 
@@ -62,8 +66,14 @@ public:
 
 private:
   void write_default_payload(int *out) const;
+  void gpu_params(MvCudaSuperParams &sp, MvCudaGnParams &gp) const;
   bool gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int nsrc, int nref, int *payload,
     IScriptEnvironment *env);
+  // engine 1 pair batch: frame a against frame b into pay_ab and b against a into pay_ba in one launch
+  bool gpu_search_pair(const PVideoFrame &fa, const PVideoFrame &fb, int na, int nb, int *pay_ab, int *pay_ba,
+    IScriptEnvironment *env);
+  // the search of frame n against nref through the pair batch (see GetFrame); false: not shared, search alone
+  bool pair_search(int n, int nref, int *payload, IScriptEnvironment *env);
 
   MVAnalysisData _ad;
   int _header_size;
@@ -73,6 +83,9 @@ private:
   int _payload_words = 0;
   int _level_nblk[16] = {};
   bool _gpu_added = false;
+  // pair batch (engine 1): the key shared with the instance of the other direction (super clip, delta, every search
+  // parameter), empty when batching is off
+  std::string _pair_key;
   std::mutex _m; // timing counters (debug)
   double _ms_sum = 0.0;
   int _searches = 0;

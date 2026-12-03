@@ -206,6 +206,10 @@ typedef struct
 // frames (tokens); 8-bit luma only (sp->chroma 0, bits 8), pel 1 or 2. MVCUDA_TOKEN_GONE when a token was evicted.
 MVCUDA_API int mvcuda_gnsearch_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, unsigned long long src_token,
   unsigned long long ref_token, int *payload, int payload_words);
+// Engine 1: both directions of a frame pair in one launch (a against b into payload_ab, b against a into payload_ba),
+// each payload identical to mvcuda_gnsearch_token's; -4 for engine 0.
+MVCUDA_API int mvcuda_gnsearch2_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, unsigned long long a_token,
+  unsigned long long b_token, int *payload_ab, int *payload_ba, int payload_words);
 
 // ---- vectors from NVIDIA's optical flow accelerator (cudafilters' CudaNVOFAnalyse, API 17), see mvcuda_nvof_vec.cu ------
 // NOT MAnalyse's search and not bit-exact with any CPU code: the median of NVOFA's flow under each block, at 1/pel pixel,

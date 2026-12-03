@@ -12,6 +12,8 @@
 //   level 0 the bad-block rescue (k_g1_bsel, k_g1_bres; badrange != 0); then the payload goes to pinned host memory
 //   (k_pay_out_s).
 // On CUDA the sequence runs as the graph of a pooled context (mvcuda_gnsearch_pool.h); on Vulkan it is recorded per call.
+// Pair form (payload2 given): the same dispatches with grid z 2 and the _x2 kernels, group z 0 searching fs against fr,
+// z 1 fr against fs, each into its own payload buffer (the payloads equal those of two single searches).
 #define MVC_PIX8 1
 #include "mvcuda_internal.h"
 
@@ -76,10 +78,12 @@ namespace
 }
 
 int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, const std::shared_ptr<mvc::DevFrame> &fs,
-  const std::shared_ptr<mvc::DevFrame> &fr, int *payload, int payload_words)
+  const std::shared_ptr<mvc::DevFrame> &fr, int *payload, int payload_words, int *payload2)
 {
   if (!sp || !gp || !fs || !fr || !payload)
     return -4;
+  // pair batch: the second search (fr against fs, into payload2) runs in the same dispatches (group z 1)
+  const bool pair = payload2 != nullptr;
   const int nl = gp->n_levels;
   if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || sp->chroma != 0 || (sp->pel != 1 && sp->pel != 2) || (sp->pel == 2 && nl < 2)
     || sp->levels != nl || nl < 1
@@ -126,22 +130,32 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   const int pay_ints = o_list + 1 + gp->n_blk_x * gp->n_blk_y;
   const bool rescue = gp->bad_range != 0;
   // the kernels read the super planes in place: no workspace (the pooled context still holds a minimal one)
-  const size_t ws_bytes = 256, pay_bytes = (size_t)pay_ints * sizeof(int);
+  // pair: the second search's buffer (and stage) follows at a 256-byte aligned stride (a storage buffer offset)
+  const int pay_stride = (pay_ints + 63) & ~63;
+  const size_t ws_bytes = 256, pay_bytes = (size_t)(pair ? 2 * pay_stride : pay_ints) * sizeof(int);
 
 #ifdef MVG_VULKAN
   int *d_ws = (int *)mvc::dev_alloc(ws_bytes);
   int *d_pay = (int *)mvc::dev_alloc(pay_bytes);
   int *h_stage = (int *)mvc::pin_alloc(pay_bytes);
 #else
-  // CUDA: the buffers and the executable graph of a pooled context of this configuration
+  // CUDA: the buffers and the executable graph of a pooled context of this configuration (pair and single searches
+  // have their own contexts)
   std::string key((const char *)sp, sizeof *sp);
   key.append((const char *)gp, sizeof *gp);
+  key.push_back(pair ? '2' : '1');
   mvc_gnpool::GnPool *pool = nullptr;
   mvc_gnpool::GnCtx *ctx = mvc_gnpool::ctx_acquire(key, ws_bytes, pay_bytes, pool);
   int *d_ws = ctx ? ctx->ws : nullptr;
   int *d_pay = ctx ? ctx->pay : nullptr;
   int *h_stage = ctx ? ctx->stage : nullptr;
 #endif
+  int *const d_pay2 = d_pay && pair ? d_pay + pay_stride : nullptr;
+  int *const h_stage2 = h_stage && pair ? h_stage + pay_stride : nullptr;
+  const unsigned gz = pair ? 2u : 1u;
+  // the kernel of a dispatch: single or pair form, 8-bit or 16-bit samples
+#define G1K(k) (pair ? (px16 ? MVG_KERNEL(k##_x2_16) : MVG_KERNEL(k##_x2)) : (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k)))
+#define G1K8(k) (pair ? MVG_KERNEL(k##_x2) : MVG_KERNEL(k))
   std::shared_ptr<mvc::DevSuper> s_src, s_ref;
   int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
@@ -162,7 +176,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           ca.nzero = o_list - o_bins;
           mvg::Args g;
           g.val("p", ca).rw("pay", d_pay);
-          e = mvg::dispatch(MVG_KERNEL(k_g1_clear), dim3((ca.nzero + 255) / 256), dim3(256), st, g);
+          if (pair)
+            g.rw("pay2", d_pay2);
+          e = mvg::dispatch(G1K8(k_g1_clear), dim3((ca.nzero + 255) / 256, 1, gz), dim3(256), st, g);
           if (e != cudaSuccess)
             return e;
         }
@@ -238,27 +254,39 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
               .ro("r1v", (const uint32_t *)pr.sub[2])
               .ro("r4d", (const uint32_t *)pr.sub[3])
               .ro("r1d", (const uint32_t *)pr.sub[3]);
+            // pair: the sub-sample planes of the first frame (the second search's reference)
+            if (pair)
+              x.ro("q4h", (const uint32_t *)ps.sub[1])
+                .ro("q1h", (const uint32_t *)ps.sub[1])
+                .ro("q4v", (const uint32_t *)ps.sub[2])
+                .ro("q1v", (const uint32_t *)ps.sub[2])
+                .ro("q4d", (const uint32_t *)ps.sub[3])
+                .ro("q1d", (const uint32_t *)ps.sub[3]);
+          };
+          // the payload buffer(s)
+          const auto bind_pay = [&](mvg::Args &x) {
+            x.rw("pay", d_pay);
+            if (pair)
+              x.rw("pay2", d_pay2);
           };
           if (pel == 2)
             bind_subs(k);
-          k.rw("pay", d_pay);
+          bind_pay(k);
           if (pel == 2)
-            e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_plain_p2_16) : MVG_KERNEL(k_g1_plain_p2), dim3((nblk + 7) / 8),
-              dim3(256), st, k);
+            e = mvg::dispatch(G1K(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
           else if (top)
-            e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_top_16) : MVG_KERNEL(k_g1_top), dim3(nblk), dim3(256), st, k);
+            e = mvg::dispatch(G1K(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
           else if (l > 0 && nblk < CELLS_MIN)
-            e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_plain_16) : MVG_KERNEL(k_g1_plain), dim3((nblk + 7) / 8), dim3(256),
-              st, k);
+            e = mvg::dispatch(G1K(k_g1_plain), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
           else
           {
-            const dim3 grid((nbx[l] + 7) / 8, (nby[l] + 7) / 8);
+            const dim3 grid((nbx[l] + 7) / 8, (nby[l] + 7) / 8, gz);
             if (box1)
-              e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_cells_16) : MVG_KERNEL(k_g1_cells), grid, dim3(256), st, k);
+              e = mvg::dispatch(G1K(k_g1_cells), grid, dim3(256), st, k);
             else if (box2)
-              e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_cells_b2_16) : MVG_KERNEL(k_g1_cells_b2), grid, dim3(256), st, k);
+              e = mvg::dispatch(G1K(k_g1_cells_b2), grid, dim3(256), st, k);
             else
-              e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_cells_g_16) : MVG_KERNEL(k_g1_cells_g), grid, dim3(256), st, k);
+              e = mvg::dispatch(G1K(k_g1_cells_g), grid, dim3(256), st, k);
           }
           if (e != cudaSuccess)
             return e;
@@ -266,8 +294,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           {
             // the bad-block rescue: the list (one group), then the listed blocks (BGRID groups loop over it)
             mvg::Args ks;
-            ks.val("a", a).rw("pay", d_pay);
-            e = mvg::dispatch(MVG_KERNEL(k_g1_bsel), dim3(1), dim3(1024), st, ks);
+            ks.val("a", a);
+            bind_pay(ks);
+            e = mvg::dispatch(G1K8(k_g1_bsel), dim3(1, 1, gz), dim3(1024), st, ks);
             if (e != cudaSuccess)
               return e;
             mvg::Args kr;
@@ -278,17 +307,18 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
               .ro("r1", (const uint32_t *)pr.sub[0]);
             if (pel == 2)
               bind_subs(kr);
-            kr.rw("pay", d_pay);
+            bind_pay(kr);
             if (pel == 2)
-              e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_bres_p2_16) : MVG_KERNEL(k_g1_bres_p2), dim3(BGRID), dim3(64), st,
-                kr);
+              e = mvg::dispatch(G1K(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, kr);
             else
-              e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_bres_16) : MVG_KERNEL(k_g1_bres), dim3(BGRID), dim3(64), st, kr);
+              e = mvg::dispatch(G1K(k_g1_bres), dim3(BGRID, 1, gz), dim3(64), st, kr);
             if (e != cudaSuccess)
               return e;
           }
         }
         mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage, d_pay, words);
+        if (pair)
+          mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage2, d_pay2, words);
         return cudaSuccess;
       };
 #ifdef MVG_VULKAN
@@ -306,7 +336,13 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       return 0;
     });
   if (!rc)
+  {
     std::memcpy(payload, h_stage, (size_t)words * sizeof(int));
+    if (pair)
+      std::memcpy(payload2, h_stage2, (size_t)words * sizeof(int));
+  }
+#undef G1K
+#undef G1K8
   // leased_call has waited for the stream in every case
 #ifdef MVG_VULKAN
   mvc::dev_free(d_ws, ws_bytes);

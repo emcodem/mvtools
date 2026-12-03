@@ -552,3 +552,19 @@ extern "C" int mvcuda_gnsearch_token(const MvCudaSuperParams *sp, const MvCudaGn
     return mvc::gnsearch1_dev(sp, gp, fs, fr, payload, payload_words);
   return gnsearch_dev(sp, gp, fs, fr, payload, payload_words);
 }
+
+// Engine 1 only: the searches of both directions of a frame pair in one launch (frame a against frame b into payload_ab,
+// b against a into payload_ba), each payload identical to mvcuda_gnsearch_token's. MVCUDA_TOKEN_GONE when a token was
+// evicted; -4 for engine 0.
+extern "C" int mvcuda_gnsearch2_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp,
+  unsigned long long a_token, unsigned long long b_token, int *payload_ab, int *payload_ba, int payload_words)
+{
+  if (!sp || !gp || !payload_ab || !payload_ba || gp->engine != 1)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  auto fa = mvc::frame_get(a_token), fb = mvc::frame_get(b_token);
+  if (!fa || !fb)
+    return MVCUDA_TOKEN_GONE;
+  return mvc::gnsearch1_dev(sp, gp, fa, fb, payload_ab, payload_words, payload_ba);
+}
