@@ -182,16 +182,19 @@ void mt_body<T : IPix>(int x0, int y, int p, StructuredBuffer<T> a, StructuredBu
 // on a tile with a halo as large as the chain's reach (one row per vertical step, one row and column per RemoveGrain 20
 // step). Group-shared buffers are words (4 8-bit / 2 16-bit samples): the vertical steps work on whole words, the
 // other steps write whole words too (each thread makes all samples of a word), so no two threads write one word.
-static const int KT_X = 64;
+static const int KT_X8 = 64;  // tile width, 8-bit samples
+static const int KT_X16 = 32; // tile width, 16-bit containers (narrower tiles: more groups per multiprocessor)
 static const int KT_Y = 32;
 static const int KR_MAX = 9;
 static const int KC_MAX = 3;
-static const int KB_W = KT_X + 2 * KC_MAX + 2; // samples per buffer row (+ 2: whole words)
+// samples per buffer row: the tile and up to 4 (KC_MAX rounded up to whole words) on each side
+static const int KB_W8 = KT_X8 + 2 * KC_MAX + 2;
+static const int KB_W16 = KT_X16 + 2 * KC_MAX + 2;
 static const int KB_H = KT_Y + 2 * KR_MAX;
 static const int KO_NT = 256;
 // buffers: 0 diff; then the two chains' steps go (0, 0) -> (1, 2) -> (3, 0) -> (1, 2) ...
-groupshared uint ko8[4][KB_H][KB_W / 4];
-groupshared uint ko16[4][KB_H][KB_W / 2];
+groupshared uint ko8[4][KB_H][KB_W8 / 4];
+groupshared uint ko16[4][KB_H][KB_W16 / 2];
 
 interface IKoSm
 {
@@ -212,8 +215,8 @@ struct KoSm16 : IKoSm
 // shared memory per group, so more groups fit on a multiprocessor. Rows: KT_Y + 2 * 5; words: the tile plus one whole
 // word on each side.
 static const int KR_S = 5;
-groupshared uint ko8s[4][KT_Y + 2 * KR_S][KT_X / 4 + 2];
-groupshared uint ko16s[4][KT_Y + 2 * KR_S][KT_X / 2 + 2];
+groupshared uint ko8s[4][KT_Y + 2 * KR_S][KT_X8 / 4 + 2];
+groupshared uint ko16s[4][KT_Y + 2 * KR_S][KT_X16 / 2 + 2];
 struct KoSm8s : IKoSm
 {
     static uint ld(int b, int r, int w) { return ko8s[b][r][w]; }
@@ -367,15 +370,16 @@ void kobs_body<T : IPix, S : IKoSm>(int tid, int bx, int by, int p, StructuredBu
     RWStructuredBuffer<T> d, StructuredBuffer<T> lut1, StructuredBuffer<T> lut2, KobsArgs k)
 {
     const int w = k.g.w[p], h = k.g.h[p], pitch = k.g.pitch[p], base = k.g.off[p];
-    const int tx0 = bx * KT_X, ty0 = by * KT_Y;
+    const int KTX = sizeof(T) == 1 ? KT_X8 : KT_X16; // tile width
+    const int tx0 = bx * KTX, ty0 = by * KT_Y;
     const int maxv = k.maxv, half = k.half, n = maxv + 1;
     if (tx0 >= w || ty0 >= h)
         return;
     if (k.active[p] == 0)
     {
-        for (int i = tid; i < KT_X * KT_Y; i += KO_NT)
+        for (int i = tid; i < KTX * KT_Y; i += KO_NT)
         {
-            const int x = tx0 + i % KT_X, y = ty0 + i / KT_X;
+            const int x = tx0 + i % KTX, y = ty0 + i / KTX;
             if (x < w && y < h)
                 d[base + y * pitch + x] = inp[base + y * pitch + x];
         }
@@ -385,7 +389,7 @@ void kobs_body<T : IPix, S : IKoSm>(int tid, int bx, int by, int p, StructuredBu
     const int ca = (k.C + spw - 1) / spw * spw;
     const int gx0 = tx0 - ca, gy0 = ty0 - k.R; // plane coordinates of buffer [0][0]
     const int rows = KT_Y + 2 * k.R;
-    const int wpr = (KT_X + 2 * ca) / spw;
+    const int wpr = (KTX + 2 * ca) / spw;
     const float rw = 1.0f / float(wpr);
     // mt_makediff(Ref, Input), whole words (samples outside the plane: 0, never read)
     for (int i = tid; i < rows * wpr; i += KO_NT)
@@ -414,7 +418,7 @@ void kobs_body<T : IPix, S : IKoSm>(int tid, int bx, int by, int p, StructuredBu
         const int d0 = s0 == 1 ? 3 : 1, d1 = s1 == 2 ? 0 : 2;
         const int orow = hr - (kind == 0 ? nv : 1), ocol = hc - kind; // halo of the result
         const int r0 = k.R - orow, nr = KT_Y + 2 * orow;
-        const int c0 = ca - ocol, c1 = ca + KT_X + ocol;
+        const int c0 = ca - ocol, c1 = ca + KTX + ocol;
         const int w0 = c0 / spw, nw = (c1 - 1) / spw - w0 + 1;
         const int nc = nr * nw; // items per chain; warps stay within one chain
         const float rn = 1.0f / float(nw);
@@ -444,7 +448,7 @@ void kobs_body<T : IPix, S : IKoSm>(int tid, int bx, int by, int p, StructuredBu
     bool second;
     ko_op(k, nops - 1, kind, nv, second);
     const int l1 = p != 0 ? k.lut1_c : 0, l2 = p != 0 ? k.lut2_c : 0;
-    const int tw = KT_X / spw, w0 = ca / spw;
+    const int tw = KTX / spw, w0 = ca / spw;
     for (int i = tid; i < tw * KT_Y; i += KO_NT)
     {
         const int wd = w0 + i % tw, r = k.R + i / tw;
@@ -452,9 +456,9 @@ void kobs_body<T : IPix, S : IKoSm>(int tid, int bx, int by, int p, StructuredBu
         if (y >= h || gx0 + wd * spw >= w)
             continue;
         const uint v0 = kind == 0 ? ko_vrun<T, S>(s0, r, wd, nv, true, gy0, h)
-                                  : ko_rword<T, S>(s0, r, wd, true, ca, ca + KT_X, gx0, gy0, w, h, wpr);
+                                  : ko_rword<T, S>(s0, r, wd, true, ca, ca + KTX, gx0, gy0, w, h, wpr);
         const uint v1 = kind == 0 ? ko_vrun<T, S>(s1, r, wd, nv, false, gy0, h)
-                                  : ko_rword<T, S>(s1, r, wd, false, ca, ca + KT_X, gx0, gy0, w, h, wpr);
+                                  : ko_rword<T, S>(s1, r, wd, false, ca, ca + KTX, gx0, gy0, w, h, wpr);
         [ForceUnroll]
         for (int q = 0; q < 4; q++)
         {
