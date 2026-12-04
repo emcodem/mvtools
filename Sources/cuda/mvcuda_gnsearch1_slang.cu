@@ -127,6 +127,16 @@ namespace
     }();
     return r;
   }
+  // of those, levels with more than this many blocks run 4 waves per group instead of 8 (k_g1_pgrp4: twice the groups
+  // in flight, the same vectors); environment MVG_GNS_PGRP4: another limit
+  int pgrp4_min()
+  {
+    static const int r = [] {
+      const char *e = std::getenv("MVG_GNS_PGRP4");
+      return e ? std::atoi(e) : 256;
+    }();
+    return r;
+  }
 }
 
 namespace
@@ -373,6 +383,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
             e = mvg::dispatch(G1K(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
           else if (top)
             e = mvg::dispatch(G1K(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
+          else if (l > 0 && nblk <= pgrp_max() && nblk > pgrp4_min())
+            e = mvg::dispatch(G1K(k_g1_pgrp4), dim3(nblk, 1, gz), dim3(128), st, k);
           else if (l > 0 && nblk <= pgrp_max())
             e = mvg::dispatch(G1K(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
           else if (l > 0 && nblk < cells_min())

@@ -863,8 +863,8 @@ void eval1<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1
     }
 }
 
-// the best of the group's waves, in every wave (t_key / t_sad of the coarsest level's kernel)
-void grp_min(int warp, int lane, inout uint64_t best, inout uint bsad)
+// the best of the group's NW waves, in every wave (t_key / t_sad of the coarsest level's kernel)
+void grp_min<let NW : int>(int warp, int lane, inout uint64_t best, inout uint bsad)
 {
     if (lane == 0)
     {
@@ -872,7 +872,7 @@ void grp_min(int warp, int lane, inout uint64_t best, inout uint bsad)
         t_sad[warp] = bsad;
     }
     GroupMemoryBarrierWithGroupSync();
-    [ForceUnroll] for (int i = 0; i < 8; i++)
+    [ForceUnroll] for (int i = 0; i < NW; i++)
         if (t_key[i] < best)
         {
             best = t_key[i];
@@ -881,8 +881,10 @@ void grp_min(int warp, int lane, inout uint64_t best, inout uint bsad)
     GroupMemoryBarrierWithGroupSync(); // every wave has read t_key before the next step writes it
 }
 
+// NW: waves of the group (8, or 4 for levels with more blocks: more groups in flight); a step's positions are spread
+// over the waves (position k + wave, k += NW), the same positions in every form
 [ForceInline] // the pair kernels call it twice: inlined, no call stack
-void pgrp_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
+void pgrp_body<let W16 : bool, let NW : int>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
     StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, RWStructuredBuffer<int> pay)
 {
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31, b = int(gid.x), nblk = a.nbx * a.nby;
@@ -898,16 +900,19 @@ void pgrp_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer
     uint64_t best = ~0ull;
     uint bsad = 0;
     {
-        // the candidates (at most 8): wave w the w-th (selects, no dynamic index into the arrays)
-        int qx = 0, qy = 0;
-        [ForceUnroll] for (int j = 0; j < 8; j++)
-            if (j == warp)
-            {
-                qx = cx[j];
-                qy = cy[j];
-            }
-        eval1<W16>(r4, r1, a, rb, s, qx, qy, warp < n, bc, best, bsad);
-        grp_min(warp, lane, best, bsad);
+        // the candidates (at most 8): wave w the (k + w)-th (selects, no dynamic index into the arrays)
+        [ForceUnroll] for (int k = 0; k < 8; k += NW)
+        {
+            int qx = 0, qy = 0;
+            [ForceUnroll] for (int j = 0; j < 8; j++)
+                if (j == k + warp)
+                {
+                    qx = cx[j];
+                    qy = cy[j];
+                }
+            eval1<W16>(r4, r1, a, rb, s, qx, qy, k + warp < n, bc, best, bsad);
+        }
+        grp_min<NW>(warp, lane, best, bsad);
     }
     if (a.st == 4 && a.rad > 1)
     {
@@ -915,9 +920,12 @@ void pgrp_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer
         int cx0 = cvx(key_code(best)), cy0 = cvy(key_code(best));
         const uint64_t k0 = best;
         {
-            const int qx = cx0 + hex_dx(warp), qy = cy0 + hex_dy(warp);
-            eval1<W16>(r4, r1, a, rb, s, qx, qy, warp < 6 && L.ok(qx, qy), bc, best, bsad);
-            grp_min(warp, lane, best, bsad);
+            [ForceUnroll] for (int k = 0; k < 6; k += NW)
+            {
+                const int qx = cx0 + hex_dx(k + warp), qy = cy0 + hex_dy(k + warp);
+                eval1<W16>(r4, r1, a, rb, s, qx, qy, k + warp < 6 && L.ok(qx, qy), bc, best, bsad);
+            }
+            grp_min<NW>(warp, lane, best, bsad);
         }
         if (best != k0) // the same in every thread
         {
@@ -927,10 +935,13 @@ void pgrp_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer
                 cx0 = cvx(key_code(best));
                 cy0 = cvy(key_code(best));
                 const uint64_t k1 = best;
-                const int d = (dir + 5 + warp) % 6;
-                const int qx = cx0 + hex_dx(d), qy = cy0 + hex_dy(d);
-                eval1<W16>(r4, r1, a, rb, s, qx, qy, warp < 3 && L.ok(qx, qy), bc, best, bsad);
-                grp_min(warp, lane, best, bsad);
+                [ForceUnroll] for (int k = 0; k < 3; k += NW)
+                {
+                    const int d = (dir + 5 + k + warp) % 6;
+                    const int qx = cx0 + hex_dx(d), qy = cy0 + hex_dy(d);
+                    eval1<W16>(r4, r1, a, rb, s, qx, qy, k + warp < 3 && L.ok(qx, qy), bc, best, bsad);
+                }
+                grp_min<NW>(warp, lane, best, bsad);
                 if (best == k1)
                     break;
                 dir = hex_dir(cvx(key_code(best)) - cx0, cvy(key_code(best)) - cy0);
@@ -938,10 +949,13 @@ void pgrp_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer
         }
         {
             const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
-            const int q = warp + (warp >= 4 ? 1 : 0); // 0..8 without the centre 4
-            const int qx = wx + q - (q / 3) * 3 - 1, qy = wy + q / 3 - 1;
-            eval1<W16>(r4, r1, a, rb, s, qx, qy, L.ok(qx, qy), bc, best, bsad);
-            grp_min(warp, lane, best, bsad);
+            [ForceUnroll] for (int k = 0; k < 8; k += NW)
+            {
+                const int q = k + warp + (k + warp >= 4 ? 1 : 0); // 0..8 without the centre 4
+                const int qx = wx + q - (q / 3) * 3 - 1, qy = wy + q / 3 - 1;
+                eval1<W16>(r4, r1, a, rb, s, qx, qy, L.ok(qx, qy), bc, best, bsad);
+            }
+            grp_min<NW>(warp, lane, best, bsad);
         }
     }
     else
@@ -949,13 +963,13 @@ void pgrp_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer
         // exhaustive +-rad around the best candidate (a fixed centre): the np - 1 positions without the centre
         const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
         const int D = 2 * a.rad + 1, np = D * D, nc = np >> 1;
-        for (int base = 0; base < np - 1; base += 8) // the same trip count in every thread
+        for (int base = 0; base < np - 1; base += NW) // the same trip count in every thread
         {
             const int q0 = base + warp, q = q0 + (q0 >= nc ? 1 : 0);
             const int qx = wx + q - (q / D) * D - a.rad, qy = wy + q / D - a.rad;
             eval1<W16>(r4, r1, a, rb, s, qx, qy, q0 < np - 1 && L.ok(qx, qy), bc, best, bsad);
         }
-        grp_min(warp, lane, best, bsad);
+        grp_min<NW>(warp, lane, best, bsad);
     }
     if (tid == 0)
     {
@@ -981,7 +995,16 @@ void k_g1_pgrp(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1
     uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
     uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body<false>(gid, gtid, a, s4, s1, r4, r1, pay);
+    pgrp_body<false, 8>(gid, gtid, a, s4, s1, r4, r1, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body<false, 4>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
 
 [shader("compute")]
@@ -990,7 +1013,16 @@ void k_g1_pgrp_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
     uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body<true>(gid, gtid, a, s4, s1, r4, r1, pay);
+    pgrp_body<true, 8>(gid, gtid, a, s4, s1, r4, r1, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body<true, 4>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
 
 // level 0 of a pel 2 super: one wave per block as k_g1_plain, vectors in half samples, the reference read from its four
@@ -2583,12 +2615,27 @@ void k_g1_pgrp_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 {
 #ifdef MVG_SLANG_CUDA
     PAIR_SEL1
-    pgrp_body<false>(gid, gtid, a, xs4, xs1, xr4, xr1, xp);
+    pgrp_body<false, 8>(gid, gtid, a, xs4, xs1, xr4, xr1, xp);
 #else
     if (gid.z == 0)
-        pgrp_body<false>(gid, gtid, a, s4, s1, r4, r1, pay);
+        pgrp_body<false, 8>(gid, gtid, a, s4, s1, r4, r1, pay);
     else
-        pgrp_body<false>(gid, gtid, a, r4, r1, s4, s1, pay2);
+        pgrp_body<false, 8>(gid, gtid, a, r4, r1, s4, s1, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    pgrp_body<false, 4>(gid, gtid, a, xs4, xs1, xr4, xr1, xp);
+#else
+    if (gid.z == 0)
+        pgrp_body<false, 4>(gid, gtid, a, s4, s1, r4, r1, pay);
+    else
+        pgrp_body<false, 4>(gid, gtid, a, r4, r1, s4, s1, pay2);
 #endif
 }
 
@@ -2598,11 +2645,26 @@ void k_g1_pgrp_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 {
 #ifdef MVG_SLANG_CUDA
     PAIR_SEL1
-    pgrp_body<true>(gid, gtid, a, xs4, xs1, xr4, xr1, xp);
+    pgrp_body<true, 8>(gid, gtid, a, xs4, xs1, xr4, xr1, xp);
 #else
     if (gid.z == 0)
-        pgrp_body<true>(gid, gtid, a, s4, s1, r4, r1, pay);
+        pgrp_body<true, 8>(gid, gtid, a, s4, s1, r4, r1, pay);
     else
-        pgrp_body<true>(gid, gtid, a, r4, r1, s4, s1, pay2);
+        pgrp_body<true, 8>(gid, gtid, a, r4, r1, s4, s1, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PAIR_PEL1)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    pgrp_body<true, 4>(gid, gtid, a, xs4, xs1, xr4, xr1, xp);
+#else
+    if (gid.z == 0)
+        pgrp_body<true, 4>(gid, gtid, a, s4, s1, r4, r1, pay);
+    else
+        pgrp_body<true, 4>(gid, gtid, a, r4, r1, s4, s1, pay2);
 #endif
 }
