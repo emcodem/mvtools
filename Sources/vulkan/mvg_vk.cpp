@@ -1986,6 +1986,10 @@ namespace
           rg[y] = { ls.off + y * spitch, ld.off + y * dpitch, width };
         vkCmdCopyBuffer(s->cb, ls.buf, ld.buf, (uint32_t)height, rg.data());
       }
+      // into page-locked host memory: the host reads it after the wait
+      if (!dd)
+        barrier(s->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+          VK_ACCESS_HOST_READ_BIT);
       s->counted();
     }
     return sync && stream_sync(s) ? fail(cudaErrorLaunchFailure) : cudaSuccess;

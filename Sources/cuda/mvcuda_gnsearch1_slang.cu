@@ -432,9 +432,18 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         }
         if (e != cudaSuccess)
           return e;
+#ifdef MVG_VULKAN
+        // a plain buffer copy into the mapped stage (a copy command on the stream, no shader pass)
+        e = cudaMemcpyAsync(h_stage, d_pay, (size_t)words * sizeof(int), cudaMemcpyDeviceToHost, st);
+        if (e == cudaSuccess && pair)
+          e = cudaMemcpyAsync(h_stage2, d_pay2, (size_t)words * sizeof(int), cudaMemcpyDeviceToHost, st);
+        if (e != cudaSuccess)
+          return e;
+#else
         mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage, d_pay, words);
         if (pair)
           mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage2, d_pay2, words);
+#endif
         return cudaSuccess;
       };
 #ifdef MVG_VULKAN
