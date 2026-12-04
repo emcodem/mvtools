@@ -12,7 +12,8 @@
 //   level reads its parents there; after
 //   level 0 the bad-block rescue (k_g1_bsel, k_g1_bres; badrange != 0); then the payload goes to pinned host memory
 //   (k_pay_out_s).
-// On CUDA the sequence runs as the graph of a pooled context (mvcuda_gnsearch_pool.h); on Vulkan it is recorded per call.
+// On CUDA the sequence runs as the graph of a pooled context (mvcuda_gnsearch_pool.h); on Vulkan it is recorded per call,
+// or interleaved step by step with other queued pair calls (cross-call batch, see gnsearch1_dev).
 // Pair form (payload2 given): both searches in one launch, each into its own payload buffer (the payloads equal those of
 // two single searches): the same dispatches with grid z 2 and the _x2 kernels (group z 0 searching fs against fr, z 1 fr
 // against fs), or (CUDA default) the two dispatch sequences one after the other in one graph.
@@ -28,6 +29,11 @@ namespace mvc16
 #include "mvcuda_search_slang.h"
 
 #include "mvg.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <string>
 #include "mvc_slang_prelude_search.h"
 #ifndef MVG_VULKAN
 // development: phase timers of the tile kernels (G1_PH in gnsearch1.slang), printed with environment MVG_GNS_PH=1
@@ -102,7 +108,7 @@ namespace
   // development: host time split of the calls, printed every 2000 calls with environment MVG_GNS_T=1
   struct G1Time
   {
-    std::atomic<long long> n{0}, pre{0}, sup{0}, iss{0}, wait{0}, post{0};
+    std::atomic<long long> n{0}, pre{0}, sup{0}, iss{0}, wait{0}, post{0}, bat{0}, taken{0}, left{0};
   };
   G1Time &g1_time()
   {
@@ -174,6 +180,112 @@ namespace
     return r;
 #endif
   }
+#ifdef MVG_VULKAN
+  // Vulkan cross-call batch (see gnsearch1_dev): pair calls issued together at most (environment MVG_GNS_VKBATCH=n,
+  // 1: each call on its own), and batches in flight before a call waits to join the next one (MVG_GNS_VKQ=n)
+  int vk_batch()
+  {
+    static const int r = [] {
+      const char *e = std::getenv("MVG_GNS_VKBATCH");
+      const int v = e ? std::atoi(e) : 4;
+      return v < 1 ? 1 : v > 16 ? 16 : v;
+    }();
+    return r;
+  }
+  int vk_inflight()
+  {
+    static const int r = [] {
+      const char *e = std::getenv("MVG_GNS_VKQ");
+      const int v = e ? std::atoi(e) : 4;
+      return v < 1 ? 1 : v;
+    }();
+    return r;
+  }
+  // an issued batch: done once the first of its calls has seen its work finish
+  struct G1Rec
+  {
+    std::atomic<bool> fired{ false };
+  };
+  enum
+  {
+    G1_QUEUED,   // in pending: its op is queued
+    G1_DEFERRED, // in deferred: its op found enough batches in flight; the caller waits
+    G1_ELECTED,  // the caller issues the next batch (its own op again)
+    G1_BUSY,     // in a batch being issued
+    G1_TAKEN     // issued by another call's op: rc, ev set
+  };
+  const int G1_DEFER_RC = 1; // the op deferred the call
+  // a pair call another call's op may issue (on the caller's stack; the caller waits meanwhile)
+  struct G1Job
+  {
+    std::string key; // the super and search parameters: equal keys, equal dispatch sequence
+    const mvc::DevFrame *in[2] = {};
+    const std::shared_ptr<mvc::DevFrame> *fs = nullptr, *fr = nullptr;
+    int *d_pay = nullptr, *d_pay2 = nullptr, *h_stage = nullptr, *h_stage2 = nullptr;
+    int state = G1_QUEUED; // under G1Batch::m
+    bool by_elect = false;  // G1_ELECTED by g1_elect (G1Batch::elected set)
+    // set by the op that takes the call (submitter thread)
+    int rc = 0;
+    cudaEvent_t ev = nullptr; // recorded after the batch
+    std::shared_ptr<mvc::DevSuper> s_src, s_ref;
+    std::shared_ptr<G1Rec> rec; // the batch it is in
+  };
+  struct G1Batch
+  {
+    std::mutex m;
+    std::condition_variable cv;    // a job became G1_TAKEN or G1_ELECTED
+    std::vector<G1Job *> pending;  // queue order
+    std::vector<G1Job *> deferred; // oldest first
+    int inflight = 0;              // batches issued and not done
+    bool elected = false;          // a G1_ELECTED caller has not issued its batch yet
+  };
+  G1Batch &g1_batch()
+  {
+    static G1Batch *b = new G1Batch; // never destroyed (ops may run at exit)
+    return *b;
+  }
+  // (lock held) the oldest deferred caller issues the next batch
+  void g1_elect(G1Batch &b)
+  {
+    if (b.elected || b.deferred.empty())
+      return;
+    b.deferred.front()->state = G1_ELECTED;
+    b.deferred.front()->by_elect = true;
+    b.deferred.erase(b.deferred.begin());
+    b.elected = true;
+    b.cv.notify_all();
+  }
+  // a call of batch rec has seen its work finish: the batch is done (once)
+  void g1_done(const std::shared_ptr<G1Rec> &rec)
+  {
+    if (!rec || rec->fired.exchange(true))
+      return;
+    G1Batch &b = g1_batch();
+    std::lock_guard<std::mutex> lk(b.m);
+    b.inflight--;
+    g1_elect(b);
+  }
+  // a deferred (or taken) call: waits until it is elected (true: it issues the next batch) or issued (false). A call
+  // left deferred for 10 s (no batch done meanwhile, which only process exit explains) issues its own.
+  bool g1_wait_turn(G1Job &job)
+  {
+    G1Batch &b = g1_batch();
+    std::unique_lock<std::mutex> lk(b.m);
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (job.state != G1_ELECTED && job.state != G1_TAKEN)
+      if (b.cv.wait_until(lk, until) == std::cv_status::timeout)
+      {
+        until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        if (job.state == G1_DEFERRED)
+        {
+          b.deferred.erase(std::find(b.deferred.begin(), b.deferred.end(), &job));
+          job.state = G1_ELECTED;
+          job.by_elect = false;
+        }
+      }
+    return job.state == G1_ELECTED;
+  }
+#endif
 }
 
 int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, const std::shared_ptr<mvc::DevFrame> &fs,
@@ -259,207 +371,324 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   std::shared_ptr<mvc::DevSuper> s_src, s_ref;
   int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
-  if (!rc)
-    rc = mvc::leased_call(in, 2, [&](cudaStream_t st) -> int {
+  // the dispatches of one search in steps: 0 clears the histograms and global keys, 1 .. nl run the levels (coarsest
+  // first), then with the rescue the bad-block list and the listed blocks
+  const int nsteps = nl + 1 + (rescue ? 2 : 0);
+  // the arguments of level l (ps: the level's plane of the first super; the same geometry in both)
+  auto level_args = [&](int l, const mvc::DevPlane &ps) -> G1Args {
+    G1Args a = {};
+    a.w = ps.d.w;
+    a.h = ps.d.h;
+    a.pitch = ps.d.ew;
+    a.eh = ps.d.eh;
+    a.org = ps.d.vpad * ps.d.ew + ps.d.hpad;
+    a.ns = ps.d.ew * ps.d.eh;
+    a.hpad = ps.d.hpad;
+    a.vpad = ps.d.vpad;
+    a.nbx = nbx[l];
+    a.nby = nby[l];
+    // search limits as MAnalyse: the super plane or the block grid, whichever is larger, plus hpad >> level
+    a.area_w = std::max(ps.d.w, nbx[l] * step + ov);
+    a.area_h = std::max(ps.d.h, nby[l] * step + ov);
+    a.hpad_s = ps.d.hpad >> l;
+    a.vpad_s = ps.d.vpad >> l;
+    // level 0 of a pel 2 super: vectors in half samples (limits, predictors and the global vector times pel)
+    const int pel = l == 0 ? sp->pel : 1;
+    a.pel = pel;
+    // cost terms as MAnalyse: lambda / pel^2, plevel scales by the level; the lambda term is
+    // lambda * dist >> 8 (8 bits) or >> (16 - bits); lsad (given for the block area) scales by the sample depth
+    int lam = gp->lambda / (pel * pel);
+    if (gp->plevel == 1)
+      lam *= (1 << l);
+    else if (gp->plevel == 2)
+      lam *= (1 << (2 * l));
+    a.lambda = lam;
+    a.lsad = gp->lsad << (sp->bits_per_pixel - 8);
+    a.pnew = gp->pnew;
+    a.pzero = gp->pzero;
+    a.pglobal = gp->pglobal;
+    a.gon = gp->use_global ? 1 : 0;
+    a.mdsh = sp->bits_per_pixel == 8 ? 8 : 16 - sp->bits_per_pixel;
+    a.o_pay = pay_off[l];
+    const bool top = l == nl - 1;
+    a.o_cpay = top ? -1 : pay_off[l + 1];
+    a.cnbx = top ? 0 : nbx[l + 1];
+    a.cnby = top ? 0 : nby[l + 1];
+    const bool glob = gp->use_global != 0;
+    a.o_bins = (glob && l >= 1) ? o_bins + l * NBINS : -1;
+    a.o_gk = o_gk + l;
+    a.o_cgk = (glob && !top) ? o_gk + l + 1 : -1;
+    a.words = l == 0 ? words : 0;
+    // the search around the best candidate: MAnalyse's search / pelsearch at level 0, search_coarse /
+    // searchparam at the coarser levels
+    a.st = l == 0 ? gp->search : gp->search_coarse;
+    a.rad = l == 0 ? gp->pel_search : gp->search_param;
+    a.bsad = gp->bad_sad;
+    a.brange = gp->bad_range;
+    a.meander = gp->meander ? 1 : 0;
+    a.o_list = o_list;
+    return a;
+  };
+  // step s of one search (sa against sb into p1), or with x2 of both (the pair kernels, grid z 2: sa against sb into
+  // p1, sb against sa into p2)
+  auto issue_step = [&](cudaStream_t st, bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2,
+                      int s) -> cudaError_t {
+    const unsigned gz = x2 ? 2u : 1u;
+    if (s == 0)
+    {
+      // clear the histograms and global keys
+      G1ClrArgs ca = {};
+      ca.o_zero = o_bins;
+      ca.nzero = o_list + 1 - o_bins; // and the rescue list count (k_g1_bsel's candidate flag)
+      mvg::Args g;
+      g.val("p", ca).rw("pay", p1);
+      if (x2)
+        g.rw("pay2", p2);
+      return mvg::dispatch(G1K8(k_g1_clear), dim3((ca.nzero + 255) / 256, 1, gz), dim3(256), st, g);
+    }
+    // level l of both supers, read in place; after level 0 the rescue steps
+    const int l = s <= nl ? nl - s : 0;
+    const mvc::DevPlane &ps = sa->pl[l * 3], &pr = sb->pl[l * 3];
+    const G1Args a = level_args(l, ps);
+    const int pel = a.pel;
+    const bool top = l == nl - 1;
+    const int nblk = nbx[l] * nby[l];
+    // cells kernels: +-1 box (type 3 or 4 with radius 1), +-2 box (type 3), any other search
+    const bool box1 = a.rad == 1, box2 = a.st == 3 && a.rad == 2;
+    // pel 2: the reference's sub-sample planes (horizontal half, vertical half, both)
+    const auto bind_subs = [&](mvg::Args &x) {
+      x.ro("r4h", (const uint32_t *)pr.sub[1])
+        .ro("r1h", (const uint32_t *)pr.sub[1])
+        .ro("r4v", (const uint32_t *)pr.sub[2])
+        .ro("r1v", (const uint32_t *)pr.sub[2])
+        .ro("r4d", (const uint32_t *)pr.sub[3])
+        .ro("r1d", (const uint32_t *)pr.sub[3]);
+      // pair: the sub-sample planes of the first frame (the second search's reference)
+      if (x2)
+        x.ro("q4h", (const uint32_t *)ps.sub[1])
+          .ro("q1h", (const uint32_t *)ps.sub[1])
+          .ro("q4v", (const uint32_t *)ps.sub[2])
+          .ro("q1v", (const uint32_t *)ps.sub[2])
+          .ro("q4d", (const uint32_t *)ps.sub[3])
+          .ro("q1d", (const uint32_t *)ps.sub[3]);
+    };
+    // the payload buffer(s)
+    const auto binp1 = [&](mvg::Args &x) {
+      x.rw("pay", p1);
+      if (x2)
+        x.rw("pay2", p2);
+    };
+    if (s == nl + 1)
+    {
+      // the bad-block rescue: the list (one group), then the listed blocks (BGRID groups loop over it)
+      mvg::Args ks;
+      ks.val("a", a);
+      binp1(ks);
+      return mvg::dispatch(G1K8(k_g1_bsel), dim3(1, 1, gz), dim3(1024), st, ks);
+    }
+    mvg::Args k;
+    k.val("a", a)
+      .ro("s4", (const uint32_t *)ps.sub[0])
+      .ro("s1", (const uint32_t *)ps.sub[0])
+      .ro("r4", (const uint32_t *)pr.sub[0])
+      .ro("r1", (const uint32_t *)pr.sub[0]);
+    if (pel == 2)
+      bind_subs(k);
+    binp1(k);
+    if (s == nl + 2)
+      return pel == 2 ? mvg::dispatch(G1K(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, k)
+                      : mvg::dispatch(G1K(k_g1_bres), dim3(BGRID, 1, gz), dim3(64), st, k);
+    if (pel == 2)
+      return mvg::dispatch(G1K(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
+    if (top)
+      return mvg::dispatch(G1K(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
+    if (l > 0 && nblk <= pgrp_max() && nblk > pgrp4_min())
+      return mvg::dispatch(G1K(k_g1_pgrp4), dim3(nblk, 1, gz), dim3(128), st, k);
+    if (l > 0 && nblk <= pgrp_max())
+      return mvg::dispatch(G1K(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
+    if (l > 0 && nblk < cells_min())
+      return mvg::dispatch(G1K(k_g1_plain), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
+    const dim3 grid((nbx[l] + 7) / 8, (nby[l] + 7) / 8, gz);
+    if (box1)
+      return mvg::dispatch(G1K(k_g1_cells), grid, dim3(256), st, k);
+    if (box2)
+      return mvg::dispatch(G1K(k_g1_cells_b2), grid, dim3(256), st, k);
+    return mvg::dispatch(G1K(k_g1_cells_g), grid, dim3(256), st, k);
+  };
+  // all steps of one search
+  auto issue_seq = [&](cudaStream_t st, bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1,
+                     int *p2) -> cudaError_t {
+    for (int s = 0; s < nsteps; s++)
+    {
+      const cudaError_t e = issue_step(st, x2, sa, sb, p1, p2, s);
+      if (e != cudaSuccess)
+        return e;
+    }
+    return cudaSuccess;
+  };
+  // the payload(s) into pinned host memory
+  auto issue_out = [&](cudaStream_t st, int *hs, int *dp, int *hs2, int *dp2) -> cudaError_t {
+#ifdef MVG_VULKAN
+    // a plain buffer copy into the mapped stage (a copy command on the stream, no shader pass)
+    cudaError_t e = cudaMemcpyAsync(hs, dp, (size_t)words * sizeof(int), cudaMemcpyDeviceToHost, st);
+    if (e == cudaSuccess && hs2)
+      e = cudaMemcpyAsync(hs2, dp2, (size_t)words * sizeof(int), cudaMemcpyDeviceToHost, st);
+    return e;
+#else
+    mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), hs, dp, words);
+    if (hs2)
+      mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), hs2, dp2, words);
+    return cudaSuccess;
+#endif
+  };
+#ifdef MVG_VULKAN
+  // Cross-call batch (pair kernels). The device runs one call's dispatches mostly one after the other (barriers between
+  // the levels), so calls of several threads are issued together: the steps of all calls of a batch run between the
+  // same barriers (different payload buffers: the hazard tracking puts no barrier between them) and the device overlaps
+  // them. A call registers itself before it queues its op. Its op issues at once when fewer than vk_inflight() batches
+  // are in flight, together with the deferred calls and the queued ones of the same configuration (up to vk_batch() in
+  // all; never waiting for one); else it defers the call. When a batch is done, the oldest deferred caller issues the
+  // next one (its op again). With one call at a time (Prefetch 1) nothing is in flight: the call runs on its own.
+  G1Job job;
+  const bool batching = !rc && pair && pair_kernels() && vk_batch() > 1;
+  if (batching)
+  {
+    job.key.assign((const char *)sp, sizeof *sp);
+    job.key.append((const char *)gp, sizeof *gp);
+    job.in[0] = fs.get();
+    job.in[1] = fr.get();
+    job.fs = &fs;
+    job.fr = &fr;
+    job.d_pay = d_pay;
+    job.d_pay2 = d_pay2;
+    job.h_stage = h_stage;
+    job.h_stage2 = h_stage2;
+    G1Batch &b = g1_batch();
+    std::lock_guard<std::mutex> lk(b.m);
+    b.pending.push_back(&job);
+  }
+#endif
+  auto op = [&](cudaStream_t st) -> int {
+    if (g1_time_on())
+      t_1 = g1_now();
+    const mvc::SuperBuildFn build = px16 ? &mvc16::super_build_dev : &mvc8::super_build_dev;
+#ifdef MVG_VULKAN
+    // the other calls this op issues (batching)
+    std::vector<G1Job *> part;
+    if (batching)
+    {
+      G1Batch &b = g1_batch();
+      std::lock_guard<std::mutex> lk(b.m);
+      if (job.state == G1_BUSY || job.state == G1_TAKEN)
+        return G1_DEFER_RC; // issued by an earlier op: the caller waits for its event
+      if (job.state == G1_QUEUED)
+      {
+        b.pending.erase(std::find(b.pending.begin(), b.pending.end(), &job));
+        if (b.inflight >= vk_inflight())
+        {
+          job.state = G1_DEFERRED;
+          b.deferred.push_back(&job);
+          return G1_DEFER_RC;
+        }
+      }
+      else if (job.by_elect) // G1_ELECTED
+        b.elected = false;
+      job.state = G1_BUSY;
+      const size_t cap = (size_t)vk_batch() - 1;
+      for (std::vector<G1Job *> *v : { &b.deferred, &b.pending })
+        for (auto it = v->begin(); it != v->end() && part.size() < cap;)
+          if ((*it)->key == job.key && mvc::order_frames_in_op((*it)->in, 2, st, true) == 1)
+          {
+            (*it)->state = G1_BUSY;
+            (*it)->rc = -2; // until issued
+            part.push_back(*it);
+            it = v->erase(it);
+          }
+          else
+            ++it;
+      job.rec = std::make_shared<G1Rec>();
+      for (G1Job *p : part)
+        p->rec = job.rec;
+      b.inflight++;
+      // more deferred calls (another configuration, or more than one batch) and room for another batch
+      if (b.inflight < vk_inflight())
+        g1_elect(b);
       if (g1_time_on())
-        t_1 = g1_now();
-      const mvc::SuperBuildFn build = px16 ? &mvc16::super_build_dev : &mvc8::super_build_dev;
-      int r = mvc::frame_super(build, fs, *sp, st, s_src);
+      {
+        g1_time().bat++;
+        g1_time().taken += (long long)part.size();
+        g1_time().left += (long long)(b.pending.size() + b.deferred.size());
+      }
+    }
+#endif
+    int r = mvc::frame_super(build, fs, *sp, st, s_src);
+    if (!r)
+      r = mvc::frame_super(build, fr, *sp, st, s_ref);
+#ifdef MVG_VULKAN
+    for (size_t i = 0; i < part.size() && !r; i++)
+    {
+      G1Job &p = *part[i];
+      r = mvc::order_frames_in_op(p.in, 2, st, false) == 1 ? 0 : -2;
       if (!r)
-        r = mvc::frame_super(build, fr, *sp, st, s_ref);
-      if (r)
-        return r;
+        r = mvc::frame_super(build, *p.fs, *sp, st, p.s_src);
+      if (!r)
+        r = mvc::frame_super(build, *p.fr, *sp, st, p.s_ref);
+    }
+#endif
+    if (!r)
+    {
       if (g1_time_on())
         t_1s = g1_now();
-      // the dispatches of one search (sa against sb into p1), or with x2 of both (the pair kernels, grid z 2: sa
-      // against sb into p1, sb against sa into p2)
-      auto issue_seq = [&](bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2) -> cudaError_t {
-        cudaError_t e = cudaSuccess;
-        const unsigned gz = x2 ? 2u : 1u;
-        {
-          // clear the histograms and global keys
-          G1ClrArgs ca = {};
-          ca.o_zero = o_bins;
-          ca.nzero = o_list + 1 - o_bins; // and the rescue list count (k_g1_bsel's candidate flag)
-          mvg::Args g;
-          g.val("p", ca).rw("pay", p1);
-          if (x2)
-            g.rw("pay2", p2);
-          e = mvg::dispatch(G1K8(k_g1_clear), dim3((ca.nzero + 255) / 256, 1, gz), dim3(256), st, g);
-          if (e != cudaSuccess)
-            return e;
-        }
-        for (int l = nl - 1; l >= 0; l--)
-        {
-          // level l of both supers, read in place (the same geometry in both)
-          const mvc::DevPlane &ps = sa->pl[l * 3], &pr = sb->pl[l * 3];
-          G1Args a = {};
-          a.w = ps.d.w;
-          a.h = ps.d.h;
-          a.pitch = ps.d.ew;
-          a.eh = ps.d.eh;
-          a.org = ps.d.vpad * ps.d.ew + ps.d.hpad;
-          a.ns = ps.d.ew * ps.d.eh;
-          a.hpad = ps.d.hpad;
-          a.vpad = ps.d.vpad;
-          a.nbx = nbx[l];
-          a.nby = nby[l];
-          // search limits as MAnalyse: the super plane or the block grid, whichever is larger, plus hpad >> level
-          a.area_w = std::max(ps.d.w, nbx[l] * step + ov);
-          a.area_h = std::max(ps.d.h, nby[l] * step + ov);
-          a.hpad_s = ps.d.hpad >> l;
-          a.vpad_s = ps.d.vpad >> l;
-          // level 0 of a pel 2 super: vectors in half samples (limits, predictors and the global vector times pel)
-          const int pel = l == 0 ? sp->pel : 1;
-          a.pel = pel;
-          // cost terms as MAnalyse: lambda / pel^2, plevel scales by the level; the lambda term is
-          // lambda * dist >> 8 (8 bits) or >> (16 - bits); lsad (given for the block area) scales by the sample depth
-          int lam = gp->lambda / (pel * pel);
-          if (gp->plevel == 1)
-            lam *= (1 << l);
-          else if (gp->plevel == 2)
-            lam *= (1 << (2 * l));
-          a.lambda = lam;
-          a.lsad = gp->lsad << (sp->bits_per_pixel - 8);
-          a.pnew = gp->pnew;
-          a.pzero = gp->pzero;
-          a.pglobal = gp->pglobal;
-          a.gon = gp->use_global ? 1 : 0;
-          a.mdsh = sp->bits_per_pixel == 8 ? 8 : 16 - sp->bits_per_pixel;
-          a.o_pay = pay_off[l];
-          const bool top = l == nl - 1;
-          a.o_cpay = top ? -1 : pay_off[l + 1];
-          a.cnbx = top ? 0 : nbx[l + 1];
-          a.cnby = top ? 0 : nby[l + 1];
-          const bool glob = gp->use_global != 0;
-          a.o_bins = (glob && l >= 1) ? o_bins + l * NBINS : -1;
-          a.o_gk = o_gk + l;
-          a.o_cgk = (glob && !top) ? o_gk + l + 1 : -1;
-          a.words = l == 0 ? words : 0;
-          // the search around the best candidate: MAnalyse's search / pelsearch at level 0, search_coarse /
-          // searchparam at the coarser levels
-          a.st = l == 0 ? gp->search : gp->search_coarse;
-          a.rad = l == 0 ? gp->pel_search : gp->search_param;
-          a.bsad = gp->bad_sad;
-          a.brange = gp->bad_range;
-          a.meander = gp->meander ? 1 : 0;
-          a.o_list = o_list;
-          const int nblk = nbx[l] * nby[l];
-          // cells kernels: +-1 box (type 3 or 4 with radius 1), +-2 box (type 3), any other search
-          const bool box1 = a.rad == 1, box2 = a.st == 3 && a.rad == 2;
-          mvg::Args k;
-          k.val("a", a)
-            .ro("s4", (const uint32_t *)ps.sub[0])
-            .ro("s1", (const uint32_t *)ps.sub[0])
-            .ro("r4", (const uint32_t *)pr.sub[0])
-            .ro("r1", (const uint32_t *)pr.sub[0]);
-          // pel 2: the reference's sub-sample planes (horizontal half, vertical half, both)
-          const auto bind_subs = [&](mvg::Args &x) {
-            x.ro("r4h", (const uint32_t *)pr.sub[1])
-              .ro("r1h", (const uint32_t *)pr.sub[1])
-              .ro("r4v", (const uint32_t *)pr.sub[2])
-              .ro("r1v", (const uint32_t *)pr.sub[2])
-              .ro("r4d", (const uint32_t *)pr.sub[3])
-              .ro("r1d", (const uint32_t *)pr.sub[3]);
-            // pair: the sub-sample planes of the first frame (the second search's reference)
-            if (x2)
-              x.ro("q4h", (const uint32_t *)ps.sub[1])
-                .ro("q1h", (const uint32_t *)ps.sub[1])
-                .ro("q4v", (const uint32_t *)ps.sub[2])
-                .ro("q1v", (const uint32_t *)ps.sub[2])
-                .ro("q4d", (const uint32_t *)ps.sub[3])
-                .ro("q1d", (const uint32_t *)ps.sub[3]);
-          };
-          // the payload buffer(s)
-          const auto binp1 = [&](mvg::Args &x) {
-            x.rw("pay", p1);
-            if (x2)
-              x.rw("pay2", p2);
-          };
-          if (pel == 2)
-            bind_subs(k);
-          binp1(k);
-          if (pel == 2)
-            e = mvg::dispatch(G1K(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
-          else if (top)
-            e = mvg::dispatch(G1K(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
-          else if (l > 0 && nblk <= pgrp_max() && nblk > pgrp4_min())
-            e = mvg::dispatch(G1K(k_g1_pgrp4), dim3(nblk, 1, gz), dim3(128), st, k);
-          else if (l > 0 && nblk <= pgrp_max())
-            e = mvg::dispatch(G1K(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
-          else if (l > 0 && nblk < cells_min())
-            e = mvg::dispatch(G1K(k_g1_plain), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
-          else
-          {
-            const dim3 grid((nbx[l] + 7) / 8, (nby[l] + 7) / 8, gz);
-            if (box1)
-              e = mvg::dispatch(G1K(k_g1_cells), grid, dim3(256), st, k);
-            else if (box2)
-              e = mvg::dispatch(G1K(k_g1_cells_b2), grid, dim3(256), st, k);
-            else
-              e = mvg::dispatch(G1K(k_g1_cells_g), grid, dim3(256), st, k);
-          }
-          if (e != cudaSuccess)
-            return e;
-          if (l == 0 && rescue)
-          {
-            // the bad-block rescue: the list (one group), then the listed blocks (BGRID groups loop over it)
-            mvg::Args ks;
-            ks.val("a", a);
-            binp1(ks);
-            e = mvg::dispatch(G1K8(k_g1_bsel), dim3(1, 1, gz), dim3(1024), st, ks);
-            if (e != cudaSuccess)
-              return e;
-            mvg::Args kr;
-            kr.val("a", a)
-              .ro("s4", (const uint32_t *)ps.sub[0])
-              .ro("s1", (const uint32_t *)ps.sub[0])
-              .ro("r4", (const uint32_t *)pr.sub[0])
-              .ro("r1", (const uint32_t *)pr.sub[0]);
-            if (pel == 2)
-              bind_subs(kr);
-            binp1(kr);
-            if (pel == 2)
-              e = mvg::dispatch(G1K(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, kr);
-            else
-              e = mvg::dispatch(G1K(k_g1_bres), dim3(BGRID, 1, gz), dim3(64), st, kr);
-            if (e != cudaSuccess)
-              return e;
-          }
-        }
-        return cudaSuccess;
-      };
       auto issue = [&]() -> cudaError_t {
         cudaError_t e;
+#ifdef MVG_VULKAN
+        if (!part.empty())
+        {
+          // the batch: each step for all calls, then the payload copies
+          for (int s = 0; s < nsteps; s++)
+          {
+            e = issue_step(st, true, s_src.get(), s_ref.get(), d_pay, d_pay2, s);
+            for (size_t i = 0; i < part.size() && e == cudaSuccess; i++)
+              e = issue_step(st, true, part[i]->s_src.get(), part[i]->s_ref.get(), part[i]->d_pay, part[i]->d_pay2, s);
+            if (e != cudaSuccess)
+              return e;
+          }
+          e = issue_out(st, h_stage, d_pay, h_stage2, d_pay2);
+          for (size_t i = 0; i < part.size() && e == cudaSuccess; i++)
+            e = issue_out(st, part[i]->h_stage, part[i]->d_pay, part[i]->h_stage2, part[i]->d_pay2);
+          return e;
+        }
+#endif
         if (!pair)
-          e = issue_seq(false, s_src.get(), s_ref.get(), d_pay, nullptr);
+          e = issue_seq(st, false, s_src.get(), s_ref.get(), d_pay, nullptr);
         else if (pair_kernels())
-          e = issue_seq(true, s_src.get(), s_ref.get(), d_pay, d_pay2);
+          e = issue_seq(st, true, s_src.get(), s_ref.get(), d_pay, d_pay2);
         else
         {
           // the two searches one after the other in the same launch (CUDA: one graph)
-          e = issue_seq(false, s_src.get(), s_ref.get(), d_pay, nullptr);
+          e = issue_seq(st, false, s_src.get(), s_ref.get(), d_pay, nullptr);
           if (e == cudaSuccess)
-            e = issue_seq(false, s_ref.get(), s_src.get(), d_pay2, nullptr);
+            e = issue_seq(st, false, s_ref.get(), s_src.get(), d_pay2, nullptr);
         }
         if (e != cudaSuccess)
           return e;
-#ifdef MVG_VULKAN
-        // a plain buffer copy into the mapped stage (a copy command on the stream, no shader pass)
-        e = cudaMemcpyAsync(h_stage, d_pay, (size_t)words * sizeof(int), cudaMemcpyDeviceToHost, st);
-        if (e == cudaSuccess && pair)
-          e = cudaMemcpyAsync(h_stage2, d_pay2, (size_t)words * sizeof(int), cudaMemcpyDeviceToHost, st);
-        if (e != cudaSuccess)
-          return e;
-#else
-        mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage, d_pay, words);
-        if (pair)
-          mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage2, d_pay2, words);
-#endif
-        return cudaSuccess;
+        return issue_out(st, h_stage, d_pay, h_stage2, d_pay2);
       };
 #ifdef MVG_VULKAN
       cudaError_t err = issue();
+      // the other calls: an event after the batch each (recording the first one submits it)
+      for (size_t i = 0; i < part.size() && err == cudaSuccess; i++)
+      {
+        cudaEvent_t ev = mvc::event_get();
+        if (!ev || cudaEventRecord(ev, st) != cudaSuccess)
+        {
+          mvc::event_put(ev);
+          err = cudaErrorLaunchFailure;
+          break;
+        }
+        part[i]->ev = ev;
+        part[i]->rc = 0;
+      }
 #else
       cudaError_t err = mvc_gnpool::graph_run(st, pool, ctx, issue);
 #endif
@@ -470,10 +699,61 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       if (err != cudaSuccess)
       {
         std::fprintf(stderr, "mvcuda: gnsearch1 dispatch failed: %s\n", cudaGetErrorString(err));
-        return -2;
+        r = -2;
       }
-      return 0;
-    }, issue_here());
+    }
+#ifdef MVG_VULKAN
+    if (!part.empty())
+    {
+      // the other callers free their buffers once they see their state: a failed batch has finished first
+      if (r)
+        cudaStreamSynchronize(st);
+      G1Batch &b = g1_batch();
+      std::lock_guard<std::mutex> lk(b.m);
+      for (G1Job *p : part)
+        p->state = G1_TAKEN;
+      b.cv.notify_all();
+    }
+#endif
+    return r;
+  };
+  if (!rc)
+    for (;;)
+    {
+      rc = mvc::leased_call(in, 2, op, issue_here());
+#ifdef MVG_VULKAN
+      // deferred or issued by another op: wait for the turn to issue the next batch, or for the issue
+      if (batching && rc == G1_DEFER_RC)
+      {
+        if (g1_wait_turn(job))
+          continue;
+        rc = job.rc;
+      }
+#endif
+      break;
+    }
+#ifdef MVG_VULKAN
+  if (batching)
+  {
+    {
+      // never run (process exit): out of the list
+      G1Batch &b = g1_batch();
+      std::lock_guard<std::mutex> lk(b.m);
+      auto it = std::find(b.pending.begin(), b.pending.end(), &job);
+      if (it != b.pending.end())
+        b.pending.erase(it);
+    }
+    // issued by another op (on that op's stream): its event
+    if (job.ev)
+    {
+      const bool ok = cudaEventSynchronize(job.ev) == cudaSuccess;
+      if (!rc && !ok)
+        rc = -2;
+      mvc::event_put(job.ev);
+    }
+    g1_done(job.rec);
+  }
+#endif
   const long long t_3 = g1_time_on() ? g1_now() : 0;
 #ifndef MVG_VULKAN
   if (!rc && std::getenv("MVG_GNS_PH"))
@@ -520,8 +800,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     t.post += g1_now() - t_3;
     const long long n = ++t.n;
     if (n % 2000 == 0)
-      std::fprintf(stderr, "g1time %lld calls: us/call pre %.1f supers %.1f issue %.1f wait %.1f post %.1f\n", n,
-        t.pre / 1e3 / n, t.sup / 1e3 / n, t.iss / 1e3 / n, t.wait / 1e3 / n, t.post / 1e3 / n);
+      std::fprintf(stderr, "g1time %lld calls: us/call pre %.1f supers %.1f issue %.1f wait %.1f post %.1f, batches %lld"
+        " taken %lld left %lld\n", n, t.pre / 1e3 / n, t.sup / 1e3 / n, t.iss / 1e3 / n, t.wait / 1e3 / n,
+        t.post / 1e3 / n, t.bat.load(), t.taken.load(), t.left.load());
   }
   return rc;
 }

@@ -736,6 +736,25 @@ namespace mvc
     return sb.mark_ev[(sb.mark_next + Submitter::MARKS - 1) % Submitter::MARKS];
   }
 
+  int order_frames_in_op(const DevFrame *const *frames, int count, cudaStream_t st, bool check_only)
+  {
+    Submitter &sb = submitter();
+    unsigned long long seq = 0;
+    for (int i = 0; i < count; i++)
+      if (!frames[i]->up_done && frames[i]->seq > seq)
+        seq = frames[i]->seq;
+    // the op that made a frame is queued but not issued yet: st can not be ordered after it now
+    if (seq > sb.issued)
+      return 0;
+    if (check_only)
+      return 1;
+    for (int i = 0; i < count; i++)
+      if (frames[i]->up_done && cudaStreamWaitEvent(st, frames[i]->up_done, 0) != cudaSuccess)
+        return -2;
+    cudaEvent_t e = mark_in_op(seq, pipeline_stream());
+    return (e && cudaStreamWaitEvent(st, e, 0) != cudaSuccess) ? -2 : 1;
+  }
+
   bool pipeline_order(cudaStream_t st, unsigned long long seq)
   {
     cudaEvent_t e = mark_after(seq);

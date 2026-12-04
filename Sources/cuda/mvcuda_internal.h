@@ -200,6 +200,10 @@ namespace mvc
   // of on the pipeline submitter; for issue functions that touch no pipeline state (only their own buffers and stream)
   int leased_call(const DevFrame *const *frames, int count, const std::function<int(cudaStream_t)> &issue,
     bool issue_here = false);
+  // Inside a pipeline op (submitter thread): orders st after the work that made the frames, as leased_call does for its
+  // own frames (for an op that also issues the work of other queued calls). 1: done (check_only: possible), 0: an op that
+  // made a frame is not issued yet (nothing done), -2: CUDA error.
+  int order_frames_in_op(const DevFrame *const *frames, int count, cudaStream_t st, bool check_only);
   // Device scratch shared by all pipeline ops of one kind (id), zeroed once at creation and never freed; nullptr on
   // failure. Its users run one after the other on the pipeline stream and leave it zeroed for the next one, which saves
   // a memset per op (a memset between kernels costs an engine switch on the stream).
