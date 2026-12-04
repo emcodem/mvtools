@@ -11,7 +11,8 @@
 //   vectors in half samples, the reference's four sub-sample planes); each level writes its payload level, the next
 //   level reads its parents there; after
 //   level 0 the bad-block rescue (k_g1_bsel, k_g1_bres; badrange != 0); then the payload goes to pinned host memory
-//   (k_pay_out_s).
+//   (CUDA: k_pay_out_s after the search; Vulkan: the kernels that write payload words also write them into the
+//   host-visible stage buffer, no copy pass).
 // On CUDA the sequence runs as the graph of a pooled context (mvcuda_gnsearch_pool.h); on Vulkan it is recorded per call.
 // Pair form (payload2 given): both searches in one launch, each into its own payload buffer (the payloads equal those of
 // two single searches): the same dispatches with grid z 2 and the _x2 kernels (group z 0 searching fs against fr, z 1 fr
@@ -75,8 +76,9 @@ namespace
     int meander;
     int o_list;
     int pel;
+    int to_host;
   };
-  static_assert(sizeof(G1Args) == 36 * sizeof(int), "G1Args layout");
+  static_assert(sizeof(G1Args) == 37 * sizeof(int), "G1Args layout");
 
   // the Slang struct G1ClrArgs
   struct G1ClrArgs
@@ -242,6 +244,14 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   int *h_stage = ctx ? ctx->stage : nullptr;
 #endif
   int *const d_pay2 = d_pay && pair ? d_pay + pay_stride : nullptr;
+  // Vulkan: the level kernels and the rescue write every payload word also into the host-visible stage (h_stage is a
+  // mapped storage buffer there), so no copy pass follows the search; the runtime puts a compute-to-host barrier after
+  // each dispatch that writes it. CUDA keeps the copy pass (k_pay_out_s).
+#ifdef MVG_VULKAN
+  constexpr bool to_host = true;
+#else
+  constexpr bool to_host = false;
+#endif
   int *const h_stage2 = h_stage && pair ? h_stage + pay_stride : nullptr;
   // the kernel of a dispatch: single or pair form, 8-bit or 16-bit samples
 #define G1K(k) (x2 ? (px16 ? MVG_KERNEL(k##_x2_16) : MVG_KERNEL(k##_x2)) : (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k)))
@@ -262,8 +272,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       if (g1_time_on())
         t_1s = g1_now();
       // the dispatches of one search (sa against sb into p1), or with x2 of both (the pair kernels, grid z 2: sa
-      // against sb into p1, sb against sa into p2)
-      auto issue_seq = [&](bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2) -> cudaError_t {
+      // against sb into p1, sb against sa into p2); h1 / h2: the host stage of p1 / p2 (Vulkan: the kernels write the
+      // payload words there too; CUDA: unused, k_pay_out_s copies afterwards)
+      auto issue_seq = [&](bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2, int *h1,
+                         int *h2) -> cudaError_t {
         cudaError_t e = cudaSuccess;
         const unsigned gz = x2 ? 2u : 1u;
         {
@@ -302,6 +314,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           // level 0 of a pel 2 super: vectors in half samples (limits, predictors and the global vector times pel)
           const int pel = l == 0 ? sp->pel : 1;
           a.pel = pel;
+          a.to_host = to_host ? 1 : 0;
           // cost terms as MAnalyse: lambda / pel^2, plevel scales by the level; the lambda term is
           // lambda * dist >> 8 (8 bits) or >> (16 - bits); lsad (given for the block area) scales by the sample depth
           int lam = gp->lambda / (pel * pel);
@@ -366,9 +379,16 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
             if (x2)
               x.rw("pay2", p2);
           };
+          // the payload's host stage(s) (CUDA: the payload buffers themselves, never written with to_host 0)
+          const auto binh = [&](mvg::Args &x) {
+            x.rw("hst", to_host ? h1 : p1);
+            if (x2)
+              x.rw("hst2", to_host ? h2 : p2);
+          };
           if (pel == 2)
             bind_subs(k);
           binp1(k);
+          binh(k);
           if (pel == 2)
             e = mvg::dispatch(G1K(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
           else if (top)
@@ -407,6 +427,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
             if (pel == 2)
               bind_subs(kr);
             binp1(kr);
+            binh(kr);
             if (pel == 2)
               e = mvg::dispatch(G1K(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, kr);
             else
@@ -420,21 +441,24 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       auto issue = [&]() -> cudaError_t {
         cudaError_t e;
         if (!pair)
-          e = issue_seq(false, s_src.get(), s_ref.get(), d_pay, nullptr);
+          e = issue_seq(false, s_src.get(), s_ref.get(), d_pay, nullptr, h_stage, nullptr);
         else if (pair_kernels())
-          e = issue_seq(true, s_src.get(), s_ref.get(), d_pay, d_pay2);
+          e = issue_seq(true, s_src.get(), s_ref.get(), d_pay, d_pay2, h_stage, h_stage2);
         else
         {
           // the two searches one after the other in the same launch (CUDA: one graph)
-          e = issue_seq(false, s_src.get(), s_ref.get(), d_pay, nullptr);
+          e = issue_seq(false, s_src.get(), s_ref.get(), d_pay, nullptr, h_stage, nullptr);
           if (e == cudaSuccess)
-            e = issue_seq(false, s_ref.get(), s_src.get(), d_pay2, nullptr);
+            e = issue_seq(false, s_ref.get(), s_src.get(), d_pay2, nullptr, h_stage2, nullptr);
         }
         if (e != cudaSuccess)
           return e;
-        mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage, d_pay, words);
-        if (pair)
-          mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage2, d_pay2, words);
+        if (!to_host)
+        {
+          mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage, d_pay, words);
+          if (pair)
+            mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), h_stage2, d_pay2, words);
+        }
         return cudaSuccess;
       };
 #ifdef MVG_VULKAN
