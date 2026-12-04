@@ -156,16 +156,23 @@ namespace mvc_slang_search
       return 1;
     }
     // MVG_SDIAG_R / MVG_SDIAG_W: the band walker (R teams = block rows per group, W diagonals per tile) for the levels that
-    // are not searched by the single-group tail; R 0 = one block per group, one diagonal per dispatch
-    static const int band_r = [] {
+    // are not searched by the single-group tail; R 0 or R 1 with W 1 = one block per group, one diagonal per dispatch.
+    // R 1: each group searches a row segment of W blocks, no group waits for another (see search_band16).
+    // Default Vulkan: R 1, W 3 (fewer dispatches per call at the same search time); CUDA: R 0
+#ifdef MVG_VULKAN
+    const int def_r = 1, def_w = 3;
+#else
+    const int def_r = 0, def_w = 1;
+#endif
+    static const int band_r = [&] {
       const char *e = getenv("MVG_SDIAG_R");
-      return e && e[0] ? atoi(e) : 0;
+      return e && e[0] ? atoi(e) : def_r;
     }();
-    static const int band_w = [] {
+    static const int band_w = [&] {
       const char *e = getenv("MVG_SDIAG_W");
-      return e && e[0] ? std::max(1, atoi(e)) : 1;
+      return e && e[0] ? std::max(1, atoi(e)) : def_w;
     }();
-    if (band_r > 0)
+    if (band_r > 1 || (band_r == 1 && band_w > 1))
     {
       const int n = search_band16(bytes, st, d, src0, refs, pay, glob, freq, band_r, band_w);
       diag_stats_search(false, n, t0);
