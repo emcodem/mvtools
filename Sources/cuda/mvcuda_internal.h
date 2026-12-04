@@ -198,8 +198,9 @@ namespace mvc
   // the wait fails; st has finished in every case on return.
   // issue_here: issue runs on the calling thread (after the submitter has ordered the stream after the frames) instead
   // of on the pipeline submitter; for issue functions that touch no pipeline state (only their own buffers and stream)
+  // before_wait (if set): runs on the calling thread once the work is submitted, before the wait (issue's code 0 only)
   int leased_call(const DevFrame *const *frames, int count, const std::function<int(cudaStream_t)> &issue,
-    bool issue_here = false);
+    bool issue_here = false, const std::function<void()> &before_wait = nullptr);
   // Inside a pipeline op (submitter thread): orders st after the work that made the frames, as leased_call does for its
   // own frames (for an op that also issues the work of other queued calls). 1: done (check_only: possible), 0: an op that
   // made a frame is not issued yet (nothing done), -2: CUDA error.

@@ -295,6 +295,43 @@ namespace
       while (t.st.load(std::memory_order_acquire) != 2)
         std::this_thread::yield();
   }
+  // Early copy-out: the call's command buffer ends with a flag word written into the stage after the payload copies
+  // (copy, barrier, flag), and the calling thread watches that word instead of sleeping in the wait; once it is set the
+  // payload is copied out while the completion is still being signalled (the device's end of work reaches a sleeping
+  // thread tens of microseconds later). The wait for the completion still follows before any buffer is reused. Only
+  // when this is the only search call in progress (one thread calling: latency bound; with several the device is
+  // busy with the others' work and the CPU is better left to them), so at most one core spins; a flag not seen within
+  // 20 ms falls back to the plain wait. Environment MVG_GNS_FLAG=0: off.
+  bool flag_on()
+  {
+    static const bool r = [] {
+      const char *e = std::getenv("MVG_GNS_FLAG");
+      return !(e && e[0] == '0');
+    }();
+    return r;
+  }
+  std::atomic<int> g_calls{ 0 }; // search calls in progress (gnsearch1_dev, Vulkan)
+  // true: the flag was seen (the stage holds the payload)
+  bool flag_watch(const volatile int *flag)
+  {
+    if (g_calls.load() != 1)
+      return false;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+    bool seen = false;
+    for (int i = 0;; i++)
+    {
+      if (*flag != 0)
+      {
+        seen = true;
+        break;
+      }
+      if ((i & 255) == 255 && std::chrono::steady_clock::now() > until)
+        break;
+      std::this_thread::yield();
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return seen;
+  }
   // an issued batch: done once the first of its calls has seen its work finish
   struct G1Rec
   {
@@ -440,7 +477,15 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // the kernels read the super planes in place: no workspace (the pooled context still holds a minimal one)
   // pair: the second search's buffer (and stage) follows at a 256-byte aligned stride (a storage buffer offset)
   const int pay_stride = (pay_ints + 63) & ~63;
-  const size_t ws_bytes = 256, pay_bytes = (size_t)(pair ? 2 * pay_stride : pay_ints) * sizeof(int);
+#ifdef MVG_VULKAN
+  // early copy-out (flag_on): the flag word after the payload(s), at a 256-byte boundary
+  const bool use_flag = flag_on();
+#else
+  const bool use_flag = false;
+#endif
+  const int flag_at = (pair ? 2 : 1) * pay_stride;
+  const size_t ws_bytes = 256,
+    pay_bytes = (size_t)(use_flag ? flag_at + 64 : pair ? 2 * pay_stride : pay_ints) * sizeof(int);
 
   const long long t_0 = g1_time_on() ? g1_now() : 0;
   long long t_1 = 0, t_1s = 0, t_2 = 0;
@@ -669,6 +714,17 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     b.pending.push_back(&job);
   }
 #endif
+  bool flag_set = false; // the own call's flag is issued (set in op, read after leased_call)
+  bool copied = false;   // the payload is out (early copy-out)
+  if (use_flag && h_stage)
+    ((volatile int *)h_stage)[flag_at] = 0;
+#ifdef MVG_VULKAN
+  struct CallCount
+  {
+    CallCount() { g_calls++; }
+    ~CallCount() { g_calls--; }
+  } call_count;
+#endif
   auto op = [&](cudaStream_t st) -> int {
     if (g1_time_on())
       t_1 = g1_now();
@@ -773,7 +829,16 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         }
         if (e != cudaSuccess)
           return e;
-        return issue_out(st, h_stage, d_pay, h_stage2, d_pay2);
+        e = issue_out(st, h_stage, d_pay, h_stage2, d_pay2);
+        if (e == cudaSuccess && use_flag)
+        {
+          // the flag (early copy-out): a nonzero device word copied into the stage after the payloads
+          e = cudaMemsetAsync(d_ws, 1, sizeof(int), st);
+          if (e == cudaSuccess)
+            e = cudaMemcpyAsync(h_stage + flag_at, d_ws, sizeof(int), cudaMemcpyDeviceToHost, st);
+          flag_set = e == cudaSuccess;
+        }
+        return e;
       };
 #ifdef MVG_VULKAN
       cudaError_t err = issue();
@@ -821,7 +886,20 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   if (!rc)
     for (;;)
     {
+#ifdef MVG_VULKAN
+      rc = mvc::leased_call(in, 2, op, issue_here(), [&] {
+        if (flag_set && !ph_on && flag_watch((const volatile int *)h_stage + flag_at))
+        {
+          if (pair)
+            copy_two(payload, h_stage, payload2, h_stage2, (size_t)words * sizeof(int));
+          else
+            std::memcpy(payload, h_stage, (size_t)words * sizeof(int));
+          copied = true;
+        }
+      });
+#else
       rc = mvc::leased_call(in, 2, op, issue_here());
+#endif
 #ifdef MVG_VULKAN
       // deferred or issued by another op: wait for the turn to issue the next batch, or for the issue
       if (batching && rc == G1_DEFER_RC)
@@ -891,7 +969,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     }
   }
 #endif
-  if (!rc)
+  if (!rc && !copied)
   {
 #ifdef MVG_VULKAN
     if (pair)
