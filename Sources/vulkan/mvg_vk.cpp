@@ -1146,10 +1146,12 @@ namespace
     qi.queueFamilyIndex = d.qf;
     // up to 8 queues of the family: work of different streams (uploads, downloads, the pipeline, the leased streams of
     // concurrent calls) runs concurrently as on CUDA streams; a stream's own order and cross-stream order come from
-    // timeline-semaphore waits. Default 2 queues: more queues are opt-in (MVG_VK_QUEUES=n, up to 8) until the start-up
-    // device fault seen with 8 queues is understood
+    // timeline-semaphore waits. A pipeline barrier waits for all earlier work of its queue, so concurrent calls on one
+    // queue serialise at every barrier; separate queues let them overlap (how far is implementation-defined).
+    // Default 6 queues (HD motion search at Prefetch 8: 2 queues 116, 4 queues 102, 6 queues 90 us per search;
+    // 8 no better); MVG_VK_QUEUES=n (1..8) overrides; never more than the family offers
     const char *eq = std::getenv("MVG_VK_QUEUES");
-    const int want_q = eq && std::atoi(eq) > 0 ? std::min(std::atoi(eq), 8) : 2;
+    const int want_q = eq && std::atoi(eq) > 0 ? std::min(std::atoi(eq), 8) : 6;
     d.nq = (int)std::min<uint32_t>(qp[d.qf].queueCount, (uint32_t)want_q);
     if (d.nq < 1)
       d.nq = 1;
