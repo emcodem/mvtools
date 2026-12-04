@@ -1054,21 +1054,29 @@ void k_g1_plain_p2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 groupshared uint c_src[72 * 36];   // the tile's source samples (72 x 72; 16-bit: 2 per word, 36 per row; 8-bit: 4 per
                                    // word, 18 per row)
 groupshared uint c_src8[72 * 18];  // 8-bit samples where the SADs widen them (src8): bytes, 18 words per row
-groupshared int c_hkey[HS];        // candidate hash: vector code (-1 free), count, occupied slots
-groupshared int c_hcnt[HS];
-groupshared int c_hlist[HS];
+// c_u: arrays whose lifetimes do not overlap share one region (less shared memory: the Vulkan compiler of one vendor
+// gives a group more registers the more shared memory it has, and fewer groups fit on a multiprocessor).
+// Phase A (candidates .. ranking): the hash slots [0, HS) (free: ~0u; else vector code | blocks << 24: a code has 24
+// bits, a tile adds each code at most once per block, at most 64 times), the occupied slots [CU_HL, CU_HL + HS), the
+// candidate slots of the tile's blocks [CU_CAND, CU_CAND + 512) (vector codes, ~0u: none).
+// Phase B (after the barrier behind the ranking): the SAD of every 8x8 cell (9 x 9) per union vector [0, UP * 81), the
+// blocks' final codes [CU_FC, CU_FC + 64) (written while other threads still read cell SADs: a separate range)
+static const int CU_HL = HS;
+static const int CU_CAND = 2 * HS;
+static const int CU_FC = UP * 81;
+static const int CU_N = 2 * HS + 64 * 8;
+groupshared uint c_u[CU_N];
 groupshared int c_nocc;
-groupshared uint c_csad[UP * 81];  // SAD of every 8x8 cell (9 x 9) per union vector
 groupshared int c_uvec[UP];
-groupshared int c_bpx[64];        // cost rules of the tile's blocks (BCtx)
-groupshared int c_bpy[64];
-groupshared int c_blam[64];
-groupshared int c_bgx[64];
-groupshared int c_bgy[64];
-groupshared int c_bn[64];
+groupshared int c_bp[64];         // cost rules of the tile's blocks (BCtx): predictor (pk16), faded lambda, global vector
+groupshared int c_blam[64];       // (pk16), spatial predictors (5 codes per block); n is always 5
+groupshared int c_bg[64];
 groupshared int c_bsp[64 * 5];
-groupshared int c_fcode[64];
-groupshared int c_cand[64 * 8];   // candidate slots of the tile's blocks (vector codes, -1: none)
+
+// a vector of c_bp / c_bg: 16 bits per component
+int pk16(int vx, int vy) { return (vy << 16) | (vx & 0xFFFF); }
+int pkx(int p) { return (p << 16) >> 16; }
+int pky(int p) { return p >> 16; }
 
 // 8-bit samples whose SADs are taken on 16-bit lanes: the tile keeps them as bytes (c_src8, half the shared memory of the
 // widened form: more groups fit on a multiprocessor) and widens each word where it is read
@@ -1103,19 +1111,18 @@ void hinsert(int code)
     uint h = (uint(code) * 2654435761u) >> 23; // HS = 512 slots
     for (int t = 0; t < HS; t++)               // linear probing; the table never fills (at most 448 entries)
     {
-        int prev;
-        InterlockedCompareExchange(c_hkey[h], -1, code, prev);
-        if (prev == -1)
+        uint prev;
+        InterlockedCompareExchange(c_u[h], ~0u, uint(code) | (1u << 24), prev);
+        if (prev == ~0u)
         {
             int i;
             InterlockedAdd(c_nocc, 1, i);
-            c_hlist[i] = int(h);
-            InterlockedAdd(c_hcnt[h], 1);
+            c_u[CU_HL + i] = h;
             return;
         }
-        if (prev == code)
+        if ((prev & 0xFFFFFFu) == uint(code))
         {
-            InterlockedAdd(c_hcnt[h], 1);
+            InterlockedAdd(c_u[h], 1u << 24);
             return;
         }
         h = (h + 1u) & uint(HS - 1);
@@ -1440,12 +1447,13 @@ uint sad_pos<let W16 : bool>(StructuredBuffer<uint> r1, int rb, int pitch, int n
 BCtx tile_ctx(int b)
 {
     BCtx c;
-    c.px = c_bpx[b];
-    c.py = c_bpy[b];
+    const int p = c_bp[b], g = c_bg[b];
+    c.px = pkx(p);
+    c.py = pky(p);
     c.nlam = c_blam[b];
-    c.gx = c_bgx[b];
-    c.gy = c_bgy[b];
-    c.n = c_bn[b];
+    c.gx = pkx(g);
+    c.gy = pky(g);
+    c.n = 5; // the spatial predictors: slots 1 .. 5 (-1: none)
     [ForceUnroll] for (int i = 0; i < 5; i++)
         c.c[i] = c_bsp[b * 5 + i];
     return c;
@@ -1489,8 +1497,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
         g1_ph_add(PB + 7, 1);
     for (int i = tid; i < HS; i += 256)
     {
-        c_hkey[i] = -1;
-        c_hcnt[i] = 0;
+        c_u[i] = ~0u;
     }
     if (tid == 0)
         c_nocc = 0;
@@ -1588,10 +1595,8 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
                 int ip, jp, ps;
                 interp_of(a, w, ix, iy, uint(isd), x2, y2, uint(s2), x3, y3, uint(s3), x4, y4, uint(s4v), ip, jp, ps);
                 const int px = clampi(ip, L.l0, L.l1 - 1), py = clampi(jp, L.l2, L.l3 - 1);
-                c_bpx[kb] = px;
-                c_bpy[kb] = py;
+                c_bp[kb] = pk16(px, py);
                 c_blam[kb] = calc_nlambda_int(a.lambda, a.lsad, ps, by == 0 ? 1 : 0);
-                c_bn[kb] = 5; // the spatial predictors: slots 1 .. 5 (-1: none)
                 ca = vcode(px, py);
                 cb = vcode(clampi(sc * vax, L.l0, L.l1 - 1), clampi(sc * vay, L.l2, L.l3 - 1));
                 c_bsp[kb * 5] = cb;
@@ -1608,13 +1613,12 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             else
             {
                 const int ggx = clampi(gx, L.l0, L.l1 - 1), ggy = clampi(gy, L.l2, L.l3 - 1);
-                c_bgx[kb] = ggx;
-                c_bgy[kb] = ggy;
+                c_bg[kb] = pk16(ggx, ggy);
                 ca = vcode(clampi(0, L.l0, L.l1 - 1), clampi(0, L.l2, L.l3 - 1));
                 cb = a.o_cgk >= 0 ? vcode(ggx, ggy) : -1;
             }
-            c_cand[kb * 8 + 2 * kp] = ca;
-            c_cand[kb * 8 + 2 * kp + 1] = cb;
+            c_u[CU_CAND + kb * 8 + 2 * kp] = uint(ca);
+            c_u[CU_CAND + kb * 8 + 2 * kp + 1] = uint(cb);
         }
         g1_ph(16 + PB + 0, tid, tsub);
         GroupMemoryBarrierWithGroupSync();
@@ -1626,7 +1630,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
                 const int sl = 2 * kp + h, c = h == 0 ? ca : cb;
                 bool dup = c < 0;
                 [ForceUnroll] for (int j = 0; j < 7; j++)
-                    dup = dup || (j < sl && c_cand[kb * 8 + j] == c);
+                    dup = dup || (j < sl && int(c_u[CU_CAND + kb * 8 + j]) == c);
                 if (!dup)
                     hinsert(c);
             }
@@ -1640,16 +1644,16 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
     const int nocc = c_nocc;
     for (int i = tid; i < nocc; i += 256)
     {
-        const int s = c_hlist[i];
-        const uint64_t mk = rkey(c_hcnt[s], c_hkey[s]);
+        const uint e = c_u[c_u[CU_HL + i]];
+        const uint64_t mk = rkey(int(e >> 24), int(e & 0xFFFFFFu));
         int r = 0;
         for (int j = 0; j < nocc; j++)
         {
-            const int s2 = c_hlist[j];
-            r += rkey(c_hcnt[s2], c_hkey[s2]) < mk ? 1 : 0;
+            const uint e2 = c_u[c_u[CU_HL + j]];
+            r += rkey(int(e2 >> 24), int(e2 & 0xFFFFFFu)) < mk ? 1 : 0;
         }
         if (r < UP)
-            c_uvec[r] = c_hkey[s];
+            c_uvec[r] = int(e & 0xFFFFFFu);
     }
     GroupMemoryBarrierWithGroupSync();
     g1_ph(PB + 2, tid, tph);
@@ -1682,7 +1686,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
                 }
             }
         }
-        c_csad[item] = acc;
+        c_u[item] = acc;
     }
     GroupMemoryBarrierWithGroupSync();
     g1_ph(PB + 3, tid, tph);
@@ -1693,7 +1697,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
     const bool cvalid = cbx < a.nbx && cby < a.nby;
     const int c0 = (b >> 3) * 9 + (b & 7), x0 = cbx * 8, y0 = cby * 8;
     const Lim L = lim_of(a, x0, y0);
-    const int px = cvalid ? c_bpx[b] : 0, py = cvalid ? c_bpy[b] : 0;
+    const int px = cvalid ? pkx(c_bp[b]) : 0, py = cvalid ? pky(c_bp[b]) : 0;
     uint64_t best = ~0ull;
     uint bs = 0;
     if (cvalid)
@@ -1703,7 +1707,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             if (!L.ok(vx, vy))
                 continue;
             const int o = q * 81 + c0;
-            const uint sad = c_csad[o] + c_csad[o + 1] + c_csad[o + 9] + c_csad[o + 10];
+            const uint sad = c_u[o] + c_u[o + 1] + c_u[o + 9] + c_u[o + 10];
             const uint64_t k = cost_key(a, tile_ctx(b), sad, vx, vy);
             if (k < best)
             {
@@ -1838,7 +1842,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
     if (part == 0)
     {
         const int code = key_code(best);
-        c_fcode[b] = cvalid ? code : -1;
+        c_u[CU_FC + b] = cvalid ? uint(code) : ~0u;
         if (cvalid)
             put_vec(a, pay, cby * a.nbx + cbx, code, bs);
     }
@@ -1862,11 +1866,11 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
         if (tid < 64)
         {
             // one vote per distinct vector of the tile
-            const int c = c_fcode[tid];
+            const int c = int(c_u[CU_FC + tid]);
             int n = 0;
             bool first = true;
             for (int j = 0; j < 64; j++)
-                if (c_fcode[j] == c)
+                if (int(c_u[CU_FC + j]) == c)
                 {
                     n++;
                     if (j < tid)
