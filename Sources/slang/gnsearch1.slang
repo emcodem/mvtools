@@ -45,7 +45,9 @@ static const int UP = 16;    // union vectors measured per tile
 static const int HS = 512;   // hash slots per tile (64 blocks x 8 candidates fit)
 static const int GS = 4;     // positions in flight per wave
 
-// development: phase timers of the tile kernels (CUDA only; the host prints them with environment MVG_GNS_PH=1)
+// development: phase timers of the tile kernels (the host prints them with environment MVG_GNS_PH=1). Cycles of the
+// group's first thread between the phase marks, summed over the groups: CUDA into a device variable, other targets into
+// the payload buffer at G1Args.o_ph (32 words, cleared per search; the host enables the shader clock feature)
 static const bool G1_PH = false;
 uint64_t g1_clock()
 {
@@ -53,26 +55,30 @@ uint64_t g1_clock()
     {
     case cuda:
         __intrinsic_asm "clock64()";
+    case spirv:
+        return clockARB();
     default:
         return 0;
     }
 }
-void g1_ph_add(int i, uint64_t dt)
+void g1_ph_add(int i, uint64_t dt, RWStructuredBuffer<int> pay, int o)
 {
     __target_switch
     {
     case cuda:
         __intrinsic_asm "mvc_g1_ph_add($0, $1)";
     default:
+        if (o >= 0)
+            InterlockedAdd(pay[o + i], int(uint(dt)));
         return;
     }
 }
-void g1_ph(int i, int tid, inout uint64_t t)
+void g1_ph(int i, int tid, inout uint64_t t, RWStructuredBuffer<int> pay, int o)
 {
     if (G1_PH && tid == 0)
     {
         const uint64_t n = g1_clock();
-        g1_ph_add(i, n - t);
+        g1_ph_add(i, n - t, pay, o);
         t = n;
     }
 }
@@ -101,6 +107,7 @@ struct G1Args
     int meander;                       // 1: the rescue's soft limit counts the blocks in meander order
     int o_list;                        // payload buffer word of the rescue list (count, then block indices)
     int pel;                           // 1, or 2 (level 0 of a pel 2 super): vectors and limits in half samples
+    int o_ph;                          // development (G1_PH): payload word of the phase sums (< 0: none)
 };
 
 // the reference plane's four sub-sample planes (pel 2: full, horizontal half, vertical half, both; pel 1: the plane four
@@ -1494,7 +1501,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
     const int PB = MODE * 8;
     uint64_t tph = G1_PH ? g1_clock() : 0;
     if (G1_PH && tid == 0)
-        g1_ph_add(PB + 7, 1);
+        g1_ph_add(PB + 7, 1, pay, a.o_ph);
     for (int i = tid; i < HS; i += 256)
     {
         c_u[i] = ~0u;
@@ -1529,7 +1536,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    g1_ph(PB + 0, tid, tph);
+    g1_ph(PB + 0, tid, tph, pay, a.o_ph);
     uint64_t tsub = tph;
 
     // candidates of the tile's blocks into the hash. 4 threads per block gather its 8 candidate slots with one round of
@@ -1620,7 +1627,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             c_u[CU_CAND + kb * 8 + 2 * kp] = uint(ca);
             c_u[CU_CAND + kb * 8 + 2 * kp + 1] = uint(cb);
         }
-        g1_ph(16 + PB + 0, tid, tsub);
+        g1_ph(16 + PB + 0, tid, tsub, pay, a.o_ph);
         GroupMemoryBarrierWithGroupSync();
         if (kv)
         {
@@ -1635,10 +1642,10 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
                     hinsert(c);
             }
         }
-        g1_ph(16 + PB + 1, tid, tsub);
+        g1_ph(16 + PB + 1, tid, tsub, pay, a.o_ph);
     }
     GroupMemoryBarrierWithGroupSync();
-    g1_ph(PB + 1, tid, tph);
+    g1_ph(PB + 1, tid, tph, pay, a.o_ph);
 
     // the UP most frequent candidates (rank by key comparison: the order of the hash list does not matter)
     const int nocc = c_nocc;
@@ -1656,7 +1663,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             c_uvec[r] = int(e & 0xFFFFFFu);
     }
     GroupMemoryBarrierWithGroupSync();
-    g1_ph(PB + 2, tid, tph);
+    g1_ph(PB + 2, tid, tph, pay, a.o_ph);
     const int nu = min(nocc, UP);
 
     // cell SADs of the union vectors
@@ -1689,7 +1696,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
         c_u[item] = acc;
     }
     GroupMemoryBarrierWithGroupSync();
-    g1_ph(PB + 3, tid, tph);
+    g1_ph(PB + 3, tid, tph, pay, a.o_ph);
     tsub = tph;
 
     // best union vector of each block (4 threads per block)
@@ -1722,13 +1729,13 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
     const int wy = cvalid ? (none ? py : cvy(key_code(best))) : 0;
     const bool wide = (W16 || !bytes_sad()) && !src8<W16>(); // 16-bit lanes (36 words per row) or bytes (18)
     const int sw = wide ? ((b >> 3) * 8 + part * 4) * 36 + (b & 7) * 4 : ((b >> 3) * 8 + part * 4) * 18 + (b & 7) * 2;
-    g1_ph(16 + PB + 2, tid, tsub);
+    g1_ph(16 + PB + 2, tid, tsub, pay, a.o_ph);
     if (MODE == 0)
     {
         // +-1 box
         uint acc[9];
         refine9<W16>(r1, a.org + (y0 + part * 4 - 1 + wy) * a.pitch + x0 + wx - 1, a.pitch, a.ns, sw, acc);
-        g1_ph(16 + PB + 3, tid, tsub);
+        g1_ph(16 + PB + 3, tid, tsub, pay, a.o_ph);
         box_eval<1, 9>(a, b, L, acc, part, wx, wy, cvalid, none, best, bs);
         min4(best, bs);
     }
@@ -1737,7 +1744,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
         // +-2 box (exhaustive)
         uint acc[25];
         refine25<W16>(r1, a.org + (y0 + part * 4 - 2 + wy) * a.pitch + x0 + wx - 2, a.pitch, a.ns, sw, acc);
-        g1_ph(16 + PB + 3, tid, tsub);
+        g1_ph(16 + PB + 3, tid, tsub, pay, a.o_ph);
         box_eval<2, 25>(a, b, L, acc, part, wx, wy, cvalid, none, best, bs);
         min4(best, bs);
     }
@@ -1838,7 +1845,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             }
         }
     }
-    g1_ph(16 + PB + 4, tid, tsub);
+    g1_ph(16 + PB + 4, tid, tsub, pay, a.o_ph);
     if (part == 0)
     {
         const int code = key_code(best);
@@ -1849,7 +1856,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
     if (G1_PH)
     {
         GroupMemoryBarrierWithGroupSync();
-        g1_ph(PB + 4, tid, tph);
+        g1_ph(PB + 4, tid, tph, pay, a.o_ph);
     }
     if (tx == 0 && ty == 0 && tid == 0)
     {
@@ -1882,7 +1889,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
         if (G1_PH)
         {
             GroupMemoryBarrierWithGroupSync();
-            g1_ph(PB + 5, tid, tph);
+            g1_ph(PB + 5, tid, tph, pay, a.o_ph);
         }
     }
 }

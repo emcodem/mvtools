@@ -1079,6 +1079,15 @@ namespace
       pef.pNext = afe.pNext;
       afe.pNext = &pef;
     }
+    // MVG_GNS_PH (development): the subgroup shader clock for kernels built with phase timers
+    VkPhysicalDeviceShaderClockFeaturesKHR sce{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR };
+    sce.shaderSubgroupClock = VK_TRUE;
+    const bool sclock = std::getenv("MVG_GNS_PH") && has_ext(ext, VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
+    if (sclock)
+    {
+      sce.pNext = afe.pNext;
+      afe.pNext = &sce;
+    }
     // VK_EXT_device_fault where the device has it: the faulting addresses and the vendor's fault infos when the device
     // is lost (report_device_fault)
     VkPhysicalDeviceFaultFeaturesEXT dff{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT };
@@ -1165,6 +1174,8 @@ namespace
       en.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (d.pstats)
       en.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+    if (sclock)
+      en.push_back(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
     if (d.fault)
       en.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
     VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };

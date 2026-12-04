@@ -84,8 +84,9 @@ namespace
     int meander;
     int o_list;
     int pel;
+    int o_ph;
   };
-  static_assert(sizeof(G1Args) == 36 * sizeof(int), "G1Args layout");
+  static_assert(sizeof(G1Args) == 37 * sizeof(int), "G1Args layout");
 
   // the Slang struct G1ClrArgs
   struct G1ClrArgs
@@ -431,7 +432,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // payload buffer: the payload, then the histograms (NBINS per level) and the global keys (one per level)
   // and the rescue list (count, block indices of level 0)
   const int o_bins = (words + 63) & ~63, o_gk = o_bins + nl * NBINS, o_list = o_gk + nl;
-  const int pay_ints = o_list + 1 + gp->n_blk_x * gp->n_blk_y;
+  // development (MVG_GNS_PH, kernels built with G1_PH): 32 words of phase sums after the rescue list (non-CUDA targets)
+  static const bool ph_on = std::getenv("MVG_GNS_PH") != nullptr;
+  const int o_ph = ph_on ? o_list + 1 + gp->n_blk_x * gp->n_blk_y : -1;
+  const int pay_ints = o_list + 1 + gp->n_blk_x * gp->n_blk_y + (ph_on ? 32 : 0);
   const bool rescue = gp->bad_range != 0;
   // the kernels read the super planes in place: no workspace (the pooled context still holds a minimal one)
   // pair: the second search's buffer (and stage) follows at a 256-byte aligned stride (a storage buffer offset)
@@ -520,6 +524,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     a.brange = gp->bad_range;
     a.meander = gp->meander ? 1 : 0;
     a.o_list = o_list;
+    a.o_ph = o_ph;
     return a;
   };
   // step s of one search (sa against sb into p1), or with x2 of both (the pair kernels, grid z 2: sa against sb into
@@ -533,6 +538,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       G1ClrArgs ca = {};
       ca.o_zero = o_bins;
       ca.nzero = o_list + 1 - o_bins; // and the rescue list count (k_g1_bsel's candidate flag)
+      if (ph_on)
+        ca.nzero = pay_ints - o_bins; // and the phase sums
       mvg::Args g;
       g.val("p", ca).rw("pay", p1);
       if (x2)
@@ -623,9 +630,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   auto issue_out = [&](cudaStream_t st, int *hs, int *dp, int *hs2, int *dp2) -> cudaError_t {
 #ifdef MVG_VULKAN
     // a plain buffer copy into the mapped stage (a copy command on the stream, no shader pass)
-    cudaError_t e = cudaMemcpyAsync(hs, dp, (size_t)words * sizeof(int), cudaMemcpyDeviceToHost, st);
+    const size_t nout = (size_t)(ph_on ? pay_ints : words) * sizeof(int);
+    cudaError_t e = cudaMemcpyAsync(hs, dp, nout, cudaMemcpyDeviceToHost, st);
     if (e == cudaSuccess && hs2)
-      e = cudaMemcpyAsync(hs2, dp2, (size_t)words * sizeof(int), cudaMemcpyDeviceToHost, st);
+      e = cudaMemcpyAsync(hs2, dp2, nout, cudaMemcpyDeviceToHost, st);
     return e;
 #else
     mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), hs, dp, words);
@@ -863,6 +871,23 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           std::fprintf(stderr, " %llu", h[i]);
         std::fprintf(stderr, "\n");
       }
+    }
+  }
+#else
+  if (!rc && ph_on)
+  {
+    static std::atomic<unsigned long long> acc[32];
+    static std::atomic<int> ncall{0};
+    for (int i = 0; i < 32; i++)
+      acc[i] += (unsigned long long)(unsigned)h_stage[o_ph + i] +
+        (h_stage2 ? (unsigned long long)(unsigned)h_stage2[o_ph + i] : 0ull);
+    const int n = ++ncall;
+    if (n % 1000 == 0)
+    {
+      std::fprintf(stderr, "g1ph %d", n);
+      for (int i = 0; i < 32; i++)
+        std::fprintf(stderr, " %llu", acc[i].load());
+      std::fprintf(stderr, "\n");
     }
   }
 #endif
