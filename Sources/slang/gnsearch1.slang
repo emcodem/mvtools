@@ -1249,11 +1249,102 @@ void refine25b(StructuredBuffer<uint> r1, int rb, int pitch, int ns, int sw, ino
 // runs it (wave shuffles with all lanes). rb: sample index of the reference at (x0 + wx - 1, row - 1 + wy) of the
 // thread's first row; sw: c_src word index of the thread's first source row. r1: the reference plane (ns samples) as
 // 4-byte words, every word index clamped to the plane (a row may start one sample before it; such samples are unused).
+// refine9 / refine25 where no packed SAD instruction exists (bytes_sad() false): the samples are split out of their
+// words once per reference row (and per source row) and compared one by one; 8-bit samples are taken as bytes (no
+// widening). Same sums as the word form; measured on one Vulkan driver: fewer registers, the box phase 1-8 % faster.
+// R: box radius, NP = (2 R + 1)^2; acc, rb and sw as refine9 / refine25.
+void refine_s<let W16 : bool, let R : int, let NP : int>(StructuredBuffer<uint> r1, int rb, int pitch, int ns, int sw,
+    inout uint acc[NP])
+{
+    const int D = 2 * R + 1, NS = 16 + 2 * R; // positions per row, reference samples per row
+    [ForceUnroll] for (int i = 0; i < NP; i++)
+        acc[i] = 0;
+    [ForceUnroll] for (int j = 0; j < 4 + 2 * R; j++)
+    {
+        const int st = rb + j * pitch;
+        int p[20];
+        if (W16)
+        {
+            const int rw = st >> 1, wl = (ns - 1) >> 1;
+            const uint sh = uint(st & 1) * 16u;
+            uint sv[11];
+            [ForceUnroll] for (int i = 0; i < NS / 2 + 1; i++)
+                sv[i] = r1[clampi(rw + i, 0, wl)];
+            [ForceUnroll] for (int i = 0; i < NS / 2; i++)
+            {
+                const uint o = funnel_r(sv[i], sv[i + 1], sh);
+                p[2 * i] = int(o & 0xffffu);
+                p[2 * i + 1] = int(o >> 16);
+            }
+        }
+        else
+        {
+            const int w0 = st >> 2, wl = (ns - 1) >> 2;
+            const uint sh = uint(st & 3) * 8u;
+            uint x[6];
+            [ForceUnroll] for (int i = 0; i < 6; i++)
+                x[i] = r1[clampi(w0 + i, 0, wl)];
+            [ForceUnroll] for (int k = 0; k < 5; k++)
+            {
+                const uint v = funnel_r(x[k], x[k + 1], sh);
+                [ForceUnroll] for (int t = 0; t < 4; t++)
+                    if (4 * k + t < NS)
+                        p[4 * k + t] = int((v >> uint(8 * t)) & 255u);
+            }
+        }
+        [ForceUnroll] for (int r = 0; r < 4; r++)
+        {
+            const int dy = j - R - r;
+            if (dy >= -R && dy <= R)
+            {
+                int s[16];
+                if (W16)
+                {
+                    [ForceUnroll] for (int i = 0; i < 8; i++)
+                    {
+                        const uint w = c_src[sw + r * 36 + i];
+                        s[2 * i] = int(w & 0xffffu);
+                        s[2 * i + 1] = int(w >> 16);
+                    }
+                }
+                else
+                {
+                    [ForceUnroll] for (int i = 0; i < 4; i++)
+                    {
+                        const uint w = c_src8[sw + r * 18 + i];
+                        [ForceUnroll] for (int t = 0; t < 4; t++)
+                            s[4 * i + t] = int((w >> uint(8 * t)) & 255u);
+                    }
+                }
+                [ForceUnroll] for (int d = 0; d < D; d++)
+                {
+                    int a = 0;
+                    [ForceUnroll] for (int k = 0; k < 16; k++)
+                        a += abs(s[k] - p[k + d]);
+                    acc[(dy + R) * D + d] += uint(a);
+                }
+            }
+        }
+    }
+    [ForceUnroll] for (int i = 0; i < NP; i++)
+    {
+        uint v = acc[i];
+        v += wave_xor(v, 1);
+        v += wave_xor(v, 2);
+        acc[i] = v;
+    }
+}
+
 void refine9<let W16 : bool>(StructuredBuffer<uint> r1, int rb, int pitch, int ns, int sw, inout uint acc[9])
 {
     if (!W16 && bytes_sad())
     {
         refine9b(r1, rb, pitch, ns, sw, acc);
+        return;
+    }
+    if (!bytes_sad())
+    {
+        refine_s<W16, 1, 9>(r1, rb, pitch, ns, sw, acc);
         return;
     }
     [ForceUnroll] for (int i = 0; i < 9; i++)
@@ -1324,6 +1415,11 @@ void refine25<let W16 : bool>(StructuredBuffer<uint> r1, int rb, int pitch, int 
     if (!W16 && bytes_sad())
     {
         refine25b(r1, rb, pitch, ns, sw, acc);
+        return;
+    }
+    if (!bytes_sad())
+    {
+        refine_s<W16, 2, 25>(r1, rb, pitch, ns, sw, acc);
         return;
     }
     [ForceUnroll] for (int i = 0; i < 25; i++)
