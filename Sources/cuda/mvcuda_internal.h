@@ -88,6 +88,9 @@ namespace mvc
     int esize = 2;   // bytes per sample
     DevPlane pl[MVCUDA_MAX_LEVELS * 3];
     cudaEvent_t ready = nullptr; // recorded after the build when the builder did not wait for it (pooled event)
+    // all planes in one pooled buffer (the builder's), freed as one; nullptr: every plane is its own pooled buffer
+    void *block = nullptr;
+    size_t block_bytes = 0;
     DevSuper() = default;
     DevSuper(const DevSuper &) = delete;
     DevSuper &operator=(const DevSuper &) = delete;
@@ -193,7 +196,10 @@ namespace mvc
   // ordered after the work that made the input frames (an uploaded frame: its copy on the upload stream; else the
   // pipeline op that wrote it); then waits for st. issue must not wait for the submitter. Returns issue's code, or -2 when
   // the wait fails; st has finished in every case on return.
-  int leased_call(const DevFrame *const *frames, int count, const std::function<int(cudaStream_t)> &issue);
+  // issue_here: issue runs on the calling thread (after the submitter has ordered the stream after the frames) instead
+  // of on the pipeline submitter; for issue functions that touch no pipeline state (only their own buffers and stream)
+  int leased_call(const DevFrame *const *frames, int count, const std::function<int(cudaStream_t)> &issue,
+    bool issue_here = false);
   // Device scratch shared by all pipeline ops of one kind (id), zeroed once at creation and never freed; nullptr on
   // failure. Its users run one after the other on the pipeline stream and leave it zeroed for the next one, which saves
   // a memset per op (a memset between kernels costs an engine switch on the stream).
@@ -263,6 +269,23 @@ namespace mvc
   // a host picture (planes of p's format) as a transient device frame (for the host-memory test entry points); nullptr on failure
   // forgets the upload keys (mvcuda_frame_upload_keyed): the clips they name may be gone, and a new clip may get the address
   void keyed_clear();
+  // frees the pooled contexts (buffers, executable graphs) of CudaMAnalyseP's search (mvcuda_gnsearch_slang.cu)
+  void gnsearch_pool_clear();
+  // CUDA: the dispatches of issue() (mvg::dispatch calls only, nothing else) on st through an executable graph kept by
+  // the exact dispatch list (kernels, launch shapes, argument bytes): a list seen before costs one graph launch. The same
+  // list must not run on two streams at once (it writes the same buffers). Direct dispatches when MVG_SUPER_GRAPH=0,
+  // while mvg collects for an outer chain, on Vulkan, or when no graph can be made.
+#ifdef MVG_VULKAN
+  inline cudaError_t graph_cache_run(cudaStream_t, const std::function<cudaError_t()> &issue) { return issue(); }
+  inline void graph_cache_clear() {}
+#else
+  cudaError_t graph_cache_run(cudaStream_t st, const std::function<cudaError_t()> &issue);
+  void graph_cache_clear();
+#endif
+  // CudaMAnalyseP engine 1 (mvcuda_gnsearch1_slang.cu): the search of one frame pair, payload as mvcuda_gnsearch_token;
+  // with payload2 also the search of fr against fs (into payload2) in the same dispatches
+  int gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, const std::shared_ptr<DevFrame> &fs,
+    const std::shared_ptr<DevFrame> &fr, int *payload, int payload_words, int *payload2 = nullptr);
   std::shared_ptr<DevFrame> upload_picture(const MvCudaSuperParams &p, int esize, const void *const src[3], const int pitch[3]);
 }
 

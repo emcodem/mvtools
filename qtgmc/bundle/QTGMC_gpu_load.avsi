@@ -1,7 +1,7 @@
 # Loads the GPU QTGMC bundle from the folder this file is in: Import it, then call QTGMC as usual.
 #
 #   Import("<bundle folder>\QTGMC_gpu_load.avsi")
-#   QTGMC_gpu_on()                         # GPU for everything that has a GPU version (default after this Import: off)
+#   QTGMC_gpu_on()                         # = global QTGMC_gpu = true: GPU for everything that has a GPU version (default after this Import: off)
 #   c.QTGMC(Preset="Fast")
 #
 # A GPU stage that cannot run on this machine or with these settings stops with an error naming the reason; set
@@ -30,7 +30,9 @@ Import(QTGMC_gpu_bundle + "scripts\Zs_RF_Shared.avsi")
 Import(QTGMC_gpu_bundle + "scripts\SMDegrain.avsi")
 Import(QTGMC_gpu_bundle + "scripts\QTGMC_gpu.avsi")
 
-# every GPU switch on: search clip, motion analysis, NNEDI3 and the output side on the GPU. The motion search is the
+# QTGMC_gpu = true: everything on the GPU (search clip, motion analysis, NNEDI3, output side). The parts only follow
+# QTGMC_gpu while the script has not set their switch: global QTGMC_gpu_search / QTGMC_gpu_edi / QTGMC_gpu_out = false
+# after QTGMC_gpu_on() puts that part back on the CPU (tests, comparisons). The motion search is the
 # wavefront search (MAnalyse meander=false): exact against the CPU MAnalyse with meander=false, mt=false, with slightly
 # different vectors than the stock CPU QTGMC (the slice search, QTGMC_gpu_meander = true, is not supported any more)
 # QTGMC_gpu_nvof (global QTGMC_gpu_nvof = true after QTGMC_gpu_on()): the vectors come from the NVIDIA optical flow
@@ -43,10 +45,6 @@ Import(QTGMC_gpu_bundle + "scripts\QTGMC_gpu.avsi")
 function QTGMC_gpu_on()
 {
 	global QTGMC_gpu = true
-	global QTGMC_gpu_search = true
-	global QTGMC_gpu_tokens = true
-	global QTGMC_gpu_edi = true
-	global QTGMC_gpu_out = true
 	return true
 }
 
@@ -54,10 +52,6 @@ function QTGMC_gpu_on()
 function QTGMC_gpu_off()
 {
 	global QTGMC_gpu = false
-	global QTGMC_gpu_search = false
-	global QTGMC_gpu_tokens = false
-	global QTGMC_gpu_edi = false
-	global QTGMC_gpu_out = false
 	global QTGMC_gpu_out_tokens = false
 	return true
 }

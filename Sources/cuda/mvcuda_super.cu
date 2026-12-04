@@ -50,10 +50,11 @@ namespace MVC_NS
 
     const int maxv = (1 << p.bits_per_pixel) - 1;
     const int nplanes = p.chroma ? 3 : 1;
+    // every plane of every level in one pooled buffer, each plane at a 256-byte aligned offset
+    size_t off[MVCUDA_MAX_LEVELS * 3][MVCUDA_MAX_SUB] = {};
+    size_t total = 0;
     for (int plane = 0; plane < nplanes; plane++)
     {
-      MvCudaPlaneDims d0;
-      plane_dims(p, 0, plane, d0);
       for (int l = 1; l < p.levels; l++)
       {
         MvCudaPlaneDims d, s;
@@ -61,13 +62,8 @@ namespace MVC_NS
         plane_dims(p, l - 1, plane, s);
         // the CPU reads one row/column beyond an unpadded level-0 plane for odd sizes: not reproducible, refuse
         if (d.w < 1 || d.h < 1 || (l == 1 && (2 * d.w > s.w || 2 * d.h > s.h)))
-        {
-          rc = -4;
-          goto cleanup;
-        }
+          return -4;
       }
-      // every element of every plane is written by the kernels below (inner area, padding, interpolation over the
-      // whole extended plane), so the buffers need no clearing
       for (int l = 0; l < p.levels; l++)
       {
         DevPlane &dp = out.pl[l * 3 + plane];
@@ -75,47 +71,66 @@ namespace MVC_NS
         dp.nsub = (l == 0) ? p.pel * p.pel : 1;
         for (int s = 0; s < dp.nsub; s++)
         {
-          dp.sub[s] = dev_alloc((size_t)dp.d.ew * dp.d.eh * sizeof(pix));
-          if (!dp.sub[s])
-          {
-            rc = -2;
-            goto cleanup;
-          }
+          off[l * 3 + plane][s] = total;
+          total += ((size_t)dp.d.ew * dp.d.eh * sizeof(pix) + 255) & ~(size_t)255;
         }
       }
-
-      // level 0 with its padding straight from the device frame, then each pyramid level with its padding (one kernel
-      // per level, Sources/slang/super.slang: the reduction reads only the inner area of the level above, so padding it
-      // first changes nothing)
-      const int bps = (int)sizeof(pix);
-      mvc_slang_su::level0(bps, st, out.pl[plane].sub[0], d0, src[plane], src_pitch_bytes[plane] / bps);
-      for (int l = 0; l + 1 < p.levels; l++)
-      {
-        const MvCudaPlaneDims &s = out.pl[l * 3 + plane].d, &d = out.pl[(l + 1) * 3 + plane].d;
-        pix *cur = (pix *)out.pl[l * 3 + plane].sub[0], *next = (pix *)out.pl[(l + 1) * 3 + plane].sub[0];
-        // CPU quirk: MVGroupOfFrames::set_interp only configures level 0, so only the first reduction uses rfilter
-        // (cubic); every deeper level keeps the MVPlane constructor default RB2BilinearFiltered
-        const int cubic = (l == 0 && p.rfilter == 4) ? 1 : 0;
-        mvc_slang_su::level(bps, st, next, d, cur, s, cubic);
-      }
-
-      if (p.pel == 2)
-      {
-        pix *sub[4] = { (pix *)out.pl[plane].sub[0], (pix *)out.pl[plane].sub[1], (pix *)out.pl[plane].sub[2],
-          (pix *)out.pl[plane].sub[3] };
-        mvc_slang_su::wiener3(bps, st, sub[1], sub[2], sub[3], sub[0], d0.ew, d0.eh, maxv);
-      }
-      else if (p.pel == 4)
-      {
-        // refine_pel4: the half-pel planes 2, 8, 10 as pel 2's 1, 2, 3, then the quarter-pel averages (one kernel)
-        pix **sub = (pix **)out.pl[plane].sub;
-        mvc_slang_su::wiener_h(bps, st, sub[2], sub[0], d0.ew, d0.eh, maxv);
-        mvc_slang_su::wiener_v(bps, st, sub[8], sub[0], d0.ew, d0.eh, maxv);
-        mvc_slang_su::wiener_h(bps, st, sub[10], sub[8], d0.ew, d0.eh, maxv);
-        mvc_slang_su::quarter(bps, st, (void *const *)sub, d0.ew, d0.eh);
-      }
-      CUDA_CHECK(cudaGetLastError());
     }
+    // every element of every plane is written by the kernels below (inner area, padding, interpolation over the whole
+    // extended plane), so the buffer needs no clearing
+    out.block = dev_alloc(total);
+    if (!out.block)
+      return -2;
+    out.block_bytes = total;
+    for (int plane = 0; plane < nplanes; plane++)
+      for (int l = 0; l < p.levels; l++)
+      {
+        DevPlane &dp = out.pl[l * 3 + plane];
+        for (int s = 0; s < dp.nsub; s++)
+          dp.sub[s] = (unsigned char *)out.block + off[l * 3 + plane][s];
+      }
+
+    // CUDA: the dispatches through a graph kept by their arguments (the pooled buffers recur, so a picture's build is
+    // mostly one graph launch)
+    const cudaError_t ge = graph_cache_run(st, [&]() -> cudaError_t {
+      for (int plane = 0; plane < nplanes; plane++)
+      {
+        MvCudaPlaneDims d0;
+        plane_dims(p, 0, plane, d0);
+        // level 0 with its padding straight from the device frame, then each pyramid level with its padding (one
+        // kernel per level, Sources/slang/super.slang: the reduction reads only the inner area of the level above, so
+        // padding it first changes nothing)
+        const int bps = (int)sizeof(pix);
+        mvc_slang_su::level0(bps, st, out.pl[plane].sub[0], d0, src[plane], src_pitch_bytes[plane] / bps);
+        for (int l = 0; l + 1 < p.levels; l++)
+        {
+          const MvCudaPlaneDims &s = out.pl[l * 3 + plane].d, &d = out.pl[(l + 1) * 3 + plane].d;
+          pix *cur = (pix *)out.pl[l * 3 + plane].sub[0], *next = (pix *)out.pl[(l + 1) * 3 + plane].sub[0];
+          // CPU quirk: MVGroupOfFrames::set_interp only configures level 0, so only the first reduction uses rfilter
+          // (cubic); every deeper level keeps the MVPlane constructor default RB2BilinearFiltered
+          const int cubic = (l == 0 && p.rfilter == 4) ? 1 : 0;
+          mvc_slang_su::level(bps, st, next, d, cur, s, cubic);
+        }
+        if (p.pel == 2)
+        {
+          pix *sub[4] = { (pix *)out.pl[plane].sub[0], (pix *)out.pl[plane].sub[1], (pix *)out.pl[plane].sub[2],
+            (pix *)out.pl[plane].sub[3] };
+          mvc_slang_su::wiener3(bps, st, sub[1], sub[2], sub[3], sub[0], d0.ew, d0.eh, maxv);
+        }
+        else if (p.pel == 4)
+        {
+          // refine_pel4: the half-pel planes 2, 8, 10 as pel 2's 1, 2, 3, then the quarter-pel averages (one kernel)
+          pix **sub = (pix **)out.pl[plane].sub;
+          mvc_slang_su::wiener_h(bps, st, sub[2], sub[0], d0.ew, d0.eh, maxv);
+          mvc_slang_su::wiener_v(bps, st, sub[8], sub[0], d0.ew, d0.eh, maxv);
+          mvc_slang_su::wiener_h(bps, st, sub[10], sub[8], d0.ew, d0.eh, maxv);
+          mvc_slang_su::quarter(bps, st, (void *const *)sub, d0.ew, d0.eh);
+        }
+      }
+      return cudaSuccess;
+    });
+    CUDA_CHECK(ge);
+    CUDA_CHECK(cudaGetLastError());
     // nothing was waited for: readers on other streams wait for this event (frame_super)
     out.ready = event_get();
     if (!out.ready || cudaEventRecord(out.ready, st) != cudaSuccess)
@@ -127,14 +142,12 @@ namespace MVC_NS
 
   cleanup:
     cudaStreamSynchronize(st);
-    // release what was allocated so far
+    dev_free(out.block, out.block_bytes);
+    out.block = nullptr;
+    out.block_bytes = 0;
     for (DevPlane &dp : out.pl)
       for (void *&b : dp.sub)
-        if (b)
-        {
-          dev_free(b, (size_t)dp.d.ew * dp.d.eh * sizeof(pix));
-          b = nullptr;
-        }
+        b = nullptr;
     return rc;
   }
 }

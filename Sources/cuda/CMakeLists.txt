@@ -78,7 +78,7 @@ if(MVTOOLS_SLANG)
       endforeach()
       add_custom_command(OUTPUT ${_split_outs} ${_split_units}
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/split"
-        COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda ${_slang_flags} -o "${_full}"
+        COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda -DMVG_SLANG_CUDA=1 ${_slang_flags} -o "${_full}"
         COMMAND "${CMAKE_COMMAND}" "-DIN=${_full}" "-DNAME=${_name}" "-DPARTS=${_parts}"
           "-DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}" "-DLAUNCHER_INCLUDES=${_incs}"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
@@ -88,7 +88,7 @@ if(MVTOOLS_SLANG)
       list(APPEND _slang_split_units ${_split_units})
     else()
       add_custom_command(OUTPUT "${_out}"
-        COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda ${_slang_flags} -o "${_out}"
+        COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda -DMVG_SLANG_CUDA=1 ${_slang_flags} -o "${_out}"
         DEPENDS "${_src}" ${_slang_modules}
         COMMENT "slangc: ${_name}.slang -> CUDA")
       list(APPEND _slang_outs "${_out}")

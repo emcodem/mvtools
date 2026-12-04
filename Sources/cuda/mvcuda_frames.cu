@@ -838,7 +838,7 @@ namespace mvc
       g_unsealed->push_back(Release{ nullptr, 0, false, std::move(obj) });
   }
 
-  int leased_call(const DevFrame *const *frames, int count, const std::function<int(cudaStream_t)> &issue)
+  int leased_call(const DevFrame *const *frames, int count, const std::function<int(cudaStream_t)> &issue, bool issue_here)
   {
     StreamLease lease;
     const cudaStream_t st = lease.s;
@@ -856,8 +856,11 @@ namespace mvc
           rc = -2;
       cudaEvent_t e = rc == 0 ? mark_in_op(seq, ps) : nullptr;
       if (rc == 0)
-        rc = (e && cudaStreamWaitEvent(st, e, 0) != cudaSuccess) ? -2 : issue(st);
+        rc = (e && cudaStreamWaitEvent(st, e, 0) != cudaSuccess) ? -2 : issue_here ? 0 : issue(st);
     });
+    // issue_here: the waits above are on st, the rest of the call is issued from this thread
+    if (rc == 0 && issue_here)
+      rc = issue(st);
     // the host waits for this stream only (blocking-sync event: the thread sleeps)
     cudaEvent_t done = rc == 0 ? event_get() : nullptr;
     const bool ok = done && cudaEventRecord(done, st) == cudaSuccess && cudaEventSynchronize(done) == cudaSuccess;

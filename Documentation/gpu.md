@@ -515,7 +515,11 @@ in a script, as uconvert's `uc_frc_nvof` does.
 
 `qtgmc\make_qtgmc_gpu.py` makes a patched copy of `QTGMC.avsi` (`QTGMC_gpu.avsi`) that uses these filters and the
 mvtools2 `Cuda*` functions. Run it with `python -I make_qtgmc_gpu.py [source.avsi] [dest.avsi]`. The source file is only
-read. In the patched script, `global QTGMC_gpu = true` after the `Import` switches the GPU on (default false). The motion
+read. In the patched script, `global QTGMC_gpu = true` after the `Import` runs the whole QTGMC chain on the GPU (default false): the
+search clip, the motion analysis, NNEDI3 and the output side. The sub-switches `QTGMC_gpu_search`, `QTGMC_gpu_edi` and
+`QTGMC_gpu_out` are only for putting one part back on the CPU (tests, comparisons): a switch the script never sets follows
+`QTGMC_gpu`, an explicit `global QTGMC_gpu_edi = false` (etc.) keeps that part on the CPU. The GPU search clip and the GPU NNEDI3
+need cudafilters.dll; without it the script stops with an error that names the switch to set to false. The motion
 analysis goes through the wrappers `QTGMC_MSuper` / `QTGMC_MAnalyse` / `QTGMC_MRecalculate` (the `Cuda*` function with
 `QTGMC_gpu`, the CPU filter otherwise); the GPU output side calls CudaMSuper / CudaMCompensate / CudaMDegrain directly.
 CudaMAnalyse always runs the wavefront search (`meander=false`): its result equals the CPU QTGMC with
@@ -541,7 +545,8 @@ LanczosResize runs on the CPU, the analysis on the GPU), `pscrn` 2..4. `xflateMa
 they change on the CPU. No GPU path (creation error unless `cuda_cpu_fallback`): `temporal=true` (MAnalyse) and
 `pscrn` 0 / 1 (NNEDI3). `temporal=true` is not reproducible run to run with stock CPU QTGMC either.
 
-QTGMC returns normal frames. With `global QTGMC_gpu_out_tokens = true` (and `QTGMC_gpu_out`) it returns token frames
+QTGMC returns normal frames. With `global QTGMC_gpu_out_tokens = true` (the one switch that stays off with `QTGMC_gpu = true`, because it changes the
+returned frame type; it needs the GPU output side) it returns token frames
 instead, for a chain that goes on with Cuda* filters: the download after QTGMC and the upload of the next GPU filter
 are saved. It does so only where the output side ran on the GPU and nothing after it reads pixels; with `ShutterBlur`,
 `Border`, `ShowNoise`, `keep_tv_range` or `ShowSettings`, or when the GPU output side does not cover the settings,
@@ -549,8 +554,7 @@ QTGMC still returns normal frames. Either way the result can go straight into an
 uploaded), and `CudaDownload()` gives normal frames from both. Do not give the token frames to CPU filters.
 
 The Windows release bundle wraps this: `QTGMC_gpu_load.avsi` (source: `qtgmc\bundle\`) loads every DLL and script from
-its own folder and defines `QTGMC_gpu_on()` / `QTGMC_gpu_off()`, which set all the QTGMC GPU switches (`QTGMC_gpu`,
-`QTGMC_gpu_search`, `QTGMC_gpu_tokens`, `QTGMC_gpu_edi`, `QTGMC_gpu_out`) at once. `qtgmc\bundle\examples\` has example
+its own folder and defines `QTGMC_gpu_on()` (the same as `global QTGMC_gpu = true`) / `QTGMC_gpu_off()` (`QTGMC_gpu = false`). `qtgmc\bundle\examples\` has example
 scripts for QTGMC, a GPU / CPU comparison and frame-rate conversion (exact search and CudaNVOFAnalyse).
 
 ---

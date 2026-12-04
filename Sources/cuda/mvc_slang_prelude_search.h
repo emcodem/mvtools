@@ -46,6 +46,27 @@ __device__ __forceinline__ unsigned mvc_wave_min_u(unsigned v)
 #endif
 }
 
+// acc + the SAD of the two 16-bit lanes of s and r (lane-wise max - min cannot borrow; the dot product adds the lanes)
+__device__ __forceinline__ unsigned mvc_sad_u16x2(unsigned acc, unsigned s, unsigned r)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+  return __dp2a_lo(__vmaxu2(s, r) - __vminu2(s, r), 0x0101u, acc);
+#else
+  const int x = (int)(s & 0xffffu) - (int)(r & 0xffffu), y = (int)(s >> 16) - (int)(r >> 16);
+  return acc + (unsigned)(abs(x) + abs(y));
+#endif
+}
+
+// acc + the SAD of the four bytes of s and r
+__device__ __forceinline__ unsigned mvc_sad_u8x4(unsigned acc, unsigned s, unsigned r)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+  return __dp4a(__vabsdiffu4(s, r), 0x01010101u, acc);
+#else
+  return acc + __vsadu4(s, r);
+#endif
+}
+
 // nLambda of a block whose predictor SAD is pred_sad: 0 on the first row of a slice, else
 // lambda_level * (lsad / (lsad + pred_sad / 2))^2 in IEEE double (no fused operations, like the CPU code)
 __device__ __forceinline__ int mvc_calc_nlambda(int lambda_level, int lsad, int pred_sad, int first_row)
