@@ -208,6 +208,22 @@ struct KoSm16 : IKoSm
     static uint ld(int b, int r, int w) { return ko16[b][r][w]; }
     static void st(int b, int r, int w, uint v) { ko16[b][r][w] = v; }
 }
+// smaller buffers for chains that reach at most 5 rows and 1 column (Rep 1, 3, 4, 31: QTGMC's defaults): less group-
+// shared memory per group, so more groups fit on a multiprocessor. Rows: KT_Y + 2 * 5; words: the tile plus one whole
+// word on each side.
+static const int KR_S = 5;
+groupshared uint ko8s[4][KT_Y + 2 * KR_S][KT_X / 4 + 2];
+groupshared uint ko16s[4][KT_Y + 2 * KR_S][KT_X / 2 + 2];
+struct KoSm8s : IKoSm
+{
+    static uint ld(int b, int r, int w) { return ko8s[b][r][w]; }
+    static void st(int b, int r, int w, uint v) { ko8s[b][r][w] = v; }
+}
+struct KoSm16s : IKoSm
+{
+    static uint ld(int b, int r, int w) { return ko16s[b][r][w]; }
+    static void st(int b, int r, int w, uint v) { ko16s[b][r][w] = v; }
+}
 
 // sample c of buffer row r
 int ko_get<T : IPix, S : IKoSm>(int b, int r, int c)
@@ -557,7 +573,7 @@ void sharp_body<T : IPix>(int tid, int bx, int by, int p, StructuredBuffer<T> ed
 }
 
 // ---- entry points ----------------------------------------------------------------------------------------------------
-#define KOBS_ENTRIES(SUF, T, SM) \
+#define KOBS_ENTRIES(SUF, T, SM, SMS) \
 [shader("compute")] [numthreads(128, 1, 1)] \
 void k_ko_rg_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> s, \
     uniform StructuredBuffer<uint> sw, uniform RWStructuredBuffer<T> d, uniform RWStructuredBuffer<T.Word4> dw, \
@@ -580,6 +596,13 @@ void k_ko_kobs_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, unifo
 { \
     kobs_body<T, SM>(int(tid.x), int(gid.x), int(gid.y), int(gid.z), inp, rf, d, lut1, lut2, k); \
 } \
+[shader("compute")] [numthreads(KO_NT, 1, 1)] \
+void k_ko_kobs_s_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> inp, \
+    uniform StructuredBuffer<T> rf, uniform RWStructuredBuffer<T> d, uniform StructuredBuffer<T> lut1, \
+    uniform StructuredBuffer<T> lut2, uniform KobsArgs k) \
+{ \
+    kobs_body<T, SMS>(int(tid.x), int(gid.x), int(gid.y), int(gid.z), inp, rf, d, lut1, lut2, k); \
+} \
 [shader("compute")] [numthreads(SL_NT, 1, 1)] \
 void k_ko_sharp_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> edi, \
     uniform StructuredBuffer<T> d1, uniform StructuredBuffer<T> d2, uniform StructuredBuffer<T> r0, \
@@ -590,5 +613,5 @@ void k_ko_sharp_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, unif
     sharp_body<T>(int(tid.x), int(gid.x), int(gid.y), int(gid.z), edi, d1, d2, r0, r1, r2, r3, r4, dst, lut, lutp, k); \
 }
 
-KOBS_ENTRIES(u8, uint8_t, KoSm8)
-KOBS_ENTRIES(u16, uint16_t, KoSm16)
+KOBS_ENTRIES(u8, uint8_t, KoSm8, KoSm8s)
+KOBS_ENTRIES(u16, uint16_t, KoSm16, KoSm16s)
