@@ -57,7 +57,7 @@ namespace
 
   // output tiles of the kernels in Sources/slang/kobs.slang: QTGMC_KeepOnlyBobShimmerFixes fused into one kernel (all
   // planes, a tile with a halo as large as the chain's reach) and the fused binomial + resharp + sharpness limit
-  const int KT_X = 64, KT_Y = 32;
+  const int KT_X8 = 64, KT_X16 = 32, KT_Y = 32; // tile width: 8-bit samples / 16-bit containers
   const int SL_X = 64, SL_Y = 16;
 
   Plane plane_of(const mvc::DevFrame &f, int p)
@@ -161,7 +161,8 @@ extern "C" int mvcuda_kobs(unsigned long long input, unsigned long long ref, int
   k.C = k.rg_first + k.od;
   k.maxv = max_of(*fi);
   k.half = 1 << (fi->f.bits_per_sample - 1);
-  const dim3 grid((max_w + KT_X - 1) / KT_X, (max_h + KT_Y - 1) / KT_Y, fi->f.planes);
+  const int kt_x = fi->f.bytes_per_sample == 1 ? KT_X8 : KT_X16;
+  const dim3 grid((max_w + kt_x - 1) / kt_x, (max_h + KT_Y - 1) / KT_Y, fi->f.planes);
   const int np = fi->f.planes, bps = fi->f.bytes_per_sample;
   mvc::pipe_submit([=](cudaStream_t s) { mvc_slang_ko::kobs(k, np, bps, grid, s); });
   mvc::frame_put(dst, producer, frame, *out);
