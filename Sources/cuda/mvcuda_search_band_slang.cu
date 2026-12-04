@@ -31,7 +31,8 @@ namespace mvc_slang_search
     d.interp_head = 0;
     d.glob_tail = 0;
     d.n_slices = W; // diagonals per tile
-    const int nbx = d.n_blk_x, nby = d.n_blk_y, k = d.smallest ? 3 : 2;
+    // diagonal of block (x, y): x + k y (+ bshift on the bottom row), as diag_index in the kernel
+    const int nbx = d.n_blk_x, nby = d.n_blk_y, k = d.smallest ? 2 : 1;
     const int bshift = d.smallest ? 0 : 1;
     const int diags = nbx - 1 + k * (nby - 1) + bshift + 1;
     const int nW = (diags + W - 1) / W, nB = (nby + R - 1) / R;

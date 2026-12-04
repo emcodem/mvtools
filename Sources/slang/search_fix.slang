@@ -885,13 +885,15 @@ bool mv_ok(int cx, int cy, int dx_min, int dx_max, int dy_min, int dy_max)
     return (cx >= dx_min) & (cy >= dy_min) & (cx < dx_max) & (cy < dy_max);
 }
 
-// anti-diagonal form: the dispatch index of block (x, y): the left block (x - 1, y) is one dispatch earlier, the blocks
-// (x .. x + lag - 1, y - 1) of the row above at least one earlier, the bottom-right block (x + 1, y + 1), whose
-// interpolated vector is read, later. Smallest level (lag 2 everywhere): 3 per row, else 2 per row with the bottom row
-// (lag 2) one later.
+// anti-diagonal form: the dispatch index of block (x, y). A block reads the left block (x - 1, y), the blocks
+// (x .. x + lag - 1, y - 1) of the row above (lag 1: the up block; lag 2, the bottom row and the smallest level: also
+// the up-right one) and the interpolated vector of the bottom-right block (x + 1, y + 1), which must be written later.
+// Index x + y: left and up one earlier, bottom-right two later. Bottom row x + y + 1: up-right one earlier, and its
+// bottom-right readers (row above) are still two earlier. Smallest level (lag 2 on every row) x + 2 y: up-right one
+// earlier.
 int diag_index(FixArgs a, int x, int y)
 {
-    return x + (a.smallest != 0 ? 3 : 2) * y + ((a.smallest == 0 && y == a.n_blk_y - 1) ? 1 : 0);
+    return x + (a.smallest != 0 ? 2 : 1) * y + ((a.smallest == 0 && y == a.n_blk_y - 1) ? 1 : 0);
 }
 
 // WF: the calling wave waits until the row above has finished the blocks that block bx reads (every lane polls the
@@ -2904,13 +2906,13 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                         // [lo, hi]. The threshold never falls with the count: best_sad above the threshold of hi is bad for
                         // sure, at or below that of lo not bad; in between it is undecided and the CPU decides (bad flag).
                         // The whole level in this group (not diag): all rows above are complete, lo = hi.
-                        const int dk = a.smallest != 0 ? 3 : 2;
+                        // (row r < blky is never the bottom row: its blocks before this diagonal are x < t - diag_index(0, r))
                         int lo = cnt, unfinished = 0;
                         for (int r = 0; r < blky; r++)
                         {
                             lo += ld_cg(pay, a.rowbad_off + r);
                             if (diag)
-                                unfinished += a.n_blk_x - clamp(diag_index(a, blkx, blky) - dk * r, 0, a.n_blk_x);
+                                unfinished += a.n_blk_x - clamp(diag_index(a, blkx, blky) - diag_index(a, 0, r), 0, a.n_blk_x);
                         }
                         const int64_t bs = int64_t(a.bad_sad);
                         const int64_t thr_lo = bs + bs * int64_t(lo) / 16;
