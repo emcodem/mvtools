@@ -1053,6 +1053,7 @@ void k_g1_plain_p2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 
 groupshared uint c_src[72 * 36];   // the tile's source samples (72 x 72; 16-bit: 2 per word, 36 per row; 8-bit: 4 per
                                    // word, 18 per row)
+groupshared uint c_src8[72 * 18];  // 8-bit samples where the SADs widen them (src8): bytes, 18 words per row
 groupshared int c_hkey[HS];        // candidate hash: vector code (-1 free), count, occupied slots
 groupshared int c_hcnt[HS];
 groupshared int c_hlist[HS];
@@ -1068,6 +1069,19 @@ groupshared int c_bn[64];
 groupshared int c_bsp[64 * 5];
 groupshared int c_fcode[64];
 groupshared int c_cand[64 * 8];   // candidate slots of the tile's blocks (vector codes, -1: none)
+
+// 8-bit samples whose SADs are taken on 16-bit lanes: the tile keeps them as bytes (c_src8, half the shared memory of the
+// widened form: more groups fit on a multiprocessor) and widens each word where it is read
+bool src8<let W16 : bool>() { return !W16 && !bytes_sad(); }
+
+// widened source word i (2 samples, 16-bit lanes) of tile row r from the row base sw (c_src: 36 words per row; src8:
+// c_src8, 18 words per row, sw in that layout)
+uint csw<let W16 : bool>(int sw, int r, int i)
+{
+    if (src8<W16>())
+        return wid(c_src8[sw + r * 18 + (i >> 1)] >> uint((i & 1) * 16));
+    return c_src[sw + r * 36 + i];
+}
 
 // the best of the 4 threads of a block (lanes 4k .. 4k + 3; every lane of the wave calls it)
 void min4(inout uint64_t best, inout uint bs)
@@ -1269,7 +1283,7 @@ void refine9<let W16 : bool>(StructuredBuffer<uint> r1, int rb, int pitch, int n
                 uint a0 = 0, a1 = 0, a2 = 0;
                 [ForceUnroll] for (int i = 0; i < 8; i++)
                 {
-                    const uint s = c_src[sw + r * 36 + i];
+                    const uint s = csw<W16>(sw, r, i);
                     a0 = sada(a0, s, o[i]);
                     a1 = sada(a1, s, m[i]);
                     a2 = sada(a2, s, o[i + 1]);
@@ -1338,7 +1352,7 @@ void refine25<let W16 : bool>(StructuredBuffer<uint> r1, int rb, int pitch, int 
                 uint a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0;
                 [ForceUnroll] for (int i = 0; i < 8; i++)
                 {
-                    const uint s = c_src[sw + r * 36 + i];
+                    const uint s = csw<W16>(sw, r, i);
                     a0 = sada(a0, s, o[i]);
                     a1 = sada(a1, s, m[i]);
                     a2 = sada(a2, s, o[i + 1]);
@@ -1415,7 +1429,7 @@ uint sad_pos<let W16 : bool>(StructuredBuffer<uint> r1, int rb, int pitch, int n
             }
         }
         [ForceUnroll] for (int i = 0; i < 8; i++)
-            acc = sada(acc, c_src[sw + r * 36 + i], o[i]);
+            acc = sada(acc, csw<W16>(sw, r, i), o[i]);
     }
     acc += wave_xor(acc, 1);
     acc += wave_xor(acc, 2);
@@ -1483,7 +1497,14 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
     for (int i = tid; i < 72 * 9; i += 256)
     {
         const int r = i / 9, c = i - r * 9;
-        if (W16 || !bytes_sad())
+        if (src8<W16>())
+        {
+            const uint2 v = load8b(s1, a.org + (Y0 + r) * a.pitch + X0 + c * 8, a.ns);
+            const int o = r * 18 + c * 2;
+            c_src8[o] = v.x;
+            c_src8[o + 1] = v.y;
+        }
+        else if (W16 || !bytes_sad())
         {
             const uint4 v = load8<W16>(s4, s1, a.org + (Y0 + r) * a.pitch + X0 + c * 8, a.ns);
             const int o = r * 36 + c * 4;
@@ -1649,9 +1670,9 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
                 if (W16 || !bytes_sad())
                 {
                     const uint4 r = load8<W16>(r4, r1, (ya + k) * a.pitch + xa, a.ns);
-                    const int sb = (cy * 8 + k) * 36 + cx * 4;
-                    acc = sada(sada(sada(sada(acc, c_src[sb], r.x), c_src[sb + 1], r.y), c_src[sb + 2], r.z), c_src[sb + 3],
-                        r.w);
+                    const int sb = src8<W16>() ? (cy * 8 + k) * 18 + cx * 2 : (cy * 8 + k) * 36 + cx * 4;
+                    acc = sada(sada(sada(sada(acc, csw<W16>(sb, 0, 0), r.x), csw<W16>(sb, 0, 1), r.y), csw<W16>(sb, 0, 2),
+                        r.z), csw<W16>(sb, 0, 3), r.w);
                 }
                 else
                 {
@@ -1695,7 +1716,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
     const bool none = best == ~0ull;
     const int wx = cvalid ? (none ? px : cvx(key_code(best))) : 0;
     const int wy = cvalid ? (none ? py : cvy(key_code(best))) : 0;
-    const bool wide = W16 || !bytes_sad(); // c_src: 16-bit lanes (36 words per row) or bytes (18)
+    const bool wide = (W16 || !bytes_sad()) && !src8<W16>(); // 16-bit lanes (36 words per row) or bytes (18)
     const int sw = wide ? ((b >> 3) * 8 + part * 4) * 36 + (b & 7) * 4 : ((b >> 3) * 8 + part * 4) * 18 + (b & 7) * 2;
     g1_ph(16 + PB + 2, tid, tsub);
     if (MODE == 0)
