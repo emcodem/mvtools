@@ -72,8 +72,9 @@ private:
   // engine 1 pair batch: frame a against frame b into pay_ab and b against a into pay_ba in one launch
   bool gpu_search_pair(const PVideoFrame &fa, const PVideoFrame &fb, int na, int nb, int *pay_ab, int *pay_ba,
     IScriptEnvironment *env);
-  // the search of frame n against nref through the pair batch (see GetFrame); false: not shared, search alone
-  bool pair_search(int n, int nref, int *payload, IScriptEnvironment *env);
+  // the search of frame n against nref through the pair batch (see GetFrame); false: not shared, search alone. dst
+  // (header written, payload at payload) may be replaced by the frame the partner's launch wrote
+  bool pair_search(int n, int nref, PVideoFrame &dst, int *payload, IScriptEnvironment *env);
 
   MVAnalysisData _ad;
   int _header_size;

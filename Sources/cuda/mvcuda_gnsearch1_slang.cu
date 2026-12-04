@@ -33,7 +33,10 @@ namespace mvc16
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include "mvc_slang_prelude_search.h"
 #ifndef MVG_VULKAN
 // development: phase timers of the tile kernels (G1_PH in gnsearch1.slang), printed with environment MVG_GNS_PH=1
@@ -200,6 +203,96 @@ namespace
       return v < 1 ? 1 : v;
     }();
     return r;
+  }
+  // Payload copy-out of a pair call: the second direction's copy runs on a helper thread while the caller copies the
+  // first (one core's memory bandwidth bounds the copy). A copy no helper has started yet is taken back by the caller,
+  // so a call never waits for a busy helper. Environment MVG_GNS_COPYT=n helper threads (default 4, 0: off).
+  struct CopyTask
+  {
+    void *d = nullptr;
+    const void *s = nullptr;
+    size_t n = 0;
+    std::atomic<int> st{ 0 }; // 0 queued, 1 running, 2 done
+  };
+  struct CopyPool
+  {
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<CopyTask *> q;
+    int threads = 0;
+  };
+  CopyPool &copy_pool()
+  {
+    static CopyPool *p = new CopyPool; // never destroyed (the helpers live as long as the process)
+    return *p;
+  }
+  int copy_threads()
+  {
+    static const int r = [] {
+      const char *e = std::getenv("MVG_GNS_COPYT");
+      const int v = e ? std::atoi(e) : 4;
+      return v < 0 ? 0 : v > 16 ? 16 : v;
+    }();
+    return r;
+  }
+  void copy_worker()
+  {
+    CopyPool &p = copy_pool();
+    for (;;)
+    {
+      CopyTask *t;
+      {
+        std::unique_lock<std::mutex> lk(p.m);
+        p.cv.wait(lk, [&] { return !p.q.empty(); });
+        t = p.q.front();
+        p.q.pop_front();
+        t->st.store(1);
+      }
+      std::memcpy(t->d, t->s, t->n);
+      t->st.store(2, std::memory_order_release);
+    }
+  }
+  // copies a -> da and b -> db (both n bytes), b on a helper when there is one
+  void copy_two(void *da, const void *a, void *db, const void *b, size_t n)
+  {
+    const int nt = copy_threads();
+    if (nt == 0)
+    {
+      std::memcpy(da, a, n);
+      std::memcpy(db, b, n);
+      return;
+    }
+    CopyPool &p = copy_pool();
+    CopyTask t;
+    t.d = db;
+    t.s = b;
+    t.n = n;
+    {
+      std::lock_guard<std::mutex> lk(p.m);
+      while (p.threads < nt)
+      {
+        std::thread(copy_worker).detach();
+        p.threads++;
+      }
+      p.q.push_back(&t);
+    }
+    p.cv.notify_one();
+    std::memcpy(da, a, n);
+    bool mine = false;
+    {
+      std::lock_guard<std::mutex> lk(p.m);
+      auto it = std::find(p.q.begin(), p.q.end(), &t);
+      if (it != p.q.end())
+      {
+        p.q.erase(it);
+        mine = true;
+      }
+    }
+    if (mine)
+      std::memcpy(db, b, n);
+    else
+      while (t.st.load(std::memory_order_acquire) != 2)
+        std::this_thread::yield();
   }
   // an issued batch: done once the first of its calls has seen its work finish
   struct G1Rec
@@ -775,9 +868,16 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 #endif
   if (!rc)
   {
+#ifdef MVG_VULKAN
+    if (pair)
+      copy_two(payload, h_stage, payload2, h_stage2, (size_t)words * sizeof(int));
+    else
+      std::memcpy(payload, h_stage, (size_t)words * sizeof(int));
+#else
     std::memcpy(payload, h_stage, (size_t)words * sizeof(int));
     if (pair)
       std::memcpy(payload2, h_stage2, (size_t)words * sizeof(int));
+#endif
   }
 #undef G1K
 #undef G1K8

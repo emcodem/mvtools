@@ -49,7 +49,11 @@ namespace
   {
     int state = 0;         // 0 running, 1 done, 2 failed
     int dir = 0;           // the stored direction: 0 lo against hi (isb=true at lo), 1 hi against lo (isb=false at hi)
-    std::vector<int> pay;  // the stored direction's payload
+    // the stored direction's output frame, made by the owner instance: the launch writes its payload directly, the
+    // partner writes its own header into it and returns it (a copy if its clip properties differ)
+    PVideoFrame frame;
+    int width = 0, height = 0, pixel_type = 0, header_size = 0; // the owner's
+    size_t bytes = 0; // the payload size (finished-job accounting)
   };
   using PairId = std::pair<std::string, int>; // (key, lo)
 
@@ -68,6 +72,16 @@ namespace
   {
     static PairReg *r = new PairReg();
     return *r;
+  }
+
+  // the partner returns the owner's frame (environment MVG_GNS_HANDOFF=0: copies its payload)
+  bool frame_handoff_on()
+  {
+    static const bool r = [] {
+      const char *e = std::getenv("MVG_GNS_HANDOFF");
+      return !(e && e[0] == '0');
+    }();
+    return r;
   }
 
   bool batch_env_on()
@@ -91,7 +105,7 @@ namespace
         if (*d == id)
         {
           r.done.erase(d);
-          r.done_bytes -= it->second->pay.size() * sizeof(int);
+          r.done_bytes -= it->second->bytes;
           break;
         }
     }
@@ -462,7 +476,7 @@ bool MVAnalyseP::gpu_search_pair(const PVideoFrame &fa, const PVideoFrame &fb, i
 // The search of frame n against nref through the pair batch (see the top of this file). True: payload written. False:
 // not shared (no partner instance, the partner's job failed or timed out, this direction is not the stored one): the
 // caller searches alone. Errors of the pair launch itself also give false (the single search then reports them).
-bool MVAnalyseP::pair_search(int n, int nref, int *payload, IScriptEnvironment *env)
+bool MVAnalyseP::pair_search(int n, int nref, PVideoFrame &dst, int *payload, IScriptEnvironment *env)
 {
   PairReg &r = pair_reg();
   const int dir = _ad.isBackward ? 0 : 1; // 0: n = lo against hi; 1: n = hi against lo
@@ -493,13 +507,37 @@ bool MVAnalyseP::pair_search(int n, int nref, int *payload, IScriptEnvironment *
       }
       if (j->state != 1)
         return false;
-      std::memcpy(payload, j->pay.data(), bytes);
-      pair_drop(r, id);
+      // out of the registry, then without the lock: the owner's frame with this instance's header, or a copy of its
+      // payload (other clip properties, or the frame not writable)
+      auto cur = r.jobs.find(id);
+      if (cur != r.jobs.end() && cur->second == j)
+        pair_drop(r, id);
       r.n_hit++;
+      const bool same = j->width == vi.width && j->height == vi.height && j->pixel_type == vi.pixel_type
+        && j->header_size == _header_size;
+      const int hs = j->header_size;
+      PVideoFrame f = std::move(j->frame);
+      j.reset();
+      lk.unlock();
+      if (!f)
+        return false;
+      unsigned char *w = same && frame_handoff_on() ? f->GetWritePtr() : nullptr;
+      if (w)
+      {
+        std::memcpy(w, dst->GetReadPtr(), _header_size);
+        dst = std::move(f);
+      }
+      else
+        std::memcpy(payload, f->GetReadPtr() + hs, bytes);
       return true;
     }
     job = std::make_shared<PairJob>();
     job->dir = 1 - dir;
+    job->width = vi.width;
+    job->height = vi.height;
+    job->pixel_type = vi.pixel_type;
+    job->header_size = _header_size;
+    job->bytes = bytes;
     r.jobs[id] = job;
   }
 
@@ -507,11 +545,12 @@ bool MVAnalyseP::pair_search(int n, int nref, int *payload, IScriptEnvironment *
   bool ok = false;
   try
   {
-    job->pay.resize(_payload_words);
+    job->frame = env->NewVideoFrame(vi);
+    int *const other = reinterpret_cast<int *>(job->frame->GetWritePtr() + _header_size);
     PVideoFrame fl = child->GetFrame(lo, env);
     PVideoFrame fh = child->GetFrame(hi, env);
-    int *const pay_ab = dir == 0 ? payload : job->pay.data();
-    int *const pay_ba = dir == 0 ? job->pay.data() : payload;
+    int *const pay_ab = dir == 0 ? payload : other;
+    int *const pay_ba = dir == 0 ? other : payload;
     ok = gpu_search_pair(fl, fh, lo, hi, pay_ab, pay_ba, env);
   }
   catch (...)
@@ -543,6 +582,7 @@ bool MVAnalyseP::pair_search(int n, int nref, int *payload, IScriptEnvironment *
     }
     if (ok)
       r.n_pair++;
+    job.reset(); // the partner holds the only other reference: its frame is writable once it is out of the registry
   }
   r.cv.notify_all();
   return ok;
@@ -592,7 +632,7 @@ PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
   bool done = false;
   if (!_pair_key.empty())
   {
-    done = pair_search(n, nref, payload, env);
+    done = pair_search(n, nref, dst, payload, env);
     if (!done)
       pair_reg().n_single++;
   }
