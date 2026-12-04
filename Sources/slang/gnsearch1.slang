@@ -101,11 +101,7 @@ struct G1Args
     int meander;                       // 1: the rescue's soft limit counts the blocks in meander order
     int o_list;                        // payload buffer word of the rescue list (count, then block indices)
     int pel;                           // 1, or 2 (level 0 of a pel 2 super): vectors and limits in half samples
-    int o_rz, nrz;                     // coarsest level: payload buffer words it clears for the later levels (extra
-                                       // groups after the block groups, TZ_PER words per thread; nrz 0: none)
 };
-
-#define TZ_PER 4
 
 // the reference plane's four sub-sample planes (pel 2: full, horizontal half, vertical half, both; pel 1: the plane four
 // times), each as 16-byte and as 4-byte words
@@ -639,8 +635,8 @@ void put_vec(G1Args a, RWStructuredBuffer<int> pay, int b, int code, uint sad)
     pay[o] = cvx(code);
     pay[o + 1] = cvy(code);
     pay[o + 2] = int(sad);
-    // level 0 with the rescue on: a block that k_g1_bsel would test (bad_cand) sets the list count word (zero before
-    // level 0), so k_g1_bsel can skip its scan when no block is a candidate
+    // level 0 with the rescue on: a block that k_g1_bsel would test (bad_cand) sets the list count word (cleared by
+    // k_g1_clear), so k_g1_bsel can skip its scan when no block is a candidate
     if (a.words > 0 && a.brange != 0 && b > 1 && (a.bsad < 0 || int(sad) > a.bsad))
         InterlockedOr(pay[a.o_list], 1);
 }
@@ -669,17 +665,6 @@ void top_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<
     StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, RWStructuredBuffer<int> pay)
 {
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31, b = int(gid.x);
-    if (b >= a.nbx * a.nby)
-    {
-        // a group after the block groups: clears its share of the later levels' histograms, global keys and rescue
-        // list count (words this level does not use; no separate clearing dispatch)
-        const int nzg = (a.nrz + 256 * TZ_PER - 1) / (256 * TZ_PER);
-        for (int i = (b - a.nbx * a.nby) * 256 + tid; i < a.nrz; i += nzg * 256)
-            pay[a.o_rz + i] = 0;
-        if (b == a.nbx * a.nby && tid == 0)
-            pay[a.o_list] = 0;
-        return;
-    }
     const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * 8, y0 = by * 8;
     const Lim L = lim_of(a, x0, y0);
     const int rb = a.org + (y0 + (lane >> 1)) * a.pitch + x0 + (lane & 1) * 8;

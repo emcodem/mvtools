@@ -5,8 +5,7 @@
 // (the _16 kernels).
 //
 // Dispatches of one search, all on the call's stream, no host wait inside:
-//   per level, coarsest first: k_g1_top (coarsest; its extra groups clear the later levels' histograms, global keys
-//   and rescue list count; a k_g1_clear dispatch before it only when its own words are not known to be zero), k_g1_pgrp (levels
+//   k_g1_clear (histograms and global keys), then per level, coarsest first: k_g1_top (coarsest), k_g1_pgrp (levels
 //   with at most pgrp_max() blocks), k_g1_plain (fewer than cells_min() blocks), k_g1_cells / k_g1_cells_b2 /
 //   k_g1_cells_g (the others and level 0: +-1 box, +-2 box, any other search; level 0 of a pel 2 super: k_g1_plain_p2,
 //   vectors in half samples, the reference's four sub-sample planes); each level writes its payload level, the next
@@ -48,8 +47,6 @@ __device__ __forceinline__ void mvc_g1_ph_add(int i, unsigned long long dt)
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
-#include <map>
-#include <mutex>
 #include <string>
 
 namespace
@@ -78,9 +75,8 @@ namespace
     int meander;
     int o_list;
     int pel;
-    int o_rz, nrz;
   };
-  static_assert(sizeof(G1Args) == 38 * sizeof(int), "G1Args layout");
+  static_assert(sizeof(G1Args) == 36 * sizeof(int), "G1Args layout");
 
   // the Slang struct G1ClrArgs
   struct G1ClrArgs
@@ -91,64 +87,6 @@ namespace
   // as the Slang constants
   const int GW = 65, NBINS = GW * GW;
   const int BGRID = 128; // groups of k_g1_bres
-  const int TZ_PER = 4;  // as the Slang constant: words cleared per thread by k_g1_top's extra groups
-
-#ifdef MVG_VULKAN
-  // Vulkan: the payload buffers of finished searches by layout (bytes, payload words, levels, pair), each with the
-  // parity of its next search. A buffer here holds zero in the coarsest level's histogram and global key of that parity
-  // (the other parity's pair and the later levels' words are cleared by that search's k_g1_top), so its searches need
-  // no clearing dispatch.
-  struct PayBuf
-  {
-    int *p;
-    int parity;
-  };
-  std::mutex g_pay_mutex;
-  std::multimap<std::string, PayBuf> g_pay;
-  const size_t PAY_POOL_MAX = 32;
-
-  std::string pay_key(size_t bytes, int words, int nl, bool pair)
-  {
-    char b[64];
-    std::snprintf(b, sizeof b, "%zu/%d/%d/%d", bytes, words, nl, pair ? 1 : 0);
-    return b;
-  }
-
-  // a pooled buffer of the layout (fresh false, its parity), else a new one (fresh true: words unknown, parity 0)
-  int *pay_acquire(const std::string &key, size_t bytes, bool &fresh, int &parity)
-  {
-    {
-      std::lock_guard<std::mutex> lk(g_pay_mutex);
-      auto it = g_pay.find(key);
-      if (it != g_pay.end())
-      {
-        PayBuf b = it->second;
-        g_pay.erase(it);
-        fresh = false;
-        parity = b.parity;
-        return b.p;
-      }
-    }
-    fresh = true;
-    parity = 0;
-    return (int *)mvc::dev_alloc(bytes);
-  }
-
-  // back into the pool after a search that ran to its end (ok), else to the device allocator
-  void pay_release(const std::string &key, int *p, size_t bytes, int parity, bool ok)
-  {
-    if (ok)
-    {
-      std::lock_guard<std::mutex> lk(g_pay_mutex);
-      if (g_pay.size() < PAY_POOL_MAX)
-      {
-        g_pay.emplace(key, PayBuf{ p, parity });
-        return;
-      }
-    }
-    mvc::dev_free(p, bytes);
-  }
-#endif
   // levels with at least this many blocks (and level 0) run as tiles of shared cells, the others one wave per block;
   // environment MVG_GNS_CELLS: another limit (development; other vectors)
   int cells_min()
@@ -275,11 +213,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     if (d.w < nbx[l] * step + ov || d.h < nby[l] * step + ov)
       return -4;
   }
-  // payload buffer: the payload, then the coarsest level's histogram (NBINS) and global key in two copies (t0, t1; a
-  // search uses the one of its parity) around those of the other levels (r; level l < nl - 1: histogram at
-  // r + l * NBINS, global key at r + (nl - 1) * NBINS + l), then the rescue list (count, block indices of level 0)
-  const int TS = NBINS + 1;
-  const int o_t0 = (words + 63) & ~63, o_r = o_t0 + TS, o_t1 = o_r + (nl - 1) * TS, o_list = o_t1 + TS;
+  // payload buffer: the payload, then the histograms (NBINS per level) and the global keys (one per level)
+  // and the rescue list (count, block indices of level 0)
+  const int o_bins = (words + 63) & ~63, o_gk = o_bins + nl * NBINS, o_list = o_gk + nl;
   const int pay_ints = o_list + 1 + gp->n_blk_x * gp->n_blk_y;
   const bool rescue = gp->bad_range != 0;
   // the kernels read the super planes in place: no workspace (the pooled context still holds a minimal one)
@@ -291,20 +227,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   long long t_1 = 0, t_1s = 0, t_2 = 0;
 #ifdef MVG_VULKAN
   int *d_ws = (int *)mvc::dev_alloc(ws_bytes);
-  const std::string pkey = pay_key(pay_bytes, words, nl, pair);
-  bool fresh = true;
-  int parity = 0;
-  int *d_pay = pay_acquire(pkey, pay_bytes, fresh, parity);
+  int *d_pay = (int *)mvc::dev_alloc(pay_bytes);
   int *h_stage = (int *)mvc::pin_alloc(pay_bytes);
-  // the coarsest level clears the later levels' words (it needs a level 0 below it); a fresh buffer is cleared once
-  const bool self_clear = nl >= 2;
-  const bool need_clear = fresh || !self_clear;
 #else
-  // CUDA: the graph is recorded once per context, so every search clears (fixed parity, no clearing by k_g1_top)
-  const bool self_clear = false, need_clear = true;
-  const int parity = 0;
-#endif
-#ifndef MVG_VULKAN
   // CUDA: the buffers and the executable graph of a pooled context of this configuration (pair and single searches
   // have their own contexts)
   std::string key((const char *)sp, sizeof *sp);
@@ -341,12 +266,11 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       auto issue_seq = [&](bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2) -> cudaError_t {
         cudaError_t e = cudaSuccess;
         const unsigned gz = x2 ? 2u : 1u;
-        if (need_clear)
         {
           // clear the histograms and global keys
           G1ClrArgs ca = {};
-          ca.o_zero = o_t0;
-          ca.nzero = o_list + 1 - o_t0; // and the rescue list count (k_g1_bsel's candidate flag)
+          ca.o_zero = o_bins;
+          ca.nzero = o_list + 1 - o_bins; // and the rescue list count (k_g1_bsel's candidate flag)
           mvg::Args g;
           g.val("p", ca).rw("pay", p1);
           if (x2)
@@ -398,13 +322,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           a.cnbx = top ? 0 : nbx[l + 1];
           a.cnby = top ? 0 : nby[l + 1];
           const bool glob = gp->use_global != 0;
-          // histogram and global key of level k (the coarsest one in the copy of this search's parity)
-          const int o_tp = parity ? o_t1 : o_t0;
-          const auto bins_of = [&](int k) { return k == nl - 1 ? o_tp : o_r + k * NBINS; };
-          const auto gk_of = [&](int k) { return k == nl - 1 ? o_tp + NBINS : o_r + (nl - 1) * NBINS + k; };
-          a.o_bins = (glob && l >= 1) ? bins_of(l) : -1;
-          a.o_gk = gk_of(l);
-          a.o_cgk = (glob && !top) ? gk_of(l + 1) : -1;
+          a.o_bins = (glob && l >= 1) ? o_bins + l * NBINS : -1;
+          a.o_gk = o_gk + l;
+          a.o_cgk = (glob && !top) ? o_gk + l + 1 : -1;
           a.words = l == 0 ? words : 0;
           // the search around the best candidate: MAnalyse's search / pelsearch at level 0, search_coarse /
           // searchparam at the coarser levels
@@ -414,11 +334,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           a.brange = gp->bad_range;
           a.meander = gp->meander ? 1 : 0;
           a.o_list = o_list;
-          // the coarsest level's extra groups clear the other levels' words and the other parity's copy (one range:
-          // r and t1 for parity 0, t0 and r for parity 1); its first extra thread also the rescue list count
-          a.o_rz = parity ? o_t0 : o_r;
-          a.nrz = (top && self_clear) ? (nl - 1) * TS + TS : 0;
-          const int nzg = (a.nrz + 256 * TZ_PER - 1) / (256 * TZ_PER);
           const int nblk = nbx[l] * nby[l];
           // cells kernels: +-1 box (type 3 or 4 with radius 1), +-2 box (type 3), any other search
           const bool box1 = a.rad == 1, box2 = a.st == 3 && a.rad == 2;
@@ -457,7 +372,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           if (pel == 2)
             e = mvg::dispatch(G1K(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
           else if (top)
-            e = mvg::dispatch(G1K(k_g1_top), dim3(nblk + nzg, 1, gz), dim3(256), st, k);
+            e = mvg::dispatch(G1K(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
           else if (l > 0 && nblk <= pgrp_max())
             e = mvg::dispatch(G1K(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
           else if (l > 0 && nblk < cells_min())
@@ -577,8 +492,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // leased_call has waited for the stream in every case
 #ifdef MVG_VULKAN
   mvc::dev_free(d_ws, ws_bytes);
-  if (d_pay)
-    pay_release(pkey, d_pay, pay_bytes, parity ^ 1, !rc && self_clear);
+  mvc::dev_free(d_pay, pay_bytes);
   mvc::pin_free(h_stage, pay_bytes);
 #else
   if (ctx)
