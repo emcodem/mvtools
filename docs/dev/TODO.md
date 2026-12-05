@@ -10,6 +10,12 @@ Mark an item done by deleting it here (the commit message says what was done). *
 
 ## Next
 
+- **High priority:** the GPU chain is limited per frame on the host side, not by the GPU. McDegrainSharp-style script
+  (CudaMSuper + 4x CudaMAnalyse 16x16 ov 8 pel 2 + CudaMDegrain2, 1080p 4:2:2 8 bit, frames from RAM, 2026-12-02,
+  profile\mcds): RTX 5090 CUDA 33-37 fps without Prefetch (about 28 ms per frame, one stage after the other),
+  215-257 fps with Prefetch(8); Intel iGPU Vulkan 11 fps / 57-66 fps, iGPU load about 7 % / 40 % in Task Manager
+  while the CPU is busy (66 s CPU in 8 s). Same pattern as the QTGMC finding (output-path host work / pipeline
+  stream). Next: Nsight Systems trace of the bare chain (CUDA) to see what each frame waits for.
 - Race in the GPU QTGMC chain, exact path: XDCAM HD Fast, `gpu all` (QTGMC_gpu_out = true), 120 frames, Prefetch 12,
   HAGS on: about 1 of 6 runs started after the GPU was idle (20 s pause) gives a different frame 43 (186 luma samples
   in rows 1001..1029, columns 1187..1220, |diff| mostly 1-2, max 14; chroma identical); back-to-back runs (8 of 8)
@@ -75,6 +81,11 @@ Mark an item done by deleting it here (the commit message says what was done). *
   the CPU mvtools search runs in avstp slices while the GPU assumes one slice, so `Cuda*` and CPU results differ
   (seen 2026-12-01 with the bundle's examples run from a folder holding avstp.dll; the 2026-11-27 bundle does the
   same). Fix: load avstp only from the plugin's own folder, or give the GPU the same slice count.
+- CudaConvolution_vk.dll: `token_out=true` with the Vulkan backend (`mvtools_gpu.dll`) stops with "token_out=true
+  needs the GPU plugins' mvtools_cuda.dll", so a Vulkan chain cannot keep CudaConvolution's output on the GPU (seen
+  2026-12-02, release 2026-12-01). Token input with the Vulkan backend: check too.
+- gpu.md says the line `mvtools_gpu: using Vulkan device ...` is printed on stderr; it is printed only with
+  `MVG_VK_LOG=1` (`Sources/vulkan/mvg_vk.cpp`). Print it always, or fix the doc.
 - `mvtools_cuda.dll` grew from 263 to 402 MB (full arch set, uncompressed by decision); look at what the Slang
   instances add if size matters.
 
@@ -281,6 +292,8 @@ build behaves the same. Fix (fixed-point atomics, see todo_performance.md) or do
   DePanEstimate through the shim (optional).
 - `MVBRIDGE_FALLBACK=nearest` measured per mapping against AviSynth+ (postponed by the user 2026-10-31).
 - Optional: nearest mappings to VS plugins when loaded (zsmooth, znedi3); QTGMC_gpu.avsi as a whole under VS.
+- GitHub issue #4 (Selur): support the VapourSynth R82 GPU frames (token frames <-> VS GPU frames, see the line
+  below); owner's comment: after the new MAnalyse work.
 - Later: MRestoreVect of a stored file under VS (Gray8 clip); token frames <-> VS Vulkan GPU frames.
 
 ## Build / code hygiene
