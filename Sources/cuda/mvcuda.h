@@ -194,11 +194,13 @@ typedef struct
   // scaled by the block area and the sample depth; bad_range > 0 UMH, < 0 expanding search, 0 off) and its scan order
   int search, pel_search, search_coarse, search_param;
   int bad_sad, bad_range, meander;
+  int chroma_sad_scale;                   // with sp->chroma: effective chroma SAD scale (>0 shift right, <0 shift left), as MAnalyse's
 } MvCudaGnParams;
 
 // The whole search of one frame on the GPU, with the vector payload exactly as MAnalyseP writes it (the MAnalyse layout:
 // int32 [total words, 1], then per level, coarse to fine, [size, (vx, vy, sad) * blocks]). The pictures are device
-// frames (tokens); 8..16-bit luma (sp->chroma 0), blocks 16x16 with overlap 8, pel 1 or 2. MVCUDA_TOKEN_GONE when a token
+// frames (tokens); 8..16-bit luma (sp->chroma 0) or luma + chroma (sp->chroma 1: 4:2:0 / 4:2:2, gp->chroma_sad_scale),
+// blocks 16x16 with overlap 8, pel 1 or 2. MVCUDA_TOKEN_GONE when a token
 // was evicted.
 MVCUDA_API int mvcuda_gnsearch_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, unsigned long long src_token,
   unsigned long long ref_token, int *payload, int payload_words);

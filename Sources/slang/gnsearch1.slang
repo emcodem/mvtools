@@ -1,5 +1,5 @@
 // CudaMAnalyseP: the hierarchical block search of one frame pair in one dispatch per level (blocks 16x16,
-// overlap 8, pel 1 or 2, luma). Host side: Sources/cuda/mvcuda_gnsearch1_slang.cu.
+// overlap 8, pel 1 or 2, luma or luma + chroma: the _c kernels). Host side: Sources/cuda/mvcuda_gnsearch1_slang.cu.
 // pel 2 (MAnalyse's meaning): level 0's vectors, limits, predictors, global vector and search radii (pelsearch, badrange)
 // are in half samples, its lambda is lambda / 4; level 0 then runs one wave per block (k_g1_plain_p2: the block's own
 // candidates, no tile union) and reads the reference's half-sample planes of the super clip; the coarser levels are
@@ -108,6 +108,12 @@ struct G1Args
     int o_list;                        // payload buffer word of the rescue list (count, then block indices)
     int pel;                           // 1, or 2 (level 0 of a pel 2 super): vectors and limits in half samples
     int o_ph;                          // development (G1_PH): payload word of the phase sums (< 0: none)
+    // chroma (the _c kernels): the level's chroma planes (both the same geometry), read from the super frame's buffer
+    int cpitch, cns, corg;             // row stride, samples, sample index of the picture's top left in a plane
+    int cxs, cys;                      // log2 of the subsampling (4:2:0: 1, 1; 4:2:2: 1, 0)
+    int csh;                           // the chroma SAD's shift (> 0 right, < 0 left; MAnalyse's effective chroma scale)
+    int cu0, cu1, cu2, cu3;            // sample offsets of the U plane's sub-sample planes in the buffer (pel 1: cu0)
+    int cv0, cv1, cv2, cv3;            // the same for V
 };
 
 // the reference plane's four sub-sample planes (pel 2: full, horizontal half, vertical half, both; pel 1: the plane four
@@ -490,23 +496,181 @@ uint4 load_ref<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, int 
     return load8<W16>(r4d, r1d, i, a.ns);
 }
 
+// ---- chroma (the _c kernels: chroma=true, 4:2:0 and 4:2:2) ---------------------------------------------------------
+// As MAnalyse's chroma motion: the cost SAD of a vector is the luma SAD plus (U SAD + V SAD) of the chroma block (8x8
+// for 4:2:0, 8x16 for 4:2:2) at the chroma vector, shifted by csh. The chroma vector is the luma vector divided by the
+// subsampling, rounded half away from zero; at pel 2 its fraction picks the chroma sub-sample plane. The chroma planes
+// are read from the whole super frame buffer (cs: source, cr: reference) at the plane offsets of G1Args (cu*, cv*).
+// The luma kernels are the same functions with CH false (no chroma code).
+
+// 8 samples of a chroma plane (sample offset base in b1, ns samples) from plane index i0 as 4 words of two 16-bit lanes;
+// clamped to the plane as load8
+uint4 cload<let W16 : bool>(StructuredBuffer<uint> b1, int base, int i0, int ns)
+{
+    const int i = clampi(i0, 0, ns - 1);
+    if (!W16)
+    {
+        const int wb = base >> 2, w0 = i >> 2, wl = (ns - 1) >> 2;
+        const uint sh = uint(i & 3) * 8u;
+        const uint x0 = b1[wb + w0], x1 = b1[wb + min(w0 + 1, wl)], x2 = b1[wb + min(w0 + 2, wl)];
+        const uint lo = funnel_r(x0, x1, sh), hi = funnel_r(x1, x2, sh);
+        return uint4(wid(lo), wid(lo >> 16), wid(hi), wid(hi >> 16));
+    }
+    const int wb = base >> 1, w0 = i >> 1, wl = (ns - 1) >> 1;
+    const uint sh = uint(i & 1) * 16u;
+    uint w[5];
+    [ForceUnroll] for (int k = 0; k < 5; k++)
+        w[k] = b1[wb + min(w0 + k, wl)];
+    return uint4(funnel_r(w[0], w[1], sh), funnel_r(w[1], w[2], sh), funnel_r(w[2], w[3], sh), funnel_r(w[3], w[4], sh));
+}
+
+// luma vector component to chroma (MAnalyse's mv_to_chroma: half away from zero), s = log2 of the subsampling
+int mvc_c(int v, int s) { return s == 0 ? v : (v + ((1 << s) >> 1) - (v < 0 ? 1 : 0)) >> s; }
+
+// sample offset of plane p (0 U, 1 V), sub-sample plane sub
+int c_off(G1Args a, int p, int sub)
+{
+    const int u = sub == 0 ? a.cu0 : (sub == 1 ? a.cu1 : (sub == 2 ? a.cu2 : a.cu3));
+    const int v = sub == 0 ? a.cv0 : (sub == 1 ? a.cv1 : (sub == 2 ? a.cv2 : a.cv3));
+    return p == 0 ? u : v;
+}
+
+uint cscale(G1Args a, uint s) { return a.csh >= 0 ? s >> uint(a.csh) : s << uint(-a.csh); }
+
+// 8 reference chroma samples of plane p, plane index ci at vector 0, at luma vector (vx, vy) (P2: half samples)
+uint4 cref<let W16 : bool, let P2 : bool>(StructuredBuffer<uint> cr, G1Args a, int p, int ci, int vx, int vy)
+{
+    int cx = mvc_c(vx, a.cxs), cy = mvc_c(vy, a.cys);
+    int sub = 0;
+    if (P2)
+    {
+        sub = (cx & 1) | ((cy & 1) << 1);
+        cx >>= 1;
+        cy >>= 1;
+    }
+    return cload<W16>(cr, c_off(a, p, sub), ci + cy * a.cpitch + cx, a.cns);
+}
+
+// plane index (at vector 0) of chroma row r (0 .. 2R - 1: the U rows, then the V rows; R = 16 >> cys) of the block at
+// luma (x0, y0); p: its plane
+int crow_i(G1Args a, int x0, int y0, int r, out int p)
+{
+    const int R = 16 >> a.cys;
+    p = r >= R ? 1 : 0;
+    return a.corg + ((y0 >> a.cys) + r - p * R) * a.cpitch + (x0 >> a.cxs);
+}
+
+// one wave per block: lane = one chroma row of 8 samples (lanes 0 .. 2R - 1; 4:2:0: lanes 16 .. 31 idle)
+struct CLane
+{
+    uint4 s;   // source samples (0 in idle lanes)
+    int ci, p; // plane index at vector 0, plane
+    bool on;
+};
+
+CLane clane_of<let W16 : bool, let CH : bool>(StructuredBuffer<uint> cs, G1Args a, int x0, int y0, int lane)
+{
+    CLane c;
+    c.s = uint4(0, 0, 0, 0);
+    c.p = 0;
+    c.ci = 0;
+    c.on = false;
+    if (CH)
+    {
+        c.on = lane < 2 * (16 >> a.cys);
+        c.ci = crow_i(a, x0, y0, lane, c.p);
+        if (c.on)
+            c.s = cload<W16>(cs, c_off(a, c.p, 0), c.ci, a.cns);
+    }
+    return c;
+}
+
+// the lane's reference chroma samples at (vx, vy) (0 in idle lanes)
+uint4 cref_lane<let W16 : bool, let P2 : bool>(StructuredBuffer<uint> cr, G1Args a, CLane c, int vx, int vy)
+{
+    if (!c.on)
+        return uint4(0, 0, 0, 0);
+    return cref<W16, P2>(cr, a, c.p, c.ci, vx, vy);
+}
+
+// the scaled chroma SAD of the block at luma (x0, y0) at vector (vx, vy) by one thread
+uint csad_1<let W16 : bool, let P2 : bool>(StructuredBuffer<uint> cs, StructuredBuffer<uint> cr, G1Args a, int x0, int y0,
+    int vx, int vy)
+{
+    uint acc = 0;
+    const int n = 2 * (16 >> a.cys);
+    for (int r = 0; r < n; r++)
+    {
+        int p;
+        const int ci = crow_i(a, x0, y0, r, p);
+        acc += sad4(cload<W16>(cs, c_off(a, p, 0), ci, a.cns), cref<W16, P2>(cr, a, p, ci, vx, vy));
+    }
+    return cscale(a, acc);
+}
+
+// the scaled chroma SAD of the block at luma (x0, y0) at vector (vx, vy) (pel 1) by the block's 4 consecutive threads
+// (part 0..3: a quarter of the rows each), in all 4
+uint csad_q<let W16 : bool>(StructuredBuffer<uint> cs, StructuredBuffer<uint> cr, G1Args a, int x0, int y0, int part,
+    int vx, int vy)
+{
+    uint acc = 0;
+    const int n = (16 >> a.cys) >> 1; // rows per thread: 4 (4:2:0) or 8 (4:2:2)
+    for (int k = 0; k < n; k++)
+    {
+        int p;
+        const int ci = crow_i(a, x0, y0, part * n + k, p);
+        acc += sad4(cload<W16>(cs, c_off(a, p, 0), ci, a.cns), cref<W16, false>(cr, a, p, ci, vx, vy));
+    }
+    acc += wave_xor(acc, 1);
+    acc += wave_xor(acc, 2);
+    return cscale(a, acc);
+}
+
+// U + V SAD (not scaled) of the chroma cell of the 8x8 luma cell at luma (x, y) at vector (vx, vy) (pel 1), one thread
+// (chroma cell 4x4 or 4x8: the first 4 samples of each row)
+uint csad_cell<let W16 : bool>(StructuredBuffer<uint> cs, StructuredBuffer<uint> cr, G1Args a, int x, int y, int vx, int vy)
+{
+    uint acc = 0;
+    const int n = 8 >> a.cys, cx = mvc_c(vx, a.cxs), cy = mvc_c(vy, a.cys);
+    for (int p = 0; p < 2; p++)
+        for (int k = 0; k < n; k++)
+        {
+            const int ci = a.corg + ((y >> a.cys) + k) * a.cpitch + (x >> a.cxs);
+            const int o = c_off(a, p, 0);
+            const uint4 s = cload<W16>(cs, o, ci, a.cns), r = cload<W16>(cr, o, ci + cy * a.cpitch + cx, a.cns);
+            acc = sada(sada(acc, s.x, r.x), s.y, r.y);
+        }
+    return acc;
+}
+
+// the chroma arguments of the one-wave-per-block functions (CH false: unused)
+#define CREF_PARAMS StructuredBuffer<uint> cr, CLane cl
+#define CREF_ARGS cr, cl
+
 static const int GB = 8; // positions in flight per wave of the one-wave-per-block searches (fewer round trips)
 
 // as eval_group, up to GB positions
-void eval_group8<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, uint4 s,
+void eval_group8<let W16 : bool, let P2 : bool, let CH : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s,
     int qx[GB], int qy[GB], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
 {
-    uint4 r[GB];
+    uint4 r[GB], rc[GB];
     [ForceUnroll] for (int j = 0; j < GB; j++)
     {
         r[j] = uint4(0, 0, 0, 0);
+        rc[j] = uint4(0, 0, 0, 0);
         if (((m >> j) & 1u) != 0)
+        {
             r[j] = load_ref<W16, P2>(REF_ARGS, a, rb, qx[j], qy[j]);
+            if (CH)
+                rc[j] = cref_lane<W16, P2>(cr, a, cl, qx[j], qy[j]);
+        }
     }
     [ForceUnroll] for (int j = 0; j < GB; j++)
         if (((m >> j) & 1u) != 0)
         {
-            const uint sad = uint(wave_sum(int(sad4(s, r[j]))));
+            uint sad = uint(wave_sum(int(sad4(s, r[j]))));
+            if (CH)
+                sad += cscale(a, uint(wave_sum(int(sad4(cl.s, rc[j])))));
             const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
             if (k < best)
             {
@@ -518,20 +682,27 @@ void eval_group8<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, ui
 
 // one wave per block, lane = half a row (8 samples): up to GS positions (bit mask m, the same in every lane of the
 // wave), loads first, then SAD sums over the wave and keys. rb: sample index of the lane's samples at vector 0.
-void eval_group<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, uint4 s,
+void eval_group<let W16 : bool, let P2 : bool, let CH : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s,
     int qx[GS], int qy[GS], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
 {
-    uint4 r[GS];
+    uint4 r[GS], rc[GS];
     [ForceUnroll] for (int j = 0; j < GS; j++)
     {
         r[j] = uint4(0, 0, 0, 0);
+        rc[j] = uint4(0, 0, 0, 0);
         if (((m >> j) & 1u) != 0)
+        {
             r[j] = load_ref<W16, P2>(REF_ARGS, a, rb, qx[j], qy[j]);
+            if (CH)
+                rc[j] = cref_lane<W16, P2>(cr, a, cl, qx[j], qy[j]);
+        }
     }
     [ForceUnroll] for (int j = 0; j < GS; j++)
         if (((m >> j) & 1u) != 0)
         {
-            const uint sad = uint(wave_sum(int(sad4(s, r[j]))));
+            uint sad = uint(wave_sum(int(sad4(s, r[j]))));
+            if (CH)
+                sad += cscale(a, uint(wave_sum(int(sad4(cl.s, rc[j])))));
             const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
             if (k < best)
             {
@@ -549,7 +720,7 @@ int hex_dy(int d) { return (d == 0 || d == 3) ? 0 : ((d == 1 || d == 2) ? 2 : -2
 int hex_dir(int dx, int dy) { return dx == -2 ? 0 : (dx == 2 ? 3 : (dy > 0 ? (dx < 0 ? 1 : 2) : (dx > 0 ? 4 : 5))); }
 
 // the 8 neighbours of the best vector (the square refine), one wave per block
-void square_wave<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
+void square_wave<let W16 : bool, let P2 : bool, let CH : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
     BCtx bc, inout uint64_t best, inout uint bsad)
 {
     const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
@@ -564,12 +735,12 @@ void square_wave<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, ui
         if (L.ok(qx[j], qy[j]))
             m |= 1u << j;
     }
-    eval_group8<W16, P2>(REF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+    eval_group8<W16, P2, CH>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
 }
 
 // the level's search around the best vector, one wave per block (every lane of the wave takes the same path: the
 // keys are wave sums)
-void search_wave<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
+void search_wave<let W16 : bool, let P2 : bool, let CH : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
     BCtx bc, inout uint64_t best, inout uint bsad)
 {
     if (a.st == 4 && a.rad > 1)
@@ -586,7 +757,7 @@ void search_wave<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, ui
                 if (j < 6 && L.ok(qx[j], qy[j]))
                     m |= 1u << j;
             }
-            eval_group8<W16, P2>(REF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+            eval_group8<W16, P2, CH>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         }
         if (best != k0)
         {
@@ -606,13 +777,13 @@ void search_wave<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, ui
                     if (j < 3 && L.ok(qx[j], qy[j]))
                         m |= 1u << j;
                 }
-                eval_group<W16, P2>(REF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+                eval_group<W16, P2, CH>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
                 if (best == k1)
                     break;
                 dir = hex_dir(cvx(key_code(best)) - cx, cvy(key_code(best)) - cy);
             }
         }
-        square_wave<W16, P2>(REF_ARGS, a, rb, s, L, bc, best, bsad);
+        square_wave<W16, P2, CH>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, best, bsad);
         return;
     }
     // exhaustive +-rad around a fixed centre (type 4 with rad 1 is the same box): the np - 1 positions without the
@@ -632,7 +803,7 @@ void search_wave<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, int rb, ui
             if (q0 < np - 1 && L.ok(qx[j], qy[j]))
                 m |= 1u << j;
         }
-        eval_group8<W16, P2>(REF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+        eval_group8<W16, P2, CH>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
     }
 }
 
@@ -671,11 +842,21 @@ groupshared uint t_sad[8];
 void top_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
     StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, RWStructuredBuffer<int> pay)
 {
+    top_body_c<W16, false>(gid, gtid, a, s4, s1, r4, r1, s1, r1, pay);
+}
+
+// CH: with chroma (cs / cr: the source / reference super frame's buffer)
+[ForceInline]
+void top_body_c<let W16 : bool, let CH : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
+    StructuredBuffer<uint> s1, StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, StructuredBuffer<uint> cs,
+    StructuredBuffer<uint> cr, RWStructuredBuffer<int> pay)
+{
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31, b = int(gid.x);
     const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * 8, y0 = by * 8;
     const Lim L = lim_of(a, x0, y0);
     const int rb = a.org + (y0 + (lane >> 1)) * a.pitch + x0 + (lane & 1) * 8;
     const uint4 s = load8<W16>(s4, s1, rb, a.ns);
+    const CLane cl = clane_of<W16, CH>(cs, a, x0, y0, lane);
     const BCtx bc = top_ctx(a, by);
     uint64_t best = ~0ull;
     uint bsad = 0;
@@ -690,8 +871,8 @@ void top_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<
                 qx[j] = 0;
                 qy[j] = 0;
             }
-            eval_group<W16, false>(REF_ONE, a, rb, s, qx, qy, 1u, bc, best, bsad);
-            search_wave<W16, false>(REF_ONE, a, rb, s, L, bc, best, bsad);
+            eval_group<W16, false, CH>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, 1u, bc, best, bsad);
+            search_wave<W16, false, CH>(REF_ONE, CREF_ARGS, a, rb, s, L, bc, best, bsad);
         }
     }
     else
@@ -710,7 +891,7 @@ void top_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<
                 if (q < np && L.ok(dxo, dyo))
                     m |= 1u << j;
             }
-            eval_group<W16, false>(REF_ONE, a, rb, s, qx, qy, m, bc, best, bsad);
+            eval_group<W16, false, CH>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         }
     }
     if (lane == 0)
@@ -769,6 +950,15 @@ groupshared int p_code[8];
 void plain_body<let W16 : bool, let P2 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
     StructuredBuffer<uint> s1, REF_PARAMS, RWStructuredBuffer<int> pay)
 {
+    plain_body_c<W16, P2, false>(gid, gtid, a, s4, s1, REF_ARGS, s1, r1, pay);
+}
+
+// CH: with chroma (cs / cr: the source / reference super frame's buffer)
+[ForceInline]
+void plain_body_c<let W16 : bool, let P2 : bool, let CH : bool>(uint3 gid, uint3 gtid, G1Args a,
+    StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1, REF_PARAMS, StructuredBuffer<uint> cs, StructuredBuffer<uint> cr,
+    RWStructuredBuffer<int> pay)
+{
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31;
     const int b = int(gid.x) * 8 + warp, nblk = a.nbx * a.nby;
     int code = -1;
@@ -783,6 +973,7 @@ void plain_body<let W16 : bool, let P2 : bool>(uint3 gid, uint3 gtid, G1Args a, 
         const int n = make_cands(a, pay, L, gx, gy, bx, by, cx, cy, bc);
         const int rb = a.org + (y0 + (lane >> 1)) * a.pitch + x0 + (lane & 1) * 8;
         const uint4 s = load8<W16>(s4, s1, rb, a.ns);
+        const CLane cl = clane_of<W16, CH>(cs, a, x0, y0, lane);
         uint64_t best = ~0ull;
         uint bsad = 0;
         {
@@ -791,9 +982,9 @@ void plain_body<let W16 : bool, let P2 : bool>(uint3 gid, uint3 gtid, G1Args a, 
             [ForceUnroll] for (int j = 0; j < GB; j++)
                 if (j < n)
                     m |= 1u << j;
-            eval_group8<W16, P2>(REF_ARGS, a, rb, s, cx, cy, m, bc, best, bsad);
+            eval_group8<W16, P2, CH>(REF_ARGS, CREF_ARGS, a, rb, s, cx, cy, m, bc, best, bsad);
         }
-        search_wave<W16, P2>(REF_ARGS, a, rb, s, L, bc, best, bsad);
+        search_wave<W16, P2, CH>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, best, bsad);
         code = key_code(best);
         if (lane == 0)
             put_vec(a, pay, b, code, bsad);
@@ -855,13 +1046,18 @@ void k_g1_plain_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 // not the work). For levels with few blocks (the host picks it below a block count).
 
 // one position of a wave (on: the same in every lane of the wave)
-void eval1<let W16 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, G1Args a, int rb, uint4 s, int qx,
-    int qy, bool on, BCtx bc, inout uint64_t best, inout uint bsad)
+void eval1<let W16 : bool, let CH : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, CREF_PARAMS, G1Args a,
+    int rb, uint4 s, int qx, int qy, bool on, BCtx bc, inout uint64_t best, inout uint bsad)
 {
     if (!on)
         return;
     const uint4 r = load8<W16>(r4, r1, rb + qy * a.pitch + qx, a.ns);
-    const uint sad = uint(wave_sum(int(sad4(s, r))));
+    uint4 rc = uint4(0, 0, 0, 0);
+    if (CH)
+        rc = cref_lane<W16, false>(cr, a, cl, qx, qy);
+    uint sad = uint(wave_sum(int(sad4(s, r))));
+    if (CH)
+        sad += cscale(a, uint(wave_sum(int(sad4(cl.s, rc)))));
     const uint64_t k = cost_key(a, bc, sad, qx, qy);
     if (k < best)
     {
@@ -894,6 +1090,15 @@ void grp_min<let NW : int>(int warp, int lane, inout uint64_t best, inout uint b
 void pgrp_body<let W16 : bool, let NW : int>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
     StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, RWStructuredBuffer<int> pay)
 {
+    pgrp_body_c<W16, NW, false>(gid, gtid, a, s4, s1, r4, r1, s1, r1, pay);
+}
+
+// CH: with chroma (cs / cr: the source / reference super frame's buffer)
+[ForceInline]
+void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
+    StructuredBuffer<uint> s1, StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, StructuredBuffer<uint> cs,
+    StructuredBuffer<uint> cr, RWStructuredBuffer<int> pay)
+{
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31, b = int(gid.x), nblk = a.nbx * a.nby;
     const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * 8, y0 = by * 8;
     const Lim L = lim_of(a, x0, y0);
@@ -904,6 +1109,7 @@ void pgrp_body<let W16 : bool, let NW : int>(uint3 gid, uint3 gtid, G1Args a, St
     const int n = make_cands(a, pay, L, gx, gy, bx, by, cx, cy, bc);
     const int rb = a.org + (y0 + (lane >> 1)) * a.pitch + x0 + (lane & 1) * 8;
     const uint4 s = load8<W16>(s4, s1, rb, a.ns);
+    const CLane cl = clane_of<W16, CH>(cs, a, x0, y0, lane);
     uint64_t best = ~0ull;
     uint bsad = 0;
     {
@@ -917,7 +1123,7 @@ void pgrp_body<let W16 : bool, let NW : int>(uint3 gid, uint3 gtid, G1Args a, St
                     qx = cx[j];
                     qy = cy[j];
                 }
-            eval1<W16>(r4, r1, a, rb, s, qx, qy, k + warp < n, bc, best, bsad);
+            eval1<W16, CH>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, k + warp < n, bc, best, bsad);
         }
         grp_min<NW>(warp, lane, best, bsad);
     }
@@ -930,7 +1136,7 @@ void pgrp_body<let W16 : bool, let NW : int>(uint3 gid, uint3 gtid, G1Args a, St
             [ForceUnroll] for (int k = 0; k < 6; k += NW)
             {
                 const int qx = cx0 + hex_dx(k + warp), qy = cy0 + hex_dy(k + warp);
-                eval1<W16>(r4, r1, a, rb, s, qx, qy, k + warp < 6 && L.ok(qx, qy), bc, best, bsad);
+                eval1<W16, CH>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, k + warp < 6 && L.ok(qx, qy), bc, best, bsad);
             }
             grp_min<NW>(warp, lane, best, bsad);
         }
@@ -946,7 +1152,7 @@ void pgrp_body<let W16 : bool, let NW : int>(uint3 gid, uint3 gtid, G1Args a, St
                 {
                     const int d = (dir + 5 + k + warp) % 6;
                     const int qx = cx0 + hex_dx(d), qy = cy0 + hex_dy(d);
-                    eval1<W16>(r4, r1, a, rb, s, qx, qy, k + warp < 3 && L.ok(qx, qy), bc, best, bsad);
+                    eval1<W16, CH>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, k + warp < 3 && L.ok(qx, qy), bc, best, bsad);
                 }
                 grp_min<NW>(warp, lane, best, bsad);
                 if (best == k1)
@@ -960,7 +1166,7 @@ void pgrp_body<let W16 : bool, let NW : int>(uint3 gid, uint3 gtid, G1Args a, St
             {
                 const int q = k + warp + (k + warp >= 4 ? 1 : 0); // 0..8 without the centre 4
                 const int qx = wx + q - (q / 3) * 3 - 1, qy = wy + q / 3 - 1;
-                eval1<W16>(r4, r1, a, rb, s, qx, qy, L.ok(qx, qy), bc, best, bsad);
+                eval1<W16, CH>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, L.ok(qx, qy), bc, best, bsad);
             }
             grp_min<NW>(warp, lane, best, bsad);
         }
@@ -974,7 +1180,7 @@ void pgrp_body<let W16 : bool, let NW : int>(uint3 gid, uint3 gtid, G1Args a, St
         {
             const int q0 = base + warp, q = q0 + (q0 >= nc ? 1 : 0);
             const int qx = wx + q - (q / D) * D - a.rad, qy = wy + q / D - a.rad;
-            eval1<W16>(r4, r1, a, rb, s, qx, qy, q0 < np - 1 && L.ok(qx, qy), bc, best, bsad);
+            eval1<W16, CH>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, q0 < np - 1 && L.ok(qx, qy), bc, best, bsad);
         }
         grp_min<NW>(warp, lane, best, bsad);
     }
@@ -1079,6 +1285,7 @@ groupshared int c_bp[64];         // cost rules of the tile's blocks (BCtx): pre
 groupshared int c_blam[64];       // (pk16), spatial predictors (5 codes per block); n is always 5
 groupshared int c_bg[64];
 groupshared int c_bsp[64 * 5];
+groupshared uint c_cu[UP * 81];   // chroma (CH): U + V SADs of the chroma cells of the union vectors (not scaled)
 
 // a vector of c_bp / c_bg: 16 bits per component
 int pk16(int vx, int vy) { return (vy << 16) | (vx & 0xFFFF); }
@@ -1592,6 +1799,15 @@ void box_eval<let R : int, let NP : int>(G1Args a, int b, Lim L, uint acc[NP], i
 void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
     StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, RWStructuredBuffer<int> pay)
 {
+    cells_body_c<W16, MODE, false>(gid, gtid, a, s4, s1, r4, r1, s1, r1, pay);
+}
+
+// CH: with chroma (cs / cr: the source / reference super frame's buffer; the chroma samples are read from global memory)
+[ForceInline]
+void cells_body_c<let W16 : bool, let MODE : int, let CH : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
+    StructuredBuffer<uint> s1, StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, StructuredBuffer<uint> cs,
+    StructuredBuffer<uint> cr, RWStructuredBuffer<int> pay)
+{
     const int tid = int(gtid.x), tx = int(gid.x), ty = int(gid.y);
     const int X0 = tx * 64, Y0 = ty * 64;
     const int PB = MODE * 8;
@@ -1790,6 +2006,8 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             }
         }
         c_u[item] = acc;
+        if (CH)
+            c_cu[item] = csad_cell<W16>(cs, cr, a, X0 + cx * 8, Y0 + cy * 8, vx, vy);
     }
     GroupMemoryBarrierWithGroupSync();
     g1_ph(PB + 3, tid, tph, pay, a.o_ph);
@@ -1810,7 +2028,9 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             if (!L.ok(vx, vy))
                 continue;
             const int o = q * 81 + c0;
-            const uint sad = c_u[o] + c_u[o + 1] + c_u[o + 9] + c_u[o + 10];
+            uint sad = c_u[o] + c_u[o + 1] + c_u[o + 9] + c_u[o + 10];
+            if (CH)
+                sad += cscale(a, c_cu[o] + c_cu[o + 1] + c_cu[o + 9] + c_cu[o + 10]);
             const uint64_t k = cost_key(a, tile_ctx(b), sad, vx, vy);
             if (k < best)
             {
@@ -1831,6 +2051,9 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
         // +-1 box
         uint acc[9];
         refine9<W16>(r1, a.org + (y0 + part * 4 - 1 + wy) * a.pitch + x0 + wx - 1, a.pitch, a.ns, sw, acc);
+        if (CH)
+            [ForceUnroll] for (int k = 0; k < 9; k++)
+                acc[k] += csad_q<W16>(cs, cr, a, x0, y0, part, wx + k % 3 - 1, wy + k / 3 - 1);
         g1_ph(16 + PB + 3, tid, tsub, pay, a.o_ph);
         box_eval<1, 9>(a, b, L, acc, part, wx, wy, cvalid, none, best, bs);
         min4(best, bs);
@@ -1840,6 +2063,9 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
         // +-2 box (exhaustive)
         uint acc[25];
         refine25<W16>(r1, a.org + (y0 + part * 4 - 2 + wy) * a.pitch + x0 + wx - 2, a.pitch, a.ns, sw, acc);
+        if (CH)
+            [ForceUnroll] for (int k = 0; k < 25; k++)
+                acc[k] += csad_q<W16>(cs, cr, a, x0, y0, part, wx + k % 5 - 2, wy + k / 5 - 2);
         g1_ph(16 + PB + 3, tid, tsub, pay, a.o_ph);
         box_eval<2, 25>(a, b, L, acc, part, wx, wy, cvalid, none, best, bs);
         min4(best, bs);
@@ -1851,7 +2077,9 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
         // ended (or an invalid block) still computes the SADs and ignores them.
         const int rb0 = a.org + (y0 + part * 4) * a.pitch + x0; // the thread's first row at vector zero
         {
-            const uint sad = sad_pos<W16>(r1, rb0 + wy * a.pitch + wx, a.pitch, a.ns, sw);
+            uint sad = sad_pos<W16>(r1, rb0 + wy * a.pitch + wx, a.pitch, a.ns, sw);
+            if (CH)
+                sad += csad_q<W16>(cs, cr, a, x0, y0, part, wx, wy);
             if (cvalid && none)
             {
                 best = cost_key(a, tile_ctx(b), sad, wx, wy);
@@ -1866,7 +2094,9 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             for (int d = 0; d < 6; d++)
             {
                 const int vx = cx + hex_dx(d), vy = cy + hex_dy(d);
-                const uint sad = sad_pos<W16>(r1, rb0 + vy * a.pitch + vx, a.pitch, a.ns, sw);
+                uint sad = sad_pos<W16>(r1, rb0 + vy * a.pitch + vx, a.pitch, a.ns, sw);
+                if (CH)
+                    sad += csad_q<W16>(cs, cr, a, x0, y0, part, vx, vy);
                 if (act && L.ok(vx, vy))
                 {
                     const uint64_t k = cost_key(a, tile_ctx(b), sad, vx, vy);
@@ -1894,7 +2124,9 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
                 {
                     const int d = (dir + 5 + t) % 6;
                     const int vx = cx + hex_dx(d), vy = cy + hex_dy(d);
-                    const uint sad = sad_pos<W16>(r1, rb0 + vy * a.pitch + vx, a.pitch, a.ns, sw);
+                    uint sad = sad_pos<W16>(r1, rb0 + vy * a.pitch + vx, a.pitch, a.ns, sw);
+                    if (CH)
+                        sad += csad_q<W16>(cs, cr, a, x0, y0, part, vx, vy);
                     if (act && L.ok(vx, vy))
                     {
                         const uint64_t k = cost_key(a, tile_ctx(b), sad, vx, vy);
@@ -1917,6 +2149,9 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             const int sx = cvalid ? cvx(key_code(best)) : 0, sy = cvalid ? cvy(key_code(best)) : 0;
             uint acc[9];
             refine9<W16>(r1, a.org + (y0 + part * 4 - 1 + sy) * a.pitch + x0 + sx - 1, a.pitch, a.ns, sw, acc);
+            if (CH)
+                [ForceUnroll] for (int k = 0; k < 9; k++)
+                    acc[k] += csad_q<W16>(cs, cr, a, x0, y0, part, sx + k % 3 - 1, sy + k / 3 - 1);
             box_eval<1, 9>(a, b, L, acc, part, sx, sy, cvalid, false, best, bs);
             min4(best, bs);
         }
@@ -1928,7 +2163,9 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
             {
                 const int dyo = q / D - a.rad, dxo = q - (q / D) * D - a.rad;
                 const int vx = wx + dxo, vy = wy + dyo;
-                const uint sad = sad_pos<W16>(r1, rb0 + vy * a.pitch + vx, a.pitch, a.ns, sw);
+                uint sad = sad_pos<W16>(r1, rb0 + vy * a.pitch + vx, a.pitch, a.ns, sw);
+                if (CH)
+                    sad += csad_q<W16>(cs, cr, a, x0, y0, part, vx, vy);
                 if (cvalid && (dxo | dyo) != 0 && L.ok(vx, vy))
                 {
                     const uint64_t k = cost_key(a, tile_ctx(b), sad, vx, vy);
@@ -2214,12 +2451,15 @@ void bres_min(int tid, inout uint64_t best, inout uint bsad)
 }
 
 // one position of the listed block: its key when it is within the limits and lower than best
-void bres_eval<let W16 : bool, let P2 : bool>(REF_PARAMS, G1Args a, BCtx bc, Lim L, int x0,
+void bres_eval<let W16 : bool, let P2 : bool, let CH : bool>(REF_PARAMS, StructuredBuffer<uint> cs,
+    StructuredBuffer<uint> cr, G1Args a, BCtx bc, Lim L, int x0,
     int y0, int vx, int vy, inout uint64_t best, inout uint bsad)
 {
     if (!L.ok(vx, vy))
         return;
-    const uint sad = bres_sad<W16, P2>(REF_ARGS, a, x0, y0, vx, vy);
+    uint sad = bres_sad<W16, P2>(REF_ARGS, a, x0, y0, vx, vy);
+    if (CH)
+        sad += csad_1<W16, P2>(cs, cr, a, x0, y0, vx, vy);
     const uint64_t k = cost_key(a, bc, sad, vx, vy);
     if (k < best)
     {
@@ -2237,6 +2477,15 @@ int hex4_dy(int j) { return j < 5 ? 2 - j : (j < 10 ? j - 7 : (j < 13 ? (j == 11
 [ForceInline] // the pair kernels call it twice: inlined, no call stack
 void bres_body<let W16 : bool, let P2 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
     StructuredBuffer<uint> s1, REF_PARAMS, RWStructuredBuffer<int> pay)
+{
+    bres_body_c<W16, P2, false>(gid, gtid, a, s4, s1, REF_ARGS, s1, r1, pay);
+}
+
+// CH: with chroma (cs / cr: the source / reference super frame's buffer)
+[ForceInline]
+void bres_body_c<let W16 : bool, let P2 : bool, let CH : bool>(uint3 gid, uint3 gtid, G1Args a,
+    StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1, REF_PARAMS, StructuredBuffer<uint> cs, StructuredBuffer<uint> cr,
+    RWStructuredBuffer<int> pay)
 {
     const int tid = int(gtid.x);
     const int cnt = pay[a.o_list];
@@ -2296,7 +2545,7 @@ void bres_body<let W16 : bool, let P2 : bool>(uint3 gid, uint3 gtid, G1Args a, S
                     vx = hex4_dx(j) * i;
                     vy = hex4_dy(j) * i;
                 }
-                bres_eval<W16, P2>(REF_ARGS, a, bc, L, x0, y0, vx, vy, best, bsad);
+                bres_eval<W16, P2, CH>(REF_ARGS, cs, cr, a, bc, L, x0, y0, vx, vy, best, bsad);
             }
             bres_min(tid, best, bsad);
             if (R > 1)
@@ -2304,7 +2553,7 @@ void bres_body<let W16 : bool, let P2 : bool>(uint3 gid, uint3 gtid, G1Args a, S
                 int cx = cvx(key_code(best)), cy = cvy(key_code(best));
                 const uint64_t k0 = best;
                 if (tid < 6)
-                    bres_eval<W16, P2>(REF_ARGS, a, bc, L, x0, y0, cx + hex_dx(tid), cy + hex_dy(tid), best, bsad);
+                    bres_eval<W16, P2, CH>(REF_ARGS, cs, cr, a, bc, L, x0, y0, cx + hex_dx(tid), cy + hex_dy(tid), best, bsad);
                 bres_min(tid, best, bsad);
                 if (best != k0)
                 {
@@ -2317,7 +2566,7 @@ void bres_body<let W16 : bool, let P2 : bool>(uint3 gid, uint3 gtid, G1Args a, S
                         if (tid < 3)
                         {
                             const int d = (dir + 5 + tid) % 6;
-                            bres_eval<W16, P2>(REF_ARGS, a, bc, L, x0, y0, cx + hex_dx(d), cy + hex_dy(d), best, bsad);
+                            bres_eval<W16, P2, CH>(REF_ARGS, cs, cr, a, bc, L, x0, y0, cx + hex_dx(d), cy + hex_dy(d), best, bsad);
                         }
                         bres_min(tid, best, bsad);
                         if (best == k1)
@@ -2331,7 +2580,7 @@ void bres_body<let W16 : bool, let P2 : bool>(uint3 gid, uint3 gtid, G1Args a, S
             {
                 const int q = tid + (tid >= 4 ? 1 : 0);
                 const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
-                bres_eval<W16, P2>(REF_ARGS, a, bc, L, x0, y0, wx + q - (q / 3) * 3 - 1, wy + q / 3 - 1, best, bsad);
+                bres_eval<W16, P2, CH>(REF_ARGS, cs, cr, a, bc, L, x0, y0, wx + q - (q / 3) * 3 - 1, wy + q / 3 - 1, best, bsad);
             }
             bres_min(tid, best, bsad);
         }
@@ -2366,7 +2615,7 @@ void bres_body<let W16 : bool, let P2 : bool>(uint3 gid, uint3 gtid, G1Args a, S
                         vx = -i;
                         vy = i - sp * (q - 3 * nq);
                     }
-                    bres_eval<W16, P2>(REF_ARGS, a, bc, L, x0, y0, vx, vy, best, bsad);
+                    bres_eval<W16, P2, CH>(REF_ARGS, cs, cr, a, bc, L, x0, y0, vx, vy, best, bsad);
                 }
                 bres_min(tid, best, bsad);
                 if (bsad < found / 4u)
@@ -2381,7 +2630,7 @@ void bres_body<let W16 : bool, let P2 : bool>(uint3 gid, uint3 gtid, G1Args a, S
             {
                 const int q = tid + (tid >= 4 ? 1 : 0);
                 const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
-                bres_eval<W16, P2>(REF_ARGS, a, bc, L, x0, y0, wx + q - (q / 3) * 3 - 1, wy + q / 3 - 1, best, bsad);
+                bres_eval<W16, P2, CH>(REF_ARGS, cs, cr, a, bc, L, x0, y0, wx + q - (q / 3) * 3 - 1, wy + q / 3 - 1, best, bsad);
             }
             bres_min(tid, best, bsad);
         }
@@ -2794,5 +3043,633 @@ void k_g1_pgrp4_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
         pgrp_body<true, 4>(gid, gtid, a, s4, s1, r4, r1, pay);
     else
         pgrp_body<true, 4>(gid, gtid, a, r4, r1, s4, s1, pay2);
+#endif
+}
+
+// ---- chroma (chroma=true, 4:2:0 / 4:2:2): the same kernels with the chroma SAD added (CH) --------------------------
+// Single form: cs / cr the source / reference super frame's whole buffer (the chroma planes at the offsets of G1Args).
+// Pair form: ca / cb frame A's / B's super buffer (z 0: A against B, z 1: B against A).
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<false, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<true, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    top_body_c<false, true>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        top_body_c<false, true>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+    else
+        top_body_c<false, true>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    top_body_c<true, true>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        top_body_c<true, true>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+    else
+        top_body_c<true, true>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, false, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, false, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    plain_body_c<false, false, true>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        plain_body_c<false, false, true>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+    else
+        plain_body_c<false, false, true>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    plain_body_c<true, false, true>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        plain_body_c<true, false, true>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+    else
+        plain_body_c<true, false, true>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 8, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 8, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    pgrp_body_c<false, 8, true>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        pgrp_body_c<false, 8, true>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+    else
+        pgrp_body_c<false, 8, true>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    pgrp_body_c<true, 8, true>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        pgrp_body_c<true, 8, true>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+    else
+        pgrp_body_c<true, 8, true>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 4, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 4, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    pgrp_body_c<false, 4, true>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        pgrp_body_c<false, 4, true>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+    else
+        pgrp_body_c<false, 4, true>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    pgrp_body_c<true, 4, true>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        pgrp_body_c<true, 4, true>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+    else
+        pgrp_body_c<true, 4, true>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, true, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, true, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint4> q4h, uniform StructuredBuffer<uint> q1h,
+    uniform StructuredBuffer<uint4> q4v, uniform StructuredBuffer<uint> q1v, uniform StructuredBuffer<uint4> q4d,
+    uniform StructuredBuffer<uint> q1d, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL2
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    plain_body_c<false, true, true>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        plain_body_c<false, true, true>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+    else
+        plain_body_c<false, true, true>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint4> q4h, uniform StructuredBuffer<uint> q1h,
+    uniform StructuredBuffer<uint4> q4v, uniform StructuredBuffer<uint> q1v, uniform StructuredBuffer<uint4> q4d,
+    uniform StructuredBuffer<uint> q1d, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL2
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    plain_body_c<true, true, true>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        plain_body_c<true, true, true>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+    else
+        plain_body_c<true, true, true>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    cells_body_c<false, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    cells_body_c<true, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    cells_body_c<false, 0, true>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        cells_body_c<false, 0, true>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+    else
+        cells_body_c<false, 0, true>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    cells_body_c<true, 0, true>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        cells_body_c<true, 0, true>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+    else
+        cells_body_c<true, 0, true>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_b2_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    cells_body_c<false, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_b2_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    cells_body_c<true, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_b2_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    cells_body_c<false, 1, true>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        cells_body_c<false, 1, true>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+    else
+        cells_body_c<false, 1, true>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_b2_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    cells_body_c<true, 1, true>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        cells_body_c<true, 1, true>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+    else
+        cells_body_c<true, 1, true>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_g_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    cells_body_c<false, 2, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_g_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    cells_body_c<true, 2, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_g_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    cells_body_c<false, 2, true>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        cells_body_c<false, 2, true>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+    else
+        cells_body_c<false, 2, true>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_cells_g_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    cells_body_c<true, 2, true>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        cells_body_c<true, 2, true>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+    else
+        cells_body_c<true, 2, true>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, false, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, false, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    bres_body_c<false, false, true>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        bres_body_c<false, false, true>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+    else
+        bres_body_c<false, false, true>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL1
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    bres_body_c<true, false, true>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        bres_body_c<true, false, true>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+    else
+        bres_body_c<true, false, true>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, true, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, true, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint4> q4h, uniform StructuredBuffer<uint> q1h,
+    uniform StructuredBuffer<uint4> q4v, uniform StructuredBuffer<uint> q1v, uniform StructuredBuffer<uint4> q4d,
+    uniform StructuredBuffer<uint> q1d, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL2
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    bres_body_c<false, true, true>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        bres_body_c<false, true, true>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+    else
+        bres_body_c<false, true, true>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+#endif
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint4> q4h, uniform StructuredBuffer<uint> q1h,
+    uniform StructuredBuffer<uint4> q4v, uniform StructuredBuffer<uint> q1v, uniform StructuredBuffer<uint4> q4d,
+    uniform StructuredBuffer<uint> q1d, uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+{
+#ifdef MVG_SLANG_CUDA
+    PAIR_SEL2
+    StructuredBuffer<uint> xcs = z1 ? cb : ca;
+    StructuredBuffer<uint> xcr = z1 ? ca : cb;
+    bres_body_c<true, true, true>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+#else
+    if (gid.z == 0)
+        bres_body_c<true, true, true>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+    else
+        bres_body_c<true, true, true>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }

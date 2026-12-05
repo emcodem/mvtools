@@ -110,7 +110,7 @@ def main():
             'global QTGMC_gpu_nvof_preset = 2 # with QTGMC_gpu_nvof: 1 fast, 2 medium, 3 slow\n'
             'global QTGMC_gpu_nvenc = false # with QTGMC_gpu: MAnalyse vectors from the video encoder (CudaNVENCAnalyse of nvencmv.dll, not bit-exact); pel 4 and GPUs without NVENC ME use the exact search; QTGMC_gpu_nvof wins when both are set\n'
             'global QTGMC_gpu_nvenc_args = "" # with QTGMC_gpu_nvenc: further CudaNVENCAnalyse arguments, e.g. """, channels="yuv", qp=20"""\n'
-            'global QTGMC_searchp = false # true = MAnalyse vectors from the hierarchical tile search CudaMAnalyseP (GPU only: needs QTGMC_gpu = true, else an error); luma only, blksize 16 / overlap 8, pel 1 or 2, search and search_coarse 3 or 4 (QTGMC Fast- and Slow-type settings)\n'
+            'global QTGMC_searchp = false # true = MAnalyse vectors from the hierarchical tile search CudaMAnalyseP (GPU only: needs QTGMC_gpu = true, else an error); blksize 16 / overlap 8, pel 1 or 2, search and search_coarse 3 or 4, ChromaMotion with 4:2:0 / 4:2:2 clips (QTGMC Fast-, Slow-, Slower- and Very Slow-type settings)\n'
             '# QTGMC_gpu_search, QTGMC_gpu_edi, QTGMC_gpu_out (not declared here): each part follows QTGMC_gpu unless the script sets it to false after Import\n'
             '#   _search: the search clip by cudafilters.dll (needs LoadPlugin of it); _edi: NNEDI3 by CudaNNEDI3; _out: the output side (MCompensate, MDegrain, resharp, limits, back blend, repair, noise restore)\n'
             'global QTGMC_gpu_tokens = true # with the GPU search clip: it stays on the device, MSuper / MAnalyse read it there\n'
@@ -140,7 +140,7 @@ def main():
               'search', 'searchparam', 'pelsearch', 'search_coarse', 'badSAD', 'badrange']
 
         def pcall(fn):
-            return 'c.%s( %s, chroma=chroma )' % (fn, ', '.join('%s=%s' % (q, q) for q in pp))
+            return 'c.%s( %s, chroma=chroma, scaleCSAD=scaleCSAD )' % (fn, ', '.join('%s=%s' % (q, q) for q in pp))
 
         nv = ('nv_clip.CudaNVOFAnalyse( isb=isb, delta=delta, blksize=blksize, blksizeV=blksizeV, overlap=overlap, overlapV=overlapV, '
               'pel=nv_pel, hpad=nv_hpad, vpad=nv_vpad, chroma=chroma, preset=QTGMC_gpu_nvof_preset )')
@@ -152,7 +152,6 @@ def main():
                 '\tnvenc = !nvof && QTGMC_gpu && QTGMC_gpu_nvenc && IsClip(nv_clip) && nv_pel <= 2 \\\n'
                 '\t       && FunctionExists("CudaNVENCAvailable") && CudaNVENCAvailable()\n'
                 '\tAssert(!QTGMC_searchp || QTGMC_gpu, \\\n\t       "QTGMC: QTGMC_searchp = true needs the GPU (QTGMC_gpu = true): the new search has no CPU version")\n'
-                '\tAssert(!QTGMC_searchp || !Default(chroma, false), \\\n\t       "QTGMC_searchp: the parallel search is luma only; set ChromaMotion=false or QTGMC_searchp=false")\n'
                 '\treturn nvof ? %s \\\n\t     : nvenc ? %s \\\n\t             : QTGMC_searchp ? %s \\\n'
                 '\t             : QTGMC_gpu ? %s \\\n\t                       : %s\n}\n'
                 % (decl, nv, ne, pcall('CudaMAnalyseP'),

@@ -11,6 +11,7 @@
 #include "cpu.h"
 #include "GpuBackend.h"
 #include "MVInterface.h"
+#include "MVPlaneSet.h"
 #include "SuperParams.h"
 #include "SuperParams64Bits.h"
 
@@ -115,15 +116,20 @@ namespace
 
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
   int pzero, int pglobal, bool global, int plevel, bool chroma, bool debug, int search, int searchparam, int pelsearch,
-  int search_coarse, int badSAD, int badrange, bool meander, bool batch, IScriptEnvironment *env)
+  int search_coarse, int badSAD, int badrange, bool meander, bool batch, int scaleCSAD, IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _debug(debug)
 {
   const char *me = "CudaMAnalyseP";
   if ((vi.ComponentSize() != 1 && vi.ComponentSize() != 2) || !vi.IsPlanar() || !ClipFnc::is_yuv_any(vi))
     env->ThrowError("%s: only 8..16 bit planar YUV or Y super clips for now", me);
-  if (chroma)
-    env->ThrowError("%s: the parallel search is luma only (chroma=true is not supported); use chroma=false, or CudaMAnalyse for a chroma search", me);
+  // chroma=true as MAnalyse (a Y-only clip: luma, as MAnalyse's silent fallback); 4:2:0 and 4:2:2 for now
+  if (chroma && ClipFnc::is_grey(vi))
+    chroma = false;
+  if (chroma && (vi.GetPlaneWidthSubsampling(PLANAR_U) != 1 || vi.GetPlaneHeightSubsampling(PLANAR_U) > 1))
+    env->ThrowError("%s: chroma=true supports 4:2:0 and 4:2:2 clips for now (use chroma=false, or CudaMAnalyse)", me);
+  if (scaleCSAD < -2 || scaleCSAD > 2)
+    env->ThrowError("%s: scaleCSAD must be -2..2", me);
   if (delta < 1)
     env->ThrowError("%s: delta must be 1 or more", me);
   if (plevel < 0 || plevel > 2)
@@ -136,6 +142,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: wrong super clip (pseudoaudio) parameters", me);
   if (sp.nPel != 1 && sp.nPel != 2)
     env->ThrowError("%s: only pel 1 and 2 for now (pel 4 is not supported)", me);
+  if (chroma && (sp.nModeYUV & UPLANE) == 0)
+    env->ThrowError("%s: chroma=true needs a super clip with chroma (MSuper chroma=true)", me);
   if (sp.nEdgePadX != 0 || sp.nEdgePadY != 0)
     env->ThrowError("%s: super clips with edgepad are not supported for now", me);
   if (blksize != 16 || overlap != 8)
@@ -176,7 +184,7 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     _ad.yRatioUV = 1;
     _ad.xRatioUV = 1;
   }
-  _ad.chromaSADScale = 0;
+  _ad.chromaSADScale = scaleCSAD; // as MAnalyse (the user's value)
   _ad.pixelsize = vi.ComponentSize();
   _ad.bits_per_pixel = vi.BitsPerComponent();
   _ad.nHPadding = sp.nHPad;
@@ -208,7 +216,7 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: pel 2 needs at least 2 levels (a larger clip)", me);
 
   const int cpu = conv_cpuf_flags_to_cpu(env->GetCPUFlags());
-  _ad.nFlags = MOTION_USE_ISSE | (isb ? MOTION_IS_BACKWARD : 0) | cpu;
+  _ad.nFlags = MOTION_USE_ISSE | (isb ? MOTION_IS_BACKWARD : 0) | cpu | (chroma ? MOTION_USE_CHROMA_MOTION : 0);
 
   GnParams gp;
   gp.blk_x = blksize;
@@ -235,6 +243,11 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   gp.bad_sad = badSAD * (blksize * blksize) / 64 * (1 << (vi.BitsPerComponent() - 8));
   gp.bad_range = badrange;
   gp.meander = meander;
+  // chroma as MAnalyse: effective scale = (2 - log2 of the subsampling (x + y)) - scaleCSAD (4:2:0: 0, 4:2:2: 1)
+  gp.chroma = chroma;
+  gp.scale_csad = scaleCSAD;
+  gp.chroma_shift = chroma ? (2 - (vi.GetPlaneWidthSubsampling(PLANAR_U) + vi.GetPlaneHeightSubsampling(PLANAR_U)))
+    - scaleCSAD : 0;
   _gp = gp;
 
   // the GPU search reproduces its configurations bit for bit; anything else is an error (there is no CPU search)
@@ -347,7 +360,7 @@ void MVAnalyseP::gpu_params(MvCudaSuperParams &sp, MvCudaGnParams &gp) const
   sp.pel = _ad.nPel;
   sp.levels = _ad.nLvCount;
   sp.bits_per_pixel = _ad.bits_per_pixel;
-  sp.chroma = 0;
+  sp.chroma = _gp.chroma ? 1 : 0;
   sp.rfilter = _gpu_rfilter;
   sp.sharp = 2;
 
@@ -373,6 +386,7 @@ void MVAnalyseP::gpu_params(MvCudaSuperParams &sp, MvCudaGnParams &gp) const
   gp.bad_sad = _gp.bad_sad;
   gp.bad_range = _gp.bad_range;
   gp.meander = _gp.meander ? 1 : 0;
+  gp.chroma_sad_scale = _gp.chroma_shift;
 }
 
 // The search of one frame on the GPU (source / reference: their level-0 pictures as device frames, or host pictures
@@ -637,7 +651,7 @@ PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
 AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnvironment *env)
 {
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
-  // [debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b
+  // [debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b[scaleCSAD]i
   // (threads: ignored, kept so that old scripts load)
   // defaults as MAnalyse (truemotion=true), except blksize 16 / overlap 8 (the only block geometry for now)
   const int blksize = args[3].AsInt(16);
@@ -655,7 +669,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[9].AsInt(0),                            // pglobal
     args[10].AsBool(true),                       // global
     args[11].AsInt(1),                           // plevel
-    args[12].AsBool(false),                      // chroma (luma only: true is an error)
+    args[12].AsBool(false),                      // chroma (4:2:0, 4:2:2)
     args[13].AsBool(false),                      // debug: timing on stderr
     args[15].AsInt(4),                           // search (3 exhaustive, 4 hexagon)
     args[16].AsInt(2),                           // searchparam: radius at the coarser levels
@@ -665,5 +679,6 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[20].AsInt(24),                          // badrange
     args[21].AsBool(true),                       // meander
     args[22].AsBool(true),                       // batch: pair batch with the other direction's instance
+    args[23].AsInt(0),                           // scaleCSAD (as MAnalyse)
     env);
 }

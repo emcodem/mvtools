@@ -1,6 +1,6 @@
 // CudaMAnalyseP: the hierarchical tile block search on the GPU (mvcuda_gnsearch_token, the Slang kernels of
 // gnsearch1.slang) as an AviSynth filter. Blocks 16x16 with overlap 8, pel 1 or 2, search / search_coarse 3 or 4. It takes the same super clip as MAnalyse and returns the normal vector clip
-// (all levels, the MAnalyse layout), so the vector consumers work unchanged. 8..16 bit luma (SADs in sample units, as MAnalyse). There is no CPU search: a
+// (all levels, the MAnalyse layout), so the vector consumers work unchanged. 8..16 bit luma, or luma + chroma (chroma=true: 4:2:0 / 4:2:2, scaleCSAD as MAnalyse; SADs in sample units, as MAnalyse). There is no CPU search: a
 // configuration or a frame the GPU cannot do is an error. MAnalyseP is an alias of CudaMAnalyseP (the same filter and
 // parameters, the thread count of the old CPU search is ignored). It runs the backward search of frame n and
 // the forward search of frame n + delta (two instances on the same super clip) as one launch (batch=true, the default;
@@ -41,6 +41,11 @@ struct GnParams
   int search, pel_search, search_coarse, search_param;
   int bad_sad, bad_range;
   bool meander;
+  // as MAnalyse chroma=true: the U + V SAD is added to the luma SAD, shifted by chroma_shift (MAnalyse's effective
+  // chroma SAD scale: > 0 right, < 0 left)
+  bool chroma;
+  int chroma_shift;
+  int scale_csad;       // MAnalyse's scaleCSAD (-2 .. 2)
 };
 
 class MVAnalyseP
@@ -50,7 +55,7 @@ public:
   MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew, int pzero,
     int pglobal, bool global, int plevel, bool chroma, bool debug,
     int search, int searchparam, int pelsearch, int search_coarse, int badSAD, int badrange, bool meander, bool batch,
-    IScriptEnvironment *env);
+    int scaleCSAD, IScriptEnvironment *env);
   ~MVAnalyseP();
 
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override;

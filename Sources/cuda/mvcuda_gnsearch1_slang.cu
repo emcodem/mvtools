@@ -1,6 +1,6 @@
 // CudaMAnalyseP on the GPU (mvc::gnsearch1_dev, called by mvcuda_gnsearch_token / mvcuda_gnsearch2_token): the host side of the
 // hierarchical tile search, whose kernels are in Sources/slang/gnsearch1.slang. Blocks 16x16, overlap 8, pel 1 or 2,
-// luma, 8..16-bit samples. The kernels read the levels of the super frames (frame_super: the super clip's pyramid with its
+// luma or luma + chroma (sp->chroma: 4:2:0 / 4:2:2, the _c kernels), 8..16-bit samples. The kernels read the levels of the super frames (frame_super: the super clip's pyramid with its
 // reduction filter and padding) in place, 8-bit supers as bytes (kernels without suffix), deeper ones as 16-bit words
 // (the _16 kernels).
 //
@@ -85,8 +85,13 @@ namespace
     int o_list;
     int pel;
     int o_ph;
+    int cpitch, cns, corg;
+    int cxs, cys;
+    int csh;
+    int cu0, cu1, cu2, cu3;
+    int cv0, cv1, cv2, cv3;
   };
-  static_assert(sizeof(G1Args) == 37 * sizeof(int), "G1Args layout");
+  static_assert(sizeof(G1Args) == 51 * sizeof(int), "G1Args layout");
 
   // the Slang struct G1ClrArgs
   struct G1ClrArgs
@@ -427,7 +432,12 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // pair batch: the second search (fr against fs, into payload2) runs in the same launch (see pair_kernels)
   const bool pair = payload2 != nullptr;
   const int nl = gp->n_levels;
-  if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || sp->chroma != 0 || (sp->pel != 1 && sp->pel != 2) || (sp->pel == 2 && nl < 2)
+  // chroma: 4:2:0 and 4:2:2 (chroma blocks 8 samples wide), the effective chroma SAD scale as MAnalyse's (-2 .. 2)
+  const bool ch = sp->chroma != 0;
+  if (ch && (sp->x_ratio_uv != 2 || (sp->y_ratio_uv != 1 && sp->y_ratio_uv != 2) || gp->chroma_sad_scale < -2
+    || gp->chroma_sad_scale > 2))
+    return -4;
+  if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || (sp->pel != 1 && sp->pel != 2) || (sp->pel == 2 && nl < 2)
     || sp->levels != nl || nl < 1
     || nl > MVCUDA_MAX_LEVELS || gp->blk_x != 16 || gp->blk_y != 16 || gp->overlap_x != 8 || gp->overlap_y != 8
     || gp->n_blk_x < 1 || gp->n_blk_y < 1 || gp->plevel < 0 || gp->plevel > 2
@@ -510,6 +520,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // the kernel of a dispatch: single or pair form, 8-bit or 16-bit samples
 #define G1K(k) (x2 ? (px16 ? MVG_KERNEL(k##_x2_16) : MVG_KERNEL(k##_x2)) : (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k)))
 #define G1K8(k) (x2 ? MVG_KERNEL(k##_x2) : MVG_KERNEL(k))
+  // the level and rescue kernels: luma, or with chroma (the _c kernels)
+#define G1KC(k) (ch ? G1K(k##_c) : G1K(k))
   std::shared_ptr<mvc::DevSuper> s_src, s_ref;
   int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
@@ -594,7 +606,42 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     // level l of both supers, read in place; after level 0 the rescue steps
     const int l = s <= nl ? nl - s : 0;
     const mvc::DevPlane &ps = sa->pl[l * 3], &pr = sb->pl[l * 3];
-    const G1Args a = level_args(l, ps);
+    G1Args a = level_args(l, ps);
+    if (ch)
+    {
+      // chroma: the U / V planes of the level are read from the super frames' buffers (every plane of a super in one
+      // buffer, the same layout in both supers): sample offsets of the planes' sub-sample planes
+      const mvc::DevPlane &pu = sa->pl[l * 3 + 1], &pv = sa->pl[l * 3 + 2];
+      if (!sa->block || !sb->block || sa->block_bytes != sb->block_bytes || pu.d.ew != pv.d.ew || pu.d.eh != pv.d.eh)
+        return cudaErrorInvalidValue;
+      a.cpitch = pu.d.ew;
+      a.cns = pu.d.ew * pu.d.eh;
+      a.corg = pu.d.vpad * pu.d.ew + pu.d.hpad;
+      a.cxs = sp->x_ratio_uv == 2 ? 1 : 0;
+      a.cys = sp->y_ratio_uv == 2 ? 1 : 0;
+      a.csh = gp->chroma_sad_scale;
+      int cu[4], cv[4];
+      for (int j = 0; j < 4; j++)
+      {
+        const int js = j < pu.nsub ? j : 0;
+        const ptrdiff_t ou = (const char *)pu.sub[js] - (const char *)sa->block;
+        const ptrdiff_t ov2 = (const char *)pv.sub[js] - (const char *)sa->block;
+        // the same offsets in the second super
+        if ((const char *)sb->pl[l * 3 + 1].sub[js] - (const char *)sb->block != ou
+          || (const char *)sb->pl[l * 3 + 2].sub[js] - (const char *)sb->block != ov2 || ou % 4 || ov2 % 4)
+          return cudaErrorInvalidValue;
+        cu[j] = (int)(ou / esize);
+        cv[j] = (int)(ov2 / esize);
+      }
+      a.cu0 = cu[0];
+      a.cu1 = cu[1];
+      a.cu2 = cu[2];
+      a.cu3 = cu[3];
+      a.cv0 = cv[0];
+      a.cv1 = cv[1];
+      a.cv2 = cv[2];
+      a.cv3 = cv[3];
+    }
     const int pel = a.pel;
     const bool top = l == nl - 1;
     const int nblk = nbx[l] * nby[l];
@@ -639,26 +686,34 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       .ro("r1", (const uint32_t *)pr.sub[0]);
     if (pel == 2)
       bind_subs(k);
+    // chroma: the whole super buffers (single: source, reference; pair: frame A, frame B)
+    if (ch)
+    {
+      if (x2)
+        k.ro("ca", (const uint32_t *)sa->block).ro("cb", (const uint32_t *)sb->block);
+      else
+        k.ro("cs", (const uint32_t *)sa->block).ro("cr", (const uint32_t *)sb->block);
+    }
     binp1(k);
     if (s == nl + 2)
-      return pel == 2 ? mvg::dispatch(G1K(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, k)
-                      : mvg::dispatch(G1K(k_g1_bres), dim3(BGRID, 1, gz), dim3(64), st, k);
+      return pel == 2 ? mvg::dispatch(G1KC(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, k)
+                      : mvg::dispatch(G1KC(k_g1_bres), dim3(BGRID, 1, gz), dim3(64), st, k);
     if (pel == 2)
-      return mvg::dispatch(G1K(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
+      return mvg::dispatch(G1KC(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     if (top)
-      return mvg::dispatch(G1K(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
+      return mvg::dispatch(G1KC(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
     if (l > 0 && nblk <= pgrp_max() && nblk > pgrp4_min())
-      return mvg::dispatch(G1K(k_g1_pgrp4), dim3(nblk, 1, gz), dim3(128), st, k);
+      return mvg::dispatch(G1KC(k_g1_pgrp4), dim3(nblk, 1, gz), dim3(128), st, k);
     if (l > 0 && nblk <= pgrp_max())
-      return mvg::dispatch(G1K(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
+      return mvg::dispatch(G1KC(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
     if (l > 0 && nblk < cells_min())
-      return mvg::dispatch(G1K(k_g1_plain), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
+      return mvg::dispatch(G1KC(k_g1_plain), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     const dim3 grid((nbx[l] + 7) / 8, (nby[l] + 7) / 8, gz);
     if (box1)
-      return mvg::dispatch(G1K(k_g1_cells), grid, dim3(256), st, k);
+      return mvg::dispatch(G1KC(k_g1_cells), grid, dim3(256), st, k);
     if (box2)
-      return mvg::dispatch(G1K(k_g1_cells_b2), grid, dim3(256), st, k);
-    return mvg::dispatch(G1K(k_g1_cells_g), grid, dim3(256), st, k);
+      return mvg::dispatch(G1KC(k_g1_cells_b2), grid, dim3(256), st, k);
+    return mvg::dispatch(G1KC(k_g1_cells_g), grid, dim3(256), st, k);
   };
   // all steps of one search
   auto issue_seq = [&](cudaStream_t st, bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1,
@@ -984,6 +1039,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   }
 #undef G1K
 #undef G1K8
+#undef G1KC
   // leased_call has waited for the stream in every case
 #ifdef MVG_VULKAN
   mvc::dev_free(d_ws, ws_bytes);
