@@ -1,7 +1,8 @@
-// CudaConvolution resampler kernels in Slang: the horizontal pass into the float intermediate and the vertical pass into
-// the output rows, the same arithmetic as h_pass / v_pass of src/cuda/engine_cuda.cu (bit-identical with the CPU
-// engine): the only FMAs are the explicit fma_rn per tap, in ascending tap order, the launcher's translation unit is
-// compiled without FMA contraction. 8-bit (uint8_t) or 16-bit (uint16_t) samples.
+// CudaConvolution resampler kernels in Slang (launched by Sources/cuda/mvcuda_conv_slang.cu): the horizontal pass into
+// the float intermediate and the vertical pass into the output rows, bit-identical with the plugin's CPU engine
+// (cudaconvolution/src/core/engine_ref.cpp): the only FMAs are the explicit fma_rn per tap, in ascending tap order; the
+// launcher's translation unit is compiled without FMA contraction (SPIR-V: -fp-mode precise). 8-bit (uint8_t) or
+// 16-bit (uint16_t) samples.
 //
 // The kernels (taps, edge kernels) of a preset are tables in two buffers: ints ti[krec ..] = first, n, nl, nr,
 // edge first[2][8], edge n[2][8]; floats tw[kw ..] = taps[128], then edge taps[2][8][32]. Sample buffers start at an

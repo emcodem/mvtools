@@ -12,10 +12,6 @@
 #include "core/md5.h"
 #include "core/preset.h"
 #include "core/presets.h"
-#ifdef CUDACONVOLUTION_HAVE_CUDA
-#include "cuda/device.h"
-#include "cuda/engine_cuda.h"
-#endif
 
 using namespace cudaconvolution;
 
@@ -66,11 +62,6 @@ TEST_CASE("probe: luma bit-exact to the reference, full output = python model", 
   std::vector<float> scratch;
   long long luma_mismatch = 0;
   int md5_mismatch = 0, gpu_md5_mismatch = 0;
-#ifdef CUDACONVOLUTION_HAVE_CUDA
-  std::unique_ptr<CudaEngine> gpu;
-  if (cuda_status(0).ok) gpu = std::make_unique<CudaEngine>(0, p);
-  else WARN("GPU part skipped: " << cuda_status(0).error);
-#endif
   for (int k = 0; k < frames; ++k) {
     const auto a = read_frame(dir + "/pin.yuv", SRC_SAMPLES, 2 * k);
     const auto b = read_frame(dir + "/pin.yuv", SRC_SAMPLES, 2 * k + 1);
@@ -85,19 +76,6 @@ TEST_CASE("probe: luma bit-exact to the reference, full output = python model", 
       ++md5_mismatch;
       UNSCOPED_INFO("frame " << k << ": md5 " << h << " != model " << model[k]);
     }
-#ifdef CUDACONVOLUTION_HAVE_CUDA
-    if (gpu) {
-      gpu->process_frame(planes<ConstFrame>(a.data(), SW, SH), planes<ConstFrame>(b.data(), SW, SH),
-                         planes<Frame>(out.data(), DW, DH));
-      Md5 g;
-      g.update(out.data(), out.size() * 2);
-      const std::string gh = g.hex();
-      if (gh != model[k]) {
-        ++gpu_md5_mismatch;
-        UNSCOPED_INFO("frame " << k << ": GPU md5 " << gh << " != model " << model[k]);
-      }
-    }
-#endif
   }
   INFO(frames << " output frames, " << luma_mismatch << " luma mismatches vs the reference");
   CHECK(luma_mismatch == 0);

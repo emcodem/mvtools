@@ -7,7 +7,7 @@
 # are not compiled on their own.
 
 set(MVCUDA_SOURCES
-  mvcuda.cu mvcuda_core.cu mvcuda_frames.cu mvcuda_resample.cu mvcuda_temporal.cu mvcuda_merge.cu mvcuda_kobs.cu
+  mvcuda.cu mvcuda_core.cu mvcuda_frames.cu mvcuda_resample.cu mvcuda_conv.cu mvcuda_temporal.cu mvcuda_merge.cu mvcuda_kobs.cu
   mvcuda_nnedi3.cu mvcuda_comp.cu mvcuda_nvofa.cu mvcuda_nvenc.cu
   mvcuda_analyse_16.cu mvcuda_analyse_8.cu
   mvcuda_super_8.cu mvcuda_super_16.cu mvcuda_recalc_8.cu mvcuda_recalc_16.cu
@@ -114,6 +114,8 @@ set_source_files_properties(mvcuda_splat_exact.cu PROPERTIES COMPILE_OPTIONS "-f
 set_source_files_properties(mvcuda_splatx_slang.cu mvcuda_splatpc_slang.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
 # NNEDI3 kernels written in Slang: float steps in source order (explicit fma_rn where the CPU uses an FMA)
 set_source_files_properties(mvcuda_nnedi3_slang.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
+# CudaConvolution kernels: one explicit fma_rn per tap, nothing contracted (bit-identical with its CPU engine)
+set_source_files_properties(mvcuda_conv_slang.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
 
 # Release: the device code runs on compute capability 6.0 and newer (cp.async / acquire-release paths for 8.0+ / 7.0+,
 # fallbacks below, mvcuda_internal.h MVC_ARCH_BELOW). Built with CUDA 12 only (12.8+ for 12.0, 12.9 recommended; the

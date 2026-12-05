@@ -761,6 +761,57 @@ MVCUDA_API int mvcuda_splat_ctx_has_fields(void *ctx, int c); // 1 when the fiel
 MVCUDA_API int mvcuda_splat_ctx_candidates(void *ctx, int c, const float *fwd, int fwd_pitch_bytes, const float *bwd,
   int bwd_pitch_bytes, int n, int bwd_toward, int refine, const float *bias);
 
+// ---- CudaConvolution resampler (integer downscale per axis, progressive or interlaced output), see mvcuda_conv.cu ------
+// Output sample (y, x) of a plane is centred on source (y * factor_v, x * factor_h): a horizontal pass with the plane's H
+// kernel (luma_h for plane 0, chroma_h for planes 1 and 2) into a float intermediate, the optional intermediate clip, a
+// vertical pass with v, the output rule (offset + trunc / floor of the sum + 0.5) and the output limits. Every tap is one
+// float FMA in ascending tap order, nothing else is contracted: bit-identical with the plugin's CPU engine.
+// Callers zero-initialise both structs ({}) and fill what they use.
+#define MVCUDA_CONV_MAX_FACTOR 8
+#define MVCUDA_CONV_MAX_TAPS 128
+#define MVCUDA_CONV_MAX_EDGE_COLS 8
+#define MVCUDA_CONV_MAX_EDGE_TAPS 32
+
+typedef struct
+{
+  int first;                                    // taps[i] applies to source offset first + i
+  int ntaps;                                    // 1..MVCUDA_CONV_MAX_TAPS
+  float taps[MVCUDA_CONV_MAX_TAPS];
+  // H kernels only: edge kernel i of side s (0 left: output column i, 1 right: output column width - 1 - i) has
+  // edge_ntaps[s][i] taps on the source columns from edge_first[s][i] (left: absolute; right: relative to the width)
+  int nedge[2];                                 // 0..MVCUDA_CONV_MAX_EDGE_COLS per side
+  int edge_first[2][MVCUDA_CONV_MAX_EDGE_COLS];
+  int edge_ntaps[2][MVCUDA_CONV_MAX_EDGE_COLS]; // 1..MVCUDA_CONV_MAX_EDGE_TAPS
+  float edge_taps[2][MVCUDA_CONV_MAX_EDGE_COLS][MVCUDA_CONV_MAX_EDGE_TAPS];
+} MvCudaConvKernel;
+
+typedef struct
+{
+  int factor_h, factor_v;      // 1..MVCUDA_CONV_MAX_FACTOR
+  int interlaced;              // 0: progressive (one source frame per output frame); 1: two source frames per output frame
+  int tff;                     // interlaced: 1 the first source frame makes the top field, 0 the bottom field
+  int trunc_rule;              // 1: output = offset + trunc(o + 0.5), 0: offset + floor(o + 0.5)
+  int mirror;                  // border: 0 edge sample repeated, 1 mirrored without repeating the edge sample
+  int offset;                  // levels in codes of the arithmetic bit depth (8-bit frames: 10 bit)
+  int has_intermediate_clip, intermediate_lo, intermediate_hi;
+  int output_lo, output_hi;
+  int eight_bit;               // 1: 8-bit frames: samples x 4 into the 10-bit arithmetic, outputs rounded to 8 bit and
+  int lo8, hi8;                //    limited to lo8..hi8 (8-bit codes); 0: 16-bit containers (9..16 bit)
+  MvCudaConvKernel luma_h, chroma_h, v;
+} MvCudaConvParams;
+
+// Checks the description and uploads the kernels; 0 on failure (bad description, no device).
+MVCUDA_API unsigned long long mvcuda_conv_create(const MvCudaConvParams *p);
+// Frees it (filter teardown: waits for the queued work first).
+MVCUDA_API void mvcuda_conv_free(unsigned long long conv);
+// One output frame from the source token(s): src[0] (progressive), or src[0] / src[1] for the first / second field
+// (interlaced). Sources: 3 planes, 1 byte per sample with eight_bit, else 2; out_fmt: the sources' format with
+// width / factor_h, height / factor_v. out receives the new token (producer / frame for regeneration). Returns 0,
+// -1 no device, -2 GPU error, -4 bad arguments, MVCUDA_TOKEN_GONE when a source was evicted.
+MVCUDA_API int mvcuda_conv_run(unsigned long long conv, const unsigned long long src[2], const MvCudaFrameFormat *out_fmt,
+  unsigned long long producer, int frame, MvCudaTokenHeader *out);
+
+
 #ifdef __cplusplus
 }
 #endif

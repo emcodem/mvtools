@@ -2,9 +2,12 @@
 
 AviSynth+ plugin: progressive -> interlaced (R p -> R/2 i) for any size, with optional integer downscale 1..8 per
 axis. The built-in preset `balanced` holds filters per factor: factor 2 is the measured reference filter (UHD -> 1080i:
-luma bit-exact), factor 1 the interlace filter, 3..8 designed with the same look. One self-contained x64 DLL (static
-CUDA runtime, static MSVC runtime, presets embedded). User documentation: `docs/usage.md`; validation on
-real material: `docs/validation.md`.
+luma bit-exact), factor 1 the interlace filter, 3..8 designed with the same look. One x64 DLL with the CPU engines
+(static MSVC runtime, presets embedded); the GPU engine is the conv module of the shared GPU library of the mvtools
+plugins (`mvtools_cuda.dll` on CUDA, `mvtools_gpu.dll` on Vulkan, next to the DLL), opened at run time with the same
+backend choice as the other GPU plugins (`MVTOOLS_GPU_BACKEND`, else CUDA when it has a device, else Vulkan), so GPU
+token frames pass between all of them. `CudaConvolution_vk.dll` is the same plugin under its former name. User
+documentation: `docs/usage.md`; validation on real material: `docs/validation.md`.
 
 Status: CPU and GPU engines done and bit-identical; factor 2 luma bit-exact to the reference on the probes, chroma
 +-1 on 0.002 % of samples.
@@ -12,17 +15,14 @@ Status: CPU and GPU engines done and bit-identical; factor 2 luma bit-exact to t
 ## Build
 
 Part of the mvtools build: the root `CMakeLists.txt` / `build_windows.ps1` build `CudaConvolution.dll` with the
-other plugins (option `MVTOOLS_CUDACONVOLUTION`, MSVC only; with the CUDA engine when the root builds `mvtools_cuda`,
-tests off: `-DCUDACONVOLUTION_TESTS=ON`). The standalone build of this folder below is the one with the tests and the
-release package. GPU architectures: `CUDACONVOLUTION_CUDA_ARCH` (default sm_60 .. sm_120 + PTX; `tools/build.ps1
--CudaArch 61-virtual` builds only the Pascal PTX, which the driver JIT-compiles for the local GPU: runs the tests on the
-Pascal code).
+other plugins (option `MVTOOLS_CUDACONVOLUTION`, MSVC only, tests off: `-DCUDACONVOLUTION_TESTS=ON`); the GPU engine
+is built into `mvtools_cuda` / `mvtools_gpu` (`Sources/cuda/mvcuda_conv.cu`, kernels `Sources/slang/conv.slang`). The
+standalone build of this folder below is the one with the tests and the release package; it builds the plugin only (the
+GPU library comes from the mvtools build).
 
-Requirements: Visual Studio 2022 (C++ workload, its bundled CMake and Ninja work), CUDA Toolkit 12.8 / 12.9
-(release builds use 12.9 so the DLL runs on R525+ drivers, e.g. the A4000 machines with 537.70; optional: without it
-the CPU-only DLL is built). The CUDA engine also needs slangc (its kernels are written in Slang, `src/slang`, and
-compiled at build time; nothing of Slang is needed at run time): `SLANG_DIR`, the PATH, or CMake downloads the pinned
-release (`../cmake/MvtoolsSlang.cmake`). Toolkit as a conda env:
+Requirements: Visual Studio 2022 (C++ workload, its bundled CMake and Ninja work). Older notes below about a CUDA
+Toolkit for this folder refer to the former built-in CUDA engine; the plugin itself needs no CUDA. Toolkit as a conda
+env (for the GPU library of the mvtools build):
 `mamba create -p <env folder> -c nvidia -c conda-forge cuda-nvcc=12.9.* cuda-cudart-dev=12.9.* cuda-cudart-static=12.9.* cuda-version=12.9`
 
 ```
@@ -64,7 +64,6 @@ int "device", bool "cpu", int "threads", bool "convert", bool "token_out")`,
 | path | content |
 |---|---|
 | `src/core` | presets, formats, CPU engine (scalar reference + AVX2), self-test vectors (no CUDA) |
-| `src/cuda` | CUDA engine, runtime dependency checks |
 | `src/avs` | AviSynth+ wrapper |
 | `presets/*.json` | built-in presets, embedded into the DLL at build time |
 | `selftest/vectors.json` | expected MD5 of the self-test vectors, embedded |

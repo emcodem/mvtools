@@ -48,7 +48,7 @@ set(_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/spv")
 file(MAKE_DIRECTORY "${_host_dir}" "${_stub_dir}" "${_spv_dir}")
 
 # ---- kernels: SPIR-V per entry point ------------------------------------------------------------------------------------
-set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_band;search_aux;search_recalc;search_wave;comp;flow;gnsearch1" CACHE STRING
+set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_band;search_aux;search_recalc;search_wave;comp;flow;gnsearch1;conv" CACHE STRING
   "Slang kernel files (Sources/slang/<name>.slang) compiled into mvtools_gpu")
 set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample" CACHE STRING
   "kernel files compiled with -fp-mode precise (exact variants)")
@@ -72,7 +72,7 @@ set(_host_headers mvcuda_splat.cuh mvcuda_splat_me.cuh mvcuda_splat_mo.cuh mvcud
 # + the frame pipeline and the search (QTGMC chain); NVIDIA hardware-engine units (nvofa, nvenc) stay CUDA-only
 file(GLOB _launchers RELATIVE "${_cuda_dir}" CONFIGURE_DEPENDS "${_cuda_dir}/mvcuda_*_slang.cu")
 set(_host_units mvcuda.cu mvcuda_core.cu mvcuda_frames.cu mvcuda_splat.cu mvcuda_splat_fast.cu mvcuda_splat_exact.cu
-  mvcuda_resample.cu mvcuda_temporal.cu mvcuda_merge.cu mvcuda_kobs.cu mvcuda_nnedi3.cu mvcuda_comp.cu
+  mvcuda_resample.cu mvcuda_conv.cu mvcuda_temporal.cu mvcuda_merge.cu mvcuda_kobs.cu mvcuda_nnedi3.cu mvcuda_comp.cu
   mvcuda_analyse_16.cu mvcuda_analyse_8.cu mvcuda_super_8.cu mvcuda_super_16.cu
   mvcuda_recalc_8.cu mvcuda_recalc_16.cu mvcuda_flow_8.cu mvcuda_flow_16.cu ${_launchers})
 set(_host_srcs)
@@ -104,7 +104,8 @@ add_library(mvtools_gpu SHARED mvgpu_api.cpp ${_host_srcs})
 set(_tables)
 foreach(_name IN LISTS MVTOOLS_VULKAN_SLANG)
   set(_p)
-  if(_name IN_LIST MVTOOLS_VULKAN_PRECISE)
+  # conv (CudaConvolution) is always exact: its output is bit-identical with the plugin's CPU engine
+  if(_name IN_LIST MVTOOLS_VULKAN_PRECISE OR _name STREQUAL "conv")
     set(_p PRECISE)
   endif()
   # gnsearch1 (several hundred large entry points): the whole file as one SPIR-V module takes hours, the entry point

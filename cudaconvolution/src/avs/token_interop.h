@@ -1,68 +1,55 @@
 #pragma once
-// Optional interop with the companion GPU plugins' device-frame registry ("token frames").
+// The shared GPU library (mvtools_cuda.dll on CUDA, mvtools_gpu.dll on Vulkan, Sources/cuda/mvcuda.h): CudaConvolution's
+// GPU engine and the device-frame registry ("token frames") of the companion GPU plugins.
 //
 // A token frame is an ordinary AviSynth frame whose luma row 0 holds a small header (magic, token, producer, frame
-// number, format); the picture lives in device memory, owned by the registry in mvtools_cuda.dll. Nothing links
-// against that DLL: CudaConvolution uses the instance the GPU plugins already loaded into the process (the registry the
-// tokens belong to), or loads it from its own folder when none is loaded yet. Without it CudaConvolution behaves as before,
-// except that a token frame it cannot read is an error, never picture data. The structs mirror the library's public
-// header (layout 1); the library is accepted only with a token API this file knows (see Registry).
+// number, format); the picture lives in device memory, owned by the registry in the GPU library. Nothing links against
+// that library: it is opened from CudaConvolution's folder by the rule every GPU plugin of this package follows
+// (MVTOOLS_GPU_BACKEND, else mvtools_cuda when it has a device, else mvtools_gpu), so all plugins of a process share
+// one device and one registry. Without it CudaConvolution runs on the CPU only (cpu=true), and a token frame it cannot
+// read is an error, never picture data. The library is accepted only with a token API this file knows (see Registry).
 #include <atomic>
 #include <cstddef>
 #include <mutex>
 #include <string>
 
 #include "avisynth/avisynth.h"
+#include "mvcuda.h"
 
 namespace cudaconvolution::token {
 
-constexpr unsigned long long kMagic = 0x4B5441445543564DULL;  // "MVCUDATK" as a little-endian 64-bit integer
-constexpr int kLayout = 1;
-constexpr int kTokenGone = -6;  // the token is not (any longer) in the registry
+constexpr unsigned long long kMagic = MVCUDA_TOKEN_MAGIC;
+constexpr int kLayout = MVCUDA_TOKEN_LAYOUT;
+constexpr int kTokenGone = MVCUDA_TOKEN_GONE;  // the token is not (any longer) in the registry
 // Library API versions whose token functions have the signatures below (unchanged from 13, when they were added, to
 // 30). A library that exports mvcuda_token_abi() is accepted when that returns kTokenAbi, whatever its API version.
 constexpr int kMinApiVersion = 13, kMaxApiVersion = 30;
-constexpr int kTokenAbi = 1;
+constexpr int kTokenAbi = MVCUDA_TOKEN_ABI;
 
-struct FrameFormat {
-  int width, height;           // luma size in samples
-  int planes;                  // 1 (Y only) or 3 (Y, U, V)
-  int bytes_per_sample;        // 1 or 2
-  int bits_per_sample;         // 8..16
-  int x_ratio_uv, y_ratio_uv;  // chroma subsampling (1 or 2)
-};
-
-struct Header {
-  unsigned long long magic;
-  int layout;
-  int device;
-  unsigned long long token;
-  unsigned long long producer;  // regeneration source (0: none)
-  int frame;
-  int reserved;
-  FrameFormat format;
-};
+using FrameFormat = MvCudaFrameFormat;
+using Header = MvCudaTokenHeader;
 static_assert(sizeof(FrameFormat) == 28, "token interop: FrameFormat layout");
 static_assert(sizeof(Header) == 72, "token interop: Header layout");
 
 // producer: fn(user, frame, env, out) makes the frame again and returns 0
-using RegenFn = int (*)(void* user, int frame, void* env, Header* out);
-// zero-copy work on device frames (mvcuda_frame_run, token ABI 1): runs on the library's submitter thread with a
-// stream ordered after the inputs; in_planes / in_pitch: [i * 3 + plane]; in_fmt: the frames' real formats
-using RunFn = int (*)(void* user, void* stream, int n_in, const void* const* in_planes, const int* in_pitch,
-                      const FrameFormat* in_fmt, void* const* out_planes, const int* out_pitch);
-constexpr int kRunMaxInputs = 8;
+using RegenFn = MvCudaRegenFn;
 
 // The registry library, looked up on first use (thread-safe). available() is false without a usable DLL; why() says why.
 class Registry {
  public:
-  // While no library is found, every call looks again (a GPU plugin may load it later, e.g. after CudaConvolution_Version()).
+  // Opened once, on first use.
   static Registry& get();
   bool available() const { return ok_.load(std::memory_order_acquire); }
   std::string why() const;  // only meaningful while !available()
   int api_version() const { return api_; }
 
-  // Two different mvtools_cuda.dll files in one process are two registries whose token and producer numbers collide:
+  // file name of the library (mvtools_cuda.dll / mvtools_gpu.dll) and its backend ("CUDA" / "Vulkan")
+  const char* lib_name() const { return lib_name_; }
+  const char* backend() const { return vulkan_ ? "Vulkan" : "CUDA"; }
+  // name of the GPU the library runs on
+  std::string device_name() const;
+
+  // Two different copies of the library in one process are two registries whose token and producer numbers collide:
   // reading a token in the wrong one returns an unrelated frame. Throws (env->ThrowError) when more than one is loaded.
   void require_single_instance(IScriptEnvironment* env) const;
 
@@ -75,17 +62,21 @@ class Registry {
   int regenerate(unsigned long long producer, int frame, void* env, Header* out) const;
   int pin(unsigned long long token) const;
   void unpin(unsigned long long token) const;
-  // zero-copy (only libraries with token ABI 1 and mvcuda_frame_run): out_fmt nullptr = no output frame
-  bool can_run() const { return run_ != nullptr; }
-  int run(const unsigned long long* in_tokens, int n_in, const FrameFormat* out_fmt, unsigned long long producer,
-          int frame, RunFn fn, void* user, Header* out) const;
+  // the GPU engine (mvcuda_conv_*): false when the library has none (an older library)
+  bool has_conv() const { return conv_create_ != nullptr; }
+  std::string why_no_conv() const;  // only meaningful while !has_conv()
+  unsigned long long conv_create(const MvCudaConvParams& p) const { return conv_create_(&p); }
+  void conv_free(unsigned long long conv) const { conv_free_(conv); }
+  int conv_run(unsigned long long conv, const unsigned long long src[2], const FrameFormat& out_fmt,
+               unsigned long long producer, int frame, Header& out) const {
+    return conv_run_(conv, src, &out_fmt, producer, frame, &out);
+  }
 
  private:
   Registry() = default;
   void init();
   mutable std::mutex m_;  // guards init() and why_
   std::atomic<bool> ok_{false};
-  bool not_found_ = true;  // no library found (yet): look again on the next get()
   std::string why_ = "the GPU library was not loaded";
   int api_ = 0;
   int (*download_)(unsigned long long, void* const[3], const int[3]) = nullptr;
@@ -96,8 +87,12 @@ class Registry {
   int (*pin_)(unsigned long long) = nullptr;
   void (*unpin_)(unsigned long long) = nullptr;
   int (*download_checked_)(unsigned long long, const FrameFormat*, void* const[3], const int[3]) = nullptr;
-  int (*run_)(const unsigned long long*, int, const FrameFormat*, unsigned long long, int, RunFn, void*,
-              Header*) = nullptr;
+  int (*device_info_)(int, char*, int, int*, int*, unsigned long long*) = nullptr;
+  decltype(&mvcuda_conv_create) conv_create_ = nullptr;
+  decltype(&mvcuda_conv_free) conv_free_ = nullptr;
+  decltype(&mvcuda_conv_run) conv_run_ = nullptr;
+  const char* lib_name_ = "mvtools_cuda.dll";
+  bool vulkan_ = false;
 };
 
 // the device-frame format of a clip's frames; false when the registry cannot hold it (RGB, alpha, 4:1:1, ...)

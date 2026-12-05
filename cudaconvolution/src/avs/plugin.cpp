@@ -19,10 +19,6 @@
 #include "core/selftest.h"
 #include "core/preset.h"
 #include "core/presets.h"
-#ifdef CUDACONVOLUTION_HAVE_CUDA
-#include "cuda/device.h"
-#include "cuda/engine_cuda.h"
-#endif
 
 const AVS_Linkage* AVS_linkage = nullptr;
 
@@ -142,6 +138,105 @@ cudaconvolution::ConstPlane widen(const PVideoFrame& f, int pl, std::vector<uint
   return {buf.data(), w, w, h};
 }
 
+namespace tk = cudaconvolution::token;
+
+// one kernel of a preset as the GPU library takes it
+void fill_kernel(const cudaconvolution::Kernel& k, MvCudaConvKernel& o) {
+  static_assert(cudaconvolution::kMaxTaps == MVCUDA_CONV_MAX_TAPS && cudaconvolution::kMaxEdgeCols == MVCUDA_CONV_MAX_EDGE_COLS &&
+                    cudaconvolution::kMaxEdgeTaps == MVCUDA_CONV_MAX_EDGE_TAPS && cudaconvolution::kMaxFactor == MVCUDA_CONV_MAX_FACTOR,
+                "CudaConvolution: preset limits and the GPU library's");
+  o.first = k.first;
+  o.ntaps = static_cast<int>(k.taps.size());
+  std::copy(k.taps.begin(), k.taps.end(), o.taps);
+  for (int side = 0; side < 2; ++side) {
+    const auto& list = side == 0 ? k.left : k.right;
+    o.nedge[side] = static_cast<int>(list.size());
+    for (size_t i = 0; i < list.size(); ++i) {
+      o.edge_first[side][i] = list[i].src_first;
+      o.edge_ntaps[side][i] = static_cast<int>(list[i].taps.size());
+      std::copy(list[i].taps.begin(), list[i].taps.end(), o.edge_taps[side][i]);
+    }
+  }
+}
+
+// a (format-adapted) preset as the GPU library's description; eight: 8-bit frames with output limits lo8..hi8
+MvCudaConvParams conv_params(const Preset& p, bool eight, int lo8, int hi8) {
+  MvCudaConvParams c{};
+  c.factor_h = p.factor_h;
+  c.factor_v = p.factor_v;
+  c.interlaced = p.interlaced;
+  c.tff = p.tff;
+  c.trunc_rule = p.arith == cudaconvolution::Arith::F32FmaTrunc;
+  c.mirror = p.border == cudaconvolution::Border::Mirror;
+  c.offset = p.offset;
+  c.has_intermediate_clip = p.has_intermediate_clip;
+  c.intermediate_lo = p.intermediate_lo;
+  c.intermediate_hi = p.intermediate_hi;
+  c.output_lo = p.output_lo;
+  c.output_hi = p.output_hi;
+  c.eight_bit = eight;
+  c.lo8 = eight ? lo8 : 0;
+  c.hi8 = eight ? hi8 : 255;
+  fill_kernel(p.luma_h, c.luma_h);
+  fill_kernel(p.chroma_h, c.chroma_h);
+  fill_kernel(p.v, c.v);
+  return c;
+}
+
+// device-frame format of three planes (sizes of plane 0 and 1), samples of bytes / bits; RGB goes as 4:4:4 (G, B, R)
+tk::FrameFormat engine_format(int w0, int h0, int w1, int h1, int bytes, int bits) {
+  tk::FrameFormat f{};
+  f.width = w0;
+  f.height = h0;
+  f.planes = 3;
+  f.bytes_per_sample = bytes;
+  f.bits_per_sample = bits;
+  f.x_ratio_uv = w1 > 0 ? w0 / w1 : 1;
+  f.y_ratio_uv = h1 > 0 ? h0 / h1 : 1;
+  return f;
+}
+
+// Runs one frame through the GPU library from host planes (the self-test): upload, run, download. Throws on failure.
+template <class T>
+void library_frame(const cudaconvolution::BasicFrame<const T>& a, const cudaconvolution::BasicFrame<const T>& b,
+                   const cudaconvolution::BasicFrame<T>& o, const Preset& p) {
+  const tk::Registry& reg = tk::Registry::get();
+  const int bytes = static_cast<int>(sizeof(T)), bits = sizeof(T) == 1 ? 8 : 16;
+  const tk::FrameFormat in = engine_format(a.plane[0].width, a.plane[0].height, a.plane[1].width, a.plane[1].height, bytes, bits);
+  const tk::FrameFormat out = engine_format(o.plane[0].width, o.plane[0].height, o.plane[1].width, o.plane[1].height, bytes, bits);
+  const unsigned long long conv = reg.conv_create(conv_params(p, sizeof(T) == 1, 0, 255));
+  if (!conv) throw std::runtime_error("the GPU library refused the preset");
+  struct Free {
+    unsigned long long c;
+    ~Free() { tk::Registry::get().conv_free(c); }
+  } free_conv{conv};
+  unsigned long long tok[2] = {};
+  const cudaconvolution::BasicFrame<const T>* srcs[2] = {&a, &b};
+  for (int f = 0; f < (p.interlaced ? 2 : 1); ++f) {
+    const void* planes[3];
+    int pitch[3];
+    for (int i = 0; i < 3; ++i) {
+      planes[i] = srcs[f]->plane[i].data;
+      pitch[i] = static_cast<int>(srcs[f]->plane[i].stride * bytes);
+    }
+    tk::Header h{};
+    if (const int rc = reg.upload(in, planes, pitch, 0, 0, h); rc != 0)
+      throw std::runtime_error("upload failed (code " + std::to_string(rc) + ")");
+    tok[f] = h.token;
+  }
+  tk::Header h{};
+  if (const int rc = reg.conv_run(conv, tok, out, 0, 0, h); rc != 0)
+    throw std::runtime_error("the GPU call failed (code " + std::to_string(rc) + ")");
+  void* planes[3];
+  int pitch[3];
+  for (int i = 0; i < 3; ++i) {
+    planes[i] = o.plane[i].data;
+    pitch[i] = static_cast<int>(o.plane[i].stride * bytes);
+  }
+  if (const int rc = reg.download(h.token, out, planes, pitch); rc != 0)
+    throw std::runtime_error("download failed (code " + std::to_string(rc) + ")");
+}
+
 class CudaConvolution : public GenericVideoFilter {
  public:
   // device < 0: CPU engine; output size = input size / (p.factor_h, p.factor_v);
@@ -186,27 +281,23 @@ class CudaConvolution : public GenericVideoFilter {
       vi.MulDivFPS(1, 2);
       vi.Set(p_.tff ? VideoInfo::IT_TFF : VideoInfo::IT_BFF);
     }
-#ifdef CUDACONVOLUTION_HAVE_CUDA
     if (device >= 0) {
-      try {
-        // 8 bit: the GPU reads and writes the 8-bit planes itself (same result as the CPU route in compute())
-        std::optional<cudaconvolution::EightBit> eight;
-        if (eight_bit()) eight = cudaconvolution::EightBit{lo8_, hi8_};
-        gpu_ = std::make_unique<cudaconvolution::CudaEngine>(device, p_, eight);
-      } catch (const std::exception& e) {
-        env->ThrowError("CudaConvolution: %s", e.what());
-      }
+      // the GPU library (checked by the caller): 8-bit frames are read and written as they are (same result as the CPU
+      // route in compute()); RGB goes as 4:4:4 planes in engine order (G, B, R)
+      const tk::Registry& reg = tk::Registry::get();
+      const VideoInfo& cvi = child->GetVideoInfo();
+      const int sub = format_.layout == cudaconvolution::Layout::YUV422 ? 2 : 1;
+      in_format_ = engine_format(cvi.width, cvi.height, cvi.width / sub, cvi.height, cvi.ComponentSize(), cvi.BitsPerComponent());
+      gpu_format_ = engine_format(vi.width, vi.height, vi.width / sub, vi.height, vi.ComponentSize(), vi.BitsPerComponent());
+      conv_ = reg.conv_create(conv_params(p_, eight_bit(), lo8_, hi8_));
+      if (!conv_) env->ThrowError("CudaConvolution: the GPU library (%s) refused the preset.", reg.lib_name());
     }
-#else
-    (void)device;
-#endif
     if (token_out_) {
-      namespace tk = cudaconvolution::token;
       const tk::Registry& reg = tk::Registry::get();
       if (device < 0) env->ThrowError("CudaConvolution: token_out=true needs the GPU engine (not cpu=true).");
       if (!reg.available())
-        env->ThrowError("CudaConvolution: token_out=true needs the GPU plugins' mvtools_cuda.dll (load CudaConvolution.dll from their "
-                        "folder): %s.",
+        env->ThrowError("CudaConvolution: token_out=true needs the GPU library (load CudaConvolution.dll from the folder of the GPU "
+                        "plugins): %s.",
                         reg.why().c_str());
       if (!tk::make_format(vi, out_format_))
         env->ThrowError("CudaConvolution: token_out=true: the output format %s cannot be a GPU token frame (planar Y/YUV, 8..16 "
@@ -217,7 +308,8 @@ class CudaConvolution : public GenericVideoFilter {
   }
 
   ~CudaConvolution() override {
-    if (producer_) cudaconvolution::token::Registry::get().producer_unregister(producer_);
+    if (producer_) tk::Registry::get().producer_unregister(producer_);
+    if (conv_) tk::Registry::get().conv_free(conv_);
   }
 
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment* env) override {
@@ -228,10 +320,9 @@ class CudaConvolution : public GenericVideoFilter {
       cudaconvolution::token::write_token(dst, h);
       return dst;
     }
-    PVideoFrame a, b, dst;
+    PVideoFrame a, b;
     fetch(n, env, a, b);
-    if (zero_copy(n, a, b, env, nullptr, dst)) return dst;
-    return compute(n, a, b, env);
+    return conv_ ? gpu_frame(n, a, b, env, nullptr) : compute(n, a, b, env);
   }
 
   int __stdcall SetCacheHints(int hints, int) override { return hints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0; }
@@ -248,18 +339,12 @@ class CudaConvolution : public GenericVideoFilter {
     }
   }
 
-  // token_out: frame n as a device frame of this producer (h: its header). Zero-copy when the inputs are device frames
-  // the engine can read in place; else computed on the host path and uploaded. The returned frame carries the frame
-  // properties (and, on the host path, the pixels); the caller writes the header into it.
+  // token_out: frame n as a device frame of this producer (h: its header). The returned frame carries the frame
+  // properties; the caller writes the header into it.
   PVideoFrame make_token(int n, IScriptEnvironment* env, cudaconvolution::token::Header& h) {
-    cudaconvolution::token::Registry::get().require_single_instance(env);
-    PVideoFrame a, b, dst;
+    PVideoFrame a, b;
     fetch(n, env, a, b);
-    if (zero_copy(n, a, b, env, &h, dst)) return dst;
-    dst = compute(n, a, b, env);
-    if (upload(dst, n, h) != 0)
-      env->ThrowError("CudaConvolution: frame %d: the result could not be uploaded to the GPU registry (token_out=true).", n);
-    return dst;
+    return gpu_frame(n, a, b, env, &h);
   }
 
   // the input frames of output frame n (as the child returns them: maybe token frames)
@@ -276,99 +361,75 @@ class CudaConvolution : public GenericVideoFilter {
     env->propDeleteKey(props, "_DurationDen");
   }
 
-#if defined(CUDACONVOLUTION_HAVE_CUDA) && !defined(CUDACONVOLUTION_ENGINE_VULKAN)  // (the Vulkan engine: no zero-copy
-  // with the CUDA library's device frames, which live in another device context)
-  struct RunCtx {
-    cudaconvolution::CudaEngine* engine;
-    cudaconvolution::CudaEngine::DeviceJob* job;
-    cudaconvolution::token::FrameFormat in_fmt, out_fmt;
-    bool token_out;
-  };
-
-  // runs on the registry's submitter thread (mvcuda_frame_run): check the real formats, then only queue GPU work
-  static int run_on_device(void* user, void* stream, int n_in, const void* const* in_planes, const int* in_pitch,
-                           const cudaconvolution::token::FrameFormat* in_fmt, void* const* out_planes, const int* out_pitch) {
-    const RunCtx& c = *static_cast<const RunCtx*>(user);
-    auto plane_bytes = [](const cudaconvolution::token::FrameFormat& f, int p) {
-      return (p == 0 ? f.width : f.width / f.x_ratio_uv) * f.bytes_per_sample;
-    };
-    for (int i = 0; i < n_in; ++i) {
-      if (!cudaconvolution::token::same_format(in_fmt[i], c.in_fmt)) return -4;
-      for (int p = 0; p < 3; ++p)
-        if (!in_planes[i * 3 + p] || in_pitch[i * 3 + p] != plane_bytes(c.in_fmt, p)) return -4;
-    }
-    cudaconvolution::CudaEngine::DevicePlanes first{}, second{};
-    const int s = n_in > 1 ? 3 : 0;
-    for (int p = 0; p < 3; ++p) {
-      first.plane[p] = in_planes[p];
-      second.plane[p] = in_planes[s + p];
-    }
-    void* out[3] = {};
-    if (c.token_out)
-      for (int p = 0; p < 3; ++p) {
-        if (!out_planes[p] || out_pitch[p] != plane_bytes(c.out_fmt, p)) return -4;
-        out[p] = out_planes[p];
-      }
-    return c.engine->launch_device(*c.job, first, second, c.token_out ? out : nullptr, stream);
-  }
-#endif
-
-  // Zero-copy: when every input frame is a device frame on the engine's GPU (8..16 bit), the engine reads it in place
-  // through the registry (mvcuda_frame_run). token: nullptr = output as pixels in dst; else the output stays a device
-  // frame of this producer and *token receives its header. false: not possible here (the caller takes the copy path,
-  // which also makes evicted inputs again and reports unreadable ones).
-  bool zero_copy(int n, const PVideoFrame& a, const PVideoFrame& b, IScriptEnvironment* env, cudaconvolution::token::Header* token,
-                 PVideoFrame& dst) {
-#if defined(CUDACONVOLUTION_HAVE_CUDA) && !defined(CUDACONVOLUTION_ENGINE_VULKAN)
-    namespace tk = cudaconvolution::token;
-    if (!gpu_ || format_.layout == cudaconvolution::Layout::RGB) return false;
+  // The device frame of input frame f (frame nf of the child): its token when it is a token frame of the input format,
+  // else its picture uploaded now (a transient device frame without producer). force_upload: token frames are read back
+  // too (their producers make them again when evicted) and uploaded, and the upload is pinned (pinned = true: unpin it
+  // after use). Token frames of another format or layout are reported by materialize. 0 or the library's code.
+  int input_token(const PVideoFrame& f, int nf, IScriptEnvironment* env, bool force_upload, unsigned long long& tok,
+                  bool& pinned) {
     const VideoInfo& cvi = child->GetVideoInfo();
-    tk::Header ha, hb;
-    if (tk::classify(a, cvi, ha) != tk::Kind::Token) return false;
-    hb = ha;
-    if (p_.interlaced && tk::classify(b, cvi, hb) != tk::Kind::Token) return false;
     const tk::Registry& reg = tk::Registry::get();
-    tk::FrameFormat want;
-    if (!reg.available() || !reg.can_run() || !tk::make_format(cvi, want) || !tk::same_format(ha.format, want) ||
-        !tk::same_format(hb.format, want) || ha.device != gpu_->device() || hb.device != gpu_->device())
-      return false;
-    reg.require_single_instance(env);
-
-    dst = env->NewVideoFrameP(vi, const_cast<PVideoFrame*>(&a));
-    cudaconvolution::Frame shape;
-    cudaconvolution::Frame8 shape8;
-    planes_of(dst, token == nullptr, shape, shape8);
-    cudaconvolution::CudaEngine::DeviceJobPtr job;
-    try {
-      job = eight_bit() ? gpu_->prepare_device(shape8, token == nullptr) : gpu_->prepare_device(shape, token == nullptr);
-    } catch (const std::exception& e) {
-      env->ThrowError("CudaConvolution: frame %d: %s", n, e.what());
+    pinned = false;
+    tk::Header h;
+    const tk::Kind kind = tk::classify(f, cvi, h);
+    if (kind == tk::Kind::Token && !force_upload && tk::same_format(h.format, in_format_)) {
+      tok = h.token;
+      return 0;
     }
-    RunCtx ctx{gpu_.get(), job.get(), want, out_format_, token != nullptr};
-    const unsigned long long tokens[2] = {ha.token, hb.token};
-    const int rc = reg.run(tokens, p_.interlaced ? 2 : 1, token ? &out_format_ : nullptr, producer_, n,
-                           &CudaConvolution::run_on_device, &ctx, token);
-    if (rc == tk::kTokenGone) return false;  // an input was evicted: the copy path has it made again
-    if (rc != 0) env->ThrowError("CudaConvolution: frame %d: the zero-copy GPU call failed (code %d).", n, rc);
-    if (!token) eight_bit() ? gpu_->finish_device(*job, shape8) : gpu_->finish_device(*job, shape);
-    set_props(dst, env);
-    return true;
-#else
-    (void)n, (void)a, (void)b, (void)env, (void)token, (void)dst;
-    return false;
-#endif
+    const PVideoFrame pic = kind == tk::Kind::Picture ? f : tk::materialize(f, cvi, nf, env);
+    const void* planes[3];
+    int pitch[3];
+    for (int i = 0; i < 3; ++i) {
+      planes[i] = pic->GetReadPtr(plane_id(i));
+      pitch[i] = pic->GetPitch(plane_id(i));
+    }
+    tk::Header up{};
+    if (const int rc = reg.upload(in_format_, planes, pitch, 0, 0, up); rc != 0) return rc;
+    tok = up.token;
+    pinned = force_upload && reg.pin(tok) == 0;
+    return 0;
   }
 
-  // uploads a normal result frame as frame n of this filter; 0 on success
-  int upload(const PVideoFrame& f, int n, cudaconvolution::token::Header& h) const {
-    static constexpr int kPl[3] = {PLANAR_Y, PLANAR_U, PLANAR_V};
-    const void* planes[3] = {};
-    int pitches[3] = {};
-    for (int p = 0; p < out_format_.planes; ++p) {
-      planes[p] = f->GetReadPtr(kPl[p]);
-      pitches[p] = f->GetPitch(kPl[p]);
+  // Output frame n on the GPU (the library's mvcuda_conv_run). token: nullptr = output as pixels (downloaded); else the
+  // output stays a device frame of this producer and *token receives its header.
+  PVideoFrame gpu_frame(int n, const PVideoFrame& a, const PVideoFrame& b, IScriptEnvironment* env, tk::Header* token) {
+    const tk::Registry& reg = tk::Registry::get();
+    reg.require_single_instance(env);
+    const int na = p_.interlaced ? 2 * n : n;
+    const int frames = p_.interlaced ? 2 : 1;
+    const PVideoFrame* in[2] = {&a, &b};
+    tk::Header out{};
+    int rc = 0;
+    // second try when an input token was evicted: every input read back and uploaded, pinned until the call has run
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      unsigned long long tok[2] = {};
+      bool pinned[2] = {};
+      rc = 0;
+      for (int f = 0; f < frames && rc == 0; ++f) rc = input_token(*in[f], na + f, env, attempt > 0, tok[f], pinned[f]);
+      if (rc == 0) rc = reg.conv_run(conv_, tok, token ? out_format_ : gpu_format_, token ? producer_ : 0, n, out);
+      for (int f = 0; f < frames; ++f)
+        if (pinned[f]) reg.unpin(tok[f]);
+      if (rc != tk::kTokenGone) break;
     }
-    return cudaconvolution::token::Registry::get().upload(out_format_, planes, pitches, producer_, n, h);
+    if (rc != 0)
+      env->ThrowError("CudaConvolution: frame %d: the GPU call failed (code %d%s).", n, rc,
+                      rc == tk::kTokenGone ? ", an input was evicted from the GPU registry: raise MVCUDA_CACHE_MB" : "");
+    PVideoFrame dst = env->NewVideoFrameP(vi, const_cast<PVideoFrame*>(&a));
+    if (token) {
+      *token = out;
+    } else {
+      void* planes[3];
+      int pitch[3];
+      for (int i = 0; i < 3; ++i) {
+        planes[i] = dst->GetWritePtr(plane_id(i));
+        pitch[i] = dst->GetPitch(plane_id(i));
+      }
+      // the frame this thread just made is still reachable for it (the library's rule)
+      if ((rc = reg.download(out.token, gpu_format_, planes, pitch)) != 0)
+        env->ThrowError("CudaConvolution: frame %d: the GPU result could not be read back (code %d).", n, rc);
+    }
+    set_props(dst, env);
+    return dst;
   }
 
   // output frame n as normal pixels from its input frames; token frames are read back first (see token_interop.h)
@@ -380,25 +441,6 @@ class CudaConvolution : public GenericVideoFilter {
     if (p_.interlaced) b = cudaconvolution::token::materialize(b_in, cvi, na + 1, env);
     PVideoFrame dst = env->NewVideoFrameP(vi, &a);
 
-#ifdef CUDACONVOLUTION_HAVE_CUDA
-    if (gpu_ && eight_bit()) {  // the GPU engine reads and writes the 8-bit planes as they are
-      cudaconvolution::ConstFrame8 fa8, fb8;
-      cudaconvolution::Frame8 fd8;
-      for (int i = 0; i < 3; ++i) {
-        const int pl = plane_id(i);
-        fa8.plane[i] = {a->GetReadPtr(pl), a->GetPitch(pl), a->GetRowSize(pl), a->GetHeight(pl)};
-        fb8.plane[i] = {b->GetReadPtr(pl), b->GetPitch(pl), b->GetRowSize(pl), b->GetHeight(pl)};
-        fd8.plane[i] = {dst->GetWritePtr(pl), dst->GetPitch(pl), dst->GetRowSize(pl), dst->GetHeight(pl)};
-      }
-      try {
-        gpu_->process_frame(fa8, fb8, fd8);
-      } catch (const std::exception& e) {
-        env->ThrowError("CudaConvolution: frame %d: %s", n, e.what());
-      }
-      set_props(dst, env);
-      return dst;
-    }
-#endif
     // the CPU engine works on uint16_t samples: 8 bit goes through packed 10-bit buffers
     const bool narrow = eight_bit();
     const int kPlanes[3] = {plane_id(0), plane_id(1), plane_id(2)};
@@ -422,15 +464,6 @@ class CudaConvolution : public GenericVideoFilter {
       fd.plane[i] = {reinterpret_cast<uint16_t*>(dst->GetWritePtr(pl)), dst->GetPitch(pl) / 2,
                      dst->GetRowSize(pl) / 2, dst->GetHeight(pl)};
     }
-#ifdef CUDACONVOLUTION_HAVE_CUDA
-    if (gpu_) {
-      try {
-        gpu_->process_frame(fa, fb, fd);
-      } catch (const std::exception& e) {
-        env->ThrowError("CudaConvolution: frame %d: %s", n, e.what());
-      }
-    } else
-#endif
     {
       thread_local std::vector<float> scratch;
       cudaconvolution::process_frame(fa, fb, fd, p_, scratch, cudaconvolution::CpuPath::Auto, threads_);
@@ -458,27 +491,15 @@ class CudaConvolution : public GenericVideoFilter {
     return (format_.layout == cudaconvolution::Layout::RGB ? kRgb : kYuv)[i];
   }
 
-  // planes of a new output frame in the engine's sample type (frame for 10..16 bit, frame8 for 8 bit); data only
-  // when writable (else just the shape)
-  void planes_of(PVideoFrame& f, bool writable, cudaconvolution::Frame& frame, cudaconvolution::Frame8& frame8) const {
-    for (int i = 0; i < 3; ++i) {
-      const int pl = plane_id(i);
-      BYTE* p = writable ? f->GetWritePtr(pl) : nullptr;
-      if (eight_bit()) frame8.plane[i] = {p, f->GetPitch(pl), f->GetRowSize(pl), f->GetHeight(pl)};
-      else frame.plane[i] = {reinterpret_cast<uint16_t*>(p), f->GetPitch(pl) / 2, f->GetRowSize(pl) / 2, f->GetHeight(pl)};
-    }
-  }
-
-  bool token_out_;                          // result frames are GPU token frames (needs mvtools_cuda.dll)
-  cudaconvolution::token::FrameFormat out_format_{};
+  bool token_out_;                          // result frames are GPU token frames (needs the GPU library)
+  tk::FrameFormat out_format_{};            // token_out: the output's device-frame format
+  tk::FrameFormat in_format_{}, gpu_format_{};  // GPU engine: device-frame formats of the input and the output
+  unsigned long long conv_ = 0;             // GPU engine: the library's resampler (0: CPU engine)
   unsigned long long producer_ = 0;         // registry producer id (token_out)
   int threads_;  // CPU engine worker threads per frame
   cudaconvolution::SampleFormat format_;
   Preset p_;
   int lo8_ = 0, hi8_ = 255;  // 8-bit input: output limits after rounding to 8 bit
-#ifdef CUDACONVOLUTION_HAVE_CUDA
-  std::unique_ptr<cudaconvolution::CudaEngine> gpu_;
-#endif
 };
 
 // Integer scale factor for one axis (input n_in -> output n_out); throws a message with valid alternatives.
@@ -505,6 +526,26 @@ int axis_factor(int n_in, int n_out, const char* what) {
   std::string hint = outs.empty() ? "" : "; use " + outs;
   if (!crops.empty()) hint += std::string(outs.empty() ? "; " : ", or ") + "crop the input " + what + " to " + crops;
   throw std::runtime_error(axis + " is not an integer ratio (" + ratio + ")" + hint);
+}
+
+// why the GPU engine cannot run on device (empty: it can)
+std::string gpu_unavailable(int device) {
+  const tk::Registry& reg = tk::Registry::get();
+  if (!reg.available())
+    return reg.why() + ". Use CudaConvolution(..., cpu=true) to run on the CPU instead (identical output, slower).";
+  if (!reg.has_conv()) return reg.why_no_conv();
+  if (device != 0)
+    return "the GPU library runs on one device (device=0; MVCUDA_DEVICE selects the CUDA device, MVG_VK_DEVICE the Vulkan "
+           "device), got device=" + std::to_string(device);
+  return {};
+}
+
+// "<GPU> (<backend>)" of the library
+std::string gpu_info() {
+  const tk::Registry& reg = tk::Registry::get();
+  std::string name = reg.device_name();
+  if (name.find("(Vulkan)") == std::string::npos) name += std::string(" (") + reg.backend() + ")";
+  return name;
 }
 
 AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment* env) {
@@ -552,27 +593,19 @@ AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment
   }
 
   if (!cpu) {
-#ifdef CUDACONVOLUTION_HAVE_CUDA
-    const cudaconvolution::CudaStatus& st = cudaconvolution::cuda_status(device);
-    if (!st.ok) env->ThrowError("CudaConvolution: GPU engine not available: %s", st.error.c_str());
-#else
-    (void)device;
-    env->ThrowError("CudaConvolution: this build has no GPU engine (built without CUDA). Use CudaConvolution(..., cpu=true).");
-#endif
+    const std::string why = gpu_unavailable(device);
+    if (!why.empty()) env->ThrowError("CudaConvolution: GPU engine not available: %s", why.c_str());
   }
   return new CudaConvolution(clip, std::move(p), clip_min, clip_max, cpu ? -1 : device, threads, args[11].AsBool(false), env);
 }
 
 AVSValue __cdecl cudaconvolution_version(AVSValue, void*, IScriptEnvironment* env) {
   std::string v = "CudaConvolution " CUDACONVOLUTION_VERSION;
-#ifdef CUDACONVOLUTION_HAVE_CUDA
-  const cudaconvolution::CudaStatus& st = cudaconvolution::cuda_status(0);
-  v += st.ok ? " - GPU: " + st.info : " - GPU not available: " + st.error;
-#else
-  v += " - CPU only build";
-#endif
-  const cudaconvolution::token::Registry& reg = cudaconvolution::token::Registry::get();
-  v += reg.available() ? " - GPU token frames: available (mvtools_cuda API " + std::to_string(reg.api_version()) + ")"
+  const std::string why = gpu_unavailable(0);
+  v += why.empty() ? " - GPU: " + gpu_info() : " - GPU not available: " + why;
+  const tk::Registry& reg = tk::Registry::get();
+  v += reg.available() ? " - GPU token frames: available (" + std::string(reg.lib_name()) + " API " +
+                             std::to_string(reg.api_version()) + ")"
                        : " - GPU token frames: not available (" + reg.why() + ")";
   return AVSValue(env->SaveString(v.c_str()));
 }
@@ -610,24 +643,16 @@ AVSValue __cdecl cudaconvolution_selftest(AVSValue args, void*, IScriptEnvironme
   run("CPU scalar", cpu(cudaconvolution::CpuPath::Scalar));
   if (cudaconvolution::cpu_has_avx2_fma()) run("CPU AVX2", cpu(cudaconvolution::CpuPath::Avx2));
   else report += "\nCPU AVX2: not available on this CPU (scalar path is used)";
-#ifdef CUDACONVOLUTION_HAVE_CUDA
-  const cudaconvolution::CudaStatus& st = cudaconvolution::cuda_status(device);
-  if (st.ok) {
-    run(("GPU " + st.info).c_str(),
-        [device](const cudaconvolution::ConstFrame& a, const cudaconvolution::ConstFrame& b, const cudaconvolution::Frame& o,
-                 const Preset& p) { cudaconvolution::CudaEngine(device, p).process_frame(a, b, o); },
-        [device](const cudaconvolution::ConstFrame8& a, const cudaconvolution::ConstFrame8& b,
-                 const cudaconvolution::Frame8& o, const Preset& p) {
-          cudaconvolution::CudaEngine(device, p, cudaconvolution::EightBit{}).process_frame(a, b, o);
-        });
+  if (const std::string why = gpu_unavailable(device); why.empty()) {
+    run(("GPU " + gpu_info()).c_str(),
+        [](const cudaconvolution::ConstFrame& a, const cudaconvolution::ConstFrame& b, const cudaconvolution::Frame& o,
+           const Preset& p) { library_frame<uint16_t>(a, b, o, p); },
+        [](const cudaconvolution::ConstFrame8& a, const cudaconvolution::ConstFrame8& b, const cudaconvolution::Frame8& o,
+           const Preset& p) { library_frame<uint8_t>(a, b, o, p); });
   } else {
     all_ok = false;
-    report += "\nGPU: not available: " + st.error;
+    report += "\nGPU: not available: " + why;
   }
-#else
-  (void)device;
-  report += "\nGPU: CPU only build";
-#endif
   report += all_ok ? "\nRESULT: PASS" : "\nRESULT: FAIL";
   return AVSValue(env->SaveString(report.c_str()));
 }

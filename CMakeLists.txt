@@ -245,8 +245,8 @@ if(MVTOOLS_MOVINGPATTERN)
   mv_plugin_exports(movingpattern)
 endif()
 
-# CudaConvolution (progressive -> interlaced with integer downscale), its own plugin with its own CUDA engine
-# (cudart_static); built with the CUDA engine when mvtools_cuda is built, else CPU-only. Windows x64 + MSVC only.
+# CudaConvolution (progressive -> interlaced with integer downscale), its own plugin; plain C++ with its CPU engines,
+# the GPU engine is the conv module of mvtools_cuda / mvtools_gpu. Windows x64 + MSVC only.
 option(MVTOOLS_CUDACONVOLUTION "Build CudaConvolution (MSVC only)" ON)
 if(MVTOOLS_CUDACONVOLUTION)
   if(MSVC)

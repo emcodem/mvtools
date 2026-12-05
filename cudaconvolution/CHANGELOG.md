@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- The GPU engine moved into the shared GPU library of the mvtools plugins (conv module of `mvtools_cuda.dll` /
+  `mvtools_gpu.dll`, C API `mvcuda_conv_create` / `mvcuda_conv_run` / `mvcuda_conv_free`). The plugin has no GPU code
+  any more and opens the library from its folder with the backend choice of the other GPU plugins
+  (`MVTOOLS_GPU_BACKEND`, else CUDA when it has a device, else Vulkan): one device and one frame registry per process,
+  so GPU token frames work on the Vulkan backend too (token inputs read in place, `token_out=true` returns the
+  library's frame). Host frames are uploaded, processed and downloaded through the library. `CudaConvolution_vk.dll`
+  is the same plugin under its former name. Output unchanged (bit-identical on both backends). `device` must be 0:
+  the library's device is chosen with `MVCUDA_DEVICE` (CUDA) or `MVG_VK_DEVICE` (Vulkan). The CUDA unit tests of the
+  former built-in engine are gone; `CudaConvolution_SelfTest()` runs the vectors through the library.
+
 - 8-bit input on the GPU: the GPU engine reads and writes the 8-bit frames itself (samples x 4 into the 10-bit
   arithmetic and the rounding to 8 bit, `clip_min` / `clip_max` included, now happen in the kernels) instead of
   widening them to 10-bit buffers on the CPU and narrowing the result there. Half the PCIe transfer, no CPU passes;
