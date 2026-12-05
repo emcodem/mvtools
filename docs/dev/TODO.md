@@ -21,8 +21,9 @@ Mark an item done by deleting it here (the commit message says what was done). *
   - Search types: 5 (UMH, Placebo), 0 (one-time, Super Fast / Ultra Fast / Draft), the rest of MAnalyse's 0..7.
   - Further MAnalyse options other scripts use: pel 4, `dct` / SATD (only satd 0 today), `truemotion` presets,
     `levels`, `divide`, `temporal`, field-based clips, supers with edgepad.
-  Each with its gate: md5 CUDA == Vulkan, deterministic run to run, quality against MAnalyse at the same settings (eye
-  test in QTGMC for the presets it unlocks), speed against CudaMAnalyse (Vulkan first).
+  Each with its gate: md5 of the Slang kernels on CUDA == on Vulkan (same source, no hand-written CUDA), deterministic
+  run to run, quality against MAnalyse at the same settings (eye test in QTGMC for the presets it unlocks), speed
+  against CudaMAnalyse (Vulkan first).
 - **High priority:** the GPU chain is limited per frame on the host side, not by the GPU. McDegrainSharp-style script
   (CudaMSuper + 4x CudaMAnalyse 16x16 ov 8 pel 2 + CudaMDegrain2, 1080p 4:2:2 8 bit, frames from RAM, 2026-12-02,
   profile\mcds): RTX 5090 CUDA 33-37 fps without Prefetch (about 28 ms per frame, one stage after the other),
