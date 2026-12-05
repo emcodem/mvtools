@@ -19,7 +19,8 @@
 //
 // Kernels: SPIR-V per entry point, embedded (mvg_vk_kernels.h); the pipeline (push-descriptor set layout, push
 // constants, required subgroup size 32 for kernels with wave operations) is made at the first launch and kept; a
-// pipeline cache is kept on disk (%LOCALAPPDATA%\mvtools or $XDG_CACHE_HOME/mvtools).
+// pipeline cache is kept on disk (%LOCALAPPDATA%\mvtools or $XDG_CACHE_HOME/mvtools), one file per device, driver and
+// set of embedded kernels (a hash of the SPIR-V), written only after a pipeline was really compiled (not a cache hit).
 #include "volk.h"
 
 #include <cuda_runtime.h>
@@ -166,6 +167,62 @@ namespace
     static std::once_flag once;
     std::call_once(once, [] { D().ok = init_device(); });
     return D().ok && !D().lost;
+  }
+
+  // 64-bit hash of every embedded kernel (name, SPIR-V or its deflate bytes): names this build's pipeline cache file
+  uint64_t kernels_hash()
+  {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](const void *p, size_t n) {
+      const unsigned char *b = (const unsigned char *)p;
+      size_t i = 0;
+      for (; i + 8 <= n; i += 8)
+      {
+        uint64_t v;
+        std::memcpy(&v, b + i, 8);
+        h = (h ^ v) * 1099511628211ull;
+      }
+      for (; i < n; i++)
+        h = (h ^ b[i]) * 1099511628211ull;
+      h = (h ^ n) * 1099511628211ull;
+    };
+    for (int t = 0; t < mvg_vk_ntables; t++)
+      for (int i = 0; i < mvg_vk_tables[t]->n; i++)
+      {
+        const mvg::vk::KernelInfo &k = mvg_vk_tables[t]->k[i];
+        mix(k.name, std::strlen(k.name));
+        if (k.spv)
+          mix(k.spv, k.words * 4);
+        else if (k.z)
+          mix(k.z, k.zbytes);
+        mix(k.group, sizeof k.group);
+      }
+    return h;
+  }
+
+  // removes per-build cache files (prefix + driver + "_" + 16 hex digits + ".bin") of this device not written for 30
+  // days, except keep; files of the older one-file-per-driver naming are left alone (older versions still use them).
+  // keep's time is renewed, so a build in use (cache hits only, nothing to write) keeps its file
+  void remove_old_caches(const std::string &dir, const char *prefix, const std::string &keep)
+  {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::exists(keep, ec))
+      fs::last_write_time(keep, fs::file_time_type::clock::now(), ec);
+    const std::string pre = prefix;
+    const size_t want = pre.size() + 8 + 1 + 16 + 4;
+    const auto limit = fs::file_time_type::clock::now() - std::chrono::hours(24 * 30);
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+    {
+      const std::string nm = it->path().filename().string();
+      if (nm.size() != want || nm.compare(0, pre.size(), pre) != 0 || nm.compare(want - 4, 4, ".bin") != 0 ||
+          nm[pre.size() + 8] != '_' || it->path() == fs::path(keep))
+        continue;
+      std::error_code e2;
+      const auto t = fs::last_write_time(it->path(), e2);
+      if (!e2 && t < limit)
+        fs::remove(it->path(), e2);
+    }
   }
 
   uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags nice)
@@ -1232,10 +1289,14 @@ namespace
 #else
         const char sep = '/';
 #endif
-        char nm[128];
-        std::snprintf(nm, sizeof nm, "%cvk_pipelines_%04x_%04x_%08x.bin", sep, d.props.vendorID, d.props.deviceID,
-          d.props.driverVersion);
+        // one file per build: the kernels of other builds (other versions, test builds) neither grow this file nor
+        // replace its entries; per-build files of this device unused for 30 days are removed
+        char pre[64], nm[128];
+        std::snprintf(pre, sizeof pre, "vk_pipelines_%04x_%04x_", d.props.vendorID, d.props.deviceID);
+        std::snprintf(nm, sizeof nm, "%c%s%08x_%016llx.bin", sep, pre, d.props.driverVersion,
+          (unsigned long long)kernels_hash());
         d.pcache_path = dir + nm;
+        remove_old_caches(dir, pre, d.pcache_path);
         if (FILE *f = std::fopen(d.pcache_path.c_str(), "rb"))
         {
           std::fseek(f, 0, SEEK_END);
@@ -1824,6 +1885,12 @@ namespace
     const bool stats = d.pstats && std::strstr(k.name, std::getenv("MVG_VK_PIPESTATS"));
     if (stats)
       cpi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR | VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+    // creation feedback (Vulkan 1.3): a pipeline found in the cache leaves the cache file as it is
+    VkPipelineCreationFeedback fb{};
+    VkPipelineCreationFeedbackCreateInfo fbi{ VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO };
+    fbi.pPipelineCreationFeedback = &fb;
+    fbi.pNext = cpi.pNext;
+    cpi.pNext = &fbi;
     const VkResult r = vkCreateComputePipelines(d.dev, stats ? VK_NULL_HANDLE : d.pcache, 1, &cpi, nullptr, &P.p);
     vkDestroyShaderModule(d.dev, sm, nullptr);
     if (stats && r == VK_SUCCESS)
@@ -1837,7 +1904,10 @@ namespace
       std::fprintf(stderr, "mvtools_gpu: kernel %s: pipeline creation failed (%d)\n", k.name, (int)r);
       return false;
     }
-    d.pcache_dirty = true;
+    const bool hit = (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) &&
+      (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
+    if (!hit && !stats)
+      d.pcache_dirty = true;
     return true;
   }
 
