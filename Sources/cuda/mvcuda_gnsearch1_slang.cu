@@ -443,8 +443,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     || nl > MVCUDA_MAX_LEVELS || gp->blk_y != gp->blk_x || gp->overlap_y != gp->overlap_x
     || !((gp->blk_x == 16 && gp->overlap_x == 8) || (gp->blk_x == 32 && (gp->overlap_x == 16 || gp->overlap_x == 8)))
     || gp->n_blk_x < 1 || gp->n_blk_y < 1 || gp->plevel < 0 || gp->plevel > 2
-    || gp->search < 3 || gp->search > 5 || gp->search_coarse < 3 || gp->search_coarse > 5
-    || gp->pel_search < 1 || gp->search_param < 1 || gp->pel_search > 512 || gp->search_param > 512
+    || gp->search < 0 || gp->search > 7 || gp->search_coarse < 0 || gp->search_coarse > 7
+    || gp->pel_search < 1 || gp->search_param < 0 || (gp->search_param == 0 && (gp->search_coarse == 4 || gp->search_coarse == 5))
+    || gp->pel_search > 512 || gp->search_param > 512
     || gp->bad_range < -512 || gp->bad_range > 512)
     return -4;
   const bool px16 = sp->bits_per_pixel > 8;
@@ -654,8 +655,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     const int pel = a.pel;
     const bool top = l == nl - 1;
     const int nblk = nbx[l] * nby[l];
-    // cells kernels: +-1 box (type 3 or 4 with radius 1), +-2 box (type 3), any other search (type 5: UMH)
-    const bool box1 = a.rad == 1 && a.st != 5, box2 = a.st == 3 && a.rad == 2;
+    // cells kernels: +-1 box (type 3 or 4 with radius 1), +-2 box (type 3), any other search (types 0..7)
+    const bool box1 = a.rad == 1 && (a.st == 3 || a.st == 4), box2 = a.st == 3 && a.rad == 2;
     // pel 2: the reference's sub-sample planes (horizontal half, vertical half, both)
     const auto bind_subs = [&](mvg::Args &x) {
       x.ro("r4h", (const uint32_t *)pr.sub[1])

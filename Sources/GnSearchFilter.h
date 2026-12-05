@@ -1,5 +1,5 @@
 // CudaMAnalyseP: the hierarchical tile block search on the GPU (mvcuda_gnsearch_token, the Slang kernels of
-// gnsearch1.slang) as an AviSynth filter. Blocks 16x16 with overlap 8, pel 1 or 2, search / search_coarse 3, 4 or 5. It takes the same super clip as MAnalyse and returns the normal vector clip
+// gnsearch1.slang) as an AviSynth filter. Blocks 16x16 with overlap 8 or 32x32 with overlap 16 or 8, pel 1 or 2, search / search_coarse 0..7 (every MAnalyse type). It takes the same super clip as MAnalyse and returns the normal vector clip
 // (all levels, the MAnalyse layout), so the vector consumers work unchanged. 8..16 bit luma, or luma + chroma (chroma=true: 4:2:0 / 4:2:2, scaleCSAD as MAnalyse; SADs in sample units, as MAnalyse). There is no CPU search: a
 // configuration or a frame the GPU cannot do is an error. MAnalyseP is an alias of CudaMAnalyseP (the same filter and
 // parameters, the thread count of the old CPU search is ignored). It runs the backward search of frame n and

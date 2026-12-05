@@ -153,12 +153,11 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: search must be between 0 and 7", me);
   if (search_coarse < 0 || search_coarse > 7)
     env->ThrowError("%s: search_coarse must be between 0 and 7", me);
-  if (search < 3 || search > 5)
-    env->ThrowError("%s: only search 3, 4 and 5 for now", me);
-  if (search_coarse < 3 || search_coarse > 5)
-    env->ThrowError("%s: only search_coarse 3, 4 and 5 for now", me);
-  // MAnalyse: searchparam below 1 is 1 for these search types; pelsearch 0 or less is pel
-  const int search_param = std::max(searchparam, 1);
+  // MAnalyse: searchparam below 1 is 1, except for search 1 (n-step: 0 = no refine, also at the coarser levels);
+  // pelsearch 0 or less is pel
+  const int search_param = std::max(searchparam, search == 1 ? 0 : 1);
+  if (search_param == 0 && (search_coarse == 4 || search_coarse == 5))
+    env->ThrowError("%s: searchparam 0 (search 1) needs search_coarse 0, 1, 2, 3, 6 or 7", me);
   const int pel_search = pelsearch <= 0 ? sp.nPel : pelsearch;
   if (search_param > 512 || pel_search > 512 || badrange < -512 || badrange > 512)
     env->ThrowError("%s: searchparam, pelsearch and badrange must be within -512..512", me);
@@ -671,7 +670,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[11].AsInt(1),                           // plevel
     args[12].AsBool(false),                      // chroma (4:2:0, 4:2:2)
     args[13].AsBool(false),                      // debug: timing on stderr
-    args[15].AsInt(4),                           // search (3 exhaustive, 4 hexagon, 5 UMH)
+    args[15].AsInt(4),                           // search (0 one-time, 1 n-step, 2 diamond, 3 exhaustive, 4 hexagon, 5 UMH, 6 / 7 horizontal / vertical)
     args[16].AsInt(2),                           // searchparam: radius at the coarser levels
     args[17].AsInt(0),                           // pelsearch: radius at level 0 (0: pel)
     args[18].AsInt(3),                           // search_coarse

@@ -27,6 +27,12 @@
 //     then (any rad) the 8 neighbours of the best (the square refine). rad 1 is the +-1 box, as type 3.
 //   type 5 (UMH, x264's uneven multi-hexagon as MAnalyse): the uneven cross and the big hexagon rings of radius rad
 //     around the best candidate (a fixed centre, all positions independent), then type 4 from the best of them.
+//   type 6 / 7 (horizontal / vertical): the positions +-1 .. +-rad along x / y around the best candidate (fixed centre).
+//   type 0 (one-time), 1 (n-step), 2 (logarithmic / diamond): step searches as MAnalyse's; every step tests up to 8
+//     positions around the best vector so far and the next step follows from whether it improved (a strictly lower
+//     cost) and where the best moved (ps_init / ps_off / ps_next). type 0: for len = rad, rad / 2 .. 1: +-len along x,
+//     then on along the better side while it improves; the same along y. type 1: for len = rad .. 1 the 8 neighbours
+//     at distance len. type 2: for len = rad, rad / 2 .. 1 the diamond walk of MAnalyse's DiamondSearch.
 //   The walk of a block depends only on its own costs; k_g1_cells (+-1) and k_g1_cells_b2 (+-2 exhaustive) are the
 //   fixed-radius forms, k_g1_cells_g takes any radius and every type.
 // After level 0, the bad-block rescue (badrange != 0): k_g1_bsel lists the blocks whose SAD exceeds badSAD, with
@@ -854,6 +860,160 @@ int2 umh_off(int q, int R)
 // the hexagon walk of types 4 (and 5 after its UMH pattern), radius > 1; else a box
 bool hex_walk(G1Args a) { return (a.st == 4 || a.st == 5) && a.rad > 1; }
 
+// the fixed patterns around the best vector so far (types 5, 6, 7): type 5 the UMH pattern of radius rad, type 6 / 7
+// the horizontal / vertical line +-1 .. +-rad (-1, +1, -2, +2 ..); all positions independent (one centre)
+bool pat_type(G1Args a) { return a.st >= 5; }
+int pat_np(G1Args a) { return a.st == 5 ? umh_np(a.rad) : 2 * a.rad; }
+int2 pat_off(G1Args a, int q)
+{
+    if (a.st == 5)
+        return umh_off(q, a.rad);
+    const int d = (q >> 1) + 1, v = (q & 1) != 0 ? d : -d;
+    return a.st == 6 ? int2(v, 0) : int2(0, v);
+}
+
+// the coarsest level: the search from zero by one wave (all types but the exhaustive box: type 3, type 4 radius 1)
+bool top_wave(G1Args a) { return !(a.st == 3 || (a.st == 4 && a.rad <= 1)); }
+
+// The step searches (types 0, 1, 2): a sequence of steps, each tests up to 8 positions (ps_off, z = 0: none) around
+// the best vector so far; ps_next takes whether the step improved and the move of the best. len 0: done.
+//   type 0: ph 0 +-len along x, ph 1 on along x (dir: the side) while it improves, ph 2 / 3 the same along y; then
+//     len / 2.
+//   type 1: the 8 neighbours at distance len, then len - 1.
+//   type 2 (diamond; dir bits 1 right, 2 left, 4 down, 8 up): ph 0 the axis points of dir (15 at the start of a len);
+//     a move: ph 1 the two points across it, then ph 0 with the move's direction; no move: ph 2 the diagonals implied
+//     by dir; a move: ph 0 with its direction, else len / 2.
+static const int PS_CAP = 1024; // steps per block at most (a guard; walks end long before)
+struct PS
+{
+    int st, len, ph, dir;
+};
+PS ps_init(G1Args a)
+{
+    PS p;
+    p.st = a.st;
+    p.len = a.st < 3 ? a.rad : 0;
+    p.ph = 0;
+    p.dir = a.st == 2 ? 15 : 0;
+    return p;
+}
+int ps_np(PS p) { return p.st == 1 ? 8 : (p.st == 0 ? ((p.ph & 1) != 0 ? 1 : 2) : (p.ph == 1 ? 2 : 4)); }
+// the diagonals tested after a step without a move, by the last direction: bit 0 (+, +), 1 (-, +), 2 (+, -), 3 (-, -)
+int diag_mask(int d)
+{
+    return d == 1 ? 5 : (d == 2 ? 10 : (d == 4 ? 3 : (d == 8 ? 12 : (d == 5 ? 7 : (d == 6 ? 11 : (d == 9 ? 13
+        : (d == 10 ? 14 : 15)))))));
+}
+int dir_bits(int dx, int dy) { return (dx > 0 ? 1 : 0) | (dx < 0 ? 2 : 0) | (dy > 0 ? 4 : 0) | (dy < 0 ? 8 : 0); }
+int3 ps_off(PS p, int j)
+{
+    const int L = p.len;
+    if (p.st == 1)
+    {
+        const int q = j + (j >= 4 ? 1 : 0); // 0..8 without the centre 4
+        return int3((q - (q / 3) * 3 - 1) * L, (q / 3 - 1) * L, j < 8 ? 1 : 0);
+    }
+    if (p.st == 0)
+    {
+        if ((p.ph & 1) != 0)
+            return int3(p.ph == 1 ? p.dir * L : 0, p.ph == 3 ? p.dir * L : 0, j < 1 ? 1 : 0);
+        const int v = j == 0 ? -L : L;
+        return int3(p.ph == 0 ? v : 0, p.ph == 2 ? v : 0, j < 2 ? 1 : 0);
+    }
+    if (p.ph == 0)
+        return int3(j == 0 ? L : (j == 1 ? -L : 0), j == 2 ? L : (j == 3 ? -L : 0),
+            (j < 4 && ((p.dir >> j) & 1) != 0) ? 1 : 0);
+    if (p.ph == 1)
+    {
+        const int v = j == 0 ? L : -L;
+        return (p.dir & 3) != 0 ? int3(0, v, j < 2 ? 1 : 0) : int3(v, 0, j < 2 ? 1 : 0);
+    }
+    return int3((j & 1) != 0 ? -L : L, (j & 2) != 0 ? -L : L, (j < 4 && ((diag_mask(p.dir) >> j) & 1) != 0) ? 1 : 0);
+}
+void ps_next(inout PS p, bool imp, int dx, int dy)
+{
+    if (p.st == 1)
+    {
+        p.len--;
+        return;
+    }
+    if (p.st == 0)
+    {
+        if (p.ph == 0 || p.ph == 2)
+        {
+            if (imp)
+            {
+                p.dir = (p.ph == 0 ? dx : dy) > 0 ? 1 : -1;
+                p.ph++;
+            }
+            else if (p.ph == 0)
+                p.ph = 2;
+            else
+            {
+                p.len /= 2;
+                p.ph = 0;
+            }
+        }
+        else if (!imp)
+        {
+            if (p.ph == 1)
+                p.ph = 2;
+            else
+            {
+                p.len /= 2;
+                p.ph = 0;
+            }
+        }
+        return;
+    }
+    if (p.ph == 0)
+    {
+        if (imp)
+        {
+            p.dir = dir_bits(dx, dy);
+            p.ph = 1;
+        }
+        else
+            p.ph = 2;
+    }
+    else if (p.ph == 1)
+    {
+        if (imp)
+            p.dir = dir_bits(dx, dy);
+        p.ph = 0;
+    }
+    else if (imp)
+    {
+        p.dir = dir_bits(dx, dy);
+        p.ph = 0;
+    }
+    else
+    {
+        p.len /= 2;
+        p.ph = 0;
+        p.dir = 15;
+    }
+}
+// the maximum over the wave (every lane gets it; all lanes must call it)
+int wave_max_i(int v)
+{
+    v = max(v, wave_xor(v, 1));
+    v = max(v, wave_xor(v, 2));
+    v = max(v, wave_xor(v, 4));
+    v = max(v, wave_xor(v, 8));
+    v = max(v, wave_xor(v, 16));
+    return v;
+}
+// a step's result: a move only to a strictly lower cost (as MAnalyse); an equal cost (a lower code only) is undone
+bool ps_take(inout uint64_t best, inout uint bsad, uint64_t k0, uint s0)
+{
+    if ((best >> 24) < (k0 >> 24))
+        return true;
+    best = k0;
+    bsad = s0;
+    return false;
+}
+
 // the 8 neighbours of the best vector (the square refine), one wave per block
 void square_wave<let W16 : bool, let P2 : bool, let CH : bool, let B32 : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
     BCtx bc, inout uint64_t best, inout uint bsad)
@@ -878,17 +1038,43 @@ void square_wave<let W16 : bool, let P2 : bool, let CH : bool, let B32 : bool>(R
 void search_wave<let W16 : bool, let P2 : bool, let CH : bool, let B32 : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
     BCtx bc, inout uint64_t best, inout uint bsad)
 {
-    if (a.st == 5)
+    if (a.st < 3)
     {
-        // UMH: the pattern around the best candidate (a fixed centre), GB positions at a time; then as type 4
-        const int ux = cvx(key_code(best)), uy = cvy(key_code(best)), np = umh_np(a.rad);
+        // the step searches: each step's positions (at most 8 = GB) at once
+        PS ps = ps_init(a);
+        for (int n = 0; ps.len > 0 && n < PS_CAP; n++)
+        {
+            const int cx = cvx(key_code(best)), cy = cvy(key_code(best));
+            const uint64_t k0 = best;
+            const uint s0 = bsad;
+            int qx[GB], qy[GB];
+            uint m = 0;
+            [ForceUnroll] for (int j = 0; j < GB; j++)
+            {
+                const int3 o = ps_off(ps, j);
+                qx[j] = cx + o.x;
+                qy[j] = cy + o.y;
+                if (o.z != 0 && L.ok(qx[j], qy[j]))
+                    m |= 1u << j;
+            }
+            eval_group8<W16, P2, CH, B32>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+            const bool imp = ps_take(best, bsad, k0, s0);
+            ps_next(ps, imp, cvx(key_code(best)) - cx, cvy(key_code(best)) - cy);
+        }
+        return;
+    }
+    if (pat_type(a))
+    {
+        // UMH / line: the pattern around the best candidate (a fixed centre), GB positions at a time; type 5 then as
+        // type 4
+        const int ux = cvx(key_code(best)), uy = cvy(key_code(best)), np = pat_np(a);
         for (int base = 0; base < np; base += GB)
         {
             int qx[GB], qy[GB];
             uint m = 0;
             [ForceUnroll] for (int j = 0; j < GB; j++)
             {
-                const int2 o = umh_off(base + j, a.rad);
+                const int2 o = pat_off(a, base + j);
                 qx[j] = ux + o.x;
                 qy[j] = uy + o.y;
                 if (base + j < np && L.ok(qx[j], qy[j]))
@@ -896,6 +1082,8 @@ void search_wave<let W16 : bool, let P2 : bool, let CH : bool, let B32 : bool>(R
             }
             eval_group8<W16, P2, CH, B32>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         }
+        if (a.st != 5)
+            return;
     }
     if (hex_walk(a))
     {
@@ -1015,9 +1203,9 @@ void top_body_c<let W16 : bool, let CH : bool, let B32 : bool>(uint3 gid, uint3 
     const BCtx bc = top_ctx(a, by);
     uint64_t best = ~0ull;
     uint bsad = 0;
-    if (hex_walk(a) || a.st == 5)
+    if (top_wave(a))
     {
-        // the UMH pattern / hexagon walk from zero (the best candidate of a coarsest-level block), wave 0 alone
+        // the pattern / walk from zero (the best candidate of a coarsest-level block), wave 0 alone
         if (warp == 0)
         {
             int qx[GS], qy[GS];
@@ -1292,20 +1480,40 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let B32 : bool>(ui
         }
         grp_min<NW>(warp, lane, best, bsad);
     }
-    if (a.st == 5)
+    if (pat_type(a))
     {
-        // UMH: the pattern around the best candidate (a fixed centre), the positions spread over the waves
-        const int ux = cvx(key_code(best)), uy = cvy(key_code(best)), np = umh_np(a.rad);
+        // UMH / line: the pattern around the best candidate (a fixed centre), the positions spread over the waves
+        const int ux = cvx(key_code(best)), uy = cvy(key_code(best)), np = pat_np(a);
         for (int base = 0; base < np; base += NW) // the same trip count in every thread
         {
             const int q = base + warp;
-            const int2 o = umh_off(q, a.rad);
+            const int2 o = pat_off(a, q);
             const int qx = ux + o.x, qy = uy + o.y;
             eval1<W16, CH, B32>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, q < np && L.ok(qx, qy), bc, best, bsad);
         }
         grp_min<NW>(warp, lane, best, bsad);
     }
-    if (hex_walk(a))
+    if (a.st < 3)
+    {
+        // the step searches: a step's positions (at most 8) spread over the waves
+        PS ps = ps_init(a);
+        for (int n = 0; ps.len > 0 && n < PS_CAP; n++) // the same in every thread (best is the group's after grp_min)
+        {
+            const int cx0 = cvx(key_code(best)), cy0 = cvy(key_code(best));
+            const uint64_t k0 = best;
+            const uint s0 = bsad;
+            [ForceUnroll] for (int k = 0; k < 8; k += NW)
+            {
+                const int3 o = ps_off(ps, k + warp);
+                const int qx = cx0 + o.x, qy = cy0 + o.y;
+                eval1<W16, CH, B32>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, o.z != 0 && L.ok(qx, qy), bc, best, bsad);
+            }
+            grp_min<NW>(warp, lane, best, bsad);
+            const bool imp = ps_take(best, bsad, k0, s0);
+            ps_next(ps, imp, cvx(key_code(best)) - cx0, cvy(key_code(best)) - cy0);
+        }
+    }
+    else if (hex_walk(a))
     {
         // the hexagon walk as search_wave: the 6 points, the moves (3 new points each), then the square refine
         int cx0 = cvx(key_code(best)), cy0 = cvy(key_code(best));
@@ -1349,7 +1557,7 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let B32 : bool>(ui
             grp_min<NW>(warp, lane, best, bsad);
         }
     }
-    else
+    else if (a.st <= 5)
     {
         // exhaustive +-rad around the best candidate (a fixed centre): the np - 1 positions without the centre
         const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
@@ -2250,9 +2458,9 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let B32 : bool>
     }
     else
     {
-        // any radius, both types, one position at a time. Every thread of the group runs every step (the SADs are
-        // summed with wave shuffles): the trip counts depend only on the level's arguments, a block whose walk has
-        // ended (or an invalid block) still computes the SADs and ignores them.
+        // any radius, every type, one position at a time. Every thread of the wave runs every step (the SADs are
+        // summed with wave shuffles): the trip counts depend only on the level's arguments (the step searches: on
+        // wave maxima), a block whose walk has ended (or an invalid block) still computes the SADs and ignores them.
         const int rb0 = a.org + (y0 + part * 4) * a.pitch + x0; // the thread's first row at vector zero
         {
             uint sad = sad_pos<W16>(r1, rb0 + wy * a.pitch + wx, a.pitch, a.ns, sw);
@@ -2264,14 +2472,14 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let B32 : bool>
                 bs = sad;
             }
         }
-        if (a.st == 5)
+        if (pat_type(a))
         {
-            // UMH: the pattern around (wx, wy) (a fixed centre); a position outside the limits loads the centre and
-            // is ignored (no reads far outside the plane)
-            const int np = umh_np(a.rad);
+            // UMH / line: the pattern around (wx, wy) (a fixed centre); a position outside the limits loads the
+            // centre and is ignored (no reads far outside the plane)
+            const int np = pat_np(a);
             for (int q = 0; q < np; q++)
             {
-                const int2 o = umh_off(q, a.rad);
+                const int2 o = pat_off(a, q);
                 const bool ok = cvalid && L.ok(wx + o.x, wy + o.y);
                 const int vx = ok ? wx + o.x : wx, vy = ok ? wy + o.y : wy;
                 uint sad = sad_pos<W16>(r1, rb0 + vy * a.pitch + vx, a.pitch, a.ns, sw);
@@ -2291,7 +2499,47 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let B32 : bool>
         // the centre of the walk / box: the best so far (type 3 / 4: (wx, wy); type 5: the best of the UMH pattern)
         const int ex = (a.st == 5 && cvalid) ? cvx(key_code(best)) : wx;
         const int ey = (a.st == 5 && cvalid) ? cvy(key_code(best)) : wy;
-        if (hex_walk(a))
+        if (a.st < 3)
+        {
+            // the step searches: the wave runs as long as one of its blocks walks, each step as many positions as
+            // the wave's largest step; a block that is done (or invalid) loads its best and ignores the SADs
+            PS ps = ps_init(a);
+            bool act = cvalid && ps.len > 0;
+            for (int n = 0; n < PS_CAP; n++)
+            {
+                if (wave_max_i(act ? 1 : 0) == 0)
+                    break;
+                const int cx = act ? cvx(key_code(best)) : wx, cy = act ? cvy(key_code(best)) : wy;
+                const uint64_t k0 = best;
+                const uint s0 = bs;
+                const int np = wave_max_i(act ? ps_np(ps) : 0);
+                for (int j = 0; j < np; j++)
+                {
+                    const int3 o = ps_off(ps, j);
+                    const bool ok = act && o.z != 0 && L.ok(cx + o.x, cy + o.y);
+                    const int vx = ok ? cx + o.x : cx, vy = ok ? cy + o.y : cy;
+                    uint sad = sad_pos<W16>(r1, rb0 + vy * a.pitch + vx, a.pitch, a.ns, sw);
+                    if (CH)
+                        sad += csad_q<W16>(cs, cr, a, x0, y0, part, vx, vy);
+                    if (ok)
+                    {
+                        const uint64_t k = cost_key(a, tile_ctx(b), sad, vx, vy);
+                        if (k < best)
+                        {
+                            best = k;
+                            bs = sad;
+                        }
+                    }
+                }
+                if (act)
+                {
+                    const bool imp = ps_take(best, bs, k0, s0);
+                    ps_next(ps, imp, cvx(key_code(best)) - cx, cvy(key_code(best)) - cy);
+                    act = ps.len > 0;
+                }
+            }
+        }
+        else if (hex_walk(a))
         {
             bool act = cvalid;
             int cx = ex, cy = ey;
@@ -2360,7 +2608,7 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let B32 : bool>
             box_eval<1, 9>(a, b, L, acc, part, sx, sy, cvalid, false, best, bs);
             min4(best, bs);
         }
-        else
+        else if (a.st <= 5)
         {
             // exhaustive +-rad around the fixed centre (ex, ey) (type 5 radius 1: the square refine)
             const int D = 2 * a.rad + 1, np = D * D;
