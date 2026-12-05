@@ -130,6 +130,12 @@ struct G1Args
     int lo0, lstr, cstr;
     // vertical block geometry (rectangular blocks; bsz / ov / stp above are the horizontal ones): height, overlap, step
     int bszV, ovV, stpV;
+    // field-based clips (level 0 of a pel 2 / 4 search between fields of different parity): the vertical shift of the
+    // zero vector and the global vector, in vector units (the second search of a pair kernel: negated); else 0
+    int fsh;
+    // temporal candidate: payload buffer word of this level's size word in the previous frame's payload (its vector of
+    // the block is one more candidate, with the spatial predictors' cost rule); < 0: none
+    int o_tp;
 };
 
 // the reference plane's four sub-sample planes (pel 2: full, horizontal half, vertical half, both; pel 1: the plane four
@@ -225,7 +231,7 @@ uint64_t cost_key(G1Args a, BCtx b, uint sad, int vx, int vy)
     const int64_t dx = vx - b.px, dy = vy - b.py;
     const int64_t md = (int64_t(b.nlam) * (dx * dx + dy * dy)) >> a.mdsh;
     int64_t cost = s + md + ((int64_t(a.pnew) * s) >> 8);
-    const bool zero = (vx | vy) == 0;
+    const bool zero = vx == 0 && vy == a.fsh; // the zero vector (field-based: shifted)
     if (zero || b.has(vx, vy))
         cost = min64(cost, s + md);
     if (vx == b.px && vy == b.py)
@@ -269,7 +275,7 @@ int gkey(int cnt, int vx, int vy)
 void global_of(G1Args a, RWStructuredBuffer<int> pay, out int gx, out int gy)
 {
     gx = 0;
-    gy = 0;
+    gy = a.fsh; // field-based: shifted vertically as the zero vector
     if (a.o_cgk < 0)
         return;
     const int g = pay[a.o_cgk];
@@ -278,7 +284,7 @@ void global_of(G1Args a, RWStructuredBuffer<int> pay, out int gx, out int gy)
     const int idx = 255 - (g & 255), m = 64 - ((g >> 8) & 127);
     const int vy = (idx >> 1) - GR, ax = m - abs(vy);
     gx = 2 * a.pel * ((idx & 1) != 0 ? ax : -ax);
-    gy = 2 * a.pel * vy;
+    gy = 2 * a.pel * vy + a.fsh;
 }
 
 // one vote of n blocks for vector code c in this level's histogram
@@ -388,7 +394,7 @@ int make_cands(G1Args a, RWStructuredBuffer<int> pay, Lim L, int gx, int gy, int
     if (cby > 0) { const int q = o - 3 * a.cnbx; vx[nv] = sc * pay[q]; vy[nv] = sc * pay[q + 1]; nv++; }
     if (cby + 1 < a.cnby) { const int q = o + 3 * a.cnbx; vx[nv] = sc * pay[q]; vy[nv] = sc * pay[q + 1]; nv++; }
     const int nsp = nv - 1; // the spatial predictors: vx[1 .. nsp]
-    vx[nv] = 0; vy[nv] = 0; nv++;
+    vx[nv] = 0; vy[nv] = a.fsh; nv++;
     if (a.o_cgk >= 0) { vx[nv] = gx; vy[nv] = gy; nv++; }
     bc.px = clampi(ip, L.l0, L.l1 - 1);
     bc.py = clampi(jp, L.l2, L.l3 - 1);
@@ -413,6 +419,34 @@ int make_cands(G1Args a, RWStructuredBuffer<int> pay, Lim L, int gx, int gy, int
         }
     }
     return n;
+}
+
+// the arguments of the search of group z: the second search of a pair kernel (z 1, source and reference swapped) has
+// the opposite field shift
+G1Args fsh_z(G1Args a, uint3 gid)
+{
+    G1Args r = a;
+    if (gid.z != 0)
+        r.fsh = -a.fsh;
+    return r;
+}
+
+// temporal=true: the previous frame's vector of block b of this level (clamped) as one more candidate, with the cost
+// rules of the block where it counts as a spatial predictor (SAD + the lambda term); false (the same in the whole
+// dispatch): no temporal candidate
+bool tp_cand(G1Args a, RWStructuredBuffer<int> pay, int b, Lim L, BCtx bc, out int tx, out int ty, out BCtx bt)
+{
+    bt = bc;
+    tx = 0;
+    ty = 0;
+    if (a.o_tp < 0)
+        return false;
+    const int o = a.o_tp + 1 + 3 * b;
+    tx = clampi(pay[o], L.l0, L.l1 - 1);
+    ty = clampi(pay[o + 1], L.l2, L.l3 - 1);
+    bt.n = 1;
+    bt.c[0] = vcode(tx, ty);
+    return true;
 }
 
 // acc + the SAD of two 16-bit lanes
@@ -1414,11 +1448,39 @@ void top_body_c<let W16 : bool, let CH : bool, let BK : int>(uint3 gid, uint3 gt
                 qy[j] = 0;
             }
             eval_group<W16, 1, CH, BK>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, 1u, bc, best, bsad);
+            // temporal=true: the previous frame's vector
+            int tx, ty;
+            BCtx bt;
+            if (tp_cand(a, pay, b, L, bc, tx, ty, bt))
+            {
+                [ForceUnroll] for (int j = 0; j < GS; j++)
+                {
+                    qx[j] = tx;
+                    qy[j] = ty;
+                }
+                eval_group<W16, 1, CH, BK>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, 1u, bt, best, bsad);
+            }
             search_wave<W16, 1, CH, BK>(REF_ONE, CREF_ARGS, a, rb, s, L, bc, best, bsad);
         }
     }
     else
     {
+        // temporal=true: the previous frame's vector (wave 0, before its box positions)
+        if (warp == 0)
+        {
+            int tx, ty;
+            BCtx bt;
+            if (tp_cand(a, pay, b, L, bc, tx, ty, bt))
+            {
+                int qx[GS], qy[GS];
+                [ForceUnroll] for (int j = 0; j < GS; j++)
+                {
+                    qx[j] = tx;
+                    qy[j] = ty;
+                }
+                eval_group<W16, 1, CH, BK>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, 1u, bt, best, bsad);
+            }
+        }
         // the +-rad box around zero, zero included, spread over the 8 waves
         const int D = 2 * a.rad + 1, np = D * D;
         for (int base = warp * GS; base < np; base += 8 * GS) // the same trip count in every lane of a wave
@@ -1497,10 +1559,11 @@ void plain_body<let W16 : bool, let PEL : int>(uint3 gid, uint3 gtid, G1Args a, 
 
 // CH: with chroma (cs / cr: the source / reference super frame's buffer)
 [ForceInline]
-void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int>(uint3 gid, uint3 gtid, G1Args a,
+void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int>(uint3 gid, uint3 gtid, G1Args a_in,
     StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1, REF_PARAMS, StructuredBuffer<uint> cs, StructuredBuffer<uint> cr,
     RWStructuredBuffer<int> pay)
 {
+    const G1Args a = fsh_z(a_in, gid);
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31;
     const int b = int(gid.x) * 8 + warp, nblk = a.nbx * a.nby;
     int code = -1;
@@ -1526,6 +1589,21 @@ void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int>(ui
                 if (j < n)
                     m |= 1u << j;
             eval_group8<W16, PEL, CH, BK>(REF_ARGS, CREF_ARGS, a, rb, s, cx, cy, m, bc, best, bsad);
+        }
+        {
+            // temporal=true: the previous frame's vector
+            int tx, ty;
+            BCtx bt;
+            if (tp_cand(a, pay, b, L, bc, tx, ty, bt))
+            {
+                int qx[GS], qy[GS];
+                [ForceUnroll] for (int j = 0; j < GS; j++)
+                {
+                    qx[j] = tx;
+                    qy[j] = ty;
+                }
+                eval_group<W16, PEL, CH, BK>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, 1u, bt, best, bsad);
+            }
         }
         search_wave<W16, PEL, CH, BK>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, best, bsad);
         code = key_code(best);
@@ -1684,6 +1762,13 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int>(uint
                     qy = cy[j];
                 }
             eval1<W16, CH, BK>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, k + warp < n, bc, best, bsad);
+        }
+        {
+            // temporal=true: the previous frame's vector (the last wave)
+            int tx, ty;
+            BCtx bt;
+            const bool tp = tp_cand(a, pay, b, L, bc, tx, ty, bt);
+            eval1<W16, CH, BK>(r4, r1, CREF_ARGS, a, rb, s, tx, ty, tp && warp == NW - 1, bt, best, bsad);
         }
         grp_min<NW>(warp, lane, best, bsad);
     }
@@ -2526,7 +2611,7 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
             {
                 const int ggx = clampi(gx, L.l0, L.l1 - 1), ggy = clampi(gy, L.l2, L.l3 - 1);
                 c_bg[kb] = pk16(ggx, ggy);
-                ca = vcode(clampi(0, L.l0, L.l1 - 1), clampi(0, L.l2, L.l3 - 1));
+                ca = vcode(clampi(0, L.l0, L.l1 - 1), clampi(a.fsh, L.l2, L.l3 - 1));
                 cb = a.o_cgk >= 0 ? vcode(ggx, ggy) : -1;
             }
             c_u[CU_CAND + kb * 8 + 2 * kp] = uint(ca);
@@ -3162,10 +3247,11 @@ void bres_body<let W16 : bool, let PEL : int>(uint3 gid, uint3 gtid, G1Args a, S
 
 // CH: with chroma (cs / cr: the source / reference super frame's buffer)
 [ForceInline]
-void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int>(uint3 gid, uint3 gtid, G1Args a,
+void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int>(uint3 gid, uint3 gtid, G1Args a_in,
     StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1, REF_PARAMS, StructuredBuffer<uint> cs, StructuredBuffer<uint> cr,
     RWStructuredBuffer<int> pay)
 {
+    const G1Args a = fsh_z(a_in, gid);
     const int tid = int(gtid.x);
     const int cnt = pay[a.o_list];
     for (int li = int(gid.x); li < cnt; li += BGRID) // the same trip count in every thread of the group

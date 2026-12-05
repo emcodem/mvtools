@@ -55,7 +55,7 @@ public:
   MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew, int pzero,
     int pglobal, bool global, int plevel, bool chroma, bool debug,
     int search, int searchparam, int pelsearch, int search_coarse, int badSAD, int badrange, bool meander, bool batch,
-    int scaleCSAD, int levels, int divide, int blksizeV, int overlapV, IScriptEnvironment *env);
+    int scaleCSAD, int levels, int divide, int blksizeV, int overlapV, bool temporal, IScriptEnvironment *env);
   ~MVAnalyseP();
 
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override;
@@ -69,8 +69,14 @@ private:
   // divide 1 / 2 (as MAnalyse): the extra level of the level-0 blocks split into 4 sub-blocks, after the payload
   void write_divided(int *out) const;
   void gpu_params(MvCudaSuperParams &sp, MvCudaGnParams &gp) const;
+  // prev (temporal=true): the previous frame's payload, its vectors are one more candidate per block (nullptr: none)
   bool gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int nsrc, int nref, int *payload,
-    IScriptEnvironment *env);
+    IScriptEnvironment *env, const int *prev = nullptr);
+  // the payload of frame n searched against its reference without a temporal candidate, or the payload of a frame
+  // without a reference; false: the GPU search failed
+  bool search_plain(int n, int *payload, IScriptEnvironment *env);
+  // field-based clips (as MAnalyse): the vertical shift of the zero / global vector of frame nsrc against nref
+  int field_shift(int nsrc, int nref);
   // pair batch: frame a against frame b into pay_ab and b against a into pay_ba in one launch
   bool gpu_search_pair(const PVideoFrame &fa, const PVideoFrame &fb, int na, int nb, int *pay_ab, int *pay_ba,
     IScriptEnvironment *env);
@@ -81,6 +87,7 @@ private:
   MVAnalysisData _ad;
   MVAnalysisData _ad_out; // the analysis data of the output clip (_ad, or the divided level's with divide)
   int _divide = 0;
+  bool _temporal = false; // temporal=true: the previous frame's vectors as candidates (see GetFrame)
   int _edge_x = 0, _edge_y = 0; // MSuper edgepad / edgepadV of the super clip (luma samples)
   int _out_words = 0;     // payload words of the output frame (with divide: + the extra level)
   int _header_size;

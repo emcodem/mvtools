@@ -200,6 +200,12 @@ typedef struct
   int search, pel_search, search_coarse, search_param;
   int bad_sad, bad_range, meander;
   int chroma_sad_scale;                   // with sp->chroma: effective chroma SAD scale (>0 shift right, <0 shift left), as MAnalyse's
+  // field-based clips, as MAnalyse: the vertical shift of the zero and global vectors at level 0 (+-pel / 2 between fields
+  // of different parity, pel 2 / 4; else 0). Pair calls: the first direction's (the second one is the opposite).
+  int field_shift;
+  // 1 (single calls only): the payload holds on input the previous frame's payload (the same layout); each block's
+  // vector there is one more candidate of the block on every level (MAnalyse temporal=true)
+  int temporal;
 } MvCudaGnParams;
 
 // The block geometries of the parallel search: MAnalyse's sizes that fit an 8x8, 16x16 or 32x32 layout (8x8, 8x4, 8x2,

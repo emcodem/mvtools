@@ -117,8 +117,9 @@ namespace
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
   int pzero, int pglobal, bool global, int plevel, bool chroma, bool debug, int search, int searchparam, int pelsearch,
   int search_coarse, int badSAD, int badrange, bool meander, bool batch, int scaleCSAD, int levels, int divide,
-  int blksizeV, int overlapV, IScriptEnvironment *env)
+  int blksizeV, int overlapV, bool temporal, IScriptEnvironment *env)
   : GenericVideoFilter(super)
+  , _temporal(temporal)
   , _debug(debug)
 {
   const char *me = "CudaMAnalyseP";
@@ -135,8 +136,6 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: delta must be 1 or more", me);
   if (plevel < 0 || plevel > 2)
     env->ThrowError("%s: plevel must be 0..2", me);
-  if (vi.IsFieldBased())
-    env->ThrowError("%s: field-based clips are not supported for now", me);
 
   const SuperParams sp = GetSuperParams(vi);
   if (sp.nHeight <= 0 || sp.nHPad < 0 || sp.nVPad < 0 || sp.nPel < 1 || sp.nLevels < 1)
@@ -210,9 +209,17 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   // padding (BlockCount; MOTION_EDGE_BLOCKS below)
   int nbx = BlockCount(_ad.nWidth, blksize, overlap, sp.nEdgePadX, beyond_x);
   int nby = BlockCount(_ad.nHeight, blksizeV, overlapV, sp.nEdgePadY, beyond_y);
+  // as MAnalyse: fewer than 2 blocks along an axis: no overlap (both axes)
+  if (nbx < 2 || nby < 2)
+  {
+    overlap = 0;
+    overlapV = 0;
+    nbx = BlockCount(_ad.nWidth, blksize, 0, sp.nEdgePadX, beyond_x);
+    nby = BlockCount(_ad.nHeight, blksizeV, 0, sp.nEdgePadY, beyond_y);
+  }
   _edge_x = sp.nEdgePadX;
   _edge_y = sp.nEdgePadY;
-  if (nbx < 2 || nby < 2)
+  if (nbx < 1 || nby < 1)
     env->ThrowError("%s: the frame is too small for this block size", me);
   _ad.nOverlapX = overlap;
   _ad.nOverlapY = overlapV;
@@ -329,7 +336,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
 #endif
 
   // pair batch: register under the key shared with the other direction's instance
-  if (batch && batch_env_on() && GpuBackend::instance().gnsearch2_token)
+  // (temporal=true: single searches, see GetFrame)
+  if (batch && !_temporal && batch_env_on() && GpuBackend::instance().gnsearch2_token)
   {
     MvCudaSuperParams csp;
     MvCudaGnParams cgp;
@@ -429,7 +437,7 @@ void MVAnalyseP::gpu_params(MvCudaSuperParams &sp, MvCudaGnParams &gp) const
 // The search of one frame on the GPU (source / reference: their level-0 pictures as device frames, or host pictures
 // uploaded once). False when the GPU cannot do it (the caller reports the error).
 bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int nsrc, int nref, int *payload,
-  IScriptEnvironment *env)
+  IScriptEnvironment *env, const int *prev)
 {
   if (GpuBackend::force_fallback())
     return false; // test hook MVTOOLS_GPU_FORCE_FALLBACK: reported as an error
@@ -444,8 +452,15 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   MvCudaSuperParams sp;
   MvCudaGnParams gp;
   gpu_params(sp, gp);
-
+  gp.field_shift = field_shift(nsrc, nref);
   const int words = _payload_words;
+  if (prev)
+  {
+    // temporal: the GPU call reads the previous frame's payload from the payload before it writes the result there
+    gp.temporal = 1;
+    std::memcpy(payload, prev, (size_t)words * sizeof(int));
+  }
+
   int rc = -1;
   try
   {
@@ -482,6 +497,7 @@ bool MVAnalyseP::gpu_search_pair(const PVideoFrame &fa, const PVideoFrame &fb, i
   MvCudaSuperParams sp;
   MvCudaGnParams gp;
   gpu_params(sp, gp);
+  gp.field_shift = field_shift(na, nb); // a against b (b against a: the opposite, in the kernels)
 
   const int words = _payload_words;
   int rc = -1;
@@ -616,6 +632,24 @@ bool MVAnalyseP::pair_search(int n, int nref, PVideoFrame &dst, int *payload, IS
   return ok;
 }
 
+int MVAnalyseP::field_shift(int nsrc, int nref)
+{
+  return ClipFnc::compute_fieldshift(child, vi.IsFieldBased(), _ad.nPel, nsrc, nref);
+}
+
+bool MVAnalyseP::search_plain(int n, int *payload, IScriptEnvironment *env)
+{
+  const int nref = n + (_ad.isBackward ? _ad.nDeltaFrame : -_ad.nDeltaFrame);
+  if (nref < 0 || nref >= child->GetVideoInfo().num_frames)
+  {
+    write_default_payload(payload);
+    return true;
+  }
+  PVideoFrame src = child->GetFrame(n, env);
+  PVideoFrame ref = child->GetFrame(nref, env);
+  return gpu_search(src, ref, n, nref, payload, env);
+}
+
 // The vectors of a frame without a reference: zero vectors with a very big SAD, the validity word 0.
 void MVAnalyseP::write_default_payload(int *out) const
 {
@@ -725,7 +759,16 @@ PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
   {
     PVideoFrame src = child->GetFrame(n, env);
     PVideoFrame ref = child->GetFrame(nref, env);
-    done = gpu_search(src, ref, n, nref, payload, env);
+    if (_temporal && n > 0)
+    {
+      // temporal=true: the vectors of frame n - 1 (searched again here, without a temporal candidate; a frame n - 1
+      // without a reference gives its zero vectors) are one more candidate per block. The result depends only on the
+      // frames, not on the order they are asked for (Prefetch, seeking, several threads).
+      std::vector<int> prev(_out_words);
+      done = search_plain(n - 1, prev.data(), env) && gpu_search(src, ref, n, nref, payload, env, prev.data());
+    }
+    else
+      done = gpu_search(src, ref, n, nref, payload, env);
   }
   if (!done)
     env->ThrowError("CudaMAnalyseP: the GPU search of frame %d failed (a GPU error, or an input the GPU cannot take); "
@@ -754,12 +797,10 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   // geometries: see mvcuda_gn_geometry_ok)
   // and chroma=false; truemotion=false changes the defaults of lambda, lsad, pnew (and so pzero), plevel and global as
   // MAnalyse
-  // [dct]i[temporal]b[trymany]b: MAnalyse options that are not supported yet; accepted only at their MAnalyse defaults
+  // [dct]i[trymany]b: MAnalyse options that are not supported yet; accepted only at their MAnalyse defaults
   // so that a caller passing MAnalyse's arguments gets an error instead of a silently different search
   if (args[27].AsInt(0) != 0)
     env->ThrowError("CudaMAnalyseP: dct=%d is not supported yet (only dct=0, plain SAD)", args[27].AsInt(0));
-  if (args[28].AsBool(false))
-    env->ThrowError("CudaMAnalyseP: temporal=true is not supported yet");
   if (args[29].AsBool(false))
     env->ThrowError("CudaMAnalyseP: trymany=true is not supported yet");
   const int blksize = args[3].AsInt(16);
@@ -794,5 +835,6 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[26].AsInt(0),                           // divide (0, 1, 2 as MAnalyse)
     blksizeV,
     args[31].AsInt(args[4].AsInt(8)),            // overlapV (as MAnalyse: overlap)
+    args[28].AsBool(false),                      // temporal (see MVAnalyseP::GetFrame)
     env);
 }

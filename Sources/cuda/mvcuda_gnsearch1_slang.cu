@@ -93,8 +93,9 @@ namespace
     int bsz, ov, stp;
     int lo0, lstr, cstr;
     int bszV, ovV, stpV;
+    int fsh, o_tp;
   };
-  static_assert(sizeof(G1Args) == 60 * sizeof(int), "G1Args layout");
+  static_assert(sizeof(G1Args) == 62 * sizeof(int), "G1Args layout");
 
   // the Slang struct G1ClrArgs
   struct G1ClrArgs
@@ -447,7 +448,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     || gp->search < 0 || gp->search > 7 || gp->search_coarse < 0 || gp->search_coarse > 7
     || gp->pel_search < 1 || gp->search_param < 0 || (gp->search_param == 0 && (gp->search_coarse == 4 || gp->search_coarse == 5))
     || gp->pel_search > 512 || gp->search_param > 512
-    || gp->bad_range < -512 || gp->bad_range > 512)
+    || gp->bad_range < -512 || gp->bad_range > 512
+    // field shift: +-pel / 2 at pel 2 / 4; the temporal candidate: single searches only
+    || gp->field_shift < -2 || gp->field_shift > 2 || (gp->field_shift != 0 && sp->pel == 1)
+    || (gp->temporal != 0 && pair))
     return -4;
   const bool px16 = sp->bits_per_pixel > 8;
   const int esize = px16 ? 2 : 1;
@@ -493,8 +497,11 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   const int o_bins = (words + 63) & ~63, o_gk = o_bins + nl * NBINS, o_list = o_gk + nl;
   // development (MVG_GNS_PH, kernels built with G1_PH): 32 words of phase sums after the rescue list (non-CUDA targets)
   static const bool ph_on = std::getenv("MVG_GNS_PH") != nullptr;
-  const int o_ph = ph_on ? o_list + 1 + gp->n_blk_x * gp->n_blk_y : -1;
-  const int pay_ints = o_list + 1 + gp->n_blk_x * gp->n_blk_y + (ph_on ? 32 : 0);
+  // temporal: the previous frame's payload (words, copied in from the caller's payload) after the rescue list
+  const bool tp = gp->temporal != 0;
+  const int o_tp = o_list + 1 + gp->n_blk_x * gp->n_blk_y;
+  const int o_ph = ph_on ? o_tp + (tp ? words : 0) : -1;
+  const int pay_ints = o_tp + (tp ? words : 0) + (ph_on ? 32 : 0);
   const bool rescue = gp->bad_range != 0;
   // the kernels read the super planes in place: no workspace (the pooled context still holds a minimal one)
   // pair: the second search's buffer (and stage) follows at a 256-byte aligned stride (a storage buffer offset)
@@ -542,6 +549,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // the dispatches of one search in steps: 0 clears the histograms and global keys, 1 .. nl run the levels (coarsest
   // first), then with the rescue the bad-block list and the listed blocks
   const int nsteps = nl + 1 + (rescue ? 2 : 0);
+  // field shift sign: -1 while the second search of a pair runs as a single search (source and reference swapped)
+  int fsh_sign = 1;
   // the arguments of level l (ps: the level's plane of the first super; the same geometry in both)
   auto level_args = [&](int l, const mvc::DevPlane &ps) -> G1Args {
     G1Args a = {};
@@ -603,6 +612,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     a.bszV = gp->blk_y;
     a.ovV = ovv;
     a.stpV = stepv;
+    // field-based clips: the shift of the zero / global vector at level 0 (the finest level, as MAnalyse)
+    a.fsh = l == 0 ? fsh_sign * gp->field_shift : 0;
+    // temporal: the level's size word in the previous frame's payload
+    a.o_tp = tp ? o_tp + pay_off[l] : -1;
     return a;
   };
   // step s of one search (sa against sb into p1), or with x2 of both (the pair kernels, grid z 2: sa against sb into
@@ -776,7 +789,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     if (l > 0 && nblk <= pgrp_max())
       return mvg::dispatch(G1KB(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
     // no tile kernels (32x32 blocks, a step other than 8): one wave per block on the larger levels and level 0 too
-    if (!tiles || (l > 0 && nblk < cells_min()))
+    // (the temporal candidate: these kernels on every level, the tile kernels have no slot for it)
+    if (!tiles || tp || (l > 0 && nblk < cells_min()))
       return mvg::dispatch(G1KB(k_g1_plain), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     const dim3 grid((nbx[l] + 7) / 8, (nby[l] + 7) / 8, gz);
     if (box1)
@@ -942,7 +956,13 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         }
 #endif
         if (!pair)
-          e = issue_seq(st, false, s_src.get(), s_ref.get(), d_pay, nullptr);
+        {
+          // temporal: the previous frame's payload from the stage (copied in below) into the payload buffer
+          e = tp ? cudaMemcpyAsync(d_pay + o_tp, h_stage + o_tp, (size_t)words * sizeof(int), cudaMemcpyHostToDevice, st)
+                 : cudaSuccess;
+          if (e == cudaSuccess)
+            e = issue_seq(st, false, s_src.get(), s_ref.get(), d_pay, nullptr);
+        }
         else if (pair_kernels())
           e = issue_seq(st, true, s_src.get(), s_ref.get(), d_pay, d_pay2);
         else
@@ -950,7 +970,11 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           // the two searches one after the other in the same launch (CUDA: one graph)
           e = issue_seq(st, false, s_src.get(), s_ref.get(), d_pay, nullptr);
           if (e == cudaSuccess)
+          {
+            fsh_sign = -1;
             e = issue_seq(st, false, s_ref.get(), s_src.get(), d_pay2, nullptr);
+            fsh_sign = 1;
+          }
         }
         if (e != cudaSuccess)
           return e;
@@ -1008,6 +1032,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 #endif
     return r;
   };
+  // temporal: the caller's payload holds the previous frame's payload on input (read before it is overwritten)
+  if (!rc && tp)
+    std::memcpy(h_stage + o_tp, payload, (size_t)words * sizeof(int));
   if (!rc)
     for (;;)
     {
