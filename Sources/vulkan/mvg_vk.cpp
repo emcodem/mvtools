@@ -1079,6 +1079,15 @@ namespace
       pef.pNext = afe.pNext;
       afe.pNext = &pef;
     }
+    // MVG_GNS_PH (development): the subgroup shader clock for kernels built with phase timers
+    VkPhysicalDeviceShaderClockFeaturesKHR sce{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR };
+    sce.shaderSubgroupClock = VK_TRUE;
+    const bool sclock = std::getenv("MVG_GNS_PH") && has_ext(ext, VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
+    if (sclock)
+    {
+      sce.pNext = afe.pNext;
+      afe.pNext = &sce;
+    }
     // VK_EXT_device_fault where the device has it: the faulting addresses and the vendor's fault infos when the device
     // is lost (report_device_fault)
     VkPhysicalDeviceFaultFeaturesEXT dff{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT };
@@ -1146,10 +1155,12 @@ namespace
     qi.queueFamilyIndex = d.qf;
     // up to 8 queues of the family: work of different streams (uploads, downloads, the pipeline, the leased streams of
     // concurrent calls) runs concurrently as on CUDA streams; a stream's own order and cross-stream order come from
-    // timeline-semaphore waits. Default 2 queues: more queues are opt-in (MVG_VK_QUEUES=n, up to 8) until the start-up
-    // device fault seen with 8 queues is understood
+    // timeline-semaphore waits. A pipeline barrier waits for all earlier work of its queue, so concurrent calls on one
+    // queue serialise at every barrier; separate queues let them overlap (how far is implementation-defined).
+    // Default 6 queues (HD motion search at Prefetch 8: 2 queues 116, 4 queues 102, 6 queues 90 us per search;
+    // 8 no better); MVG_VK_QUEUES=n (1..8) overrides; never more than the family offers
     const char *eq = std::getenv("MVG_VK_QUEUES");
-    const int want_q = eq && std::atoi(eq) > 0 ? std::min(std::atoi(eq), 8) : 2;
+    const int want_q = eq && std::atoi(eq) > 0 ? std::min(std::atoi(eq), 8) : 6;
     d.nq = (int)std::min<uint32_t>(qp[d.qf].queueCount, (uint32_t)want_q);
     if (d.nq < 1)
       d.nq = 1;
@@ -1163,6 +1174,8 @@ namespace
       en.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (d.pstats)
       en.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+    if (sclock)
+      en.push_back(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
     if (d.fault)
       en.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
     VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
@@ -1986,6 +1999,10 @@ namespace
           rg[y] = { ls.off + y * spitch, ld.off + y * dpitch, width };
         vkCmdCopyBuffer(s->cb, ls.buf, ld.buf, (uint32_t)height, rg.data());
       }
+      // into page-locked host memory: the host reads it after the wait
+      if (!dd)
+        barrier(s->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+          VK_ACCESS_HOST_READ_BIT);
       s->counted();
     }
     return sync && stream_sync(s) ? fail(cudaErrorLaunchFailure) : cudaSuccess;

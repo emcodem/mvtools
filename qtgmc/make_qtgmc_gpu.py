@@ -5,7 +5,8 @@ MRecalculate) goes through wrappers that call the Cuda* filters of mvtools2 with
 python -I make_qtgmc_gpu.py source.avsi dest.avsi
 
 The source is read only. The global QTGMC_gpu (default false) is declared at the top of the copy; set
-`global QTGMC_gpu = true` after Import to switch the GPU on. A Cuda* filter that cannot run on the GPU stops with an
+`global QTGMC_gpu = true` after Import to run everything on the GPU (QTGMC_gpu_search, QTGMC_gpu_edi, QTGMC_gpu_out follow it
+unless the script sets one of them to false). A Cuda* filter that cannot run on the GPU stops with an
 error unless `global cuda_cpu_fallback = true` (then it runs on the CPU). The other mvtools calls of QTGMC are
 untouched; the GPU output side (QTGMC_gpu_out) replaces them as a whole.
 
@@ -55,7 +56,7 @@ def main():
     # filters inside). Not with PhosphorSoft (reduceflicker + Overlay) or xflateMaTo with Rep0 (mt_inflate / mt_deflate
     # in the repair); with MEus the search clip is downloaded (the upsizing LanczosResize runs on the CPU)
     sub('srchclip_gpu', r'(\n\tsrchClip    = srchcheck         \? srchClip : \\\n(?:[^\n]*\\\n)*[^\n]*\n)',
-        lambda m: m.group(1) + '\tsrchClip    = (QTGMC_gpu && QTGMC_gpu_search && !srchcheck && InputType == 0 && UseEdiExt == 0 && TR0 >= 0 && TR0 <= 2 \\\n'
+        lambda m: m.group(1) + '\tsrchClip    = (QTGMC_gpu_use_search() && !srchcheck && InputType == 0 && UseEdiExt == 0 && TR0 >= 0 && TR0 <= 2 \\\n'
         '\t               && SrchClipPP >= 0 && SrchClipPP <= 3 && !yuy2 && !Border && !tv_range \\\n'
         '\t               && !(Is420(planarClip) && ChromaMotion) && !CRTSoft && !(xflateMaTo && Rep0 > 0)) \\\n'
         '\t               ? QTGMC_gpu_srchclip( QTGMC_gpu_in, TR0, Rep0, SrchClipPP, ChromaMotion, RepChroma, w, h, epsilon, \\\n'
@@ -63,7 +64,7 @@ def main():
     # NNEDI3 interpolation (both calls) through QTGMC_gpu_nnedi3: CudaNNEDI3 (bit-exact port of plugins_JPSDR nnedi3, falls
     # back to the plugin itself where it is not exact) with QTGMC_gpu_edi. It reads the shared upload of the input
     # (QTGMC_gpu_in, below) where QTGMC_Interpolate gets the plain input (gpuInUse)
-    sub('nnedi3', r'Input\.NNEDI3\(', '(gpuInUse && QTGMC_gpu && QTGMC_gpu_edi ? gpuIn : Input).QTGMC_gpu_nnedi3(', 2)
+    sub('nnedi3', r'Input\.NNEDI3\(', '(gpuInUse && QTGMC_gpu_use_edi() ? gpuIn : Input).QTGMC_gpu_nnedi3(', 2)
     sub('interp_args', r'(function QTGMC_Interpolate\( clip Input, [^\n]*clip "Fallback", \\\n\s*string "ChromaEdi")( \)\n\{\n)',
         lambda m: m.group(1) + ', clip "gpuIn", bool "gpuInUse"' + m.group(2)
         + '\tgpuIn = Default( gpuIn, Input )\n\tgpuInUse = Default( gpuInUse, false )\n', 1)
@@ -74,7 +75,7 @@ def main():
     # would otherwise upload the source frame itself, for each of the two output frames made from it. Only where the
     # input is the plain clip both read (InputType 0, no Border, not YUY2) and CudaUpload takes the format.
     sub('gpu_in', r'(\n\tplanarClip = yuy2 \? clip\.nonyuy2clipin\(true\) : clip\n)',
-        lambda m: m.group(1) + '\tQTGMC_gpu_in_ok = QTGMC_gpu && (QTGMC_gpu_search || QTGMC_gpu_edi) && InputType == 0 && !Border && !yuy2 \\\n'
+        lambda m: m.group(1) + '\tQTGMC_gpu_in_ok = (QTGMC_gpu_use_search() || QTGMC_gpu_use_edi()) && InputType == 0 && !Border && !yuy2 \\\n'
         '\t                  && (Is420(Input) || Is422(Input) || Is444(Input) || IsY(Input)) && BitsPerComponent(Input) <= 16 && Width(Input) >= 68\n'
         '\tQTGMC_gpu_in = QTGMC_gpu_in_ok ? Input.CudaUpload() : Input\n', 1)
 
@@ -85,11 +86,11 @@ def main():
     # downloaded. The CPU definitions in between are still built but never asked for frames. An interpolation other than
     # the GPU NNEDI3 is made on the CPU and uploaded.
     sub('gpu_out_flag', r'(\n\tedi1 = defined\(EdiExt\))',
-        lambda m: '\n\tQTGMC_gpuOut = QTGMC_gpu && QTGMC_gpu_out && !yuy2 && InputType == 0 && !defined(EdiExt) && ChromaEdi == "" \\\n'
+        lambda m: '\n\tQTGMC_gpuOut = QTGMC_gpu_use_out() && !yuy2 && InputType == 0 && !defined(EdiExt) && ChromaEdi == "" \\\n'
         '\t               && TR1 <= 2 && TR2 <= 3 && Rep1 == 0 && SourceMatch == 0 && Lossless == 0 && SMode <= 2 && SVThin <= 0.0 && Sbb <= 3 \\\n'
         '\t               && (SLMode == 0 || SLMode == 2) && !lsb && !n16 && SubPel <= 2 && SubPelInterp == 2 && ProgSADMask <= 0.0 \\\n'
         '\t               && !(xflateMaTo && Rep2 > 0)\n'
-        '\tglobal QTGMC_gpu_edi_token = QTGMC_gpuOut && QTGMC_gpu_edi && EdiMode == "NNEDI3"' + m.group(1), 1)
+        '\tglobal QTGMC_gpu_edi_token = QTGMC_gpuOut && QTGMC_gpu_use_edi() && EdiMode == "NNEDI3"' + m.group(1), 1)
     sub('gpu_out_addnoise2', r'(\n\taddNoise2 = \(NoiseRestore <= 0\.0\) \? lossed2 : \\\n[^\n]*\n)',
         lambda m: m.group(1) + '\tglobal QTGMC_gpu_edi_token = false\n'
         '\taddNoise2 = QTGMC_gpuOut ? QTGMC_gpu_outside( edi, bVec1, fVec1, bVec2, fVec2, bVec3, fVec3, SubPel, SubPelInterp, hpad, vpad, \\\n'
@@ -104,16 +105,16 @@ def main():
         '\tQTGMC_gpuTokOut = QTGMC_gpuOut && QTGMC_gpu_out_tokens && ShutterBlur == 0 && !Border && ShowNoise == 0.0 \\\n'
         '\t                  && !keep_tv_range && !ShowSettings\n'
         '\taddNoise2 = QTGMC_gpuOut && !QTGMC_gpuTokOut ? addNoise2.CudaDownload() : addNoise2\n', 1)
-    text = ('global QTGMC_gpu = false # set to true after Import to run the mvtools motion analysis on the GPU (profile\\qtgmc\\make_qtgmc_gpu.py)\n'
+    text = ('global QTGMC_gpu = false # set to true after Import: the whole QTGMC chain runs on the GPU (search clip, motion analysis, NNEDI3, output side)\n'
             'global QTGMC_gpu_nvof = false # with QTGMC_gpu: MAnalyse vectors from the optical flow accelerator (CudaNVOFAnalyse, not bit-exact; MRecalculate refines them); pel 4 and GPUs without NVOFA use the exact search\n'
             'global QTGMC_gpu_nvof_preset = 2 # with QTGMC_gpu_nvof: 1 fast, 2 medium, 3 slow\n'
             'global QTGMC_gpu_nvenc = false # with QTGMC_gpu: MAnalyse vectors from the video encoder (CudaNVENCAnalyse of nvencmv.dll, not bit-exact); pel 4 and GPUs without NVENC ME use the exact search; QTGMC_gpu_nvof wins when both are set\n'
             'global QTGMC_gpu_nvenc_args = "" # with QTGMC_gpu_nvenc: further CudaNVENCAnalyse arguments, e.g. """, channels="yuv", qp=20"""\n'
-            'global QTGMC_gpu_search = false # with QTGMC_gpu: true = the search clip is made by cudafilters.dll (needs LoadPlugin of it)\n'
-            'global QTGMC_gpu_tokens = true # with QTGMC_gpu_search: the search clip stays on the device, MSuper / MAnalyse read it there\n'
-            'global QTGMC_gpu_edi = false # with QTGMC_gpu: NNEDI3 by cudafilters.dll CudaNNEDI3 (needs LoadPlugin of it)\n'
-            'global QTGMC_gpu_out = false # with QTGMC_gpu: the output side (MCompensate, MDegrain, resharp, limits, back blend, repair, noise restore) on the GPU\n'
-            'global QTGMC_gpu_out_tokens = false # with QTGMC_gpu_out: QTGMC returns token frames (device frames for the Cuda* filters; CudaDownload makes normal frames) where the output side ran on the GPU and nothing after it reads pixels (no ShutterBlur, Border, ShowNoise, keep_tv_range, ShowSettings); else normal frames, as always without it\n'
+            'global QTGMC_searchp = false # true = MAnalyse vectors from the hierarchical tile search CudaMAnalyseP (GPU only: needs QTGMC_gpu = true, else an error); blksize 16 / overlap 8 or blksize 32 / overlap 16 or 8, pel 1, 2 or 4, DCT 0 only (other DCT values: an error), every search and search_coarse type (0..7), ChromaMotion with 4:2:0 / 4:2:2 clips (every QTGMC preset: Placebo .. Draft)\n'
+            '# QTGMC_gpu_search, QTGMC_gpu_edi, QTGMC_gpu_out (not declared here): each part follows QTGMC_gpu unless the script sets it to false after Import\n'
+            '#   _search: the search clip by cudafilters.dll (needs LoadPlugin of it); _edi: NNEDI3 by CudaNNEDI3; _out: the output side (MCompensate, MDegrain, resharp, limits, back blend, repair, noise restore)\n'
+            'global QTGMC_gpu_tokens = true # with the GPU search clip: it stays on the device, MSuper / MAnalyse read it there\n'
+            'global QTGMC_gpu_out_tokens = false # with the GPU output side: QTGMC returns token frames (device frames for the Cuda* filters; CudaDownload makes normal frames) where the output side ran on the GPU and nothing after it reads pixels (no ShutterBlur, Border, ShowNoise, keep_tv_range, ShowSettings); else normal frames, as always without it\n'
             'global QTGMC_gpu_edi_token = false # internal: the interpolated clip stays on the device (set by QTGMC for the GPU output side)\n'
             + text)
     # the analysis wrappers: every parameter of the mvtools2 filter, passed on by name (an argument the caller leaves out
@@ -134,6 +135,13 @@ def main():
 
         def call(fn, extra):
             return 'c.%s( %s )' % (fn, ', '.join('%s=%s' % (p.split()[0], extra.get(p.split()[0], p.split()[0])) for p in params))
+        # the search arguments as QTGMC gives them to MAnalyse (the ones QTGMC leaves out stay undefined: the filter's defaults, which are MAnalyse's)
+        pp = ['isb', 'delta', 'blksize', 'overlap', 'lambda', 'lsad', 'pnew', 'pzero', 'pglobal', 'global', 'plevel',
+              'search', 'searchparam', 'pelsearch', 'search_coarse', 'badSAD', 'badrange', 'truemotion', 'levels', 'divide', 'dct', 'temporal', 'trymany']
+
+        def pcall(fn):
+            return 'c.%s( %s, chroma=chroma, scaleCSAD=scaleCSAD )' % (fn, ', '.join('%s=%s' % (q, q) for q in pp))
+
         nv = ('nv_clip.CudaNVOFAnalyse( isb=isb, delta=delta, blksize=blksize, blksizeV=blksizeV, overlap=overlap, overlapV=overlapV, '
               'pel=nv_pel, hpad=nv_hpad, vpad=nv_vpad, chroma=chroma, preset=QTGMC_gpu_nvof_preset )')
         ne = ('Eval("nv_clip.CudaNVENCAnalyse( isb=isb, delta=delta, blksize=blksize, blksizeV=blksizeV, overlap=overlap, '
@@ -143,8 +151,11 @@ def main():
                 '\t       && FunctionExists("CudaNVOFAvailable") && CudaNVOFAvailable()\n'
                 '\tnvenc = !nvof && QTGMC_gpu && QTGMC_gpu_nvenc && IsClip(nv_clip) && nv_pel <= 2 \\\n'
                 '\t       && FunctionExists("CudaNVENCAvailable") && CudaNVENCAvailable()\n'
-                '\treturn nvof ? %s \\\n\t     : nvenc ? %s \\\n\t             : QTGMC_gpu ? %s \\\n\t                       : %s\n}\n'
-                % (decl, nv, ne, call('CudaMAnalyse', {'meander': 'QTGMC_gpu_wave_only()'}), call('MAnalyse', {})))
+                '\tAssert(!QTGMC_searchp || QTGMC_gpu, \\\n\t       "QTGMC: QTGMC_searchp = true needs the GPU (QTGMC_gpu = true): the new search has no CPU version")\n'
+                '\treturn nvof ? %s \\\n\t     : nvenc ? %s \\\n\t             : QTGMC_searchp ? %s \\\n'
+                '\t             : QTGMC_gpu ? %s \\\n\t                       : %s\n}\n'
+                % (decl, nv, ne, pcall('CudaMAnalyseP'),
+                   call('CudaMAnalyse', {'meander': 'QTGMC_gpu_wave_only()'}), call('MAnalyse', {})))
 
     def wrapper(name, clips, params, gpu_extra=None):
         decl = ', '.join('%s "%s"' % (types[p.split()[1]], p.split()[0]) for p in params)
@@ -154,6 +165,14 @@ def main():
         cdecl = ', '.join(['clip c'] + ['clip ' + x for x in clips[1:]])
         return ('function QTGMC_%s( %s, %s )\n{\n\treturn QTGMC_gpu ? %s \\\n\t                 : %s\n}\n'
                 % (name, cdecl, decl, call('Cuda' + name, gpu_extra or {}), call(name, {})))
+    text += ('\n\n# A GPU part is on with QTGMC_gpu unless the script set its switch (global QTGMC_gpu_search / _edi / _out) to false\n'
+             'function QTGMC_gpu_use_search()\n{\n\ton = QTGMC_gpu && (VarExist("QTGMC_gpu_search") ? QTGMC_gpu_search : true)\n'
+             '\tAssert(!on || FunctionExists("CudaUpload"), "QTGMC: the GPU search clip (QTGMC_gpu = true) needs cudafilters.dll (LoadPlugin it); set global QTGMC_gpu_search = false to make the search clip on the CPU")\n'
+             '\treturn on\n}\n'
+             'function QTGMC_gpu_use_edi()\n{\n\ton = QTGMC_gpu && (VarExist("QTGMC_gpu_edi") ? QTGMC_gpu_edi : true)\n'
+             '\tAssert(!on || FunctionExists("CudaNNEDI3"), "QTGMC: the GPU NNEDI3 (QTGMC_gpu = true) needs cudafilters.dll (LoadPlugin it); set global QTGMC_gpu_edi = false to run NNEDI3 on the CPU")\n'
+             '\treturn on\n}\n'
+             'function QTGMC_gpu_use_out()\n{\n\treturn QTGMC_gpu && (VarExist("QTGMC_gpu_out") ? QTGMC_gpu_out : true)\n}\n')
     text += ('\n\n# The motion analysis of QTGMC: the Cuda* filters of mvtools2 with QTGMC_gpu, else the CPU filters (same arguments).\n'
              '# With the GPU, MAnalyse always uses the wavefront search (meander=false; the CPU reference is MAnalyse with\n'
              '# meander=false, mt=false). The slice search (meander=true, the stock result) is not supported for QTGMC: the old\n'
@@ -192,8 +211,8 @@ def main():
              '\n# NNEDI3 for QTGMC: the GPU port (its frames downloaded for the CPU filters that follow) or the plugin\n'
              'function QTGMC_gpu_nnedi3( clip c, int "field", int "nsize", int "nns", int "qual", int "pscrn", int "threads", bool "Y", bool "U", bool "V" )\n'
              '{\n'
-             '\tg = QTGMC_gpu && QTGMC_gpu_edi ? c.CudaNNEDI3( field=field, nsize=nsize, nns=nns, qual=qual, pscrn=pscrn, threads=threads, Y=Y, U=U, V=V ) : NOP()\n'
-             '\treturn !(QTGMC_gpu && QTGMC_gpu_edi) ? c.NNEDI3( field=field, nsize=nsize, nns=nns, qual=qual, pscrn=pscrn, threads=threads, Y=Y, U=U, V=V ) : \\\n'
+             '\tg = QTGMC_gpu_use_edi() ? c.CudaNNEDI3( field=field, nsize=nsize, nns=nns, qual=qual, pscrn=pscrn, threads=threads, Y=Y, U=U, V=V ) : NOP()\n'
+             '\treturn !QTGMC_gpu_use_edi() ? c.NNEDI3( field=field, nsize=nsize, nns=nns, qual=qual, pscrn=pscrn, threads=threads, Y=Y, U=U, V=V ) : \\\n'
              '\t       QTGMC_gpu_edi_token ? g : g.CudaDownload()\n'
              '}\n'
              '\n# The output side of QTGMC on the GPU, on the device frames of edi, from "Get the max/min value" to addNoise2 (lossed2 =\n'

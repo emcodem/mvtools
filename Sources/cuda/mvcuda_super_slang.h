@@ -11,6 +11,8 @@ namespace mvc_slang_su
   void level0(int bps, cudaStream_t st, void *dst, const MvCudaPlaneDims &d, const void *src, int src_pitch);
   void level(int bps, cudaStream_t st, void *dst, const MvCudaPlaneDims &dd, const void *src, const MvCudaPlaneDims &sd,
     int cubic);
+  // edge padding: dst (layout size) from the finished real-size plane src, last padded column / row repeated
+  void extend(int bps, cudaStream_t st, void *dst, const MvCudaPlaneDims &dd, const void *src, const MvCudaPlaneDims &sd);
   void wiener3(int bps, cudaStream_t st, void *s1, void *s2, void *s3, const void *s0, int W, int H, int maxv);
   void wiener_h(int bps, cudaStream_t st, void *dst, const void *src, int W, int H, int maxv);
   void wiener_v(int bps, cudaStream_t st, void *dst, const void *src, int W, int H, int maxv);

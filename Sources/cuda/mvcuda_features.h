@@ -26,7 +26,8 @@ namespace mvfeat
       unsigned feat;
     };
     static const E map[] = {
-      { "CudaMSuper", MVCUDA_FEAT_SUPER }, { "CudaMAnalyse", MVCUDA_FEAT_ANALYSE },
+      { "CudaMSuper", MVCUDA_FEAT_SUPER }, { "CudaMAnalyseP", MVCUDA_FEAT_GNSEARCH },
+      { "CudaMAnalyse", MVCUDA_FEAT_ANALYSE },
       { "CudaMRecalculate", MVCUDA_FEAT_RECALC }, { "CudaMFlowFps", MVCUDA_FEAT_FLOW },
       { "CudaMCompensate", MVCUDA_FEAT_COMPENSATE }, { "CudaMDegrain", MVCUDA_FEAT_DEGRAIN },
       { "CudaSplatFps", MVCUDA_FEAT_SPLAT }, { "CudaUpload", MVCUDA_FEAT_FRAMES }, { "CudaDownload", MVCUDA_FEAT_FRAMES },

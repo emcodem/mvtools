@@ -500,6 +500,7 @@ namespace mvc
       std::condition_variable cv;
       std::vector<std::function<void(cudaStream_t)>> q;
       std::atomic<bool> busy{ false };             // the submitter is issuing a batch
+      std::atomic<size_t> after{ 0 };              // ops of the batch after the one running (submitter thread writes)
       unsigned long long queued = 0;               // ops queued so far = sequence number of the last one (under m)
 
       // Marks: events recorded on the pipeline stream right after a given op, on demand (mark_after). A consumer outside
@@ -554,6 +555,7 @@ namespace mvc
           for (; i < batch.size() && !g_exiting; i++)
           {
             auto &op = batch[i];
+            after.store(batch.size() - i - 1, std::memory_order_relaxed);
             op(s);
             const cudaError_t err = cudaGetLastError();
             if (err == cudaErrorCudartUnloading)
@@ -615,6 +617,31 @@ namespace mvc
     }
 
     thread_local unsigned long long t_last_seq = 0; // sequence number of this thread's last queued op
+
+#ifdef MVG_VULKAN
+    // (in an op on the submitter thread) no other op waits behind the running one
+    bool pipe_alone()
+    {
+      Submitter &sb = submitter();
+      if (sb.after.load(std::memory_order_relaxed) != 0)
+        return false;
+      std::lock_guard<std::mutex> lk(sb.m);
+      return sb.q.empty();
+    }
+
+    // leased_call on Vulkan: the op that issues the call's work also submits it (records the completion event) when no
+    // other op waits for the submitter, so the work starts without the hand-back to the calling thread. With ops waiting
+    // the calling thread submits, which keeps the submitter free for them. Environment MVG_VK_OPSUBMIT=0: always the
+    // calling thread.
+    bool op_submit()
+    {
+      static const bool r = [] {
+        const char *e = std::getenv("MVG_VK_OPSUBMIT");
+        return !(e && e[0] == '0');
+      }();
+      return r;
+    }
+#endif
   }
 
   void pipe_submit(std::function<void(cudaStream_t)> op)
@@ -736,6 +763,25 @@ namespace mvc
     return sb.mark_ev[(sb.mark_next + Submitter::MARKS - 1) % Submitter::MARKS];
   }
 
+  int order_frames_in_op(const DevFrame *const *frames, int count, cudaStream_t st, bool check_only)
+  {
+    Submitter &sb = submitter();
+    unsigned long long seq = 0;
+    for (int i = 0; i < count; i++)
+      if (!frames[i]->up_done && frames[i]->seq > seq)
+        seq = frames[i]->seq;
+    // the op that made a frame is queued but not issued yet: st can not be ordered after it now
+    if (seq > sb.issued)
+      return 0;
+    if (check_only)
+      return 1;
+    for (int i = 0; i < count; i++)
+      if (frames[i]->up_done && cudaStreamWaitEvent(st, frames[i]->up_done, 0) != cudaSuccess)
+        return -2;
+    cudaEvent_t e = mark_in_op(seq, pipeline_stream());
+    return (e && cudaStreamWaitEvent(st, e, 0) != cudaSuccess) ? -2 : 1;
+  }
+
   bool pipeline_order(cudaStream_t st, unsigned long long seq)
   {
     cudaEvent_t e = mark_after(seq);
@@ -838,7 +884,8 @@ namespace mvc
       g_unsealed->push_back(Release{ nullptr, 0, false, std::move(obj) });
   }
 
-  int leased_call(const DevFrame *const *frames, int count, const std::function<int(cudaStream_t)> &issue)
+  int leased_call(const DevFrame *const *frames, int count, const std::function<int(cudaStream_t)> &issue, bool issue_here,
+    const std::function<void()> &before_wait)
   {
     StreamLease lease;
     const cudaStream_t st = lease.s;
@@ -850,17 +897,36 @@ namespace mvc
         seq = frames[i]->seq;
     if (seq)
       mark_request(seq);
+    cudaEvent_t done = nullptr;
+    int in_op = 0; // the completion event: 1 recorded (by the op or below), -1 not recorded (failed), 0 not yet
     pipe_call([&](cudaStream_t ps) {
       for (int i = 0; i < count && rc == 0; i++)
         if (frames[i]->up_done && cudaStreamWaitEvent(st, frames[i]->up_done, 0) != cudaSuccess)
           rc = -2;
       cudaEvent_t e = rc == 0 ? mark_in_op(seq, ps) : nullptr;
       if (rc == 0)
-        rc = (e && cudaStreamWaitEvent(st, e, 0) != cudaSuccess) ? -2 : issue(st);
+        rc = (e && cudaStreamWaitEvent(st, e, 0) != cudaSuccess) ? -2 : issue_here ? 0 : issue(st);
+#ifdef MVG_VULKAN
+      if (rc == 0 && !issue_here && op_submit() && pipe_alone())
+      {
+        done = event_get();
+        in_op = done && cudaEventRecord(done, st) == cudaSuccess ? 1 : -1;
+      }
+#endif
     });
+    // issue_here: the waits above are on st, the rest of the call is issued from this thread
+    if (rc == 0 && issue_here)
+      rc = issue(st);
     // the host waits for this stream only (blocking-sync event: the thread sleeps)
-    cudaEvent_t done = rc == 0 ? event_get() : nullptr;
-    const bool ok = done && cudaEventRecord(done, st) == cudaSuccess && cudaEventSynchronize(done) == cudaSuccess;
+    bool ok;
+    if (!in_op)
+    {
+      done = rc == 0 ? event_get() : nullptr;
+      in_op = done && cudaEventRecord(done, st) == cudaSuccess ? 1 : -1;
+    }
+    if (in_op == 1 && before_wait)
+      before_wait();
+    ok = in_op == 1 && cudaEventSynchronize(done) == cudaSuccess;
     if (!ok)
     {
       if (rc == 0)

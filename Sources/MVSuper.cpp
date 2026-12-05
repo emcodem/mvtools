@@ -178,7 +178,6 @@ MVSuper::MVSuper(
   {
     GpuCheck c("CudaMSuper", "MSuper");
     c.need(!usePelClip, "pelclip is not supported")
-      .need(nEdgePadX == 0 && nEdgePadY == 0, "edgepad is not supported")
       .need(sharp == 2, "only sharp=2")
       .need(rfilter == 4 || rfilter == 2, "only rfilter 2 or 4")
       .need(vi.IsPlanar() && vi.IsYUV() && !vi.IsY(), "only planar YUV formats")
@@ -402,7 +401,8 @@ PVideoFrame MVSuper::ResolveToken(PVideoFrame lite, const VideoInfo &lite_vi, IS
 PVideoFrame MVSuper::CompleteLite(PVideoFrame lite, const VideoInfo &lite_vi, bool mt_flag, IScriptEnvironment* env)
 {
   lite = ResolveToken(lite, lite_vi, env);
-  const SuperParams params = GetSuperParams(lite_vi); // a lite super has no edge padding (CudaMSuper)
+  // with an edge padding (edgepad) the lite frame holds the real picture in a frame of the layout size
+  const SuperParams params = GetSuperParams(lite_vi);
   const int rfilter = super_param_rfilter(params); // valid: MV_SUPER_IS_LITE checked by the caller
   const int sharp = super_param_sharp(params);
   const int hpad = params.nHPad, vpad = params.nVPad;
@@ -419,12 +419,13 @@ PVideoFrame MVSuper::CompleteLite(PVideoFrame lite, const VideoInfo &lite_vi, bo
   const int super_width = lite_vi.width;
 
   VideoInfo vi = lite_vi;
-  int super_height = PlaneSuperOffset(false, params.nHeight, params.nLevels, params.nPel, vpad, super_width * pixelsize, yr) / (super_width * pixelsize);
+  int super_height = PlaneSuperOffset(false, params.LayoutHeight(), params.nLevels, params.nPel, vpad, super_width * pixelsize, yr) / (super_width * pixelsize);
   if (yr == 2 && (super_height & 1)) super_height++;
   vi.height = super_height;
   PVideoFrame dst = v8 ? env->NewVideoFrameP(vi, &lite) : env->NewVideoFrame(vi);
 
-  MVGroupOfFrames gof(params.nLevels, width, params.nHeight, params.nPel, hpad, vpad, YUVPLANES, env->GetCPUFlags(), xr, yr, pixelsize, bits, mt_flag);
+  MVGroupOfFrames gof(params.nLevels, width, params.LayoutHeight(), params.nPel, hpad, vpad, YUVPLANES, env->GetCPUFlags(), xr, yr, pixelsize, bits, mt_flag,
+    params.nWidth, params.nHeight);
   gof.set_interp((MVPlaneSet)params.nModeYUV, rfilter, sharp);
 
   const int planes_l[3] = { PLANAR_Y, PLANAR_U, PLANAR_V };
