@@ -10,6 +10,19 @@ Mark an item done by deleting it here (the commit message says what was done). *
 
 ## Next
 
+- **Top priority (user 2026-12-05): the missing features of CudaMAnalyseP** (the hierarchical tile search, former
+  `engine=1`; branch gpu-native-search, the pass-based search removed there in f545213). Today it takes only blksize 16
+  / overlap 8, pel 1 / 2, search and search_coarse 3 / 4, luma, progressive supers without edgepad; anything else is an
+  error. Missing, in the order QTGMC's presets need them (preset table of QTGMC 3.393s):
+  - ChromaMotion (`chroma=true`): QTGMC Placebo, Very Slow and Slower search with chroma; today they cannot use the new
+    search at all (the generator refuses `QTGMC_searchp` there).
+  - Other block geometries: blksize 32 with overlap 16 (Faster; Placebo .. Fast with Tuning="DV-HD") and 32 / 8 (Very
+    Fast .. Draft); also 8 / 4 and 16 / 4 for other scripts; rectangular blocks (`blksizeV`).
+  - Search types: 5 (UMH, Placebo), 0 (one-time, Super Fast / Ultra Fast / Draft), the rest of MAnalyse's 0..7.
+  - Further MAnalyse options other scripts use: pel 4, `dct` / SATD (only satd 0 today), `truemotion` presets,
+    `levels`, `divide`, `temporal`, field-based clips, supers with edgepad.
+  Each with its gate: md5 CUDA == Vulkan, deterministic run to run, quality against MAnalyse at the same settings (eye
+  test in QTGMC for the presets it unlocks), speed against CudaMAnalyse (Vulkan first).
 - **High priority:** the GPU chain is limited per frame on the host side, not by the GPU. McDegrainSharp-style script
   (CudaMSuper + 4x CudaMAnalyse 16x16 ov 8 pel 2 + CudaMDegrain2, 1080p 4:2:2 8 bit, frames from RAM, 2026-12-02,
   profile\mcds): RTX 5090 CUDA 33-37 fps without Prefetch (about 28 ms per frame, one stage after the other),
