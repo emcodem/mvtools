@@ -55,7 +55,7 @@ public:
   MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew, int pzero,
     int pglobal, bool global, int plevel, bool chroma, bool debug,
     int search, int searchparam, int pelsearch, int search_coarse, int badSAD, int badrange, bool meander, bool batch,
-    int scaleCSAD, IScriptEnvironment *env);
+    int scaleCSAD, int levels, int divide, IScriptEnvironment *env);
   ~MVAnalyseP();
 
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override;
@@ -66,6 +66,8 @@ public:
 
 private:
   void write_default_payload(int *out) const;
+  // divide 1 / 2 (as MAnalyse): the extra level of the level-0 blocks split into 4 sub-blocks, after the payload
+  void write_divided(int *out) const;
   void gpu_params(MvCudaSuperParams &sp, MvCudaGnParams &gp) const;
   bool gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int nsrc, int nref, int *payload,
     IScriptEnvironment *env);
@@ -77,6 +79,9 @@ private:
   bool pair_search(int n, int nref, PVideoFrame &dst, int *payload, IScriptEnvironment *env);
 
   MVAnalysisData _ad;
+  MVAnalysisData _ad_out; // the analysis data of the output clip (_ad, or the divided level's with divide)
+  int _divide = 0;
+  int _out_words = 0;     // payload words of the output frame (with divide: + the extra level)
   int _header_size;
   bool _debug;
   GnParams _gp;

@@ -116,7 +116,8 @@ namespace
 
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
   int pzero, int pglobal, bool global, int plevel, bool chroma, bool debug, int search, int searchparam, int pelsearch,
-  int search_coarse, int badSAD, int badrange, bool meander, bool batch, int scaleCSAD, IScriptEnvironment *env)
+  int search_coarse, int badSAD, int badrange, bool meander, bool batch, int scaleCSAD, int levels, int divide,
+  IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _debug(debug)
 {
@@ -192,6 +193,12 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   _ad.nVPadding = sp.nVPad;
   if (overlap % _ad.xRatioUV || overlap % _ad.yRatioUV)
     env->ThrowError("%s: wrong overlap for the colorspace subsampling", me);
+  // divide as MAnalyse: 0 off, 1 the level-0 vector into its 4 sub-blocks, 2 a median of the neighbours per sub-block
+  if (divide < 0 || divide > 2)
+    env->ThrowError("%s: divide must be 0, 1 or 2", me);
+  if (divide != 0 && (overlap % (2 * _ad.xRatioUV) || overlap % (2 * _ad.yRatioUV)))
+    env->ThrowError("%s: wrong overlap for the colorspace subsampling for divide mode", me);
+  _divide = divide;
 
   bool beyond_x, beyond_y;
   int nbx = BlockCount(_ad.nWidth, blksize, overlap, 0, beyond_x);
@@ -203,18 +210,20 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   _ad.nBlkX = nbx;
   _ad.nBlkY = nby;
 
-  // all levels down to one block, as MAnalyse with levels=0
+  // levels as MAnalyse: > 0 the number of levels, 0 all levels down to one block, < 0 all minus that many
   const int w_b = (blksize - overlap) * nbx + overlap;
   const int h_b = (blksize - overlap) * nby + overlap;
   int levels_max = 0;
   while (((w_b >> levels_max) - overlap) / (blksize - overlap) > 0
     && ((h_b >> levels_max) - overlap) / (blksize - overlap) > 0)
     ++levels_max;
-  _ad.nLvCount = levels_max;
+  _ad.nLvCount = levels > 0 ? levels : levels_max + levels;
+  if (_ad.nLvCount < 1 || _ad.nLvCount > levels_max)
+    env->ThrowError("%s: non-valid number of levels (%d)", me, _ad.nLvCount);
   if (_ad.nLvCount > sp.nLevels)
     env->ThrowError("%s: it is not enough levels in super clip (%d), while CudaMAnalyseP asks %d", me, sp.nLevels, _ad.nLvCount);
   if (sp.nPel == 2 && _ad.nLvCount < 2)
-    env->ThrowError("%s: pel 2 needs at least 2 levels (a larger clip)", me);
+    env->ThrowError("%s: pel 2 needs at least 2 levels (a larger clip, or levels other than 1)", me);
 
   const int cpu = conv_cpuf_flags_to_cpu(env->GetCPUFlags());
   _ad.nFlags = MOTION_USE_ISSE | (isb ? MOTION_IS_BACKWARD : 0) | cpu | (chroma ? MOTION_USE_CHROMA_MOTION : 0);
@@ -281,15 +290,30 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     }
   }
 
+  // divide: the output clip describes the sub-blocks (as MAnalyse), one more level after level 0
+  _ad_out = _ad;
+  _out_words = _payload_words;
+  if (_divide)
+  {
+    _ad_out.nBlkX = _ad.nBlkX * 2;
+    _ad_out.nBlkY = _ad.nBlkY * 2;
+    _ad_out.nBlkSizeX = _ad.nBlkSizeX / 2;
+    _ad_out.nBlkSizeY = _ad.nBlkSizeY / 2;
+    _ad_out.nOverlapX = _ad.nOverlapX / 2;
+    _ad_out.nOverlapY = _ad.nOverlapY / 2;
+    _ad_out.nLvCount = _ad.nLvCount + 1;
+    _out_words += 1 + _level_nblk[0] * 3 * 4;
+  }
+
   _header_size = std::max(int(4 + sizeof(_ad)), 256);
-  const int width_bytes = _header_size + _payload_words * 4;
+  const int width_bytes = _header_size + _out_words * 4;
   ClipFnc::format_vector_clip(vi, true, nbx, "rgb32", width_bytes, "MAnalyseP", env);
 
   // the consumers find the analysis data through this pointer (as MAnalyse)
 #if !defined(MV_64BIT)
-  vi.nchannels = reinterpret_cast<uintptr_t>(&_ad);
+  vi.nchannels = reinterpret_cast<uintptr_t>(&_ad_out);
 #else
-  uintptr_t p = reinterpret_cast<uintptr_t>(&_ad);
+  uintptr_t p = reinterpret_cast<uintptr_t>(&_ad_out);
   vi.nchannels = 0x80000000L | (int)(p >> 32);
   vi.sample_type = (int)(p & 0xffffffffUL);
 #endif
@@ -583,7 +607,7 @@ bool MVAnalyseP::pair_search(int n, int nref, PVideoFrame &dst, int *payload, IS
 // The vectors of a frame without a reference: zero vectors with a very big SAD, the validity word 0.
 void MVAnalyseP::write_default_payload(int *out) const
 {
-  out[0] = _payload_words;
+  out[0] = _out_words;
   out[1] = 0;
   int *o = out + 2;
   const int verybig = 3 * _gp.blk_x * _gp.blk_y * (1 << _ad.bits_per_pixel); // as MAnalyse
@@ -599,6 +623,63 @@ void MVAnalyseP::write_default_payload(int *out) const
     }
     o += o[0];
   }
+  // divide (as MAnalyse): the extra level with zero vectors, its length word instead of the marker
+  if (_divide)
+  {
+    const int nsub = _level_nblk[0] * 4;
+    o[0] = nsub * 3 + 1;
+    for (int b = 0; b < nsub; b++)
+    {
+      o[1 + b * 3] = 0;
+      o[2 + b * 3] = 0;
+      o[3 + b * 3] = verybig;
+    }
+  }
+}
+
+// divide (as MAnalyse): the extra level after the payload, marked by the length word 0xFFFFFFFF; each level-0 block
+// gives its 4 sub-blocks (2 x 2, rows of 2 * nBlkX) its SAD / 4 and its vector (divide 1, and every block of the frame
+// border), or with divide 2 per sub-block the median (per component) of the block's vector and the vectors of its
+// horizontal and vertical neighbours on the sub-block's side when that is one of the three vectors, else the block's
+void MVAnalyseP::write_divided(int *out) const
+{
+  const int nbx = _ad.nBlkX, nby = _ad.nBlkY, nblk = _level_nblk[0];
+  const int *in = out + _payload_words - nblk * 3; // level 0, the last level of the payload
+  int *o = out + _payload_words;
+  out[0] = _out_words;
+  o[0] = int(0xFFFFFFFFu);
+  o++;
+  const auto med3 = [](int a, int b, int c) { return std::max(std::min(a, b), std::min(std::max(a, b), c)); };
+  const int row = nbx * 3 * 2; // words of one row of sub-blocks
+  for (int by = 0; by < nby; by++)
+    for (int bx = 0; bx < nbx; bx++)
+    {
+      const int *v = in + (by * nbx + bx) * 3;
+      const bool inner = _divide == 2 && bx > 0 && bx < nbx - 1 && by > 0 && by < nby - 1;
+      for (int q = 0; q < 4; q++)
+      {
+        const int sx = q & 1, sy = q >> 1;
+        int *d = o + (2 * by + sy) * row + (2 * bx + sx) * 3;
+        if (inner)
+        {
+          const int *h = v + (sx ? 3 : -3), *w = v + (sy ? nbx * 3 : -nbx * 3);
+          d[0] = med3(v[0], h[0], w[0]);
+          d[1] = med3(v[1], h[1], w[1]);
+          // only an existing vector: a mixed median (x of one, y of another) gives the block's own vector
+          if (!((d[0] == v[0] && d[1] == v[1]) || (d[0] == h[0] && d[1] == h[1]) || (d[0] == w[0] && d[1] == w[1])))
+          {
+            d[0] = v[0];
+            d[1] = v[1];
+          }
+        }
+        else
+        {
+          d[0] = v[0];
+          d[1] = v[1];
+        }
+        d[2] = v[2] >> 2;
+      }
+    }
 }
 
 PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
@@ -610,7 +691,7 @@ PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
   PVideoFrame dst = env->NewVideoFrame(vi);
   unsigned char *p = dst->GetWritePtr();
   std::memcpy(p, &_header_size, sizeof(int));
-  std::memcpy(p + sizeof(int), &_ad, sizeof(_ad));
+  std::memcpy(p + sizeof(int), &_ad_out, sizeof(_ad_out));
   std::memset(p + sizeof(int) + sizeof(_ad), 0, _header_size - sizeof(int) - sizeof(_ad));
   int *payload = reinterpret_cast<int *>(p + _header_size);
 
@@ -637,6 +718,8 @@ PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
   if (!done)
     env->ThrowError("CudaMAnalyseP: the GPU search of frame %d failed (a GPU error, or an input the GPU cannot take); "
       "the new search has no CPU version", n);
+  if (_divide)
+    write_divided(reinterpret_cast<int *>(dst->GetWritePtr() + _header_size)); // dst: maybe the partner's frame
   if (_debug)
   {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -653,23 +736,27 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
 {
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
   // [debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b[scaleCSAD]i
+  // [truemotion]b[levels]i[divide]i
   // (threads: ignored, kept so that old scripts load)
-  // defaults as MAnalyse (truemotion=true), except blksize 16 / overlap 8 (block geometries for now: 8 / 4, 8 / 0, 16 / 8, 16 / 4, 16 / 0, 32 / 16, 32 / 8, 32 / 0)
+  // defaults as MAnalyse, except blksize 16 / overlap 8 (block geometries for now: 8 / 4, 8 / 0, 16 / 8, 16 / 4, 16 / 0, 32 / 16, 32 / 8, 32 / 0)
+  // and chroma=false; truemotion=false changes the defaults of lambda, lsad, pnew (and so pzero), plevel and global as
+  // MAnalyse
   const int blksize = args[3].AsInt(16);
-  const int pnew = args[7].AsInt(50);
+  const bool tm = args[24].AsBool(true);
+  const int pnew = args[7].AsInt(tm ? 50 : 0);
   return new MVAnalyseP(
     args[0].AsClip(),
     args[1].AsBool(false),                       // isb
     args[2].AsInt(1),                            // delta
     blksize,
     args[4].AsInt(8),                            // overlap
-    args[5].AsInt(1000 * blksize * blksize / 64), // lambda
-    args[6].AsInt(1200),                         // lsad
+    args[5].AsInt(tm ? 1000 * blksize * blksize / 64 : 0), // lambda
+    args[6].AsInt(tm ? 1200 : 400),              // lsad
     pnew,
     args[8].AsInt(pnew),                         // pzero
     args[9].AsInt(0),                            // pglobal
-    args[10].AsBool(true),                       // global
-    args[11].AsInt(1),                           // plevel
+    args[10].AsBool(tm),                         // global
+    args[11].AsInt(tm ? 1 : 0),                  // plevel
     args[12].AsBool(false),                      // chroma (4:2:0, 4:2:2)
     args[13].AsBool(false),                      // debug: timing on stderr
     args[15].AsInt(4),                           // search (0 one-time, 1 n-step, 2 diamond, 3 exhaustive, 4 hexagon, 5 UMH, 6 / 7 horizontal / vertical)
@@ -681,5 +768,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[21].AsBool(true),                       // meander
     args[22].AsBool(true),                       // batch: pair batch with the other direction's instance
     args[23].AsInt(0),                           // scaleCSAD (as MAnalyse)
+    args[25].AsInt(0),                           // levels (as MAnalyse: 0 all, < 0 all but that many coarsest)
+    args[26].AsInt(0),                           // divide (0, 1, 2 as MAnalyse)
     env);
 }

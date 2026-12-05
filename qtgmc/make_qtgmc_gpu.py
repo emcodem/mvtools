@@ -137,7 +137,7 @@ def main():
             return 'c.%s( %s )' % (fn, ', '.join('%s=%s' % (p.split()[0], extra.get(p.split()[0], p.split()[0])) for p in params))
         # the search arguments as QTGMC gives them to MAnalyse (the ones QTGMC leaves out stay undefined: the filter's defaults, which are MAnalyse's)
         pp = ['isb', 'delta', 'blksize', 'overlap', 'lambda', 'lsad', 'pnew', 'pzero', 'pglobal', 'global', 'plevel',
-              'search', 'searchparam', 'pelsearch', 'search_coarse', 'badSAD', 'badrange']
+              'search', 'searchparam', 'pelsearch', 'search_coarse', 'badSAD', 'badrange', 'truemotion', 'levels', 'divide']
 
         def pcall(fn):
             return 'c.%s( %s, chroma=chroma, scaleCSAD=scaleCSAD )' % (fn, ', '.join('%s=%s' % (q, q) for q in pp))
