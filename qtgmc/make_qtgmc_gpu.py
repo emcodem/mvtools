@@ -110,7 +110,7 @@ def main():
             'global QTGMC_gpu_nvof_preset = 2 # with QTGMC_gpu_nvof: 1 fast, 2 medium, 3 slow\n'
             'global QTGMC_gpu_nvenc = false # with QTGMC_gpu: MAnalyse vectors from the video encoder (CudaNVENCAnalyse of nvencmv.dll, not bit-exact); pel 4 and GPUs without NVENC ME use the exact search; QTGMC_gpu_nvof wins when both are set\n'
             'global QTGMC_gpu_nvenc_args = "" # with QTGMC_gpu_nvenc: further CudaNVENCAnalyse arguments, e.g. """, channels="yuv", qp=20"""\n'
-            'global QTGMC_searchp = false # true = MAnalyse vectors from the hierarchical tile search CudaMAnalyseP (GPU only: needs QTGMC_gpu = true, else an error); blksize 16 / overlap 8 or blksize 32 / overlap 16 or 8, pel 1 or 2, every search and search_coarse type (0..7), ChromaMotion with 4:2:0 / 4:2:2 clips (every QTGMC preset: Placebo .. Draft)\n'
+            'global QTGMC_searchp = false # true = MAnalyse vectors from the hierarchical tile search CudaMAnalyseP (GPU only: needs QTGMC_gpu = true, else an error); blksize 16 / overlap 8 or blksize 32 / overlap 16 or 8, pel 1, 2 or 4, DCT 0 only (other DCT values: an error), every search and search_coarse type (0..7), ChromaMotion with 4:2:0 / 4:2:2 clips (every QTGMC preset: Placebo .. Draft)\n'
             '# QTGMC_gpu_search, QTGMC_gpu_edi, QTGMC_gpu_out (not declared here): each part follows QTGMC_gpu unless the script sets it to false after Import\n'
             '#   _search: the search clip by cudafilters.dll (needs LoadPlugin of it); _edi: NNEDI3 by CudaNNEDI3; _out: the output side (MCompensate, MDegrain, resharp, limits, back blend, repair, noise restore)\n'
             'global QTGMC_gpu_tokens = true # with the GPU search clip: it stays on the device, MSuper / MAnalyse read it there\n'
@@ -137,7 +137,7 @@ def main():
             return 'c.%s( %s )' % (fn, ', '.join('%s=%s' % (p.split()[0], extra.get(p.split()[0], p.split()[0])) for p in params))
         # the search arguments as QTGMC gives them to MAnalyse (the ones QTGMC leaves out stay undefined: the filter's defaults, which are MAnalyse's)
         pp = ['isb', 'delta', 'blksize', 'overlap', 'lambda', 'lsad', 'pnew', 'pzero', 'pglobal', 'global', 'plevel',
-              'search', 'searchparam', 'pelsearch', 'search_coarse', 'badSAD', 'badrange', 'truemotion', 'levels', 'divide']
+              'search', 'searchparam', 'pelsearch', 'search_coarse', 'badSAD', 'badrange', 'truemotion', 'levels', 'divide', 'dct', 'temporal', 'trymany']
 
         def pcall(fn):
             return 'c.%s( %s, chroma=chroma, scaleCSAD=scaleCSAD )' % (fn, ', '.join('%s=%s' % (q, q) for q in pp))

@@ -141,8 +141,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   const SuperParams sp = GetSuperParams(vi);
   if (sp.nHeight <= 0 || sp.nHPad < 0 || sp.nVPad < 0 || sp.nPel < 1 || sp.nLevels < 1)
     env->ThrowError("%s: wrong super clip (pseudoaudio) parameters", me);
-  if (sp.nPel != 1 && sp.nPel != 2)
-    env->ThrowError("%s: only pel 1 and 2 for now (pel 4 is not supported)", me);
+  if (sp.nPel != 1 && sp.nPel != 2 && sp.nPel != 4)
+    env->ThrowError("%s: pel must be 1, 2 or 4", me);
   if (chroma && (sp.nModeYUV & UPLANE) == 0)
     env->ThrowError("%s: chroma=true needs a super clip with chroma (MSuper chroma=true)", me);
   if (sp.nEdgePadX != 0 || sp.nEdgePadY != 0)
@@ -222,8 +222,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: non-valid number of levels (%d)", me, _ad.nLvCount);
   if (_ad.nLvCount > sp.nLevels)
     env->ThrowError("%s: it is not enough levels in super clip (%d), while CudaMAnalyseP asks %d", me, sp.nLevels, _ad.nLvCount);
-  if (sp.nPel == 2 && _ad.nLvCount < 2)
-    env->ThrowError("%s: pel 2 needs at least 2 levels (a larger clip, or levels other than 1)", me);
+  if (sp.nPel > 1 && _ad.nLvCount < 2)
+    env->ThrowError("%s: pel %d needs at least 2 levels (a larger clip, or levels other than 1)", me, sp.nPel);
 
   const int cpu = conv_cpuf_flags_to_cpu(env->GetCPUFlags());
   _ad.nFlags = MOTION_USE_ISSE | (isb ? MOTION_IS_BACKWARD : 0) | cpu | (chroma ? MOTION_USE_CHROMA_MOTION : 0);
@@ -736,11 +736,19 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
 {
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
   // [debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b[scaleCSAD]i
-  // [truemotion]b[levels]i[divide]i
+  // [truemotion]b[levels]i[divide]i[dct]i[temporal]b[trymany]b
   // (threads: ignored, kept so that old scripts load)
   // defaults as MAnalyse, except blksize 16 / overlap 8 (block geometries for now: 8 / 4, 8 / 0, 16 / 8, 16 / 4, 16 / 0, 32 / 16, 32 / 8, 32 / 0)
   // and chroma=false; truemotion=false changes the defaults of lambda, lsad, pnew (and so pzero), plevel and global as
   // MAnalyse
+  // [dct]i[temporal]b[trymany]b: MAnalyse options that are not supported yet; accepted only at their MAnalyse defaults
+  // so that a caller passing MAnalyse's arguments gets an error instead of a silently different search
+  if (args[27].AsInt(0) != 0)
+    env->ThrowError("CudaMAnalyseP: dct=%d is not supported yet (only dct=0, plain SAD)", args[27].AsInt(0));
+  if (args[28].AsBool(false))
+    env->ThrowError("CudaMAnalyseP: temporal=true is not supported yet");
+  if (args[29].AsBool(false))
+    env->ThrowError("CudaMAnalyseP: trymany=true is not supported yet");
   const int blksize = args[3].AsInt(16);
   const bool tm = args[24].AsBool(true);
   const int pnew = args[7].AsInt(tm ? 50 : 0);

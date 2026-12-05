@@ -91,8 +91,9 @@ namespace
     int cu0, cu1, cu2, cu3;
     int cv0, cv1, cv2, cv3;
     int bsz, ov, stp;
+    int lo0, lstr, cstr;
   };
-  static_assert(sizeof(G1Args) == 54 * sizeof(int), "G1Args layout");
+  static_assert(sizeof(G1Args) == 57 * sizeof(int), "G1Args layout");
 
   // the Slang struct G1ClrArgs
   struct G1ClrArgs
@@ -438,7 +439,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   if (ch && (sp->x_ratio_uv != 2 || (sp->y_ratio_uv != 1 && sp->y_ratio_uv != 2) || gp->chroma_sad_scale < -2
     || gp->chroma_sad_scale > 2))
     return -4;
-  if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || (sp->pel != 1 && sp->pel != 2) || (sp->pel == 2 && nl < 2)
+  if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || (sp->pel != 1 && sp->pel != 2 && sp->pel != 4) || (sp->pel > 1 && nl < 2)
     || sp->levels != nl || nl < 1
     || nl > MVCUDA_MAX_LEVELS || gp->blk_y != gp->blk_x || gp->overlap_y != gp->overlap_x
     || !((gp->blk_x == 8 && (gp->overlap_x == 4 || gp->overlap_x == 0))
@@ -655,6 +656,34 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       a.cv1 = cv[1];
       a.cv2 = cv[2];
       a.cv3 = cv[3];
+      // pel 4 (level 0): the 16 sub-sample planes of U and V at equal distances from cu0 / cv0
+      if (l == 0 && sp->pel == 4)
+      {
+        const ptrdiff_t d = (const char *)pu.sub[1] - (const char *)pu.sub[0];
+        for (int j = 0; j < 16; j++)
+          if (j >= pu.nsub || (const char *)pu.sub[j] - (const char *)pu.sub[0] != j * d
+            || (const char *)pv.sub[j] - (const char *)pv.sub[0] != j * d || d % 4)
+            return cudaErrorInvalidValue;
+        a.cstr = (int)(d / esize);
+      }
+    }
+    // pel 4 (level 0): the reference's 16 luma sub-sample planes are read from the super frame buffer (both supers the
+    // same layout, the planes at equal distances): offset of plane 0 and the distance, in samples
+    if (l == 0 && sp->pel == 4)
+    {
+      const mvc::DevPlane &py = sa->pl[0];
+      if (!sa->block || !sb->block || sa->block_bytes != sb->block_bytes || py.nsub != 16)
+        return cudaErrorInvalidValue;
+      const ptrdiff_t o0 = (const char *)py.sub[0] - (const char *)sa->block;
+      const ptrdiff_t d = (const char *)py.sub[1] - (const char *)py.sub[0];
+      for (int j = 0; j < 16; j++)
+        if ((const char *)py.sub[j] - (const char *)sa->block != o0 + j * d
+          || (const char *)sb->pl[0].sub[j] - (const char *)sb->block != o0 + j * d)
+          return cudaErrorInvalidValue;
+      if (o0 % 4 || d % 4 || (o0 + 16 * d) / esize > 0x7FFFFFFF)
+        return cudaErrorInvalidValue;
+      a.lo0 = (int)(o0 / esize);
+      a.lstr = (int)(d / esize);
     }
     const int pel = a.pel;
     const bool top = l == nl - 1;
@@ -663,6 +692,15 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     const bool box1 = a.rad == 1 && (a.st == 3 || a.st == 4), box2 = a.st == 3 && a.rad == 2;
     // pel 2: the reference's sub-sample planes (horizontal half, vertical half, both)
     const auto bind_subs = [&](mvg::Args &x) {
+      if (pel == 4)
+      {
+        // pel 4: the whole super frame buffers (r1h: the reference's, pair q1h: frame A's); the rest unused
+        const uint32_t *bb = (const uint32_t *)sb->block, *ba = (const uint32_t *)sa->block;
+        x.ro("r4h", bb).ro("r1h", bb).ro("r4v", bb).ro("r1v", bb).ro("r4d", bb).ro("r1d", bb);
+        if (x2)
+          x.ro("q4h", ba).ro("q1h", ba).ro("q4v", ba).ro("q1v", ba).ro("q4d", ba).ro("q1d", ba);
+        return;
+      }
       x.ro("r4h", (const uint32_t *)pr.sub[1])
         .ro("r1h", (const uint32_t *)pr.sub[1])
         .ro("r4v", (const uint32_t *)pr.sub[2])
@@ -698,7 +736,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       .ro("s1", (const uint32_t *)ps.sub[0])
       .ro("r4", (const uint32_t *)pr.sub[0])
       .ro("r1", (const uint32_t *)pr.sub[0]);
-    if (pel == 2)
+    if (pel >= 2)
       bind_subs(k);
     // chroma: the whole super buffers (single: source, reference; pair: frame A, frame B)
     if (ch)
@@ -718,8 +756,11 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     }
     binp1(k);
     if (s == nl + 2)
-      return pel == 2 ? mvg::dispatch(G1KB(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, k)
+      return pel == 4 ? mvg::dispatch(G1KB(k_g1_bres_p4), dim3(BGRID, 1, gz), dim3(64), st, k)
+           : pel == 2 ? mvg::dispatch(G1KB(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, k)
                       : mvg::dispatch(G1KB(k_g1_bres), dim3(BGRID, 1, gz), dim3(64), st, k);
+    if (pel == 4)
+      return mvg::dispatch(G1KB(k_g1_plain_p4), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     if (pel == 2)
       return mvg::dispatch(G1KB(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     if (top)
