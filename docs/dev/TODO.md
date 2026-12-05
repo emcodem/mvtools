@@ -73,9 +73,14 @@ Mark an item done by deleting it here (the commit message says what was done). *
   inter-group waits) is the Vulkan default; branch sdiag-speed (not merged) cuts its dispatches 965 -> 406 per call.
   Check whether `k_wave` / `k_wavg` (ChromaMotion, Slower and up) still run on the CPU there.
 - Vulkan, new search (CudaMAnalyseP, branch gpu-native-search, not merged; the pass-based search was removed there
-  2026-12-05): Vulkan ~= CUDA in the full QTGMC chain (HD Fast 634 vs 654 fps, SD Fast 2457 vs 2408), search alone
-  79.5 vs 54 us (8 bit, 2026-12-05). Takes blksize 16 / overlap 8, pel 1 / 2, search / search_coarse 3 / 4 only; QTGMC
-  uses it only with `QTGMC_searchp = true`. That branch defaults to 6 Vulkan queues, slang-port to 2: **User**.
+  2026-12-05): Vulkan ~= CUDA in the full QTGMC chain (HD Fast 634 vs 654 fps, SD Fast 2457 vs 2408; 2026-12-03,
+  Vulkan at 2 queues), search alone 79.5 vs 54 us (8 bit, 2026-12-05, Vulkan at 6 queues). Takes blksize 16 /
+  overlap 8, pel 1 / 2, search / search_coarse 3 / 4 only; QTGMC uses it only with `QTGMC_searchp = true`.
+  That branch defaults to 6 Vulkan queues (887365c), slang-port to 2: **User**. Measured so far (RTX 5090, search
+  alone, HD, Prefetch 8, us per search): 2 queues 115.9, 4 101.6, 6 90.4, 8 90.9; Prefetch 1 unchanged; soak at 6
+  queues 97 short runs clean, md5 equal. Not measured: the full QTGMC chain at 2 vs 6 queues with the new search
+  (next: steady-state bench422 QTGMC Fast HD, Vulkan, 2 vs 6), other GPUs (A4000, RTX 5050, Intel iGPU: only 2
+  queues so far), long runs at 6 queues.
 - VapourSynth, Windows: when an `avstp.dll` can be found through the DLL search path (e.g. the working directory),
   the CPU mvtools search runs in avstp slices while the GPU assumes one slice, so `Cuda*` and CPU results differ
   (seen 2026-12-01 with the bundle's examples run from a folder holding avstp.dll; the 2026-11-27 bundle does the
