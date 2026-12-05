@@ -365,6 +365,7 @@ GpuBackend::GpuBackend()
   , producer_unregister(nullptr)
   , compensate(nullptr)
   , degrain(nullptr)
+  , degrain_vec(nullptr)
   , _usable(false)
   , _why("the GPU library was not loaded")
   , _users(0)
@@ -421,6 +422,7 @@ GpuBackend::GpuBackend()
   producer_unregister = reinterpret_cast<decltype(producer_unregister)>(dynlib::symbol(lib, "mvcuda_producer_unregister"));
   compensate = reinterpret_cast<decltype(compensate)>(dynlib::symbol(lib, "mvcuda_compensate"));
   degrain = reinterpret_cast<decltype(degrain)>(dynlib::symbol(lib, "mvcuda_degrain"));
+  degrain_vec = reinterpret_cast<decltype(degrain_vec)>(dynlib::symbol(lib, "mvcuda_degrain_vec")); // optional
   const bool exports_ok = version != nullptr && count != nullptr && cache_clear != nullptr && recalc_token != nullptr && flow_token != nullptr
     && frame_upload_keyed != nullptr && frame_upload != nullptr && flow_token_host != nullptr && analyse_token != nullptr && frame_download != nullptr
     && token_regenerate != nullptr && token_pin != nullptr && token_unpin != nullptr && producer_register != nullptr && producer_unregister != nullptr

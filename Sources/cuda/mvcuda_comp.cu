@@ -25,6 +25,13 @@
 #include <cstring>
 #include <vector>
 
+namespace mvc
+{
+  // (mvcuda_frames.cu) pinned host memory -> upload buffer on the upload stream, the pipeline stream ordered after it;
+  // false when nothing could be queued
+  bool up_copy(void *d, void *pin, size_t bytes, cudaEvent_t *done);
+}
+
 namespace
 {
   const int MAXR = 2 * MVCUDA_MAX_DEGRAIN; // reference frames of one call
@@ -40,6 +47,8 @@ namespace
       && a.f.x_ratio_uv == b.f.x_ratio_uv && a.f.y_ratio_uv == b.f.y_ratio_uv;
   }
 
+  constexpr int DTAB_NT = 128; // group size of the Slang degrain table kernel (comp.slang DTAB_NT)
+
   int log2i(int v)
   {
     int l = 0;
@@ -48,12 +57,14 @@ namespace
     return l;
   }
 
-  // refs: nref reference tokens (compensate 1, degrain 2 * L: backward / forward of each radius in turn)
+  // refs: nref reference tokens (compensate 1, degrain 2 * L: backward / forward of each radius in turn). The block table:
+  // blocks (host), or (degrain) made on the device from vec
   template <int MODE>
   int run(const MvCudaBlockGeom *g, int L, unsigned long long t_src, const unsigned long long *t_refs, int nref,
-    unsigned long long t_fill, const int *blocks, int plane_mask, unsigned long long producer, int frame, MvCudaTokenHeader *out)
+    unsigned long long t_fill, const int *blocks, const MvCudaDegrainVectors *vec, int plane_mask, unsigned long long producer,
+    int frame, MvCudaTokenHeader *out)
   {
-    if (!g || !blocks || !out || g->n_blk_x < 1 || g->n_blk_y < 1 || g->blk_x < 1 || g->blk_y < 1 || g->ov_x >= g->blk_x || g->ov_y >= g->blk_y
+    if (!g || (!blocks && !(MODE == 1 && vec && L <= 6)) || !out || g->n_blk_x < 1 || g->n_blk_y < 1 || g->blk_x < 1 || g->blk_y < 1 || g->ov_x >= g->blk_x || g->ov_y >= g->blk_y
       || ((g->ov_x || g->ov_y) && (!g->win_luma)) || (g->pel != 1 && g->pel != 2) || g->hpad < 0 || g->vpad < 0 || nref < 1 || nref > MAXR)
       return -4;
     if (!mvc::use_device())
@@ -94,16 +105,85 @@ namespace
     // one upload per call: the block table, then (with overlap) the luma and the chroma windows; the windows are constant
     // per filter but small, and sending them along keeps the API stateless
     const size_t win_bytes = ov ? (wl + (f.planes == 3 ? wc : 0)) * sizeof(short) : 0;
-    const size_t up_bytes = bbytes + win_bytes;
-    std::vector<unsigned char> host(up_bytes);
-    std::memcpy(host.data(), blocks, (size_t)nblocks * stride * sizeof(int)); // (the padding stays zero)
-    if (ov)
+    unsigned char *d_up = nullptr;
+    size_t up_bytes = bbytes + win_bytes;
+    mvc_slang_comp::DtabLaunch dl = {};
+    if (blocks)
     {
-      std::memcpy(host.data() + bbytes, g->win_luma, wl * sizeof(short));
-      if (f.planes == 3)
-        std::memcpy(host.data() + bbytes + wl * sizeof(short), g->win_chroma, wc * sizeof(short));
+      std::vector<unsigned char> host(up_bytes);
+      std::memcpy(host.data(), blocks, (size_t)nblocks * stride * sizeof(int)); // (the padding stays zero)
+      if (ov)
+      {
+        std::memcpy(host.data() + bbytes, g->win_luma, wl * sizeof(short));
+        if (f.planes == 3)
+          std::memcpy(host.data() + bbytes + wl * sizeof(short), g->win_chroma, wc * sizeof(short));
+      }
+      d_up = (unsigned char *)mvc::pipe_upload(host.data(), up_bytes);
     }
-    unsigned char *d_up = (unsigned char *)mvc::pipe_upload(host.data(), up_bytes);
+    else
+    {
+      // the table is made on the device (k_cb_dtab) in front of the windows: only the windows and the vector data of the
+      // usable clips go up, in one copy from a pinned buffer straight into the upload buffer behind the table space
+      dl.L = L;
+      dl.nb = nblocks;
+      const size_t vbytes = (size_t)nblocks * 3 * sizeof(int);
+      const size_t vbase = (bbytes + win_bytes + 15) & ~(size_t)15;
+      size_t vend = vbase;
+      for (int c = 0; c < 2 * L; c++)
+      {
+        const int k = c < L ? c : c - L;
+        const int *vp = c < L ? vec->vec_b[k] : vec->vec_f[k];
+        const int th = c < L ? vec->thsad_b[k] : vec->thsad_f[k], thc = c < L ? vec->thsadc_b[k] : vec->thsadc_f[k];
+        if (th < 0 || th >= MVCUDA_DEGRAIN_TH_MAX || thc < 0 || thc >= MVCUDA_DEGRAIN_TH_MAX)
+          return -4;
+        dl.th[c] = th;
+        dl.thc[c] = thc;
+        dl.voff[c] = vp ? (int)(vend / sizeof(int)) : -1;
+        vend += vp ? vbytes : 0;
+      }
+      up_bytes = vend;
+      d_up = (unsigned char *)mvc::up_alloc(up_bytes);
+      if (!d_up)
+        return -2;
+      const size_t n = up_bytes - bbytes;
+      unsigned char *pin = (unsigned char *)mvc::pin_alloc(n);
+      std::vector<unsigned char> heap;
+      unsigned char *h = pin;
+      if (!h)
+      {
+        heap.resize(n);
+        h = heap.data();
+      }
+      if (ov)
+      {
+        std::memcpy(h, g->win_luma, wl * sizeof(short));
+        if (f.planes == 3)
+          std::memcpy(h + wl * sizeof(short), g->win_chroma, wc * sizeof(short));
+      }
+      for (int c = 0; c < 2 * L; c++)
+        if (dl.voff[c] >= 0)
+        {
+          const int k = c < L ? c : c - L;
+          std::memcpy(h + (size_t)dl.voff[c] * sizeof(int) - bbytes, c < L ? vec->vec_b[k] : vec->vec_f[k], vbytes);
+        }
+      if (!pin || !mvc::up_copy(d_up + bbytes, pin, n, nullptr))
+      {
+        // no pinned buffer or no upload stream: a synchronous copy on the pipeline stream
+        bool ok = true;
+        mvc::pipe_call([&](cudaStream_t s) {
+          ok = cudaMemcpyAsync(d_up + bbytes, h, n, cudaMemcpyHostToDevice, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
+        });
+        if (pin)
+          mvc::pin_free(pin, n);
+        if (!ok)
+        {
+          cudaGetLastError();
+          mvc::up_free(d_up, up_bytes);
+          return -2;
+        }
+      }
+      dl.up = d_up;
+    }
     if (!d_up)
       return -2;
     const int bps = f.bytes_per_sample;
@@ -168,7 +248,13 @@ namespace
           }
       }
     }
-    mvc::pipe_submit([=](cudaStream_t s) { mvc_slang_comp::blocks(grid, BLK_NT, s, bl); });
+    if (blocks)
+      mvc::pipe_submit([=](cudaStream_t s) { mvc_slang_comp::blocks(grid, BLK_NT, s, bl); });
+    else
+      mvc::pipe_submit([=](cudaStream_t s) {
+        mvc_slang_comp::dtab(dim3((unsigned)((nblocks + DTAB_NT - 1) / DTAB_NT)), DTAB_NT, s, dl);
+        mvc_slang_comp::blocks(grid, BLK_NT, s, bl);
+      });
     mvc::up_free(d_up, up_bytes); // reused once the pipeline stream has passed this point
     mvc::frame_put(dst, producer, frame, *out);
     return 0;
@@ -247,7 +333,7 @@ namespace mvc
 extern "C" int mvcuda_compensate(const MvCudaBlockGeom *g, unsigned long long src, unsigned long long ref, unsigned long long fill,
   const int *blocks, unsigned long long producer, int frame, MvCudaTokenHeader *out)
 {
-  return run<0>(g, 1, src, &ref, 1, fill, blocks, 7, producer, frame, out);
+  return run<0>(g, 1, src, &ref, 1, fill, blocks, nullptr, 7, producer, frame, out);
 }
 
 extern "C" int mvcuda_degrain(const MvCudaBlockGeom *g, int level, unsigned long long src, const unsigned long long *ref_b,
@@ -261,5 +347,20 @@ extern "C" int mvcuda_degrain(const MvCudaBlockGeom *g, int level, unsigned long
     refs[2 * k] = ref_b[k];
     refs[2 * k + 1] = ref_f[k];
   }
-  return run<1>(g, level, src, refs, 2 * level, src, blocks, plane_mask, producer, frame, out);
+  return run<1>(g, level, src, refs, 2 * level, src, blocks, nullptr, plane_mask, producer, frame, out);
+}
+
+extern "C" int mvcuda_degrain_vec(const MvCudaBlockGeom *g, int level, unsigned long long src, const unsigned long long *ref_b,
+  const unsigned long long *ref_f, const MvCudaDegrainVectors *v, int plane_mask, unsigned long long producer, int frame,
+  MvCudaTokenHeader *out)
+{
+  if (level < 1 || level > 6 || !ref_b || !ref_f || !v)
+    return -4;
+  unsigned long long refs[MAXR];
+  for (int k = 0; k < level; k++)
+  {
+    refs[2 * k] = ref_b[k];
+    refs[2 * k + 1] = ref_f[k];
+  }
+  return run<1>(g, level, src, refs, 2 * level, src, nullptr, v, plane_mask, producer, frame, out);
 }

@@ -811,6 +811,27 @@ MVCUDA_API void mvcuda_conv_free(unsigned long long conv);
 MVCUDA_API int mvcuda_conv_run(unsigned long long conv, const unsigned long long src[2], const MvCudaFrameFormat *out_fmt,
   unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
+// ---- MDegrain with the per-block table made on the device ------------------------------------------------------------
+// The vector data of one MDegrain call: vec_b[k] / vec_f[k] = the finest level of the backward / forward vector clip of
+// radius k + 1 as the vector stream holds it (n_blk_x * n_blk_y blocks of 3 ints: x, y, SAD), NULL when that direction is
+// not usable (weight 0, vector 0). thsad_* / thsadc_*: the luma / chroma SAD thresholds of each clip, each below
+// MVCUDA_DEGRAIN_TH_MAX (in that range the integer weight below is exactly DegrainWeight's double expression).
+#define MVCUDA_DEGRAIN_TH_MAX (1 << 22)
+typedef struct
+{
+  const int *vec_b[MVCUDA_MAX_DEGRAIN];
+  const int *vec_f[MVCUDA_MAX_DEGRAIN];
+  int thsad_b[MVCUDA_MAX_DEGRAIN], thsad_f[MVCUDA_MAX_DEGRAIN];
+  int thsadc_b[MVCUDA_MAX_DEGRAIN], thsadc_f[MVCUDA_MAX_DEGRAIN];
+} MvCudaDegrainVectors;
+
+// mvcuda_degrain with the block table of mvcuda_degrain made on the device from v: per clip the weight
+// w = SAD < th ? (256 * (th^2 - SAD^2)) / (th^2 + SAD^2) : 0 (integer division), then normalised as MVDegrainX's
+// norm_weights: sum = 257 + all w, each w = w * 256 / sum, WSrc = 256 - their sum (luma with thsad, chroma with thsadc).
+// The vector data goes up in one copy with the overlap windows. Same returns as mvcuda_degrain.
+MVCUDA_API int mvcuda_degrain_vec(const MvCudaBlockGeom *g, int level, unsigned long long src, const unsigned long long *ref_b,
+  const unsigned long long *ref_f, const MvCudaDegrainVectors *v, int plane_mask, unsigned long long producer, int frame,
+  MvCudaTokenHeader *out);
 
 #ifdef __cplusplus
 }

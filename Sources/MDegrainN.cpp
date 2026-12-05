@@ -879,13 +879,31 @@ int MDegrainN::gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader *ou
 int MDegrainN::gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, ::PVideoFrame *props_src)
 {
   const int L = _trad;
+  GpuBackend &gpu = GpuBackend::instance();
+  // the block table made on the device from the vector frames' finest level (no parse into the block objects), when the
+  // library has it and the thresholds are in its exact range
+  bool dev_table = gpu.degrain_vec != nullptr && L <= 6;
+  for (int k = 0; k < L * 2 && dev_table; ++k)
+    dev_table = _mv_clip_arr[k]._thsad >= 0 && _mv_clip_arr[k]._thsad < MVCUDA_DEGRAIN_TH_MAX
+      && _mv_clip_arr[k]._thsadc >= 0 && _mv_clip_arr[k]._thsadc < MVCUDA_DEGRAIN_TH_MAX;
+  ::PVideoFrame mvf[MAX_TEMP_RAD * 2]; // held until the vector data has gone up
+  const int *vec[MAX_TEMP_RAD * 2] = {};
   for (int k2 = 0; k2 < L * 2; ++k2)
   {
     const int k = reorder_ref(k2);
     MVClip &mv_clip = *(_mv_clip_arr[k]._clip_sptr);
-    ::PVideoFrame mv = mv_clip.GetFrame(n, env);
-    mv_clip.Update(mv, env);
-    _usable_flag_arr[k] = mv_clip.IsUsable();
+    mvf[k] = mv_clip.GetFrame(n, env);
+    if (dev_table)
+    {
+      bool usable = false;
+      vec[k] = mv_clip.Level0(mvf[k], env, usable);
+      _usable_flag_arr[k] = usable;
+    }
+    else
+    {
+      mv_clip.Update(mvf[k], env);
+      _usable_flag_arr[k] = mv_clip.IsUsable();
+    }
     const int offset = ((k & 1) ? 1 : -1) * (1 + (k >> 1)); // SkipFrame, as cpu_frame
     if (_skip_frame != 0 && offset == _skip_frame)
       _usable_flag_arr[k] = false;
@@ -916,6 +934,41 @@ int MDegrainN::gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, 
     }
   }
 
+  const int mask = ((_yuvplanes & YPLANE) ? 1 : 0) | ((_yuvplanes & UPLANE & _nsupermodeyuv) ? 2 : 0)
+    | ((_yuvplanes & VPLANE & _nsupermodeyuv) ? 4 : 0);
+  MvCudaBlockGeom g = {};
+  g.blk_x = nBlkSizeX;
+  g.blk_y = nBlkSizeY;
+  g.ov_x = nOverlapX;
+  g.ov_y = nOverlapY;
+  g.n_blk_x = nBlkX;
+  g.n_blk_y = nBlkY;
+  g.pel = nPel;
+  g.hpad = _gpu_hpad;
+  g.vpad = _gpu_vpad;
+  if (nOverlapX > 0 || nOverlapY > 0)
+  {
+    g.win_luma = _overwins->GetWindow(0);
+    g.win_chroma = _overwins_uv->GetWindow(0);
+  }
+  if (dev_table)
+  {
+    // use_block_y / use_block_uv + norm_weights per block on the device (the same normalisation as MVDegrainX's)
+    MvCudaDegrainVectors v = {};
+    for (int j = 0; j < L; j++)
+    {
+      const int kb = 2 * j, kf = 2 * j + 1;
+      v.vec_b[j] = _usable_flag_arr[kb] ? vec[kb] : nullptr;
+      v.vec_f[j] = _usable_flag_arr[kf] ? vec[kf] : nullptr;
+      v.thsad_b[j] = _mv_clip_arr[kb]._thsad;
+      v.thsad_f[j] = _mv_clip_arr[kf]._thsad;
+      v.thsadc_b[j] = _mv_clip_arr[kb]._thsadc;
+      v.thsadc_f[j] = _mv_clip_arr[kf]._thsadc;
+    }
+    return gpu.with_inputs(in, 1 + 2 * L, env, [&](const unsigned long long *tk) {
+      return gpu.degrain_vec(&g, L, tk[0], tk + 1, tk + 1 + L, &v, mask, _producer, n, &h);
+    });
+  }
   // per block: the vectors, then the normalised weights of luma and chroma: [src, backward 1..L, forward 1..L]
   const int nb = nBlkX * nBlkY;
   const int stride = 4 * L + 2 * (1 + 2 * L);
@@ -958,25 +1011,6 @@ int MDegrainN::gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, 
       }
     }
   }
-  const int mask = ((_yuvplanes & YPLANE) ? 1 : 0) | ((_yuvplanes & UPLANE & _nsupermodeyuv) ? 2 : 0)
-    | ((_yuvplanes & VPLANE & _nsupermodeyuv) ? 4 : 0);
-
-  MvCudaBlockGeom g = {};
-  g.blk_x = nBlkSizeX;
-  g.blk_y = nBlkSizeY;
-  g.ov_x = nOverlapX;
-  g.ov_y = nOverlapY;
-  g.n_blk_x = nBlkX;
-  g.n_blk_y = nBlkY;
-  g.pel = nPel;
-  g.hpad = _gpu_hpad;
-  g.vpad = _gpu_vpad;
-  if (nOverlapX > 0 || nOverlapY > 0)
-  {
-    g.win_luma = _overwins->GetWindow(0);
-    g.win_chroma = _overwins_uv->GetWindow(0);
-  }
-  GpuBackend &gpu = GpuBackend::instance();
   return gpu.with_inputs(in, 1 + 2 * L, env, [&](const unsigned long long *tk) {
     return gpu.degrain(&g, L, tk[0], tk + 1, tk + 1 + L, blocks.data(), mask, _producer, n, &h);
   });

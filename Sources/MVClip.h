@@ -65,6 +65,10 @@ public :
 //                       bool compy, bool compu, bool compv) const;
 
   void				Update (PVideoFrame &fn, IScriptEnvironment *env); // v1.4.13
+  // Update + IsUsable without the parse into the block objects (they keep their previous contents): the finest level's
+  // vectors in fn (N_PER_BLOCK ints per block, valid while fn is held), usable as IsUsable() after Update. The same
+  // stream checks (errors) as Update.
+  const int *		Level0 (PVideoFrame &fn, IScriptEnvironment *env, bool &usable) const;
   void				use_ref_frame (int &ref_index, bool &usable_flag, PClip &super, int n, IScriptEnvironment *env_ptr);
   void				use_ref_frame (PVideoFrame &ref, bool &usable_flag, PClip &super, int n, IScriptEnvironment *env_ptr);
 

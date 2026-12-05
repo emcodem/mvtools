@@ -613,19 +613,38 @@ int MVDegrainX::gpu_make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h, P
 {
   const int L = level;
   bool usableF[MAX_DEGRAIN] = {}, usableB[MAX_DEGRAIN] = {};
+  GpuBackend &gpu = GpuBackend::instance();
+  // the block table made on the device from the vector frames' finest level (no parse into the block objects), when the
+  // library has it and the thresholds are in its exact range
+  const bool dev_table = gpu.degrain_vec != nullptr && L <= 6 && thSAD >= 0 && thSAD < MVCUDA_DEGRAIN_TH_MAX
+    && thSADC >= 0 && thSADC < MVCUDA_DEGRAIN_TH_MAX;
+  PVideoFrame mvF[MAX_DEGRAIN], mvB[MAX_DEGRAIN]; // held until the vector data has gone up
+  const int *vecF[MAX_DEGRAIN] = {}, *vecB[MAX_DEGRAIN] = {};
   GpuScope sc_vec("degrain: vector GetFrame (upstream analyses)");
   // the vector frames in the CPU path's order
   for (int j = L - 1; j >= 0; j--)
   {
-    PVideoFrame mv = mvClipF[j]->GetFrame(n, env);
-    mvClipF[j]->Update(mv, env);
-    usableF[j] = mvClipF[j]->IsUsable() && skip_frame != j + 1; // SkipFrame (MDegrainN): +k = frame n - k
+    mvF[j] = mvClipF[j]->GetFrame(n, env);
+    if (dev_table)
+      vecF[j] = mvClipF[j]->Level0(mvF[j], env, usableF[j]);
+    else
+    {
+      mvClipF[j]->Update(mvF[j], env);
+      usableF[j] = mvClipF[j]->IsUsable();
+    }
+    usableF[j] = usableF[j] && skip_frame != j + 1; // SkipFrame (MDegrainN): +k = frame n - k
   }
   for (int j = 0; j < L; j++)
   {
-    PVideoFrame mv = mvClipB[j]->GetFrame(n, env);
-    mvClipB[j]->Update(mv, env);
-    usableB[j] = mvClipB[j]->IsUsable() && skip_frame != -(j + 1); // SkipFrame: -k = frame n + k
+    mvB[j] = mvClipB[j]->GetFrame(n, env);
+    if (dev_table)
+      vecB[j] = mvClipB[j]->Level0(mvB[j], env, usableB[j]);
+    else
+    {
+      mvClipB[j]->Update(mvB[j], env);
+      usableB[j] = mvClipB[j]->IsUsable();
+    }
+    usableB[j] = usableB[j] && skip_frame != -(j + 1); // SkipFrame: -k = frame n + k
   }
   sc_vec.stop();
   GpuScope sc_in("degrain: source + reference GetFrame");
@@ -667,6 +686,39 @@ int MVDegrainX::gpu_make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h, P
   }
 
   sc_in.stop();
+  const int mask = ((YUVplanes & YPLANE) ? 1 : 0) | ((YUVplanes & UPLANE & nSuperModeYUV) ? 2 : 0)
+    | ((YUVplanes & VPLANE & nSuperModeYUV) ? 4 : 0);
+  MvCudaBlockGeom g = {};
+  g.blk_x = nBlkSizeX;
+  g.blk_y = nBlkSizeY;
+  g.ov_x = nOverlapX;
+  g.ov_y = nOverlapY;
+  g.n_blk_x = nBlkX;
+  g.n_blk_y = nBlkY;
+  g.pel = nPel;
+  g.hpad = _gpu_hpad;
+  g.vpad = _gpu_vpad;
+  if (nOverlapX > 0 || nOverlapY > 0)
+  {
+    g.win_luma = OverWins->GetWindow(0);
+    g.win_chroma = OverWinsUV->GetWindow(0);
+  }
+  if (dev_table)
+  {
+    // use_block_y / use_block_uv + NORMWEIGHTS per block on the device
+    MvCudaDegrainVectors v = {};
+    for (int j = 0; j < L; j++)
+    {
+      v.vec_b[j] = usableB[j] ? vecB[j] : nullptr;
+      v.vec_f[j] = usableF[j] ? vecF[j] : nullptr;
+      v.thsad_b[j] = v.thsad_f[j] = thSAD;
+      v.thsadc_b[j] = v.thsadc_f[j] = thSADC;
+    }
+    GpuScope sc_gpu("degrain: inputs + GPU call");
+    return gpu.with_inputs(in, 1 + 2 * L, env, [&](const unsigned long long *tk) {
+      return gpu.degrain_vec(&g, L, tk[0], tk + 1, tk + 1 + L, &v, mask, _producer, n, &h);
+    });
+  }
   GpuScope sc_tab("degrain: block table (host)");
   // per block: vectors and the normalised weights for luma and chroma, as use_block_y / use_block_uv + NORMWEIGHTS
   const int nb = nBlkX * nBlkY;
@@ -713,27 +765,8 @@ int MVDegrainX::gpu_make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h, P
       }
     }
   }
-  const int mask = ((YUVplanes & YPLANE) ? 1 : 0) | ((YUVplanes & UPLANE & nSuperModeYUV) ? 2 : 0)
-    | ((YUVplanes & VPLANE & nSuperModeYUV) ? 4 : 0);
-
-  MvCudaBlockGeom g = {};
-  g.blk_x = nBlkSizeX;
-  g.blk_y = nBlkSizeY;
-  g.ov_x = nOverlapX;
-  g.ov_y = nOverlapY;
-  g.n_blk_x = nBlkX;
-  g.n_blk_y = nBlkY;
-  g.pel = nPel;
-  g.hpad = _gpu_hpad;
-  g.vpad = _gpu_vpad;
-  if (nOverlapX > 0 || nOverlapY > 0)
-  {
-    g.win_luma = OverWins->GetWindow(0);
-    g.win_chroma = OverWinsUV->GetWindow(0);
-  }
   sc_tab.stop();
   GpuScope sc_gpu("degrain: inputs + GPU call");
-  GpuBackend &gpu = GpuBackend::instance();
   return gpu.with_inputs(in, 1 + 2 * L, env, [&](const unsigned long long *tk) {
     return gpu.degrain(&g, L, tk[0], tk + 1, tk + 1 + L, blocks.data(), mask, _producer, n, &h);
   });

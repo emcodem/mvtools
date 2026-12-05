@@ -434,6 +434,95 @@ CB_ENTRIES(2, uint8_t, false, u8)
 CB_ENTRIES(1, uint16_t, true, u16)
 CB_ENTRIES(2, uint16_t, true, u16)
 
+// ---- the degrain block table from the vector data (k_cb_dtab<L>) ------------------------------------------------------
+// One thread per block writes the table the degrain entries read (at word 0 of the upload buffer, stride 4 L + 2 (1 + 2 L)):
+// the backward / forward vector of each radius, then the normalised weights for luma and chroma. Clip c: backward radius
+// c + 1 for c < L, forward radius c - L + 1 else; its vectors at word voff[c] of the same buffer (3 words per block:
+// x, y, SAD), voff[c] < 0 when the direction is not usable (vector 0, weight 0).
+struct DtabArgs
+{
+    int nb;              // blocks
+    int voff[12];        // word offsets of the clips' vector data, -1: not usable
+    int th[12], thc[12]; // luma / chroma SAD thresholds per clip
+};
+
+// DegrainWeight: (int)(256.0 * (th^2 - sad^2) / (th^2 + sad^2)) with th, sad < 2^22 is the integer quotient: numerator and
+// denominator are exact in double, and a quotient below an integer m <= 256 lies at least 1 / (th^2 + sad^2) > 2^-45
+// under m, more than the double division's rounding error there (at most 2^-45), so the truncation sees the same integer
+int degrain_weight(int th, int sad)
+{
+    if (th <= sad)
+        return 0;
+    const int64_t t2 = int64_t(th) * int64_t(th), b2 = int64_t(sad) * int64_t(sad);
+    return int((int64_t(256) * (t2 - b2)) / (t2 + b2));
+}
+
+static const int DTAB_NT = 128;
+
+void dtab_body<let L : int>(uint3 tid, DtabArgs a, RWStructuredBuffer<uint> up)
+{
+    const int i = int(tid.x);
+    if (i >= a.nb)
+        return;
+    const int stride = 4 * L + 2 * (1 + 2 * L);
+    const int o = stride * i;
+    int sad[2 * L];
+    [ForceUnroll]
+    for (int c = 0; c < 2 * L; c++)
+    {
+        int x = 0, y = 0, s = 0;
+        if (a.voff[c] >= 0)
+        {
+            const int v = a.voff[c] + 3 * i;
+            x = int(up[v]);
+            y = int(up[v + 1]);
+            s = int(up[v + 2]);
+        }
+        sad[c] = s;
+        const int k = c < L ? c : c - L;
+        const int e = o + 4 * k + (c < L ? 0 : 2);
+        up[e] = uint(x);
+        up[e + 1] = uint(y);
+    }
+    [ForceUnroll]
+    for (int comp = 0; comp < 2; comp++)
+    {
+        int w[2 * L];
+        int sum = 1 + 256; // norm_weights: 1 + WSrc + the references
+        [ForceUnroll]
+        for (int c = 0; c < 2 * L; c++)
+        {
+            w[c] = a.voff[c] >= 0 ? degrain_weight(comp == 0 ? a.th[c] : a.thc[c], sad[c]) : 0;
+            sum += w[c];
+        }
+        int wsrc = 256;
+        const int ow = o + 4 * L + comp * (1 + 2 * L);
+        [ForceUnroll]
+        for (int c = 0; c < 2 * L; c++)
+        {
+            const int nw = w[c] * 256 / sum;
+            wsrc -= nw;
+            up[ow + 1 + c] = uint(nw); // backward radius 1..L, then forward 1..L
+        }
+        up[ow] = uint(wsrc);
+    }
+}
+
+#define DTAB_ENTRY(L)                                                                                                  \
+[shader("compute")]                                                                                                   \
+[numthreads(DTAB_NT, 1, 1)]                                                                                           \
+void k_cb_dtab##L(uint3 tid : SV_DispatchThreadID, uniform DtabArgs a, uniform RWStructuredBuffer<uint> up)          \
+{                                                                                                                     \
+    dtab_body<L>(tid, a, up);                                                                                         \
+}
+
+DTAB_ENTRY(1)
+DTAB_ENTRY(2)
+DTAB_ENTRY(3)
+DTAB_ENTRY(4)
+DTAB_ENTRY(5)
+DTAB_ENTRY(6)
+
 // ---- pel-2 sub-pel planes (MSuper sharp = 2: HorizontalWiener / VerticalWiener over the padded plane) ---------------
 struct SubArgs
 {

@@ -21,6 +21,7 @@
 
 #include "FakeGroupOfPlanes.h"
 #include "FakePlaneOfBlocks.h"
+#include "MVInterface.h"
 
 // we need for _xRatioUV, but _yRatioUV is not used
 void FakeGroupOfPlanes::Create(int nBlkSizeX, int nBlkSizeY, int nLevelCount, int nPel, int nOverlapX, int nOverlapY, int _xRatioUV, int _yRatioUV, int _nBlkX, int _nBlkY)
@@ -127,4 +128,33 @@ bool FakeGroupOfPlanes::Update(const int *array, int data_size)
 bool FakeGroupOfPlanes::IsSceneChange(sad_t nThSCD1, int nThSCD2) const
 {
   return planes[0]->IsSceneChange(nThSCD1, nThSCD2);
+}
+
+const int *FakeGroupOfPlanes::Level0(const int *array, int data_size, sad_t nThSCD1, int nThSCD2, bool &usable) const
+{
+  usable = false;
+  // the size checks and the level walk of Update (levels coarsest first, the finest last)
+  const int *pA = array + 2;
+  if (pA - array > data_size)
+    return nullptr;
+  const int *level0 = nullptr;
+  for (int i = nLvCount_ - 1; i >= 0; i--)
+  {
+    const int length = pA[0];
+    if (i == 0)
+      level0 = pA + 1;
+    if (!(length == 0xFFFFFFFF && i == 0)) // extradivide case
+    {
+      pA += length;
+      if (pA - array > data_size)
+        return nullptr;
+    }
+  }
+  // FakePlaneOfBlocks::IsSceneChange over the finest level's SADs
+  const int nBlkCount = planes[0]->GetBlockCount();
+  int sum = 0;
+  for (int i = 0; i < nBlkCount; i++)
+    sum += (*(const sad_t *)&level0[i * N_PER_BLOCK + 2] > nThSCD1) ? 1 : 0;
+  usable = !(sum > nThSCD2) && GetValidity(array);
+  return level0;
 }

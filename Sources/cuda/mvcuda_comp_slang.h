@@ -29,7 +29,17 @@ namespace mvc_slang_comp
     void *dst;
   };
 
+  // the degrain block table of radius L (1..6) from the vector data, written at the start of up (one thread per block;
+  // clip c: backward radius c + 1 for c < L, then forward; voff[c] word offset of its vectors in up, -1 not usable)
+  struct DtabLaunch
+  {
+    int L, nb;
+    int voff[12], th[12], thc[12];
+    void *up;
+  };
+
   // false: not launched (unsupported values)
   bool blocks(dim3 g, dim3 b, cudaStream_t st, const BlocksLaunch &l);
+  bool dtab(dim3 g, dim3 b, cudaStream_t st, const DtabLaunch &l);
   bool subpel(dim3 g, dim3 b, cudaStream_t st, const SubpelLaunch &l);
 }

@@ -75,6 +75,9 @@ public:
     unsigned long long, int, MvCudaTokenHeader *);
   int (*degrain)(const MvCudaBlockGeom *, int, unsigned long long, const unsigned long long *, const unsigned long long *,
     const int *, int, unsigned long long, int, MvCudaTokenHeader *);
+  // the block table made on the device from the vector data (nullptr: a library without it, use degrain)
+  int (*degrain_vec)(const MvCudaBlockGeom *, int, unsigned long long, const unsigned long long *, const unsigned long long *,
+    const MvCudaDegrainVectors *, int, unsigned long long, int, MvCudaTokenHeader *);
 
   // A picture that is a token frame (cudafilters output: a MvCudaTokenHeader in its first bytes instead of pixels).
   // p: first byte of the picture's luma plane, row_bytes: its row size.

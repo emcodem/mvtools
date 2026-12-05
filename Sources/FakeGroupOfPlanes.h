@@ -49,6 +49,10 @@ public :
 
   bool Update(const int *array, int data_size);
   bool IsSceneChange(sad_t nThSCD1, int nThSCD2) const;
+  // Without parsing into the block objects: the finest level's vector data in array (N_PER_BLOCK ints per block, as
+  // Update reads them), nullptr when array is too small (Update would fail); usable = the frame is valid and no scene
+  // change by the thresholds (IsValid() && !IsSceneChange() after Update). No state changes.
+  const int *Level0(const int *array, int data_size, sad_t nThSCD1, int nThSCD2, bool &usable) const;
 
   MV_FORCEINLINE const FakePlaneOfBlocks& operator[](const int i) const {
     return *(planes[i]);
