@@ -188,8 +188,9 @@ or by hand:
   (`source <sdk>/setup-env.sh`; the loader `libvulkan.1.dylib` must be found: `DYLD_LIBRARY_PATH=<sdk>/macOS/lib` or
   the SDK's system-wide install) or Homebrew `vulkan-loader` + `molten-vk`. Check with `vulkaninfo --summary`.
   `MVG_VK_LOG=1` prints the device the library picks and why one is rejected.
-* GPU motion search: on MoltenVK `CudaMAnalyse` runs the exact CPU search per frame for now (the GPU search kernels
-  give wrong vectors there, see `docs/dev/ARCHITECTURE.md`, "macOS"); the other GPU stages run on the GPU.
+* GPU motion search: `CudaMAnalyse` runs the exact CPU search per frame by default on MoltenVK, because the GPU search
+  kernels, while correct there, are much slower than the CPU on Apple GPUs (`docs/dev/ARCHITECTURE.md`, "macOS");
+  `MVG_PORTABILITY_SEARCH=1` runs them on the GPU. The other GPU stages run on the GPU.
 * FFTW (DCT modes, DePanEstimate): `libfftw3f_threads.3.dylib` from `DYLD_LIBRARY_PATH`, `/opt/homebrew/lib` or
   `/usr/local/lib` (`brew install fftw`).
 * Libraries in `<build dir>/bin`: `libmvtools2.dylib`, `libdepan.dylib`, `libdepanestimate.dylib`,

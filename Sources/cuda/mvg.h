@@ -295,11 +295,12 @@ namespace mvg
     return off;
   }
 
-  // false when the GPU motion search (MAnalyse) is known to give wrong vectors on this device, so it returns
-  // MVCUDA_NEEDS_CPU (exact CPU search per frame). So far: Vulkan portability drivers (MoltenVK on Apple Silicon,
-  // 2026-12): the search kernels give non-deterministic vectors that differ from the CPU (docs/dev/ARCHITECTURE.md,
-  // "macOS"). MVG_PORTABILITY_SEARCH=1 runs them anyway (kernel debugging only).
-  inline bool search_validated()
+  // false when the GPU motion search (MAnalyse) should not run on this device, so it returns MVCUDA_NEEDS_CPU (exact
+  // CPU search per frame). So far: Vulkan portability drivers (MoltenVK on Apple Silicon, 2026-12): the search kernels
+  // give the CPU's vectors there but run far slower than the CPU search (HD 16x16 chroma: 237 ms per call on an M1
+  // Ultra; MDegrain2 1.1 fps against 129 fps with the CPU search; docs/dev/ARCHITECTURE.md, "macOS").
+  // MVG_PORTABILITY_SEARCH=1 runs them anyway (tests, kernel work).
+  inline bool search_on_gpu()
   {
 #ifdef MVG_VULKAN
     static const bool forced = [] {

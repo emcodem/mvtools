@@ -238,16 +238,35 @@ Linux tolerate several things macOS does not, so a change that is fine on Linux 
   required subgroup size (`requiredSubgroupSizeStages` none; the default subgroup is 32); no cooperative matrix; no
   64-bit buffer atomics; timestamps inside compute passes read 0, so `MVG_VK_PROFILE` shows nothing. A new kernel must
   stay within 32 KB shared memory or have a fallback.
-- **GPU motion search is not correct on MoltenVK**: the search kernels (`k_sfix*` / `k_sdiag16` wavefront, and the
-  slice kernel with `MVCUDA_WAVE=0`) give vectors that differ from run to run and from the CPU (wrong components such as
-  112 / 255 where the CPU has 0), not fixed by full barriers, sync after every command, coherent loads, one queue or
-  MoltenVK settings. Until that is understood, `mvg::search_validated()` (mvg.h) makes the search return
-  `MVCUDA_NEEDS_CPU` on portability drivers (exact CPU search per frame; with it every gpu_* and cf_* chain of
-  `vsbridge/test/compare.py` is deterministic). `MVG_PORTABILITY_SEARCH=1` runs the GPU search anyway, for debugging
-  the kernels; remove the guard only after `compare.py gpu` is deterministic over repeated runs and the vectors match the
-  CPU search. The rest of the GPU library is correct there: with the guard, gpu_vectors, gpu_compensate, gpu_degrain2,
-  gpu_recalculate, cf_degrain2, lin_gpu and gpu_flowfps (against the same chain with the CPU filters) give the CPU's
-  framemd5; the cudafilters stages match in both hosts.
+- **No memory fence in thread-dependent code (Slang kernels)**: Metal before MSL 3.2 (macOS < 15) has no memory fence
+  of its own, so SPIRV-Cross (MoltenVK) turns `DeviceMemoryBarrier()` / `device_fence()` into
+  `threadgroup_barrier(mem_device)`, a *control* barrier. Run by only some threads (`if (tid == 0) device_fence();`),
+  it puts every later barrier of the group out of step: waves pass different barriers and read group-shared state
+  that is not written yet. NVIDIA / AMD / Intel Vulkan drivers treat the fence as a fence, so only the Mac shows it.
+  Seen: the slice search's tail (`search_fix.slang fix_slice`, every `k_sfix*` / `k_sgen*` / `k_sgx*` / `k_stm*`)
+  fenced in thread 0 only; wave 1 of `glob_estimate` then read `g_min` / `g_max` before wave 0's atomics, the global
+  vector of the next level was wrong (e.g. (0, 16382) for all-zero vectors) and the vectors differed from the CPU and
+  from run to run. Fixed with `fence_in_branch()` (`mvc_search.slang`: true only on CUDA): off CUDA every thread runs
+  `AllMemoryBarrierWithGroupSync()` instead. Rules: off CUDA, call `device_fence` / `st_release` / `ld_acquire` /
+  `DeviceMemoryBarrier` only where every thread of the group gets there; to check a kernel, translate its SPIR-V
+  (`<build>/Sources/vulkan/spv/<file>/<kernel>.spv`) with the SDK's `spirv-cross --msl --msl-version 30000` and look
+  for a `threadgroup_barrier` inside a thread-dependent `if`. Still with such fences (they never run on MoltenVK,
+  which has no cooperative launch): the waiting wavefront kernels `k_wave*`, `k_wavg*`, `k_wfix16*`, `k_sfix16w*`.
+- **GPU motion search on MoltenVK: correct, but slow, so off by default**: with that fix every search kernel that runs
+  there (`k_sfix*`, `k_sfix16`, `k_sdiag16`, `k_sgen*`, `k_stm*`, 8 and 16 bit) gives the CPU's vectors, 19 MAnalyse
+  settings x 20 frames x both directions, deterministic over repeated runs (M1 Ultra, MoltenVK 1.4.2; run them with
+  `MVG_PORTABILITY_SEARCH=1`). But they are far slower than the CPU search there: HD 4:2:2 10 bit, 16x16 overlap 8,
+  pel 2: 237 ms per CudaMAnalyse call (slice kernel, chroma); MDegrain2 (4 searches) 1.1 fps, luma only with
+  `meander=false` (`k_sdiag16`) 6.7 fps, against 217 / 376 fps on the CPU and 129 fps for CudaMDegrain2 with the CPU
+  search (the Intel iGPU over Vulkan: 57-66 fps for a similar chain, docs/dev/TODO.md). So `mvg::search_on_gpu()`
+  (mvg.h) keeps the CPU search per frame on portability drivers unless `MVG_PORTABILITY_SEARCH=1`. Open: why these
+  kernels are so slow on Metal (register spills of the large search kernels? one dispatch per anti-diagonal?); drop
+  the default once the GPU search beats the CPU there. Without a cooperative launch the chroma `meander=false` search
+  (`k_wave`) falls back to the CPU per frame anyway, as on every non-CUDA backend.
+- **Debugging a kernel on the Mac** (minutes instead of a 25-minute rebuild): compile one entry point with
+  `slangc <file>.slang -I Sources/slang -target spirv -DMVG_TAB_INDIRECT -O3 -entry <kernel> -fvk-use-entrypoint-name
+  -o <dir>/<kernel>.spv` and run with `MVG_VK_SPV_DIR=<dir>` (same parameters as the built-in kernel); write
+  intermediate values into an output buffer to read them back. `MVG_VK_DUMP` hangs on this backend.
 - **MoltenVK fast math**: MoltenVK compiles every shader with Metal fast math unless `MVK_CONFIG_FAST_MATH_ENABLED=0`;
   that breaks the exact float kernels (SplatFps stage "errors" differed from the CPU). `init_device` sets it to 0 on
   Apple (not when the user set it). Keep that before the first Vulkan call.
@@ -262,7 +281,8 @@ Linux tolerate several things macOS does not, so a change that is fine on Linux 
   quarantine (downloaded builds) must be cleared by the user (`xattr -dr com.apple.quarantine <folder>`).
 - **Checks before a release** (Mac with the LunarG SDK, AviSynth+ and VapourSynth with LSMASHSource): the build without
   warnings; `vk_lib_test`, `vk_splat_test`, `vk_stage_test`, `vk_super_test` exit 0 (also at process exit);
-  `vsbridge/test/compare.py cpu`, `gpu`, `cf` all "same" (run `gpu` twice: the search guard keeps it deterministic);
+  `vsbridge/test/compare.py cpu`, `gpu`, `cf` all "same" (run `gpu` twice, also with `MVG_PORTABILITY_SEARCH=1`:
+  the GPU search must be deterministic and give the CPU's vectors, see `gpu_vectors` against `vectors`);
   `splatfps/test/check_fast.py` passes; `check_cuda.py` with `libmvtools_gpu.dylib` no worse than the 67 / 107 exact
   stages above. `run_suite.py` still names the Windows DLLs: run the checks one by one with the `.dylib` paths.
 
