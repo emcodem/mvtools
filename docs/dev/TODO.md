@@ -68,9 +68,14 @@ Mark an item done by deleting it here (the commit message says what was done). *
   HD 8.5 -> 9.0 s (Placebo is dominated by the CPU noise clip and noisy; check with repeated runs).
 - Dead code from the port: `mvg::slang_on` / the `MVC_SLANG` module switch has no callers any more; its comments in
   `mvg.h`, `mvg_cuda.cu` and `Sources/cuda/CMakeLists.txt` still describe the hand-CUDA transition.
-- Vulkan (not shipped): the anti-diagonal search is exact but slower than CUDA (QTGMC SD Fast 2.27 vs 1.38 ms, HD Slow
-  8.6 vs 5.7 ms per frame on an RTX 5090); speed work paused. `k_wave` / `k_wavg` (ChromaMotion, Slower and up) have no
-  wait-free form yet and run on the CPU there. More than 2 queues: **User**.
+- Vulkan (not shipped), exact search (CudaMAnalyse): still slower than CUDA (2026-12-03, QTGMC Fast HD 10-bit 4:2:2:
+  279 vs 580 fps; search alone 1502 vs 337 us on an RTX 5090). Since 2026-12-01 the diagonal search (`k_sdiag16`, no
+  inter-group waits) is the Vulkan default; branch sdiag-speed (not merged) cuts its dispatches 965 -> 406 per call.
+  Check whether `k_wave` / `k_wavg` (ChromaMotion, Slower and up) still run on the CPU there.
+- Vulkan, new search (CudaMAnalyseP, branch gpu-native-search, not merged; the pass-based search was removed there
+  2026-12-05): Vulkan ~= CUDA in the full QTGMC chain (HD Fast 634 vs 654 fps, SD Fast 2457 vs 2408), search alone
+  79.5 vs 54 us (8 bit, 2026-12-05). Takes blksize 16 / overlap 8, pel 1 / 2, search / search_coarse 3 / 4 only; QTGMC
+  uses it only with `QTGMC_searchp = true`. That branch defaults to 6 Vulkan queues, slang-port to 2: **User**.
 - VapourSynth, Windows: when an `avstp.dll` can be found through the DLL search path (e.g. the working directory),
   the CPU mvtools search runs in avstp slices while the GPU assumes one slice, so `Cuda*` and CPU results differ
   (seen 2026-12-01 with the bundle's examples run from a folder holding avstp.dll; the 2026-11-27 bundle does the
