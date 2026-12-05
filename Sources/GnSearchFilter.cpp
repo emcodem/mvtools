@@ -153,10 +153,10 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: search must be between 0 and 7", me);
   if (search_coarse < 0 || search_coarse > 7)
     env->ThrowError("%s: search_coarse must be between 0 and 7", me);
-  if (search != 3 && search != 4)
-    env->ThrowError("%s: only search 3 and 4 for now", me);
-  if (search_coarse != 3 && search_coarse != 4)
-    env->ThrowError("%s: only search_coarse 3 and 4 for now", me);
+  if (search < 3 || search > 5)
+    env->ThrowError("%s: only search 3, 4 and 5 for now", me);
+  if (search_coarse < 3 || search_coarse > 5)
+    env->ThrowError("%s: only search_coarse 3, 4 and 5 for now", me);
   // MAnalyse: searchparam below 1 is 1 for these search types; pelsearch 0 or less is pel
   const int search_param = std::max(searchparam, 1);
   const int pel_search = pelsearch <= 0 ? sp.nPel : pelsearch;
@@ -671,7 +671,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[11].AsInt(1),                           // plevel
     args[12].AsBool(false),                      // chroma (4:2:0, 4:2:2)
     args[13].AsBool(false),                      // debug: timing on stderr
-    args[15].AsInt(4),                           // search (3 exhaustive, 4 hexagon)
+    args[15].AsInt(4),                           // search (3 exhaustive, 4 hexagon, 5 UMH)
     args[16].AsInt(2),                           // searchparam: radius at the coarser levels
     args[17].AsInt(0),                           // pelsearch: radius at level 0 (0: pel)
     args[18].AsInt(3),                           // search_coarse

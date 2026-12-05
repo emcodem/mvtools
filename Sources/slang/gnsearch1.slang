@@ -24,8 +24,10 @@
 //   type 4 (hexagon, x264's hex2 as MAnalyse): rad > 1: the 6 points of the radius-2 hexagon; if one is better, move
 //     there and test the 3 new points of the hexagon in the direction of the move, at most rad / 2 - 1 more moves;
 //     then (any rad) the 8 neighbours of the best (the square refine). rad 1 is the +-1 box, as type 3.
+//   type 5 (UMH, x264's uneven multi-hexagon as MAnalyse): the uneven cross and the big hexagon rings of radius rad
+//     around the best candidate (a fixed centre, all positions independent), then type 4 from the best of them.
 //   The walk of a block depends only on its own costs; k_g1_cells (+-1) and k_g1_cells_b2 (+-2 exhaustive) are the
-//   fixed-radius forms, k_g1_cells_g takes any radius and both types.
+//   fixed-radius forms, k_g1_cells_g takes any radius and every type.
 // After level 0, the bad-block rescue (badrange != 0): k_g1_bsel lists the blocks whose SAD exceeds badSAD, with
 // MAnalyse's soft limit (the threshold rises by badSAD / 16 per block rescued before, in MAnalyse's scan order),
 // k_g1_bres searches each listed block again (badrange > 0: the UMH search of radius badrange around zero, < 0: the
@@ -719,6 +721,38 @@ int hex_dy(int d) { return (d == 0 || d == 3) ? 0 : ((d == 1 || d == 2) ? 2 : -2
 // the direction of a hexagon point (dx, dy)
 int hex_dir(int dx, int dy) { return dx == -2 ? 0 : (dx == 2 ? 3 : (dy > 0 ? (dx < 0 ? 1 : 2) : (dx > 0 ? 4 : 5))); }
 
+// the 16 points of the big hexagon of the UMH search (radius 4, scaled by the ring)
+int hex4_dx(int j) { return j < 5 ? -4 : (j < 10 ? 4 : (j < 13 ? 2 - 2 * (j - 10) : -2 + 2 * (j - 13))); }
+int hex4_dy(int j) { return j < 5 ? 2 - j : (j < 10 ? j - 7 : (j < 13 ? (j == 11 ? 4 : 3) : (j == 14 ? -4 : -3))); }
+
+// The UMH pattern of radius R around a fixed centre (search type 5 before its hexagon walk of radius R, and the
+// rescue around zero): the uneven cross (odd distances below R: -1, +1, -3, +3 .. along x, then +1, -1, +3, -3 ..
+// along y) and the big hexagons of rings 1 .. max(1, R / 4). Positions are independent of each other (all around the
+// same centre), so they can be evaluated in any order / in parallel. umh_np: the count, umh_off: offset of position q.
+int umh_np(int R) { return 4 * (R / 2) + 16 * max(1, R / 4); }
+int2 umh_off(int q, int R)
+{
+    const int nc = R / 2;
+    int vx = 0, vy = 0;
+    if (q < 2 * nc)
+        vx = (q & 1) != 0 ? 2 * (q >> 1) + 1 : -(2 * (q >> 1) + 1);
+    else if (q < 4 * nc)
+    {
+        const int k = q - 2 * nc;
+        vy = (k & 1) != 0 ? -(2 * (k >> 1) + 1) : 2 * (k >> 1) + 1;
+    }
+    else
+    {
+        const int k = q - 4 * nc, i = k / 16 + 1, j = k - (k / 16) * 16;
+        vx = hex4_dx(j) * i;
+        vy = hex4_dy(j) * i;
+    }
+    return int2(vx, vy);
+}
+
+// the hexagon walk of types 4 (and 5 after its UMH pattern), radius > 1; else a box
+bool hex_walk(G1Args a) { return (a.st == 4 || a.st == 5) && a.rad > 1; }
+
 // the 8 neighbours of the best vector (the square refine), one wave per block
 void square_wave<let W16 : bool, let P2 : bool, let CH : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
     BCtx bc, inout uint64_t best, inout uint bsad)
@@ -743,7 +777,26 @@ void square_wave<let W16 : bool, let P2 : bool, let CH : bool>(REF_PARAMS, CREF_
 void search_wave<let W16 : bool, let P2 : bool, let CH : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
     BCtx bc, inout uint64_t best, inout uint bsad)
 {
-    if (a.st == 4 && a.rad > 1)
+    if (a.st == 5)
+    {
+        // UMH: the pattern around the best candidate (a fixed centre), GB positions at a time; then as type 4
+        const int ux = cvx(key_code(best)), uy = cvy(key_code(best)), np = umh_np(a.rad);
+        for (int base = 0; base < np; base += GB)
+        {
+            int qx[GB], qy[GB];
+            uint m = 0;
+            [ForceUnroll] for (int j = 0; j < GB; j++)
+            {
+                const int2 o = umh_off(base + j, a.rad);
+                qx[j] = ux + o.x;
+                qy[j] = uy + o.y;
+                if (base + j < np && L.ok(qx[j], qy[j]))
+                    m |= 1u << j;
+            }
+            eval_group8<W16, P2, CH>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+        }
+    }
+    if (hex_walk(a))
     {
         int cx = cvx(key_code(best)), cy = cvy(key_code(best));
         const uint64_t k0 = best;
@@ -860,9 +913,9 @@ void top_body_c<let W16 : bool, let CH : bool>(uint3 gid, uint3 gtid, G1Args a, 
     const BCtx bc = top_ctx(a, by);
     uint64_t best = ~0ull;
     uint bsad = 0;
-    if (a.st == 4 && a.rad > 1)
+    if (hex_walk(a) || a.st == 5)
     {
-        // the hexagon walk from zero (the best candidate of a coarsest-level block), wave 0 alone
+        // the UMH pattern / hexagon walk from zero (the best candidate of a coarsest-level block), wave 0 alone
         if (warp == 0)
         {
             int qx[GS], qy[GS];
@@ -1127,7 +1180,20 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool>(uint3 gid, uint3 g
         }
         grp_min<NW>(warp, lane, best, bsad);
     }
-    if (a.st == 4 && a.rad > 1)
+    if (a.st == 5)
+    {
+        // UMH: the pattern around the best candidate (a fixed centre), the positions spread over the waves
+        const int ux = cvx(key_code(best)), uy = cvy(key_code(best)), np = umh_np(a.rad);
+        for (int base = 0; base < np; base += NW) // the same trip count in every thread
+        {
+            const int q = base + warp;
+            const int2 o = umh_off(q, a.rad);
+            const int qx = ux + o.x, qy = uy + o.y;
+            eval1<W16, CH>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, q < np && L.ok(qx, qy), bc, best, bsad);
+        }
+        grp_min<NW>(warp, lane, best, bsad);
+    }
+    if (hex_walk(a))
     {
         // the hexagon walk as search_wave: the 6 points, the moves (3 new points each), then the square refine
         int cx0 = cvx(key_code(best)), cy0 = cvy(key_code(best));
@@ -2086,10 +2152,37 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool>(uint3 gid, uint
                 bs = sad;
             }
         }
-        if (a.st == 4 && a.rad > 1)
+        if (a.st == 5)
+        {
+            // UMH: the pattern around (wx, wy) (a fixed centre); a position outside the limits loads the centre and
+            // is ignored (no reads far outside the plane)
+            const int np = umh_np(a.rad);
+            for (int q = 0; q < np; q++)
+            {
+                const int2 o = umh_off(q, a.rad);
+                const bool ok = cvalid && L.ok(wx + o.x, wy + o.y);
+                const int vx = ok ? wx + o.x : wx, vy = ok ? wy + o.y : wy;
+                uint sad = sad_pos<W16>(r1, rb0 + vy * a.pitch + vx, a.pitch, a.ns, sw);
+                if (CH)
+                    sad += csad_q<W16>(cs, cr, a, x0, y0, part, vx, vy);
+                if (ok)
+                {
+                    const uint64_t k = cost_key(a, tile_ctx(b), sad, vx, vy);
+                    if (k < best)
+                    {
+                        best = k;
+                        bs = sad;
+                    }
+                }
+            }
+        }
+        // the centre of the walk / box: the best so far (type 3 / 4: (wx, wy); type 5: the best of the UMH pattern)
+        const int ex = (a.st == 5 && cvalid) ? cvx(key_code(best)) : wx;
+        const int ey = (a.st == 5 && cvalid) ? cvy(key_code(best)) : wy;
+        if (hex_walk(a))
         {
             bool act = cvalid;
-            int cx = wx, cy = wy;
+            int cx = ex, cy = ey;
             const uint64_t k0 = best;
             for (int d = 0; d < 6; d++)
             {
@@ -2157,12 +2250,12 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool>(uint3 gid, uint
         }
         else
         {
-            // exhaustive +-rad around the fixed centre (wx, wy)
+            // exhaustive +-rad around the fixed centre (ex, ey) (type 5 radius 1: the square refine)
             const int D = 2 * a.rad + 1, np = D * D;
             for (int q = 0; q < np; q++)
             {
                 const int dyo = q / D - a.rad, dxo = q - (q / D) * D - a.rad;
-                const int vx = wx + dxo, vy = wy + dyo;
+                const int vx = ex + dxo, vy = ey + dyo;
                 uint sad = sad_pos<W16>(r1, rb0 + vy * a.pitch + vx, a.pitch, a.ns, sw);
                 if (CH)
                     sad += csad_q<W16>(cs, cr, a, x0, y0, part, vx, vy);
@@ -2468,10 +2561,6 @@ void bres_eval<let W16 : bool, let P2 : bool, let CH : bool>(REF_PARAMS, Structu
     }
 }
 
-// the 16 points of the big hexagon of the UMH search (radius 4, scaled by the ring)
-int hex4_dx(int j) { return j < 5 ? -4 : (j < 10 ? 4 : (j < 13 ? 2 - 2 * (j - 10) : -2 + 2 * (j - 13))); }
-int hex4_dy(int j) { return j < 5 ? 2 - j : (j < 10 ? j - 7 : (j < 13 ? (j == 11 ? 4 : 3) : (j == 14 ? -4 : -3))); }
-
 // the rescue search of the listed blocks, one group per block at a time; the steps of a block run in order, the
 // positions of a step spread over the group. Each block writes only its own vector.
 [ForceInline] // the pair kernels call it twice: inlined, no call stack
@@ -2528,24 +2617,11 @@ void bres_body_c<let W16 : bool, let P2 : bool, let CH : bool>(uint3 gid, uint3 
         {
             // UMH: the uneven cross (odd distances below the radius) and the big hexagons (rings 1 .. radius / 4)
             // around zero, then the hexagon walk of the radius from the best; the radius is badrange * pel (vector units)
-            const int R = a.brange * a.pel, nc = R / 2, ng = max(1, R / 4), np = 4 * nc + 16 * ng;
+            const int R = a.brange * a.pel, np = umh_np(R);
             for (int q = tid; q < np; q += BG)
             {
-                int vx = 0, vy = 0;
-                if (q < 2 * nc)
-                    vx = (q & 1) != 0 ? 2 * (q >> 1) + 1 : -(2 * (q >> 1) + 1);
-                else if (q < 4 * nc)
-                {
-                    const int k = q - 2 * nc;
-                    vy = (k & 1) != 0 ? -(2 * (k >> 1) + 1) : 2 * (k >> 1) + 1;
-                }
-                else
-                {
-                    const int k = q - 4 * nc, i = k / 16 + 1, j = k - (k / 16) * 16;
-                    vx = hex4_dx(j) * i;
-                    vy = hex4_dy(j) * i;
-                }
-                bres_eval<W16, P2, CH>(REF_ARGS, cs, cr, a, bc, L, x0, y0, vx, vy, best, bsad);
+                const int2 o = umh_off(q, R);
+                bres_eval<W16, P2, CH>(REF_ARGS, cs, cr, a, bc, L, x0, y0, o.x, o.y, best, bsad);
             }
             bres_min(tid, best, bsad);
             if (R > 1)
