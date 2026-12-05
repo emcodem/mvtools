@@ -1,4 +1,4 @@
-// CudaMAnalyseP engine 1: the hierarchical block search of one frame pair in one dispatch per level (blocks 16x16,
+// CudaMAnalyseP: the hierarchical block search of one frame pair in one dispatch per level (blocks 16x16,
 // overlap 8, pel 1 or 2, luma). Host side: Sources/cuda/mvcuda_gnsearch1_slang.cu.
 // pel 2 (MAnalyse's meaning): level 0's vectors, limits, predictors, global vector and search radii (pelsearch, badrange)
 // are in half samples, its lambda is lambda / 4; level 0 then runs one wave per block (k_g1_plain_p2: the block's own
@@ -157,7 +157,7 @@ Lim lim_of(G1Args a, int x0, int y0)
 //     0 on the first block row of a level (MAnalyse: the first row of a slice, one slice per frame)
 // MAnalyse keeps the first of the lowest costs it meets on its search path, where a vector can be met in several roles;
 // here a vector's cost is the lowest of all rules that apply to it, so the minimum does not depend on the order.
-// How engine 1 maps onto them:
+// How this search maps onto them:
 //   - spatial predictors: MAnalyse takes the left / top / top-right blocks of the same level (searched before the
 //     block); here the 2 x the parent block's vector and 2 x the vectors of its 4 neighbours (the level above), so every
 //     block of a level runs in parallel

@@ -26,7 +26,7 @@
 #include <memory>
 #include <vector>
 
-// Engine 1 pair batch. QTGMC-style scripts search the same super clip twice, isb=true (frame n against n + delta) and
+// Pair batch. QTGMC-style scripts search the same super clip twice, isb=true (frame n against n + delta) and
 // isb=false (frame n against n - delta), as two filter instances called independently from the Prefetch threads. The
 // backward search of frame lo = n and the forward search of frame hi = lo + delta use the same two pictures with the
 // roles swapped, so they run as one launch (mvcuda_gnsearch2_token, both searches in the same dispatches): the first
@@ -114,9 +114,8 @@ namespace
 }
 
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
-  int pzero, int pglobal, bool global, int plevel, bool chroma, int radius, bool debug, int satd, int satd_margin,
-  int engine, int search, int searchparam, int pelsearch, int search_coarse, int badSAD, int badrange, bool meander,
-  bool batch, IScriptEnvironment *env)
+  int pzero, int pglobal, bool global, int plevel, bool chroma, bool debug, int search, int searchparam, int pelsearch,
+  int search_coarse, int badSAD, int badrange, bool meander, bool batch, IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _debug(debug)
 {
@@ -127,14 +126,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: the parallel search is luma only (chroma=true is not supported); use chroma=false, or CudaMAnalyse for a chroma search", me);
   if (delta < 1)
     env->ThrowError("%s: delta must be 1 or more", me);
-  if (radius < 0 || radius > 8)
-    env->ThrowError("%s: radius must be 0..8", me);
   if (plevel < 0 || plevel > 2)
     env->ThrowError("%s: plevel must be 0..2", me);
-  if (satd < 0 || satd > 2)
-    env->ThrowError("%s: satd must be 0..2", me);
-  if (satd_margin < 0 || satd_margin > 1000)
-    env->ThrowError("%s: satd_margin must be 0..1000", me);
   if (vi.IsFieldBased())
     env->ThrowError("%s: field-based clips are not supported for now", me);
 
@@ -145,25 +138,17 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: only pel 1 and 2 for now (pel 4 is not supported)", me);
   if (sp.nEdgePadX != 0 || sp.nEdgePadY != 0)
     env->ThrowError("%s: super clips with edgepad are not supported for now", me);
-  if (blksize < 4 || blksize > 64)
-    env->ThrowError("%s: blksize must be 4..64", me);
-  if (satd != 0 && (blksize & 3))
-    env->ThrowError("%s: satd needs a block size that is a multiple of 4", me);
-  if (overlap < 0 || overlap > blksize / 2 || (overlap & 1))
-    env->ThrowError("%s: overlap must be even and at most half the block size", me);
-  if (engine != 0 && engine != 1)
-    env->ThrowError("%s: engine must be 0 or 1", me);
-  if (engine == 1 && (blksize != 16 || overlap != 8 || satd != 0))
-    env->ThrowError("%s: engine=1 supports only blksize=16, overlap=8 and satd=0 for now", me);
-  // search parameters as MAnalyse (engine 1; engine 0 checks and ignores them)
+  if (blksize != 16 || overlap != 8)
+    env->ThrowError("%s: only blksize=16 with overlap=8 for now", me);
+  // search parameters as MAnalyse
   if (search < 0 || search > 7)
     env->ThrowError("%s: search must be between 0 and 7", me);
   if (search_coarse < 0 || search_coarse > 7)
     env->ThrowError("%s: search_coarse must be between 0 and 7", me);
-  if (engine == 1 && search != 3 && search != 4)
-    env->ThrowError("%s: engine=1 supports search 3 and 4 for now", me);
-  if (engine == 1 && search_coarse != 3 && search_coarse != 4)
-    env->ThrowError("%s: engine=1 supports search_coarse 3 and 4 for now", me);
+  if (search != 3 && search != 4)
+    env->ThrowError("%s: only search 3 and 4 for now", me);
+  if (search_coarse != 3 && search_coarse != 4)
+    env->ThrowError("%s: only search_coarse 3 and 4 for now", me);
   // MAnalyse: searchparam below 1 is 1 for these search types; pelsearch 0 or less is pel
   const int search_param = std::max(searchparam, 1);
   const int pel_search = pelsearch <= 0 ? sp.nPel : pelsearch;
@@ -219,8 +204,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   _ad.nLvCount = levels_max;
   if (_ad.nLvCount > sp.nLevels)
     env->ThrowError("%s: it is not enough levels in super clip (%d), while CudaMAnalyseP asks %d", me, sp.nLevels, _ad.nLvCount);
-  if (engine == 1 && sp.nPel == 2 && _ad.nLvCount < 2)
-    env->ThrowError("%s: engine=1 with pel 2 needs at least 2 levels (a larger clip)", me);
+  if (sp.nPel == 2 && _ad.nLvCount < 2)
+    env->ThrowError("%s: pel 2 needs at least 2 levels (a larger clip)", me);
 
   const int cpu = conv_cpuf_flags_to_cpu(env->GetCPUFlags());
   _ad.nFlags = MOTION_USE_ISSE | (isb ? MOTION_IS_BACKWARD : 0) | cpu;
@@ -241,11 +226,7 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   gp.pglobal = pglobal;
   gp.plevel = plevel;
   gp.global = global;
-  gp.radius = radius;
-  gp.satd = satd;
-  gp.satd_margin = satd_margin;
   gp.debug = debug;
-  gp.engine = engine;
   gp.search = search;
   gp.pel_search = pel_search;
   gp.search_coarse = search_coarse;
@@ -299,8 +280,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   vi.sample_type = (int)(p & 0xffffffffUL);
 #endif
 
-  // pair batch (engine 1): register under the key shared with the other direction's instance
-  if (engine == 1 && batch && batch_env_on() && GpuBackend::instance().gnsearch2_token)
+  // pair batch: register under the key shared with the other direction's instance
+  if (batch && batch_env_on() && GpuBackend::instance().gnsearch2_token)
   {
     MvCudaSuperParams csp;
     MvCudaGnParams cgp;
@@ -385,10 +366,6 @@ void MVAnalyseP::gpu_params(MvCudaSuperParams &sp, MvCudaGnParams &gp) const
   gp.pglobal = _gp.pglobal;
   gp.plevel = _gp.plevel;
   gp.use_global = _gp.global ? 1 : 0;
-  gp.radius = _gp.radius;
-  gp.satd = _gp.satd;
-  gp.satd_margin = _gp.satd_margin;
-  gp.engine = _gp.engine;
   gp.search = _gp.search;
   gp.pel_search = _gp.pel_search;
   gp.search_coarse = _gp.search_coarse;
@@ -435,7 +412,7 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   return rc == 0 && payload[0] == words;
 }
 
-// Both directions of a frame pair in one launch (engine 1): fa against fb into pay_ab, fb against fa into pay_ba.
+// Both directions of a frame pair in one launch: fa against fb into pay_ab, fb against fa into pay_ba.
 bool MVAnalyseP::gpu_search_pair(const PVideoFrame &fa, const PVideoFrame &fb, int na, int nb, int *pay_ab,
   int *pay_ba, IScriptEnvironment *env)
 {
@@ -660,17 +637,17 @@ PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
 AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnvironment *env)
 {
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
-  // [radius]i[debug]b[threads]i[satd]i[satd_margin]i[engine]i (threads: ignored, kept so that old scripts load)
-  // [search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b
-  // defaults as MAnalyse (truemotion=true)
-  const int blksize = args[3].AsInt(8);
+  // [debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b
+  // (threads: ignored, kept so that old scripts load)
+  // defaults as MAnalyse (truemotion=true), except blksize 16 / overlap 8 (the only block geometry for now)
+  const int blksize = args[3].AsInt(16);
   const int pnew = args[7].AsInt(50);
   return new MVAnalyseP(
     args[0].AsClip(),
     args[1].AsBool(false),                       // isb
     args[2].AsInt(1),                            // delta
     blksize,
-    args[4].AsInt(0),                            // overlap
+    args[4].AsInt(8),                            // overlap
     args[5].AsInt(1000 * blksize * blksize / 64), // lambda
     args[6].AsInt(1200),                         // lsad
     pnew,
@@ -679,18 +656,14 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[10].AsBool(true),                       // global
     args[11].AsInt(1),                           // plevel
     args[12].AsBool(false),                      // chroma (luma only: true is an error)
-    args[13].AsInt(2),                           // radius: refine radius of the regularisation
-    args[14].AsBool(false),                      // debug: timing on stderr
-    args[16].AsInt(0),                           // satd: 0 SAD, 1 search with SATD, 2 SAD search + SATD check
-    args[17].AsInt(10),                          // satd_margin (satd=2): per cent of the SAD winner's SAD
-    args[18].AsInt(0),                           // engine: 0 pass-based search, 1 hierarchical tile search
-    args[19].AsInt(4),                           // search (engine 1: 3 exhaustive, 4 hexagon)
-    args[20].AsInt(2),                           // searchparam: radius at the coarser levels
-    args[21].AsInt(0),                           // pelsearch: radius at level 0 (0: pel)
-    args[22].AsInt(3),                           // search_coarse
-    args[23].AsInt(10000),                       // badSAD (8x8 blocks, 8 bits)
-    args[24].AsInt(24),                          // badrange
-    args[25].AsBool(true),                       // meander
-    args[26].AsBool(true),                       // batch: engine 1 pair batch with the other direction's instance
+    args[13].AsBool(false),                      // debug: timing on stderr
+    args[15].AsInt(4),                           // search (3 exhaustive, 4 hexagon)
+    args[16].AsInt(2),                           // searchparam: radius at the coarser levels
+    args[17].AsInt(0),                           // pelsearch: radius at level 0 (0: pel)
+    args[18].AsInt(3),                           // search_coarse
+    args[19].AsInt(10000),                       // badSAD (8x8 blocks, 8 bits)
+    args[20].AsInt(24),                          // badrange
+    args[21].AsBool(true),                       // meander
+    args[22].AsBool(true),                       // batch: pair batch with the other direction's instance
     env);
 }

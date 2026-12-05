@@ -55,7 +55,7 @@ public:
   int (*recalc_token)(const MvCudaSuperParams *, const MvCudaRecalcParams *, unsigned long long, unsigned long long, const int *, int *);
   // optional export (CudaMAnalyseP); null when the library has none
   int (*gnsearch_token)(const MvCudaSuperParams *, const MvCudaGnParams *, unsigned long long, unsigned long long, int *, int);
-  // optional export (CudaMAnalyseP engine 1 pair batch); null when the library has none
+  // optional export (CudaMAnalyseP pair batch); null when the library has none
   int (*gnsearch2_token)(const MvCudaSuperParams *, const MvCudaGnParams *, unsigned long long, unsigned long long, int *,
     int *, int);
   int (*flow_token)(const MvCudaSuperParams *, const MvCudaFlowParams *, unsigned long long, unsigned long long, const int *,

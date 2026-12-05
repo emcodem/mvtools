@@ -273,6 +273,15 @@ already have MAnalyse on the CPU. So:
 4. Determinism stays a rule: integer only, fixed tie-breaks, identical vectors on Vulkan and CUDA, on every vendor
    and run to run.
 
+### Revised 2026-12-05: one search design
+
+The pass-based search (former `engine=0`: the v1 kernels and their fast forms, `gnsearch.slang`) is removed. The
+hierarchical tile search (`gnsearch1.slang`, added 2026-12-03 as `engine=1`) passed the same eye tests against
+MAnalyse in QTGMC Fast / Slow and is several times faster, so CudaMAnalyseP has no `engine`, `radius`, `satd` or
+`satd_margin` argument any more (QTGMC: no `QTGMC_searchp_engine` / `QTGMC_searchp_satd`). It takes blksize 16 /
+overlap 8 (now also the defaults), pel 1 or 2, search / search_coarse 3 or 4; other block sizes and SATD are new work
+in the tile search. Item 3 above no longer applies; git history keeps the v1 kernels.
+
 ## 9. Later: one motion engine for QTGMC and frame-rate conversion
 
 In a deinterlace + frame-rate conversion chain, QTGMC's delta-1 search at double rate measures exactly the frame

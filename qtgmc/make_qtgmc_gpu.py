@@ -110,9 +110,7 @@ def main():
             'global QTGMC_gpu_nvof_preset = 2 # with QTGMC_gpu_nvof: 1 fast, 2 medium, 3 slow\n'
             'global QTGMC_gpu_nvenc = false # with QTGMC_gpu: MAnalyse vectors from the video encoder (CudaNVENCAnalyse of nvencmv.dll, not bit-exact); pel 4 and GPUs without NVENC ME use the exact search; QTGMC_gpu_nvof wins when both are set\n'
             'global QTGMC_gpu_nvenc_args = "" # with QTGMC_gpu_nvenc: further CudaNVENCAnalyse arguments, e.g. """, channels="yuv", qp=20"""\n'
-            'global QTGMC_searchp = false # true = MAnalyse vectors from the parallel block search CudaMAnalyseP (GPU only: needs QTGMC_gpu = true, else an error); luma only, 8 bit\n'
-            'global QTGMC_searchp_satd = 0 # with QTGMC_searchp: CudaMAnalyseP satd (0 SAD; 1 search with SATD, output SAD; 2 SAD search, SATD check of the best positions per block)\n'
-            'global QTGMC_searchp_engine = 0 # with QTGMC_searchp: 0 = current parallel search, 1 = hierarchical cell search; engine 1 supports only blksize 16 / overlap 8 / pel 1 or 2 / satd 0 / search and search_coarse 3 or 4, i.e. QTGMC Fast- and Slow-type settings, else CudaMAnalyseP gives its error\n'
+            'global QTGMC_searchp = false # true = MAnalyse vectors from the hierarchical tile search CudaMAnalyseP (GPU only: needs QTGMC_gpu = true, else an error); luma only, blksize 16 / overlap 8, pel 1 or 2, search and search_coarse 3 or 4 (QTGMC Fast- and Slow-type settings)\n'
             '# QTGMC_gpu_search, QTGMC_gpu_edi, QTGMC_gpu_out (not declared here): each part follows QTGMC_gpu unless the script sets it to false after Import\n'
             '#   _search: the search clip by cudafilters.dll (needs LoadPlugin of it); _edi: NNEDI3 by CudaNNEDI3; _out: the output side (MCompensate, MDegrain, resharp, limits, back blend, repair, noise restore)\n'
             'global QTGMC_gpu_tokens = true # with the GPU search clip: it stays on the device, MSuper / MAnalyse read it there\n'
@@ -137,13 +135,12 @@ def main():
 
         def call(fn, extra):
             return 'c.%s( %s )' % (fn, ', '.join('%s=%s' % (p.split()[0], extra.get(p.split()[0], p.split()[0])) for p in params))
-        # the search arguments as QTGMC gives them to MAnalyse (engine 1 uses them, engine 0 checks and ignores them;
-        # the ones QTGMC leaves out stay undefined: the filter's defaults, which are MAnalyse's)
+        # the search arguments as QTGMC gives them to MAnalyse (the ones QTGMC leaves out stay undefined: the filter's defaults, which are MAnalyse's)
         pp = ['isb', 'delta', 'blksize', 'overlap', 'lambda', 'lsad', 'pnew', 'pzero', 'pglobal', 'global', 'plevel',
               'search', 'searchparam', 'pelsearch', 'search_coarse', 'badSAD', 'badrange']
 
         def pcall(fn):
-            return 'c.%s( %s, chroma=chroma, satd=QTGMC_searchp_satd, engine=QTGMC_searchp_engine )' % (fn, ', '.join('%s=%s' % (q, q) for q in pp))
+            return 'c.%s( %s, chroma=chroma )' % (fn, ', '.join('%s=%s' % (q, q) for q in pp))
 
         nv = ('nv_clip.CudaNVOFAnalyse( isb=isb, delta=delta, blksize=blksize, blksizeV=blksizeV, overlap=overlap, overlapV=overlapV, '
               'pel=nv_pel, hpad=nv_hpad, vpad=nv_vpad, chroma=chroma, preset=QTGMC_gpu_nvof_preset )')

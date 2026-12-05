@@ -1,4 +1,4 @@
-// CudaMAnalyseP engine 1 on the GPU (mvc::gnsearch1_dev, called by mvcuda_gnsearch_token): the host side of the
+// CudaMAnalyseP on the GPU (mvc::gnsearch1_dev, called by mvcuda_gnsearch_token / mvcuda_gnsearch2_token): the host side of the
 // hierarchical tile search, whose kernels are in Sources/slang/gnsearch1.slang. Blocks 16x16, overlap 8, pel 1 or 2,
 // luma, 8..16-bit samples. The kernels read the levels of the super frames (frame_super: the super clip's pyramid with its
 // reduction filter and padding) in place, 8-bit supers as bytes (kernels without suffix), deeper ones as 16-bit words
@@ -430,7 +430,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || sp->chroma != 0 || (sp->pel != 1 && sp->pel != 2) || (sp->pel == 2 && nl < 2)
     || sp->levels != nl || nl < 1
     || nl > MVCUDA_MAX_LEVELS || gp->blk_x != 16 || gp->blk_y != 16 || gp->overlap_x != 8 || gp->overlap_y != 8
-    || gp->n_blk_x < 1 || gp->n_blk_y < 1 || gp->satd != 0 || gp->plevel < 0 || gp->plevel > 2
+    || gp->n_blk_x < 1 || gp->n_blk_y < 1 || gp->plevel < 0 || gp->plevel > 2
     || (gp->search != 3 && gp->search != 4) || (gp->search_coarse != 3 && gp->search_coarse != 4)
     || gp->pel_search < 1 || gp->search_param < 1 || gp->pel_search > 512 || gp->search_param > 512
     || gp->bad_range < -512 || gp->bad_range > 512)
@@ -442,7 +442,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   if (!mvc::use_device())
     return -1;
 
-  // levels and payload layout (block counts of the coarser levels from the covered size, as engine 0)
+  // levels and payload layout (block counts of the coarser levels from the covered size)
   const int step = 8, ov = 8;
   const int w_b = step * gp->n_blk_x + ov, h_b = step * gp->n_blk_y + ov;
   int nbx[MVCUDA_MAX_LEVELS], nby[MVCUDA_MAX_LEVELS], pay_off[MVCUDA_MAX_LEVELS];
@@ -1008,4 +1008,43 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         t.post / 1e3 / n, t.bat.load(), t.taken.load(), t.left.load());
   }
   return rc;
+}
+
+// Frees the pooled search contexts (buffers and executable graphs); called when the last GPU filter goes away. A context
+// still in use (not expected then) and its pool are kept.
+void mvc::gnsearch_pool_clear()
+{
+#ifndef MVG_VULKAN
+  mvc_gnpool::pool_clear();
+#endif
+}
+
+// The search with the source and reference pictures given as device frames (tokens). MVCUDA_TOKEN_GONE when a token was
+// evicted.
+extern "C" int mvcuda_gnsearch_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp,
+  unsigned long long src_token, unsigned long long ref_token, int *payload, int payload_words)
+{
+  if (!sp || !gp || !payload)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  auto fs = mvc::frame_get(src_token), fr = mvc::frame_get(ref_token);
+  if (!fs || !fr)
+    return MVCUDA_TOKEN_GONE;
+  return mvc::gnsearch1_dev(sp, gp, fs, fr, payload, payload_words);
+}
+
+// The searches of both directions of a frame pair in one launch (frame a against frame b into payload_ab, b against a
+// into payload_ba), each payload identical to mvcuda_gnsearch_token's. MVCUDA_TOKEN_GONE when a token was evicted.
+extern "C" int mvcuda_gnsearch2_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp,
+  unsigned long long a_token, unsigned long long b_token, int *payload_ab, int *payload_ba, int payload_words)
+{
+  if (!sp || !gp || !payload_ab || !payload_ba)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  auto fa = mvc::frame_get(a_token), fb = mvc::frame_get(b_token);
+  if (!fa || !fb)
+    return MVCUDA_TOKEN_GONE;
+  return mvc::gnsearch1_dev(sp, gp, fa, fb, payload_ab, payload_words, payload_ba);
 }

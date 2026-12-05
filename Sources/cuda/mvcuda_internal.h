@@ -274,7 +274,7 @@ namespace mvc
   // a host picture (planes of p's format) as a transient device frame (for the host-memory test entry points); nullptr on failure
   // forgets the upload keys (mvcuda_frame_upload_keyed): the clips they name may be gone, and a new clip may get the address
   void keyed_clear();
-  // frees the pooled contexts (buffers, executable graphs) of CudaMAnalyseP's search (mvcuda_gnsearch_slang.cu)
+  // frees the pooled contexts (buffers, executable graphs) of CudaMAnalyseP's search (mvcuda_gnsearch1_slang.cu)
   void gnsearch_pool_clear();
   // CUDA: the dispatches of issue() (mvg::dispatch calls only, nothing else) on st through an executable graph kept by
   // the exact dispatch list (kernels, launch shapes, argument bytes): a list seen before costs one graph launch. The same
@@ -287,7 +287,7 @@ namespace mvc
   cudaError_t graph_cache_run(cudaStream_t st, const std::function<cudaError_t()> &issue);
   void graph_cache_clear();
 #endif
-  // CudaMAnalyseP engine 1 (mvcuda_gnsearch1_slang.cu): the search of one frame pair, payload as mvcuda_gnsearch_token;
+  // CudaMAnalyseP (mvcuda_gnsearch1_slang.cu): the search of one frame pair, payload as mvcuda_gnsearch_token;
   // with payload2 also the search of fr against fs (into payload2) in the same dispatches
   int gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, const std::shared_ptr<DevFrame> &fs,
     const std::shared_ptr<DevFrame> &fr, int *payload, int payload_words, int *payload2 = nullptr);

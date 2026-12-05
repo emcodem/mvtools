@@ -1,6 +1,5 @@
 // CudaMAnalyseP on CUDA: the pooled search contexts (buffers and executable graph per in-flight search) and the graph
-// replay of a search's dispatch sequence, shared by the search engines (mvcuda_gnsearch_slang.cu,
-// mvcuda_gnsearch1_slang.cu). Include after mvg.h and mvcuda_internal.h. One pool list for the whole library (the
+// replay of a search's dispatch sequence (mvcuda_gnsearch1_slang.cu). Include after mvg.h and mvcuda_internal.h. One pool list for the whole library (the
 // mutex and the list are function-local statics of inline functions).
 #pragma once
 #ifndef MVG_VULKAN
