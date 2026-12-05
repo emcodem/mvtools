@@ -87,6 +87,13 @@ namespace dynlib
   constexpr const char *nvofa_lib_name = "nvofapi64.dll";
   constexpr const char *nvenc_lib_name = "nvEncodeAPI64.dll";
   constexpr const char *vsbridge_lib_name = "mvtools_vsbridge.dll";
+#elif defined(__APPLE__)
+  // macOS: the libraries of this repo are .dylib (CMake's shared-library suffix); no CUDA, NVOFA or NVENC there, so those
+  // never load and the callers take their fallbacks
+  constexpr const char *cuda_lib_name = "libmvtools_cuda.dylib";
+  constexpr const char *nvofa_lib_name = "libnvidia-opticalflow.dylib";
+  constexpr const char *nvenc_lib_name = "libnvidia-encode.dylib";
+  constexpr const char *vsbridge_lib_name = "libmvtools_vsbridge.dylib";
 #else
   constexpr const char *cuda_lib_name = "libmvtools_cuda.so";
   constexpr const char *nvofa_lib_name = "libnvidia-opticalflow.so.1";
@@ -164,6 +171,8 @@ namespace dynlib
 
 #ifdef _WIN32
   constexpr const char *gpu_lib_name = "mvtools_gpu.dll";
+#elif defined(__APPLE__)
+  constexpr const char *gpu_lib_name = "libmvtools_gpu.dylib";
 #else
   constexpr const char *gpu_lib_name = "libmvtools_gpu.so";
 #endif

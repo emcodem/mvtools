@@ -206,6 +206,66 @@ slice search with trymany = `k_stm_*`, with exhaustive radius > 3 = `k_sgx_*`; k
   docker ubuntu:22.04 with dynamic libstdc++: static libstdc++ aborts when AviSynth errors cross .so boundaries.
 - cudafilters uses only AviSynth+ interface V8 calls (users run 3.7.3).
 
+### macOS (Apple Silicon): keep it building and correct
+
+Builds with `build_linux.sh` (README, "macOS"): NEON, no CUDA, `libmvtools_gpu.dylib` on MoltenVK. Tested 2026-12 on
+an M1 Ultra, macOS 13.3, Apple clang 14; check before a release when any of the points below was touched. glibc and
+Linux tolerate several things macOS does not, so a change that is fine on Linux can break macOS silently:
+
+- **No `<malloc.h>`**: include it only under `#ifndef __APPLE__` (`<stdlib.h>` there).
+- **`aligned_alloc` needs `size % alignment == 0`**: macOS returns NULL otherwise (glibc does not care). The POSIX
+  `_aligned_malloc` macro in `Sources/def.h`, `DePan/def.h`, `DePanEstimate/def.h` rounds the size up; never call
+  `aligned_alloc` directly with an arbitrary size (seen: NULL in SimpleResize -> crash in every MFlow / MBlockFps chain).
+- **`int64_t` is `long long`, `intptr_t` / `size_t` are `long`** (Linux: all `long`): overloads on `int64_t` do not take
+  `intptr_t` (`conc::Interlocked::IntPtr` is therefore `int64_t` / `int32_t`). Prefer the fixed-width types.
+- **`__APPLE__` is not x86**: no x86 asm, `<immintrin.h>` or `_mm_*` without an x86 guard (`__x86_64__ || _M_X64 ||
+  __i386__ || _M_IX86`); old code that took `__APPLE__` for an Intel Mac (`conc/Interlocked.hpp`) was removed.
+  x86-only GPU mirrors of CPU code (CudaNNEDI3's rcpps / rsqrtps tables) report "not available" off x86, and the
+  filter takes its exact CPU path.
+- **Library names are `.dylib`**: run-time names of our own libraries (`Sources/cuda/dyn_lib.h`: mvtools_cuda,
+  mvtools_gpu, mvtools_vsbridge), FFTW (`fftwlite.h`: `libfftw3f_threads.3.dylib`, also `/opt/homebrew/lib`) and the
+  test scripts (`vsbridge/test`: `lib_name`, `AVS_LIB`). A new `dlopen` of a `.so` name needs an `__APPLE__` branch.
+- **Static destruction at exit**: locking a destroyed `std::mutex` throws on macOS (`mutex lock failed: Invalid
+  argument` -> abort at exit; glibc ignores it). Statics that free GPU objects at exit must not reach pools whose
+  mutexes are declared later in the same file or live in another file. `mvcuda_frames.cu` leaks the frame registry at
+  exit (`ExitGuard`, last static of the file); do not move statics above it, and do not add pool frees in destructors
+  that run from static destruction ("Lessons learned" below: never destroy static pools at exit).
+- **Vulkan on macOS is a portability driver**: the instance must enable `VK_KHR_portability_enumeration` with
+  `VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR` (else the loader lists no device), the device
+  `VK_KHR_portability_subset` (`mvg_vk.cpp init_device`). Keep both when the instance / device setup changes.
+- **MoltenVK limits** (M1 Ultra, MoltenVK 1.4.2): group-shared memory 32 KB (`k_sgx_e2_u8`, the exhaustive search
+  with radius > 3, needs 34.5 KB: pipeline creation fails, CudaMAnalyse falls back to the CPU per frame); no
+  required subgroup size (`requiredSubgroupSizeStages` none; the default subgroup is 32); no cooperative matrix; no
+  64-bit buffer atomics; timestamps inside compute passes read 0, so `MVG_VK_PROFILE` shows nothing. A new kernel must
+  stay within 32 KB shared memory or have a fallback.
+- **GPU motion search is not correct on MoltenVK**: the search kernels (`k_sfix*` / `k_sdiag16` wavefront, and the
+  slice kernel with `MVCUDA_WAVE=0`) give vectors that differ from run to run and from the CPU (wrong components such as
+  112 / 255 where the CPU has 0), not fixed by full barriers, sync after every command, coherent loads, one queue or
+  MoltenVK settings. Until that is understood, `mvg::search_validated()` (mvg.h) makes the search return
+  `MVCUDA_NEEDS_CPU` on portability drivers (exact CPU search per frame; with it every gpu_* and cf_* chain of
+  `vsbridge/test/compare.py` is deterministic). `MVG_PORTABILITY_SEARCH=1` runs the GPU search anyway, for debugging
+  the kernels; remove the guard only after `compare.py gpu` is deterministic over repeated runs and the vectors match the
+  CPU search. The rest of the GPU library is correct there: with the guard, gpu_vectors, gpu_compensate, gpu_degrain2,
+  gpu_recalculate, cf_degrain2, lin_gpu and gpu_flowfps (against the same chain with the CPU filters) give the CPU's
+  framemd5; the cudafilters stages match in both hosts.
+- **MoltenVK fast math**: MoltenVK compiles every shader with Metal fast math unless `MVK_CONFIG_FAST_MATH_ENABLED=0`;
+  that breaks the exact float kernels (SplatFps stage "errors" differed from the CPU). `init_device` sets it to 0 on
+  Apple (not when the user set it). Keep that before the first Vulkan call.
+- **SplatFps exact path on MoltenVK** (`splatfps/test/check_cuda.py` with `libmvtools_gpu.dylib`): 67 / 107 stages
+  identical to the exact CPU path; `build` / `prep` differ by float rounding (max 3e-5, output codes max 1, a few
+  pixels), the fast path stays within bounds. Open: which operation Metal rounds differently (division, sqrt or exp in
+  the build); `check_cuda.py` expects identity for the exact path.
+- **CPU reference on arm64**: the NEON paths are the CPU reference on macOS; GPU-vs-CPU exactness is defined against
+  SSE4.1 / AVX2 (see "Exactness rule"), so compare GPU results with an x86 run when they differ from the Mac's CPU.
+- **Toolchain**: Apple clang 14 (Xcode 14.3) is the oldest compiler this was built with; it lacks some C++20 library
+  parts (`std::to_chars` for floats needs `MACOSX_DEPLOYMENT_TARGET >= 13.3`). Plugins are not code-signed; Gatekeeper
+  quarantine (downloaded builds) must be cleared by the user (`xattr -dr com.apple.quarantine <folder>`).
+- **Checks before a release** (Mac with the LunarG SDK, AviSynth+ and VapourSynth with LSMASHSource): the build without
+  warnings; `vk_lib_test`, `vk_splat_test`, `vk_stage_test`, `vk_super_test` exit 0 (also at process exit);
+  `vsbridge/test/compare.py cpu`, `gpu`, `cf` all "same" (run `gpu` twice: the search guard keeps it deterministic);
+  `splatfps/test/check_fast.py` passes; `check_cuda.py` with `libmvtools_gpu.dylib` no worse than the 67 / 107 exact
+  stages above. `run_suite.py` still names the Windows DLLs: run the checks one by one with the `.dylib` paths.
+
 ## Lessons learned (measured)
 
 - Pageable `cudaMemcpyAsync` is synchronous in the driver and stalled every thread's launches (163 us each): pinned

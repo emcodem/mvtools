@@ -10,7 +10,9 @@
 #include "CudaCommon.h"
 #include "dyn_lib.h"
 
-#include <immintrin.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h> // the CPU rcpps / rsqrtps tables (x86 only, see hw_tables)
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -61,6 +63,11 @@ namespace
     static HwTables t;
     static std::once_flag once;
     std::call_once(once, [] {
+#if !(defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+      // no rcpps / rsqrtps (ARM: NEON, Apple Silicon): the plugin path mirrored here is x86 only, so CudaNNEDI3 uses the
+      // plugin
+      t.ok = false;
+#else
       for (unsigned i = 0; i < 2048; i++)
         t.rcp[i] = fbits(_mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(ffrom(0x3F800000u | (i << 12))))));
       for (unsigned par = 0; par < 2; par++)
@@ -90,6 +97,7 @@ namespace
           ok = false;
       }
       t.ok = ok;
+#endif
     });
     return t;
   }

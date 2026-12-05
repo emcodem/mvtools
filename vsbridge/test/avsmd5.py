@@ -47,7 +47,7 @@ def zero_unwritten(data):
 
 def load():
     name = 'AviSynth.dll' if sys.platform == 'win32' else os.environ.get(
-        'AVS_LIB', os.path.expanduser('~/.local/lib/libavisynth.so'))
+        'AVS_LIB', os.path.expanduser('~/.local/lib/libavisynth.dylib' if sys.platform == 'darwin' else '~/.local/lib/libavisynth.so'))
     lib = ctypes.CDLL(name)
     proto = {
         'avs_create_script_environment': (ctypes.c_void_p, [ctypes.c_int]),

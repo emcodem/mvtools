@@ -36,7 +36,10 @@ http://sam.zoy.org/wtfpl/COPYING for more details.
 
 #if (defined(GCC) || defined(CLANG)) && !defined(_WIN32)
 #include <stdlib.h>
-#define _aligned_malloc(size, alignment) aligned_alloc(alignment, size)
+// C11 aligned_alloc needs size to be a multiple of alignment: glibc ignores that, macOS returns NULL (crash in
+// SimpleResize / MFlow). Round up, as _aligned_malloc accepts any size.
+#define _aligned_malloc(size, alignment) \
+  aligned_alloc((alignment), ((size_t)(size) + (size_t)(alignment) - 1) / (size_t)(alignment) * (size_t)(alignment))
 #define _aligned_free(ptr) free(ptr)
 #endif
 

@@ -32,7 +32,11 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef __APPLE__ // macOS has no <malloc.h>; malloc / free come from <stdlib.h>
 #include <malloc.h>
+#else
+#include <stdlib.h>
+#endif
 #define MVBRIDGE_EXPORT extern "C" __declspec(dllexport)
 #else
 #include <dlfcn.h>

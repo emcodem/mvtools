@@ -30,6 +30,7 @@ http://sam.zoy.org/wtfpl/COPYING for more details.
 #include "conc/def.h"
 
 #include <cstdint>
+#include <type_traits>
 
 
 
@@ -105,7 +106,9 @@ protected:
 
 private:
 
-	typedef intptr_t IntPtr;
+	// the int32_t / int64_t overload of the pointer size: intptr_t itself is long on macOS, where int64_t is long long
+	// (Linux: both long), so it would match neither overload
+	typedef std::conditional <sizeof (void *) == 8, int64_t, int32_t>::type IntPtr;
 	static_assert ((sizeof (IntPtr) >= sizeof (void *)), "");
 
 
