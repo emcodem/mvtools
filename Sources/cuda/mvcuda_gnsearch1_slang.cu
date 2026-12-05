@@ -92,8 +92,9 @@ namespace
     int cv0, cv1, cv2, cv3;
     int bsz, ov, stp;
     int lo0, lstr, cstr;
+    int bszV, ovV, stpV;
   };
-  static_assert(sizeof(G1Args) == 57 * sizeof(int), "G1Args layout");
+  static_assert(sizeof(G1Args) == 60 * sizeof(int), "G1Args layout");
 
   // the Slang struct G1ClrArgs
   struct G1ClrArgs
@@ -441,10 +442,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     return -4;
   if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || (sp->pel != 1 && sp->pel != 2 && sp->pel != 4) || (sp->pel > 1 && nl < 2)
     || sp->levels != nl || nl < 1
-    || nl > MVCUDA_MAX_LEVELS || gp->blk_y != gp->blk_x || gp->overlap_y != gp->overlap_x
-    || !((gp->blk_x == 8 && (gp->overlap_x == 4 || gp->overlap_x == 0))
-      || (gp->blk_x == 16 && (gp->overlap_x == 8 || gp->overlap_x == 4 || gp->overlap_x == 0))
-      || (gp->blk_x == 32 && (gp->overlap_x == 16 || gp->overlap_x == 8 || gp->overlap_x == 0)))
+    || nl > MVCUDA_MAX_LEVELS || !mvcuda_gn_geometry_ok(gp->blk_x, gp->blk_y, gp->overlap_x, gp->overlap_y)
     || gp->n_blk_x < 1 || gp->n_blk_y < 1 || gp->plevel < 0 || gp->plevel > 2
     || gp->search < 0 || gp->search > 7 || gp->search_coarse < 0 || gp->search_coarse > 7
     || gp->pel_search < 1 || gp->search_param < 0 || (gp->search_param == 0 && (gp->search_coarse == 4 || gp->search_coarse == 5))
@@ -461,16 +459,20 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // levels and payload layout (block counts of the coarser levels from the covered size)
   // block geometry: 8 / 4, 8 / 0, 16 / 8, 16 / 4, 16 / 0, 32 / 16, 32 / 8, 32 / 0 (b32: the _b / _bc kernels, b8: the
   // _e / _ec kernels); the tile (cells) kernels only for 16 / 8, the others one wave per block on every level
-  const bool b32 = gp->blk_x == 32, b8 = gp->blk_x == 8;
+  // rectangular blocks (blk_y != blk_x) run in the layout of the smallest square that holds them (8x8, 16x16 or 32x32;
+  // the lanes outside the block are masked)
+  const int bmax = gp->blk_x > gp->blk_y ? gp->blk_x : gp->blk_y;
+  const bool b32 = bmax > 16, b8 = bmax == 8;
   const int ov = gp->overlap_x, step = gp->blk_x - ov;
-  const bool tiles = gp->blk_x == 16 && step == 8;
-  const int w_b = step * gp->n_blk_x + ov, h_b = step * gp->n_blk_y + ov;
+  const int ovv = gp->overlap_y, stepv = gp->blk_y - ovv;
+  const bool tiles = gp->blk_x == 16 && step == 8 && gp->blk_y == 16 && stepv == 8;
+  const int w_b = step * gp->n_blk_x + ov, h_b = stepv * gp->n_blk_y + ovv;
   int nbx[MVCUDA_MAX_LEVELS], nby[MVCUDA_MAX_LEVELS], pay_off[MVCUDA_MAX_LEVELS];
   int words = 2;
   for (int l = nl - 1; l >= 0; l--)
   {
     nbx[l] = l == 0 ? gp->n_blk_x : ((w_b >> l) - ov) / step;
-    nby[l] = l == 0 ? gp->n_blk_y : ((h_b >> l) - ov) / step;
+    nby[l] = l == 0 ? gp->n_blk_y : ((h_b >> l) - ovv) / stepv;
     if (nbx[l] < 1 || nby[l] < 1)
       return -4;
     pay_off[l] = words;
@@ -483,7 +485,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   {
     MvCudaPlaneDims d = {};
     mvc::plane_dims(*sp, l, 0, d);
-    if (d.w < nbx[l] * step + ov || d.h < nby[l] * step + ov)
+    if (d.w < nbx[l] * step + ov || d.h < nby[l] * stepv + ovv)
       return -4;
   }
   // payload buffer: the payload, then the histograms (NBINS per level) and the global keys (one per level)
@@ -556,7 +558,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     // search limits as MAnalyse: the real plane (without the edge padding of an MSuper edgepad) or the block grid,
     // whichever is larger, plus hpad >> level
     a.area_w = std::max(mvc::level_size(sp->width, l, sp->x_ratio_uv, sp->hpad), nbx[l] * step + ov);
-    a.area_h = std::max(mvc::level_size(sp->height, l, sp->y_ratio_uv, sp->vpad), nby[l] * step + ov);
+    a.area_h = std::max(mvc::level_size(sp->height, l, sp->y_ratio_uv, sp->vpad), nby[l] * stepv + ovv);
     a.hpad_s = ps.d.hpad >> l;
     a.vpad_s = ps.d.vpad >> l;
     // level 0 of a pel 2 super: vectors in half samples (limits, predictors and the global vector times pel)
@@ -598,6 +600,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     a.bsz = gp->blk_x;
     a.ov = ov;
     a.stp = step;
+    a.bszV = gp->blk_y;
+    a.ovV = ovv;
+    a.stpV = stepv;
     return a;
   };
   // step s of one search (sa against sb into p1), or with x2 of both (the pair kernels, grid z 2: sa against sb into

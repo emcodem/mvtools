@@ -117,7 +117,7 @@ namespace
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
   int pzero, int pglobal, bool global, int plevel, bool chroma, bool debug, int search, int searchparam, int pelsearch,
   int search_coarse, int badSAD, int badrange, bool meander, bool batch, int scaleCSAD, int levels, int divide,
-  IScriptEnvironment *env)
+  int blksizeV, int overlapV, IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _debug(debug)
 {
@@ -145,10 +145,12 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: pel must be 1, 2 or 4", me);
   if (chroma && (sp.nModeYUV & UPLANE) == 0)
     env->ThrowError("%s: chroma=true needs a super clip with chroma (MSuper chroma=true)", me);
-  if (!((blksize == 8 && (overlap == 4 || overlap == 0)) || (blksize == 16 && (overlap == 8 || overlap == 4 || overlap == 0))
-    || (blksize == 32 && (overlap == 16 || overlap == 8 || overlap == 0))))
-    env->ThrowError("%s: only blksize=8 with overlap=4 or 0, blksize=16 with overlap=8, 4 or 0 and blksize=32 with overlap=16, "
-      "8 or 0 for now (square blocks)", me);
+  // block geometry: MAnalyse's sizes within 32x32 (blksize x blksizeV: 8x8, 8x4, 8x2, 8x1, 8x16, 8x32, 16x16, 16x12,
+  // 16x8, 16x4, 16x2, 16x32, 32x32, 32x24, 32x16, 32x8), overlap / overlapV 0, a quarter or half of the size
+  if (!mvcuda_gn_geometry_ok(blksize, blksizeV, overlap, overlapV))
+    env->ThrowError("%s: block %dx%d with overlap %d / overlapV %d is not supported: blksize x blksizeV 8x8, 8x4, 8x2, 8x1, "
+      "8x16, 8x32, 16x16, 16x12, 16x8, 16x4, 16x2, 16x32, 32x32, 32x24, 32x16 or 32x8, overlap / overlapV 0, a quarter "
+      "or a half of blksize / blksizeV", me, blksize, blksizeV, overlap, overlapV);
   // search parameters as MAnalyse
   if (search < 0 || search > 7)
     env->ThrowError("%s: search must be between 0 and 7", me);
@@ -167,7 +169,7 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   _ad.nMagicKey = MVAnalysisData::MOTION_MAGIC_KEY;
   _ad.nVersion = MVAnalysisData::VERSION;
   _ad.nBlkSizeX = blksize;
-  _ad.nBlkSizeY = blksize;
+  _ad.nBlkSizeY = blksizeV;
   _ad.nPel = sp.nPel;
   _ad.nDeltaFrame = delta;
   _ad.isBackward = isb;
@@ -189,12 +191,17 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   _ad.bits_per_pixel = vi.BitsPerComponent();
   _ad.nHPadding = sp.nHPad;
   _ad.nVPadding = sp.nVPad;
-  if (overlap % _ad.xRatioUV || overlap % _ad.yRatioUV)
+  if (overlap % _ad.xRatioUV || overlapV % _ad.yRatioUV)
     env->ThrowError("%s: wrong overlap for the colorspace subsampling", me);
+  if (chroma && (blksize % _ad.xRatioUV || blksizeV % _ad.yRatioUV))
+    env->ThrowError("%s: block size %dx%d is not a multiple of the chroma subsampling (%dx%d), use chroma=false or another "
+      "block size", me, blksize, blksizeV, _ad.xRatioUV, _ad.yRatioUV);
   // divide as MAnalyse: 0 off, 1 the level-0 vector into its 4 sub-blocks, 2 a median of the neighbours per sub-block
   if (divide < 0 || divide > 2)
     env->ThrowError("%s: divide must be 0, 1 or 2", me);
-  if (divide != 0 && (overlap % (2 * _ad.xRatioUV) || overlap % (2 * _ad.yRatioUV)))
+  if (divide != 0 && (blksize < 8 || blksizeV < 8))
+    env->ThrowError("%s: Block sizes must be 8 or more for divide mode", me);
+  if (divide != 0 && (overlap % (2 * _ad.xRatioUV) || overlapV % (2 * _ad.yRatioUV)))
     env->ThrowError("%s: wrong overlap for the colorspace subsampling for divide mode", me);
   _divide = divide;
 
@@ -202,22 +209,22 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   // as MAnalyse: with an MSuper edgepad the grid covers the whole frame, its last block may reach into the edge
   // padding (BlockCount; MOTION_EDGE_BLOCKS below)
   int nbx = BlockCount(_ad.nWidth, blksize, overlap, sp.nEdgePadX, beyond_x);
-  int nby = BlockCount(_ad.nHeight, blksize, overlap, sp.nEdgePadY, beyond_y);
+  int nby = BlockCount(_ad.nHeight, blksizeV, overlapV, sp.nEdgePadY, beyond_y);
   _edge_x = sp.nEdgePadX;
   _edge_y = sp.nEdgePadY;
   if (nbx < 2 || nby < 2)
     env->ThrowError("%s: the frame is too small for this block size", me);
   _ad.nOverlapX = overlap;
-  _ad.nOverlapY = overlap;
+  _ad.nOverlapY = overlapV;
   _ad.nBlkX = nbx;
   _ad.nBlkY = nby;
 
   // levels as MAnalyse: > 0 the number of levels, 0 all levels down to one block, < 0 all minus that many
   const int w_b = (blksize - overlap) * nbx + overlap;
-  const int h_b = (blksize - overlap) * nby + overlap;
+  const int h_b = (blksizeV - overlapV) * nby + overlapV;
   int levels_max = 0;
   while (((w_b >> levels_max) - overlap) / (blksize - overlap) > 0
-    && ((h_b >> levels_max) - overlap) / (blksize - overlap) > 0)
+    && ((h_b >> levels_max) - overlapV) / (blksizeV - overlapV) > 0)
     ++levels_max;
   _ad.nLvCount = levels > 0 ? levels : levels_max + levels;
   if (_ad.nLvCount < 1 || _ad.nLvCount > levels_max)
@@ -233,15 +240,15 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
 
   GnParams gp;
   gp.blk_x = blksize;
-  gp.blk_y = blksize;
+  gp.blk_y = blksizeV;
   gp.ov_x = overlap;
-  gp.ov_y = overlap;
+  gp.ov_y = overlapV;
   gp.levels = _ad.nLvCount;
   gp.pel = sp.nPel;
   gp.lambda = lambda;
   // as MAnalyse: lsad is given for 8x8 blocks (and 8 bits); the kernels scale it and the other cost terms to the bit
   // depth (MAnalyse: lsad << (bits - 8), lambda * dist >> (16 - bits)), the SADs are in sample units
-  gp.lsad = lsad * (blksize * blksize) / 64;
+  gp.lsad = lsad * (blksize * blksizeV) / 64;
   gp.pnew = pnew;
   gp.pzero = pzero;
   gp.pglobal = pglobal;
@@ -253,7 +260,7 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   gp.search_coarse = search_coarse;
   gp.search_param = search_param;
   // as MAnalyse: badSAD is given for 8x8 blocks and 8 bits
-  gp.bad_sad = badSAD * (blksize * blksize) / 64 * (1 << (vi.BitsPerComponent() - 8));
+  gp.bad_sad = badSAD * (blksize * blksizeV) / 64 * (1 << (vi.BitsPerComponent() - 8));
   gp.bad_range = badrange;
   gp.meander = meander;
   // chroma as MAnalyse: effective scale = (2 - log2 of the subsampling (x + y)) - scaleCSAD (4:2:0: 0, 4:2:2: 1)
@@ -283,11 +290,11 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   // coarser levels from the covered size)
   _payload_words = 2;
   {
-    const int step_x = blksize - overlap;
+    const int step_x = blksize - overlap, step_y = blksizeV - overlapV;
     for (int l = 0; l < _ad.nLvCount; l++)
     {
       const int nbx_l = l == 0 ? nbx : ((w_b >> l) - overlap) / step_x;
-      const int nby_l = l == 0 ? nby : ((h_b >> l) - overlap) / step_x;
+      const int nby_l = l == 0 ? nby : ((h_b >> l) - overlapV) / step_y;
       _level_nblk[l] = nbx_l * nby_l;
       _payload_words += 1 + _level_nblk[l] * 3;
     }
@@ -741,9 +748,10 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
 {
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
   // [debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b[scaleCSAD]i
-  // [truemotion]b[levels]i[divide]i[dct]i[temporal]b[trymany]b
+  // [truemotion]b[levels]i[divide]i[dct]i[temporal]b[trymany]b[blksizeV]i[overlapV]i
   // (threads: ignored, kept so that old scripts load)
-  // defaults as MAnalyse, except blksize 16 / overlap 8 (block geometries for now: 8 / 4, 8 / 0, 16 / 8, 16 / 4, 16 / 0, 32 / 16, 32 / 8, 32 / 0)
+  // defaults as MAnalyse, except blksize 16 / overlap 8 (blksizeV / overlapV default to blksize / overlap as MAnalyse;
+  // geometries: see mvcuda_gn_geometry_ok)
   // and chroma=false; truemotion=false changes the defaults of lambda, lsad, pnew (and so pzero), plevel and global as
   // MAnalyse
   // [dct]i[temporal]b[trymany]b: MAnalyse options that are not supported yet; accepted only at their MAnalyse defaults
@@ -755,6 +763,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   if (args[29].AsBool(false))
     env->ThrowError("CudaMAnalyseP: trymany=true is not supported yet");
   const int blksize = args[3].AsInt(16);
+  const int blksizeV = args[30].AsInt(blksize);
   const bool tm = args[24].AsBool(true);
   const int pnew = args[7].AsInt(tm ? 50 : 0);
   return new MVAnalyseP(
@@ -763,7 +772,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[2].AsInt(1),                            // delta
     blksize,
     args[4].AsInt(8),                            // overlap
-    args[5].AsInt(tm ? 1000 * blksize * blksize / 64 : 0), // lambda
+    args[5].AsInt(tm ? 1000 * blksize * blksizeV / 64 : 0), // lambda
     args[6].AsInt(tm ? 1200 : 400),              // lsad
     pnew,
     args[8].AsInt(pnew),                         // pzero
@@ -783,5 +792,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[23].AsInt(0),                           // scaleCSAD (as MAnalyse)
     args[25].AsInt(0),                           // levels (as MAnalyse: 0 all, < 0 all but that many coarsest)
     args[26].AsInt(0),                           // divide (0, 1, 2 as MAnalyse)
+    blksizeV,
+    args[31].AsInt(args[4].AsInt(8)),            // overlapV (as MAnalyse: overlap)
     env);
 }

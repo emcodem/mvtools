@@ -128,6 +128,8 @@ struct G1Args
     // pel 4 (level 0): sample offsets in the super frame buffer of the luma sub-sample plane 0 and the distance of the
     // planes, the distance of the chroma planes' sub-sample planes (from cu0 / cv0)
     int lo0, lstr, cstr;
+    // vertical block geometry (rectangular blocks; bsz / ov / stp above are the horizontal ones): height, overlap, step
+    int bszV, ovV, stpV;
 };
 
 // the reference plane's four sub-sample planes (pel 2: full, horizontal half, vertical half, both; pel 1: the plane four
@@ -162,7 +164,7 @@ Lim lim_of(G1Args a, int x0, int y0)
     k.l0 = -(x0 + a.hpad_s) * a.pel;
     k.l1 = (a.area_w - x0 - a.bsz + a.hpad_s) * a.pel;
     k.l2 = -(y0 + a.vpad_s) * a.pel;
-    k.l3 = (a.area_h - y0 - a.bsz + a.vpad_s) * a.pel;
+    k.l3 = (a.area_h - y0 - a.bszV + a.vpad_s) * a.pel;
     // pel 4: the vectors' code range (-2048 .. 2047, vcode) bounds the limits (512 samples)
     if (a.pel == 4)
     {
@@ -327,7 +329,8 @@ IpBlk interp_blocks(G1Args a, int bx, int by)
     }
     // MAnalyse's weights of a small overlap (overlap <= size / 2); 16 / 8: 32 or 16 of 32, then / 64
     const int odd = 3 * a.bsz - 2 * a.ov, even = 3 * a.bsz - 4 * a.ov, q = 4 * a.stp;
-    const int ax1 = offx > 0 ? odd : even, ax2 = q - ax1, ay1 = offy > 0 ? odd : even, ay2 = q - ay1;
+    const int oddv = 3 * a.bszV - 2 * a.ovV, evenv = 3 * a.bszV - 4 * a.ovV, qv = 4 * a.stpV;
+    const int ax1 = offx > 0 ? odd : even, ax2 = q - ax1, ay1 = offy > 0 ? oddv : evenv, ay2 = qv - ay1;
     IpBlk r;
     r.b1 = b1;
     r.b2 = b2;
@@ -344,7 +347,7 @@ IpBlk interp_blocks(G1Args a, int bx, int by)
 void interp_of(G1Args a, IpBlk w, int x1, int y1, uint s1, int x2, int y2, uint s2, int x3, int y3, uint s3, int x4, int y4,
     uint s4, out int px, out int py, out int ps)
 {
-    const int nov = a.stp * a.stp; // MAnalyse's normov
+    const int nov = a.stp * a.stpV; // MAnalyse's normov
     const int x = (w.a11 * x1 + w.a21 * x2 + w.a12 * x3 + w.a22 * x4) / nov;
     const int y = (w.a11 * y1 + w.a21 * y2 + w.a12 * y3 + w.a22 * y4) / nov;
     const int64_t s = (int64_t(w.a11) * int64_t(s1) + int64_t(w.a21) * int64_t(s2) + int64_t(w.a12) * int64_t(s3)
@@ -353,7 +356,7 @@ void interp_of(G1Args a, IpBlk w, int x1, int y1, uint s1, int x2, int y2, uint 
     px = x >> nf;
     py = y >> nf;
     // no overlap: MAnalyse's 9 / 3 / 3 / 1 weights (the same as above) with a rounding term
-    ps = int((s + (a.ov == 0 ? 8 : 0)) >> 4);
+    ps = int((s + (a.ov == 0 && a.ovV == 0 ? 8 : 0)) >> 4);
 }
 
 void interp_pred(G1Args a, RWStructuredBuffer<int> pay, int bx, int by, out int px, out int py, out int ps)
@@ -591,7 +594,13 @@ uint4 cref<let W16 : bool, let PEL : int>(StructuredBuffer<uint> cr, G1Args a, i
 // luma (x0, y0); p: its plane
 int crow_i(G1Args a, int x0, int y0, int r, out int p)
 {
-    const int R = 16 >> a.cys;
+    return crow_ih(a, x0, y0, r, 16, p);
+}
+
+// as crow_i for a block (part) of h luma rows (R = h >> cys)
+int crow_ih(G1Args a, int x0, int y0, int r, int h, out int p)
+{
+    const int R = h >> a.cys;
     p = r >= R ? 1 : 0;
     return a.corg + ((y0 >> a.cys) + r - p * R) * a.cpitch + (x0 >> a.cxs);
 }
@@ -602,21 +611,31 @@ struct CLane
     uint4 s;   // source samples (0 in idle lanes)
     int ci, p; // plane index at vector 0, plane
     bool on;
+    bool w4;   // the block (part) is 8 luma samples wide: only the first 4 chroma samples count
 };
 
-CLane clane_of<let W16 : bool, let CH : bool>(StructuredBuffer<uint> cs, G1Args a, int x0, int y0, int lane)
+// the lane's chroma row of the 16x16 block (part) at luma (x0, y0) of which h rows and w columns belong to the block
+// (rectangular blocks; h, w <= 0: no part of the block)
+CLane clane_of<let W16 : bool, let CH : bool>(StructuredBuffer<uint> cs, G1Args a, int x0, int y0, int lane, int h, int w)
 {
     CLane c;
     c.s = uint4(0, 0, 0, 0);
     c.p = 0;
     c.ci = 0;
     c.on = false;
+    c.w4 = false;
     if (CH)
     {
-        c.on = lane < 2 * (16 >> a.cys);
-        c.ci = crow_i(a, x0, y0, lane, c.p);
+        const int hh = min(h, 16);
+        c.on = w > 0 && lane < 2 * (max(hh, 0) >> a.cys);
+        c.w4 = w < 16;
+        c.ci = crow_ih(a, x0, y0, lane, max(hh, 1 << a.cys), c.p);
         if (c.on)
+        {
             c.s = cload<W16>(cs, c_off(a, c.p, 0), c.ci, a.cns);
+            if (c.w4)
+                c.s = uint4(c.s.x, c.s.y, 0, 0);
+        }
     }
     return c;
 }
@@ -626,7 +645,8 @@ uint4 cref_lane<let W16 : bool, let PEL : int>(StructuredBuffer<uint> cr, G1Args
 {
     if (!c.on)
         return uint4(0, 0, 0, 0);
-    return cref<W16, PEL>(cr, a, c.p, c.ci, vx, vy);
+    const uint4 r = cref<W16, PEL>(cr, a, c.p, c.ci, vx, vy);
+    return c.w4 ? uint4(r.x, r.y, 0, 0) : r;
 }
 
 // ---- 8x8 blocks (BK 2) -----------------------------------------------------------------------------------------------
@@ -645,10 +665,11 @@ int lane_rb<let BK : int>(G1Args a, int x0, int y0, int lane)
     return a.org + (y0 + (lane >> 1)) * a.pitch + x0 + (lane & 1) * 8;
 }
 
-// plane index (at vector 0) of chroma row r (0 .. 2R - 1, R = 8 >> cys) of the 8x8 block at luma (x0, y0); p: its plane
+// plane index (at vector 0) of chroma row r (0 .. 2R - 1, R = bszV >> cys) of the 8-wide block at luma (x0, y0); p: its
+// plane
 int crow_i8(G1Args a, int x0, int y0, int r, out int p)
 {
-    const int R = 8 >> a.cys;
+    const int R = max(a.bszV >> a.cys, 1);
     p = r >= R ? 1 : 0;
     return a.corg + ((y0 >> a.cys) + r - p * R) * a.cpitch + (x0 >> a.cxs);
 }
@@ -661,10 +682,11 @@ CLane clane8_of<let W16 : bool, let CH : bool>(StructuredBuffer<uint> cs, G1Args
     c.p = 0;
     c.ci = 0;
     c.on = false;
+    c.w4 = false;
     if (CH)
     {
         const int r = (lane & 7) + 8 * k;
-        c.on = r < 2 * (8 >> a.cys);
+        c.on = r < 2 * (a.bszV >> a.cys);
         c.ci = crow_i8(a, x0, y0, r, c.p);
         if (c.on)
         {
@@ -680,7 +702,7 @@ CLane clane_bk<let W16 : bool, let CH : bool, let BK : int>(StructuredBuffer<uin
 {
     if (BK == 2)
         return clane8_of<W16, CH>(cs, a, x0, y0, lane, 0);
-    return clane_of<W16, CH>(cs, a, x0, y0, lane);
+    return clane_of<W16, CH>(cs, a, x0, y0, lane, a.bszV, a.bsz);
 }
 
 // the scaled chroma SAD of the block at luma (x0, y0) at vector (vx, vy) by one thread
@@ -691,7 +713,7 @@ uint csad_1<let W16 : bool, let PEL : int, let BK : int>(StructuredBuffer<uint> 
     if (BK == 2)
     {
         // 8x8: the chroma rows of 4 samples
-        for (int r = 0; r < 2 * (8 >> a.cys); r++)
+        for (int r = 0; r < 2 * (a.bszV >> a.cys); r++)
         {
             int p;
             const int ci = crow_i8(a, x0, y0, r, p);
@@ -699,15 +721,19 @@ uint csad_1<let W16 : bool, let PEL : int, let BK : int>(StructuredBuffer<uint> 
         }
         return cscale(a, acc);
     }
-    const int n = 2 * (16 >> a.cys);
     [ForceUnroll] for (int k = 0; k < (BK == 1 ? 4 : 1); k++) // BK 1: the four 16x16 quadrants
     {
-        const int xq = x0 + 16 * (k & 1), yq = y0 + 16 * (k >> 1);
+        // the quadrant's rows and columns inside the block (rectangular blocks: parts of quadrants, 8 or 16 wide)
+        const int hq = min(16, a.bszV - 16 * (k >> 1)), wq = a.bsz - 16 * (k & 1);
+        if (hq <= 0 || wq <= 0)
+            continue;
+        const int xq = x0 + 16 * (k & 1), yq = y0 + 16 * (k >> 1), n = 2 * (hq >> a.cys);
         for (int r = 0; r < n; r++)
         {
             int p;
-            const int ci = crow_i(a, xq, yq, r, p);
-            acc += sad4(cload<W16>(cs, c_off(a, p, 0), ci, a.cns), cref<W16, PEL>(cr, a, p, ci, vx, vy));
+            const int ci = crow_ih(a, xq, yq, r, hq, p);
+            const uint4 s = cload<W16>(cs, c_off(a, p, 0), ci, a.cns), q = cref<W16, PEL>(cr, a, p, ci, vx, vy);
+            acc += wq < 16 ? sad2(s, q) : sad4(s, q);
         }
     }
     return cscale(a, acc);
@@ -753,11 +779,16 @@ uint csad_cell<let W16 : bool>(StructuredBuffer<uint> cs, StructuredBuffer<uint>
 // chroma: one chroma row of the quadrant). Quadrant 0 is the lane's s / cl, Q3 holds quadrants 1 (x + 16), 2 (y + 16)
 // and 3 (x + 16, y + 16). The SAD of a position sums the four quadrants (chroma: the four chroma quadrants, then the
 // shift, as the chroma block of the whole block). 8x8 (BK 2): c1 = the lane's second chroma row (4:2:2). Else unused.
+// m0 .. m3: the lane's luma SAD masks (all ones or 0) of quadrants 0 .. 3 (16x16 / 8x8: m0 of the block): 0 where the
+// lane's samples lie outside a rectangular block (blksizeV != blksize, or 8x16 / 16x32 / 8x32 in the wider layouts)
 struct Q3
 {
     uint4 s1, s2, s3;
     CLane c1, c2, c3;
+    uint m0, m1, m2, m3;
 };
+
+uint lmask(bool on) { return on ? 0xFFFFFFFFu : 0u; }
 
 Q3 q3_of<let W16 : bool, let CH : bool, let BK : int>(StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
     StructuredBuffer<uint> cs, G1Args a, int rb, int x0, int y0, int lane)
@@ -766,9 +797,15 @@ Q3 q3_of<let W16 : bool, let CH : bool, let BK : int>(StructuredBuffer<uint4> s4
     q.s1 = uint4(0, 0, 0, 0);
     q.s2 = q.s1;
     q.s3 = q.s1;
-    q.c1 = clane_of<W16, false>(cs, a, x0, y0, lane);
+    q.c1 = clane_of<W16, false>(cs, a, x0, y0, lane, 0, 0);
     q.c2 = q.c1;
     q.c3 = q.c1;
+    // the lane's sample offset in the block (quadrant 0)
+    const int xo = BK == 2 ? 0 : 8 * (lane & 1), yo = BK == 2 ? (lane & 7) : (lane >> 1);
+    q.m0 = lmask(xo < a.bsz && yo < a.bszV);
+    q.m1 = 0u;
+    q.m2 = 0u;
+    q.m3 = 0u;
     if (BK == 2)
         q.c1 = clane8_of<W16, CH>(cs, a, x0, y0, lane, 1);
     if (BK == 1)
@@ -777,9 +814,12 @@ Q3 q3_of<let W16 : bool, let CH : bool, let BK : int>(StructuredBuffer<uint4> s4
         q.s1 = load8<W16>(s4, s1, rb + 16, a.ns);
         q.s2 = load8<W16>(s4, s1, rb + d, a.ns);
         q.s3 = load8<W16>(s4, s1, rb + d + 16, a.ns);
-        q.c1 = clane_of<W16, CH>(cs, a, x0 + 16, y0, lane);
-        q.c2 = clane_of<W16, CH>(cs, a, x0, y0 + 16, lane);
-        q.c3 = clane_of<W16, CH>(cs, a, x0 + 16, y0 + 16, lane);
+        q.c1 = clane_of<W16, CH>(cs, a, x0 + 16, y0, lane, a.bszV, a.bsz - 16);
+        q.c2 = clane_of<W16, CH>(cs, a, x0, y0 + 16, lane, a.bszV - 16, a.bsz);
+        q.c3 = clane_of<W16, CH>(cs, a, x0 + 16, y0 + 16, lane, a.bszV - 16, a.bsz - 16);
+        q.m1 = lmask(xo + 16 < a.bsz && yo < a.bszV);
+        q.m2 = lmask(xo < a.bsz && yo + 16 < a.bszV);
+        q.m3 = lmask(xo + 16 < a.bsz && yo + 16 < a.bszV);
     }
     return q;
 }
@@ -788,9 +828,15 @@ Q3 q3_of<let W16 : bool, let CH : bool, let BK : int>(StructuredBuffer<uint4> s4
 uint lsad_b32<let W16 : bool, let PEL : int>(REF_PARAMS, G1Args a, int rb, uint4 s, Q3 q, int vx, int vy)
 {
     const int d = 16 * a.pitch;
-    return sad4(s, load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy)) + sad4(q.s1, load_ref<W16, PEL>(REF_ARGS, a, rb + 16, vx, vy))
-        + sad4(q.s2, load_ref<W16, PEL>(REF_ARGS, a, rb + d, vx, vy))
-        + sad4(q.s3, load_ref<W16, PEL>(REF_ARGS, a, rb + d + 16, vx, vy));
+    // quadrants outside a rectangular block: no loads (uniform over the wave for 32x16 / 16x32)
+    uint acc = sad4(s, load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy)) & q.m0;
+    if (q.m1 != 0u)
+        acc += sad4(q.s1, load_ref<W16, PEL>(REF_ARGS, a, rb + 16, vx, vy));
+    if (q.m2 != 0u)
+        acc += sad4(q.s2, load_ref<W16, PEL>(REF_ARGS, a, rb + d, vx, vy));
+    if (q.m3 != 0u)
+        acc += sad4(q.s3, load_ref<W16, PEL>(REF_ARGS, a, rb + d + 16, vx, vy));
+    return acc;
 }
 
 // the lane's chroma SAD (U + V, not scaled) of the four chroma quadrants at (vx, vy)
@@ -855,7 +901,7 @@ void eval_b8<let W16 : bool, let PEL : int, let CH : bool, let N : int>(REF_PARA
         uint ls = 0, lc = 0;
         if (on)
         {
-            ls = sad4(s, load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy));
+            ls = sad4(s, load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy)) & qq.m0;
             if (CH)
             {
                 if (cl.on)
@@ -920,7 +966,7 @@ void eval_group8<let W16 : bool, let PEL : int, let CH : bool, let BK : int>(REF
     [ForceUnroll] for (int j = 0; j < GB; j++)
         if (((m >> j) & 1u) != 0)
         {
-            uint sad = uint(wave_sum(int(sad4(s, r[j]))));
+            uint sad = uint(wave_sum(int(sad4(s, r[j]) & qq.m0)));
             if (CH)
                 sad += cscale(a, uint(wave_sum(int(sad4(cl.s, rc[j])))));
             const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
@@ -962,7 +1008,7 @@ void eval_group<let W16 : bool, let PEL : int, let CH : bool, let BK : int>(REF_
     [ForceUnroll] for (int j = 0; j < GS; j++)
         if (((m >> j) & 1u) != 0)
         {
-            uint sad = uint(wave_sum(int(sad4(s, r[j]))));
+            uint sad = uint(wave_sum(int(sad4(s, r[j]) & qq.m0)));
             if (CH)
                 sad += cscale(a, uint(wave_sum(int(sad4(cl.s, rc[j])))));
             const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
@@ -1347,7 +1393,7 @@ void top_body_c<let W16 : bool, let CH : bool, let BK : int>(uint3 gid, uint3 gt
     StructuredBuffer<uint> cr, RWStructuredBuffer<int> pay)
 {
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31, b = int(gid.x);
-    const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stp;
+    const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stpV;
     const Lim L = lim_of(a, x0, y0);
     const int rb = lane_rb<BK>(a, x0, y0, lane);
     const uint4 s = load8<W16>(s4, s1, rb, a.ns);
@@ -1460,7 +1506,7 @@ void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int>(ui
     int code = -1;
     if (b < nblk) // the same in every lane of a wave
     {
-        const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stp;
+        const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stpV;
         const Lim L = lim_of(a, x0, y0);
         int gx, gy;
         global_of(a, pay, gx, gy);
@@ -1568,7 +1614,7 @@ void eval1<let W16 : bool, let CH : bool, let BK : int>(StructuredBuffer<uint4> 
     uint4 rc = uint4(0, 0, 0, 0);
     if (CH)
         rc = cref_lane<W16, 1>(cr, a, cl, qx, qy);
-    uint sad = uint(wave_sum(int(sad4(s, r))));
+    uint sad = uint(wave_sum(int(sad4(s, r) & qq.m0)));
     if (CH)
         sad += cscale(a, uint(wave_sum(int(sad4(cl.s, rc)))));
     const uint64_t k = cost_key(a, bc, sad, qx, qy);
@@ -1613,7 +1659,7 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int>(uint
     StructuredBuffer<uint> cr, RWStructuredBuffer<int> pay)
 {
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31, b = int(gid.x), nblk = a.nbx * a.nby;
-    const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stp;
+    const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stpV;
     const Lim L = lim_of(a, x0, y0);
     int gx, gy;
     global_of(a, pay, gx, gy);
@@ -3030,8 +3076,8 @@ uint bres_sad<let W16 : bool, let PEL : int, let BK : int>(REF_PARAMS, G1Args a,
     uint acc = 0;
     if (BK == 2)
     {
-        // 8x8: the first 8 samples of the 16x16 source rows 0 .. 7 in e_src
-        for (int r = 0; r < 8; r++)
+        // 8x8 (8 x bszV): the first 8 samples of the 16x16 source rows 0 .. 7 in e_src
+        for (int r = 0; r < a.bszV; r++)
         {
             const int o = r * 8;
             acc += sad4(uint4(e_src[o], e_src[o + 1], e_src[o + 2], e_src[o + 3]),
@@ -3041,14 +3087,22 @@ uint bres_sad<let W16 : bool, let PEL : int, let BK : int>(REF_PARAMS, G1Args a,
     }
     [ForceUnroll] for (int k = 0; k < (BK == 1 ? 4 : 1); k++) // BK 1: the four 16x16 quadrants (128 words each in e_src)
     {
+        // the quadrant's rows and columns inside the block (rectangular blocks)
+        const int hq = min(16, a.bszV - 16 * (k >> 1)), wq = a.bsz - 16 * (k & 1);
+        if (hq <= 0 || wq <= 0)
+            continue;
         const int xq = x0 + 16 * (k & 1), yq = y0 + 16 * (k >> 1);
-        for (int r = 0; r < 16; r++)
+        for (int r = 0; r < hq; r++)
         {
             const int rb = a.org + (yq + r) * a.pitch + xq;
-            const uint4 p = load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy), q = load_ref<W16, PEL>(REF_ARGS, a, rb + 8, vx, vy);
+            const uint4 p = load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy);
             const int o = k * 128 + r * 8;
             acc += sad4(uint4(e_src[o], e_src[o + 1], e_src[o + 2], e_src[o + 3]), p);
-            acc += sad4(uint4(e_src[o + 4], e_src[o + 5], e_src[o + 6], e_src[o + 7]), q);
+            if (wq > 8)
+            {
+                const uint4 q = load_ref<W16, PEL>(REF_ARGS, a, rb + 8, vx, vy);
+                acc += sad4(uint4(e_src[o + 4], e_src[o + 5], e_src[o + 6], e_src[o + 7]), q);
+            }
         }
     }
     return acc;
@@ -3117,7 +3171,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int>(uin
     for (int li = int(gid.x); li < cnt; li += BGRID) // the same trip count in every thread of the group
     {
         const int b = pay[a.o_list + 1 + li];
-        const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stp;
+        const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stpV;
         const Lim L = lim_of(a, x0, y0);
         if (tid == 0)
         {

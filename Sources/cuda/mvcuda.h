@@ -202,6 +202,19 @@ typedef struct
   int chroma_sad_scale;                   // with sp->chroma: effective chroma SAD scale (>0 shift right, <0 shift left), as MAnalyse's
 } MvCudaGnParams;
 
+// The block geometries of the parallel search: MAnalyse's sizes that fit an 8x8, 16x16 or 32x32 layout (8x8, 8x4, 8x2,
+// 8x1, 16x16, 16x12, 16x8, 16x4, 16x2, 8x16, 32x32, 32x24, 32x16, 32x8, 16x32, 8x32), overlaps per axis 0, size / 4
+// or size / 2.
+static inline int mvcuda_gn_geometry_ok(int bx, int by, int ox, int oy)
+{
+  const int size_ok = (bx == 8 && (by == 8 || by == 4 || by == 2 || by == 1 || by == 16 || by == 32))
+    || (bx == 16 && (by == 16 || by == 12 || by == 8 || by == 4 || by == 2 || by == 32))
+    || (bx == 32 && (by == 32 || by == 24 || by == 16 || by == 8));
+  const int ox_ok = ox == 0 || (bx % 2 == 0 && ox == bx / 2) || (bx % 4 == 0 && ox == bx / 4);
+  const int oy_ok = oy == 0 || (by % 2 == 0 && oy == by / 2) || (by % 4 == 0 && oy == by / 4);
+  return size_ok && ox_ok && oy_ok;
+}
+
 // The whole search of one frame on the GPU, with the vector payload exactly as MAnalyseP writes it (the MAnalyse layout:
 // int32 [total words, 1], then per level, coarse to fine, [size, (vx, vy, sad) * blocks]). The pictures are device
 // frames (tokens); 8..16-bit luma (sp->chroma 0) or luma + chroma (sp->chroma 1: 4:2:0 / 4:2:2, gp->chroma_sad_scale),
