@@ -50,16 +50,26 @@ namespace MVC_NS
 
     const int maxv = (1 << p.bits_per_pixel) - 1;
     const int nplanes = p.chroma ? 3 : 1;
+    // edge padding (MSuper edgepad): the super is built for the real size as without it (pr, planes rpl, kept in the
+    // same buffer after the layout planes), then every plane is extended to the layout size (out.pl)
+    const bool edge = p.edge_x > 0 || p.edge_y > 0;
+    if (p.edge_x < 0 || p.edge_y < 0)
+      return -4;
+    MvCudaSuperParams pr = p;
+    pr.edge_x = pr.edge_y = 0;
+    DevPlane rpl[MVCUDA_MAX_LEVELS * 3];
+    DevPlane *const bp = edge ? rpl : out.pl; // the planes the build writes
     // every plane of every level in one pooled buffer, each plane at a 256-byte aligned offset
     size_t off[MVCUDA_MAX_LEVELS * 3][MVCUDA_MAX_SUB] = {};
+    size_t roff[MVCUDA_MAX_LEVELS * 3][MVCUDA_MAX_SUB] = {};
     size_t total = 0;
     for (int plane = 0; plane < nplanes; plane++)
     {
       for (int l = 1; l < p.levels; l++)
       {
         MvCudaPlaneDims d, s;
-        plane_dims(p, l, plane, d);
-        plane_dims(p, l - 1, plane, s);
+        plane_dims(pr, l, plane, d);
+        plane_dims(pr, l - 1, plane, s);
         // the CPU reads one row/column beyond an unpadded level-0 plane for odd sizes: not reproducible, refuse
         if (d.w < 1 || d.h < 1 || (l == 1 && (2 * d.w > s.w || 2 * d.h > s.h)))
           return -4;
@@ -76,6 +86,19 @@ namespace MVC_NS
         }
       }
     }
+    if (edge)
+      for (int plane = 0; plane < nplanes; plane++)
+        for (int l = 0; l < p.levels; l++)
+        {
+          DevPlane &dp = rpl[l * 3 + plane];
+          plane_dims(pr, l, plane, dp.d);
+          dp.nsub = (l == 0) ? p.pel * p.pel : 1;
+          for (int s = 0; s < dp.nsub; s++)
+          {
+            roff[l * 3 + plane][s] = total;
+            total += ((size_t)dp.d.ew * dp.d.eh * sizeof(pix) + 255) & ~(size_t)255;
+          }
+        }
     // every element of every plane is written by the kernels below (inner area, padding, interpolation over the whole
     // extended plane), so the buffer needs no clearing
     out.block = dev_alloc(total);
@@ -88,6 +111,9 @@ namespace MVC_NS
         DevPlane &dp = out.pl[l * 3 + plane];
         for (int s = 0; s < dp.nsub; s++)
           dp.sub[s] = (unsigned char *)out.block + off[l * 3 + plane][s];
+        if (edge)
+          for (int s = 0; s < rpl[l * 3 + plane].nsub; s++)
+            rpl[l * 3 + plane].sub[s] = (unsigned char *)out.block + roff[l * 3 + plane][s];
       }
 
     // CUDA: the dispatches through a graph kept by their arguments (the pooled buffers recur, so a picture's build is
@@ -96,16 +122,16 @@ namespace MVC_NS
       for (int plane = 0; plane < nplanes; plane++)
       {
         MvCudaPlaneDims d0;
-        plane_dims(p, 0, plane, d0);
+        plane_dims(pr, 0, plane, d0);
         // level 0 with its padding straight from the device frame, then each pyramid level with its padding (one
         // kernel per level, Sources/slang/super.slang: the reduction reads only the inner area of the level above, so
         // padding it first changes nothing)
         const int bps = (int)sizeof(pix);
-        mvc_slang_su::level0(bps, st, out.pl[plane].sub[0], d0, src[plane], src_pitch_bytes[plane] / bps);
+        mvc_slang_su::level0(bps, st, bp[plane].sub[0], d0, src[plane], src_pitch_bytes[plane] / bps);
         for (int l = 0; l + 1 < p.levels; l++)
         {
-          const MvCudaPlaneDims &s = out.pl[l * 3 + plane].d, &d = out.pl[(l + 1) * 3 + plane].d;
-          pix *cur = (pix *)out.pl[l * 3 + plane].sub[0], *next = (pix *)out.pl[(l + 1) * 3 + plane].sub[0];
+          const MvCudaPlaneDims &s = bp[l * 3 + plane].d, &d = bp[(l + 1) * 3 + plane].d;
+          pix *cur = (pix *)bp[l * 3 + plane].sub[0], *next = (pix *)bp[(l + 1) * 3 + plane].sub[0];
           // CPU quirk: MVGroupOfFrames::set_interp only configures level 0, so only the first reduction uses rfilter
           // (cubic); every deeper level keeps the MVPlane constructor default RB2BilinearFiltered
           const int cubic = (l == 0 && p.rfilter == 4) ? 1 : 0;
@@ -113,19 +139,27 @@ namespace MVC_NS
         }
         if (p.pel == 2)
         {
-          pix *sub[4] = { (pix *)out.pl[plane].sub[0], (pix *)out.pl[plane].sub[1], (pix *)out.pl[plane].sub[2],
-            (pix *)out.pl[plane].sub[3] };
+          pix *sub[4] = { (pix *)bp[plane].sub[0], (pix *)bp[plane].sub[1], (pix *)bp[plane].sub[2],
+            (pix *)bp[plane].sub[3] };
           mvc_slang_su::wiener3(bps, st, sub[1], sub[2], sub[3], sub[0], d0.ew, d0.eh, maxv);
         }
         else if (p.pel == 4)
         {
           // refine_pel4: the half-pel planes 2, 8, 10 as pel 2's 1, 2, 3, then the quarter-pel averages (one kernel)
-          pix **sub = (pix **)out.pl[plane].sub;
+          pix **sub = (pix **)bp[plane].sub;
           mvc_slang_su::wiener_h(bps, st, sub[2], sub[0], d0.ew, d0.eh, maxv);
           mvc_slang_su::wiener_v(bps, st, sub[8], sub[0], d0.ew, d0.eh, maxv);
           mvc_slang_su::wiener_h(bps, st, sub[10], sub[8], d0.ew, d0.eh, maxv);
           mvc_slang_su::quarter(bps, st, (void *const *)sub, d0.ew, d0.eh);
         }
+        // edge padding: every plane and sub-pel plane extended to the layout size
+        if (edge)
+          for (int l = 0; l < p.levels; l++)
+          {
+            const DevPlane &r = rpl[l * 3 + plane], &o = out.pl[l * 3 + plane];
+            for (int s = 0; s < o.nsub; s++)
+              mvc_slang_su::extend(bps, st, o.sub[s], o.d, r.sub[s], r.d);
+          }
       }
       return cudaSuccess;
     });

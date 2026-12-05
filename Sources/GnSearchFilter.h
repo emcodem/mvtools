@@ -81,6 +81,7 @@ private:
   MVAnalysisData _ad;
   MVAnalysisData _ad_out; // the analysis data of the output clip (_ad, or the divided level's with divide)
   int _divide = 0;
+  int _edge_x = 0, _edge_y = 0; // MSuper edgepad / edgepadV of the super clip (luma samples)
   int _out_words = 0;     // payload words of the output frame (with divide: + the extra level)
   int _header_size;
   bool _debug;

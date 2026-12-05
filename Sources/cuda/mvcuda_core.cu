@@ -218,6 +218,13 @@ namespace mvc
         plane_dims(p, l, plane, d);
         total += (size_t)d.ew * d.eh * esize * (l == 0 ? p.pel * p.pel : 1);
       }
+    // edge padding: the builder also keeps the planes of the real size (built first, then extended)
+    if (p.edge_x > 0 || p.edge_y > 0)
+    {
+      MvCudaSuperParams r = p;
+      r.edge_x = r.edge_y = 0;
+      total += super_bytes(r, esize);
+    }
     return total;
   }
 
@@ -248,7 +255,8 @@ namespace mvc
     {
       return e.width == p.width && e.height == p.height && e.x_ratio_uv == p.x_ratio_uv && e.y_ratio_uv == p.y_ratio_uv
         && e.hpad == p.hpad && e.vpad == p.vpad && e.pel == p.pel && e.sharp == p.sharp && e.bits_per_pixel == p.bits_per_pixel
-        && e.chroma >= p.chroma && e.levels >= p.levels && (p.levels == 1 || e.rfilter == p.rfilter);
+        && e.chroma >= p.chroma && e.levels >= p.levels && (p.levels == 1 || e.rfilter == p.rfilter)
+        && e.edge_x == p.edge_x && e.edge_y == p.edge_y;
     }
   }
 

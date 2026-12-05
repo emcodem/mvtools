@@ -76,6 +76,11 @@ typedef struct
   int chroma;                 // 0: Y plane only
   int rfilter;                // reduction filter of the first level: 4 (cubic) or 2 (bilinear filtered, the MSuper default)
   int sharp;                  // sub-pel filter, only 2 (Wiener) is implemented
+  // MSuper edgepad / edgepadV (luma samples, multiples of the chroma ratios; 0: none): the planes are laid out for
+  // width + edge_x by height + edge_y. Reduction, padding and sub-pel planes are built from the real width x height
+  // exactly as without edge padding; the extra right / bottom columns / rows of every plane (and sub-pel plane)
+  // repeat its last padded column / row.
+  int edge_x, edge_y;
 } MvCudaSuperParams;
 
 typedef struct

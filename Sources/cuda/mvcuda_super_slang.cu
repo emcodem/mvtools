@@ -30,6 +30,13 @@ namespace mvc_slang_su
     mvg::dispatch(SU_K(level), grid_for(dd.ew, dd.eh), BLOCK, st, a);
   }
 
+  void extend(int bps, cudaStream_t st, void *dst, const MvCudaPlaneDims &dd, const void *src, const MvCudaPlaneDims &sd)
+  {
+    mvg::Args a;
+    a.rw("dst", (uint8_t *)dst).val("dd", dd).ro("src", (const uint8_t *)src).val("sd", sd);
+    mvg::dispatch(SU_K(extend), grid_for(dd.ew, dd.eh), BLOCK, st, a);
+  }
+
   void wiener3(int bps, cudaStream_t st, void *s1, void *s2, void *s3, const void *s0, int W, int H, int maxv)
   {
     // word views (uint / uint2) of the same planes for the 4-sample stores

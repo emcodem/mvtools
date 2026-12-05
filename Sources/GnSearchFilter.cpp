@@ -145,8 +145,6 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: pel must be 1, 2 or 4", me);
   if (chroma && (sp.nModeYUV & UPLANE) == 0)
     env->ThrowError("%s: chroma=true needs a super clip with chroma (MSuper chroma=true)", me);
-  if (sp.nEdgePadX != 0 || sp.nEdgePadY != 0)
-    env->ThrowError("%s: super clips with edgepad are not supported for now", me);
   if (!((blksize == 8 && (overlap == 4 || overlap == 0)) || (blksize == 16 && (overlap == 8 || overlap == 4 || overlap == 0))
     || (blksize == 32 && (overlap == 16 || overlap == 8 || overlap == 0))))
     env->ThrowError("%s: only blksize=8 with overlap=4 or 0, blksize=16 with overlap=8, 4 or 0 and blksize=32 with overlap=16, "
@@ -201,8 +199,12 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   _divide = divide;
 
   bool beyond_x, beyond_y;
-  int nbx = BlockCount(_ad.nWidth, blksize, overlap, 0, beyond_x);
-  int nby = BlockCount(_ad.nHeight, blksize, overlap, 0, beyond_y);
+  // as MAnalyse: with an MSuper edgepad the grid covers the whole frame, its last block may reach into the edge
+  // padding (BlockCount; MOTION_EDGE_BLOCKS below)
+  int nbx = BlockCount(_ad.nWidth, blksize, overlap, sp.nEdgePadX, beyond_x);
+  int nby = BlockCount(_ad.nHeight, blksize, overlap, sp.nEdgePadY, beyond_y);
+  _edge_x = sp.nEdgePadX;
+  _edge_y = sp.nEdgePadY;
   if (nbx < 2 || nby < 2)
     env->ThrowError("%s: the frame is too small for this block size", me);
   _ad.nOverlapX = overlap;
@@ -226,7 +228,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: pel %d needs at least 2 levels (a larger clip, or levels other than 1)", me, sp.nPel);
 
   const int cpu = conv_cpuf_flags_to_cpu(env->GetCPUFlags());
-  _ad.nFlags = MOTION_USE_ISSE | (isb ? MOTION_IS_BACKWARD : 0) | cpu | (chroma ? MOTION_USE_CHROMA_MOTION : 0);
+  _ad.nFlags = MOTION_USE_ISSE | (isb ? MOTION_IS_BACKWARD : 0) | cpu | (chroma ? MOTION_USE_CHROMA_MOTION : 0)
+    | ((beyond_x || beyond_y) ? MOTION_EDGE_BLOCKS : 0);
 
   GnParams gp;
   gp.blk_x = blksize;
@@ -388,6 +391,8 @@ void MVAnalyseP::gpu_params(MvCudaSuperParams &sp, MvCudaGnParams &gp) const
   sp.chroma = _gp.chroma ? 1 : 0;
   sp.rfilter = _gpu_rfilter;
   sp.sharp = 2;
+  sp.edge_x = _edge_x;
+  sp.edge_y = _edge_y;
 
   gp = {};
   gp.blk_x = _gp.blk_x;

@@ -123,8 +123,9 @@ namespace mvc
   {
     const int xr = plane == 0 ? 1 : p.x_ratio_uv;
     const int yr = plane == 0 ? 1 : p.y_ratio_uv;
-    d.w = level_size(p.width, level, p.x_ratio_uv, p.hpad) / xr;
-    d.h = level_size(p.height, level, p.y_ratio_uv, p.vpad) / yr;
+    // the layout size (with the edge padding, see MvCudaSuperParams::edge_x)
+    d.w = level_size(p.width + p.edge_x, level, p.x_ratio_uv, p.hpad) / xr;
+    d.h = level_size(p.height + p.edge_y, level, p.y_ratio_uv, p.vpad) / yr;
     d.hpad = p.hpad / xr;
     d.vpad = p.vpad / yr;
     d.ew = d.w + 2 * d.hpad;

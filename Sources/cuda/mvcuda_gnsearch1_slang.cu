@@ -553,9 +553,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     a.vpad = ps.d.vpad;
     a.nbx = nbx[l];
     a.nby = nby[l];
-    // search limits as MAnalyse: the super plane or the block grid, whichever is larger, plus hpad >> level
-    a.area_w = std::max(ps.d.w, nbx[l] * step + ov);
-    a.area_h = std::max(ps.d.h, nby[l] * step + ov);
+    // search limits as MAnalyse: the real plane (without the edge padding of an MSuper edgepad) or the block grid,
+    // whichever is larger, plus hpad >> level
+    a.area_w = std::max(mvc::level_size(sp->width, l, sp->x_ratio_uv, sp->hpad), nbx[l] * step + ov);
+    a.area_h = std::max(mvc::level_size(sp->height, l, sp->y_ratio_uv, sp->vpad), nby[l] * step + ov);
     a.hpad_s = ps.d.hpad >> l;
     a.vpad_s = ps.d.vpad >> l;
     // level 0 of a pel 2 super: vectors in half samples (limits, predictors and the global vector times pel)
