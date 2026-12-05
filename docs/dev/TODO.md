@@ -78,9 +78,13 @@ Mark an item done by deleting it here (the commit message says what was done). *
   overlap 8, pel 1 / 2, search / search_coarse 3 / 4 only; QTGMC uses it only with `QTGMC_searchp = true`.
   That branch defaults to 6 Vulkan queues (887365c), slang-port to 2: **User**. Measured so far (RTX 5090, search
   alone, HD, Prefetch 8, us per search): 2 queues 115.9, 4 101.6, 6 90.4, 8 90.9; Prefetch 1 unchanged; soak at 6
-  queues 97 short runs clean, md5 equal. Not measured: the full QTGMC chain at 2 vs 6 queues with the new search
-  (next: steady-state bench422 QTGMC Fast HD, Vulkan, 2 vs 6), other GPUs (A4000, RTX 5050, Intel iGPU: only 2
-  queues so far), long runs at 6 queues.
+  queues 97 short runs clean, md5 equal. UConvert bisect 2 (2026-12-05, `profile\vk_chain\results\
+  results_bisect2_A4000` / `_5050`, chain_gpu fps, 2 runs of 20 s each, QTGMC_searchp = true): psearchp_night (nightly,
+  2 queues) vs psearchp_gnsp (ad5b487, 6 queues): A4000 31.5 / 31.1 vs 31.6 / 31.6, RTX 5050 28.2 vs 28.2; CUDA pair
+  also equal. Not a clean 2 vs 6 test (gnsp also has 6 more search commits, night also has kobs-speed; whole UConvert
+  chain): neither the queues nor the search speed-ups move the chain on these GPUs, and 6 queues ran without fault.
+  Not measured: QTGMC alone at 2 vs 6 queues with the new search (next: steady-state bench422 QTGMC Fast HD, Vulkan,
+  2 vs 6, RTX 5090), Intel iGPU at 6 queues, long runs at 6 queues.
 - VapourSynth, Windows: when an `avstp.dll` can be found through the DLL search path (e.g. the working directory),
   the CPU mvtools search runs in avstp slices while the GPU assumes one slice, so `Cuda*` and CPU results differ
   (seen 2026-12-01 with the bundle's examples run from a folder holding avstp.dll; the 2026-11-27 bundle does the
