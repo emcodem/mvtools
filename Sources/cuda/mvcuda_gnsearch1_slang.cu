@@ -1,5 +1,5 @@
 // CudaMAnalyseP on the GPU (mvc::gnsearch1_dev, called by mvcuda_gnsearch_token / mvcuda_gnsearch2_token): the host side of the
-// hierarchical tile search, whose kernels are in Sources/slang/gnsearch1.slang. Blocks 16x16 overlap 8 or 32x32 overlap 16 / 8, pel 1 or 2,
+// hierarchical tile search, whose kernels are in Sources/slang/gnsearch1.slang. Blocks 8x8 overlap 4 / 0, 16x16 overlap 8 / 4 / 0 or 32x32 overlap 16 / 8 / 0, pel 1 or 2,
 // luma or luma + chroma (sp->chroma: 4:2:0 / 4:2:2, the _c kernels), 8..16-bit samples. The kernels read the levels of the super frames (frame_super: the super clip's pyramid with its
 // reduction filter and padding) in place, 8-bit supers as bytes (kernels without suffix), deeper ones as 16-bit words
 // (the _16 kernels).
@@ -441,7 +441,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   if (sp->bits_per_pixel < 8 || sp->bits_per_pixel > 16 || (sp->pel != 1 && sp->pel != 2) || (sp->pel == 2 && nl < 2)
     || sp->levels != nl || nl < 1
     || nl > MVCUDA_MAX_LEVELS || gp->blk_y != gp->blk_x || gp->overlap_y != gp->overlap_x
-    || !((gp->blk_x == 16 && gp->overlap_x == 8) || (gp->blk_x == 32 && (gp->overlap_x == 16 || gp->overlap_x == 8)))
+    || !((gp->blk_x == 8 && (gp->overlap_x == 4 || gp->overlap_x == 0))
+      || (gp->blk_x == 16 && (gp->overlap_x == 8 || gp->overlap_x == 4 || gp->overlap_x == 0))
+      || (gp->blk_x == 32 && (gp->overlap_x == 16 || gp->overlap_x == 8 || gp->overlap_x == 0)))
     || gp->n_blk_x < 1 || gp->n_blk_y < 1 || gp->plevel < 0 || gp->plevel > 2
     || gp->search < 0 || gp->search > 7 || gp->search_coarse < 0 || gp->search_coarse > 7
     || gp->pel_search < 1 || gp->search_param < 0 || (gp->search_param == 0 && (gp->search_coarse == 4 || gp->search_coarse == 5))
@@ -456,9 +458,11 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     return -1;
 
   // levels and payload layout (block counts of the coarser levels from the covered size)
-  // block geometry: 16 / 8, or 32 / 16 and 32 / 8 (b32: the _b / _bc kernels, one wave per block on every level)
-  const bool b32 = gp->blk_x == 32;
+  // block geometry: 8 / 4, 8 / 0, 16 / 8, 16 / 4, 16 / 0, 32 / 16, 32 / 8, 32 / 0 (b32: the _b / _bc kernels, b8: the
+  // _e / _ec kernels); the tile (cells) kernels only for 16 / 8, the others one wave per block on every level
+  const bool b32 = gp->blk_x == 32, b8 = gp->blk_x == 8;
   const int ov = gp->overlap_x, step = gp->blk_x - ov;
+  const bool tiles = gp->blk_x == 16 && step == 8;
   const int w_b = step * gp->n_blk_x + ov, h_b = step * gp->n_blk_y + ov;
   int nbx[MVCUDA_MAX_LEVELS], nby[MVCUDA_MAX_LEVELS], pay_off[MVCUDA_MAX_LEVELS];
   int words = 2;
@@ -528,7 +532,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // the level and rescue kernels: luma, or with chroma (the _c kernels)
 #define G1KC(k) (ch ? G1K(k##_c) : G1K(k))
   // the one-wave-per-block kernels with 32x32 blocks (_b luma, _bc luma + chroma) or as G1KC
-#define G1KB(k) (b32 ? (ch ? G1K(k##_bc) : G1K(k##_b)) : G1KC(k))
+#define G1KB(k) (b32 ? (ch ? G1K(k##_bc) : G1K(k##_b)) : b8 ? (ch ? G1K(k##_ec) : G1K(k##_e)) : G1KC(k))
   std::shared_ptr<mvc::DevSuper> s_src, s_ref;
   int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
@@ -704,9 +708,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       else
         k.ro("cs", (const uint32_t *)sa->block).ro("cr", (const uint32_t *)sb->block);
     }
-    else if (b32)
+    else if (b32 || b8)
     {
-      // the _b kernels take the chroma parameters too (unused): the luma planes
+      // the _b / _e kernels take the chroma parameters too (unused): the luma planes
       if (x2)
         k.ro("ca", (const uint32_t *)ps.sub[0]).ro("cb", (const uint32_t *)pr.sub[0]);
       else
@@ -724,8 +728,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       return mvg::dispatch(G1KB(k_g1_pgrp4), dim3(nblk, 1, gz), dim3(128), st, k);
     if (l > 0 && nblk <= pgrp_max())
       return mvg::dispatch(G1KB(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
-    // 32x32 blocks: one wave per block on the larger levels and level 0 too (no tile kernels)
-    if (b32 || (l > 0 && nblk < cells_min()))
+    // no tile kernels (32x32 blocks, a step other than 8): one wave per block on the larger levels and level 0 too
+    if (!tiles || (l > 0 && nblk < cells_min()))
       return mvg::dispatch(G1KB(k_g1_plain), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     const dim3 grid((nbx[l] + 7) / 8, (nby[l] + 7) / 8, gz);
     if (box1)

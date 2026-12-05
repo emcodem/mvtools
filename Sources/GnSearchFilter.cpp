@@ -146,8 +146,10 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: chroma=true needs a super clip with chroma (MSuper chroma=true)", me);
   if (sp.nEdgePadX != 0 || sp.nEdgePadY != 0)
     env->ThrowError("%s: super clips with edgepad are not supported for now", me);
-  if (!((blksize == 16 && overlap == 8) || (blksize == 32 && (overlap == 16 || overlap == 8))))
-    env->ThrowError("%s: only blksize=16 with overlap=8 and blksize=32 with overlap=16 or 8 for now", me);
+  if (!((blksize == 8 && (overlap == 4 || overlap == 0)) || (blksize == 16 && (overlap == 8 || overlap == 4 || overlap == 0))
+    || (blksize == 32 && (overlap == 16 || overlap == 8 || overlap == 0))))
+    env->ThrowError("%s: only blksize=8 with overlap=4 or 0, blksize=16 with overlap=8, 4 or 0 and blksize=32 with overlap=16, "
+      "8 or 0 for now (square blocks)", me);
   // search parameters as MAnalyse
   if (search < 0 || search > 7)
     env->ThrowError("%s: search must be between 0 and 7", me);
@@ -652,7 +654,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
   // [debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b[scaleCSAD]i
   // (threads: ignored, kept so that old scripts load)
-  // defaults as MAnalyse (truemotion=true), except blksize 16 / overlap 8 (block geometries for now: 16 / 8, 32 / 16, 32 / 8)
+  // defaults as MAnalyse (truemotion=true), except blksize 16 / overlap 8 (block geometries for now: 8 / 4, 8 / 0, 16 / 8, 16 / 4, 16 / 0, 32 / 16, 32 / 8, 32 / 0)
   const int blksize = args[3].AsInt(16);
   const int pnew = args[7].AsInt(50);
   return new MVAnalyseP(
