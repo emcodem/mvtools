@@ -40,6 +40,14 @@ Mark an item done by deleting it here (the commit message says what was done). *
   always give the CPU result. Not seen with HAGS off (frames one after another) and not yet with `gpu tokens+edi`.
   Repro: run it repeatedly with an idle pause before each run and compare framemd5. Next: bisect the output stages (QTGMC_gpu_out parts), then
   compute-sanitizer racecheck / synccheck on the culprit kernel.
+  Repro scripts (2026-11-15, in profile\release_tools\rel25): `hd_catch.ps1 -Max 12 -IdleSec 20` runs
+  profile\out\tokbench\gpu_all.avs (written by profile\run_tokbench.ps1 from
+  profile\qtgmc\qtgmc_xdcam_ffms_search.avs.tpl: QTGMC Fast, QTGMC_gpu / _search / _tokens / _edi / _out = true,
+  Prefetch 12, source C:\dev\mxf.js\media\xdcamhd_1920_25i_16tracks_test_2.mxf through ffms2) with a 20 s idle pause
+  before each run, writes each run's framemd5 plus the raw frames 40-46 to profile\out\hd_catch, and stops at the first
+  run whose framemd5 differs from run 1 (both raw files kept). `hd_repeat.ps1 -Runs 8 -Preset Slow` (or Slower;
+  -IdleSec 0 = back to back) lists the distinct md5 sets and the frames that differ. Both point at old builds
+  (build_rc / build_rel25): set the DLL folder to the current build first, and run inside the GPU lock.
   2026-11-15 evening, much more often (QTGMC_gpu_on(), same XDCAM file, 100 frames, Prefetch 12, back-to-back runs):
   Slow 3 runs -> 3 different md5 (one = CPU), Slower 3 runs -> 3 different md5. Our CPU path (QTGMC_gpu_off()) also
   gave two different md5 in two HD Slower runs. HD Fast and PAL Fast / Slow / Slower stable. So not only the GPU chain
