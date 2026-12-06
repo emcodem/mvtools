@@ -125,11 +125,12 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   const char *me = "CudaMAnalyseP";
   if ((vi.ComponentSize() != 1 && vi.ComponentSize() != 2) || !vi.IsPlanar() || !ClipFnc::is_yuv_any(vi))
     env->ThrowError("%s: only 8..16 bit planar YUV or Y super clips for now", me);
-  // chroma=true as MAnalyse (a Y-only clip: luma, as MAnalyse's silent fallback); 4:2:0 and 4:2:2 for now
+  // chroma=true as MAnalyse (a Y-only clip: luma, as MAnalyse's silent fallback); 4:2:0, 4:2:2 and 4:4:4
   if (chroma && ClipFnc::is_grey(vi))
     chroma = false;
-  if (chroma && (vi.GetPlaneWidthSubsampling(PLANAR_U) != 1 || vi.GetPlaneHeightSubsampling(PLANAR_U) > 1))
-    env->ThrowError("%s: chroma=true supports 4:2:0 and 4:2:2 clips for now (use chroma=false, or CudaMAnalyse)", me);
+  if (chroma && !(vi.GetPlaneWidthSubsampling(PLANAR_U) == 1 && vi.GetPlaneHeightSubsampling(PLANAR_U) <= 1)
+    && !(vi.GetPlaneWidthSubsampling(PLANAR_U) == 0 && vi.GetPlaneHeightSubsampling(PLANAR_U) == 0))
+    env->ThrowError("%s: chroma=true supports 4:2:0, 4:2:2 and 4:4:4 clips (use chroma=false, or CudaMAnalyse)", me);
   if (scaleCSAD < -2 || scaleCSAD > 2)
     env->ThrowError("%s: scaleCSAD must be -2..2", me);
   if (delta < 1)
@@ -270,7 +271,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   gp.bad_sad = badSAD * (blksize * blksizeV) / 64 * (1 << (vi.BitsPerComponent() - 8));
   gp.bad_range = badrange;
   gp.meander = meander;
-  // chroma as MAnalyse: effective scale = (2 - log2 of the subsampling (x + y)) - scaleCSAD (4:2:0: 0, 4:2:2: 1)
+  // chroma as MAnalyse: effective scale = (2 - log2 of the subsampling (x + y)) - scaleCSAD (4:2:0: 0, 4:2:2: 1,
+  // 4:4:4: 2)
   gp.chroma = chroma;
   gp.scale_csad = scaleCSAD;
   gp.chroma_shift = chroma ? (2 - (vi.GetPlaneWidthSubsampling(PLANAR_U) + vi.GetPlaneHeightSubsampling(PLANAR_U)))
@@ -828,7 +830,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[9].AsInt(0),                            // pglobal
     args[10].AsBool(tm),                         // global
     args[11].AsInt(tm ? 1 : 0),                  // plevel
-    args[12].AsBool(false),                      // chroma (4:2:0, 4:2:2)
+    args[12].AsBool(false),                      // chroma (4:2:0, 4:2:2, 4:4:4)
     args[13].AsBool(false),                      // debug: timing on stderr
     args[15].AsInt(4),                           // search (0 one-time, 1 n-step, 2 diamond, 3 exhaustive, 4 hexagon, 5 UMH, 6 / 7 horizontal / vertical)
     args[16].AsInt(2),                           // searchparam: radius at the coarser levels

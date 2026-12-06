@@ -725,36 +725,55 @@ int crow_ih(G1Args a, int x0, int y0, int r, int h, out int p)
     return a.corg + ((y0 >> a.cys) + r - p * R) * a.cpitch + (x0 >> a.cxs);
 }
 
-// one wave per block: lane = one chroma row of 8 samples (lanes 0 .. 2R - 1; 4:2:0: lanes 16 .. 31 idle)
+// one wave per block: lane = one chroma row of 8 samples (lanes 0 .. 2R - 1; 4:2:0: lanes 16 .. 31 idle).
+// C4 (4:4:4, chroma rows as wide as the luma rows): lane = one chroma row of 16 samples (U rows 0 .. 15, then V rows),
+// the first 8 in s, the second 8 in t; a part 8 luma samples wide has only s.
 struct CLane
 {
     uint4 s;   // source samples (0 in idle lanes)
+    uint4 t;   // C4: source samples 8 .. 15 of the row (0 when the row has only 8)
     int ci, p; // plane index at vector 0, plane
     bool on;
-    bool w4;   // the block (part) is 8 luma samples wide: only the first 4 chroma samples count
+    bool w4;   // the block (part) is 8 luma samples wide: only the first 4 chroma samples count (not with C4)
+    bool w16;  // C4: the row has 16 samples (t counts)
 };
 
 // the lane's chroma row of the 16x16 block (part) at luma (x0, y0) of which h rows and w columns belong to the block
 // (rectangular blocks; h, w <= 0: no part of the block)
-CLane clane_of<let W16 : bool, let CH : bool>(StructuredBuffer<uint> cs, G1Args a, int x0, int y0, int lane, int h, int w)
+CLane clane_of<let W16 : bool, let CH : bool, let C4 : bool>(StructuredBuffer<uint> cs, G1Args a, int x0, int y0, int lane, int h, int w)
 {
     CLane c;
     c.s = uint4(0, 0, 0, 0);
+    c.t = c.s;
     c.p = 0;
     c.ci = 0;
     c.on = false;
     c.w4 = false;
+    c.w16 = false;
     if (CH)
     {
         const int hh = min(h, 16);
         c.on = w > 0 && lane < 2 * (max(hh, 0) >> a.cys);
-        c.w4 = w < 16;
         c.ci = crow_ih(a, x0, y0, lane, max(hh, 1 << a.cys), c.p);
-        if (c.on)
+        if (C4)
         {
-            c.s = cload<W16>(cs, c_off(a, c.p, 0), c.ci, a.cns);
-            if (c.w4)
-                c.s = uint4(c.s.x, c.s.y, 0, 0);
+            c.w16 = w >= 16;
+            if (c.on)
+            {
+                c.s = cload<W16>(cs, c_off(a, c.p, 0), c.ci, a.cns);
+                if (c.w16)
+                    c.t = cload<W16>(cs, c_off(a, c.p, 0), c.ci + 8, a.cns);
+            }
+        }
+        else
+        {
+            c.w4 = w < 16;
+            if (c.on)
+            {
+                c.s = cload<W16>(cs, c_off(a, c.p, 0), c.ci, a.cns);
+                if (c.w4)
+                    c.s = uint4(c.s.x, c.s.y, 0, 0);
+            }
         }
     }
     return c;
@@ -767,6 +786,23 @@ uint4 cref_lane<let W16 : bool, let PEL : int>(StructuredBuffer<uint> cr, G1Args
         return uint4(0, 0, 0, 0);
     const uint4 r = cref<W16, PEL>(cr, a, c.p, c.ci, vx, vy);
     return c.w4 ? uint4(r.x, r.y, 0, 0) : r;
+}
+
+// C4: the reference samples 8 .. 15 of the lane's chroma row at (vx, vy) (0 in idle lanes and 8-sample rows)
+uint4 cref_lane_t<let W16 : bool, let PEL : int>(StructuredBuffer<uint> cr, G1Args a, CLane c, int vx, int vy)
+{
+    if (!c.on || !c.w16)
+        return uint4(0, 0, 0, 0);
+    return cref<W16, PEL>(cr, a, c.p, c.ci + 8, vx, vy);
+}
+
+// C4: the lane's chroma SAD (not scaled) of both halves of its row, references r (samples 0 .. 7) and q (8 .. 15)
+uint csad_lane<let C4 : bool>(CLane c, uint4 r, uint4 q)
+{
+    uint acc = sad4(c.s, r);
+    if (C4)
+        acc += sad4(c.t, q);
+    return acc;
 }
 
 // ---- 8x8 blocks (BK 2) -----------------------------------------------------------------------------------------------
@@ -794,15 +830,18 @@ int crow_i8(G1Args a, int x0, int y0, int r, out int p)
     return a.corg + ((y0 >> a.cys) + r - p * R) * a.cpitch + (x0 >> a.cxs);
 }
 
-// the lane's chroma row (lane & 7) + 8 * k of an 8x8 block (samples 4 .. 7 zero; off past the block's rows)
-CLane clane8_of<let W16 : bool, let CH : bool>(StructuredBuffer<uint> cs, G1Args a, int x0, int y0, int lane, int k)
+// the lane's chroma row (lane & 7) + 8 * k of an 8x8 block (samples 4 .. 7 zero, C4: 8 samples; off past the block's
+// rows)
+CLane clane8_of<let W16 : bool, let CH : bool, let C4 : bool>(StructuredBuffer<uint> cs, G1Args a, int x0, int y0, int lane, int k)
 {
     CLane c;
     c.s = uint4(0, 0, 0, 0);
+    c.t = c.s;
     c.p = 0;
     c.ci = 0;
     c.on = false;
     c.w4 = false;
+    c.w16 = false;
     if (CH)
     {
         const int r = (lane & 7) + 8 * k;
@@ -811,33 +850,36 @@ CLane clane8_of<let W16 : bool, let CH : bool>(StructuredBuffer<uint> cs, G1Args
         if (c.on)
         {
             const uint4 v = cload<W16>(cs, c_off(a, c.p, 0), c.ci, a.cns);
-            c.s = uint4(v.x, v.y, 0, 0);
+            c.s = C4 ? v : uint4(v.x, v.y, 0, 0); // C4: chroma rows of 8 samples
         }
     }
     return c;
 }
 
 // the lane's source chroma of the one-wave-per-block functions
-CLane clane_bk<let W16 : bool, let CH : bool, let BK : int>(StructuredBuffer<uint> cs, G1Args a, int x0, int y0, int lane)
+CLane clane_bk<let W16 : bool, let CH : bool, let BK : int, let C4 : bool>(StructuredBuffer<uint> cs, G1Args a, int x0, int y0, int lane)
 {
     if (BK == 2)
-        return clane8_of<W16, CH>(cs, a, x0, y0, lane, 0);
-    return clane_of<W16, CH>(cs, a, x0, y0, lane, a.bszV, a.bsz);
+        return clane8_of<W16, CH, C4>(cs, a, x0, y0, lane, 0);
+    return clane_of<W16, CH, C4>(cs, a, x0, y0, lane, a.bszV, a.bsz);
 }
 
 // the scaled chroma SAD of the block at luma (x0, y0) at vector (vx, vy) by one thread
-uint csad_1<let W16 : bool, let PEL : int, let BK : int>(StructuredBuffer<uint> cs, StructuredBuffer<uint> cr, G1Args a,
+uint csad_1<let W16 : bool, let PEL : int, let BK : int, let C4 : bool>(StructuredBuffer<uint> cs, StructuredBuffer<uint> cr, G1Args a,
     int x0, int y0, int vx, int vy)
 {
     uint acc = 0;
     if (BK == 2)
     {
-        // 8x8: the chroma rows of 4 samples
+        // 8x8: the chroma rows of 4 samples (C4: 8)
         for (int r = 0; r < 2 * (a.bszV >> a.cys); r++)
         {
             int p;
             const int ci = crow_i8(a, x0, y0, r, p);
-            acc += sad2(cload<W16>(cs, c_off(a, p, 0), ci, a.cns), cref<W16, PEL>(cr, a, p, ci, vx, vy));
+            if (C4)
+                acc += sad4(cload<W16>(cs, c_off(a, p, 0), ci, a.cns), cref<W16, PEL>(cr, a, p, ci, vx, vy));
+            else
+                acc += sad2(cload<W16>(cs, c_off(a, p, 0), ci, a.cns), cref<W16, PEL>(cr, a, p, ci, vx, vy));
         }
         return cscale(a, acc);
     }
@@ -853,7 +895,15 @@ uint csad_1<let W16 : bool, let PEL : int, let BK : int>(StructuredBuffer<uint> 
             int p;
             const int ci = crow_ih(a, xq, yq, r, hq, p);
             const uint4 s = cload<W16>(cs, c_off(a, p, 0), ci, a.cns), q = cref<W16, PEL>(cr, a, p, ci, vx, vy);
-            acc += wq < 16 ? sad2(s, q) : sad4(s, q);
+            if (C4)
+            {
+                // rows of wq samples: 8 or 16
+                acc += sad4(s, q);
+                if (wq >= 16)
+                    acc += sad4(cload<W16>(cs, c_off(a, p, 0), ci + 8, a.cns), cref<W16, PEL>(cr, a, p, ci + 8, vx, vy));
+            }
+            else
+                acc += wq < 16 ? sad2(s, q) : sad4(s, q);
         }
     }
     return cscale(a, acc);
@@ -910,14 +960,14 @@ struct Q3
 
 uint lmask(bool on) { return on ? 0xFFFFFFFFu : 0u; }
 
-Q3 q3_of<let W16 : bool, let CH : bool, let BK : int>(StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
+Q3 q3_of<let W16 : bool, let CH : bool, let BK : int, let C4 : bool>(StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
     StructuredBuffer<uint> cs, G1Args a, int rb, int x0, int y0, int lane)
 {
     Q3 q;
     q.s1 = uint4(0, 0, 0, 0);
     q.s2 = q.s1;
     q.s3 = q.s1;
-    q.c1 = clane_of<W16, false>(cs, a, x0, y0, lane, 0, 0);
+    q.c1 = clane_of<W16, false, C4>(cs, a, x0, y0, lane, 0, 0);
     q.c2 = q.c1;
     q.c3 = q.c1;
     // the lane's sample offset in the block (quadrant 0)
@@ -927,16 +977,16 @@ Q3 q3_of<let W16 : bool, let CH : bool, let BK : int>(StructuredBuffer<uint4> s4
     q.m2 = 0u;
     q.m3 = 0u;
     if (BK == 2)
-        q.c1 = clane8_of<W16, CH>(cs, a, x0, y0, lane, 1);
+        q.c1 = clane8_of<W16, CH, C4>(cs, a, x0, y0, lane, 1);
     if (BK == 1)
     {
         const int d = 16 * a.pitch;
         q.s1 = load8<W16>(s4, s1, rb + 16, a.ns);
         q.s2 = load8<W16>(s4, s1, rb + d, a.ns);
         q.s3 = load8<W16>(s4, s1, rb + d + 16, a.ns);
-        q.c1 = clane_of<W16, CH>(cs, a, x0 + 16, y0, lane, a.bszV, a.bsz - 16);
-        q.c2 = clane_of<W16, CH>(cs, a, x0, y0 + 16, lane, a.bszV - 16, a.bsz);
-        q.c3 = clane_of<W16, CH>(cs, a, x0 + 16, y0 + 16, lane, a.bszV - 16, a.bsz - 16);
+        q.c1 = clane_of<W16, CH, C4>(cs, a, x0 + 16, y0, lane, a.bszV, a.bsz - 16);
+        q.c2 = clane_of<W16, CH, C4>(cs, a, x0, y0 + 16, lane, a.bszV - 16, a.bsz);
+        q.c3 = clane_of<W16, CH, C4>(cs, a, x0 + 16, y0 + 16, lane, a.bszV - 16, a.bsz - 16);
         q.m1 = lmask(xo + 16 < a.bsz && yo < a.bszV);
         q.m2 = lmask(xo < a.bsz && yo + 16 < a.bszV);
         q.m3 = lmask(xo + 16 < a.bsz && yo + 16 < a.bszV);
@@ -968,8 +1018,13 @@ uint lsad_b32<let W16 : bool, let PEL : int, let DCT : int>(REF_PARAMS, G1Args a
 }
 
 // the lane's chroma SAD (U + V, not scaled) of the four chroma quadrants at (vx, vy)
-uint lcsad_b32<let W16 : bool, let PEL : int>(StructuredBuffer<uint> cr, G1Args a, CLane cl, Q3 q, int vx, int vy)
+uint lcsad_b32<let W16 : bool, let PEL : int, let C4 : bool>(StructuredBuffer<uint> cr, G1Args a, CLane cl, Q3 q, int vx, int vy)
 {
+    if (C4)
+        return csad_lane<true>(cl, cref_lane<W16, PEL>(cr, a, cl, vx, vy), cref_lane_t<W16, PEL>(cr, a, cl, vx, vy))
+            + csad_lane<true>(q.c1, cref_lane<W16, PEL>(cr, a, q.c1, vx, vy), cref_lane_t<W16, PEL>(cr, a, q.c1, vx, vy))
+            + csad_lane<true>(q.c2, cref_lane<W16, PEL>(cr, a, q.c2, vx, vy), cref_lane_t<W16, PEL>(cr, a, q.c2, vx, vy))
+            + csad_lane<true>(q.c3, cref_lane<W16, PEL>(cr, a, q.c3, vx, vy), cref_lane_t<W16, PEL>(cr, a, q.c3, vx, vy));
     return sad4(cl.s, cref_lane<W16, PEL>(cr, a, cl, vx, vy)) + sad4(q.c1.s, cref_lane<W16, PEL>(cr, a, q.c1, vx, vy))
         + sad4(q.c2.s, cref_lane<W16, PEL>(cr, a, q.c2, vx, vy)) + sad4(q.c3.s, cref_lane<W16, PEL>(cr, a, q.c3, vx, vy));
 }
@@ -979,7 +1034,7 @@ uint lcsad_b32<let W16 : bool, let PEL : int>(StructuredBuffer<uint> cr, G1Args 
 #define CREF_ARGS cr, cl, qq
 
 // B32: eval_group / eval_group8 of a 32x32 block, up to N positions (bit mask m): lane SADs first, then the wave sums
-void eval_b32<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT : int>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb,
+void eval_b32<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT : int, let C4 : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb,
     uint4 s, int qx[N], int qy[N], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
 {
     uint ls[N], lc[N];
@@ -991,7 +1046,7 @@ void eval_b32<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT
         {
             ls[j] = lsad_b32<W16, PEL, DCT>(REF_ARGS, a, rb, s, qq, qx[j], qy[j]);
             if (CH)
-                lc[j] = lcsad_b32<W16, PEL>(cr, a, cl, qq, qx[j], qy[j]);
+                lc[j] = lcsad_b32<W16, PEL, C4>(cr, a, cl, qq, qx[j], qy[j]);
         }
     }
     [ForceUnroll] for (int j = 0; j < N; j++)
@@ -1011,7 +1066,7 @@ void eval_b32<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT
 
 // BK 2: eval_group / eval_group8 of an 8x8 block, up to N positions (bit mask m): four positions per round, one per lane
 // group of 8 (lane = one row), sums over the group, then each position's sums from its group's first lane
-void eval_b8<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT : int>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb,
+void eval_b8<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT : int, let C4 : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb,
     uint4 s, int qx[N], int qy[N], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
 {
     const int g = wave_lane() >> 3;
@@ -1034,7 +1089,15 @@ void eval_b8<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
                 ls = sad4(s, load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy)) & qq.m0;
             else
                 rs = load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy);
-            if (CH)
+            if (CH && C4)
+            {
+                // chroma rows of 8 samples
+                if (cl.on)
+                    lc = sad4(cl.s, cref<W16, PEL>(cr, a, cl.p, cl.ci, vx, vy));
+                if (qq.c1.on)
+                    lc += sad4(qq.c1.s, cref<W16, PEL>(cr, a, qq.c1.p, qq.c1.ci, vx, vy));
+            }
+            else if (CH)
             {
                 if (cl.on)
                     lc = sad2(cl.s, cref<W16, PEL>(cr, a, cl.p, cl.ci, vx, vy));
@@ -1073,29 +1136,32 @@ void eval_b8<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
 static const int GB = 8; // positions in flight per wave of the one-wave-per-block searches (fewer round trips)
 
 // as eval_group, up to GB positions
-void eval_group8<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s,
+void eval_group8<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s,
     int qx[GB], int qy[GB], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
 {
     if (BK == 1)
     {
-        eval_b32<W16, PEL, CH, GB, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+        eval_b32<W16, PEL, CH, GB, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         return;
     }
     if (BK == 2)
     {
-        eval_b8<W16, PEL, CH, GB, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+        eval_b8<W16, PEL, CH, GB, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         return;
     }
-    uint4 r[GB], rc[GB];
+    uint4 r[GB], rc[GB], rt[GB];
     [ForceUnroll] for (int j = 0; j < GB; j++)
     {
         r[j] = uint4(0, 0, 0, 0);
         rc[j] = uint4(0, 0, 0, 0);
+        rt[j] = rc[j];
         if (((m >> j) & 1u) != 0)
         {
             r[j] = load_ref<W16, PEL>(REF_ARGS, a, rb, qx[j], qy[j]);
             if (CH)
                 rc[j] = cref_lane<W16, PEL>(cr, a, cl, qx[j], qy[j]);
+            if (CH && C4)
+                rt[j] = cref_lane_t<W16, PEL>(cr, a, cl, qx[j], qy[j]);
         }
     }
     [ForceUnroll] for (int j = 0; j < GB; j++)
@@ -1103,7 +1169,7 @@ void eval_group8<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
         {
             uint sad = luma_fin<DCT>(uint(wave_sum(int(luma_lane<DCT, 2>(s, r[j]) & qq.m0))));
             if (CH)
-                sad += cscale(a, uint(wave_sum(int(sad4(cl.s, rc[j])))));
+                sad += cscale(a, uint(wave_sum(int(csad_lane<C4>(cl, rc[j], rt[j])))));
             const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
             if (k < best)
             {
@@ -1115,29 +1181,32 @@ void eval_group8<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
 
 // one wave per block, lane = half a row (8 samples): up to GS positions (bit mask m, the same in every lane of the
 // wave), loads first, then SAD sums over the wave and keys. rb: sample index of the lane's samples at vector 0.
-void eval_group<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s,
+void eval_group<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s,
     int qx[GS], int qy[GS], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
 {
     if (BK == 1)
     {
-        eval_b32<W16, PEL, CH, GS, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+        eval_b32<W16, PEL, CH, GS, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         return;
     }
     if (BK == 2)
     {
-        eval_b8<W16, PEL, CH, GS, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+        eval_b8<W16, PEL, CH, GS, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         return;
     }
-    uint4 r[GS], rc[GS];
+    uint4 r[GS], rc[GS], rt[GS];
     [ForceUnroll] for (int j = 0; j < GS; j++)
     {
         r[j] = uint4(0, 0, 0, 0);
         rc[j] = uint4(0, 0, 0, 0);
+        rt[j] = rc[j];
         if (((m >> j) & 1u) != 0)
         {
             r[j] = load_ref<W16, PEL>(REF_ARGS, a, rb, qx[j], qy[j]);
             if (CH)
                 rc[j] = cref_lane<W16, PEL>(cr, a, cl, qx[j], qy[j]);
+            if (CH && C4)
+                rt[j] = cref_lane_t<W16, PEL>(cr, a, cl, qx[j], qy[j]);
         }
     }
     [ForceUnroll] for (int j = 0; j < GS; j++)
@@ -1145,7 +1214,7 @@ void eval_group<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let 
         {
             uint sad = luma_fin<DCT>(uint(wave_sum(int(luma_lane<DCT, 2>(s, r[j]) & qq.m0))));
             if (CH)
-                sad += cscale(a, uint(wave_sum(int(sad4(cl.s, rc[j])))));
+                sad += cscale(a, uint(wave_sum(int(csad_lane<C4>(cl, rc[j], rt[j])))));
             const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
             if (k < best)
             {
@@ -1349,7 +1418,7 @@ bool ps_take(inout uint64_t best, inout uint bsad, uint64_t k0, uint s0)
 }
 
 // the 8 neighbours of the best vector (the square refine), one wave per block
-void square_wave<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
+void square_wave<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
     BCtx bc, inout uint64_t best, inout uint bsad)
 {
     const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
@@ -1364,12 +1433,12 @@ void square_wave<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
         if (L.ok(qx[j], qy[j]))
             m |= 1u << j;
     }
-    eval_group8<W16, PEL, CH, BK, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+    eval_group8<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
 }
 
 // the level's search around the best vector, one wave per block (every lane of the wave takes the same path: the
 // keys are wave sums)
-void search_wave<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
+void search_wave<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
     BCtx bc, inout uint64_t best, inout uint bsad)
 {
     if (a.st < 3)
@@ -1391,7 +1460,7 @@ void search_wave<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
                 if (o.z != 0 && L.ok(qx[j], qy[j]))
                     m |= 1u << j;
             }
-            eval_group8<W16, PEL, CH, BK, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+            eval_group8<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
             const bool imp = ps_take(best, bsad, k0, s0);
             ps_next(ps, imp, cvx(key_code(best)) - cx, cvy(key_code(best)) - cy);
         }
@@ -1414,7 +1483,7 @@ void search_wave<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
                 if (base + j < np && L.ok(qx[j], qy[j]))
                     m |= 1u << j;
             }
-            eval_group8<W16, PEL, CH, BK, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+            eval_group8<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         }
         if (a.st != 5)
             return;
@@ -1433,7 +1502,7 @@ void search_wave<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
                 if (j < 6 && L.ok(qx[j], qy[j]))
                     m |= 1u << j;
             }
-            eval_group8<W16, PEL, CH, BK, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+            eval_group8<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         }
         if (best != k0)
         {
@@ -1453,13 +1522,13 @@ void search_wave<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
                     if (j < 3 && L.ok(qx[j], qy[j]))
                         m |= 1u << j;
                 }
-                eval_group<W16, PEL, CH, BK, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+                eval_group<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
                 if (best == k1)
                     break;
                 dir = hex_dir(cvx(key_code(best)) - cx, cvy(key_code(best)) - cy);
             }
         }
-        square_wave<W16, PEL, CH, BK, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, best, bsad);
+        square_wave<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, best, bsad);
         return;
     }
     // exhaustive +-rad around a fixed centre (type 4 with rad 1 is the same box): the np - 1 positions without the
@@ -1479,7 +1548,7 @@ void search_wave<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
             if (q0 < np - 1 && L.ok(qx[j], qy[j]))
                 m |= 1u << j;
         }
-        eval_group8<W16, PEL, CH, BK, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+        eval_group8<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
     }
 }
 
@@ -1518,12 +1587,12 @@ groupshared uint t_sad[8];
 void top_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
     StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, RWStructuredBuffer<int> pay)
 {
-    top_body_c<W16, false, 0, 0>(gid, gtid, a, s4, s1, r4, r1, s1, r1, pay);
+    top_body_c<W16, false, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, s1, r1, pay);
 }
 
 // CH: with chroma (cs / cr: the source / reference super frame's buffer)
 [ForceInline]
-void top_body_c<let W16 : bool, let CH : bool, let BK : int, let DCT : int>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
+void top_body_c<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
     StructuredBuffer<uint> s1, StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, StructuredBuffer<uint> cs,
     StructuredBuffer<uint> cr, RWStructuredBuffer<int> pay)
 {
@@ -1532,8 +1601,8 @@ void top_body_c<let W16 : bool, let CH : bool, let BK : int, let DCT : int>(uint
     const Lim L = lim_of(a, x0, y0);
     const int rb = lane_rb<BK>(a, x0, y0, lane);
     const uint4 s = load8<W16>(s4, s1, rb, a.ns);
-    const CLane cl = clane_bk<W16, CH, BK>(cs, a, x0, y0, lane);
-    const Q3 qq = q3_of<W16, CH, BK>(s4, s1, cs, a, rb, x0, y0, lane);
+    const CLane cl = clane_bk<W16, CH, BK, C4>(cs, a, x0, y0, lane);
+    const Q3 qq = q3_of<W16, CH, BK, C4>(s4, s1, cs, a, rb, x0, y0, lane);
     const BCtx bc = top_ctx(a, by);
     uint64_t best = ~0ull;
     uint bsad = 0;
@@ -1548,7 +1617,7 @@ void top_body_c<let W16 : bool, let CH : bool, let BK : int, let DCT : int>(uint
                 qx[j] = 0;
                 qy[j] = 0;
             }
-            eval_group<W16, 1, CH, BK, DCT>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, 1u, bc, best, bsad);
+            eval_group<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, 1u, bc, best, bsad);
             // temporal=true: the previous frame's vector
             int tx, ty;
             BCtx bt;
@@ -1559,9 +1628,9 @@ void top_body_c<let W16 : bool, let CH : bool, let BK : int, let DCT : int>(uint
                     qx[j] = tx;
                     qy[j] = ty;
                 }
-                eval_group<W16, 1, CH, BK, DCT>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, 1u, bt, best, bsad);
+                eval_group<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, 1u, bt, best, bsad);
             }
-            search_wave<W16, 1, CH, BK, DCT>(REF_ONE, CREF_ARGS, a, rb, s, L, bc, best, bsad);
+            search_wave<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, L, bc, best, bsad);
         }
     }
     else
@@ -1579,7 +1648,7 @@ void top_body_c<let W16 : bool, let CH : bool, let BK : int, let DCT : int>(uint
                     qx[j] = tx;
                     qy[j] = ty;
                 }
-                eval_group<W16, 1, CH, BK, DCT>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, 1u, bt, best, bsad);
+                eval_group<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, 1u, bt, best, bsad);
             }
         }
         // the +-rad box around zero, zero included, spread over the 8 waves
@@ -1596,7 +1665,7 @@ void top_body_c<let W16 : bool, let CH : bool, let BK : int, let DCT : int>(uint
                 if (q < np && L.ok(dxo, dyo))
                     m |= 1u << j;
             }
-            eval_group<W16, 1, CH, BK, DCT>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+            eval_group<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         }
     }
     if (lane == 0)
@@ -1655,12 +1724,12 @@ groupshared int p_code[8];
 void plain_body<let W16 : bool, let PEL : int>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
     StructuredBuffer<uint> s1, REF_PARAMS, RWStructuredBuffer<int> pay)
 {
-    plain_body_c<W16, PEL, false, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, s1, r1, pay);
+    plain_body_c<W16, PEL, false, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, s1, r1, pay);
 }
 
 // CH: with chroma (cs / cr: the source / reference super frame's buffer)
 [ForceInline]
-void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int>(uint3 gid, uint3 gtid, G1Args a_in,
+void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid, uint3 gtid, G1Args a_in,
     StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1, REF_PARAMS, StructuredBuffer<uint> cs, StructuredBuffer<uint> cr,
     RWStructuredBuffer<int> pay)
 {
@@ -1679,8 +1748,8 @@ void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, le
         const int n = make_cands(a, pay, L, gx, gy, bx, by, cx, cy, bc);
         const int rb = lane_rb<BK>(a, x0, y0, lane);
         const uint4 s = load8<W16>(s4, s1, rb, a.ns);
-        const CLane cl = clane_bk<W16, CH, BK>(cs, a, x0, y0, lane);
-        const Q3 qq = q3_of<W16, CH, BK>(s4, s1, cs, a, rb, x0, y0, lane);
+        const CLane cl = clane_bk<W16, CH, BK, C4>(cs, a, x0, y0, lane);
+        const Q3 qq = q3_of<W16, CH, BK, C4>(s4, s1, cs, a, rb, x0, y0, lane);
         uint64_t best = ~0ull;
         uint bsad = 0;
         {
@@ -1689,7 +1758,7 @@ void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, le
             [ForceUnroll] for (int j = 0; j < GB; j++)
                 if (j < n)
                     m |= 1u << j;
-            eval_group8<W16, PEL, CH, BK, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, cx, cy, m, bc, best, bsad);
+            eval_group8<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, cx, cy, m, bc, best, bsad);
         }
         {
             // temporal=true: the previous frame's vector
@@ -1703,10 +1772,10 @@ void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, le
                     qx[j] = tx;
                     qy[j] = ty;
                 }
-                eval_group<W16, PEL, CH, BK, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, 1u, bt, best, bsad);
+                eval_group<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, 1u, bt, best, bsad);
             }
         }
-        search_wave<W16, PEL, CH, BK, DCT>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, best, bsad);
+        search_wave<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, best, bsad);
         code = key_code(best);
         if (lane == 0)
             put_vec(a, pay, b, code, bsad);
@@ -1768,7 +1837,7 @@ void k_g1_plain_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 // not the work). For levels with few blocks (the host picks it below a block count).
 
 // one position of a wave (on: the same in every lane of the wave)
-void eval1<let W16 : bool, let CH : bool, let BK : int, let DCT : int>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, CREF_PARAMS, G1Args a,
+void eval1<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, CREF_PARAMS, G1Args a,
     int rb, uint4 s, int qx, int qy, bool on, BCtx bc, inout uint64_t best, inout uint bsad)
 {
     if (!on)
@@ -1778,7 +1847,7 @@ void eval1<let W16 : bool, let CH : bool, let BK : int, let DCT : int>(Structure
         int bx[1], by[1];
         bx[0] = qx;
         by[0] = qy;
-        eval_b32<W16, 1, CH, 1, DCT>(r4, r1, r4, r1, r4, r1, r4, r1, CREF_ARGS, a, rb, s, bx, by, 1u, bc, best, bsad);
+        eval_b32<W16, 1, CH, 1, DCT, C4>(r4, r1, r4, r1, r4, r1, r4, r1, CREF_ARGS, a, rb, s, bx, by, 1u, bc, best, bsad);
         return;
     }
     if (BK == 2)
@@ -1786,16 +1855,18 @@ void eval1<let W16 : bool, let CH : bool, let BK : int, let DCT : int>(Structure
         int bx[1], by[1];
         bx[0] = qx;
         by[0] = qy;
-        eval_b8<W16, 1, CH, 1, DCT>(r4, r1, r4, r1, r4, r1, r4, r1, CREF_ARGS, a, rb, s, bx, by, 1u, bc, best, bsad);
+        eval_b8<W16, 1, CH, 1, DCT, C4>(r4, r1, r4, r1, r4, r1, r4, r1, CREF_ARGS, a, rb, s, bx, by, 1u, bc, best, bsad);
         return;
     }
     const uint4 r = load8<W16>(r4, r1, rb + qy * a.pitch + qx, a.ns);
-    uint4 rc = uint4(0, 0, 0, 0);
+    uint4 rc = uint4(0, 0, 0, 0), rt = rc;
     if (CH)
         rc = cref_lane<W16, 1>(cr, a, cl, qx, qy);
+    if (CH && C4)
+        rt = cref_lane_t<W16, 1>(cr, a, cl, qx, qy);
     uint sad = luma_fin<DCT>(uint(wave_sum(int(luma_lane<DCT, 2>(s, r) & qq.m0))));
     if (CH)
-        sad += cscale(a, uint(wave_sum(int(sad4(cl.s, rc)))));
+        sad += cscale(a, uint(wave_sum(int(csad_lane<C4>(cl, rc, rt)))));
     const uint64_t k = cost_key(a, bc, sad, qx, qy);
     if (k < best)
     {
@@ -1828,12 +1899,12 @@ void grp_min<let NW : int>(int warp, int lane, inout uint64_t best, inout uint b
 void pgrp_body<let W16 : bool, let NW : int>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
     StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<W16, NW, false, 0, 0>(gid, gtid, a, s4, s1, r4, r1, s1, r1, pay);
+    pgrp_body_c<W16, NW, false, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, s1, r1, pay);
 }
 
 // CH: with chroma (cs / cr: the source / reference super frame's buffer)
 [ForceInline]
-void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let DCT : int>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
+void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
     StructuredBuffer<uint> s1, StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, StructuredBuffer<uint> cs,
     StructuredBuffer<uint> cr, RWStructuredBuffer<int> pay)
 {
@@ -1847,8 +1918,8 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let 
     const int n = make_cands(a, pay, L, gx, gy, bx, by, cx, cy, bc);
     const int rb = lane_rb<BK>(a, x0, y0, lane);
     const uint4 s = load8<W16>(s4, s1, rb, a.ns);
-    const CLane cl = clane_bk<W16, CH, BK>(cs, a, x0, y0, lane);
-    const Q3 qq = q3_of<W16, CH, BK>(s4, s1, cs, a, rb, x0, y0, lane);
+    const CLane cl = clane_bk<W16, CH, BK, C4>(cs, a, x0, y0, lane);
+    const Q3 qq = q3_of<W16, CH, BK, C4>(s4, s1, cs, a, rb, x0, y0, lane);
     uint64_t best = ~0ull;
     uint bsad = 0;
     {
@@ -1862,14 +1933,14 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let 
                     qx = cx[j];
                     qy = cy[j];
                 }
-            eval1<W16, CH, BK, DCT>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, k + warp < n, bc, best, bsad);
+            eval1<W16, CH, BK, DCT, C4>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, k + warp < n, bc, best, bsad);
         }
         {
             // temporal=true: the previous frame's vector (the last wave)
             int tx, ty;
             BCtx bt;
             const bool tp = tp_cand(a, pay, b, L, bc, tx, ty, bt);
-            eval1<W16, CH, BK, DCT>(r4, r1, CREF_ARGS, a, rb, s, tx, ty, tp && warp == NW - 1, bt, best, bsad);
+            eval1<W16, CH, BK, DCT, C4>(r4, r1, CREF_ARGS, a, rb, s, tx, ty, tp && warp == NW - 1, bt, best, bsad);
         }
         grp_min<NW>(warp, lane, best, bsad);
     }
@@ -1882,7 +1953,7 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let 
             const int q = base + warp;
             const int2 o = pat_off(a, q);
             const int qx = ux + o.x, qy = uy + o.y;
-            eval1<W16, CH, BK, DCT>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, q < np && L.ok(qx, qy), bc, best, bsad);
+            eval1<W16, CH, BK, DCT, C4>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, q < np && L.ok(qx, qy), bc, best, bsad);
         }
         grp_min<NW>(warp, lane, best, bsad);
     }
@@ -1899,7 +1970,7 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let 
             {
                 const int3 o = ps_off(ps, k + warp);
                 const int qx = cx0 + o.x, qy = cy0 + o.y;
-                eval1<W16, CH, BK, DCT>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, o.z != 0 && L.ok(qx, qy), bc, best, bsad);
+                eval1<W16, CH, BK, DCT, C4>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, o.z != 0 && L.ok(qx, qy), bc, best, bsad);
             }
             grp_min<NW>(warp, lane, best, bsad);
             const bool imp = ps_take(best, bsad, k0, s0);
@@ -1915,7 +1986,7 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let 
             [ForceUnroll] for (int k = 0; k < 6; k += NW)
             {
                 const int qx = cx0 + hex_dx(k + warp), qy = cy0 + hex_dy(k + warp);
-                eval1<W16, CH, BK, DCT>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, k + warp < 6 && L.ok(qx, qy), bc, best, bsad);
+                eval1<W16, CH, BK, DCT, C4>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, k + warp < 6 && L.ok(qx, qy), bc, best, bsad);
             }
             grp_min<NW>(warp, lane, best, bsad);
         }
@@ -1931,7 +2002,7 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let 
                 {
                     const int d = (dir + 5 + k + warp) % 6;
                     const int qx = cx0 + hex_dx(d), qy = cy0 + hex_dy(d);
-                    eval1<W16, CH, BK, DCT>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, k + warp < 3 && L.ok(qx, qy), bc, best, bsad);
+                    eval1<W16, CH, BK, DCT, C4>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, k + warp < 3 && L.ok(qx, qy), bc, best, bsad);
                 }
                 grp_min<NW>(warp, lane, best, bsad);
                 if (best == k1)
@@ -1945,7 +2016,7 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let 
             {
                 const int q = k + warp + (k + warp >= 4 ? 1 : 0); // 0..8 without the centre 4
                 const int qx = wx + q - (q / 3) * 3 - 1, qy = wy + q / 3 - 1;
-                eval1<W16, CH, BK, DCT>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, L.ok(qx, qy), bc, best, bsad);
+                eval1<W16, CH, BK, DCT, C4>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, L.ok(qx, qy), bc, best, bsad);
             }
             grp_min<NW>(warp, lane, best, bsad);
         }
@@ -1959,7 +2030,7 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let 
         {
             const int q0 = base + warp, q = q0 + (q0 >= nc ? 1 : 0);
             const int qx = wx + q - (q / D) * D - a.rad, qy = wy + q / D - a.rad;
-            eval1<W16, CH, BK, DCT>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, q0 < np - 1 && L.ok(qx, qy), bc, best, bsad);
+            eval1<W16, CH, BK, DCT, C4>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, q0 < np - 1 && L.ok(qx, qy), bc, best, bsad);
         }
         grp_min<NW>(warp, lane, best, bsad);
     }
@@ -3360,7 +3431,7 @@ void bres_min(int tid, inout uint64_t best, inout uint bsad)
 }
 
 // one position of the listed block: its key when it is within the limits and lower than best
-void bres_eval<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int>(REF_PARAMS, StructuredBuffer<uint> cs,
+void bres_eval<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(REF_PARAMS, StructuredBuffer<uint> cs,
     StructuredBuffer<uint> cr, G1Args a, BCtx bc, Lim L, int x0,
     int y0, int vx, int vy, inout uint64_t best, inout uint bsad)
 {
@@ -3368,7 +3439,7 @@ void bres_eval<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let D
         return;
     uint sad = bres_sad<W16, PEL, BK, DCT>(REF_ARGS, a, x0, y0, vx, vy);
     if (CH)
-        sad += csad_1<W16, PEL, BK>(cs, cr, a, x0, y0, vx, vy);
+        sad += csad_1<W16, PEL, BK, C4>(cs, cr, a, x0, y0, vx, vy);
     const uint64_t k = cost_key(a, bc, sad, vx, vy);
     if (k < best)
     {
@@ -3383,12 +3454,12 @@ void bres_eval<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let D
 void bres_body<let W16 : bool, let PEL : int>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
     StructuredBuffer<uint> s1, REF_PARAMS, RWStructuredBuffer<int> pay)
 {
-    bres_body_c<W16, PEL, false, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, s1, r1, pay);
+    bres_body_c<W16, PEL, false, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, s1, r1, pay);
 }
 
 // CH: with chroma (cs / cr: the source / reference super frame's buffer)
 [ForceInline]
-void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int>(uint3 gid, uint3 gtid, G1Args a_in,
+void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid, uint3 gtid, G1Args a_in,
     StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1, REF_PARAMS, StructuredBuffer<uint> cs, StructuredBuffer<uint> cr,
     RWStructuredBuffer<int> pay)
 {
@@ -3452,7 +3523,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
             for (int q = tid; q < np; q += BG)
             {
                 const int2 o = umh_off(q, R);
-                bres_eval<W16, PEL, CH, BK, DCT>(REF_ARGS, cs, cr, a, bc, L, x0, y0, o.x, o.y, best, bsad);
+                bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, cs, cr, a, bc, L, x0, y0, o.x, o.y, best, bsad);
             }
             bres_min(tid, best, bsad);
             if (R > 1)
@@ -3460,7 +3531,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
                 int cx = cvx(key_code(best)), cy = cvy(key_code(best));
                 const uint64_t k0 = best;
                 if (tid < 6)
-                    bres_eval<W16, PEL, CH, BK, DCT>(REF_ARGS, cs, cr, a, bc, L, x0, y0, cx + hex_dx(tid), cy + hex_dy(tid), best, bsad);
+                    bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, cs, cr, a, bc, L, x0, y0, cx + hex_dx(tid), cy + hex_dy(tid), best, bsad);
                 bres_min(tid, best, bsad);
                 if (best != k0)
                 {
@@ -3473,7 +3544,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
                         if (tid < 3)
                         {
                             const int d = (dir + 5 + tid) % 6;
-                            bres_eval<W16, PEL, CH, BK, DCT>(REF_ARGS, cs, cr, a, bc, L, x0, y0, cx + hex_dx(d), cy + hex_dy(d), best, bsad);
+                            bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, cs, cr, a, bc, L, x0, y0, cx + hex_dx(d), cy + hex_dy(d), best, bsad);
                         }
                         bres_min(tid, best, bsad);
                         if (best == k1)
@@ -3487,7 +3558,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
             {
                 const int q = tid + (tid >= 4 ? 1 : 0);
                 const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
-                bres_eval<W16, PEL, CH, BK, DCT>(REF_ARGS, cs, cr, a, bc, L, x0, y0, wx + q - (q / 3) * 3 - 1, wy + q / 3 - 1, best, bsad);
+                bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, cs, cr, a, bc, L, x0, y0, wx + q - (q / 3) * 3 - 1, wy + q / 3 - 1, best, bsad);
             }
             bres_min(tid, best, bsad);
         }
@@ -3522,7 +3593,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
                         vx = -i;
                         vy = i - sp * (q - 3 * nq);
                     }
-                    bres_eval<W16, PEL, CH, BK, DCT>(REF_ARGS, cs, cr, a, bc, L, x0, y0, vx, vy, best, bsad);
+                    bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, cs, cr, a, bc, L, x0, y0, vx, vy, best, bsad);
                 }
                 bres_min(tid, best, bsad);
                 if (bsad < found / 4u)
@@ -3537,7 +3608,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
             {
                 const int q = tid + (tid >= 24 ? 1 : 0);
                 const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
-                bres_eval<W16, PEL, CH, BK, DCT>(REF_ARGS, cs, cr, a, bc, L, x0, y0, wx + q - (q / 7) * 7 - 3, wy + q / 7 - 3, best, bsad);
+                bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, cs, cr, a, bc, L, x0, y0, wx + q - (q / 7) * 7 - 3, wy + q / 7 - 3, best, bsad);
             }
             bres_min(tid, best, bsad);
         }
@@ -3549,7 +3620,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
             {
                 const int q = tid + (tid >= 4 ? 1 : 0);
                 const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
-                bres_eval<W16, PEL, CH, BK, DCT>(REF_ARGS, cs, cr, a, bc, L, x0, y0, wx + q - (q / 3) * 3 - 1, wy + q / 3 - 1, best, bsad);
+                bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, cs, cr, a, bc, L, x0, y0, wx + q - (q / 3) * 3 - 1, wy + q / 3 - 1, best, bsad);
             }
             bres_min(tid, best, bsad);
         }
@@ -3976,7 +4047,7 @@ void k_g1_top_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<false, true, 0, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<false, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -3986,7 +4057,7 @@ void k_g1_top_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<true, true, 0, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<true, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4000,12 +4071,12 @@ void k_g1_top_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    top_body_c<false, true, 0, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    top_body_c<false, true, 0, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        top_body_c<false, true, 0, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        top_body_c<false, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        top_body_c<false, true, 0, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        top_body_c<false, true, 0, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -4020,12 +4091,12 @@ void k_g1_top_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    top_body_c<true, true, 0, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    top_body_c<true, true, 0, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        top_body_c<true, true, 0, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        top_body_c<true, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        top_body_c<true, true, 0, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        top_body_c<true, true, 0, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -4036,7 +4107,7 @@ void k_g1_plain_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 1, true, 0, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<false, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4046,7 +4117,7 @@ void k_g1_plain_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 1, true, 0, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<true, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4060,12 +4131,12 @@ void k_g1_plain_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 1, true, 0, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    plain_body_c<false, 1, true, 0, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 1, true, 0, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        plain_body_c<false, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        plain_body_c<false, 1, true, 0, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        plain_body_c<false, 1, true, 0, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -4080,12 +4151,12 @@ void k_g1_plain_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 1, true, 0, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    plain_body_c<true, 1, true, 0, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 1, true, 0, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        plain_body_c<true, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        plain_body_c<true, 1, true, 0, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        plain_body_c<true, 1, true, 0, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -4096,7 +4167,7 @@ void k_g1_pgrp_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 8, true, 0, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 8, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4106,7 +4177,7 @@ void k_g1_pgrp_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 8, true, 0, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 8, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4120,12 +4191,12 @@ void k_g1_pgrp_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<false, 8, true, 0, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<false, 8, true, 0, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<false, 8, true, 0, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<false, 8, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<false, 8, true, 0, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<false, 8, true, 0, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -4140,12 +4211,12 @@ void k_g1_pgrp_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<true, 8, true, 0, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<true, 8, true, 0, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<true, 8, true, 0, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<true, 8, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<true, 8, true, 0, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<true, 8, true, 0, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -4156,7 +4227,7 @@ void k_g1_pgrp4_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 4, true, 0, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4166,7 +4237,7 @@ void k_g1_pgrp4_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 4, true, 0, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4180,12 +4251,12 @@ void k_g1_pgrp4_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<false, 4, true, 0, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<false, 4, true, 0, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<false, 4, true, 0, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -4200,12 +4271,12 @@ void k_g1_pgrp4_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<true, 4, true, 0, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<true, 4, true, 0, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<true, 4, true, 0, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -4218,7 +4289,7 @@ void k_g1_plain_p2_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 2, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4230,7 +4301,7 @@ void k_g1_plain_p2_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 2, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4248,12 +4319,12 @@ void k_g1_plain_p2_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 2, true, 0, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<false, 2, true, 0, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 2, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<false, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<false, 2, true, 0, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<false, 2, true, 0, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -4272,12 +4343,12 @@ void k_g1_plain_p2_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 2, true, 0, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<true, 2, true, 0, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 2, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<true, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<true, 2, true, 0, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<true, 2, true, 0, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -4468,7 +4539,7 @@ void k_g1_bres_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 1, true, 0, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<false, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4478,7 +4549,7 @@ void k_g1_bres_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 1, true, 0, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<true, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4492,12 +4563,12 @@ void k_g1_bres_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 1, true, 0, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    bres_body_c<false, 1, true, 0, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 1, true, 0, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        bres_body_c<false, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        bres_body_c<false, 1, true, 0, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        bres_body_c<false, 1, true, 0, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -4512,12 +4583,12 @@ void k_g1_bres_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 1, true, 0, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    bres_body_c<true, 1, true, 0, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 1, true, 0, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        bres_body_c<true, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        bres_body_c<true, 1, true, 0, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        bres_body_c<true, 1, true, 0, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -4530,7 +4601,7 @@ void k_g1_bres_p2_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 2, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4542,7 +4613,7 @@ void k_g1_bres_p2_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 2, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4560,12 +4631,12 @@ void k_g1_bres_p2_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 2, true, 0, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<false, 2, true, 0, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 2, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<false, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<false, 2, true, 0, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<false, 2, true, 0, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -4584,12 +4655,12 @@ void k_g1_bres_p2_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 2, true, 0, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<true, 2, true, 0, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 2, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<true, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<true, 2, true, 0, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<true, 2, true, 0, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -4603,7 +4674,7 @@ void k_g1_top_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<false, false, 1, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<false, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4613,7 +4684,7 @@ void k_g1_top_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<true, false, 1, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<true, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4627,12 +4698,12 @@ void k_g1_top_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    top_body_c<false, false, 1, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    top_body_c<false, false, 1, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        top_body_c<false, false, 1, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        top_body_c<false, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        top_body_c<false, false, 1, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        top_body_c<false, false, 1, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -4647,12 +4718,12 @@ void k_g1_top_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    top_body_c<true, false, 1, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    top_body_c<true, false, 1, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        top_body_c<true, false, 1, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        top_body_c<true, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        top_body_c<true, false, 1, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        top_body_c<true, false, 1, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -4663,7 +4734,7 @@ void k_g1_plain_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 1, false, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<false, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4673,7 +4744,7 @@ void k_g1_plain_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 1, false, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<true, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4687,12 +4758,12 @@ void k_g1_plain_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 1, false, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    plain_body_c<false, 1, false, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 1, false, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        plain_body_c<false, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        plain_body_c<false, 1, false, 1, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        plain_body_c<false, 1, false, 1, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -4707,12 +4778,12 @@ void k_g1_plain_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 1, false, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    plain_body_c<true, 1, false, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 1, false, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        plain_body_c<true, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        plain_body_c<true, 1, false, 1, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        plain_body_c<true, 1, false, 1, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -4723,7 +4794,7 @@ void k_g1_pgrp_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 8, false, 1, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 8, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4733,7 +4804,7 @@ void k_g1_pgrp_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 8, false, 1, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 8, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4747,12 +4818,12 @@ void k_g1_pgrp_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<false, 8, false, 1, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<false, 8, false, 1, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<false, 8, false, 1, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<false, 8, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<false, 8, false, 1, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<false, 8, false, 1, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -4767,12 +4838,12 @@ void k_g1_pgrp_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<true, 8, false, 1, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<true, 8, false, 1, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<true, 8, false, 1, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<true, 8, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<true, 8, false, 1, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<true, 8, false, 1, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -4783,7 +4854,7 @@ void k_g1_pgrp4_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 4, false, 1, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4793,7 +4864,7 @@ void k_g1_pgrp4_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 4, false, 1, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4807,12 +4878,12 @@ void k_g1_pgrp4_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<false, 4, false, 1, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<false, 4, false, 1, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<false, 4, false, 1, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -4827,12 +4898,12 @@ void k_g1_pgrp4_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<true, 4, false, 1, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<true, 4, false, 1, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<true, 4, false, 1, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -4845,7 +4916,7 @@ void k_g1_plain_p2_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 2, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4857,7 +4928,7 @@ void k_g1_plain_p2_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 2, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4875,12 +4946,12 @@ void k_g1_plain_p2_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 2, false, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<false, 2, false, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 2, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<false, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<false, 2, false, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<false, 2, false, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -4899,12 +4970,12 @@ void k_g1_plain_p2_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 2, false, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<true, 2, false, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 2, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<true, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<true, 2, false, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<true, 2, false, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -4915,7 +4986,7 @@ void k_g1_bres_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 1, false, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<false, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4925,7 +4996,7 @@ void k_g1_bres_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 1, false, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<true, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4939,12 +5010,12 @@ void k_g1_bres_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 1, false, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    bres_body_c<false, 1, false, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 1, false, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        bres_body_c<false, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        bres_body_c<false, 1, false, 1, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        bres_body_c<false, 1, false, 1, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -4959,12 +5030,12 @@ void k_g1_bres_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 1, false, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    bres_body_c<true, 1, false, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 1, false, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        bres_body_c<true, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        bres_body_c<true, 1, false, 1, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        bres_body_c<true, 1, false, 1, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -4977,7 +5048,7 @@ void k_g1_bres_p2_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 2, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -4989,7 +5060,7 @@ void k_g1_bres_p2_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 2, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5007,12 +5078,12 @@ void k_g1_bres_p2_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 2, false, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<false, 2, false, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 2, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<false, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<false, 2, false, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<false, 2, false, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -5031,12 +5102,12 @@ void k_g1_bres_p2_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 2, false, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<true, 2, false, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 2, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<true, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<true, 2, false, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<true, 2, false, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -5047,7 +5118,7 @@ void k_g1_top_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<false, true, 1, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<false, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5057,7 +5128,7 @@ void k_g1_top_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<true, true, 1, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<true, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5071,12 +5142,12 @@ void k_g1_top_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    top_body_c<false, true, 1, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    top_body_c<false, true, 1, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        top_body_c<false, true, 1, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        top_body_c<false, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        top_body_c<false, true, 1, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        top_body_c<false, true, 1, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5091,12 +5162,12 @@ void k_g1_top_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    top_body_c<true, true, 1, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    top_body_c<true, true, 1, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        top_body_c<true, true, 1, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        top_body_c<true, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        top_body_c<true, true, 1, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        top_body_c<true, true, 1, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5107,7 +5178,7 @@ void k_g1_plain_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 1, true, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<false, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5117,7 +5188,7 @@ void k_g1_plain_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 1, true, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<true, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5131,12 +5202,12 @@ void k_g1_plain_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 1, true, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    plain_body_c<false, 1, true, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 1, true, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        plain_body_c<false, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        plain_body_c<false, 1, true, 1, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        plain_body_c<false, 1, true, 1, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -5151,12 +5222,12 @@ void k_g1_plain_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 1, true, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    plain_body_c<true, 1, true, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 1, true, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        plain_body_c<true, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        plain_body_c<true, 1, true, 1, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        plain_body_c<true, 1, true, 1, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -5167,7 +5238,7 @@ void k_g1_pgrp_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 8, true, 1, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 8, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5177,7 +5248,7 @@ void k_g1_pgrp_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 8, true, 1, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 8, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5191,12 +5262,12 @@ void k_g1_pgrp_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<false, 8, true, 1, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<false, 8, true, 1, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<false, 8, true, 1, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<false, 8, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<false, 8, true, 1, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<false, 8, true, 1, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5211,12 +5282,12 @@ void k_g1_pgrp_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<true, 8, true, 1, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<true, 8, true, 1, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<true, 8, true, 1, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<true, 8, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<true, 8, true, 1, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<true, 8, true, 1, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5227,7 +5298,7 @@ void k_g1_pgrp4_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 4, true, 1, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5237,7 +5308,7 @@ void k_g1_pgrp4_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 4, true, 1, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5251,12 +5322,12 @@ void k_g1_pgrp4_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<false, 4, true, 1, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<false, 4, true, 1, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<false, 4, true, 1, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5271,12 +5342,12 @@ void k_g1_pgrp4_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<true, 4, true, 1, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<true, 4, true, 1, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<true, 4, true, 1, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5289,7 +5360,7 @@ void k_g1_plain_p2_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 2, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5301,7 +5372,7 @@ void k_g1_plain_p2_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 2, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5319,12 +5390,12 @@ void k_g1_plain_p2_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 2, true, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<false, 2, true, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 2, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<false, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<false, 2, true, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<false, 2, true, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -5343,12 +5414,12 @@ void k_g1_plain_p2_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 2, true, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<true, 2, true, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 2, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<true, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<true, 2, true, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<true, 2, true, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -5359,7 +5430,7 @@ void k_g1_bres_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 1, true, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<false, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5369,7 +5440,7 @@ void k_g1_bres_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 1, true, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<true, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5383,12 +5454,12 @@ void k_g1_bres_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 1, true, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    bres_body_c<false, 1, true, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 1, true, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        bres_body_c<false, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        bres_body_c<false, 1, true, 1, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        bres_body_c<false, 1, true, 1, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -5403,12 +5474,12 @@ void k_g1_bres_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 1, true, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    bres_body_c<true, 1, true, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 1, true, 1, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        bres_body_c<true, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        bres_body_c<true, 1, true, 1, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        bres_body_c<true, 1, true, 1, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -5421,7 +5492,7 @@ void k_g1_bres_p2_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 2, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5433,7 +5504,7 @@ void k_g1_bres_p2_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 2, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5451,12 +5522,12 @@ void k_g1_bres_p2_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 2, true, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<false, 2, true, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 2, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<false, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<false, 2, true, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<false, 2, true, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -5475,12 +5546,12 @@ void k_g1_bres_p2_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 2, true, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<true, 2, true, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 2, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<true, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<true, 2, true, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<true, 2, true, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -5494,7 +5565,7 @@ void k_g1_top_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<false, false, 2, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<false, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5504,7 +5575,7 @@ void k_g1_top_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<true, false, 2, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<true, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5518,12 +5589,12 @@ void k_g1_top_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    top_body_c<false, false, 2, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    top_body_c<false, false, 2, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        top_body_c<false, false, 2, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        top_body_c<false, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        top_body_c<false, false, 2, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        top_body_c<false, false, 2, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5538,12 +5609,12 @@ void k_g1_top_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    top_body_c<true, false, 2, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    top_body_c<true, false, 2, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        top_body_c<true, false, 2, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        top_body_c<true, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        top_body_c<true, false, 2, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        top_body_c<true, false, 2, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5554,7 +5625,7 @@ void k_g1_plain_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 1, false, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<false, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5564,7 +5635,7 @@ void k_g1_plain_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 1, false, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<true, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5578,12 +5649,12 @@ void k_g1_plain_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 1, false, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    plain_body_c<false, 1, false, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 1, false, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        plain_body_c<false, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        plain_body_c<false, 1, false, 2, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        plain_body_c<false, 1, false, 2, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -5598,12 +5669,12 @@ void k_g1_plain_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 1, false, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    plain_body_c<true, 1, false, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 1, false, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        plain_body_c<true, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        plain_body_c<true, 1, false, 2, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        plain_body_c<true, 1, false, 2, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -5614,7 +5685,7 @@ void k_g1_pgrp_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 8, false, 2, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 8, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5624,7 +5695,7 @@ void k_g1_pgrp_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 8, false, 2, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 8, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5638,12 +5709,12 @@ void k_g1_pgrp_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<false, 8, false, 2, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<false, 8, false, 2, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<false, 8, false, 2, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<false, 8, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<false, 8, false, 2, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<false, 8, false, 2, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5658,12 +5729,12 @@ void k_g1_pgrp_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<true, 8, false, 2, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<true, 8, false, 2, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<true, 8, false, 2, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<true, 8, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<true, 8, false, 2, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<true, 8, false, 2, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5674,7 +5745,7 @@ void k_g1_pgrp4_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 4, false, 2, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5684,7 +5755,7 @@ void k_g1_pgrp4_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 4, false, 2, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5698,12 +5769,12 @@ void k_g1_pgrp4_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<false, 4, false, 2, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<false, 4, false, 2, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<false, 4, false, 2, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5718,12 +5789,12 @@ void k_g1_pgrp4_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<true, 4, false, 2, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<true, 4, false, 2, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<true, 4, false, 2, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5736,7 +5807,7 @@ void k_g1_plain_p2_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 2, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5748,7 +5819,7 @@ void k_g1_plain_p2_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 2, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5766,12 +5837,12 @@ void k_g1_plain_p2_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 2, false, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<false, 2, false, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 2, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<false, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<false, 2, false, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<false, 2, false, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -5790,12 +5861,12 @@ void k_g1_plain_p2_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 2, false, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<true, 2, false, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 2, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<true, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<true, 2, false, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<true, 2, false, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -5806,7 +5877,7 @@ void k_g1_bres_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 1, false, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<false, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5816,7 +5887,7 @@ void k_g1_bres_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 1, false, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<true, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5830,12 +5901,12 @@ void k_g1_bres_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 1, false, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    bres_body_c<false, 1, false, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 1, false, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        bres_body_c<false, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        bres_body_c<false, 1, false, 2, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        bres_body_c<false, 1, false, 2, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -5850,12 +5921,12 @@ void k_g1_bres_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 1, false, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    bres_body_c<true, 1, false, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 1, false, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        bres_body_c<true, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        bres_body_c<true, 1, false, 2, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        bres_body_c<true, 1, false, 2, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -5868,7 +5939,7 @@ void k_g1_bres_p2_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 2, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5880,7 +5951,7 @@ void k_g1_bres_p2_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 2, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5898,12 +5969,12 @@ void k_g1_bres_p2_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 2, false, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<false, 2, false, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 2, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<false, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<false, 2, false, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<false, 2, false, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -5922,12 +5993,12 @@ void k_g1_bres_p2_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 2, false, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<true, 2, false, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 2, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<true, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<true, 2, false, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<true, 2, false, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -5938,7 +6009,7 @@ void k_g1_top_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<false, true, 2, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<false, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5948,7 +6019,7 @@ void k_g1_top_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<true, true, 2, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<true, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -5962,12 +6033,12 @@ void k_g1_top_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    top_body_c<false, true, 2, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    top_body_c<false, true, 2, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        top_body_c<false, true, 2, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        top_body_c<false, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        top_body_c<false, true, 2, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        top_body_c<false, true, 2, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5982,12 +6053,12 @@ void k_g1_top_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    top_body_c<true, true, 2, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    top_body_c<true, true, 2, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        top_body_c<true, true, 2, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        top_body_c<true, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        top_body_c<true, true, 2, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        top_body_c<true, true, 2, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -5998,7 +6069,7 @@ void k_g1_plain_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 1, true, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<false, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6008,7 +6079,7 @@ void k_g1_plain_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 1, true, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<true, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6022,12 +6093,12 @@ void k_g1_plain_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 1, true, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    plain_body_c<false, 1, true, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 1, true, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        plain_body_c<false, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        plain_body_c<false, 1, true, 2, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        plain_body_c<false, 1, true, 2, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -6042,12 +6113,12 @@ void k_g1_plain_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 1, true, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    plain_body_c<true, 1, true, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 1, true, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        plain_body_c<true, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        plain_body_c<true, 1, true, 2, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        plain_body_c<true, 1, true, 2, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -6058,7 +6129,7 @@ void k_g1_pgrp_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 8, true, 2, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 8, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6068,7 +6139,7 @@ void k_g1_pgrp_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 8, true, 2, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 8, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6082,12 +6153,12 @@ void k_g1_pgrp_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<false, 8, true, 2, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<false, 8, true, 2, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<false, 8, true, 2, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<false, 8, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<false, 8, true, 2, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<false, 8, true, 2, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -6102,12 +6173,12 @@ void k_g1_pgrp_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<true, 8, true, 2, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<true, 8, true, 2, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<true, 8, true, 2, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<true, 8, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<true, 8, true, 2, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<true, 8, true, 2, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -6118,7 +6189,7 @@ void k_g1_pgrp4_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 4, true, 2, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6128,7 +6199,7 @@ void k_g1_pgrp4_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 4, true, 2, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6142,12 +6213,12 @@ void k_g1_pgrp4_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<false, 4, true, 2, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<false, 4, true, 2, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<false, 4, true, 2, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -6162,12 +6233,12 @@ void k_g1_pgrp4_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    pgrp_body_c<true, 4, true, 2, 0>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
+    pgrp_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, xs4, xs1, xr4, xr1, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        pgrp_body_c<true, 4, true, 2, 0>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
+        pgrp_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, ca, cb, pay);
     else
-        pgrp_body_c<true, 4, true, 2, 0>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
+        pgrp_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, r4, r1, s4, s1, cb, ca, pay2);
 #endif
 }
 
@@ -6180,7 +6251,7 @@ void k_g1_plain_p2_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 2, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6192,7 +6263,7 @@ void k_g1_plain_p2_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 2, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6210,12 +6281,12 @@ void k_g1_plain_p2_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 2, true, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<false, 2, true, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 2, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<false, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<false, 2, true, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<false, 2, true, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6234,12 +6305,12 @@ void k_g1_plain_p2_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 2, true, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<true, 2, true, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 2, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<true, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<true, 2, true, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<true, 2, true, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6250,7 +6321,7 @@ void k_g1_bres_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 1, true, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<false, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6260,7 +6331,7 @@ void k_g1_bres_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 1, true, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<true, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6274,12 +6345,12 @@ void k_g1_bres_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 1, true, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    bres_body_c<false, 1, true, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 1, true, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        bres_body_c<false, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        bres_body_c<false, 1, true, 2, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        bres_body_c<false, 1, true, 2, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -6294,12 +6365,12 @@ void k_g1_bres_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL1
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 1, true, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
+    bres_body_c<true, 1, true, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ONE, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 1, true, 2, 0>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
+        bres_body_c<true, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, ca, cb, pay);
     else
-        bres_body_c<true, 1, true, 2, 0>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
+        bres_body_c<true, 1, true, 2, 0, false>(gid, gtid, a, r4, r1, REF_ONE_A, cb, ca, pay2);
 #endif
 }
 
@@ -6312,7 +6383,7 @@ void k_g1_bres_p2_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 2, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6324,7 +6395,7 @@ void k_g1_bres_p2_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 2, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6342,12 +6413,12 @@ void k_g1_bres_p2_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 2, true, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<false, 2, true, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 2, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<false, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<false, 2, true, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<false, 2, true, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6366,12 +6437,12 @@ void k_g1_bres_p2_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 2, true, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<true, 2, true, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 2, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<true, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<true, 2, true, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<true, 2, true, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6492,7 +6563,7 @@ void k_g1_plain_p4_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 4, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6504,7 +6575,7 @@ void k_g1_plain_p4_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 4, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6522,12 +6593,12 @@ void k_g1_plain_p4_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 4, true, 0, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 4, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<false, 4, true, 0, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6546,12 +6617,12 @@ void k_g1_plain_p4_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 4, true, 0, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 4, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<true, 4, true, 0, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6564,7 +6635,7 @@ void k_g1_bres_p4_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 4, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6576,7 +6647,7 @@ void k_g1_bres_p4_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 4, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6594,12 +6665,12 @@ void k_g1_bres_p4_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 4, true, 0, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 4, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<false, 4, true, 0, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6618,12 +6689,12 @@ void k_g1_bres_p4_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 4, true, 0, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 4, true, 0, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<true, 4, true, 0, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6636,7 +6707,7 @@ void k_g1_plain_p4_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 4, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6648,7 +6719,7 @@ void k_g1_plain_p4_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 4, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6666,12 +6737,12 @@ void k_g1_plain_p4_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 4, false, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 4, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<false, 4, false, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6690,12 +6761,12 @@ void k_g1_plain_p4_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 4, false, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 4, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<true, 4, false, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6708,7 +6779,7 @@ void k_g1_bres_p4_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 4, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6720,7 +6791,7 @@ void k_g1_bres_p4_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 4, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6738,12 +6809,12 @@ void k_g1_bres_p4_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 4, false, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 4, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<false, 4, false, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6762,12 +6833,12 @@ void k_g1_bres_p4_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 4, false, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 4, false, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<true, 4, false, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6780,7 +6851,7 @@ void k_g1_plain_p4_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 4, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6792,7 +6863,7 @@ void k_g1_plain_p4_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 4, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6810,12 +6881,12 @@ void k_g1_plain_p4_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 4, true, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 4, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<false, 4, true, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6834,12 +6905,12 @@ void k_g1_plain_p4_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 4, true, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 4, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<true, 4, true, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6852,7 +6923,7 @@ void k_g1_bres_p4_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 4, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6864,7 +6935,7 @@ void k_g1_bres_p4_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 4, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6882,12 +6953,12 @@ void k_g1_bres_p4_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 4, true, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 4, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<false, 4, true, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6906,12 +6977,12 @@ void k_g1_bres_p4_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 4, true, 1, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 4, true, 1, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<true, 4, true, 1, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6924,7 +6995,7 @@ void k_g1_plain_p4_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 4, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6936,7 +7007,7 @@ void k_g1_plain_p4_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 4, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -6954,12 +7025,12 @@ void k_g1_plain_p4_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 4, false, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 4, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<false, 4, false, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6978,12 +7049,12 @@ void k_g1_plain_p4_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 4, false, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 4, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<true, 4, false, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -6996,7 +7067,7 @@ void k_g1_bres_p4_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 4, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7008,7 +7079,7 @@ void k_g1_bres_p4_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 4, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7026,12 +7097,12 @@ void k_g1_bres_p4_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 4, false, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 4, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<false, 4, false, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -7050,12 +7121,12 @@ void k_g1_bres_p4_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 4, false, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 4, false, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<true, 4, false, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -7068,7 +7139,7 @@ void k_g1_plain_p4_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 4, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7080,7 +7151,7 @@ void k_g1_plain_p4_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 4, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7098,12 +7169,12 @@ void k_g1_plain_p4_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<false, 4, true, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<false, 4, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<false, 4, true, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -7122,12 +7193,12 @@ void k_g1_plain_p4_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    plain_body_c<true, 4, true, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    plain_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        plain_body_c<true, 4, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        plain_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        plain_body_c<true, 4, true, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        plain_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -7140,7 +7211,7 @@ void k_g1_bres_p4_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 4, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7152,7 +7223,7 @@ void k_g1_bres_p4_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 4, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7170,12 +7241,12 @@ void k_g1_bres_p4_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<false, 4, true, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<false, 4, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<false, 4, true, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -7194,12 +7265,12 @@ void k_g1_bres_p4_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     PAIR_SEL2
     StructuredBuffer<uint> xcs = z1 ? cb : ca;
     StructuredBuffer<uint> xcr = z1 ? ca : cb;
-    bres_body_c<true, 4, true, 2, 0>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
+    bres_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, xs4, xs1, XREF_ARGS, xcs, xcr, xp);
 #else
     if (gid.z == 0)
-        bres_body_c<true, 4, true, 2, 0>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
+        bres_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, ca, cb, pay);
     else
-        bres_body_c<true, 4, true, 2, 0>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
+        bres_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, r4, r1, REF_ARGS_A, cb, ca, pay2);
 #endif
 }
 
@@ -7213,7 +7284,7 @@ void k_g1_top_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<false, false, 0, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<false, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7223,7 +7294,7 @@ void k_g1_top_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<true, false, 0, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<true, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7233,7 +7304,7 @@ void k_g1_top_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<false, true, 0, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<false, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7243,7 +7314,7 @@ void k_g1_top_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<true, true, 0, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<true, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7253,7 +7324,7 @@ void k_g1_top_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<false, false, 1, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<false, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7263,7 +7334,7 @@ void k_g1_top_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<true, false, 1, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<true, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7273,7 +7344,7 @@ void k_g1_top_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<false, true, 1, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<false, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7283,7 +7354,7 @@ void k_g1_top_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<true, true, 1, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<true, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7293,7 +7364,7 @@ void k_g1_top_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<false, false, 2, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<false, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7303,7 +7374,7 @@ void k_g1_top_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<true, false, 2, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<true, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7313,7 +7384,7 @@ void k_g1_top_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<false, true, 2, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<false, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7323,7 +7394,7 @@ void k_g1_top_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    top_body_c<true, true, 2, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    top_body_c<true, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7333,7 +7404,7 @@ void k_g1_plain_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 1, false, 0, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<false, 1, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7343,7 +7414,7 @@ void k_g1_plain_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 1, false, 0, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<true, 1, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7353,7 +7424,7 @@ void k_g1_plain_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 1, true, 0, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<false, 1, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7363,7 +7434,7 @@ void k_g1_plain_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 1, true, 0, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<true, 1, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7373,7 +7444,7 @@ void k_g1_plain_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 1, false, 1, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<false, 1, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7383,7 +7454,7 @@ void k_g1_plain_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 1, false, 1, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<true, 1, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7393,7 +7464,7 @@ void k_g1_plain_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 1, true, 1, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<false, 1, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7403,7 +7474,7 @@ void k_g1_plain_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 1, true, 1, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<true, 1, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7413,7 +7484,7 @@ void k_g1_plain_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 1, false, 2, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<false, 1, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7423,7 +7494,7 @@ void k_g1_plain_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 1, false, 2, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<true, 1, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7433,7 +7504,7 @@ void k_g1_plain_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 1, true, 2, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<false, 1, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7443,7 +7514,7 @@ void k_g1_plain_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 1, true, 2, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    plain_body_c<true, 1, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7453,7 +7524,7 @@ void k_g1_pgrp_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 8, false, 0, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 8, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7463,7 +7534,7 @@ void k_g1_pgrp_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 8, false, 0, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 8, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7473,7 +7544,7 @@ void k_g1_pgrp_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 8, true, 0, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 8, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7483,7 +7554,7 @@ void k_g1_pgrp_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 8, true, 0, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 8, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7493,7 +7564,7 @@ void k_g1_pgrp_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 8, false, 1, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 8, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7503,7 +7574,7 @@ void k_g1_pgrp_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 8, false, 1, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 8, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7513,7 +7584,7 @@ void k_g1_pgrp_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 8, true, 1, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 8, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7523,7 +7594,7 @@ void k_g1_pgrp_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 8, true, 1, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 8, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7533,7 +7604,7 @@ void k_g1_pgrp_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 8, false, 2, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 8, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7543,7 +7614,7 @@ void k_g1_pgrp_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 8, false, 2, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 8, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7553,7 +7624,7 @@ void k_g1_pgrp_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 8, true, 2, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 8, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7563,7 +7634,7 @@ void k_g1_pgrp_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 8, true, 2, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 8, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7573,7 +7644,7 @@ void k_g1_pgrp4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 4, false, 0, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7583,7 +7654,7 @@ void k_g1_pgrp4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 4, false, 0, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7593,7 +7664,7 @@ void k_g1_pgrp4_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 4, true, 0, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7603,7 +7674,7 @@ void k_g1_pgrp4_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 4, true, 0, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7613,7 +7684,7 @@ void k_g1_pgrp4_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 4, false, 1, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7623,7 +7694,7 @@ void k_g1_pgrp4_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 4, false, 1, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7633,7 +7704,7 @@ void k_g1_pgrp4_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 4, true, 1, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7643,7 +7714,7 @@ void k_g1_pgrp4_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 4, true, 1, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7653,7 +7724,7 @@ void k_g1_pgrp4_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 4, false, 2, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7663,7 +7734,7 @@ void k_g1_pgrp4_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 4, false, 2, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7673,7 +7744,7 @@ void k_g1_pgrp4_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<false, 4, true, 2, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<false, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7683,7 +7754,7 @@ void k_g1_pgrp4_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    pgrp_body_c<true, 4, true, 2, 1>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+    pgrp_body_c<true, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7695,7 +7766,7 @@ void k_g1_plain_p2_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 2, false, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 2, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7707,7 +7778,7 @@ void k_g1_plain_p2_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 2, false, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 2, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7719,7 +7790,7 @@ void k_g1_plain_p2_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 2, true, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 2, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7731,7 +7802,7 @@ void k_g1_plain_p2_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 2, true, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 2, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7743,7 +7814,7 @@ void k_g1_plain_p2_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 2, false, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 2, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7755,7 +7826,7 @@ void k_g1_plain_p2_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 2, false, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 2, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7767,7 +7838,7 @@ void k_g1_plain_p2_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 2, true, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 2, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7779,7 +7850,7 @@ void k_g1_plain_p2_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 2, true, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 2, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7791,7 +7862,7 @@ void k_g1_plain_p2_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 2, false, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 2, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7803,7 +7874,7 @@ void k_g1_plain_p2_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 2, false, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 2, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7815,7 +7886,7 @@ void k_g1_plain_p2_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 2, true, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 2, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7827,7 +7898,7 @@ void k_g1_plain_p2_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 2, true, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 2, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7839,7 +7910,7 @@ void k_g1_plain_p4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 4, false, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7851,7 +7922,7 @@ void k_g1_plain_p4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 4, false, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7863,7 +7934,7 @@ void k_g1_plain_p4_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 4, true, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7875,7 +7946,7 @@ void k_g1_plain_p4_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 4, true, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7887,7 +7958,7 @@ void k_g1_plain_p4_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 4, false, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7899,7 +7970,7 @@ void k_g1_plain_p4_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 4, false, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7911,7 +7982,7 @@ void k_g1_plain_p4_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 4, true, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7923,7 +7994,7 @@ void k_g1_plain_p4_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 4, true, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7935,7 +8006,7 @@ void k_g1_plain_p4_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 4, false, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7947,7 +8018,7 @@ void k_g1_plain_p4_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 4, false, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7959,7 +8030,7 @@ void k_g1_plain_p4_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<false, 4, true, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<false, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7971,7 +8042,7 @@ void k_g1_plain_p4_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    plain_body_c<true, 4, true, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    plain_body_c<true, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7981,7 +8052,7 @@ void k_g1_bres_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 1, false, 0, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<false, 1, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -7991,7 +8062,7 @@ void k_g1_bres_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 1, false, 0, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<true, 1, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8001,7 +8072,7 @@ void k_g1_bres_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 1, true, 0, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<false, 1, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8011,7 +8082,7 @@ void k_g1_bres_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 1, true, 0, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<true, 1, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8021,7 +8092,7 @@ void k_g1_bres_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 1, false, 1, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<false, 1, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8031,7 +8102,7 @@ void k_g1_bres_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 1, false, 1, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<true, 1, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8041,7 +8112,7 @@ void k_g1_bres_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 1, true, 1, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<false, 1, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8051,7 +8122,7 @@ void k_g1_bres_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 1, true, 1, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<true, 1, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8061,7 +8132,7 @@ void k_g1_bres_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 1, false, 2, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<false, 1, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8071,7 +8142,7 @@ void k_g1_bres_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 1, false, 2, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<true, 1, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8081,7 +8152,7 @@ void k_g1_bres_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 1, true, 2, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<false, 1, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8091,7 +8162,7 @@ void k_g1_bres_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 1, true, 2, 1>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+    bres_body_c<true, 1, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8103,7 +8174,7 @@ void k_g1_bres_p2_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 2, false, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 2, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8115,7 +8186,7 @@ void k_g1_bres_p2_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 2, false, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 2, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8127,7 +8198,7 @@ void k_g1_bres_p2_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 2, true, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 2, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8139,7 +8210,7 @@ void k_g1_bres_p2_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 2, true, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 2, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8151,7 +8222,7 @@ void k_g1_bres_p2_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 2, false, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 2, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8163,7 +8234,7 @@ void k_g1_bres_p2_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 2, false, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 2, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8175,7 +8246,7 @@ void k_g1_bres_p2_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 2, true, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 2, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8187,7 +8258,7 @@ void k_g1_bres_p2_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 2, true, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 2, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8199,7 +8270,7 @@ void k_g1_bres_p2_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 2, false, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 2, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8211,7 +8282,7 @@ void k_g1_bres_p2_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 2, false, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 2, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8223,7 +8294,7 @@ void k_g1_bres_p2_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 2, true, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 2, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8235,7 +8306,7 @@ void k_g1_bres_p2_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 2, true, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 2, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8247,7 +8318,7 @@ void k_g1_bres_p4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 4, false, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8259,7 +8330,7 @@ void k_g1_bres_p4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 4, false, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8271,7 +8342,7 @@ void k_g1_bres_p4_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 4, true, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8283,7 +8354,7 @@ void k_g1_bres_p4_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 4, true, 0, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8295,7 +8366,7 @@ void k_g1_bres_p4_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 4, false, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8307,7 +8378,7 @@ void k_g1_bres_p4_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 4, false, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8319,7 +8390,7 @@ void k_g1_bres_p4_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 4, true, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8331,7 +8402,7 @@ void k_g1_bres_p4_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 4, true, 1, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8343,7 +8414,7 @@ void k_g1_bres_p4_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 4, false, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8355,7 +8426,7 @@ void k_g1_bres_p4_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 4, false, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8367,7 +8438,7 @@ void k_g1_bres_p4_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<false, 4, true, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<false, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
 
 [shader("compute")]
@@ -8379,5 +8450,1184 @@ void k_g1_bres_p4_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
     uniform RWStructuredBuffer<int> pay)
 {
-    bres_body_c<true, 4, true, 2, 1>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+    bres_body_c<true, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+// ---- 4:4:4 chroma (C4): the one-wave-per-block kernels with chroma rows as wide as the luma rows, single searches
+// (suffix _c4 / _bc4 / _ec4 by block layout, then _d for SATD) ----
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<false, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<true, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<false, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<true, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<false, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<true, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<false, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<true, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<false, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<true, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<false, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_top_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    top_body_c<true, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 1, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 1, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 1, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 1, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 1, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 1, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 1, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 1, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 1, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 1, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 1, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 1, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 8, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 8, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 8, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 8, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 8, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 8, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 8, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 8, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 8, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 8, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 8, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_pgrp_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 8, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<false, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void k_g1_pgrp4_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    pgrp_body_c<true, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 2, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 2, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 2, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 2, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 2, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 2, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 2, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 2, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 2, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 2, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 2, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p2_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 2, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p4_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p4_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p4_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p4_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p4_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p4_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p4_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p4_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p4_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p4_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p4_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<false, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_plain_p4_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    plain_body_c<true, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 1, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 1, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 1, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 1, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 1, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 1, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 1, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 1, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 1, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 1, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 1, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 1, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 2, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 2, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 2, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 2, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 2, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 2, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 2, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 2, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 2, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 2, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 2, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p2_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 2, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p4_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p4_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p4_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p4_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p4_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p4_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p4_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p4_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p4_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p4_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p4_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<false, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void k_g1_bres_p4_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4,
+    uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h,
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d,
+    uniform StructuredBuffer<uint> r1d, uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr,
+    uniform RWStructuredBuffer<int> pay)
+{
+    bres_body_c<true, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
