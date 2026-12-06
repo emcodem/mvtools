@@ -112,6 +112,10 @@ Mark an item done by deleting it here (the commit message says what was done). *
   the CPU mvtools search runs in avstp slices while the GPU assumes one slice, so `Cuda*` and CPU results differ
   (seen 2026-12-01 with the bundle's examples run from a folder holding avstp.dll; the 2026-11-27 bundle does the
   same). Fix: load avstp only from the plugin's own folder, or give the GPU the same slice count.
+  Also AviSynth (2026-12-06, BM3D session): a plugin folder WITHOUT avstp.dll makes CudaMSuper pel 2 + CudaMAnalyse
+  16/8 delta 1..3 + CudaMCompensate (960x540 16-bit 4:2:0, 250 frames) give another md5 AND run 6x slower (25 s vs
+  4.4 s on the 5090), i.e. probably a CPU path for some frames; repro profile\bm3d\s1\mix\b, script p2mc_mixb.avs, with
+  and without avstp.dll. A GPU path should not depend on the host threading DLL.
 - CudaConvolution_vk.dll: `token_out=true` with the Vulkan backend (`mvtools_gpu.dll`) stops with "token_out=true
   needs the GPU plugins' mvtools_cuda.dll", so a Vulkan chain cannot keep CudaConvolution's output on the GPU (seen
   2026-12-02, release 2026-12-01). Token input with the Vulkan backend: check too.
