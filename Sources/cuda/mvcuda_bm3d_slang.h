@@ -31,6 +31,21 @@ namespace mvc_slang_bm3d
   int bm3d2_acc(cudaStream_t st, float *acc, const float *res_hi, const float *res_lo, int off, int width, int height,
     int stride);
 
+  // CudaMDegrain3D (bm3d2.slang k_md3d_basic): groups from motion vectors, every member into the centre frame at its
+  // reference block's position. Buffers as described there (pic, sub, tab; res_hi / res_lo [2][height][stride],
+  // zeroed by the caller, for bm3d2_acc).
+  struct Md3dLaunch
+  {
+    int width, height, stride;
+    float thr, thsad;            // float sample units (8-bit value / 255)
+    int block_step, refine, pel, nslots;
+    int nbx, nby, bsx, bsy, bw, bh; // analysis blocks: count, step, size
+    int ew, eh, estride, hpad, vpad;
+    int pic_floats, sub_floats;
+  };
+  int md3d(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub, const int *tab,
+    const Md3dLaunch &l);
+
   // plane of 8..16-bit samples (bytes 1 / 2, pitch in samples) -> float rows of `stride`
   int to_float(cudaStream_t st, int bytes, const void *src, int src_pitch, float *dst, int stride, int w, int h, int off_i,
     float mul, float doff);

@@ -746,3 +746,343 @@ void k_bm3d2_basic_k16_t(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, un
 {
     bm3d2_body<16, 4, true>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a);
 }
+
+// ---- CudaMDegrain3D: groups from motion vectors, every member aggregated into the centre frame --------------------
+// One workgroup = 128 threads = 16 reference blocks (8 x 2 on the block_step grid of the centre frame), 8 threads per
+// reference while matching:
+//   1. candidates: the reference block itself (entry 0), and per vector slot k (a neighbour frame) the block at the
+//      vector of the analysis block whose centre is nearest to the reference block's centre, refined by a search of
+//      +-refine positions in units of the super clip's pel (row-major; the smallest SSD, earlier positions win ties);
+//      slots with guard weight 0 (unusable vector frame, or vector SAD at or above the guard threshold) give none;
+//   2. admission and ranking: candidates with SAD < thsad, sorted by (SSD, candidate index) behind the reference, the
+//      best B2_KMAX kept; group size = the largest power of two <= that count;
+//   3. 3-D filtering as k_bm3d2_basic (DCT-8 x DCT-8 x Haar-N, hard threshold, weight 1 / kept coefficients), in
+//      batches of 4 references (16 member slots each);
+//   4. aggregation (remap): every member's estimate into the centre frame at the reference block's position, weighted
+//      by its guard weight / kept coefficients; the members of one reference are summed in order first, then added with
+//      the split pre-rounding of b2_acc (weights once per reference at its top-left sample, as k_bm3d2_basic).
+// Buffers (floats on the scale sample / (255 * 2^(bits - 8)), so that thr and thsad are 8-bit values / 255):
+//   pic: [1 + nslots][height][stride]: the centre picture, then the full-pel picture of every vector slot;
+//   sub: pel 2: [nslots][3][eh][estride]: the sub-pel planes of every slot's super frame (horizontal, vertical,
+//        diagonal half-pel; padded by hpad / vpad); pel 1: unused;
+//   tab: [nby * nbx][nslots][4] ints: vector x, y (pel units), guard weight 0..256, unused;
+//   res_hi, res_lo: [2][height][stride] each, zeroed by the caller (estimates, weights), for k_bm3d2_acc.
+static const int MD_CMAX = 25; // candidates per reference: the reference + up to 24 vector slots (tr <= 12)
+
+struct Md3dArgs
+{
+    int width, height, stride;
+    float thr;                       // hard threshold on the orthonormal 3-D coefficients
+    float thsad;                     // admission: SAD over 8x8 below this
+    int block_step, refine, pel, nslots;
+    int nx, ny;                      // references per row / column
+    int nbx, nby, bsx, bsy, bw, bh;  // analysis blocks: count, step (size - overlap), size
+    int ew, eh, estride, hpad, vpad; // sub-pel planes
+    int pic_floats, sub_floats;      // floats per picture / per sub-pel plane
+};
+
+groupshared float md_cd[B2_REFS * MD_CMAX]; // candidates: SSD
+groupshared float md_cs[B2_REFS * MD_CMAX]; // SAD
+groupshared int md_cx[B2_REFS * MD_CMAX];   // position in pel units
+groupshared int md_cy[B2_REFS * MD_CMAX];
+groupshared float md_cg[B2_REFS * MD_CMAX]; // guard weight
+groupshared int md_gi[B2_REFS * B2_KMAX];   // group members (candidate indices)
+groupshared int md_n[B2_REFS];              // group size
+
+// row `row` of candidate c (0: the centre picture, else vector slot c - 1) at (px, py) in pel units; coordinates
+// clamped to the plane (full-pel picture: edge replication as the super clip's padding; sub-pel planes: their padding)
+void md_row(StructuredBuffer<float> pic, StructuredBuffer<float> sub, Md3dArgs a, int c, int px, int py, int row,
+    out float v[8])
+{
+    const bool half = a.pel == 2 && ((px | py) & 1) != 0;
+    const int sh = a.pel == 2 ? 1 : 0;
+    const int fx = px >> sh, fy = (py >> sh) + row;
+    if (half)
+    {
+        const int k = (px & 1) + 2 * (py & 1) - 1;
+        const int base = ((c - 1) * 3 + k) * a.sub_floats + clamp(fy + a.vpad, 0, a.eh - 1) * a.estride;
+        [ForceUnroll]
+        for (int j = 0; j < 8; ++j)
+            v[j] = sub[base + clamp(fx + a.hpad + j, 0, a.ew - 1)];
+    }
+    else
+    {
+        const int base = c * a.pic_floats + clamp(fy, 0, a.height - 1) * a.stride;
+        [ForceUnroll]
+        for (int j = 0; j < 8; ++j)
+            v[j] = pic[base + clamp(fx + j, 0, a.width - 1)];
+    }
+}
+
+// 3rd dimension of reference rl of a batch at coefficient position pos: Haar-K, hard threshold, inverse; kept count
+int md_haar_thr<let K : int, let LOGK : int>(int rl, int pos, float thr)
+{
+    float v[K];
+    [ForceUnroll]
+    for (int m = 0; m < K; ++m)
+        v[m] = b2_u[(rl * B2_KMAX + m) * B2_GSTR + pos];
+    b2_haar_fwd<K, LOGK>(v);
+    int kept = 0;
+    [ForceUnroll]
+    for (int m = 0; m < K; ++m)
+    {
+        const bool keep = abs(v[m]) >= thr || (m == 0 && pos == 0);
+        v[m] = keep ? v[m] : 0.0f;
+        kept += keep ? 1 : 0;
+    }
+    b2_haar_inv<K, LOGK>(v);
+    [ForceUnroll]
+    for (int m = 0; m < K; ++m)
+        b2_u[(rl * B2_KMAX + m) * B2_GSTR + pos] = v[m];
+    return kept;
+}
+
+void md3d_body(int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo,
+    StructuredBuffer<float> pic, StructuredBuffer<float> sub, StructuredBuffer<int> tab, Md3dArgs a)
+{
+    const int s = a.block_step, pel = a.pel;
+    const int plane = a.height * a.stride;
+    const int team = tid >> 3, lane = tid & 7;
+    const int kx = bx * 8 + (team & 7), ky = by * 2 + (team >> 3);
+    const bool active = kx < a.nx && ky < a.ny;
+    const int rx = min(kx * s, a.width - 8), ry = min(ky * s, a.height - 8);
+    const int cb = team * MD_CMAX;
+
+    // 1. candidates
+    if (active)
+    {
+        float rp[64];
+        [ForceUnroll]
+        for (int i = 0; i < 64; ++i)
+            rp[i] = pic[(ry + (i >> 3)) * a.stride + rx + (i & 7)];
+        const int abx = min(max(rx + 4 - a.bw / 2 + a.bsx / 2, 0) / a.bsx, a.nbx - 1);
+        const int aby = min(max(ry + 4 - a.bh / 2 + a.bsy / 2, 0) / a.bsy, a.nby - 1);
+        const int ab = aby * a.nbx + abx;
+        if (lane == 0)
+        {
+            md_cd[cb] = 0.0f;
+            md_cs[cb] = 0.0f;
+            md_cx[cb] = rx * pel;
+            md_cy[cb] = ry * pel;
+            md_cg[cb] = 1.0f;
+        }
+        for (int k = lane; k < a.nslots; k += 8)
+        {
+            const int t = (ab * a.nslots + k) * 4;
+            const int g = tab[t + 2];
+            float bd = B2_INF, bs = B2_INF;
+            int bxp = 0, byp = 0;
+            if (g > 0)
+            {
+                const int cx0 = rx * pel + tab[t], cy0 = ry * pel + tab[t + 1];
+                for (int dy = -a.refine; dy <= a.refine; ++dy)
+                {
+                    for (int dx = -a.refine; dx <= a.refine; ++dx)
+                    {
+                        float ssd = 0.0f, sad = 0.0f;
+                        [ForceUnroll]
+                        for (int row = 0; row < 8; ++row)
+                        {
+                            float v[8];
+                            md_row(pic, sub, a, 1 + k, cx0 + dx, cy0 + dy, row, v);
+                            [ForceUnroll]
+                            for (int j = 0; j < 8; ++j)
+                            {
+                                const float e = v[j] - rp[row * 8 + j];
+                                ssd += e * e;
+                                sad += abs(e);
+                            }
+                        }
+                        if (ssd < bd)
+                        {
+                            bd = ssd;
+                            bs = sad;
+                            bxp = cx0 + dx;
+                            byp = cy0 + dy;
+                        }
+                    }
+                }
+            }
+            md_cd[cb + 1 + k] = bd;
+            md_cs[cb + 1 + k] = bs;
+            md_cx[cb + 1 + k] = bxp;
+            md_cy[cb + 1 + k] = byp;
+            md_cg[cb + 1 + k] = float(g) * (1.0f / 256.0f);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 2. admission and ranking (one thread per reference)
+    if (lane == 0)
+    {
+        int n = 0;
+        if (active)
+        {
+            const int gb = team * B2_KMAX;
+            for (int c = 0; c <= a.nslots; ++c)
+            {
+                if (c > 0 && !(md_cs[cb + c] < a.thsad))
+                    continue;
+                const float d = md_cd[cb + c];
+                int j = min(n, B2_KMAX);
+                while (j > 0 && d < md_cd[cb + md_gi[gb + j - 1]])
+                {
+                    if (j < B2_KMAX)
+                        md_gi[gb + j] = md_gi[gb + j - 1];
+                    --j;
+                }
+                if (j < B2_KMAX)
+                    md_gi[gb + j] = c;
+                n = min(n + 1, B2_KMAX);
+            }
+            int p = 1;
+            while (p * 2 <= n)
+                p *= 2;
+            n = p;
+        }
+        md_n[team] = n;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 3. + 4. filtering and aggregation, 4 references per batch
+    const int R = B2_PATCHES / B2_KMAX;
+    for (int b0 = 0; b0 < B2_REFS; b0 += R)
+    {
+        if (tid < R)
+            b2_cnt[tid] = 0;
+        // a. rows
+        [ForceUnroll]
+        for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
+        {
+            const int task = tid + B2_WG * i;
+            const int slot = task >> 3, row = task & 7;
+            const int r = b0 + slot / B2_KMAX, m = slot % B2_KMAX;
+            if (m < md_n[r])
+            {
+                const int c = md_gi[r * B2_KMAX + m];
+                float v[8];
+                md_row(pic, sub, a, c, md_cx[r * MD_CMAX + c], md_cy[r * MD_CMAX + c], row, v);
+                b2_dct_fwd(v);
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    b2_u[slot * B2_GSTR + row * 8 + k] = v[k];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        // b. columns
+        [ForceUnroll]
+        for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
+        {
+            const int task = tid + B2_WG * i;
+            const int slot = task >> 3, col = task & 7;
+            if (slot % B2_KMAX < md_n[b0 + slot / B2_KMAX])
+            {
+                float v[8];
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    v[k] = b2_u[slot * B2_GSTR + k * 8 + col];
+                b2_dct_fwd(v);
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    b2_u[slot * B2_GSTR + k * 8 + col] = v[k];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        // c. 3rd dimension: task = (reference of the batch, coefficient position)
+        [ForceUnroll]
+        for (int i = 0; i < R * 64 / B2_WG; ++i)
+        {
+            const int task = tid + B2_WG * i;
+            const int rl = task >> 6, pos = task & 63;
+            const int n = md_n[b0 + rl];
+            int kept = 0;
+            if (n == 16)
+                kept = md_haar_thr<16, 4>(rl, pos, a.thr);
+            else if (n == 8)
+                kept = md_haar_thr<8, 3>(rl, pos, a.thr);
+            else if (n == 4)
+                kept = md_haar_thr<4, 2>(rl, pos, a.thr);
+            else if (n == 2)
+                kept = md_haar_thr<2, 1>(rl, pos, a.thr);
+            else if (n == 1)
+                kept = md_haar_thr<1, 0>(rl, pos, a.thr);
+            if (n > 0)
+                InterlockedAdd(b2_cnt[rl], kept);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        // d. inverse columns
+        [ForceUnroll]
+        for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
+        {
+            const int task = tid + B2_WG * i;
+            const int slot = task >> 3, col = task & 7;
+            if (slot % B2_KMAX < md_n[b0 + slot / B2_KMAX])
+            {
+                float v[8];
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    v[k] = b2_u[slot * B2_GSTR + k * 8 + col];
+                b2_dct_inv(v);
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    b2_u[slot * B2_GSTR + k * 8 + col] = v[k];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        // e. inverse rows and the member weights
+        [ForceUnroll]
+        for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
+        {
+            const int task = tid + B2_WG * i;
+            const int slot = task >> 3, row = task & 7;
+            const int rl = slot / B2_KMAX, m = slot % B2_KMAX, r = b0 + rl;
+            if (m < md_n[r])
+            {
+                float v[8];
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    v[k] = b2_u[slot * B2_GSTR + row * 8 + k];
+                b2_dct_inv(v);
+                const float w = md_cg[r * MD_CMAX + md_gi[r * B2_KMAX + m]] / float(b2_cnt[rl]);
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    b2_u[slot * B2_GSTR + row * 8 + k] = w * v[k];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        // f. aggregation: task = (reference of the batch, row, column); the members summed in order
+        [ForceUnroll]
+        for (int i = 0; i < R * 64 / B2_WG; ++i)
+        {
+            const int task = tid + B2_WG * i;
+            const int rl = task >> 6, row = (task >> 3) & 7, k = task & 7, r = b0 + rl;
+            const int n = md_n[r];
+            if (n > 0)
+            {
+                const int tkx = bx * 8 + (r & 7), tky = by * 2 + (r >> 3);
+                const int o = min(tky * s, a.height - 8) * a.stride + min(tkx * s, a.width - 8);
+                float sum = 0.0f;
+                for (int m = 0; m < n; ++m)
+                    sum += b2_u[(rl * B2_KMAX + m) * B2_GSTR + row * 8 + k];
+                b2_acc(res_hi, res_lo, o + row * a.stride + k, sum);
+                if ((row == 0) & (k == 0))
+                {
+                    float ws = 0.0f;
+                    for (int m = 0; m < n; ++m)
+                        ws += md_cg[r * MD_CMAX + md_gi[r * B2_KMAX + m]] / float(b2_cnt[rl]);
+                    b2_acc(res_hi, res_lo, o + plane, ws);
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+// grid ((nx + 7) / 8, (ny + 1) / 2)
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_md3d_basic(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> pic, uniform StructuredBuffer<float> sub,
+    uniform StructuredBuffer<int> tab, uniform Md3dArgs a)
+{
+    md3d_body(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, tab, a);
+}

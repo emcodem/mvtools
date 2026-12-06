@@ -1,0 +1,290 @@
+// CudaMDegrain3D (MDegrain3D.h): the AviSynth+ filter. The vectors, scene-change flags and guard weights are read on the
+// host exactly as MDegrainN does (MVClip per vector slot of the multi clip, IsUsable, DegrainWeight of the vector SAD);
+// the GPU library (mvcuda_md3d_*) does the block matching around the vectors, the 3-D filtering and the aggregation.
+//
+// Parameters (8-bit scale, as MDegrain):
+//   tr       1..12, the radius of the multi clip (vector slots 2 tr: even = backward delta k / 2 + 1, odd = forward)
+//   sigma    the noise sigma of luma (the true standard deviation of the noise at 8 bit); the hard threshold is 2.7 sigma
+//            on the orthonormal transform. CudaBM3D's sigma is a different convention: its threshold is 0.75 * 2.7
+//            times its sigma, so CudaBM3D sigma s corresponds to sigma about 0.75 s here.
+//   thSAD    admission of a candidate block: SAD over 8x8 at 8 bit below thSAD; default 90 * sigma (1.25 times the
+//            SAD of two noisy copies of the same block, 72 sigma)
+//   thSADw   guard of a vector slot: weight DegrainWeight(thSADw, vector SAD) as MDegrainN (thSADw per 8x8 at 8 bit,
+//            normalised to the block size like thSAD in MDegrainN); default 4 * thSAD
+//   thSCD1, thSCD2  scene change per vector frame, as MDegrainN; default thSCD1 = max(400, 2 * thSAD), thSCD2 = 130
+//   block_step      reference grid (1..8)
+//   refine   search radius around each vector in units of the super clip's pel (0..4)
+// Optional environment variable MVTOOLS_MD3D_DUMP=<folder>: writes the inputs of every frame (vector slots, reference
+// frame numbers, the uploaded block table) to <folder>\md3d_<n>.bin for test models.
+
+#include "MDegrain3D.h"
+
+#include "ClipFnc.h"
+#include "GpuBackend.h"
+#include "MVClip.h"
+#include "MVDegrain3.h"
+#include "MVFilter.h"
+#include "MVInterface.h"
+#include "SuperParams.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace
+{
+  bool make_format(const VideoInfo &vi, MvCudaFrameFormat &f)
+  {
+    std::memset(&f, 0, sizeof(f));
+    if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.width <= 0 || vi.height <= 0)
+      return false;
+    f.width = vi.width;
+    f.height = vi.height;
+    f.planes = vi.IsY() ? 1 : 3;
+    f.bytes_per_sample = vi.ComponentSize();
+    f.bits_per_sample = vi.BitsPerComponent();
+    if (f.bytes_per_sample != 1 && f.bytes_per_sample != 2)
+      return false;
+    f.x_ratio_uv = f.y_ratio_uv = 1;
+    if (f.planes == 3)
+    {
+      f.x_ratio_uv = 1 << vi.GetPlaneWidthSubsampling(PLANAR_U);
+      f.y_ratio_uv = 1 << vi.GetPlaneHeightSubsampling(PLANAR_U);
+      if (f.x_ratio_uv > 2 || f.y_ratio_uv > 2)
+        return false;
+    }
+    return (size_t)vi.width * f.bytes_per_sample >= sizeof(MvCudaTokenHeader);
+  }
+
+  class CudaMDegrain3D : public GenericVideoFilter, public MVFilter
+  {
+  public:
+    CudaMDegrain3D(PClip child, PClip super, PClip mvmulti, int tr, float sigma, int thsad, int thsadw, int nscd1,
+      int nscd2, int block_step, int refine, IScriptEnvironment *env)
+      : GenericVideoFilter(child), MVFilter(mvmulti, "CudaMDegrain3D", env, 1, 0, false), super_(super), tr_(tr)
+    {
+      has_v8_ = true;
+      try { env->CheckVersion(8); }
+      catch (const AvisynthError &) { has_v8_ = false; }
+      if (!make_format(vi, tf_) || vi.BitsPerComponent() > 16)
+        env->ThrowError("CudaMDegrain3D: the clip must be planar Y or YUV (no alpha), 8 to 16 bit integer, chroma "
+          "subsampling 1 or 2, at least %d bytes per luma row.", (int)sizeof(MvCudaTokenHeader));
+      for (int k = 0; k < 2 * tr_; ++k)
+      {
+        clips_.emplace_back(new MVClip(mvmulti, nscd1, nscd2, env, 2 * tr_, k));
+        char name[32];
+        std::snprintf(name, sizeof(name), "%s%d", (k & 1) ? "mvfw" : "mvbw", 1 + k / 2);
+        CheckSimilarity(*clips_.back(), name, env);
+      }
+      // the guard threshold normalised to the vectors' block size and bit depth, as MDegrainN normalises thSAD
+      const sad_t mv_thscd1 = clips_[0]->GetThSCD1();
+      thsadw_ = (int)((uint64_t)thsadw * mv_thscd1 / nscd1);
+      thsadw_sq_ = double(thsadw_) * double(thsadw_);
+
+      const VideoInfo &svi = super_->GetVideoInfo();
+      if (!vi.IsSameColorspace(svi))
+        env->ThrowError("CudaMDegrain3D: the source and the super clip have different formats.");
+      const SuperParams sp = GetSuperParams(svi);
+      if (!MV_SUPER_IS_LITE(sp))
+        env->ThrowError("CudaMDegrain3D: the super clip must come from CudaMSuper.");
+      if (sp.nPel != nPel)
+        env->ThrowError("CudaMDegrain3D: the super clip's pel (%d) differs from the vectors' (%d).", sp.nPel, nPel);
+      if (nPel != 1 && nPel != 2)
+        env->ThrowError("CudaMDegrain3D: only pel 1 or 2.");
+      if (sp.nHeight != vi.height)
+        env->ThrowError("CudaMDegrain3D: the super clip does not belong to a clip of this size.");
+      if (_edge_blocks)
+        env->ThrowError("CudaMDegrain3D: vectors of an MSuper with edgepad are not supported.");
+
+      p_.sigma = sigma;
+      p_.thsad = thsad;
+      p_.tr = tr_;
+      p_.block_step = block_step;
+      p_.refine = refine;
+      p_.pel = nPel;
+      p_.hpad = sp.nHPad;
+      p_.vpad = sp.nVPad;
+      p_.blk_x = nBlkSizeX;
+      p_.blk_y = nBlkSizeY;
+      p_.ov_x = nOverlapX;
+      p_.ov_y = nOverlapY;
+      p_.n_blk_x = nBlkX;
+      p_.n_blk_y = nBlkY;
+      GpuBackend &g = GpuBackend::instance();
+      unsigned long long bytes = 0;
+      ctx_ = g.md3d_create(&p_, &tf_, &bytes);
+      if (!ctx_)
+        env->ThrowError("CudaMDegrain3D: the GPU context could not be made (device memory, or parameters the GPU "
+          "library does not take).");
+      producer_ = g.producer_register(&CudaMDegrain3D::regen, this);
+      g.add_user();
+      if (const char *d = std::getenv("MVTOOLS_MD3D_DUMP"))
+        dump_ = d;
+    }
+
+    ~CudaMDegrain3D()
+    {
+      GpuBackend &g = GpuBackend::instance();
+      if (producer_)
+        g.producer_unregister(producer_);
+      if (ctx_)
+        g.md3d_free(ctx_);
+      if (producer_)
+        g.remove_user();
+    }
+
+    PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      MvCudaTokenHeader h;
+      PVideoFrame props;
+      const int rc = make(n, env, h, &props);
+      if (rc != 0)
+        env->ThrowError("CudaMDegrain3D: frame %d failed on the GPU (code %d).", n, rc);
+      PVideoFrame dst = has_v8_ ? env->NewVideoFrameP(vi, &props) : env->NewVideoFrame(vi);
+      GpuBackend::write_token(dst, h);
+      return dst;
+    }
+
+    int __stdcall SetCacheHints(int hints, int) override { return hints == CACHE_GET_MTMODE ? MT_SERIALIZED : 0; }
+
+  private:
+    static int regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
+    {
+      CudaMDegrain3D *self = static_cast<CudaMDegrain3D *>(user);
+      std::lock_guard<std::mutex> lk(self->m_);
+      try
+      {
+        return self->make(frame, static_cast<IScriptEnvironment *>(env), *out, nullptr);
+      }
+      catch (...)
+      {
+        return -2;
+      }
+    }
+
+    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h, PVideoFrame *props_src)
+    {
+      const int ns = 2 * tr_;
+      bool usable[2 * MVCUDA_MD3D_MAX_TR] = {};
+      for (int k = 0; k < ns; ++k)
+      {
+        MVClip &c = *clips_[k];
+        PVideoFrame mv = c.GetFrame(n, env);
+        c.Update(mv, env);
+        usable[k] = c.IsUsable();
+      }
+      PVideoFrame src = child->GetFrame(n, env);
+      if (props_src)
+        *props_src = src;
+      GpuBackend::Input in[2 * MVCUDA_MD3D_MAX_TR + 1];
+      if (!GpuBackend::frame_input(src, vi, (const void *)child.operator->(), n, in[0]))
+        return -4;
+      const VideoInfo &svi = super_->GetVideoInfo();
+      const void *sclip = (const void *)super_.operator->();
+      PVideoFrame ref[2 * MVCUDA_MD3D_MAX_TR];
+      int nref_arr[2 * MVCUDA_MD3D_MAX_TR];
+      for (int k = 0; k < ns; ++k)
+      {
+        int nref = 0;
+        clips_[k]->use_ref_frame(nref, usable[k], super_, n, env);
+        nref_arr[k] = usable[k] ? nref : -1;
+        in[1 + k] = in[0]; // unusable: the source (no candidates come from it)
+        if (usable[k])
+        {
+          ref[k] = super_->GetFrame(nref, env);
+          if (!GpuBackend::super_input(ref[k], svi, sclip, nref, in[1 + k])
+            || (in[1 + k].host && in[1 + k].fmt.planes != in[0].fmt.planes))
+            return -4;
+        }
+      }
+      // per analysis block and slot: vector, guard weight (0: no candidate), unused
+      const int nb = nBlkX * nBlkY;
+      table_.assign((size_t)nb * ns * 4, 0);
+      for (int k = 0; k < ns; ++k)
+      {
+        if (!usable[k])
+          continue;
+        for (int i = 0; i < nb; ++i)
+        {
+          const FakeBlockData &b = clips_[k]->GetBlock(0, i);
+          int *t = &table_[((size_t)i * ns + k) * 4];
+          t[0] = b.GetMV().x;
+          t[1] = b.GetMV().y;
+          t[2] = DegrainWeight(thsadw_, thsadw_sq_, b.GetSAD());
+        }
+      }
+      if (!dump_.empty())
+        write_dump(n, nref_arr);
+      GpuBackend &g = GpuBackend::instance();
+      return g.with_inputs(in, 1 + ns, env, [&](const unsigned long long *tk) {
+        return g.md3d_run(ctx_, tk[0], tk + 1, table_.data(), producer_, n, &h);
+      });
+    }
+
+    void write_dump(int n, const int *nref) const
+    {
+      const std::string path = dump_ + "\\md3d_" + std::to_string(n) + ".bin";
+      FILE *f = std::fopen(path.c_str(), "wb");
+      if (!f)
+        return;
+      const int hdr[16] = { n, tr_, nBlkX, nBlkY, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, nPel, p_.hpad, p_.vpad,
+        p_.block_step, p_.refine, p_.thsad, thsadw_, 0 };
+      std::fwrite(hdr, sizeof(int), 16, f);
+      std::fwrite(nref, sizeof(int), 2 * tr_, f);
+      std::fwrite(table_.data(), sizeof(int), table_.size(), f);
+      std::fclose(f);
+    }
+
+    PClip super_;
+    int tr_;
+    std::vector<std::unique_ptr<MVClip>> clips_;
+    int thsadw_ = 0;
+    double thsadw_sq_ = 0.0;
+    MvCudaMd3dParams p_ = {};
+    MvCudaFrameFormat tf_ = {};
+    void *ctx_ = nullptr;
+    unsigned long long producer_ = 0;
+    bool has_v8_ = true;
+    std::mutex m_;
+    std::vector<int> table_;
+    std::string dump_;
+  };
+}
+
+AVSValue __cdecl Create_CudaMDegrain3D(AVSValue args, void *, IScriptEnvironment *env)
+{
+  const GpuBackend &g = GpuBackend::instance();
+  if (!g.usable())
+    env->ThrowError("CudaMDegrain3D: the GPU cannot be used: %s.", g.unusable_reason());
+  if (!g.has_feature(MVCUDA_FEAT_MD3D) || !g.md3d_create || !g.md3d_free || !g.md3d_run)
+    env->ThrowError("CudaMDegrain3D: the GPU library loaded has no CudaMDegrain3D (use the DLLs of one build "
+      "together).");
+  const int tr = args[3].AsInt();
+  const float sigma = args[4].AsFloatf(3.0f);
+  if (tr < 1 || tr > MVCUDA_MD3D_MAX_TR)
+    env->ThrowError("CudaMDegrain3D: tr must be 1 to 12.");
+  if (!(sigma > 0.0f) || sigma > 255.0f)
+    env->ThrowError("CudaMDegrain3D: sigma must be above 0 (the noise sigma at 8 bit).");
+  const int thsad = args[5].AsInt((int)std::lround(90.0 * sigma));
+  const int thsadw = args[6].AsInt(4 * thsad);
+  // the noise alone gives block SADs near 72 sigma: a fixed thSCD1 would flag every frame as a scene change at high sigma
+  const int nscd1 = args[7].AsInt(std::max(MV_DEFAULT_SCD1, 2 * thsad));
+  const int nscd2 = args[8].AsInt(MV_DEFAULT_SCD2);
+  const int block_step = args[9].AsInt(4);
+  const int refine = args[10].AsInt(1);
+  if (thsad < 1 || thsadw < 1)
+    env->ThrowError("CudaMDegrain3D: thSAD and thSADw must be at least 1.");
+  if (block_step < 1 || block_step > 8)
+    env->ThrowError("CudaMDegrain3D: block_step must be 1 to 8.");
+  if (refine < 0 || refine > 4)
+    env->ThrowError("CudaMDegrain3D: refine must be 0 to 4.");
+  return new CudaMDegrain3D(args[0].AsClip(), args[1].AsClip(), args[2].AsClip(), tr, sigma, thsad, thsadw, nscd1,
+    nscd2, block_step, refine, env);
+}

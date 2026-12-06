@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 36
+#define MVCUDA_API_VERSION 37
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -59,6 +59,7 @@ MVCUDA_API int mvcuda_selftest();
 #define MVCUDA_FEAT_BM3D (1u << 19)      // CudaBM3D (mvcuda_bm3d_*)
 #define MVCUDA_FEAT_BM3D2 (1u << 20)     // CudaBM3D engine 2 (the portable kernel, MvCudaBm3dParams.engine)
 #define MVCUDA_FEAT_BM3D1 (1u << 21)     // CudaBM3D engine 1 (the CUDA-only kernel; not in mvtools_gpu)
+#define MVCUDA_FEAT_MD3D (1u << 22)      // CudaMDegrain3D (mvcuda_md3d_*)
 MVCUDA_API unsigned mvcuda_features(void);
 
 
@@ -777,6 +778,32 @@ MVCUDA_API int mvcuda_bm3d_centre(void *ctx, int compute, const int *slots, int 
 // copied from src (a token of the source frame; 0 when every plane is processed)
 MVCUDA_API int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsigned long long producer, int frame,
   MvCudaTokenHeader *out);
+
+// ---- CudaMDegrain3D: BM3D groups from motion vectors (mvcuda_bm3d.cu) -------------------------------------------------
+// Optional exports (feature MVCUDA_FEAT_MD3D). Luma only: chroma planes are copied from the source frame. Per reference
+// block of the centre frame the group holds the block itself and the vector-compensated, refined blocks of the 2 tr
+// neighbour frames (admitted by SAD, ranked by SSD), filtered with a 3-D hard threshold; every member's estimate goes
+// back into the centre frame at the reference block's position, weighted by its guard weight. The run queues its work
+// on the pipeline stream (as mvcuda_degrain); 0, -1 no device, -2 CUDA error, -4 bad arguments, MVCUDA_TOKEN_GONE.
+#define MVCUDA_MD3D_MAX_TR 12
+typedef struct
+{
+  float sigma;        // luma noise sigma (8-bit scale); the hard threshold is 2.7 sigma on the orthonormal transform
+  int thsad;          // admission: SAD over an 8x8 block at 8 bit below this
+  int tr;             // 1..MVCUDA_MD3D_MAX_TR: vector slots 2 tr
+  int block_step;     // reference grid
+  int refine;         // search radius around each vector in units of pel
+  int pel;            // 1 or 2 (the super clip's)
+  int hpad, vpad;     // the super clip's luma padding
+  int blk_x, blk_y, ov_x, ov_y, n_blk_x, n_blk_y; // the analysis block grid
+} MvCudaMd3dParams;
+MVCUDA_API void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);
+MVCUDA_API void mvcuda_md3d_free(void *ctx);
+// one output frame: src = the centre frame's token, refs[k] = the super frame tokens of vector slot k (any frame of
+// the format when the slot is unusable), table [n_blk_y * n_blk_x][2 tr][4] ints: vector x, y (pel units), guard
+// weight 0..256 (0: no candidate from this slot), unused
+MVCUDA_API int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned long long *refs, const int *table,
+  unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
 #ifdef __cplusplus
 }

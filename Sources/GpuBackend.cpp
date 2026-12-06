@@ -370,6 +370,9 @@ GpuBackend::GpuBackend()
   , bm3d_convert(nullptr)
   , bm3d_centre(nullptr)
   , bm3d_emit(nullptr)
+  , md3d_create(nullptr)
+  , md3d_free(nullptr)
+  , md3d_run(nullptr)
   , _usable(false)
   , _why("the GPU library was not loaded")
   , _users(0)
@@ -431,6 +434,9 @@ GpuBackend::GpuBackend()
   bm3d_convert = reinterpret_cast<decltype(bm3d_convert)>(dynlib::symbol(lib, "mvcuda_bm3d_convert"));
   bm3d_centre = reinterpret_cast<decltype(bm3d_centre)>(dynlib::symbol(lib, "mvcuda_bm3d_centre"));
   bm3d_emit = reinterpret_cast<decltype(bm3d_emit)>(dynlib::symbol(lib, "mvcuda_bm3d_emit"));
+  md3d_create = reinterpret_cast<decltype(md3d_create)>(dynlib::symbol(lib, "mvcuda_md3d_create"));
+  md3d_free = reinterpret_cast<decltype(md3d_free)>(dynlib::symbol(lib, "mvcuda_md3d_free"));
+  md3d_run = reinterpret_cast<decltype(md3d_run)>(dynlib::symbol(lib, "mvcuda_md3d_run"));
   const bool exports_ok = version != nullptr && count != nullptr && cache_clear != nullptr && recalc_token != nullptr && flow_token != nullptr
     && frame_upload_keyed != nullptr && frame_upload != nullptr && flow_token_host != nullptr && analyse_token != nullptr && frame_download != nullptr
     && token_regenerate != nullptr && token_pin != nullptr && token_unpin != nullptr && producer_register != nullptr && producer_unregister != nullptr

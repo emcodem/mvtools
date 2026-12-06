@@ -450,3 +450,212 @@ extern "C" int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsi
   mvc::frame_put(dst, producer, frame, *out); // the work has finished (leased_call waited for the stream)
   return 0;
 }
+
+// ---- CudaMDegrain3D (mvcuda_md3d_*) ------------------------------------------------------------------------------------
+// One call per output frame, queued on the pipeline stream (as mvcuda_degrain): the centre picture, the full-pel picture
+// and (pel 2) the sub-pel planes of every vector slot become float planes of the context (sample / (255 * 2^(bits - 8))),
+// k_md3d_basic adds the estimates of the centre frame's groups, k_bm3d2_acc folds them into one accumulator, which
+// becomes the luma plane of the output; chroma is copied from the source frame. The context's buffers are used by one
+// pipeline op after the other (stream order), so one set serves every frame.
+namespace
+{
+  class Md3dCtx
+  {
+  public:
+    Md3dCtx(const MvCudaMd3dParams &p, const MvCudaFrameFormat &f) : p_(p), f_(f) {}
+    ~Md3dCtx()
+    {
+      if (buf_)
+      {
+        mvc::pipe_flush(); // nothing queued may still use the buffers
+        mvc::dev_free(buf_, bytes_);
+      }
+    }
+    Md3dCtx(const Md3dCtx &) = delete;
+    Md3dCtx &operator=(const Md3dCtx &) = delete;
+
+    bool init()
+    {
+      const int w = f_.width, h = f_.height, ns = 2 * p_.tr;
+      stride_ = (w + 63) / 64 * 64;
+      ew_ = w + 2 * p_.hpad;
+      eh_ = h + 2 * p_.vpad;
+      estride_ = (ew_ + 63) / 64 * 64;
+      pic_floats_ = static_cast<size_t>(h) * stride_;
+      sub_floats_ = p_.pel == 2 ? static_cast<size_t>(eh_) * estride_ : 0;
+      const size_t pic = (1 + ns) * pic_floats_, sub = static_cast<size_t>(ns) * 3 * sub_floats_;
+      const size_t res = 2 * pic_floats_;
+      if (pic_floats_ > (1u << 30) / 32 || sub_floats_ > (1u << 30) / 32)
+        return false; // the kernel's int offsets
+      bytes_ = (pic + sub + 3 * res) * sizeof(float);
+      buf_ = mvc::dev_alloc(bytes_);
+      if (!buf_)
+        return false;
+      pic_ = static_cast<float *>(buf_);
+      sub_ = pic_ + pic;
+      hi_ = sub_ + sub;
+      lo_ = hi_ + res;
+      acc_ = lo_ + res;
+      tab_bytes_ = static_cast<size_t>(p_.n_blk_x) * p_.n_blk_y * ns * 4 * sizeof(int);
+      return true;
+    }
+    size_t bytes() const { return bytes_; }
+    size_t tab_bytes() const { return tab_bytes_; }
+    const MvCudaMd3dParams &params() const { return p_; }
+    const MvCudaFrameFormat &format() const { return f_; }
+    int ew() const { return ew_; }
+    int eh() const { return eh_; }
+
+    // the work of one frame on the pipeline stream st; sp[k]: the sub-pel planes of slot k (pel 2)
+    void issue(cudaStream_t st, const mvc::DevFrame &src, const mvc::DevFrame *const *refs,
+      const mvc::DevSubpel *const *sp, const int *tab, const mvc::DevFrame &dst) const
+    {
+      const int w = f_.width, h = f_.height, ns = 2 * p_.tr, bps = f_.bytes_per_sample;
+      const float scale = 255.0f * static_cast<float>(1 << (f_.bits_per_sample - 8));
+      const float mul = 1.0f / scale;
+      mvc_slang_bm3d::to_float(st, bps, src.plane[0], static_cast<int>(src.pitch[0] / bps), pic_, stride_, w, h, 0, mul,
+        0.0f);
+      for (int k = 0; k < ns; ++k)
+      {
+        mvc_slang_bm3d::to_float(st, bps, refs[k]->plane[0], static_cast<int>(refs[k]->pitch[0] / bps),
+          pic_ + (1 + k) * pic_floats_, stride_, w, h, 0, mul, 0.0f);
+        if (p_.pel == 2)
+          for (int j = 0; j < 3; ++j)
+            mvc_slang_bm3d::to_float(st, bps, sp[k]->sub[0][j], ew_, sub_ + (static_cast<size_t>(k) * 3 + j) * sub_floats_,
+              estride_, ew_, eh_, 0, mul, 0.0f);
+      }
+      cudaMemsetAsync(hi_, 0, 3 * 2 * pic_floats_ * sizeof(float), st); // hi, lo, acc
+      mvc_slang_bm3d::Md3dLaunch l = {};
+      l.width = w;
+      l.height = h;
+      l.stride = stride_;
+      l.thr = 2.7f * p_.sigma / 255.0f;
+      l.thsad = static_cast<float>(p_.thsad) / 255.0f;
+      l.block_step = p_.block_step;
+      l.refine = p_.refine;
+      l.pel = p_.pel;
+      l.nslots = ns;
+      l.nbx = p_.n_blk_x;
+      l.nby = p_.n_blk_y;
+      l.bsx = p_.blk_x - p_.ov_x;
+      l.bsy = p_.blk_y - p_.ov_y;
+      l.bw = p_.blk_x;
+      l.bh = p_.blk_y;
+      l.ew = ew_;
+      l.eh = eh_;
+      l.estride = estride_;
+      l.hpad = p_.hpad;
+      l.vpad = p_.vpad;
+      l.pic_floats = static_cast<int>(pic_floats_);
+      l.sub_floats = static_cast<int>(sub_floats_);
+      mvc_slang_bm3d::md3d(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, tab, l);
+      mvc_slang_bm3d::bm3d2_acc(st, acc_, hi_, lo_, 0, w, h, stride_);
+      mvc_slang_bm3d::from_float(st, bps, acc_, stride_, h, dst.plane[0], static_cast<int>(dst.pitch[0] / bps), w, h, 0,
+        0.0f, scale, 0.5f, static_cast<float>((1 << f_.bits_per_sample) - 1));
+      for (int q = 1; q < f_.planes; ++q)
+        cudaMemcpy2DAsync(dst.plane[q], dst.pitch[q], src.plane[q], src.pitch[q],
+          static_cast<size_t>(src.w[q]) * bps, src.h[q], cudaMemcpyDeviceToDevice, st);
+    }
+
+  private:
+    MvCudaMd3dParams p_;
+    MvCudaFrameFormat f_;
+    int stride_ = 0, ew_ = 0, eh_ = 0, estride_ = 0;
+    size_t pic_floats_ = 0, sub_floats_ = 0, tab_bytes_ = 0;
+    void *buf_ = nullptr;
+    size_t bytes_ = 0;
+    float *pic_ = nullptr, *sub_ = nullptr, *hi_ = nullptr, *lo_ = nullptr, *acc_ = nullptr;
+  };
+}
+
+extern "C" void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes)
+{
+  if (!p || !f || p->tr < 1 || p->tr > MVCUDA_MD3D_MAX_TR || (p->pel != 1 && p->pel != 2) || p->block_step < 1 || p->block_step > 8
+    || p->refine < 0 || p->refine > 4 || p->blk_x < 4 || p->blk_y < 4 || p->ov_x < 0 || p->ov_x >= p->blk_x
+    || p->ov_y < 0 || p->ov_y >= p->blk_y || p->n_blk_x < 1 || p->n_blk_y < 1 || p->hpad < 0 || p->vpad < 0
+    || !(p->sigma > 0.0f) || (f->planes != 1 && f->planes != 3) || (f->bytes_per_sample != 1 && f->bytes_per_sample != 2)
+    || f->bits_per_sample < 8 || f->bits_per_sample > 16 || f->width < 8 || f->height < 8)
+    return nullptr;
+  if (!mvc::use_device())
+    return nullptr;
+  std::unique_ptr<Md3dCtx> c(new (std::nothrow) Md3dCtx(*p, *f));
+  if (!c || !c->init())
+    return nullptr;
+  if (bytes)
+    *bytes = c->bytes();
+  return c.release();
+}
+
+extern "C" void mvcuda_md3d_free(void *ctx)
+{
+  if (!ctx)
+    return;
+  mvc::use_device();
+  delete static_cast<Md3dCtx *>(ctx);
+}
+
+extern "C" int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned long long *refs, const int *table,
+  unsigned long long producer, int frame, MvCudaTokenHeader *out)
+{
+  if (!ctx || !refs || !table || !out)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  const Md3dCtx &c = *static_cast<const Md3dCtx *>(ctx);
+  const MvCudaMd3dParams &p = c.params();
+  const int ns = 2 * p.tr;
+  std::shared_ptr<mvc::DevFrame> fs = mvc::frame_get(src);
+  if (!fs)
+    return MVCUDA_TOKEN_GONE;
+  if (!same_format(fs->f, c.format()))
+    return -4;
+  std::shared_ptr<mvc::DevFrame> fr[2 * MVCUDA_MD3D_MAX_TR];
+  std::shared_ptr<mvc::DevSubpel> sp[2 * MVCUDA_MD3D_MAX_TR];
+  for (int k = 0; k < ns; ++k)
+  {
+    if (!(fr[k] = mvc::frame_get(refs[k])))
+      return MVCUDA_TOKEN_GONE;
+    if (!same_format(fr[k]->f, c.format()))
+      return -4;
+  }
+  if (p.pel == 2)
+    for (int k = 0; k < ns; ++k)
+      if (!(sp[k] = mvc::frame_subpel(fr[k], p.hpad, p.vpad)) || sp[k]->ew[0] != c.ew() || sp[k]->eh[0] != c.eh())
+        return -2;
+  int *d_tab = static_cast<int *>(mvc::pipe_upload(table, c.tab_bytes()));
+  if (!d_tab)
+    return -2;
+  std::shared_ptr<mvc::DevFrame> dst = mvc::frame_alloc(c.format());
+  if (!dst)
+  {
+    mvc::up_free(d_tab, c.tab_bytes());
+    return -2;
+  }
+  struct Hold
+  {
+    std::shared_ptr<mvc::DevFrame> fs, dst, fr[2 * MVCUDA_MD3D_MAX_TR];
+    std::shared_ptr<mvc::DevSubpel> sp[2 * MVCUDA_MD3D_MAX_TR];
+  };
+  auto hold = std::make_shared<Hold>();
+  hold->fs = fs;
+  hold->dst = dst;
+  for (int k = 0; k < ns; ++k)
+  {
+    hold->fr[k] = fr[k];
+    hold->sp[k] = sp[k];
+  }
+  const Md3dCtx *cp = &c;
+  mvc::pipe_submit([cp, hold, d_tab, ns](cudaStream_t s) {
+    const mvc::DevFrame *r[2 * MVCUDA_MD3D_MAX_TR] = {};
+    const mvc::DevSubpel *q[2 * MVCUDA_MD3D_MAX_TR] = {};
+    for (int k = 0; k < ns; ++k)
+    {
+      r[k] = hold->fr[k].get();
+      q[k] = hold->sp[k].get();
+    }
+    cp->issue(s, *hold->fs, r, q, d_tab, *hold->dst);
+  });
+  mvc::up_free(d_tab, c.tab_bytes()); // reused once the pipeline stream has passed this point
+  mvc::frame_put(dst, producer, frame, *out);
+  return 0;
+}
