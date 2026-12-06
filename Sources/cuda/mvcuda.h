@@ -56,6 +56,7 @@ MVCUDA_API int mvcuda_selftest();
 #define MVCUDA_FEAT_NVOF (1u << 16)       // CudaNVOFAnalyse (NVIDIA optical-flow hardware)
 #define MVCUDA_FEAT_NVENC (1u << 17)      // CudaNVENCAnalyse (NVIDIA encoder hardware)
 #define MVCUDA_FEAT_GNSEARCH (1u << 18)  // CudaMAnalyseP (mvcuda_gnsearch_token)
+#define MVCUDA_FEAT_BM3D (1u << 19)      // CudaBM3D (mvcuda_bm3d_*)
 MVCUDA_API unsigned mvcuda_features(void);
 
 
@@ -739,6 +740,38 @@ MVCUDA_API int mvcuda_splat_ctx_external(void *ctx);
 MVCUDA_API int mvcuda_splat_ctx_has_fields(void *ctx, int c); // 1 when the fields of picture c are on the device
 MVCUDA_API int mvcuda_splat_ctx_candidates(void *ctx, int c, const float *fwd, int fwd_pitch_bytes, const float *bwd,
   int bwd_pitch_bytes, int n, int bwd_toward, int refine, const float *bias);
+
+// ---- CudaBM3D: BM3D / V-BM3D on device frames (mvcuda_bm3d.cu) --------------------------------------------------------
+// Optional exports (feature MVCUDA_FEAT_BM3D): a library without them has no CudaBM3D.
+// A context holds the frames of a temporal window as float planes (source and reference clip, slot = frame % window),
+// the estimates of one centre frame and window accumulators (one per output frame being summed). The float conversion
+// equals AviSynth+ ConvertBits(32) (range: full_range), the output ConvertBits(bits) after the temporal aggregation of
+// VapourSynth-BM3DCUDA (VAggregate). Every call except create / free runs on a leased stream and returns once its work
+// has finished; 0, -1 no device, -2 CUDA error, -4 bad arguments, MVCUDA_TOKEN_GONE when an input token was evicted.
+typedef struct
+{
+  float sigma[3];     // as given (8-bit scale); 0: the plane is not processed (copied)
+  int block_step[3], bm_range[3], ps_num[3], ps_range[3];
+  int radius;         // 0..16
+  int chroma;         // CBM3D (4:4:4): block matching on luma, all planes in one group
+  int final_;         // the reference clip is given (Wiener step)
+  int extractor_exp;  // 0: off, else pre-rounding to 2^extractor_exp (deterministic sums)
+  int full_range;     // the clip's range for the float conversion
+} MvCudaBm3dParams;
+// a new context for frames of format f (device memory allocated here); nullptr on failure. bytes (or null): its size
+MVCUDA_API void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);
+MVCUDA_API void mvcuda_bm3d_free(void *ctx);
+// converts n (1..8) device frames: tokens[i] into float slot slot[i] of the source (ref[i] 0) or reference clip (1)
+MVCUDA_API int mvcuda_bm3d_convert(void *ctx, int n, const unsigned long long *tokens, const int *ref, const int *slot);
+// compute: the BM3D estimates of one centre frame, slots[z] = the slot of frame centre - radius + z (window entries);
+// then for i < n_add: accumulator add_acc[i] (cleared first when add_clear[i]) += the estimates of the frame
+// centre - radius + add_z[i]
+MVCUDA_API int mvcuda_bm3d_centre(void *ctx, int compute, const int *slots, int n_add, const int *add_acc,
+  const int *add_z, const int *add_clear);
+// the output frame of accumulator acc as a new device frame of producer / frame; planes that are not processed are
+// copied from src (a token of the source frame; 0 when every plane is processed)
+MVCUDA_API int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsigned long long producer, int frame,
+  MvCudaTokenHeader *out);
 
 #ifdef __cplusplus
 }

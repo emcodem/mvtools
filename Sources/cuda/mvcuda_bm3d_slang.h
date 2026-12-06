@@ -1,0 +1,27 @@
+// Launchers of the CudaBM3D kernels written in Slang (Sources/slang/bm3d.slang: the BM3D kernel, compiled with
+// --use_fast_math; Sources/slang/bm3d_io.slang: conversions and aggregation, compiled with -fmad=false). Each call only
+// queues work on st and returns 0, or -2 when the launch fails.
+#pragma once
+
+#include <cuda_runtime.h>
+
+namespace mvc_slang_bm3d
+{
+  // The BM3D kernel of one plane (or of the 3 planes of a 4:4:4 clip with chroma), one launch.
+  // res: [(chroma ? 3 : 1)][2 * radius + 1][2][height][stride] floats, zeroed by the caller; the kernel adds the weighted
+  //      estimates (index 0) and the weights (index 1) of every block of the centre frame's groups.
+  // src: [(final_ ? 2 : 1)][(chroma ? 3 : 1)][2 * radius + 1][height][stride] floats: the frames centre - radius ..
+  //      centre + radius (the reference clip's frames after them when final_). sigma already scaled.
+  int bm3d(cudaStream_t st, float *res, const float *src, int width, int height, int stride, float sigma, int block_step,
+    int bm_range, int radius, int ps_num, int ps_range, bool chroma, float sigma_u, float sigma_v, bool final_,
+    float extractor);
+
+  // plane of 8..16-bit samples (bytes 1 / 2, pitch in samples) -> float rows of `stride`
+  int to_float(cudaStream_t st, int bytes, const void *src, int src_pitch, float *dst, int stride, int w, int h, int off_i,
+    float mul, float doff);
+  // dst[i] += src[i], i < n
+  int add(cudaStream_t st, float *dst, const float *src, int n);
+  // acc (estimates, then weights h_plane rows below) -> plane of 8..16-bit samples (pitch in samples)
+  int from_float(cudaStream_t st, int bytes, const float *acc, int stride, int h_plane, void *dst, int dst_pitch, int w,
+    int h, bool sub, float soff, float mul, float doff_round, float maxv);
+}

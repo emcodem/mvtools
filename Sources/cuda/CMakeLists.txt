@@ -12,7 +12,7 @@ set(MVCUDA_SOURCES
   mvcuda_analyse_16.cu mvcuda_analyse_8.cu
   mvcuda_super_8.cu mvcuda_super_16.cu mvcuda_recalc_8.cu mvcuda_recalc_16.cu
   mvcuda_flow_8.cu mvcuda_flow_16.cu mvcuda_nvof_vec_8.cu mvcuda_nvof_vec_16.cu mvcuda_nvenc_vec_8.cu mvcuda_nvenc_vec_16.cu
-  mvcuda_splat.cu mvcuda_splat_exact.cu mvcuda_splat_fast.cu mvg_cuda.cu)
+  mvcuda_splat.cu mvcuda_splat_exact.cu mvcuda_splat_fast.cu mvcuda_bm3d.cu mvg_cuda.cu)
 
 # launchers of Slang kernels: mvcuda_<module>_slang.cu
 file(GLOB MVCUDA_SLANG_LAUNCHERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mvcuda_*_slang.cu")
@@ -114,6 +114,10 @@ set_source_files_properties(mvcuda_splat_exact.cu PROPERTIES COMPILE_OPTIONS "-f
 set_source_files_properties(mvcuda_splatx_slang.cu mvcuda_splatpc_slang.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
 # NNEDI3 kernels written in Slang: float steps in source order (explicit fma_rn where the CPU uses an FMA)
 set_source_files_properties(mvcuda_nnedi3_slang.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
+# CudaBM3D: the BM3D kernel as the upstream release builds compile it (VapourSynth-BM3DCUDA, --use_fast_math), its
+# conversions / aggregation with every float step rounded on its own (equal to AviSynth+ ConvertBits)
+set_source_files_properties(mvcuda_bm3d_slang.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+set_source_files_properties(mvcuda_bm3d_io_slang.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
 
 # Release: the device code runs on compute capability 6.0 and newer (cp.async / acquire-release paths for 8.0+ / 7.0+,
 # fallbacks below, mvcuda_internal.h MVC_ARCH_BELOW). Built with CUDA 12 only (12.8+ for 12.0, 12.9 recommended; the

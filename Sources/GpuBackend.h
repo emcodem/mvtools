@@ -75,6 +75,12 @@ public:
     unsigned long long, int, MvCudaTokenHeader *);
   int (*degrain)(const MvCudaBlockGeom *, int, unsigned long long, const unsigned long long *, const unsigned long long *,
     const int *, int, unsigned long long, int, MvCudaTokenHeader *);
+  // optional exports (CudaBM3D, mvcuda_bm3d_*); null when the library has none
+  void *(*bm3d_create)(const MvCudaBm3dParams *, const MvCudaFrameFormat *, unsigned long long *);
+  void (*bm3d_free)(void *);
+  int (*bm3d_convert)(void *, int, const unsigned long long *, const int *, const int *);
+  int (*bm3d_centre)(void *, int, const int *, int, const int *, const int *, const int *);
+  int (*bm3d_emit)(void *, int, unsigned long long, unsigned long long, int, MvCudaTokenHeader *);
 
   // A picture that is a token frame (cudafilters output: a MvCudaTokenHeader in its first bytes instead of pixels).
   // p: first byte of the picture's luma plane, row_bytes: its row size.
