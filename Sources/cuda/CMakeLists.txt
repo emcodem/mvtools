@@ -85,14 +85,14 @@ if(MVTOOLS_SLANG)
         COMMAND "${CMAKE_COMMAND}" "-DIN=${_full}" "-DNAME=${_name}" "-DPARTS=${_parts}"
           "-DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}" "-DLAUNCHER_INCLUDES=${_incs}"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
-        DEPENDS "${_src}" ${_slang_modules} "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
+        DEPENDS "${_src}" ${_slang_all} "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
         COMMENT "slangc: ${_name}.slang -> CUDA, ${_parts} units")
       list(APPEND _slang_outs ${_split_outs} ${_split_units})
       list(APPEND _slang_split_units ${_split_units})
     else()
       add_custom_command(OUTPUT "${_out}"
         COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda -DMVG_SLANG_CUDA=1 ${_slang_flags} -o "${_out}"
-        DEPENDS "${_src}" ${_slang_modules}
+        DEPENDS "${_src}" ${_slang_all}
         COMMENT "slangc: ${_name}.slang -> CUDA")
       list(APPEND _slang_outs "${_out}")
     endif()
