@@ -1,0 +1,49 @@
+// Host launcher of the portable BM3D kernel (Sources/slang/bm3d2.slang, see mvcuda_bm3d_slang.h), written against the
+// mvg launch layer so that other backends can run it too.
+#include "mvcuda_bm3d_slang.h"
+
+#include "mvg.h"
+#include "mvc_slang_prelude_bm3d2.h"
+#include "bm3d2_slang.cu"
+
+namespace mvc_slang_bm3d
+{
+  namespace
+  {
+    // the Slang struct Bm3d2Args, field by field
+    struct Bm3d2Args
+    {
+      int width, height, stride;
+      float thr;
+      int block_step, bm_range, radius, ps_num, ps_range;
+      int remap;
+      int nx, ny;
+      int tw, th;
+    };
+  }
+
+  int bm3d2_tile_floats(int block_step, int bm_range)
+  {
+    return (7 * block_step + 8 + 2 * bm_range) * (block_step + 8 + 2 * bm_range);
+  }
+
+  int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
+    float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap)
+  {
+    const int s = block_step;
+    const int nx = (width - 8 + 2 * s - 1) / s, ny = (height - 8 + 2 * s - 1) / s;
+    const Bm3d2Args ba = { width, height, stride, thr, s, bm_range, radius, ps_num, ps_range, remap ? 1 : 0, nx, ny,
+      7 * s + 8 + 2 * bm_range, s + 8 + 2 * bm_range };
+    mvg::Kernel k;
+    if (group == 8)
+      k = radius ? MVG_KERNEL(k_bm3d2_basic_k8_t) : MVG_KERNEL(k_bm3d2_basic_k8);
+    else if (group == 16)
+      k = radius ? MVG_KERNEL(k_bm3d2_basic_k16_t) : MVG_KERNEL(k_bm3d2_basic_k16);
+    else
+      return -4;
+    const dim3 grid((nx + 7) / 8, (ny + 1) / 2);
+    mvg::Args a;
+    a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("src", src).val("a", ba);
+    return mvg::dispatch(k, grid, dim3(128), st, a) == cudaSuccess ? 0 : -2;
+  }
+}

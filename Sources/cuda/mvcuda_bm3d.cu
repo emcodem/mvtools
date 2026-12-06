@@ -2,7 +2,9 @@
 // kernel per centre frame (Sources/slang/bm3d.slang, the kernel of VapourSynth-BM3DCUDA), and the temporal aggregation
 // of the estimates into output frames (bm3d_io.slang). The float conversion and back equal AviSynth+ ConvertBits(32)
 // and ConvertBits(bits) (same range, no dither), so the result equals ConvertBits(32), the float filter and its
-// VAggregate, ConvertBits(bits).
+// VAggregate, ConvertBits(bits). Engine 2 (hidden, basic step only) runs the portable kernel instead
+// (Sources/slang/bm3d2.slang: Haar 3rd dimension, group 8 or 16, deterministic split pre-rounding, optional remap of
+// all members into the centre frame); the rest is shared.
 //
 // Each call runs its work on a leased stream ordered after the work that made its input frames and waits for it
 // (mvc::leased_call), as the zero-copy frame calls do.
@@ -104,6 +106,8 @@ namespace
     float *ring_ = nullptr;    // [2 (src, ref)][window][frame_floats]
     float *win_ = nullptr;     // gather buffer: [(final ? 2 : 1)][planes in the kernel][window][h][stride]
     float *res_ = nullptr;
+    float *res_lo_ = nullptr;  // engine 2: the fine parts of the estimates, laid out as res_ (added into it per centre)
+    float thr_[3] = {};        // engine 2: hard threshold on the orthonormal coefficients (float units)
     float *acc_ = nullptr;     // [window][acc_floats]
   };
 
@@ -156,6 +160,8 @@ namespace
     {
       // upstream: assumes grayscale input, hard threshold 2.7
       sigma_k_[q] = p_.sigma[q] * ((3.0f / 4.0f) / 255.0f * 64.0f * (p_.final_ ? 1.0f : 2.7f));
+      // the same strength on the orthonormal transform: lambda 0.75 * 2.7 = 2.025 times sigma (8-bit scale)
+      thr_[q] = p_.sigma[q] * ((3.0f / 4.0f) * 2.7f / 255.0f);
       const bool chroma_plane = q > 0;
       const bool full = p_.full_range != 0;
       conv_constants(chroma_plane, full, full, f_.bits_per_sample, 32, to_f_[q]);
@@ -168,14 +174,16 @@ namespace
     win_floats = std::max<size_t>(win_floats, 64);
     res_floats = std::max<size_t>(res_floats, 64);
     const size_t acc_total = std::max<size_t>(static_cast<size_t>(win) * acc_floats_, 64);
-    bytes_ = (ring_floats + win_floats + res_floats + acc_total) * sizeof(float);
+    const size_t lo_floats = p_.engine == 2 ? res_floats : 0;
+    bytes_ = (ring_floats + win_floats + res_floats + lo_floats + acc_total) * sizeof(float);
     buf_ = mvc::dev_alloc(bytes_);
     if (!buf_)
       return false;
     ring_ = static_cast<float *>(buf_);
     win_ = ring_ + ring_floats;
     res_ = win_ + win_floats;
-    acc_ = res_ + res_floats;
+    res_lo_ = p_.engine == 2 ? res_ + res_floats : nullptr;
+    acc_ = res_ + res_floats + lo_floats;
     return true;
   }
 
@@ -228,6 +236,19 @@ namespace
       float *res = res_ + res_off_[q];
       if (cudaMemsetAsync(res, 0, static_cast<size_t>(win) * 2 * n * sizeof(float), st) != cudaSuccess)
         return -2;
+      if (p_.engine == 2)
+      {
+        float *lo = res_lo_ + res_off_[q];
+        const int n2 = static_cast<int>(static_cast<size_t>(win) * 2 * n);
+        if (cudaMemsetAsync(lo, 0, static_cast<size_t>(n2) * sizeof(float), st) != cudaSuccess)
+          return -2;
+        if (const int rc = mvc_slang_bm3d::bm3d2(st, res, lo, win_, plane_w(q), plane_h(q), stride_, thr_[q],
+              p_.block_step[q], p_.bm_range[q], p_.radius, p_.ps_num[q], p_.ps_range[q], p_.group, p_.remap != 0))
+          return rc;
+        if (const int rc = mvc_slang_bm3d::add(st, res, lo, n2))
+          return rc;
+        continue;
+      }
       if (const int rc = mvc_slang_bm3d::bm3d(st, res, win_, plane_w(q), plane_h(q), stride_, sigma_k_[q],
             p_.block_step[q], p_.bm_range[q], p_.radius, p_.ps_num[q], p_.ps_range[q], false, 0.0f, 0.0f,
             p_.final_ != 0, extractor_))
@@ -294,6 +315,16 @@ extern "C" void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrame
   if (!p || !f || p->radius < 0 || p->radius > 16 || (f->planes != 1 && f->planes != 3)
     || (f->bytes_per_sample != 1 && f->bytes_per_sample != 2) || f->bits_per_sample < 8 || f->bits_per_sample > 16)
     return nullptr;
+  if (p->engine == 2)
+  {
+    // engine 2: basic step, planes on their own, group 8 / 16, a search tile that fits, positions in 13 bits
+    if (p->chroma || p->final_ || (p->group != 8 && p->group != 16) || f->width > 8192 || f->height > 8192)
+      return nullptr;
+    for (int q = 0; q < 3; ++q)
+      if (p->sigma[q] > 0.0f
+        && mvc_slang_bm3d::bm3d2_tile_floats(p->block_step[q], p->bm_range[q]) > mvc_slang_bm3d::bm3d2_tile_cap)
+        return nullptr;
+  }
   if (!mvc::use_device())
     return nullptr;
   std::unique_ptr<Bm3dCtx> c(new (std::nothrow) Bm3dCtx(*p, *f));

@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 35
+#define MVCUDA_API_VERSION 36
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -57,6 +57,7 @@ MVCUDA_API int mvcuda_selftest();
 #define MVCUDA_FEAT_NVENC (1u << 17)      // CudaNVENCAnalyse (NVIDIA encoder hardware)
 #define MVCUDA_FEAT_GNSEARCH (1u << 18)  // CudaMAnalyseP (mvcuda_gnsearch_token)
 #define MVCUDA_FEAT_BM3D (1u << 19)      // CudaBM3D (mvcuda_bm3d_*)
+#define MVCUDA_FEAT_BM3D2 (1u << 20)     // CudaBM3D engine 2 (the portable kernel, MvCudaBm3dParams.engine)
 MVCUDA_API unsigned mvcuda_features(void);
 
 
@@ -757,6 +758,9 @@ typedef struct
   int final_;         // the reference clip is given (Wiener step)
   int extractor_exp;  // 0: off, else pre-rounding to 2^extractor_exp (deterministic sums)
   int full_range;     // the clip's range for the float conversion
+  int engine;         // 0 / 1: the upstream kernel; 2: the portable kernel (basic step, no chroma group)
+  int group;          // engine 2: members per group, 8 or 16
+  int remap;          // engine 2: every member into the centre frame at the reference position
 } MvCudaBm3dParams;
 // a new context for frames of format f (device memory allocated here); nullptr on failure. bytes (or null): its size
 MVCUDA_API void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);

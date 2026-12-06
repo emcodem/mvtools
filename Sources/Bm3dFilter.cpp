@@ -13,6 +13,10 @@
 // .. w * mc_window + mc_window - 1, all aligned to the centre slot radius), one output frame per window. Only the
 // centre slot is a reference frame; remap 0 keeps only the estimates of the blocks that lie in the centre slot,
 // remap 1 adds the estimates of every slot (the members from the aligned neighbours) into the output.
+//
+// Hidden engine switch (engine = 2, not documented yet): the portable kernel (basic step, no chroma group) with
+// group = 8 / 16 members and kremap = 1 (every member's estimate into the centre frame at its reference block's
+// position) instead of the upstream kernel; sigma keeps the upstream kernel's strength.
 
 #include "Bm3dFilter.h"
 
@@ -571,5 +575,29 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   }
   if (remap < 0 || remap > 1)
     env->ThrowError("CudaBM3D: \"remap\" must be 0 or 1.");
+  // hidden engine switch (see the top of this file)
+  p.engine = args[12].AsInt(1);
+  p.group = args[13].AsInt(8);
+  p.remap = args[14].AsInt(0);
+  if (p.engine != 1 && p.engine != 2)
+    env->ThrowError("CudaBM3D: \"engine\" must be 1 or 2.");
+  if (p.engine == 2)
+  {
+    if (!g.has_feature(MVCUDA_FEAT_BM3D2))
+      env->ThrowError("CudaBM3D: the GPU library loaded has no engine 2.");
+    if (p.final_ || p.chroma)
+      env->ThrowError("CudaBM3D: engine 2 has no \"ref\" (final step) and no chroma=true yet.");
+    if (p.group != 8 && p.group != 16)
+      env->ThrowError("CudaBM3D: \"group\" must be 8 or 16.");
+    if (p.remap < 0 || p.remap > 1)
+      env->ThrowError("CudaBM3D: \"kremap\" must be 0 or 1.");
+    if (tf.width > 8192 || tf.height > 8192)
+      env->ThrowError("CudaBM3D: engine 2 takes frames up to 8192 x 8192.");
+    for (int i = 0; i < 3; ++i)
+      if ((7 * p.block_step[i] + 8 + 2 * p.bm_range[i]) * (p.block_step[i] + 8 + 2 * p.bm_range[i]) > 128 * 65 - 4096)
+        env->ThrowError("CudaBM3D: engine 2: block_step and bm_range too large (search tile of 16 references).");
+  }
+  else if (p.group != 8 || p.remap != 0)
+    env->ThrowError("CudaBM3D: \"group\" and \"kremap\" need engine=2.");
   return new CudaBM3D(child, ref, p, tf, mc_window != 0, remap != 0);
 }

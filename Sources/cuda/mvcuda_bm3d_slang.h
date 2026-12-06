@@ -16,6 +16,16 @@ namespace mvc_slang_bm3d
     int bm_range, int radius, int ps_num, int ps_range, bool chroma, float sigma_u, float sigma_v, bool final_,
     float extractor);
 
+  // The portable BM3D kernel (bm3d2.slang), basic step, one plane, one launch; group = 8 or 16 members.
+  // res_hi / res_lo: [2 * radius + 1][2][height][stride] floats each, zeroed by the caller; the estimates are split
+  // into a coarse and a fine pre-rounded part (deterministic sums): the caller adds res_lo into res_hi. remap: every
+  // member into the centre frame at its reference block's position. thr: hard threshold on the orthonormal 3-D
+  // coefficients in float sample units. The search tile must fit: bm3d2_tile_floats() <= bm3d2_tile_cap.
+  constexpr int bm3d2_tile_cap = 128 * 65 - 128 * 16 * 2;
+  int bm3d2_tile_floats(int block_step, int bm_range);
+  int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
+    float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap);
+
   // plane of 8..16-bit samples (bytes 1 / 2, pitch in samples) -> float rows of `stride`
   int to_float(cudaStream_t st, int bytes, const void *src, int src_pitch, float *dst, int stride, int w, int h, int off_i,
     float mul, float doff);
