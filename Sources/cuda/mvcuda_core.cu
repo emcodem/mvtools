@@ -1,13 +1,16 @@
 // Pooled device memory, stream pool and the super frames kept with device frames, of mvtools_cuda.dll.
 
 #include "mvcuda_internal.h"
+#include "mvg.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <list>
 #include <map>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -186,6 +189,11 @@ namespace mvc
   DevSuper::~DevSuper()
   {
     event_put(ready);
+    if (block)
+    {
+      dev_free(block, block_bytes);
+      return;
+    }
     for (DevPlane &dp : pl)
       for (void *&b : dp.sub)
         if (b)
@@ -210,6 +218,13 @@ namespace mvc
         plane_dims(p, l, plane, d);
         total += (size_t)d.ew * d.eh * esize * (l == 0 ? p.pel * p.pel : 1);
       }
+    // edge padding: the builder also keeps the planes of the real size (built first, then extended)
+    if (p.edge_x > 0 || p.edge_y > 0)
+    {
+      MvCudaSuperParams r = p;
+      r.edge_x = r.edge_y = 0;
+      total += super_bytes(r, esize);
+    }
     return total;
   }
 
@@ -240,7 +255,8 @@ namespace mvc
     {
       return e.width == p.width && e.height == p.height && e.x_ratio_uv == p.x_ratio_uv && e.y_ratio_uv == p.y_ratio_uv
         && e.hpad == p.hpad && e.vpad == p.vpad && e.pel == p.pel && e.sharp == p.sharp && e.bits_per_pixel == p.bits_per_pixel
-        && e.chroma >= p.chroma && e.levels >= p.levels && (p.levels == 1 || e.rfilter == p.rfilter);
+        && e.chroma >= p.chroma && e.levels >= p.levels && (p.levels == 1 || e.rfilter == p.rfilter)
+        && e.edge_x == p.edge_x && e.edge_y == p.edge_y;
     }
   }
 
@@ -289,10 +305,194 @@ namespace mvc
       return -2;
     return 0;
   }
+
+#ifndef MVG_VULKAN
+  namespace
+  {
+    bool gc_on()
+    {
+      static const bool r = [] {
+        const char *e = std::getenv("MVG_SUPER_GRAPH");
+        return !(e && e[0] == '0');
+      }();
+      return r;
+    }
+    // A kept graph: its executable form, the graph its nodes belong to, one node per dispatch and the argument bytes
+    // each node holds now. busy: a call is patching or launching it.
+    struct GcEntry
+    {
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      std::vector<cudaGraphNode_t> nodes;
+      std::vector<std::vector<unsigned char>> args;
+      bool busy = false;
+    };
+    // at most this many graphs are kept; a list beyond it is dispatched directly
+    const size_t GC_CAP = 256;
+    std::mutex g_gc_mutex;
+    // allocated on first use and never destroyed at process exit (the CUDA context may be gone then)
+    std::unordered_map<std::string, GcEntry *> *g_gc = nullptr;
+
+    void args_bytes(mvg::Args &a, std::vector<unsigned char> &out)
+    {
+      out.clear();
+      for (int i = 0; i < a.count(); i++)
+      {
+        const unsigned char *d = (const unsigned char *)a.data(i);
+        out.insert(out.end(), d, d + a.size(i));
+      }
+    }
+
+    void gc_free(GcEntry *g)
+    {
+      if (g->exec)
+        cudaGraphExecDestroy(g->exec);
+      if (g->graph)
+        cudaGraphDestroy(g->graph);
+      delete g;
+    }
+  }
+
+  // The graphs are kept by the kernels, launch shapes, plain values and written buffers of the dispatches (not by the
+  // buffers they only read): a list that writes the same buffers again (the pooled buffers recur) relaunches its graph
+  // after patching the nodes whose read buffers changed (the new picture). Lists writing the same buffers cannot run at
+  // the same time (that would be a race in the caller), so a kept graph is never launched twice at once; busy guards it.
+  cudaError_t graph_cache_run(cudaStream_t st, const std::function<cudaError_t()> &issue)
+  {
+    if (!gc_on() || mvg::collecting())
+      return issue();
+    mvg::Chain ops;
+    mvg::collecting() = &ops;
+    const cudaError_t e = issue();
+    mvg::collecting() = nullptr;
+    if (e != cudaSuccess)
+      return e;
+    std::string key;
+    for (const auto &op : ops)
+    {
+      if (op->seq)
+        return issue();
+      key.append((const char *)&op->k.fn, sizeof op->k.fn);
+      key.append((const char *)&op->grid, sizeof op->grid);
+      key.append((const char *)&op->block, sizeof op->block);
+      for (int i = 0; i < op->args.count(); i++)
+        if (op->args.kind(i) != mvg::Args::RO)
+          key.append((const char *)op->args.data(i), op->args.size(i));
+    }
+    auto params = [](mvg::ChainOp &op) {
+      cudaKernelNodeParams kp = {};
+      kp.func = (void *)op.k.fn;
+      kp.gridDim = op.grid;
+      kp.blockDim = op.block;
+      kp.kernelParams = op.args.ptrs();
+      return kp;
+    };
+    GcEntry *g = nullptr;
+    bool fresh = false;
+    {
+      std::lock_guard<std::mutex> lk(g_gc_mutex);
+      if (!g_gc)
+        g_gc = new std::unordered_map<std::string, GcEntry *>();
+      auto it = g_gc->find(key);
+      if (it != g_gc->end())
+      {
+        if (it->second->busy)
+          return issue();
+        g = it->second;
+      }
+      else
+      {
+        if (g_gc->size() >= GC_CAP)
+          return issue();
+        g = new GcEntry();
+        g_gc->emplace(key, g);
+        fresh = true;
+      }
+      g->busy = true;
+    }
+    static const bool stat = std::getenv("MVG_GC_STAT") != nullptr;
+    if (stat)
+    {
+      static std::atomic<long long> calls{0}, hits{0};
+      const long long c = ++calls, h = !fresh ? ++hits : hits.load();
+      if (c % 2000 == 0)
+        std::fprintf(stderr, "graph cache %lld lists, %lld reused%c", c, h, 10);
+    }
+    auto done = [&] {
+      std::lock_guard<std::mutex> lk(g_gc_mutex);
+      g->busy = false;
+    };
+    bool ok = true;
+    std::vector<unsigned char> bytes;
+    if (!fresh)
+    {
+      // the same kernels, shapes and written buffers: patch the nodes whose read buffers differ
+      for (size_t i = 0; ok && i < ops.size(); i++)
+      {
+        args_bytes(ops[i]->args, bytes);
+        if (bytes == g->args[i])
+          continue;
+        const cudaKernelNodeParams kp = params(*ops[i]);
+        ok = cudaGraphExecKernelNodeSetParams(g->exec, g->nodes[i], &kp) == cudaSuccess;
+        if (ok)
+          g->args[i].swap(bytes);
+      }
+    }
+    else
+    {
+      // one kernel node per dispatch, each after the previous one (the order of the stream)
+      ok = cudaGraphCreate(&g->graph, 0) == cudaSuccess;
+      for (size_t i = 0; ok && i < ops.size(); i++)
+      {
+        const cudaKernelNodeParams kp = params(*ops[i]);
+        cudaGraphNode_t n = nullptr;
+        const cudaGraphNode_t dep = i ? g->nodes.back() : nullptr;
+        ok = cudaGraphAddKernelNode(&n, g->graph, i ? &dep : nullptr, i ? 1 : 0, &kp) == cudaSuccess;
+        g->nodes.push_back(n);
+        g->args.emplace_back();
+        args_bytes(ops[i]->args, g->args.back());
+      }
+      if (ok)
+        ok = cudaGraphInstantiate(&g->exec, g->graph, 0) == cudaSuccess;
+    }
+    if (!ok)
+    {
+      // drop the graph, dispatch directly
+      cudaGetLastError();
+      {
+        std::lock_guard<std::mutex> lk(g_gc_mutex);
+        g_gc->erase(key);
+      }
+      gc_free(g);
+      return issue();
+    }
+    const cudaError_t r = cudaGraphLaunch(g->exec, st);
+    done();
+    return r;
+  }
+
+  void graph_cache_clear()
+  {
+    std::lock_guard<std::mutex> lk(g_gc_mutex);
+    if (!g_gc)
+      return;
+    // a graph still in use (not expected then) is kept
+    for (auto it = g_gc->begin(); it != g_gc->end();)
+      if (it->second->busy)
+        ++it;
+      else
+      {
+        gc_free(it->second);
+        it = g_gc->erase(it);
+      }
+  }
+#endif
 }
 
 extern "C" void mvcuda_cache_clear()
 {
+  mvc::gnsearch_pool_clear();
+  mvc::graph_cache_clear();
   mvc::keyed_clear();
   mvc::pool_trim();
 }

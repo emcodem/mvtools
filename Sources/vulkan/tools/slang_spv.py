@@ -112,8 +112,15 @@ def main():
     os.makedirs(work, exist_ok=True)
     name = os.path.splitext(os.path.basename(src))[0]
     base = [slangc, src, '-I', inc, '-target', 'spirv', '-DMVG_TAB_INDIRECT']
-    # the entry points of the file (from the [shader("compute")] attributes)
-    rc, msg = run(base + ['-O0', '-o', os.path.join(work, 'all.spv'), '-reflection-json', os.path.join(work, 'all.json')])
+    # the entry points of the file (from the [shader("compute")] attributes). --list-cuda: from the reflection of a
+    # CUDA C++ output (the whole file as one SPIR-V module took hours for a file with several hundred large entry
+    # points); the whole-file SPIR-V compile otherwise or when that fails
+    rc = 1
+    if '--list-cuda' in sys.argv[6:]:
+        cu = [a if a != 'spirv' else 'cuda' for a in base]
+        rc, msg = run(cu + ['-O0', '-o', os.path.join(work, 'all.cu'), '-reflection-json', os.path.join(work, 'all.json')])
+    if rc:
+        rc, msg = run(base + ['-O0', '-o', os.path.join(work, 'all.spv'), '-reflection-json', os.path.join(work, 'all.json')])
     if rc:
         sys.stderr.write(msg)
         return 1

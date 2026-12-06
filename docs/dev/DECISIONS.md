@@ -6,6 +6,31 @@ done, `ARCHITECTURE.md` summarises the design; this file is the short
 list of choices that later work must respect or consciously revisit. Status: **decided**, **open** (needs a decision),
 **superseded** (with a pointer).
 
+## D15. slang-port is the default branch; gpu_work stays at the 2026-11-27 release (2026-11-30, decided)
+
+Development continues on `slang-port` (the GitHub default branch from 2026-11-30). `gpu_work` is not moved any more: it
+keeps the last build with the hand-written CUDA kernels (d59dd4d, release 2026-11-27) as a known-good fallback.
+Rules out: merging new work into gpu_work.
+
+## D14. Groups that wait for each other only under a cooperative launch (2026-11-30, decided)
+
+A kernel whose groups wait for other groups (spin on progress counters or tickets) is only safe when the platform
+guarantees that every group it waits for keeps running. CUDA guarantees that for cooperative launches only, Vulkan
+(and Metal) not at all (a wait can hang or lose the device: seen on an integrated GPU). So on CUDA such kernels run as
+cooperative launches with a capped grid (rows by ticket, so the result does not depend on the grid); without a
+cooperative launch the work runs as a schedule without waits (anti-diagonal dispatches) or on the CPU, with the same
+result. Speed comes second (measured cost about +1 % SD / +3 % HD QTGMC Slow on an RTX 5090; faster on an RTX 5050
+than the plain launch). Rules out: new spin-waits between groups in plain launches; "politer" spin loops as a
+safety fix.
+
+## D13. One Slang source per GPU kernel (2026-11-28 .. 11-29, decided)
+
+Every GPU kernel is written once in Slang and compiled to CUDA at build time (slangc, pinned version); the hand-written
+CUDA kernels were deleted module by module once the Slang form gave the same output and ran within a few per cent of
+the hand kernel. Reason: one code base for CUDA and other GPU APIs (Vulkan backend experimental, `MVTOOLS_VULKAN`, not
+shipped). Builds need slangc; nothing of Slang is needed at run time. Rules out: new hand-written CUDA kernels (CUDA-only
+details go into `__target_switch` blocks of the Slang source).
+
 ## D12. SplatFps in parts: candidate clips between the vector source and the picture build (2026-11-08, agreed)
 
 The user agreed to split SplatFps (agreed order: this split, sizes / formats, fast CPU, CUDA tuning).

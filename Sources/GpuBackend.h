@@ -53,6 +53,11 @@ public:
   void (*cache_clear)();
   int (*analyse_token)(const MvCudaSuperParams *, const MvCudaAnalyseParams *, unsigned long long, unsigned long long, int *, int);
   int (*recalc_token)(const MvCudaSuperParams *, const MvCudaRecalcParams *, unsigned long long, unsigned long long, const int *, int *);
+  // optional export (CudaMAnalyseP); null when the library has none
+  int (*gnsearch_token)(const MvCudaSuperParams *, const MvCudaGnParams *, unsigned long long, unsigned long long, int *, int);
+  // optional export (CudaMAnalyseP pair batch); null when the library has none
+  int (*gnsearch2_token)(const MvCudaSuperParams *, const MvCudaGnParams *, unsigned long long, unsigned long long, int *,
+    int *, int);
   int (*flow_token)(const MvCudaSuperParams *, const MvCudaFlowParams *, unsigned long long, unsigned long long, const int *,
     const int *, const int *, const int *, unsigned long long, int, MvCudaTokenHeader *);
   int (*flow_token_host)(const MvCudaSuperParams *, const MvCudaFlowParams *, unsigned long long, unsigned long long, const int *,

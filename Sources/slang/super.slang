@@ -28,6 +28,15 @@ void su_level0<T : IPix>(int x, int y, RWStructuredBuffer<T> dst, Dims d, Struct
     dst[y * d.ew + x] = src[cy * src_pitch + cx];
 }
 
+// ---- edge padding (MSuper edgepad): a plane of the layout size from the finished plane of the real size (same
+// hpad / vpad); the columns / rows beyond the real plane's last padded column / row repeat it; block 32 x 8
+void su_extend<T : IPix>(int x, int y, RWStructuredBuffer<T> dst, Dims dd, StructuredBuffer<T> src, Dims sd)
+{
+    if (x >= dd.ew || y >= dd.eh)
+        return;
+    dst[y * dd.ew + x] = src[min(y, sd.eh - 1) * sd.ew + min(x, sd.ew - 1)];
+}
+
 // the vertical pass of the reduction for one sample (RB2CubicVertical / RB2BilinearFilteredVertical, rounded to the
 // sample type as the CPU's temporary rows)
 int reduce_v_at<T : IPix>(StructuredBuffer<T> src, Dims sd, int x, int y, int nh, int cubic)
@@ -228,6 +237,12 @@ void k_su_level_##SUF(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<
     uniform StructuredBuffer<T> src, uniform Dims sd, uniform int cubic) \
 { \
     su_level<T>(int(t.x), int(t.y), dst, dd, src, sd, cubic); \
+} \
+[shader("compute")] [numthreads(32, 8, 1)] \
+void k_su_extend_##SUF(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<T> dst, uniform Dims dd, \
+    uniform StructuredBuffer<T> src, uniform Dims sd) \
+{ \
+    su_extend<T>(int(t.x), int(t.y), dst, dd, src, sd); \
 } \
 [shader("compute")] [numthreads(32, 8, 1)] \
 void k_su_wiener_h_##SUF(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<T> dst, uniform StructuredBuffer<T> src, \

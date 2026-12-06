@@ -10,12 +10,44 @@ Mark an item done by deleting it here (the commit message says what was done). *
 
 ## Next
 
+- **CudaMAnalyseP (the hierarchical tile search): remaining items** (notes profile\gnsp\s33\SUMMARY.md and STEPn_IMPL.md).
+  Merged into slang-port (local, not pushed): chroma 4:2:0 / 4:2:2 / 4:4:4 (scaleCSAD), search 0..7, blksize 8 / 16 /
+  32 with blksizeV and overlap 0 / quarter / half, pel 1 / 2 / 4, truemotion presets, levels (coarsest-level neighbour
+  passes for levels > 0), divide, temporal (deterministic, one frame deep), field-based clips, overlap-0 fallback,
+  edgepad supers, dct 0 / 5; all QTGMC presets run with QTGMC_searchp (user eye test 2026-12-05: OK).
+  **User** decisions / open:
+  - Second search pass with the same level's refined neighbours on the finer levels (agreement with MAnalyse pel 2
+    ~72 %, pel 4 ~50 %; changes every md5). The coarsest-level neighbour passes of the levels fix are the same idea.
+  - pel-4 vectors capped at +-2048 quarter samples.
+  - Still errors: dct 6..10 (~1 day, design in s33\STEP11_IMPL.md), dct 1..4 (2-3 days, cannot match the CPU's float
+    DCT; not recommended), block widths 4 / 12 / 24 / 48 / 64, trymany, 4:1:1.
+  - Speed: pel-2 level 0 always runs the one-wave-per-block kernel (~2/3 of the GPU time); md5-identical options =
+    fewer registers or true two-blocks-per-wave; tile kernels for 8 / 32 blocks, 4:4:4 and dct change the vectors.
+  - Build: the gnsearch1 CUDA kernels compile as 12 units with -Xfatbin=-compress-all (default format; DLL 51 MB,
+    without it 134 MB): confirm against the no-compression policy.
+  - Push slang-port (MVCUDA_API_VERSION 35).
+  Gate of every change: md5 of the Slang kernels on CUDA == on Vulkan (same source, no hand-written CUDA),
+  deterministic run to run, quality against MAnalyse at the same settings, speed against CudaMAnalyse (Vulkan first).
+- **High priority:** the GPU chain is limited per frame on the host side, not by the GPU. McDegrainSharp-style script
+  (CudaMSuper + 4x CudaMAnalyse 16x16 ov 8 pel 2 + CudaMDegrain2, 1080p 4:2:2 8 bit, frames from RAM, 2026-12-02,
+  profile\mcds): RTX 5090 CUDA 33-37 fps without Prefetch (about 28 ms per frame, one stage after the other),
+  215-257 fps with Prefetch(8); Intel iGPU Vulkan 11 fps / 57-66 fps, iGPU load about 7 % / 40 % in Task Manager
+  while the CPU is busy (66 s CPU in 8 s). Same pattern as the QTGMC finding (output-path host work / pipeline
+  stream). Next: Nsight Systems trace of the bare chain (CUDA) to see what each frame waits for.
 - Race in the GPU QTGMC chain, exact path: XDCAM HD Fast, `gpu all` (QTGMC_gpu_out = true), 120 frames, Prefetch 12,
   HAGS on: about 1 of 6 runs started after the GPU was idle (20 s pause) gives a different frame 43 (186 luma samples
   in rows 1001..1029, columns 1187..1220, |diff| mostly 1-2, max 14; chroma identical); back-to-back runs (8 of 8)
   always give the CPU result. Not seen with HAGS off (frames one after another) and not yet with `gpu tokens+edi`.
   Repro: run it repeatedly with an idle pause before each run and compare framemd5. Next: bisect the output stages (QTGMC_gpu_out parts), then
   compute-sanitizer racecheck / synccheck on the culprit kernel.
+  Repro scripts (2026-11-15, in profile\release_tools\rel25): `hd_catch.ps1 -Max 12 -IdleSec 20` runs
+  profile\out\tokbench\gpu_all.avs (written by profile\run_tokbench.ps1 from
+  profile\qtgmc\qtgmc_xdcam_ffms_search.avs.tpl: QTGMC Fast, QTGMC_gpu / _search / _tokens / _edi / _out = true,
+  Prefetch 12, source C:\dev\mxf.js\media\xdcamhd_1920_25i_16tracks_test_2.mxf through ffms2) with a 20 s idle pause
+  before each run, writes each run's framemd5 plus the raw frames 40-46 to profile\out\hd_catch, and stops at the first
+  run whose framemd5 differs from run 1 (both raw files kept). `hd_repeat.ps1 -Runs 8 -Preset Slow` (or Slower;
+  -IdleSec 0 = back to back) lists the distinct md5 sets and the frames that differ. Both point at old builds
+  (build_rc / build_rel25): set the DLL folder to the current build first, and run inside the GPU lock.
   2026-11-15 evening, much more often (QTGMC_gpu_on(), same XDCAM file, 100 frames, Prefetch 12, back-to-back runs):
   Slow 3 runs -> 3 different md5 (one = CPU), Slower 3 runs -> 3 different md5. Our CPU path (QTGMC_gpu_off()) also
   gave two different md5 in two HD Slower runs. HD Fast and PAL Fast / Slow / Slower stable. So not only the GPU chain
@@ -25,12 +57,6 @@ Mark an item done by deleting it here (the commit message says what was done). *
   `avstp_set_threads(0, 1)` ours = stock exactly (speed and md5). The slice count also decides the vectors: the bundle's
   output equals stock mvtools WITH avstp, plain stock without it (e.g. FFAStrans' set) gives another md5. Option: avstp
   threading off in `QTGMC_gpu_off()`; the GPU path keeps its slices (its search parallelism).
-- Hardware-accelerated GPU scheduling off (Windows 10 default, PR #1's RTX 3090 Ti) runs the GPU work of the Prefetch
-  frames one after another: RTX 5090 QTGMC Fast 576i 1125 -> 210 frames/s, 1080i 375 -> 74, UConvert GPU chain
-  105 -> 26 (identical to `CUDA_DEVICE_MAX_CONNECTIONS=1`; bench v5 measures it, results 2026-11-15). Documented in
-  gpu.md / README / bundle READMEs. Open: make the GPU part less dependent on it (fewer, larger launches: the searches
-  of several frames in one launch, CUDA graphs per frame in CudaSplatFps), and a log line or warning when it is off
-  (D3DKMT `WDDM_2_7_CAPS.HwSchEnabled`, as the bench reads it). **User:** which of these.
 - uconvert.avsi (`uconvert/`, D8 done): switch `uc_frc_gpu` to the Cuda* names (+ CudaDownload at the end of the
   FRC chain, cudafilters.dll loaded), deploy a new all-arch DLL set (replaces its mvtools2.dll too: 2.7.48 CPU result),
   uc_FRC HD branch with the whole pel-4 chain on the GPU (CudaMSuper is lite at pel 4 since D8; `run_frc_pel4.ps1`
@@ -59,6 +85,43 @@ Mark an item done by deleting it here (the commit message says what was done). *
 - **User:** should the bundle's `QTGMC_gpu_on()` also set `cuda_cpu_fallback = true`? Today QTGMC above 10 bit, or on a
   CPU where nnedi3 does not take its AVX2 + FMA path (AVX-512, older CPUs), stops with the CudaNNEDI3 / lookup-table
   creation error unless the script sets it.
+
+## Slang kernels / cooperative launch / Vulkan (DECISIONS D13, D14)
+
+- Cooperative launch on Pascal (sm_61) and older drivers: untested (needs such a card; the release build has the code).
+- HD QTGMC Slow about 3 % slower with the cooperative launch on the RTX 5090 (SD unchanged): not explained.
+- Release 2026-12-01 timing against 2026-11-27: Fast / Slow / Slower equal or faster, Placebo PAL 11.4 -> 11.6 s,
+  HD 8.5 -> 9.0 s (Placebo is dominated by the CPU noise clip and noisy; check with repeated runs).
+- Dead code from the port: `mvg::slang_on` / the `MVC_SLANG` module switch has no callers any more; its comments in
+  `mvg.h`, `mvg_cuda.cu` and `Sources/cuda/CMakeLists.txt` still describe the hand-CUDA transition.
+- Vulkan (not shipped), exact search (CudaMAnalyse): still slower than CUDA (2026-12-03, QTGMC Fast HD 10-bit 4:2:2:
+  279 vs 580 fps; search alone 1502 vs 337 us on an RTX 5090). Since 2026-12-01 the diagonal search (`k_sdiag16`, no
+  inter-group waits) is the Vulkan default; branch sdiag-speed (not merged) cuts its dispatches 965 -> 406 per call.
+  Check whether `k_wave` / `k_wavg` (ChromaMotion, Slower and up) still run on the CPU there.
+- Vulkan, new search (CudaMAnalyseP, branch gpu-native-search, not merged; the pass-based search was removed there
+  2026-12-05): Vulkan ~= CUDA in the full QTGMC chain (HD Fast 634 vs 654 fps, SD Fast 2457 vs 2408; 2026-12-03,
+  Vulkan at 2 queues), search alone 79.5 vs 54 us (8 bit, 2026-12-05, Vulkan at 6 queues). Takes blksize 16 /
+  overlap 8, pel 1 / 2, search / search_coarse 3 / 4 only; QTGMC uses it only with `QTGMC_searchp = true`.
+  That branch defaults to 6 Vulkan queues (887365c), slang-port to 2: **User**. Measured so far (RTX 5090, search
+  alone, HD, Prefetch 8, us per search): 2 queues 115.9, 4 101.6, 6 90.4, 8 90.9; Prefetch 1 unchanged; soak at 6
+  queues 97 short runs clean, md5 equal. UConvert bisect 2 (2026-12-05, `profile\vk_chain\results\
+  results_bisect2_A4000` / `_5050`, chain_gpu fps, 2 runs of 20 s each, QTGMC_searchp = true): psearchp_night (nightly,
+  2 queues) vs psearchp_gnsp (ad5b487, 6 queues): A4000 31.5 / 31.1 vs 31.6 / 31.6, RTX 5050 28.2 vs 28.2; CUDA pair
+  also equal. Not a clean 2 vs 6 test (gnsp also has 6 more search commits, night also has kobs-speed; whole UConvert
+  chain): neither the queues nor the search speed-ups move the chain on these GPUs, and 6 queues ran without fault.
+  Not measured: QTGMC alone at 2 vs 6 queues with the new search (next: steady-state bench422 QTGMC Fast HD, Vulkan,
+  2 vs 6, RTX 5090), Intel iGPU at 6 queues, long runs at 6 queues.
+- VapourSynth, Windows: when an `avstp.dll` can be found through the DLL search path (e.g. the working directory),
+  the CPU mvtools search runs in avstp slices while the GPU assumes one slice, so `Cuda*` and CPU results differ
+  (seen 2026-12-01 with the bundle's examples run from a folder holding avstp.dll; the 2026-11-27 bundle does the
+  same). Fix: load avstp only from the plugin's own folder, or give the GPU the same slice count.
+- CudaConvolution_vk.dll: `token_out=true` with the Vulkan backend (`mvtools_gpu.dll`) stops with "token_out=true
+  needs the GPU plugins' mvtools_cuda.dll", so a Vulkan chain cannot keep CudaConvolution's output on the GPU (seen
+  2026-12-02, release 2026-12-01). Token input with the Vulkan backend: check too.
+- gpu.md says the line `mvtools_gpu: using Vulkan device ...` is printed on stderr; it is printed only with
+  `MVG_VK_LOG=1` (`Sources/vulkan/mvg_vk.cpp`). Print it always, or fix the doc.
+- `mvtools_cuda.dll` grew from 263 to 402 MB (full arch set, uncompressed by decision); look at what the Slang
+  instances add if size matters.
 
 ## SplatFps (branch splatfps, own DLL splatfps.dll)
 
@@ -263,6 +326,8 @@ build behaves the same. Fix (fixed-point atomics, see todo_performance.md) or do
   DePanEstimate through the shim (optional).
 - `MVBRIDGE_FALLBACK=nearest` measured per mapping against AviSynth+ (postponed by the user 2026-10-31).
 - Optional: nearest mappings to VS plugins when loaded (zsmooth, znedi3); QTGMC_gpu.avsi as a whole under VS.
+- GitHub issue #4 (Selur): support the VapourSynth R82 GPU frames (token frames <-> VS GPU frames, see the line
+  below); owner's comment: after the new MAnalyse work.
 - Later: MRestoreVect of a stored file under VS (Gray8 clip); token frames <-> VS Vulkan GPU frames.
 
 ## Build / code hygiene

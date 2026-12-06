@@ -48,7 +48,7 @@ set(_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/spv")
 file(MAKE_DIRECTORY "${_host_dir}" "${_stub_dir}" "${_spv_dir}")
 
 # ---- kernels: SPIR-V per entry point ------------------------------------------------------------------------------------
-set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_band;search_aux;search_recalc;search_wave;comp;flow" CACHE STRING
+set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_band;search_aux;search_recalc;search_wave;comp;flow;gnsearch1" CACHE STRING
   "Slang kernel files (Sources/slang/<name>.slang) compiled into mvtools_gpu")
 set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample" CACHE STRING
   "kernel files compiled with -fp-mode precise (exact variants)")
@@ -106,6 +106,11 @@ foreach(_name IN LISTS MVTOOLS_VULKAN_SLANG)
   set(_p)
   if(_name IN_LIST MVTOOLS_VULKAN_PRECISE)
     set(_p PRECISE)
+  endif()
+  # gnsearch1 (several hundred large entry points): the whole file as one SPIR-V module takes hours, the entry point
+  # list comes from a CUDA-target reflection (seconds)
+  if(_name STREQUAL "gnsearch1")
+    list(APPEND _p LIST_CUDA)
   endif()
   mvg_vk_kernels(mvtools_gpu ${_name} "${_slang_dir}/${_name}.slang" "${_slang_dir}" ${_p} DEPENDS ${_slang_modules})
   list(APPEND _tables ${_name})

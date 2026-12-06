@@ -40,8 +40,11 @@ if(MVTOOLS_SLANG)
   # Modules whose generated source is one huge compilation unit (every kernel is a large fully unrolled body, ptxas takes
   # many minutes on it): "<slang file name>:<launcher .cu>:<number of units>". The generated source is cut into that
   # many units by group of kernels, which ninja builds in parallel; the launcher includes only the declarations. The
-  # machine code of each kernel is the same as from the single unit.
+  # machine code of each kernel is the same as from the single unit. gnsearch1 (CudaMAnalyseP, several hundred kernels):
+  # as one unit cicc takes about 50 minutes and 3 GB; its development phase timers (G1_PH) call a function of the
+  # launcher and need it unsplit.
   set(MVTOOLS_SLANG_SPLIT "search_wave:mvcuda_wave_slang.cu:12" "search_fix:mvcuda_search_slang.cu:8"
+    "gnsearch1:mvcuda_gnsearch1_slang.cu:12"
     CACHE STRING "Slang modules compiled as several units (name:launcher:units); empty = no splitting")
   foreach(_s IN LISTS MVTOOLS_SLANG_SPLIT)
     string(REPLACE ":" ";" _f "${_s}")
@@ -78,7 +81,7 @@ if(MVTOOLS_SLANG)
       endforeach()
       add_custom_command(OUTPUT ${_split_outs} ${_split_units}
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/split"
-        COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda ${_slang_flags} -o "${_full}"
+        COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda -DMVG_SLANG_CUDA=1 ${_slang_flags} -o "${_full}"
         COMMAND "${CMAKE_COMMAND}" "-DIN=${_full}" "-DNAME=${_name}" "-DPARTS=${_parts}"
           "-DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}" "-DLAUNCHER_INCLUDES=${_incs}"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
@@ -88,7 +91,7 @@ if(MVTOOLS_SLANG)
       list(APPEND _slang_split_units ${_split_units})
     else()
       add_custom_command(OUTPUT "${_out}"
-        COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda ${_slang_flags} -o "${_out}"
+        COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda -DMVG_SLANG_CUDA=1 ${_slang_flags} -o "${_out}"
         DEPENDS "${_src}" ${_slang_modules}
         COMMENT "slangc: ${_name}.slang -> CUDA")
       list(APPEND _slang_outs "${_out}")
@@ -160,6 +163,11 @@ set(MVTOOLS_CUDA_COMPRESS "" CACHE STRING
 set_property(CACHE MVTOOLS_CUDA_COMPRESS PROPERTY STRINGS "" size balance none)
 if(MVTOOLS_CUDA_COMPRESS)
   target_compile_options(mvtools_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--compress-mode=${MVTOOLS_CUDA_COMPRESS}>)
+elseif(_slang_split_units)
+  # the default compression skips the smaller images: the units of a split module (MVTOOLS_SLANG_SPLIT) would be stored
+  # uncompressed (gnsearch1: about 50 MB more per architecture than the one-unit image). -compress-all writes the same
+  # LZ4 format as the default, which every CUDA 12 driver loads.
+  set_source_files_properties(${_slang_split_units} PROPERTIES COMPILE_OPTIONS "-Xfatbin=-compress-all")
 endif()
 
 if(WIN32)

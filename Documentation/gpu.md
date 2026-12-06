@@ -11,7 +11,7 @@ This page covers the CUDA part of this mvtools build:
 Until 2026-11-02 the mvtools2 GPU paths were switched on with a `gpu=true` parameter on MSuper, MAnalyse, ...; that
 parameter is gone. MSuper, MAnalyse and the other M* functions are the CPU filters, as upstream.
 
-This page describes what the functions do now (library API version 33). Design notes for developers:
+This page describes what the functions do now (library API version 34). Design notes for developers:
 `docs/dev/ARCHITECTURE.md`.
 
 ## Principles
@@ -40,7 +40,27 @@ This page describes what the functions do now (library API version 33). Design n
 | `mvtools2.dll` | root CMake | The plugin as before |
 | `mvtools_cuda.dll` | root CMake (CUDA 12.9 toolkit; on Windows with the MSVC 14.4x toolset, v143. CUDA 13 is not used: it has no Pascal / Volta targets) | Must sit next to `mvtools2.dll`. Static CUDA runtime: only the NVIDIA driver is needed at run time |
 | `cudafilters.dll` | root CMake | Optional. Must sit in the same folder as the other two |
+| `mvtools_gpu.dll` | root CMake with `-DMVTOOLS_VULKAN=ON` | Optional, experimental: the same kernels on Vulkan, for GPUs without CUDA (see "Vulkan") |
 
+### Vulkan (experimental)
+
+`mvtools_gpu.dll` (`libmvtools_gpu.so`) is the GPU library built from the same Slang kernels for Vulkan 1.3. The plugins
+use it only when `mvtools_cuda` finds no usable NVIDIA GPU (AMD, Intel, or an NVIDIA card without a CUDA driver);
+`MVTOOLS_GPU_BACKEND=vulkan` forces it, `MVTOOLS_GPU_BACKEND=cuda` forces CUDA. With an NVIDIA GPU and its driver
+nothing changes.
+
+- Same output as CUDA and the CPU (checked on an RTX 5090 and an Intel integrated GPU; AMD GPUs are not tested yet).
+- Every `Cuda*` function of mvtools2 and cudafilters, except the NVIDIA hardware paths (`CudaNVOFAnalyse`, nvencmv's
+  `CudaNVENCAnalyse`). MAnalyse searches without a Vulkan kernel (ChromaMotion, trymany, temporal predictor clips: QTGMC
+  Slower and up) compute those frames on the CPU, with the same vectors.
+- Slower than CUDA on the same NVIDIA card (RTX 5090, QTGMC SD Fast about 2.3 instead of 1.4 ms per frame).
+- Device: the first suitable discrete GPU, else any suitable one; `MVG_VK_DEVICE` (index or part of the name) picks one.
+  `mvtools_gpu: using Vulkan device ...` on stderr shows the choice.
+- CudaConvolution has its own Vulkan build, `CudaConvolution_vk.dll`: load it instead of `CudaConvolution.dll`, never
+  both (they register the same functions).
+
+The GPU kernels are written in Slang and compiled to CUDA when `mvtools_cuda` is built, so the build needs `slangc`
+(CMake finds it or downloads the pinned release, README "Build Instructions"); nothing of Slang is needed at run time.
 Build with `build_windows.ps1` or `build_linux.sh` (README "Build Instructions"); on Linux the files are
 `libmvtools2.so`, `libmvtools_cuda.so`, `libcudafilters.so`. Upstream's `mvtools.sln` / vcxproj files have no GPU or
 VapourSynth parts.
@@ -495,7 +515,11 @@ in a script, as uconvert's `uc_frc_nvof` does.
 
 `qtgmc\make_qtgmc_gpu.py` makes a patched copy of `QTGMC.avsi` (`QTGMC_gpu.avsi`) that uses these filters and the
 mvtools2 `Cuda*` functions. Run it with `python -I make_qtgmc_gpu.py [source.avsi] [dest.avsi]`. The source file is only
-read. In the patched script, `global QTGMC_gpu = true` after the `Import` switches the GPU on (default false). The motion
+read. In the patched script, `global QTGMC_gpu = true` after the `Import` runs the whole QTGMC chain on the GPU (default false): the
+search clip, the motion analysis, NNEDI3 and the output side. The sub-switches `QTGMC_gpu_search`, `QTGMC_gpu_edi` and
+`QTGMC_gpu_out` are only for putting one part back on the CPU (tests, comparisons): a switch the script never sets follows
+`QTGMC_gpu`, an explicit `global QTGMC_gpu_edi = false` (etc.) keeps that part on the CPU. The GPU search clip and the GPU NNEDI3
+need cudafilters.dll; without it the script stops with an error that names the switch to set to false. The motion
 analysis goes through the wrappers `QTGMC_MSuper` / `QTGMC_MAnalyse` / `QTGMC_MRecalculate` (the `Cuda*` function with
 `QTGMC_gpu`, the CPU filter otherwise); the GPU output side calls CudaMSuper / CudaMCompensate / CudaMDegrain directly.
 CudaMAnalyse always runs the wavefront search (`meander=false`): its result equals the CPU QTGMC with
@@ -521,7 +545,8 @@ LanczosResize runs on the CPU, the analysis on the GPU), `pscrn` 2..4. `xflateMa
 they change on the CPU. No GPU path (creation error unless `cuda_cpu_fallback`): `temporal=true` (MAnalyse) and
 `pscrn` 0 / 1 (NNEDI3). `temporal=true` is not reproducible run to run with stock CPU QTGMC either.
 
-QTGMC returns normal frames. With `global QTGMC_gpu_out_tokens = true` (and `QTGMC_gpu_out`) it returns token frames
+QTGMC returns normal frames. With `global QTGMC_gpu_out_tokens = true` (the one switch that stays off with `QTGMC_gpu = true`, because it changes the
+returned frame type; it needs the GPU output side) it returns token frames
 instead, for a chain that goes on with Cuda* filters: the download after QTGMC and the upload of the next GPU filter
 are saved. It does so only where the output side ran on the GPU and nothing after it reads pixels; with `ShutterBlur`,
 `Border`, `ShowNoise`, `keep_tv_range` or `ShowSettings`, or when the GPU output side does not cover the settings,
@@ -529,8 +554,7 @@ QTGMC still returns normal frames. Either way the result can go straight into an
 uploaded), and `CudaDownload()` gives normal frames from both. Do not give the token frames to CPU filters.
 
 The Windows release bundle wraps this: `QTGMC_gpu_load.avsi` (source: `qtgmc\bundle\`) loads every DLL and script from
-its own folder and defines `QTGMC_gpu_on()` / `QTGMC_gpu_off()`, which set all the QTGMC GPU switches (`QTGMC_gpu`,
-`QTGMC_gpu_search`, `QTGMC_gpu_tokens`, `QTGMC_gpu_edi`, `QTGMC_gpu_out`) at once. `qtgmc\bundle\examples\` has example
+its own folder and defines `QTGMC_gpu_on()` (the same as `global QTGMC_gpu = true`) / `QTGMC_gpu_off()` (`QTGMC_gpu = false`). `qtgmc\bundle\examples\` has example
 scripts for QTGMC, a GPU / CPU comparison and frame-rate conversion (exact search and CudaNVOFAnalyse).
 
 ---
@@ -561,15 +585,17 @@ Read once per process.
 
 | Variable | Effect |
 |---|---|
+| `MVTOOLS_GPU_BACKEND` | `cuda` or `vulkan`: which GPU library the plugins load (default: `mvtools_cuda` when it finds an NVIDIA GPU, else `mvtools_gpu`, see "Vulkan") |
+| `MVG_VK_DEVICE` | Vulkan library only: the device to use, by index or part of its name |
 | `MVCUDA_DEVICE=n` | Use CUDA device n (it must have compute capability 6.0 or newer) |
 | `MVCUDA_CACHE_MB=n` | Fixed byte budget of the device frame registry (token frames, uploaded pictures and the super pyramids kept with them), in MB. Default: automatic; starts at 256 MB (or 128 frames, whichever is larger, at most 1024 MB) and grows while frames have to be made again, up to a third of the free device memory at first use, at most 4096 |
 | `MVCUDA_WAVE=0` | MAnalyse with `meander=false` uses the slice kernel instead of the wavefront kernel (for comparisons) |
 | `MVCUDA_SPIN` | Waits for the GPU spin a CPU core instead of sleeping |
 | `MVCUDA_TIMING` | Kernel timings to stderr |
 
-For comparisons only (same output, older or slower code forms): `MVCUDA_TM_PAR=0` (trymany refines one after the
-other), `MVCUDA_EXH_FAST=0` (no parallel exhaustive pass), `MVCUDA_SEARCH_PACK=0` / `MVCUDA_WAVE_PACK=0` (no packed
-SADs), `MVCUDA_SEARCH_FIX=0` (the general slice kernel also for the ring / hexagon / UMH searches of the QTGMC presets),
+For comparisons only (same output, older or slower code forms): `MVCUDA_EXH_FAST=0` (no parallel exhaustive pass),
+`MVCUDA_WAVE_PACK=0` (no packed SADs in the wavefront search), `MVCUDA_NNEDI3_MMA=0` (CudaNNEDI3 without the tensor
+cores), `MVCUDA_SEARCH_FIX=0` (the general slice kernel also for the ring / hexagon / UMH searches of the QTGMC presets),
 `MVCUDA_WAVE_FIX=0` (`meander=false` with the fixed searches of the QTGMC presets on the general wavefront kernel instead of
 the faster one),
 `MVCUDA_NOPIN` (no pinned host staging).

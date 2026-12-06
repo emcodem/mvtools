@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 34
+#define MVCUDA_API_VERSION 35
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -55,6 +55,7 @@ MVCUDA_API int mvcuda_selftest();
 #define MVCUDA_FEAT_QTGMC (1u << 15)      // CudaQtgmcSharpLimit / BackBlend / AddNoise
 #define MVCUDA_FEAT_NVOF (1u << 16)       // CudaNVOFAnalyse (NVIDIA optical-flow hardware)
 #define MVCUDA_FEAT_NVENC (1u << 17)      // CudaNVENCAnalyse (NVIDIA encoder hardware)
+#define MVCUDA_FEAT_GNSEARCH (1u << 18)  // CudaMAnalyseP (mvcuda_gnsearch_token)
 MVCUDA_API unsigned mvcuda_features(void);
 
 
@@ -75,6 +76,11 @@ typedef struct
   int chroma;                 // 0: Y plane only
   int rfilter;                // reduction filter of the first level: 4 (cubic) or 2 (bilinear filtered, the MSuper default)
   int sharp;                  // sub-pel filter, only 2 (Wiener) is implemented
+  // MSuper edgepad / edgepadV (luma samples, multiples of the chroma ratios; 0: none): the planes are laid out for
+  // width + edge_x by height + edge_y. Reduction, padding and sub-pel planes are built from the real width x height
+  // exactly as without edge padding; the extra right / bottom columns / rows of every plane (and sub-pel plane)
+  // repeat its last padded column / row.
+  int edge_x, edge_y;
 } MvCudaSuperParams;
 
 typedef struct
@@ -176,6 +182,58 @@ MVCUDA_API int mvcuda_analyse_host(const MvCudaSuperParams *sp, const MvCudaAnal
 // MVCUDA_TOKEN_GONE when a token was evicted (make it again and retry).
 MVCUDA_API int mvcuda_analyse_token(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, unsigned long long src_token,
   unsigned long long ref_token, int *payload, int payload_words);
+
+// ---- CudaMAnalyseP: the parallel block search (MAnalyseP), see mvcuda_gnsearch1_slang.cu ------------------------------
+// Optional export (feature MVCUDA_FEAT_GNSEARCH): a library without it has no CudaMAnalyseP.
+typedef struct
+{
+  int blk_x, blk_y, overlap_x, overlap_y; // block geometry of level 0
+  int n_blk_x, n_blk_y;                   // number of blocks of level 0
+  int n_levels;                           // pyramid levels searched (== levels of the super frame)
+  int lambda;                             // as MAnalyseP (not scaled by the block area)
+  int lsad;                               // already scaled by the block area (lsad * blkarea / 64)
+  int pnew, pzero, pglobal, plevel;       // as MAnalyseP
+  int use_global;                         // MAnalyseP global=true
+  // as MAnalyse: the search type and radius at level 0 (search, pelsearch) and at the coarser levels
+  // (search_coarse, searchparam; types 3 exhaustive and 4 hexagon), the bad-block rescue after level 0 (bad_sad
+  // scaled by the block area and the sample depth; bad_range > 0 UMH, < 0 expanding search, 0 off) and its scan order
+  int search, pel_search, search_coarse, search_param;
+  int bad_sad, bad_range, meander;
+  int chroma_sad_scale;                   // with sp->chroma: effective chroma SAD scale (>0 shift right, <0 shift left), as MAnalyse's
+  // field-based clips, as MAnalyse: the vertical shift of the zero and global vectors at level 0 (+-pel / 2 between fields
+  // of different parity, pel 2 / 4; else 0). Pair calls: the first direction's (the second one is the opposite).
+  int field_shift;
+  // 1 (single calls only): the payload holds on input the previous frame's payload (the same layout); each block's
+  // vector there is one more candidate of the block on every level (MAnalyse temporal=true)
+  int temporal;
+  // MAnalyse dct: 0 SAD, 5 SATD (the luma cost of every position; block sides multiples of 4)
+  int dct;
+} MvCudaGnParams;
+
+// The block geometries of the parallel search: MAnalyse's sizes that fit an 8x8, 16x16 or 32x32 layout (8x8, 8x4, 8x2,
+// 8x1, 16x16, 16x12, 16x8, 16x4, 16x2, 8x16, 32x32, 32x24, 32x16, 32x8, 16x32, 8x32), overlaps per axis 0, size / 4
+// or size / 2.
+static inline int mvcuda_gn_geometry_ok(int bx, int by, int ox, int oy)
+{
+  const int size_ok = (bx == 8 && (by == 8 || by == 4 || by == 2 || by == 1 || by == 16 || by == 32))
+    || (bx == 16 && (by == 16 || by == 12 || by == 8 || by == 4 || by == 2 || by == 32))
+    || (bx == 32 && (by == 32 || by == 24 || by == 16 || by == 8));
+  const int ox_ok = ox == 0 || (bx % 2 == 0 && ox == bx / 2) || (bx % 4 == 0 && ox == bx / 4);
+  const int oy_ok = oy == 0 || (by % 2 == 0 && oy == by / 2) || (by % 4 == 0 && oy == by / 4);
+  return size_ok && ox_ok && oy_ok;
+}
+
+// The whole search of one frame on the GPU, with the vector payload exactly as MAnalyseP writes it (the MAnalyse layout:
+// int32 [total words, 1], then per level, coarse to fine, [size, (vx, vy, sad) * blocks]). The pictures are device
+// frames (tokens); 8..16-bit luma (sp->chroma 0) or luma + chroma (sp->chroma 1: 4:2:0 / 4:2:2, gp->chroma_sad_scale),
+// blocks 16x16 with overlap 8, pel 1 or 2. MVCUDA_TOKEN_GONE when a token
+// was evicted.
+MVCUDA_API int mvcuda_gnsearch_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, unsigned long long src_token,
+  unsigned long long ref_token, int *payload, int payload_words);
+// Both directions of a frame pair in one launch (a against b into payload_ab, b against a into payload_ba), each payload
+// identical to mvcuda_gnsearch_token's.
+MVCUDA_API int mvcuda_gnsearch2_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, unsigned long long a_token,
+  unsigned long long b_token, int *payload_ab, int *payload_ba, int payload_words);
 
 // ---- vectors from NVIDIA's optical flow accelerator (cudafilters' CudaNVOFAnalyse, API 17), see mvcuda_nvof_vec.cu ------
 // NOT MAnalyse's search and not bit-exact with any CPU code: the median of NVOFA's flow under each block, at 1/pel pixel,
