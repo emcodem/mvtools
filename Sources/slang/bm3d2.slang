@@ -319,6 +319,11 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
     GroupMemoryBarrierWithGroupSync();
 
     const int rt = (ry - ty0) * tw + (rx - tx0); // the reference patch in the tile
+    // the reference patch in registers for the distance loops (halves the group-shared loads of the matching)
+    float rp[64];
+    [ForceUnroll]
+    for (int i = 0; i < 64; ++i)
+        rp[i] = b2_u[rt + (i >> 3) * tw + (i & 7)];
     int cur = 0;
     const int gb = team * K;                      // this reference's lists
 
@@ -347,8 +352,8 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
                     [ForceUnroll]
                     for (int k = 0; k < 8; k += 2)
                     {
-                        const float d0 = b2_u[rt + i * tw + k] - b2_u[ct + i * tw + k];
-                        const float d1 = b2_u[rt + i * tw + k + 1] - b2_u[ct + i * tw + k + 1];
+                        const float d0 = rp[i * 8 + k] - b2_u[ct + i * tw + k];
+                        const float d1 = rp[i * 8 + k + 1] - b2_u[ct + i * tw + k + 1];
                         e0 += d0 * d0;
                         e1 += d1 * d1;
                     }
@@ -402,8 +407,8 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
                             [ForceUnroll]
                             for (int k = 0; k < 8; k += 2)
                             {
-                                const float d0 = b2_u[rt + i * tw + k] - src[cg + i * stride + k];
-                                const float d1 = b2_u[rt + i * tw + k + 1] - src[cg + i * stride + k + 1];
+                                const float d0 = rp[i * 8 + k] - src[cg + i * stride + k];
+                                const float d1 = rp[i * 8 + k + 1] - src[cg + i * stride + k + 1];
                                 e0 += d0 * d0;
                                 e1 += d1 * d1;
                             }
