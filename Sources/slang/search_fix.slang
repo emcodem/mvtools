@@ -885,13 +885,15 @@ bool mv_ok(int cx, int cy, int dx_min, int dx_max, int dy_min, int dy_max)
     return (cx >= dx_min) & (cy >= dy_min) & (cx < dx_max) & (cy < dy_max);
 }
 
-// anti-diagonal form: the dispatch index of block (x, y): the left block (x - 1, y) is one dispatch earlier, the blocks
-// (x .. x + lag - 1, y - 1) of the row above at least one earlier, the bottom-right block (x + 1, y + 1), whose
-// interpolated vector is read, later. Smallest level (lag 2 everywhere): 3 per row, else 2 per row with the bottom row
-// (lag 2) one later.
+// anti-diagonal form: the dispatch index of block (x, y). A block reads the left block (x - 1, y), the blocks
+// (x .. x + lag - 1, y - 1) of the row above (lag 1: the up block; lag 2, the bottom row and the smallest level: also
+// the up-right one) and the interpolated vector of the bottom-right block (x + 1, y + 1), which must be written later.
+// Index x + y: left and up one earlier, bottom-right two later. Bottom row x + y + 1: up-right one earlier, and its
+// bottom-right readers (row above) are still two earlier. Smallest level (lag 2 on every row) x + 2 y: up-right one
+// earlier.
 int diag_index(FixArgs a, int x, int y)
 {
-    return x + (a.smallest != 0 ? 3 : 2) * y + ((a.smallest == 0 && y == a.n_blk_y - 1) ? 1 : 0);
+    return x + (a.smallest != 0 ? 2 : 1) * y + ((a.smallest == 0 && y == a.n_blk_y - 1) ? 1 : 0);
 }
 
 // WF: the calling wave waits until the row above has finished the blocks that block bx reads (every lane polls the
@@ -2298,7 +2300,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
     // WF 2 (anti-diagonal form): n_slices 0: the single block of this group (row y_lo + slice, x from the diagonal index),
     // else (1): all rows of the level in raster order, in this group
     const bool diag = WF == 2 && (BR > 0 || a.n_slices == 0);
-    const int band_b = a.prog_off + slice; // BR > 0: the band of this group; its tile index is rticket_off - band_b
+    const int band_b = a.prog_off + slice; // BR > 0: the band of this group (BR > 1: its tile index is rticket_off - band_b)
     int dgy = a.prog_off + slice;
     int seg_x0 = (diag && BR == 0) ? a.rticket_off - diag_index(a, 0, dgy) : 0; // first block of the segment
     int seg_n = diag ? 1 : a.n_blk_x;                                          // blocks of the segment in each row
@@ -2377,8 +2379,12 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
     {
         if (BR == 1)
         {
+            // row segment: dispatch d gives row y the diagonals [W d - (W - 1) y, + W) (W = n_slices, d = rticket_off).
+            // In block columns the segment starts at W d - (W - 1 + k) y (- 1 on the bottom row), k as in diag_index:
+            // the up block (x, y - 1) (k = 1) and the up-right block (x + 1, y - 1) (k = 2, bottom row) lie in an
+            // earlier dispatch, the bottom-right block (x + 1, y + 1) in a later one. W = 1: one diagonal per dispatch.
             const int y = band_b;
-            const int t0 = (a.rticket_off - band_b) * a.n_slices;
+            const int t0 = a.n_slices * a.rticket_off - (a.n_slices - 1) * band_b;
             const int d0 = diag_index(a, 0, min(y, a.n_blk_y - 1));
             const int xa = max(t0 - d0, 0), xb = min(t0 + a.n_slices - d0, a.n_blk_x);
             if (y >= a.n_blk_y || xa >= xb)
@@ -2904,13 +2910,15 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                         // [lo, hi]. The threshold never falls with the count: best_sad above the threshold of hi is bad for
                         // sure, at or below that of lo not bad; in between it is undecided and the CPU decides (bad flag).
                         // The whole level in this group (not diag): all rows above are complete, lo = hi.
-                        const int dk = a.smallest != 0 ? 3 : 2;
+                        // (row r < blky is never the bottom row: its blocks before this diagonal are x < t - diag_index(0, r);
+                        // band walker BR 1: before the first diagonal of row r's segment in this dispatch)
                         int lo = cnt, unfinished = 0;
                         for (int r = 0; r < blky; r++)
                         {
                             lo += ld_cg(pay, a.rowbad_off + r);
+                            const int tr = BR == 1 ? a.n_slices * a.rticket_off - (a.n_slices - 1) * r : diag_index(a, blkx, blky);
                             if (diag)
-                                unfinished += a.n_blk_x - clamp(diag_index(a, blkx, blky) - dk * r, 0, a.n_blk_x);
+                                unfinished += a.n_blk_x - clamp(tr - diag_index(a, 0, r), 0, a.n_blk_x);
                         }
                         const int64_t bs = int64_t(a.bad_sad);
                         const int64_t thr_lo = bs + bs * int64_t(lo) / 16;
@@ -4084,8 +4092,8 @@ void k_sgx_e8_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
 
 #else
 // band walker (see fix_body, BR): one group = BR teams of 256 threads, the block rows band_b * BR .. + BR - 1 of the level
-// (prog_off + group = the band, rticket_off = the dispatch index; tile w = dispatch - band), n_slices diagonals per
-// dispatch. Only used with meander = false and the whole-level tail excluded (small levels use k_sdiag16).
+// (prog_off + group = the band, rticket_off = the dispatch index; BR 1: row segment from the dispatch and the row, see
+// fix_body; BR > 1: tile w = dispatch - band), n_slices diagonals per dispatch. Only used with meander = false and the whole-level tail excluded (small levels use k_sdiag16).
 [ForceInline]
 void band_kernel<let PB : int, let BR : int>(int gtid, int slice, FixArgs a, BufTab<uint, 1> src0w, RefTab32<16> rw32,
     RefTab64<16> rw64, RWStructuredBuffer<int> pay, RWStructuredBuffer<int> glob)

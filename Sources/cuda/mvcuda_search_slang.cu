@@ -120,16 +120,21 @@ namespace mvc_slang_search
     d.meander = 0;
     d.interp_head = 0;
     d.glob_tail = 0;
-    const int nbx = d.n_blk_x, nby = d.n_blk_y, k = d.smallest ? 3 : 2;
+    // diagonal of block (x, y): x + k y (+ bshift on the bottom row), as diag_index in the kernel; k = 1 (the row above
+    // is needed up to the up block), 2 on the smallest level (up to the up-right block)
+    const int nbx = d.n_blk_x, nby = d.n_blk_y, k = d.smallest ? 2 : 1;
     const int bshift = d.smallest ? 0 : 1; // the bottom row of the levels with lag 1 comes one diagonal later
     const int last = nbx - 1 + k * (nby - 1) + bshift;
     const int diags = last + 1;
-    // a small level in one group (rows in raster order, no dispatch per diagonal) when that is cheaper
+    // a small level in one group (rows in raster order, no dispatch per diagonal) when that is cheaper. The default rule
+    // is a fixed function of the level size: at most 2 (nbx + c (nby - 1) + bshift) blocks, c = 3 on the smallest level,
+    // else 2 (independent of the diagonal schedule, so the same levels stay in the tail)
     static const int tail_blocks = [] {
       const char *e = getenv("MVG_SDIAG_TAIL");
       return e && e[0] ? atoi(e) : -1;
     }();
-    const bool tail = tail_blocks >= 0 ? nbx * nby <= tail_blocks : nbx * nby <= 2 * diags;
+    const int tail_span = nbx + (d.smallest ? 3 : 2) * (nby - 1) + bshift;
+    const bool tail = tail_blocks >= 0 ? nbx * nby <= tail_blocks : nbx * nby <= 2 * tail_span;
     const mvg::Kernel kern = bytes == 1 ? MVG_KERNEL(k_sdiag16_u8) : MVG_KERNEL(k_sdiag16_u16);
     // MVG_SDIAG_O1=0: one Args build per dispatch (the first form), to compare the host cost
     static const bool once = [] {
@@ -151,16 +156,23 @@ namespace mvc_slang_search
       return 1;
     }
     // MVG_SDIAG_R / MVG_SDIAG_W: the band walker (R teams = block rows per group, W diagonals per tile) for the levels that
-    // are not searched by the single-group tail; R 0 = one block per group, one diagonal per dispatch
-    static const int band_r = [] {
+    // are not searched by the single-group tail; R 0 or R 1 with W 1 = one block per group, one diagonal per dispatch.
+    // R 1: each group searches a row segment of W blocks, no group waits for another (see search_band16).
+    // Default Vulkan: R 1, W 3 (fewer dispatches per call at the same search time); CUDA: R 0
+#ifdef MVG_VULKAN
+    const int def_r = 1, def_w = 3;
+#else
+    const int def_r = 0, def_w = 1;
+#endif
+    static const int band_r = [&] {
       const char *e = getenv("MVG_SDIAG_R");
-      return e && e[0] ? atoi(e) : 0;
+      return e && e[0] ? atoi(e) : def_r;
     }();
-    static const int band_w = [] {
+    static const int band_w = [&] {
       const char *e = getenv("MVG_SDIAG_W");
-      return e && e[0] ? std::max(1, atoi(e)) : 1;
+      return e && e[0] ? std::max(1, atoi(e)) : def_w;
     }();
-    if (band_r > 0)
+    if (band_r > 1 || (band_r == 1 && band_w > 1))
     {
       const int n = search_band16(bytes, st, d, src0, refs, pay, glob, freq, band_r, band_w);
       diag_stats_search(false, n, t0);

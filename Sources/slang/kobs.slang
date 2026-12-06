@@ -182,16 +182,19 @@ void mt_body<T : IPix>(int x0, int y, int p, StructuredBuffer<T> a, StructuredBu
 // on a tile with a halo as large as the chain's reach (one row per vertical step, one row and column per RemoveGrain 20
 // step). Group-shared buffers are words (4 8-bit / 2 16-bit samples): the vertical steps work on whole words, the
 // other steps write whole words too (each thread makes all samples of a word), so no two threads write one word.
-static const int KT_X = 64;
+static const int KT_X8 = 64;  // tile width, 8-bit samples
+static const int KT_X16 = 32; // tile width, 16-bit containers (narrower tiles: more groups per multiprocessor)
 static const int KT_Y = 32;
 static const int KR_MAX = 9;
 static const int KC_MAX = 3;
-static const int KB_W = KT_X + 2 * KC_MAX + 2; // samples per buffer row (+ 2: whole words)
+// samples per buffer row: the tile and up to 4 (KC_MAX rounded up to whole words) on each side
+static const int KB_W8 = KT_X8 + 2 * KC_MAX + 2;
+static const int KB_W16 = KT_X16 + 2 * KC_MAX + 2;
 static const int KB_H = KT_Y + 2 * KR_MAX;
 static const int KO_NT = 256;
-// buffers: 0 diff, 1 / 2 ping-pong, 3 the first chain's result
-groupshared uint ko8[4][KB_H][KB_W / 4];
-groupshared uint ko16[4][KB_H][KB_W / 2];
+// buffers: 0 diff; then the two chains' steps go (0, 0) -> (1, 2) -> (3, 0) -> (1, 2) ...
+groupshared uint ko8[4][KB_H][KB_W8 / 4];
+groupshared uint ko16[4][KB_H][KB_W16 / 2];
 
 interface IKoSm
 {
@@ -207,6 +210,22 @@ struct KoSm16 : IKoSm
 {
     static uint ld(int b, int r, int w) { return ko16[b][r][w]; }
     static void st(int b, int r, int w, uint v) { ko16[b][r][w] = v; }
+}
+// smaller buffers for chains that reach at most 5 rows and 1 column (Rep 1, 3, 4, 31: QTGMC's defaults): less group-
+// shared memory per group, so more groups fit on a multiprocessor. Rows: KT_Y + 2 * 5; words: the tile plus one whole
+// word on each side.
+static const int KR_S = 5;
+groupshared uint ko8s[4][KT_Y + 2 * KR_S][KT_X8 / 4 + 2];
+groupshared uint ko16s[4][KT_Y + 2 * KR_S][KT_X16 / 2 + 2];
+struct KoSm8s : IKoSm
+{
+    static uint ld(int b, int r, int w) { return ko8s[b][r][w]; }
+    static void st(int b, int r, int w, uint v) { ko8s[b][r][w] = v; }
+}
+struct KoSm16s : IKoSm
+{
+    static uint ld(int b, int r, int w) { return ko16s[b][r][w]; }
+    static void st(int b, int r, int w, uint v) { ko16s[b][r][w] = v; }
 }
 
 // sample c of buffer row r
@@ -241,152 +260,217 @@ uint vmm<T : IPix>(uint a, uint b, bool is_max)
     return is_max ? vmax_u16x2(a, b) : vmin_u16x2(a, b);
 }
 
-// one step of a chain over the buffer region still valid (halo vr / vc around the tile): kind 0 vertical morph, 1 the
-// RemoveGrain 20 + min / max step; buffer row r, column c is plane row gy0 + r, column gx0 + c
-void kobs_step<T : IPix, S : IKoSm>(int src, int dst, int kind, bool is_max, int vr, int vc, KobsArgs k, int gx0,
-    int gy0, int w, int h, int tid)
+// The chain as operations (the same for both chains, chain 1 with the other directions): a run of nv vertical steps of
+// one direction is one operation (with the plane's edge rows repeated, nv steps are the min / max over the plane rows
+// of a 2 nv + 1 row window), a RemoveGrain 20 + min / max step another:
+//   V(n1, first) [R(first) if rg_first] V(n2, second) R(second) x od
+// Both chains run in the same steps (one barrier per operation), the last operation is computed for the tile only and
+// goes straight into the restore tables and the output. The buffer starts ca = C rounded up to whole words left of the
+// tile, so tile columns start on a word.
+static const int KNV = 3; // longest vertical run
+
+// operation j of the chain: kind 0 vertical run of nv steps, 1 RemoveGrain 20 + min / max; second: second direction
+void ko_op(KobsArgs k, int j, out int kind, out int nv, out bool second)
 {
-    const int r0 = k.R - vr + 1, r1 = k.R + KT_Y + vr - 1; // rows produced (one less halo row)
-    const int spw = 4 / int(sizeof(T));                    // samples per word
-    const int WPR = KB_W / spw;
-    if (kind == 0)
-    {
-        // whole buffer rows, word by word: columns outside the valid region (or the plane) get values no later step
-        // reads (a step reads its neighbour columns only inside the region it produced)
-        const int n = (r1 - r0) * WPR;
-        for (int i = tid; i < n; i += KO_NT)
-        {
-            const int r = r0 + i / WPR, wd = i % WPR;
-            const int gy = gy0 + r;
-            if (gy < 0 || gy >= h)
-                continue;
-            const uint v = S.ld(src, r, wd);
-            const uint up = gy > 0 ? S.ld(src, r - 1, wd) : v, dn = gy < h - 1 ? S.ld(src, r + 1, wd) : v;
-            S.st(dst, r, wd, vmm<T>(v, vmm<T>(up, dn, is_max), is_max));
-        }
+    kind = 0;
+    nv = k.n1;
+    second = false;
+    if (j == 0)
         return;
-    }
-    // columns c0 .. c1 - 1, in whole words: samples outside the region or the plane keep the source sample (never read)
-    const int c0 = k.C - vc + 1, c1 = k.C + KT_X + vc - 1;
-    const int w0 = c0 / spw, nw = (c1 - 1) / spw - w0 + 1;
-    const int n = (r1 - r0) * nw;
-    const float rn = 1.0f / float(nw);
-    for (int i = tid; i < n; i += KO_NT)
+    int i = j - 1;
+    if (k.rg_first != 0)
     {
-        int ww;
-        const int r = r0 + div_rc(i, nw, rn, ww);
-        const int wd = w0 + ww;
-        const int gy = gy0 + r;
-        int out[4] = { 0, 0, 0, 0 };
-        [ForceUnroll]
-        for (int e = 0; e < 4; e++)
+        if (i == 0)
         {
-            if (e < spw)
-            {
-                const int c = wd * spw + e, gx = gx0 + c;
-                const int v = ko_get<T, S>(src, r, c);
-                int res = v;
-                if (c >= c0 && c < c1 && gy >= 0 && gy < h && gx >= 0 && gx < w)
-                {
-                    // QTGMC_deflate / inflate: mt_logic(c, c.RemoveGrain(20), "min" / "max"), RemoveGrain borders copied
-                    int rg = v;
-                    if (gx > 0 && gy > 0 && gx < w - 1 && gy < h - 1)
-                        rg = rg20<T>(uint(ko_get<T, S>(src, r - 1, c - 1) + ko_get<T, S>(src, r - 1, c)
-                            + ko_get<T, S>(src, r - 1, c + 1) + ko_get<T, S>(src, r, c - 1) + v
-                            + ko_get<T, S>(src, r, c + 1) + ko_get<T, S>(src, r + 1, c - 1) + ko_get<T, S>(src, r + 1, c)
-                            + ko_get<T, S>(src, r + 1, c + 1) + 4));
-                    res = is_max ? max(v, rg) : min(v, rg);
-                }
-                out[e] = res;
-            }
+            kind = 1;
+            nv = 0;
+            return;
         }
-        S.st(dst, r, wd, ko_pack<T>(out));
+        i--;
     }
+    second = true;
+    kind = i == 0 ? 0 : 1;
+    nv = i == 0 ? k.n2 : 0;
+}
+
+// sample e of a buffer word
+int ko_ws<T : IPix>(uint v, int e)
+{
+    if (sizeof(T) == 1)
+        return int((v >> (8 * e)) & 0xffu);
+    return int((v >> (16 * e)) & 0xffffu);
+}
+
+// vertical run: word wd of buffer row r (plane row gy0 + r inside the plane), the min / max over the plane rows
+// gy - nv .. gy + nv
+uint ko_vrun<T : IPix, S : IKoSm>(int src, int r, int wd, int nv, bool is_max, int gy0, int h)
+{
+    const int gy = gy0 + r;
+    uint v = S.ld(src, r, wd);
+    [ForceUnroll]
+    for (int t = 1; t <= KNV; t++)
+    {
+        if (t <= nv)
+        {
+            const uint up = S.ld(src, max(gy - t, 0) - gy0, wd), dn = S.ld(src, min(gy + t, h - 1) - gy0, wd);
+            v = vmm<T>(v, vmm<T>(up, dn, is_max), is_max);
+        }
+    }
+    return v;
+}
+
+// QTGMC_deflate / inflate (mt_logic(c, c.RemoveGrain(20), "min" / "max"), RemoveGrain borders copied) of word wd of
+// buffer row r from the 3 x 3 words around it; samples outside the columns c0 .. c1 - 1 or the plane are not defined
+// (never read)
+uint ko_rword<T : IPix, S : IKoSm>(int src, int r, int wd, bool is_max, int c0, int c1, int gx0, int gy0, int w, int h,
+    int wpr)
+{
+    const int spw = 4 / int(sizeof(T));
+    const int gy = gy0 + r;
+    const int wl = max(wd - 1, 0), wr = min(wd + 1, wpr - 1);
+    uint L[3], M[3], Q[3]; // rows r - 1, r, r + 1 of the words wd - 1, wd, wd + 1
+    [ForceUnroll]
+    for (int i = 0; i < 3; i++)
+    {
+        L[i] = S.ld(src, r - 1 + i, wl);
+        M[i] = S.ld(src, r - 1 + i, wd);
+        Q[i] = S.ld(src, r - 1 + i, wr);
+    }
+    const bool rows_in = gy > 0 && gy < h - 1;
+    int out[4] = { 0, 0, 0, 0 };
+    [ForceUnroll]
+    for (int q = 0; q < 4; q++)
+    {
+        if (q < spw)
+        {
+            const int c = wd * spw + q, gx = gx0 + c;
+            const int v = ko_ws<T>(M[1], q);
+            int res = v;
+            if (c >= c0 && c < c1 && gy >= 0 && gy < h && gx >= 0 && gx < w)
+            {
+                int rg = v;
+                if (rows_in && gx > 0 && gx < w - 1)
+                {
+                    int sum = 4;
+                    [ForceUnroll]
+                    for (int i = 0; i < 3; i++)
+                        sum += (q > 0 ? ko_ws<T>(M[i], q - 1) : ko_ws<T>(L[i], spw - 1)) + ko_ws<T>(M[i], q)
+                            + (q < spw - 1 ? ko_ws<T>(M[i], q + 1) : ko_ws<T>(Q[i], 0));
+                    rg = rg20<T>(uint(sum));
+                }
+                res = is_max ? max(v, rg) : min(v, rg);
+            }
+            out[q] = res;
+        }
+    }
+    return ko_pack<T>(out);
 }
 
 void kobs_body<T : IPix, S : IKoSm>(int tid, int bx, int by, int p, StructuredBuffer<T> inp, StructuredBuffer<T> rf,
     RWStructuredBuffer<T> d, StructuredBuffer<T> lut1, StructuredBuffer<T> lut2, KobsArgs k)
 {
     const int w = k.g.w[p], h = k.g.h[p], pitch = k.g.pitch[p], base = k.g.off[p];
-    const int tx0 = bx * KT_X, ty0 = by * KT_Y;
+    const int KTX = sizeof(T) == 1 ? KT_X8 : KT_X16; // tile width
+    const int tx0 = bx * KTX, ty0 = by * KT_Y;
     const int maxv = k.maxv, half = k.half, n = maxv + 1;
     if (tx0 >= w || ty0 >= h)
         return;
     if (k.active[p] == 0)
     {
-        for (int i = tid; i < KT_X * KT_Y; i += KO_NT)
+        for (int i = tid; i < KTX * KT_Y; i += KO_NT)
         {
-            const int x = tx0 + i % KT_X, y = ty0 + i / KT_X;
+            const int x = tx0 + i % KTX, y = ty0 + i / KTX;
             if (x < w && y < h)
                 d[base + y * pitch + x] = inp[base + y * pitch + x];
         }
         return;
     }
     const int spw = 4 / int(sizeof(T));
-    const int gx0 = tx0 - k.C, gy0 = ty0 - k.R; // plane coordinates of buffer [0][0]
-    const int rows = KT_Y + 2 * k.R, cols = KT_X + 2 * k.C;
-    const int wcols = (cols + spw - 1) / spw;
-    const float rw = 1.0f / float(wcols);
+    const int ca = (k.C + spw - 1) / spw * spw;
+    const int gx0 = tx0 - ca, gy0 = ty0 - k.R; // plane coordinates of buffer [0][0]
+    const int rows = KT_Y + 2 * k.R;
+    const int wpr = (KTX + 2 * ca) / spw;
+    const float rw = 1.0f / float(wpr);
     // mt_makediff(Ref, Input), whole words (samples outside the plane: 0, never read)
-    for (int i = tid; i < rows * wcols; i += KO_NT)
+    for (int i = tid; i < rows * wpr; i += KO_NT)
     {
         int wd;
-        const int r = div_rc(i, wcols, rw, wd), gy = gy0 + r;
+        const int r = div_rc(i, wpr, rw, wd), gy = gy0 + r;
         int v[4] = { 0, 0, 0, 0 };
         [ForceUnroll]
         for (int e = 0; e < 4; e++)
         {
-            const int c = wd * spw + e, gx = gx0 + c;
-            if (e < spw && c < cols && gy >= 0 && gy < h && gx >= 0 && gx < w)
+            const int gx = gx0 + wd * spw + e;
+            if (e < spw && gy >= 0 && gy < h && gx >= 0 && gx < w)
                 v[e] = clipv(T.get(rf[base + gy * pitch + gx]) - T.get(inp[base + gy * pitch + gx]) + half, maxv);
         }
         S.st(0, r, wd, ko_pack<T>(v));
     }
     GroupMemoryBarrierWithGroupSync();
-    int cur = 0;
-    for (int chain = 0; chain < 2; chain++)
+    // stored operations, both chains per step; (s0, s1): the chains' buffers, hr / hc: halo rows / columns still valid
+    const int nops = 2 + k.rg_first + k.od;
+    int s0 = 0, s1 = 0, hr = k.R, hc = k.C;
+    for (int j = 0; j < nops - 1; j++)
     {
-        // chain 0: positive differences (inpand first) into buffer 3; chain 1: negative (expand first), result in cur
-        const bool first_max = chain == 1;
-        cur = 0;
-        int vr = k.R, vc = k.C;
-        const int nsteps = k.n1 + k.rg_first + k.n2 + k.od;
-        for (int s = 0; s < nsteps; s++)
+        int kind, nv;
+        bool second;
+        ko_op(k, j, kind, nv, second);
+        const int d0 = s0 == 1 ? 3 : 1, d1 = s1 == 2 ? 0 : 2;
+        const int orow = hr - (kind == 0 ? nv : 1), ocol = hc - kind; // halo of the result
+        const int r0 = k.R - orow, nr = KT_Y + 2 * orow;
+        const int c0 = ca - ocol, c1 = ca + KTX + ocol;
+        const int w0 = c0 / spw, nw = (c1 - 1) / spw - w0 + 1;
+        const int nc = nr * nw; // items per chain; warps stay within one chain
+        const float rn = 1.0f / float(nw);
+        for (int i = tid; i < 2 * nc; i += KO_NT)
         {
-            const int kind = s < k.n1 ? 0 : (s < k.n1 + k.rg_first ? 1 : (s < k.n1 + k.rg_first + k.n2 ? 0 : 1));
-            const bool is_max = s < k.n1 + k.rg_first ? first_max : !first_max;
-            const int outb = cur == 1 ? 2 : 1;
-            kobs_step<T, S>(cur, outb, kind, is_max, vr, vc, k, gx0, gy0, w, h, tid);
-            GroupMemoryBarrierWithGroupSync();
-            cur = outb;
-            vr--;
-            if (kind != 0)
-                vc--;
+            const int chain = i >= nc ? 1 : 0;
+            int ww;
+            const int r = r0 + div_rc(i - chain * nc, nw, rn, ww);
+            const int wd = w0 + ww, gy = gy0 + r;
+            if (gy < 0 || gy >= h)
+                continue; // rows outside the plane are never read
+            const bool is_max = chain == 0 ? second : !second; // chain 0: positive differences, inpand first
+            const int src = chain == 0 ? s0 : s1;
+            const uint v = kind == 0 ? ko_vrun<T, S>(src, r, wd, nv, is_max, gy0, h)
+                                     : ko_rword<T, S>(src, r, wd, is_max, c0, c1, gx0, gy0, w, h, wpr);
+            S.st(chain == 0 ? d0 : d1, r, wd, v);
         }
-        if (chain == 0)
+        GroupMemoryBarrierWithGroupSync();
+        s0 = d0;
+        s1 = d1;
+        hr = orow;
+        hc = ocol;
+    }
+    // the last operation (second direction) for the tile's words, then restore = diff.mt_lutxy(choke1, expr1)
+    // .mt_lutxy(choke2, expr2) and Input.mt_adddiff(restore); the diff again from the frames (its buffer is reused)
+    int kind, nv;
+    bool second;
+    ko_op(k, nops - 1, kind, nv, second);
+    const int l1 = p != 0 ? k.lut1_c : 0, l2 = p != 0 ? k.lut2_c : 0;
+    const int tw = KTX / spw, w0 = ca / spw;
+    for (int i = tid; i < tw * KT_Y; i += KO_NT)
+    {
+        const int wd = w0 + i % tw, r = k.R + i / tw;
+        const int y = gy0 + r;
+        if (y >= h || gx0 + wd * spw >= w)
+            continue;
+        const uint v0 = kind == 0 ? ko_vrun<T, S>(s0, r, wd, nv, true, gy0, h)
+                                  : ko_rword<T, S>(s0, r, wd, true, ca, ca + KTX, gx0, gy0, w, h, wpr);
+        const uint v1 = kind == 0 ? ko_vrun<T, S>(s1, r, wd, nv, false, gy0, h)
+                                  : ko_rword<T, S>(s1, r, wd, false, ca, ca + KTX, gx0, gy0, w, h, wpr);
+        [ForceUnroll]
+        for (int q = 0; q < 4; q++)
         {
-            // the tile's words (columns C .. C + KT_X - 1 and the rest of their words)
-            const int w0 = k.C / spw, nw = (k.C + KT_X - 1) / spw - w0 + 1;
-            for (int i = tid; i < KT_Y * nw; i += KO_NT)
+            const int x = gx0 + wd * spw + q;
+            if (q < spw && x < w)
             {
-                const int r = k.R + i / nw, wd = w0 + i % nw;
-                S.st(3, r, wd, S.ld(cur, r, wd));
-            }
-            GroupMemoryBarrierWithGroupSync();
-        }
-        else
-        {
-            // restore = diff.mt_lutxy(choke1, expr1).mt_lutxy(choke2, expr2); Input.mt_adddiff(restore)
-            const int l1 = p != 0 ? k.lut1_c : 0, l2 = p != 0 ? k.lut2_c : 0;
-            for (int i = tid; i < KT_X * KT_Y; i += KO_NT)
-            {
-                const int r = k.R + i / KT_X, c = k.C + i % KT_X, x = tx0 + i % KT_X, y = ty0 + i / KT_X;
-                if (x >= w || y >= h)
-                    continue;
-                const int t1 = lut_at<T>(lut1, l1, n, ko_get<T, S>(0, r, c), ko_get<T, S>(3, r, c));
-                const int t2 = lut_at<T>(lut2, l2, n, t1, ko_get<T, S>(cur, r, c));
                 const int o = base + y * pitch + x;
-                d[o] = T.make(clipv(T.get(inp[o]) + t2 - half, maxv));
+                const int iv = T.get(inp[o]);
+                const int df = clipv(T.get(rf[o]) - iv + half, maxv);
+                const int t1 = lut_at<T>(lut1, l1, n, df, ko_ws<T>(v0, q));
+                const int t2 = lut_at<T>(lut2, l2, n, t1, ko_ws<T>(v1, q));
+                d[o] = T.make(clipv(iv + t2 - half, maxv));
             }
         }
     }
@@ -493,7 +577,7 @@ void sharp_body<T : IPix>(int tid, int bx, int by, int p, StructuredBuffer<T> ed
 }
 
 // ---- entry points ----------------------------------------------------------------------------------------------------
-#define KOBS_ENTRIES(SUF, T, SM) \
+#define KOBS_ENTRIES(SUF, T, SM, SMS) \
 [shader("compute")] [numthreads(128, 1, 1)] \
 void k_ko_rg_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> s, \
     uniform StructuredBuffer<uint> sw, uniform RWStructuredBuffer<T> d, uniform RWStructuredBuffer<T.Word4> dw, \
@@ -516,6 +600,13 @@ void k_ko_kobs_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, unifo
 { \
     kobs_body<T, SM>(int(tid.x), int(gid.x), int(gid.y), int(gid.z), inp, rf, d, lut1, lut2, k); \
 } \
+[shader("compute")] [numthreads(KO_NT, 1, 1)] \
+void k_ko_kobs_s_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> inp, \
+    uniform StructuredBuffer<T> rf, uniform RWStructuredBuffer<T> d, uniform StructuredBuffer<T> lut1, \
+    uniform StructuredBuffer<T> lut2, uniform KobsArgs k) \
+{ \
+    kobs_body<T, SMS>(int(tid.x), int(gid.x), int(gid.y), int(gid.z), inp, rf, d, lut1, lut2, k); \
+} \
 [shader("compute")] [numthreads(SL_NT, 1, 1)] \
 void k_ko_sharp_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> edi, \
     uniform StructuredBuffer<T> d1, uniform StructuredBuffer<T> d2, uniform StructuredBuffer<T> r0, \
@@ -526,5 +617,5 @@ void k_ko_sharp_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, unif
     sharp_body<T>(int(tid.x), int(gid.x), int(gid.y), int(gid.z), edi, d1, d2, r0, r1, r2, r3, r4, dst, lut, lutp, k); \
 }
 
-KOBS_ENTRIES(u8, uint8_t, KoSm8)
-KOBS_ENTRIES(u16, uint16_t, KoSm16)
+KOBS_ENTRIES(u8, uint8_t, KoSm8, KoSm8s)
+KOBS_ENTRIES(u16, uint16_t, KoSm16, KoSm16s)

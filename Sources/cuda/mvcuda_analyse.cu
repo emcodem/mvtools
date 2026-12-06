@@ -528,8 +528,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
 #ifdef MVG_VULKAN
   static const bool merge_allowed = [] {
     const char *e = getenv("MVG_AN_MERGE");
-    const char *r = getenv("MVG_SDIAG_R");
-    return !(e && e[0] == '0') && !(r && atoi(r) > 0);
+    return !(e && e[0] == '0');
   }();
   const bool merge = diag && merge_allowed && h_stage && dup_k <= 1;
 #else

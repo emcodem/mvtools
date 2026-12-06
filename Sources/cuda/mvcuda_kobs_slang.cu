@@ -94,7 +94,10 @@ namespace mvc_slang_ko
     mvg::Args a;
     a.ro("inp", (const uint8_t *)k.in[0].p).ro("rf", (const uint8_t *)k.rf[0].p).rw("d", (uint8_t *)k.d[0].p)
       .ro("lut1", (const uint8_t *)k.lut1[0]).ro("lut2", (const uint8_t *)k.lut2[0]).val("k", v);
-    mvg::dispatch(KO_K(kobs), grid, dim3(256), st, a);
+    // chains that reach at most 5 rows and 1 column: the variant with smaller group-shared buffers (more groups per
+    // multiprocessor)
+    const bool small = k.R <= 5 && k.C <= 1;
+    mvg::dispatch(small ? KO_K(kobs_s) : KO_K(kobs), grid, dim3(256), st, a);
   }
 
   void sharp(const SlPlanes &k, int planes, int bps, dim3 grid, cudaStream_t st)
