@@ -210,14 +210,28 @@ typedef struct
   int dct;
 } MvCudaGnParams;
 
-// The block geometries of the parallel search: MAnalyse's sizes that fit an 8x8, 16x16 or 32x32 layout (8x8, 8x4, 8x2,
-// 8x1, 16x16, 16x12, 16x8, 16x4, 16x2, 8x16, 32x32, 32x24, 32x16, 32x8, 16x32, 8x32), overlaps per axis 0, size / 4
-// or size / 2.
-static inline int mvcuda_gn_geometry_ok(int bx, int by, int ox, int oy)
+// The block sizes of the parallel search with a fixed lane layout: MAnalyse's sizes that fit an 8x8, 16x16 or 32x32
+// layout (8x8, 8x4, 8x2, 8x1, 16x16, 16x12, 16x8, 16x4, 16x2, 8x16, 32x32, 32x24, 32x16, 32x8, 16x32, 8x32).
+static inline int mvcuda_gn_layout_fixed(int bx, int by)
 {
-  const int size_ok = (bx == 8 && (by == 8 || by == 4 || by == 2 || by == 1 || by == 16 || by == 32))
+  return (bx == 8 && (by == 8 || by == 4 || by == 2 || by == 1 || by == 16 || by == 32))
     || (bx == 16 && (by == 16 || by == 12 || by == 8 || by == 4 || by == 2 || by == 32))
     || (bx == 32 && (by == 32 || by == 24 || by == 16 || by == 8));
+}
+
+// The block geometries of the parallel search: the fixed-layout sizes and MAnalyse's sizes of the widths 4, 12, 24, 48
+// and 64 plus 16x64 / 32x64 (the any-geometry kernels: 64x64, 64x48, 64x32, 64x16, 48x64, 48x48, 48x24, 48x12, 32x64,
+// 24x48, 24x32, 24x24, 24x12, 24x6, 16x64, 12x48, 12x24, 12x16, 12x12, 12x6, 12x3, 4x8, 4x4, 4x2), overlaps per axis
+// 0, size / 4 or size / 2.
+static inline int mvcuda_gn_geometry_ok(int bx, int by, int ox, int oy)
+{
+  const int size_ok = mvcuda_gn_layout_fixed(bx, by)
+    || (bx == 64 && (by == 64 || by == 48 || by == 32 || by == 16))
+    || (bx == 48 && (by == 64 || by == 48 || by == 24 || by == 12))
+    || ((bx == 32 || bx == 16) && by == 64)
+    || (bx == 24 && (by == 48 || by == 32 || by == 24 || by == 12 || by == 6))
+    || (bx == 12 && (by == 48 || by == 24 || by == 16 || by == 12 || by == 6 || by == 3))
+    || (bx == 4 && (by == 8 || by == 4 || by == 2));
   const int ox_ok = ox == 0 || (bx % 2 == 0 && ox == bx / 2) || (bx % 4 == 0 && ox == bx / 4);
   const int oy_ok = oy == 0 || (by % 2 == 0 && oy == by / 2) || (by % 4 == 0 && oy == by / 4);
   return size_ok && ox_ok && oy_ok;

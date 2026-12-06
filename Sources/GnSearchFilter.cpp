@@ -151,12 +151,16 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
       "(height + 2 vpad) x pel at most 16383", me, sp.nWidth, sp.nHeight, sp.nHPad, sp.nVPad, sp.nPel);
   if (chroma && (sp.nModeYUV & UPLANE) == 0)
     env->ThrowError("%s: chroma=true needs a super clip with chroma (MSuper chroma=true)", me);
-  // block geometry: MAnalyse's sizes within 32x32 (blksize x blksizeV: 8x8, 8x4, 8x2, 8x1, 8x16, 8x32, 16x16, 16x12,
-  // 16x8, 16x4, 16x2, 16x32, 32x32, 32x24, 32x16, 32x8), overlap / overlapV 0, a quarter or half of the size
+  // block geometry: MAnalyse's sizes except the widths 2, 3 and 6 (blksize x blksizeV: 4x8, 4x4, 4x2, 8x32, 8x16, 8x8,
+  // 8x4, 8x2, 8x1, 12x48, 12x24, 12x16, 12x12, 12x6, 12x3, 16x64, 16x32, 16x16, 16x12, 16x8, 16x4, 16x2, 24x48, 24x32,
+  // 24x24, 24x12, 24x6, 32x64, 32x32, 32x24, 32x16, 32x8, 48x64, 48x48, 48x24, 48x12, 64x64, 64x48, 64x32, 64x16),
+  // overlap / overlapV 0, a quarter or half of the size
   if (!mvcuda_gn_geometry_ok(blksize, blksizeV, overlap, overlapV))
-    env->ThrowError("%s: block %dx%d with overlap %d / overlapV %d is not supported: blksize x blksizeV 8x8, 8x4, 8x2, 8x1, "
-      "8x16, 8x32, 16x16, 16x12, 16x8, 16x4, 16x2, 16x32, 32x32, 32x24, 32x16 or 32x8, overlap / overlapV 0, a quarter "
-      "or a half of blksize / blksizeV", me, blksize, blksizeV, overlap, overlapV);
+    env->ThrowError("%s: block %dx%d with overlap %d / overlapV %d is not supported: blksize x blksizeV 4x8, 4x4, 4x2, "
+      "8x32, 8x16, 8x8, 8x4, 8x2, 8x1, 12x48, 12x24, 12x16, 12x12, 12x6, 12x3, 16x64, 16x32, 16x16, 16x12, 16x8, 16x4, "
+      "16x2, 24x48, 24x32, 24x24, 24x12, 24x6, 32x64, 32x32, 32x24, 32x16, 32x8, 48x64, 48x48, 48x24, 48x12, 64x64, "
+      "64x48, 64x32 or 64x16, overlap / overlapV 0, a quarter or a half of blksize / blksizeV", me, blksize, blksizeV,
+      overlap, overlapV);
   // search parameters as MAnalyse
   if (search < 0 || search > 7)
     env->ThrowError("%s: search must be between 0 and 7", me);

@@ -508,8 +508,11 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // _e / _ec kernels); the tile (cells) kernels only for 16 / 8, the others one wave per block on every level
   // rectangular blocks (blk_y != blk_x) run in the layout of the smallest square that holds them (8x8, 16x16 or 32x32;
   // the lanes outside the block are masked)
+  // the other sizes (widths 4, 12, 24, 48, 64, heights 64; bg): the any-geometry kernels (_w luma, _wc luma + chroma)
+  // on every level, single searches only (a pair runs as two single searches)
   const int bmax = gp->blk_x > gp->blk_y ? gp->blk_x : gp->blk_y;
-  const bool b32 = bmax > 16, b8 = bmax == 8;
+  const bool bg = !mvcuda_gn_layout_fixed(gp->blk_x, gp->blk_y);
+  const bool b32 = !bg && bmax > 16, b8 = !bg && bmax == 8;
   const int ov = gp->overlap_x, step = gp->blk_x - ov;
   const int ovv = gp->overlap_y, stepv = gp->blk_y - ovv;
   const bool tiles = gp->blk_x == 16 && step == 8 && gp->blk_y == 16 && stepv == 8;
@@ -604,7 +607,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // 4:4:4 chroma (c4): the _c4 / _bc4 / _ec4 kernels of the block layout, SAD or SATD (_d) (single searches only)
 #define G1K4S(k) (dct ? G1KS(k) : px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k))
 #define G1K4(k) (b32 ? G1K4S(k##_bc4) : b8 ? G1K4S(k##_ec4) : G1K4S(k##_c4))
-#define G1KX(k) (c4 ? G1K4(k) : dct ? G1KD(k) : G1KB(k))
+  // the any-geometry kernels (bg): single form; luma or with chroma (any subsampling), SAD or SATD (_d)
+#define G1KW1(k) (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k))
+#define G1KW(k) (dct ? (ch ? G1KW1(k##_wc_d) : G1KW1(k##_w_d)) : ch ? G1KW1(k##_wc) : G1KW1(k##_w))
+#define G1KX(k) (bg ? G1KW(k) : c4 ? G1K4(k) : dct ? G1KD(k) : G1KB(k))
   std::shared_ptr<mvc::DevSuper> s_src, s_ref;
   int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
@@ -815,7 +821,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         // single-form kernels; a pair runs the pass once per search, the second with source and reference swapped into
         // the second payload
 #define G1KQ(k) (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k))
-#define G1KN(k) (c4 ? G1K4(k) : dct ? G1KD(k) : b32 ? (ch ? G1KQ(k##_bc) : G1KQ(k##_b)) \
+#define G1KN(k) (bg ? G1KW(k) : c4 ? G1K4(k) : dct ? G1KD(k) : b32 ? (ch ? G1KQ(k##_bc) : G1KQ(k##_b)) \
                  : b8 ? (ch ? G1KQ(k##_ec) : G1KQ(k##_e)) : ch ? G1KQ(k##_c) : G1KQ(k))
         for (unsigned z = 0; z < gz; z++)
         {
@@ -860,7 +866,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         // single-form kernels (one wave per block, the level's pel); a pair runs the pass once per search, the second
         // with source and reference swapped into the second payload (pair kernels: the opposite field shift)
 #define G1KQ(k) (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k))
-#define G1KF(k) (c4 ? G1K4(k) : dct ? G1KD(k) : b32 ? (ch ? G1KQ(k##_bc) : G1KQ(k##_b)) \
+#define G1KF(k) (bg ? G1KW(k) : c4 ? G1K4(k) : dct ? G1KD(k) : b32 ? (ch ? G1KQ(k##_bc) : G1KQ(k##_b)) \
                  : b8 ? (ch ? G1KQ(k##_ec) : G1KQ(k##_e)) : ch ? G1KQ(k##_c) : G1KQ(k))
         for (unsigned z = 0; z < gz; z++)
         {
@@ -963,9 +969,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       else
         k.ro("cs", (const uint32_t *)sa->block).ro("cr", (const uint32_t *)sb->block);
     }
-    else if (b32 || b8 || dct)
+    else if (b32 || b8 || bg || dct)
     {
-      // the _b / _e / _d kernels take the chroma parameters too (unused): the luma planes
+      // the _b / _e / _w / _d kernels take the chroma parameters too (unused): the luma planes
       if (x2)
         k.ro("ca", (const uint32_t *)ps.sub[0]).ro("cb", (const uint32_t *)pr.sub[0]);
       else
@@ -1034,7 +1040,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // all; never waiting for one); else it defers the call. When a batch is done, the oldest deferred caller issues the
   // next one (its op again). With one call at a time (Prefetch 1) nothing is in flight: the call runs on its own.
   G1Job job;
-  const bool batching = !rc && pair && pair_kernels() && !dct && !c4 && vk_batch() > 1;
+  const bool batching = !rc && pair && pair_kernels() && !dct && !c4 && !bg && vk_batch() > 1;
   if (batching)
   {
     job.key.assign((const char *)sp, sizeof *sp);
@@ -1162,7 +1168,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           if (e == cudaSuccess)
             e = issue_seq(st, false, s_src.get(), s_ref.get(), d_pay, nullptr);
         }
-        else if (pair_kernels() && !dct && !c4)
+        else if (pair_kernels() && !dct && !c4 && !bg)
           e = issue_seq(st, true, s_src.get(), s_ref.get(), d_pay, d_pay2);
         else
         {
@@ -1341,6 +1347,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 #undef G1KD
 #undef G1K4S
 #undef G1K4
+#undef G1KW1
+#undef G1KW
 #undef G1KX
   // leased_call has waited for the stream in every case
 #ifdef MVG_VULKAN
