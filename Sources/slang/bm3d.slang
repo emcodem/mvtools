@@ -183,6 +183,41 @@ void bm3d_atomic(RWStructuredBuffer<float> b, int i, float v)
     }
 }
 
+// A position in src that the block matching loops walk as the original walks its pointers (CUDA: the address, so the
+// loops step it like a pointer; other targets: the element index)
+uint64_t bm3d_at(StructuredBuffer<float> b, int i)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "((unsigned long long)(&(($0)[$1])))";
+    default:
+        return uint64_t(i);
+    }
+}
+// the position n elements further (n: a small constant or a row stride)
+uint64_t bm3d_adv(uint64_t a, int n)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "((unsigned long long)((const float *)($0) + ($1)))";
+    default:
+        return uint64_t(int64_t(a) + n);
+    }
+}
+// element k after position a
+float bm3d_ld(StructuredBuffer<float> b, uint64_t a, int k)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__ldg((const float *)($1) + ($2))";
+    default:
+        return b[int(a) + k];
+    }
+}
+
 // ---- 1-D transforms -------------------------------------------------------------------------------------------------
 // FMA(a, b, c) = a * b + c, FMS(a, b, c) = a * b - c, FNMS(a, b, c) = c - a * b (contracted by the compiler as in the
 // original)
@@ -487,15 +522,15 @@ void bm3d_body<let TEMPORAL : bool, let CHROMA : bool, let FINAL : bool>(int bx,
         const int top = max(y - bm_range, 0);
         const int bottom = min(y + bm_range, height - 8);
 
-        int srcp_row = srcpc + top * stride + left;
+        uint64_t srcp_row = bm3d_at(src, srcpc + top * stride + left);
         for (int row_i = top; row_i <= bottom; ++row_i)
         {
-            int srcp_col = srcp_row;
+            uint64_t srcp_col = srcp_row;
             for (int col_i = left; col_i <= right; ++col_i)
             {
                 float errors[2] = { 0.0f, 0.0f };
 
-                const int srcp = srcp_col;
+                const uint64_t srcp = srcp_col;
 
                 // promote coherent execution
                 bm3d_sync(membermask);
@@ -503,7 +538,7 @@ void bm3d_body<let TEMPORAL : bool, let CHROMA : bool, let FINAL : bool>(int bx,
                 [ForceUnroll]
                 for (int i = 0; i < 8; ++i)
                 {
-                    const float val = current_patch[i] - src[srcp + i * stride];
+                    const float val = current_patch[i] - bm3d_ld(src, srcp, i * stride);
                     errors[i % 2] += val * val;
                 }
 
@@ -530,10 +565,10 @@ void bm3d_body<let TEMPORAL : bool, let CHROMA : bool, let FINAL : bool>(int bx,
                     index8_y = first ? row_i : pre_index_y;
                 }
 
-                ++srcp_col;
+                srcp_col = bm3d_adv(srcp_col, 1);
             }
 
-            srcp_row += stride;
+            srcp_row = bm3d_adv(srcp_row, stride);
         }
     }
     int index8_z = radius;
@@ -571,15 +606,15 @@ void bm3d_body<let TEMPORAL : bool, let CHROMA : bool, let FINAL : bool>(int bx,
                     const int top = max(yy - ps_range, 0);
                     const int bottom = min(yy + ps_range, height - 8);
 
-                    int srcp_row = temporal_srcpc + top * stride + left;
+                    uint64_t srcp_row = bm3d_at(src, temporal_srcpc + top * stride + left);
                     for (int row_i = top; row_i <= bottom; ++row_i)
                     {
-                        int srcp_col = srcp_row;
+                        uint64_t srcp_col = srcp_row;
                         for (int col_i = left; col_i <= right; ++col_i)
                         {
                             float errors[2] = { 0.0f, 0.0f };
 
-                            const int srcp = srcp_col;
+                            const uint64_t srcp = srcp_col;
 
                             // promote coherent execution
                             bm3d_sync(membermask);
@@ -587,7 +622,7 @@ void bm3d_body<let TEMPORAL : bool, let CHROMA : bool, let FINAL : bool>(int bx,
                             [ForceUnroll]
                             for (int j = 0; j < 8; ++j)
                             {
-                                const float val = current_patch[j] - src[srcp + j * stride];
+                                const float val = current_patch[j] - bm3d_ld(src, srcp, j * stride);
                                 errors[j % 2] += val * val;
                             }
 
@@ -614,10 +649,10 @@ void bm3d_body<let TEMPORAL : bool, let CHROMA : bool, let FINAL : bool>(int bx,
                                 frame_index8_y = first ? row_i : pre_index_y;
                             }
 
-                            ++srcp_col;
+                            srcp_col = bm3d_adv(srcp_col, 1);
                         }
 
-                        srcp_row += stride;
+                        srcp_row = bm3d_adv(srcp_row, stride);
                     }
                 }
 
