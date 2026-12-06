@@ -957,6 +957,7 @@ struct Q3
     uint4 s1, s2, s3;
     CLane c1, c2, c3;
     uint m0, m1, m2, m3;
+    bool d2; // BK 0 blocks of at most 8 rows in a one-wave-per-block search: both half waves hold the block (eval_d2)
 };
 
 uint lmask(bool on) { return on ? 0xFFFFFFFFu : 0u; }
@@ -977,6 +978,7 @@ Q3 q3_of<let W16 : bool, let CH : bool, let BK : int, let C4 : bool>(StructuredB
     q.m1 = 0u;
     q.m2 = 0u;
     q.m3 = 0u;
+    q.d2 = false;
     if (BK == 2)
         q.c1 = clane8_of<W16, CH, C4>(cs, a, x0, y0, lane, 1);
     if (BK == 1)
@@ -1134,6 +1136,74 @@ void eval_b8<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
     }
 }
 
+// BK 0 blocks of at most 8 rows (16x8, 16x4, 16x2; qq.d2): the block's lanes 0 .. 15 and their copy in lanes 16 .. 31
+// (lane ^ 16 holds the same samples); eval_group / eval_group8 of up to N positions (bit mask m) two at a time, one per
+// half wave (position 2 * round + half), sums over the half, each position's sums from its half's first lane. The
+// sums, the keys and their order (position 0, 1, ..) are those of the whole-wave form.
+void eval_d2<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT : int, let C4 : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb,
+    uint4 s, int qx[N], int qy[N], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
+{
+    const int g = wave_lane() >> 4;
+    // rounds: (N + 1) / 2 (the arrays hold N; the rest unused)
+    uint4 r[N], rc[N], rt[N];
+    bool on[N];
+    [ForceUnroll] for (int rr = 0; rr < (N + 1) / 2; rr++)
+    {
+        int vx = 0, vy = 0;
+        on[rr] = false;
+        [ForceUnroll] for (int h = 0; h < 2; h++)
+            if (rr * 2 + h < N && g == h)
+            {
+                vx = qx[rr * 2 + h];
+                vy = qy[rr * 2 + h];
+                on[rr] = ((m >> (rr * 2 + h)) & 1u) != 0;
+            }
+        // SATD: a half without a position takes its own samples (difference 0)
+        r[rr] = s;
+        rc[rr] = uint4(0, 0, 0, 0);
+        rt[rr] = rc[rr];
+        if (on[rr])
+        {
+            r[rr] = load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy);
+            if (CH)
+                rc[rr] = cref_lane<W16, PEL>(cr, a, cl, vx, vy);
+            if (CH && C4)
+                rt[rr] = cref_lane_t<W16, PEL>(cr, a, cl, vx, vy);
+        }
+    }
+    [ForceUnroll] for (int rr = 0; rr < (N + 1) / 2; rr++)
+    {
+        // SATD outside the branch (wave operations in every lane; rows at lane distance 2 inside a half)
+        uint ls = luma_lane<DCT, 2>(s, r[rr]) & qq.m0, lc = 0;
+        if (!on[rr])
+            ls = 0;
+        if (CH && on[rr])
+            lc = csad_lane<C4>(cl, rc[rr], rt[rr]);
+        [ForceUnroll] for (int d = 1; d < 16; d <<= 1)
+        {
+            ls += wave_xor(ls, d);
+            if (CH)
+                lc += wave_xor(lc, d);
+        }
+        [ForceUnroll] for (int h = 0; h < 2; h++)
+        {
+            const int j = rr * 2 + h;
+            if (j < N && ((m >> j) & 1u) != 0)
+            {
+                uint sad = luma_fin<DCT>(wave_read(ls, h * 16));
+                if (CH)
+                    sad += cscale(a, wave_read(lc, h * 16));
+                const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
+                if (k < best)
+                {
+                    best = k;
+                    bsad = sad;
+                }
+            }
+        }
+    }
+}
+
 static const int GB = 8; // positions in flight per wave of the one-wave-per-block searches (fewer round trips)
 
 // as eval_group, up to GB positions
@@ -1148,6 +1218,11 @@ void eval_group8<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
     if (BK == 2)
     {
         eval_b8<W16, PEL, CH, GB, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+        return;
+    }
+    if (qq.d2)
+    {
+        eval_d2<W16, PEL, CH, GB, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         return;
     }
     uint4 r[GB], rc[GB], rt[GB];
@@ -1193,6 +1268,11 @@ void eval_group<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let 
     if (BK == 2)
     {
         eval_b8<W16, PEL, CH, GS, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
+        return;
+    }
+    if (qq.d2)
+    {
+        eval_d2<W16, PEL, CH, GS, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         return;
     }
     uint4 r[GS], rc[GS], rt[GS];
@@ -1747,10 +1827,15 @@ void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, le
         int cx[8], cy[8];
         BCtx bc;
         const int n = make_cands(a, pay, L, gx, gy, bx, by, cx, cy, bc);
-        const int rb = lane_rb<BK>(a, x0, y0, lane);
+        // 16-wide blocks of at most 8 rows (16x8, 16x4, 16x2) fill lanes 0 .. 15 of the 16x16 layout: lanes 16 .. 31 take
+        // the same samples and the evaluations run two positions at a time (eval_d2)
+        const bool d2 = BK == 0 && a.bsz == 16 && a.bszV <= 8;
+        const int ln = d2 ? (lane & 15) : lane;
+        const int rb = lane_rb<BK>(a, x0, y0, ln);
         const uint4 s = load8<W16>(s4, s1, rb, a.ns);
-        const CLane cl = clane_bk<W16, CH, BK, C4>(cs, a, x0, y0, lane);
-        const Q3 qq = q3_of<W16, CH, BK, C4>(s4, s1, cs, a, rb, x0, y0, lane);
+        const CLane cl = clane_bk<W16, CH, BK, C4>(cs, a, x0, y0, ln);
+        Q3 qq = q3_of<W16, CH, BK, C4>(s4, s1, cs, a, rb, x0, y0, ln);
+        qq.d2 = d2;
         uint64_t best = ~0ull;
         uint bsad = 0;
         {
