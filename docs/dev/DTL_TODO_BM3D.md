@@ -18,7 +18,7 @@
 - New filter `CudaBM3D` (bm3dcuda/, CudaBM3D.dll), branch bm3d-cuda (worktree wt_bm3d, off slang-port).
 - Give DTL the CUDA version first; the Slang port (CUDA target only) comes later, Vulkan after that.
 
-## What CudaBM3D is (Documentation/bm3dcuda.md)
+## What CudaBM3D is (Documentation/cudabm3d.md)
 
 - Upstream BM3D kernel (VapourSynth-BM3DCUDA source/kernel.cu, GPL-2.0-or-later) unchanged, `--use_fast_math` as the
   upstream release builds.
@@ -45,7 +45,7 @@
    profile\bm3d\pkg\CudaBM3D_test_2026-11-30.zip (md5 17214668c35165c3aca056892290850f) uploaded to
    https://gofile.io/d/klTY8bUi (catbox hung, 0x0.st uploads off, uguu refuses zips); manage token in pkg\UPLOAD.txt.
 2. Speed + memory on the 5090 at HD 4:2:0 (r 0 / 1 / 3, with and without ref); compare with the separate-pass upstream
-   route if possible. Check the memory numbers in Documentation/bm3dcuda.md against CUDABM3D_LOG.
+   route if possible. Check the memory numbers in Documentation/cudabm3d.md against CUDABM3D_LOG.
 3. Package for DTL: CUDA version, full arch set (he has a GTX 1060 = sm_61), with mvtools2 / mvtools_cuda /
    cudafilters of the same build; short note: new filter name, one call instead of ConvertBits + BM3D_CUDA +
    VAggregate + ConvertBits, sigma means the same, extractor_exp for deterministic output. Posting / release only
@@ -83,6 +83,25 @@ TESTFILES\DTL_ma_s_ncs.mp4 (1080p 24p).
   never PSNR alone). Decides which group sizes and which 3rd-dim transform (DCT / Haar) the GPU kernel needs.
 - S1 Move CudaBM3D into mvtools: kernel to Sources/slang/bm3d.slang (CUDA target first), host filter in mvtools2.dll,
   GPU work in the shared backend. Gate: md5 identical to the bm3dcuda DLL (extractor_exp set). Then drop bm3dcuda/.
+  DONE 2026-12-06 (branch bm3d-dtl2). Kernel: Sources/slang/bm3d.slang (8 entry points k_bm3d_{basic,final}[_t][c];
+  8-lane shuffles, sub-warp syncs, lane id, atomics, per-arch launch bounds and summation order through
+  Sources/cuda/mvc_slang_prelude_bm3d.h; launcher mvcuda_bm3d_slang.cu with --use_fast_math). Conversions and
+  aggregation: bm3d_io.slang (launcher mvcuda_bm3d_io_slang.cu, -fmad=false). Context + optional exports mvcuda_bm3d_*
+  (feature MVCUDA_FEAT_BM3D) in mvcuda_bm3d.cu, on registry frames and leased streams. Filter in mvtools2.dll
+  (Sources/Bm3dFilter.cpp, through GpuBackend). bm3dcuda/ removed; docs Documentation/cudabm3d.md (+ gpu.md section).
+  Gate (5090, extractor_exp=6; scripts profile\bm3d\s1: run_s1.py, run_dtl.py, kt2.py, run_one.py): md5 identical to
+  build_bm3d's CudaBM3D.dll in 14 cases (A-H, spatial final, chroma 4:4:4 basic / final r0 and r>0, Y only).
+  DTL p1_internal: 236b41d36374efa0c1593c41d30ff779 old and new. p2_mc_gpu: old plugin set
+  238bf92c51aaf95539980524e733c2ea, new build a1f3f7ebf4ddde2c49e185bdcd69a61a, because the motion-compensated input
+  already differs (Interleave of the CudaMCompensate clips: old bfc03aac..., new 0d843e4e..., and 6x slower,
+  4.0 s -> 24.3 s, no CPU fallback): the current CudaMAnalyse / CudaMCompensate, not CudaBM3D (the bm3dcuda DLL built
+  in this tree on the new MC input gives the same a1f3f7eb..., 9 of 9 runs). Speed: nsys kernel sum p1_internal
+  693.6 ms old / 694.4 ms new (the block matching walks addresses as the original's pointers; with plain buffer
+  indices it was +1.3 %); rtime p1_internal 1.665 / 1.666 s (3 runs), looped to 1000 frames 6.156 / 6.140 s.
+  Open: (1) CudaMAnalyse / CudaMCompensate slower and with other output than in build_bm3d (not BM3D); (2) rare
+  run-to-run md5 flips of the DTL scripts with the old DLL and the new filter alike (p1 looped: old 3 md5s in 4 runs,
+  new 1 flip in 7; p1: new 1 in 6), also without MC, cause not found yet (source decode?); (3) nightly builds run the
+  7.0 / 8.0 code on 7.5 / 8.6 GPUs, whose upstream summation order differs (full arch set: as upstream).
 - S2 New portable kernel: group size 8 / 16 / 32 (parameter `group_size`), optional match threshold, 3rd-dim transform
   from S0; group-shared memory instead of 8-lane masked shuffles so it runs on Vulkan (subgroup 8 to 64). Gate: speed
   on CUDA not below S1 at group 8; Vulkan runs.

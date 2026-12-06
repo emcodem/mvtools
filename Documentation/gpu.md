@@ -311,6 +311,12 @@ The output is token frames (made again after eviction). Single frames go to the 
 for example frames whose vectors are not usable (scene change; see `thSCD1` / `thSCD2`) and frames at time 0 (the
 source frame); those are uploaded.
 
+### CudaBM3D
+
+BM3D / V-BM3D denoising (the kernel of VapourSynth-BM3DCUDA) with the float conversion and the temporal aggregation
+built in; GPU only (no CPU path, CUDA library only for now). Normal or token frames in, token frames out. Parameters and
+details: [cudabm3d.md](cudabm3d.md).
+
 ---
 
 ## cudafilters
@@ -573,6 +579,7 @@ Read once per process.
 | `MVTOOLS_GPU_FORCE_FALLBACK` | Every GPU call reports "use the CPU": every frame is computed on the CPU and uploaded (for testing the fallback paths) |
 | `MVTOOLS_GPU_SLICES=n` | Slice count of MAnalyse (`meander=true`) and MRecalculate on the GPU, only with `mt=true`; changes the vector field compared with the CPU |
 | `MVTOOLS_GPU_PROFILE` | Wall time per named phase, printed to stderr when the process ends |
+| `CUDABM3D_LOG` | CudaBM3D: print the buffer size and every restart of its temporal window to stderr |
 
 ### cudafilters (`cudafilters.dll`)
 
