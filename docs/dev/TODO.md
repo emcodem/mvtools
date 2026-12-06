@@ -10,22 +10,22 @@ Mark an item done by deleting it here (the commit message says what was done). *
 
 ## Next
 
-- **Top priority (user 2026-12-05): the missing features of CudaMAnalyseP** (the hierarchical tile search, former
-  `engine=1`; branch gpu-native-search, the pass-based search removed there in f545213). Today it takes only blksize 16
-  / overlap 8, pel 1 / 2, search and search_coarse 3 / 4, luma, progressive supers without edgepad; anything else is an
-  error. 2026-12-05 (gpu-native-search ba478f0 .. 01faa80, local, not merged; notes profile\gnsp\s33\SUMMARY.md): done
-  with all gates: chroma (4:2:0 / 4:2:2, scaleCSAD), search 0..7, blksize 8 / 16 / 32 with overlap 0 / quarter / half,
-  blksizeV / overlapV, pel 4, truemotion presets, levels, divide, supers with edgepad; all 10 QTGMC presets run with
-  QTGMC_searchp. User eye test 2026-12-05: QTGMC clips OK (same as CudaMAnalyse).
-  **Postponed by the user (2026-12-05), each a User decision:**
-  - Second search pass with the same level's refined neighbours as candidates (agreement with MAnalyse pel 2 ~72 %,
-    pel 4 ~50 %; changes every md5).
-  - levels = 1 / 2: the coarsest level searches only around zero (~0.5 day, changes md5).
+- **CudaMAnalyseP (the hierarchical tile search): remaining items** (notes profile\gnsp\s33\SUMMARY.md and STEPn_IMPL.md).
+  Merged into slang-port (local, not pushed): chroma 4:2:0 / 4:2:2 / 4:4:4 (scaleCSAD), search 0..7, blksize 8 / 16 /
+  32 with blksizeV and overlap 0 / quarter / half, pel 1 / 2 / 4, truemotion presets, levels (coarsest-level neighbour
+  passes for levels > 0), divide, temporal (deterministic, one frame deep), field-based clips, overlap-0 fallback,
+  edgepad supers, dct 0 / 5; all QTGMC presets run with QTGMC_searchp (user eye test 2026-12-05: OK).
+  **User** decisions / open:
+  - Second search pass with the same level's refined neighbours on the finer levels (agreement with MAnalyse pel 2
+    ~72 %, pel 4 ~50 %; changes every md5). The coarsest-level neighbour passes of the levels fix are the same idea.
   - pel-4 vectors capped at +-2048 quarter samples.
-  - Still missing: dct / SATD, temporal, field-based clips, 4:4:4 chroma, block widths 4 / 12 / 24 / 48 / 64,
-    MAnalyse's overlap-0 fallback for fewer than 2 blocks; speed: tile kernels for 32 / 8 blocks, two 16x8 / 8x16
-    blocks per wave.
-  - Merge into slang-port, mvcuda_api_version bump at the merge (struct layouts changed), push.
+  - Still errors: dct 6..10 (~1 day, design in s33\STEP11_IMPL.md), dct 1..4 (2-3 days, cannot match the CPU's float
+    DCT; not recommended), block widths 4 / 12 / 24 / 48 / 64, trymany, 4:1:1.
+  - Speed: pel-2 level 0 always runs the one-wave-per-block kernel (~2/3 of the GPU time); md5-identical options =
+    fewer registers or true two-blocks-per-wave; tile kernels for 8 / 32 blocks, 4:4:4 and dct change the vectors.
+  - Build: the gnsearch1 CUDA kernels compile as 12 units with -Xfatbin=-compress-all (default format; DLL 51 MB,
+    without it 134 MB): confirm against the no-compression policy.
+  - Push slang-port (MVCUDA_API_VERSION 35).
   Gate of every change: md5 of the Slang kernels on CUDA == on Vulkan (same source, no hand-written CUDA),
   deterministic run to run, quality against MAnalyse at the same settings, speed against CudaMAnalyse (Vulkan first).
 - **High priority:** the GPU chain is limited per frame on the host side, not by the GPU. McDegrainSharp-style script
