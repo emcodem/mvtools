@@ -146,6 +146,17 @@ namespace
     }();
     return r;
   }
+  // neighbour passes (k_g1_nbr) after k_g1_top when the levels parameter leaves out the pyramid's coarsest levels (the
+  // coarsest level searched then has many blocks); environment MVG_GNS_NBR: another count (development; 0: none)
+  int nbr_passes()
+  {
+    static const int r = [] {
+      const char *e = std::getenv("MVG_GNS_NBR");
+      const int v = e ? std::atoi(e) : 8;
+      return v < 0 ? 0 : (v > 64 ? 64 : v);
+    }();
+    return r;
+  }
   // of those, levels with more than this many blocks run 4 waves per group instead of 8 (k_g1_pgrp4: twice the groups
   // in flight, the same vectors); environment MVG_GNS_PGRP4: another limit
   int pgrp4_min()
@@ -509,7 +520,15 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   const bool tp = gp->temporal != 0;
   const int o_tp = o_list + 1 + gp->n_blk_x * gp->n_blk_y;
   const int o_ph = ph_on ? o_tp + (tp ? words : 0) : -1;
-  const int pay_ints = o_tp + (tp ? words : 0) + (ph_on ? 32 : 0);
+  // the coarsest level's neighbour passes: only when the levels searched are fewer than the pyramid's levels down to
+  // one block (MAnalyse's level count for levels 0), so the default searches stay as they are; their second vector
+  // area (the passes alternate between it and the level's payload area) after the rest
+  int levels_max = 0;
+  while (((w_b >> levels_max) - ov) / step > 0 && ((h_b >> levels_max) - ovv) / stepv > 0)
+    ++levels_max;
+  const int npass = nl < levels_max ? nbr_passes() : 0;
+  const int o_nbr = o_tp + (tp ? words : 0) + (ph_on ? 32 : 0);
+  const int pay_ints = o_nbr + (npass > 0 ? 1 + 3 * nbx[nl - 1] * nby[nl - 1] : 0);
   const bool rescue = gp->bad_range != 0;
   // the kernels read the super planes in place: no workspace (the pooled context still holds a minimal one)
   // pair: the second search's buffer (and stage) follows at a 256-byte aligned stride (a storage buffer offset)
@@ -563,7 +582,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
   // the dispatches of one search in steps: 0 clears the histograms and global keys, 1 .. nl run the levels (coarsest
   // first), then with the rescue the bad-block list and the listed blocks
-  const int nsteps = nl + 1 + (rescue ? 2 : 0);
+  // (the coarsest level's neighbour passes right after it)
+  const int nsteps = nl + 1 + npass + (rescue ? 2 : 0);
   // field shift sign: -1 while the second search of a pair runs as a single search (source and reference swapped)
   int fsh_sign = 1;
   // the arguments of level l (ps: the level's plane of the first super; the same geometry in both)
@@ -638,6 +658,15 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   auto issue_step = [&](cudaStream_t st, bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2,
                       int s) -> cudaError_t {
     const unsigned gz = x2 ? 2u : 1u;
+    // the neighbour passes (steps 2 .. npass + 1): pass 1 .. npass; the later steps as without them
+    int pass = 0;
+    if (npass > 0 && s >= 2)
+    {
+      if (s <= npass + 1)
+        pass = s - 1;
+      else
+        s -= npass;
+    }
     if (s == 0)
     {
       // clear the histograms and global keys
@@ -653,7 +682,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       return mvg::dispatch(G1K8(k_g1_clear), dim3((ca.nzero + 255) / 256, 1, gz), dim3(256), st, g);
     }
     // level l of both supers, read in place; after level 0 the rescue steps
-    const int l = s <= nl ? nl - s : 0;
+    const int l = pass > 0 ? nl - 1 : s <= nl ? nl - s : 0;
     const mvc::DevPlane &ps = sa->pl[l * 3], &pr = sb->pl[l * 3];
     G1Args a = level_args(l, ps);
     if (ch)
@@ -724,6 +753,53 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     const int nblk = nbx[l] * nby[l];
     // cells kernels: +-1 box (type 3 or 4 with radius 1), +-2 box (type 3), any other search (types 0..7)
     const bool box1 = a.rad == 1 && (a.st == 3 || a.st == 4), box2 = a.st == 3 && a.rad == 2;
+    // the coarsest level with neighbour passes: pass p (0: k_g1_top) writes its vectors into one of two areas, the
+    // last pass into the level's payload area; the histogram, the header and the rescue flag only from the last pass
+    if (top && npass > 0)
+    {
+      const auto area = [&](int p) { return ((npass - p) & 1) == 0 ? pay_off[l] : o_nbr; };
+      a.o_pay = area(pass);
+      if (pass < npass)
+      {
+        a.o_bins = -1;
+        a.words = 0;
+      }
+      if (pass > 0)
+      {
+        a.o_cpay = area(pass - 1);
+        a.cnbx = nbx[l];
+        a.cnby = nby[l];
+        a.o_cgk = -1;
+        a.o_tp = -1;
+        // single-form kernels; a pair runs the pass once per search, the second with source and reference swapped into
+        // the second payload
+#define G1KQ(k) (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k))
+#define G1KN(k) (c4 ? G1K4(k) : dct ? G1KD(k) : b32 ? (ch ? G1KQ(k##_bc) : G1KQ(k##_b)) \
+                 : b8 ? (ch ? G1KQ(k##_ec) : G1KQ(k##_e)) : ch ? G1KQ(k##_c) : G1KQ(k))
+        for (unsigned z = 0; z < gz; z++)
+        {
+          const mvc::DevSuper *qa = z ? sb : sa, *qb = z ? sa : sb;
+          const mvc::DevPlane &qs = qa->pl[l * 3], &qr = qb->pl[l * 3];
+          mvg::Args k;
+          k.val("a", a)
+            .ro("s4", (const uint32_t *)qs.sub[0])
+            .ro("s1", (const uint32_t *)qs.sub[0])
+            .ro("r4", (const uint32_t *)qr.sub[0])
+            .ro("r1", (const uint32_t *)qr.sub[0]);
+          if (ch)
+            k.ro("cs", (const uint32_t *)qa->block).ro("cr", (const uint32_t *)qb->block);
+          else
+            k.ro("cs", (const uint32_t *)qs.sub[0]).ro("cr", (const uint32_t *)qr.sub[0]);
+          k.rw("pay", z ? p2 : p1);
+          const cudaError_t e = mvg::dispatch(G1KN(k_g1_nbr), dim3((nblk + 7) / 8, 1, 1), dim3(256), st, k);
+          if (e != cudaSuccess)
+            return e;
+        }
+#undef G1KN
+#undef G1KQ
+        return cudaSuccess;
+      }
+    }
     // pel 2: the reference's sub-sample planes (horizontal half, vertical half, both)
     const auto bind_subs = [&](mvg::Args &x) {
       if (pel == 4)
