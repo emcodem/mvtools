@@ -13,7 +13,8 @@
 //            normalised to the block size like thSAD in MDegrainN); default 4 * thSAD
 //   thSCD1, thSCD2  scene change per vector frame, as MDegrainN; default thSCD1 = max(400, 2 * thSAD), thSCD2 = 130
 //   block_step      reference grid (1..8)
-//   refine   search radius around each vector in units of the super clip's pel (0..4)
+//   refine   search radius around each vector in units of the super clip's pel (0..4), default 0: the vector position
+//            itself (a refinement by smallest SSD follows the noise and lowered PSNR / SSIM in tests)
 // Optional environment variable MVTOOLS_MD3D_DUMP=<folder>: writes the inputs of every frame (vector slots, reference
 // frame numbers, the uploaded block table) to <folder>\md3d_<n>.bin for test models.
 
@@ -82,9 +83,11 @@ namespace
         std::snprintf(name, sizeof(name), "%s%d", (k & 1) ? "mvfw" : "mvbw", 1 + k / 2);
         CheckSimilarity(*clips_.back(), name, env);
       }
-      // the guard threshold normalised to the vectors' block size and bit depth, as MDegrainN normalises thSAD
+      // the guard threshold normalised to the vectors' block size and bit depth, as MDegrainN normalises thSAD; MVClip
+      // clamps thSCD1 to 8 * 8 * 255 before scaling it, so the ratio is taken against the clamped value (otherwise a
+      // thSCD1 above that would lower the guard threshold)
       const sad_t mv_thscd1 = clips_[0]->GetThSCD1();
-      thsadw_ = (int)((uint64_t)thsadw * mv_thscd1 / nscd1);
+      thsadw_ = (int)((uint64_t)thsadw * mv_thscd1 / std::min(nscd1, 8 * 8 * 255));
       thsadw_sq_ = double(thsadw_) * double(thsadw_);
 
       const VideoInfo &svi = super_->GetVideoInfo();
@@ -278,7 +281,7 @@ AVSValue __cdecl Create_CudaMDegrain3D(AVSValue args, void *, IScriptEnvironment
   const int nscd1 = args[7].AsInt(std::max(MV_DEFAULT_SCD1, 2 * thsad));
   const int nscd2 = args[8].AsInt(MV_DEFAULT_SCD2);
   const int block_step = args[9].AsInt(4);
-  const int refine = args[10].AsInt(1);
+  const int refine = args[10].AsInt(0);
   if (thsad < 1 || thsadw < 1)
     env->ThrowError("CudaMDegrain3D: thSAD and thSADw must be at least 1.");
   if (block_step < 1 || block_step > 8)
