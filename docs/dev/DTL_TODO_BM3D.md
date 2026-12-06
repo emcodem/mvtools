@@ -60,3 +60,35 @@
 7. Later, Vulkan: uniform trip counts per wave at the frame edges (pad windows + guards instead of 8-lane masks), a
    zero-copy frame call on the Vulkan registry.
 8. Not ours / not covered: DGHDR (stage 1), GeneralConvolution sharpening on the GPU (core filter, no Cuda version).
+
+# Round 2 (2026-12-06): DTL posts #42, #47 to #49, everything into mvtools
+
+User decision 2026-12-06: do all of it (group size, motion-compensated neighbours, MDegrain3D) and move BM3D into
+mvtools so it shares code (token frames, frame registry, super planes, vector fields, buffer tables, CUDA / Vulkan
+dispatch). Vulkan-first rule: new kernels are Slang (CUDA + SPIR-V), not hand CUDA. Branch bm3d-dtl2
+(worktree C:\dev\wt_bm3d). Test notes and scripts: profile\bm3d\dtl49 (NOTES.md). Main test clip with real film grain:
+TESTFILES\DTL_ma_s_ncs.mp4 (1080p 24p).
+
+## Facts found
+- DTL #49 route (MC -> Interleave(bc3..fc3) -> CudaBM3D r=3 -> SelectEvery(7,3)) runs fully on the GPU with
+  CudaMCompensate (md5 identical to CPU MCompensate; pel 4 is a CPU path + upload). Cost about 6x the plain r=3 call:
+  every compensated frame is a centre too. No bitrate gain on Dancers 540p (light grain).
+- Upstream kernel: group size fixed at 8 (one warp = 4 reference blocks x 8 lanes, top-8 list one entry per lane,
+  8-point DCT in the 3rd dimension); no match-distance threshold, always the best 8. Classic BM3D uses 16 (hard
+  thresholding) and 32 (Wiener).
+
+## Steps
+- S0 Measure first (CPU VapourSynth-BM3D, any group size): group 8 / 16 / 32 for basic and final, on DTL_ma_s_ncs
+  (real grain: eye + x264 bitrate) and on a clean clip with added Gaussian noise (PSNR / SSIM against the clean clip,
+  never PSNR alone). Decides which group sizes and which 3rd-dim transform (DCT / Haar) the GPU kernel needs.
+- S1 Move CudaBM3D into mvtools: kernel to Sources/slang/bm3d.slang (CUDA target first), host filter in mvtools2.dll,
+  GPU work in the shared backend. Gate: md5 identical to the bm3dcuda DLL (extractor_exp set). Then drop bm3dcuda/.
+- S2 New portable kernel: group size 8 / 16 / 32 (parameter `group_size`), optional match threshold, 3rd-dim transform
+  from S0; group-shared memory instead of 8-lane masked shuffles so it runs on Vulkan (subgroup 8 to 64). Gate: speed
+  on CUDA not below S1 at group 8; Vulkan runs.
+- S3 Motion-compensated neighbours: CudaBM3D takes super + vectors (as CudaMDegrainN); neighbour blocks are fetched
+  at sub-pel through the vectors (pel 1 / 2 / 4) and only the real frame is a centre (about 1x cost instead of 7x).
+- S4 MDegrain3D: per block of the current frame the group is filled from the vector-compensated blocks of all
+  2 * tr references (tr up to 12) plus a small 2-D search around each, ranked by SAD, thSAD as the match threshold,
+  then BM3D's 3-D collaborative filtering (hard thresholding, optional Wiener pass with a first-pass reference) and
+  weighted aggregation. Group sizes 32 to 64 (DTL #48).
