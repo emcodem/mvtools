@@ -8,11 +8,13 @@
 //   other requests start the window anew.
 // The window is one state: MT_SERIALIZED.
 //
-// Hidden measurement mode (mc_window = 2 * radius + 1, remap 0 / 1; not documented, for comparing aggregation rules):
-// the input is a clip of motion-compensated windows interleaved frame by frame (window w = input frames w * mc_window
-// .. w * mc_window + mc_window - 1, all aligned to the centre slot radius), one output frame per window. Only the
-// centre slot is a reference frame; remap 0 keeps only the estimates of the blocks that lie in the centre slot,
-// remap 1 adds the estimates of every slot (the members from the aligned neighbours) into the output.
+// Interleaved motion-compensated input (mc_interleaved = true): the input is a clip of motion-compensated windows
+// interleaved frame by frame (window w = input frames w * (2 * radius + 1) .. w * (2 * radius + 1) + 2 * radius, all
+// aligned to the centre slot radius), one output frame per window. Only the centre slot is a reference frame; by
+// default the estimates of every slot (the members from the aligned neighbours) are added into the output,
+// mc_centre_only = true keeps only the estimates of the blocks that lie in the centre slot. ps_range = 0 suits this
+// input: no search in the neighbour frames, each takes the blocks at the ps_num seed positions (the best matches of
+// the previous frame; with ps_num = 1 the reference block's own position).
 //
 // Hidden engine switch (engine = 2, not documented yet): the portable kernel (basic step, no chroma group) with
 // group = 8 / 16 members and kremap = 1 (every member's estimate into the centre frame at its reference block's
@@ -537,8 +539,8 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
       env->ThrowError("CudaBM3D: \"bm_range\" must be positive.");
     if (p.ps_num[i] < 1 || p.ps_num[i] > 8)
       env->ThrowError("CudaBM3D: \"ps_num\" must be in range [1, 8].");
-    if (p.ps_range[i] <= 0)
-      env->ThrowError("CudaBM3D: \"ps_range\" must be positive.");
+    if (p.ps_range[i] < 0)
+      env->ThrowError("CudaBM3D: \"ps_range\" must be non-negative (0: no search in the neighbour frames).");
   }
   if (p.radius < 0 || p.radius > 16)
     env->ThrowError("CudaBM3D: \"radius\" must be in range [0, 16].");
@@ -562,18 +564,24 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
     const int64_t range = env->propGetInt(env->getFramePropsRO(f0), "_ColorRange", 0, &err);
     p.full_range = !err && range == 0 ? 1 : 0;
   }
-  // hidden measurement mode (see the top of this file)
-  const int mc_window = args[10].AsInt(0);
-  const int remap = args[11].AsInt(0);
-  if (mc_window != 0)
+  // interleaved motion-compensated input (see the top of this file)
+  const bool mc = args[10].AsBool(false);
+  const bool mc_centre_only = args[11].AsBool(false);
+  if (mc)
   {
-    if (mc_window != 2 * p.radius + 1 || p.radius < 1)
-      env->ThrowError("CudaBM3D: \"mc_window\" must be 2 * radius + 1 with radius >= 1.");
-    if (vi.num_frames < mc_window)
-      env->ThrowError("CudaBM3D: \"mc_window\" needs at least one whole window of frames.");
+    const int win = 2 * p.radius + 1;
+    if (p.radius < 1)
+      env->ThrowError("CudaBM3D: mc_interleaved=true needs radius >= 1 (the input holds windows of 2 * radius + 1 "
+        "frames: radius backward, the centre, radius forward).");
+    if (vi.num_frames < win || vi.num_frames % win != 0)
+      env->ThrowError("CudaBM3D: mc_interleaved=true: the clip has %d frames, not a whole number of windows of "
+        "2 * radius + 1 = %d frames. Interleave exactly radius backward and radius forward compensated clips around "
+        "the source (and set radius to that number).", vi.num_frames, win);
+    if (ref)
+      env->ThrowError("CudaBM3D: mc_interleaved=true takes no \"ref\".");
   }
-  if (remap < 0 || remap > 1)
-    env->ThrowError("CudaBM3D: \"remap\" must be 0 or 1.");
+  else if (mc_centre_only)
+    env->ThrowError("CudaBM3D: \"mc_centre_only\" needs mc_interleaved=true.");
   // hidden engine switch (see the top of this file)
   p.engine = args[12].AsInt(1);
   p.group = args[13].AsInt(8);
@@ -604,5 +612,5 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
       env->ThrowError("CudaBM3D: engine 1 (the default) runs on the CUDA library only; the GPU library loaded "
         "(mvtools_gpu, Vulkan) has engine=2 (basic step, no ref, no chroma=true).");
   }
-  return new CudaBM3D(child, ref, p, tf, mc_window != 0, remap != 0);
+  return new CudaBM3D(child, ref, p, tf, mc, !mc_centre_only);
 }

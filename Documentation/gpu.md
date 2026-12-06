@@ -317,6 +317,11 @@ BM3D / V-BM3D denoising (the kernel of VapourSynth-BM3DCUDA) with the float conv
 built in; GPU only (no CPU path, CUDA library only for now). Normal or token frames in, token frames out. Parameters and
 details: [cudabm3d.md](cudabm3d.md).
 
+Motion-compensated neighbours: interleave the compensated neighbours around the source and make one call,
+`Interleave(bc3, bc2, bc1, c, fc1, fc2, fc3).CudaBM3D(radius=3, ps_num=1, ps_range=1, mc_interleaved=true)`; it
+returns one frame per window (the source's frame count, no `SelectEvery`, no `VAggregate`). `ps_range=0` turns the
+search in the neighbour frames off (for neighbours aligned to the sample).
+
 ---
 
 ## cudafilters

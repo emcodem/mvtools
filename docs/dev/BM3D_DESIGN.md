@@ -227,6 +227,8 @@ Window of centre c: the frame c plus its 2r neighbours warped onto c (MC frames,
 
 ### 4.3 S3a measurement (decides the S4 aggregation rule)
 
+(Public since slice DTL-1 as `mc_interleaved = true` (window = 2 * radius + 1) and `mc_centre_only` (= remap 0); the
+old hidden names below are gone.)
 Host-only test mode on the S1 kernel (CUDA, measurement only, not shipped): CudaBM3D hidden arguments
 `mc_window = 2r+1` (the input clip is the interleaved MC clip of DTL's route; every window of 2r+1 input frames is one
 output frame, centre slot r) and `remap = 0 / 1` (0: add only res slice r into the output, 1: add all slices). The

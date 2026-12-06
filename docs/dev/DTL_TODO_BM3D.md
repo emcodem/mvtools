@@ -107,6 +107,16 @@ TESTFILES\DTL_ma_s_ncs.mp4 (1080p 24p).
   on CUDA not below S1 at group 8; Vulkan runs.
 - S3 Motion-compensated neighbours: CudaBM3D takes super + vectors (as CudaMDegrainN); neighbour blocks are fetched
   at sub-pel through the vectors (pel 1 / 2 / 4) and only the real frame is a centre (about 1x cost instead of 7x).
+- DTL-1 (DTL posts 12-06/07) DONE 2026-12-06: (1) `ps_range = 0` allowed for engine 1 and 2 (no search in the
+  neighbour frames; kernels needed no change; md5 of all ps_range >= 1 cases unchanged: run_s1 14/14, p1
+  236b41d3..., engine-2 det 5/5 = 8b702a8). (2) The interleaved-MC mode is public: `mc_interleaved = true` (input =
+  Interleave of the 2 * radius + 1 compensated frames per source frame, output = the centres; every slot's estimates
+  into the output) and `mc_centre_only` (the own-frame variant); hidden `mc_window` / `remap` removed. Answer to his
+  SelectEvery route: one call, no SelectEvery, no VAggregate. (3) Measured (profile\bm3d\dtl1\RESULTS.md, S3a setup):
+  ps_range 0 is worse than 1 with block MC (-0.27 dB / -0.003 SSIM at noise 5, -1.0 dB / -0.021 at noise 10) and not
+  faster; recommendation ps_num 1, ps_range 1. Vulkan engine 2 = CUDA engine 2 in PSNR / SSIM.
+  Info for the predictor-clip side (no BM3D action): zero + global predictors leave more grain on flat areas at equal
+  thSAD; thSCD1 400 is too low for grain.
 - S4 MDegrain3D: per block of the current frame the group is filled from the vector-compensated blocks of all
   2 * tr references (tr up to 12) plus a small 2-D search around each, ranked by SAD, thSAD as the match threshold,
   then BM3D's 3-D collaborative filtering (hard thresholding, optional Wiener pass with a first-pass reference) and

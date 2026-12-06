@@ -20,7 +20,8 @@ with an error. Earlier test builds had a separate `CudaBM3D.dll`: delete it (two
 
 ```
 CudaBM3D(clip, clip "ref", float[] "sigma", int[] "block_step", int[] "bm_range", int "radius",
-         int[] "ps_num", int[] "ps_range", bool "chroma", int "extractor_exp")
+         int[] "ps_num", int[] "ps_range", bool "chroma", int "extractor_exp", bool "mc_interleaved",
+         bool "mc_centre_only")
 ```
 
 | Parameter | Default | Meaning |
@@ -31,9 +32,11 @@ CudaBM3D(clip, clip "ref", float[] "sigma", int[] "block_step", int[] "bm_range"
 | block_step | 8 | 1 to 8, per plane. Smaller: fewer block artefacts, slower |
 | bm_range | 9 | Search radius of the block matching, per plane |
 | radius | 0 | Temporal radius (0 = spatial BM3D, 1 or more = V-BM3D over 2 * radius + 1 frames), up to 16 |
-| ps_num, ps_range | 2, 4 | Predictive search in the neighbour frames (V-BM3D), per plane; ps_num 1 to 8 |
+| ps_num, ps_range | 2, 4 | Predictive search in the neighbour frames (V-BM3D), per plane: around each of the ps_num best positions of the previous frame, +-ps_range samples; ps_num 1 to 8. ps_range 0: no search, each neighbour frame takes the blocks at those positions (with ps_num 1: the reference block's own position), for neighbours that are already motion-compensated |
 | chroma | false | CBM3D: luma block matching for all planes; needs YUV 4:4:4 |
 | extractor_exp | 0 | 0: fastest, the float sums depend on the GPU's order (output may vary in the last bit from run to run). 3 or more (e.g. 6): deterministic output |
+| mc_interleaved | false | The clip is motion-compensated windows interleaved frame by frame: every 2 * radius + 1 frames are the centre frame (in the middle) and its radius backward and radius forward compensated neighbours. Output: one frame per window (the centres, frame rate / (2 * radius + 1)). See "Motion-compensated neighbours" |
+| mc_centre_only | false | With mc_interleaved: false adds the estimates of every frame of the window into the output (the members found in the aligned neighbours too), true only those of the centre frame's own blocks (weaker, for comparison) |
 
 Missing per-plane values repeat the previous one. The output is token frames: end the GPU part with `CudaDownload()`.
 
@@ -65,6 +68,42 @@ b = d.CudaBM3D(sigma=2, radius=1)       # basic estimate
 d.CudaBM3D(ref=b, sigma=2, radius=1)    # final estimate (optional)
 CudaDownload()
 ```
+
+## Motion-compensated neighbours (mc_interleaved)
+
+V-BM3D finds the members of a group in the neighbour frames with its own small search. With motion-compensated
+neighbours the blocks are already aligned, and one CudaBM3D call does the whole job: compensate the neighbours,
+interleave them around the source frame, call CudaBM3D with `mc_interleaved=true` and the same `radius`. Only the
+centre frame of each window is matched (about the cost of a plain V-BM3D call, not 2 * radius + 1 times it), the
+estimates of every frame of the window go into the output, and the output has one frame per window. No `SelectEvery`
+and no separate `VAggregate`.
+
+```
+sup = CudaMSuper(c, pel=2)
+bv1 = CudaMAnalyse(sup, isb=true,  delta=1, blksize=16, overlap=8)
+fv1 = CudaMAnalyse(sup, isb=false, delta=1, blksize=16, overlap=8)
+bv2 = CudaMAnalyse(sup, isb=true,  delta=2, blksize=16, overlap=8)
+fv2 = CudaMAnalyse(sup, isb=false, delta=2, blksize=16, overlap=8)
+bv3 = CudaMAnalyse(sup, isb=true,  delta=3, blksize=16, overlap=8)
+fv3 = CudaMAnalyse(sup, isb=false, delta=3, blksize=16, overlap=8)
+bc1 = CudaMCompensate(c, sup, bv1)
+fc1 = CudaMCompensate(c, sup, fv1)
+bc2 = CudaMCompensate(c, sup, bv2)
+fc2 = CudaMCompensate(c, sup, fv2)
+bc3 = CudaMCompensate(c, sup, bv3)
+fc3 = CudaMCompensate(c, sup, fv3)
+Interleave(bc3, bc2, bc1, c, fc1, fc2, fc3)   # 2 * radius + 1 frames per source frame, the source in the middle
+CudaBM3D(sigma=5, radius=3, block_step=2, bm_range=16, ps_num=1, ps_range=1, mc_interleaved=true)
+CudaDownload()                                # the frame count and rate of c
+```
+
+- The clip length must be a whole number of windows (2 * radius + 1 frames); `ref` is not available in this mode.
+- `ps_range`: 1 is the better choice for ordinary block motion compensation (it corrects the sub-block errors of the
+  vectors); 0 (no search) was not measurably faster and lost 0.3 to 1 dB in tests with Gaussian noise (sigma 5 / 10,
+  pel 2, blksize 16). 0 suits neighbours that are aligned to the sample.
+- Measured on a clean clip with added Gaussian noise (sigma 5 and 10, radius 3, block_step 2, bm_range 16, ps_num 1,
+  ps_range 1): +0.5 to 0.6 dB PSNR and +0.005 to 0.006 SSIM over plain V-BM3D (both at their best sigma), +0.3 dB over
+  the 7-centre route `Interleave(...).CudaBM3D(radius=3).SelectEvery(7, 3)` at 0.4 times its time.
 
 ## Speed and memory
 
