@@ -117,7 +117,7 @@ namespace
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
   int pzero, int pglobal, bool global, int plevel, bool chroma, bool debug, int search, int searchparam, int pelsearch,
   int search_coarse, int badSAD, int badrange, bool meander, bool batch, int scaleCSAD, int levels, int divide,
-  int blksizeV, int overlapV, bool temporal, IScriptEnvironment *env)
+  int blksizeV, int overlapV, bool temporal, int dct, IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _temporal(temporal)
   , _debug(debug)
@@ -275,6 +275,14 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   gp.scale_csad = scaleCSAD;
   gp.chroma_shift = chroma ? (2 - (vi.GetPlaneWidthSubsampling(PLANAR_U) + vi.GetPlaneHeightSubsampling(PLANAR_U)))
     - scaleCSAD : 0;
+  // dct as MAnalyse: 0 SAD, 5 SATD (sums of 4x4 transforms: block sides multiples of 4, as MAnalyse requires)
+  if (dct < 0 || dct > 10)
+    env->ThrowError("%s: dct must be between 0 and 10", me);
+  if (dct != 0 && dct != 5)
+    env->ThrowError("%s: dct=%d is not supported yet (dct 0 SAD, 5 SATD)", me, dct);
+  if (dct >= 5 && (blksize % 4 != 0 || blksizeV % 4 != 0))
+    env->ThrowError("%s: dct=%d (SATD) needs a block size divisible by 4, not %d x %d", me, dct, blksize, blksizeV);
+  gp.dct = dct;
   _gp = gp;
 
   // the GPU search reproduces its configurations bit for bit; anything else is an error (there is no CPU search)
@@ -432,6 +440,7 @@ void MVAnalyseP::gpu_params(MvCudaSuperParams &sp, MvCudaGnParams &gp) const
   gp.bad_range = _gp.bad_range;
   gp.meander = _gp.meander ? 1 : 0;
   gp.chroma_sad_scale = _gp.chroma_shift;
+  gp.dct = _gp.dct;
 }
 
 // The search of one frame on the GPU (source / reference: their level-0 pictures as device frames, or host pictures
@@ -797,10 +806,9 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   // geometries: see mvcuda_gn_geometry_ok)
   // and chroma=false; truemotion=false changes the defaults of lambda, lsad, pnew (and so pzero), plevel and global as
   // MAnalyse
-  // [dct]i[trymany]b: MAnalyse options that are not supported yet; accepted only at their MAnalyse defaults
-  // so that a caller passing MAnalyse's arguments gets an error instead of a silently different search
-  if (args[27].AsInt(0) != 0)
-    env->ThrowError("CudaMAnalyseP: dct=%d is not supported yet (only dct=0, plain SAD)", args[27].AsInt(0));
+  // dct: 0 and 5 (the other values are errors, see the constructor); [trymany]b: not supported yet, accepted only at
+  // its MAnalyse default so that a caller passing MAnalyse's arguments gets an error instead of a silently different
+  // search
   if (args[29].AsBool(false))
     env->ThrowError("CudaMAnalyseP: trymany=true is not supported yet");
   const int blksize = args[3].AsInt(16);
@@ -836,5 +844,6 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     blksizeV,
     args[31].AsInt(args[4].AsInt(8)),            // overlapV (as MAnalyse: overlap)
     args[28].AsBool(false),                      // temporal (see MVAnalyseP::GetFrame)
+    args[27].AsInt(0),                           // dct (0 SAD, 5 SATD)
     env);
 }

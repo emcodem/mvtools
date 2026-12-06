@@ -206,6 +206,8 @@ typedef struct
   // 1 (single calls only): the payload holds on input the previous frame's payload (the same layout); each block's
   // vector there is one more candidate of the block on every level (MAnalyse temporal=true)
   int temporal;
+  // MAnalyse dct: 0 SAD, 5 SATD (the luma cost of every position; block sides multiples of 4)
+  int dct;
 } MvCudaGnParams;
 
 // The block geometries of the parallel search: MAnalyse's sizes that fit an 8x8, 16x16 or 32x32 layout (8x8, 8x4, 8x2,

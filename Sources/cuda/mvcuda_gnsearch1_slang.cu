@@ -451,8 +451,12 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     || gp->bad_range < -512 || gp->bad_range > 512
     // field shift: +-pel / 2 at pel 2 / 4; the temporal candidate: single searches only
     || gp->field_shift < -2 || gp->field_shift > 2 || (gp->field_shift != 0 && sp->pel == 1)
-    || (gp->temporal != 0 && pair))
+    || (gp->temporal != 0 && pair)
+    // dct: 0 SAD, 5 SATD (4x4 transforms: block sides multiples of 4)
+    || (gp->dct != 0 && gp->dct != 5) || (gp->dct != 0 && (gp->blk_x % 4 != 0 || gp->blk_y % 4 != 0)))
     return -4;
+  // SATD: the _d kernels (one wave per block on every level; a pair runs as two single searches)
+  const bool dct = gp->dct != 0;
   const bool px16 = sp->bits_per_pixel > 8;
   const int esize = px16 ? 2 : 1;
   if (!mvc::super_fits(*fs, *sp, esize) || !mvc::super_fits(*fr, *sp, esize))
@@ -543,6 +547,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 #define G1KC(k) (ch ? G1K(k##_c) : G1K(k))
   // the one-wave-per-block kernels with 32x32 blocks (_b luma, _bc luma + chroma) or as G1KC
 #define G1KB(k) (b32 ? (ch ? G1K(k##_bc) : G1K(k##_b)) : b8 ? (ch ? G1K(k##_ec) : G1K(k##_e)) : G1KC(k))
+  // SATD (dct): the _d kernels of the block layout (single searches only)
+#define G1KS(k) (px16 ? MVG_KERNEL(k##_d_16) : MVG_KERNEL(k##_d))
+#define G1KD(k) (b32 ? (ch ? G1KS(k##_bc) : G1KS(k##_b)) : b8 ? (ch ? G1KS(k##_ec) : G1KS(k##_e)) : ch ? G1KS(k##_c) : G1KS(k))
+#define G1KX(k) (dct ? G1KD(k) : G1KB(k))
   std::shared_ptr<mvc::DevSuper> s_src, s_ref;
   int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
@@ -765,9 +773,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       else
         k.ro("cs", (const uint32_t *)sa->block).ro("cr", (const uint32_t *)sb->block);
     }
-    else if (b32 || b8)
+    else if (b32 || b8 || dct)
     {
-      // the _b / _e kernels take the chroma parameters too (unused): the luma planes
+      // the _b / _e / _d kernels take the chroma parameters too (unused): the luma planes
       if (x2)
         k.ro("ca", (const uint32_t *)ps.sub[0]).ro("cb", (const uint32_t *)pr.sub[0]);
       else
@@ -775,23 +783,23 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     }
     binp1(k);
     if (s == nl + 2)
-      return pel == 4 ? mvg::dispatch(G1KB(k_g1_bres_p4), dim3(BGRID, 1, gz), dim3(64), st, k)
-           : pel == 2 ? mvg::dispatch(G1KB(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, k)
-                      : mvg::dispatch(G1KB(k_g1_bres), dim3(BGRID, 1, gz), dim3(64), st, k);
+      return pel == 4 ? mvg::dispatch(G1KX(k_g1_bres_p4), dim3(BGRID, 1, gz), dim3(64), st, k)
+           : pel == 2 ? mvg::dispatch(G1KX(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, k)
+                      : mvg::dispatch(G1KX(k_g1_bres), dim3(BGRID, 1, gz), dim3(64), st, k);
     if (pel == 4)
-      return mvg::dispatch(G1KB(k_g1_plain_p4), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
+      return mvg::dispatch(G1KX(k_g1_plain_p4), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     if (pel == 2)
-      return mvg::dispatch(G1KB(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
+      return mvg::dispatch(G1KX(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     if (top)
-      return mvg::dispatch(G1KB(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
+      return mvg::dispatch(G1KX(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
     if (l > 0 && nblk <= pgrp_max() && nblk > pgrp4_min())
-      return mvg::dispatch(G1KB(k_g1_pgrp4), dim3(nblk, 1, gz), dim3(128), st, k);
+      return mvg::dispatch(G1KX(k_g1_pgrp4), dim3(nblk, 1, gz), dim3(128), st, k);
     if (l > 0 && nblk <= pgrp_max())
-      return mvg::dispatch(G1KB(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
+      return mvg::dispatch(G1KX(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
     // no tile kernels (32x32 blocks, a step other than 8): one wave per block on the larger levels and level 0 too
-    // (the temporal candidate: these kernels on every level, the tile kernels have no slot for it)
-    if (!tiles || tp || (l > 0 && nblk < cells_min()))
-      return mvg::dispatch(G1KB(k_g1_plain), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
+    // (the temporal candidate: these kernels on every level, the tile kernels have no slot for it; SATD: no tile kernels)
+    if (!tiles || tp || dct || (l > 0 && nblk < cells_min()))
+      return mvg::dispatch(G1KX(k_g1_plain), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     const dim3 grid((nbx[l] + 7) / 8, (nby[l] + 7) / 8, gz);
     if (box1)
       return mvg::dispatch(G1KC(k_g1_cells), grid, dim3(256), st, k);
@@ -835,7 +843,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // all; never waiting for one); else it defers the call. When a batch is done, the oldest deferred caller issues the
   // next one (its op again). With one call at a time (Prefetch 1) nothing is in flight: the call runs on its own.
   G1Job job;
-  const bool batching = !rc && pair && pair_kernels() && vk_batch() > 1;
+  const bool batching = !rc && pair && pair_kernels() && !dct && vk_batch() > 1;
   if (batching)
   {
     job.key.assign((const char *)sp, sizeof *sp);
@@ -963,7 +971,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           if (e == cudaSuccess)
             e = issue_seq(st, false, s_src.get(), s_ref.get(), d_pay, nullptr);
         }
-        else if (pair_kernels())
+        else if (pair_kernels() && !dct)
           e = issue_seq(st, true, s_src.get(), s_ref.get(), d_pay, d_pay2);
         else
         {
