@@ -21,15 +21,16 @@
 //      +-ps_range around the ps_num best positions of the previous frame's list (the spatial list for the first frame)
 //      give a frame list of K entries the same way; it is merged into the group list (earlier lists win ties);
 //   4. the reference block is forced in as entry 0 when the group does not hold it;
-//   5. group filtering in batches of R = 128 / K references (all R * K member patches in group-shared memory): row DCT,
+//   5. group filtering in batches of R = 64 / K references (all R * K member patches in group-shared memory): row DCT,
 //      column DCT, 3rd-dimension Haar + hard threshold + inverse (one task per reference and coefficient position),
 //      inverse column DCT, inverse row DCT fused with the weighting and the aggregation.
 //
 // Buffers (floats, launched by Sources/cuda/mvcuda_bm3d2_slang.cu):
 //   src:    [2 * radius + 1][height][stride], the frames centre - radius .. centre + radius
 //   res_hi, res_lo: [2 * radius + 1][2][height][stride] each, zeroed by the caller: weighted estimates (index 0) and
-//           weights (index 1); res_hi takes the values rounded to the grid of 2^-11, res_lo the remainders rounded to
-//           2^-26; the caller adds res_lo into res_hi afterwards. remap = 1: every member's estimate goes into the
+//           weights (index 1, one value per patch at its top-left sample); res_hi takes the values rounded to the grid
+//           of 2^-11, res_lo the remainders rounded to 2^-26; k_bm3d2_acc adds both, with the weights spread over
+//           their samples, into an accumulator. remap = 1: every member's estimate goes into the
 //           centre frame (slice radius) at the reference block's position instead of its own position.
 
 import mvc_common;
@@ -38,8 +39,11 @@ static const int B2_WG = 128;        // threads per workgroup
 static const int B2_REFS = 16;       // references per workgroup (8 x 2)
 static const int B2_KMAX = 16;       // largest group size of this file
 static const int B2_GSTR = 65;       // floats per member patch in group-shared memory (64 + 1 against bank conflicts)
-static const int B2_UNION = 128 * B2_GSTR;   // group data of one batch (R * K = 128 patches) or tile + match lists
-static const int B2_TILE_CAP = B2_UNION - B2_WG * B2_KMAX * 2;
+static const int B2_PATCHES = 64;   // member patches per filter batch (R * K)
+static const int B2_TILE_CAP = 4224; // floats of the search tile
+// one array for the tile, then the team lists (written over the tile once the scan is done), then the group data;
+// + 8: the 4-candidate scan reads up to 3 floats past the last tile row (also >= B2_PATCHES * B2_GSTR, B2_WG * K * 2)
+static const int B2_UNION = B2_TILE_CAP + 8;
 static const float B2_INF = asfloat(0x7f800000u);
 static const float B2_RS2 = 0.70710678118654752f;
 static const uint B2_PAD = 0x40000000u; // candidate indices of the empty list entries (above every real index)
@@ -55,7 +59,7 @@ struct Bm3d2Args
     int tw, th;                // tile size: 7 * block_step + 8 + 2 * bm_range, block_step + 8 + 2 * bm_range
 };
 
-groupshared float b2_u[B2_UNION];             // phase 1-4: tile [0, B2_TILE_CAP) + team lists; phase 5: group data
+groupshared float b2_u[B2_UNION];             // phase 1-2: tile, 2-3: team lists, 5: group data
 groupshared float b2_gd[2 * B2_REFS * B2_KMAX]; // group lists (ping-pong): distances
 groupshared uint b2_gp[2 * B2_REFS * B2_KMAX];  // positions (z << 26 | y << 13 | x)
 groupshared float b2_fd[B2_REFS * B2_KMAX];     // frame list of the current temporal frame
@@ -247,7 +251,7 @@ uint b2_cand_pos(bool spatial, uint idx, int z, int rx, int ry, int bm, int pr, 
 void b2_team_merge<let K : int, let LOGK : int>(float ld[K], uint li[K], int team, int lane, bool to_frame, int obase,
     bool spatial, int z, int rx, int ry, int bm, int pr, int width, int height)
 {
-    const int tbase = B2_TILE_CAP + team * 8 * K * 2;
+    const int tbase = team * 8 * K * 2;
     [ForceUnroll]
     for (int j = 0; j < K; ++j)
     {
@@ -276,7 +280,7 @@ void b2_team_merge<let K : int, let LOGK : int>(float ld[K], uint li[K], int tea
 
 void b2_dump<let K : int>(float ld[K], uint li[K], int team, int lane)
 {
-    const int b = B2_TILE_CAP + (team * 8 + lane) * K * 2;
+    const int b = (team * 8 + lane) * K * 2;
     [ForceUnroll]
     for (int j = 0; j < K; ++j)
     {
@@ -285,7 +289,8 @@ void b2_dump<let K : int>(float ld[K], uint li[K], int team, int lane)
     }
 }
 
-// split pre-rounding into the two accumulators
+// split pre-rounding into the two accumulators (needs exact float semantics: a compiler that reassociates turns
+// (v + 4096) - 4096 into v; the Vulkan build compiles this file with -fp-mode precise)
 void b2_acc(RWStructuredBuffer<float> hi, RWStructuredBuffer<float> lo, int i, float v)
 {
     const float h = (v + 4096.0f) - 4096.0f;
@@ -337,30 +342,51 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
             ld[j] = B2_INF;
             li[j] = B2_PAD + uint(lane * K + j);
         }
+        // 4 horizontally adjacent candidates per step: each tile row (11 samples) is loaded once for all 4
         const int w = 2 * bm + 1;
-        for (int j = lane; j < w * w; j += 8)
+        const int gpr = (w + 3) >> 2; // steps per window row
+        for (int g = lane; g < gpr * w; g += 8)
         {
-            const int dy = j / w - bm, dx = j % w - bm;
-            const int cy = ry + dy, cx = rx + dx;
-            if ((cy >= 0) & (cy <= height - 8) & (cx >= 0) & (cx <= width - 8))
+            const int jy = g / gpr, jx0 = (g % gpr) * 4;
+            const int cy = ry + jy - bm, cx0 = rx + jx0 - bm;
+            const int ct = (cy - ty0) * tw + (cx0 - tx0);
+            float e0[4], e1[4];
+            [ForceUnroll]
+            for (int q = 0; q < 4; ++q)
             {
-                const int ct = (cy - ty0) * tw + (cx - tx0);
-                float e0 = 0.0f, e1 = 0.0f;
+                e0[q] = 0.0f;
+                e1[q] = 0.0f;
+            }
+            [ForceUnroll]
+            for (int i = 0; i < 8; ++i)
+            {
+                float t[11];
                 [ForceUnroll]
-                for (int i = 0; i < 8; ++i)
+                for (int k = 0; k < 11; ++k)
+                    t[k] = b2_u[ct + i * tw + k];
+                [ForceUnroll]
+                for (int q = 0; q < 4; ++q)
                 {
                     [ForceUnroll]
                     for (int k = 0; k < 8; k += 2)
                     {
-                        const float d0 = rp[i * 8 + k] - b2_u[ct + i * tw + k];
-                        const float d1 = rp[i * 8 + k + 1] - b2_u[ct + i * tw + k + 1];
-                        e0 += d0 * d0;
-                        e1 += d1 * d1;
+                        const float d0 = rp[i * 8 + k] - t[q + k];
+                        const float d1 = rp[i * 8 + k + 1] - t[q + k + 1];
+                        e0[q] += d0 * d0;
+                        e1[q] += d1 * d1;
                     }
                 }
-                b2_insert<K>(ld, li, e0 + e1, uint(j));
+            }
+            const bool rowok = (cy >= 0) & (cy <= height - 8);
+            [ForceUnroll]
+            for (int q = 0; q < 4; ++q)
+            {
+                const int cx = cx0 + q;
+                if (rowok & (jx0 + q < w) & (cx >= 0) & (cx <= width - 8))
+                    b2_insert<K>(ld, li, e0[q] + e1[q], uint(jy * w + jx0 + q));
             }
         }
+        GroupMemoryBarrierWithGroupSync(); // the team lists go over the tile
         b2_dump<K>(ld, li, team, lane);
         GroupMemoryBarrierWithGroupSync();
         b2_team_merge<K, LOGK>(ld, li, team, lane, false, gb, true, radius, rx, ry, bm, 0, width, height);
@@ -392,28 +418,54 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
                     ld[j] = B2_INF;
                     li[j] = B2_PAD + uint(lane * K + j);
                 }
-                for (int c = lane; c < ncand; c += 8)
+                // 4 horizontally adjacent candidates per step (one row of 11 samples per block row, coordinates
+                // clamped so that the loads of candidates outside the frame stay inside the plane)
+                const int gpr = (wp + 3) >> 2;
+                for (int g = lane; g < psn * wp * gpr; g += 8)
                 {
-                    const int sd = c / (wp * wp), o = c % (wp * wp);
+                    const int sd = g / (wp * gpr), go = g % (wp * gpr);
+                    const int oy = go / gpr, ox0 = (go % gpr) * 4;
                     const uint sp = b2_seed[team * 8 + sd];
-                    const int cy = b2_py(sp) + o / wp - pr, cx = b2_px(sp) + o % wp - pr;
-                    if ((cy >= 0) & (cy <= height - 8) & (cx >= 0) & (cx <= width - 8))
+                    const int cy = b2_py(sp) + oy - pr, cx0 = b2_px(sp) + ox0 - pr;
+                    float e0[4], e1[4];
+                    [ForceUnroll]
+                    for (int q = 0; q < 4; ++q)
                     {
-                        const int cg = fb + cy * stride + cx;
-                        float e0 = 0.0f, e1 = 0.0f;
+                        e0[q] = 0.0f;
+                        e1[q] = 0.0f;
+                    }
+                    int xc[11];
+                    [ForceUnroll]
+                    for (int k = 0; k < 11; ++k)
+                        xc[k] = clamp(cx0 + k, 0, width - 1);
+                    [ForceUnroll]
+                    for (int i = 0; i < 8; ++i)
+                    {
+                        const int rb = fb + clamp(cy + i, 0, height - 1) * stride;
+                        float t[11];
                         [ForceUnroll]
-                        for (int i = 0; i < 8; ++i)
+                        for (int k = 0; k < 11; ++k)
+                            t[k] = src[rb + xc[k]];
+                        [ForceUnroll]
+                        for (int q = 0; q < 4; ++q)
                         {
                             [ForceUnroll]
                             for (int k = 0; k < 8; k += 2)
                             {
-                                const float d0 = rp[i * 8 + k] - src[cg + i * stride + k];
-                                const float d1 = rp[i * 8 + k + 1] - src[cg + i * stride + k + 1];
-                                e0 += d0 * d0;
-                                e1 += d1 * d1;
+                                const float d0 = rp[i * 8 + k] - t[q + k];
+                                const float d1 = rp[i * 8 + k + 1] - t[q + k + 1];
+                                e0[q] += d0 * d0;
+                                e1[q] += d1 * d1;
                             }
                         }
-                        b2_insert<K>(ld, li, e0 + e1, uint(c));
+                    }
+                    const bool rowok = (cy >= 0) & (cy <= height - 8);
+                    [ForceUnroll]
+                    for (int q = 0; q < 4; ++q)
+                    {
+                        const int cx = cx0 + q;
+                        if (rowok & (ox0 + q < wp) & (cx >= 0) & (cx <= width - 8))
+                            b2_insert<K>(ld, li, e0[q] + e1[q], uint(sd * wp * wp + oy * wp + ox0 + q));
                     }
                 }
                 b2_dump<K>(ld, li, team, lane);
@@ -475,7 +527,7 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
     GroupMemoryBarrierWithGroupSync(); // also: the tile and the team lists are dead from here
 
     // 5. group filtering, R references per batch
-    const int R = B2_WG / K;
+    const int R = B2_PATCHES / K;
     const float thr = a.thr;
     const int lbase = cur * B2_REFS * K;
     for (int b0 = 0; b0 < B2_REFS; b0 += R)
@@ -484,7 +536,7 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
             b2_cnt[tid] = 0;
         // a. rows: task = (member slot, row)
         [ForceUnroll]
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
         {
             const int task = tid + B2_WG * i;
             const int slot = task >> 3, row = task & 7;
@@ -502,7 +554,7 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
         GroupMemoryBarrierWithGroupSync();
         // b. columns
         [ForceUnroll]
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
         {
             const int task = tid + B2_WG * i;
             const int slot = task >> 3, col = task & 7;
@@ -544,7 +596,7 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
         GroupMemoryBarrierWithGroupSync();
         // d. inverse columns
         [ForceUnroll]
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
         {
             const int task = tid + B2_WG * i;
             const int slot = task >> 3, col = task & 7;
@@ -558,46 +610,114 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
                 b2_u[slot * B2_GSTR + k * 8 + col] = v[k];
         }
         GroupMemoryBarrierWithGroupSync();
-        // e. inverse rows + weighting + aggregation
+        // e. inverse rows, weighting (the weighted rows go back to group-shared memory); the weight once per patch, at
+        // its top-left sample (k_bm3d2_acc spreads it over the 8x8)
         [ForceUnroll]
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
         {
             const int task = tid + B2_WG * i;
             const int slot = task >> 3, row = task & 7;
+            float v[8];
+            [ForceUnroll]
+            for (int k = 0; k < 8; ++k)
+                v[k] = b2_u[slot * B2_GSTR + row * 8 + k];
+            b2_dct_inv(v);
+            const float w = 1.0f / float(b2_cnt[slot / K]);
+            [ForceUnroll]
+            for (int k = 0; k < 8; ++k)
+                b2_u[slot * B2_GSTR + row * 8 + k] = w * v[k];
             const int rteam = b0 + slot / K;
             const int tkx = bx * 8 + (rteam & 7), tky = by * 2 + (rteam >> 3);
-            if (tkx < a.nx && tky < a.ny)
+            if ((row == 0) & (tkx < a.nx) & (tky < a.ny))
             {
-                float v[8];
-                [ForceUnroll]
-                for (int k = 0; k < 8; ++k)
-                    v[k] = b2_u[slot * B2_GSTR + row * 8 + k];
-                b2_dct_inv(v);
-                const float w = 1.0f / float(b2_cnt[slot / K]);
-                int zt, yt, xt;
-                if (a.remap != 0)
-                {
-                    zt = radius;
-                    yt = min(tky * s, height - 8);
-                    xt = min(tkx * s, width - 8);
-                }
-                else
-                {
-                    const uint p = b2_gp[lbase + b0 * K + slot];
-                    zt = b2_pz(p);
-                    yt = b2_py(p);
-                    xt = b2_px(p);
-                }
-                const int o = zt * 2 * plane + (yt + row) * stride + xt;
-                [ForceUnroll]
-                for (int k = 0; k < 8; ++k)
-                {
-                    b2_acc(res_hi, res_lo, o + k, w * v[k]);
-                    b2_acc(res_hi, res_lo, o + plane + k, w);
-                }
+                const uint p = b2_gp[lbase + b0 * K + slot];
+                const int o = a.remap != 0
+                    ? radius * 2 * plane + min(tky * s, height - 8) * stride + min(tkx * s, width - 8)
+                    : b2_pz(p) * 2 * plane + b2_py(p) * stride + b2_px(p);
+                b2_acc(res_hi, res_lo, o + plane, w);
             }
         }
         GroupMemoryBarrierWithGroupSync();
+        // f. aggregation: task = (member slot, row, column), so that 8 neighbouring threads add one row of 8 samples
+        // (few memory sectors per atomic instruction)
+        [ForceUnroll]
+        for (int i = 0; i < B2_PATCHES * 64 / B2_WG; ++i)
+        {
+            const int task = tid + B2_WG * i;
+            const int slot = task >> 6, row = (task >> 3) & 7, k = task & 7;
+            const int rteam = b0 + slot / K;
+            const int tkx = bx * 8 + (rteam & 7), tky = by * 2 + (rteam >> 3);
+            if ((tkx < a.nx) & (tky < a.ny))
+            {
+                const uint p = b2_gp[lbase + b0 * K + slot];
+                const int o = a.remap != 0
+                    ? radius * 2 * plane + min(tky * s, height - 8) * stride + min(tkx * s, width - 8)
+                    : b2_pz(p) * 2 * plane + b2_py(p) * stride + b2_px(p);
+                b2_acc(res_hi, res_lo, o + row * stride + k, b2_u[slot * B2_GSTR + row * 8 + k]);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+// ---- accumulation of one frame slice: estimates hi + lo, weights spread from the patch positions over 8x8 ---------
+// The weight planes hold one value per patch position (top-left sample). The weight of sample (y, x) is the sum over
+// the positions (y - 7 .. y, x - 7 .. x), coarse and fine parts summed separately: every partial sum of a part is exact
+// (same grids as the atomics), so the result equals per-sample accumulation bit for bit, in any summation order.
+// acc ([2][height][stride]: estimates, weights) += slice `off` of res_hi / res_lo ([2][height][stride] there).
+// grid ((width + 31) / 32, (height + 7) / 8), 32 x 8 threads.
+groupshared float b2_fh[15 * 40];
+groupshared float b2_fl[15 * 40];
+groupshared float b2_rh[15 * 32];
+groupshared float b2_rl[15 * 32];
+
+[shader("compute")] [numthreads(32, 8, 1)]
+void k_bm3d2_acc(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> acc,
+    uniform StructuredBuffer<float> res_hi, uniform StructuredBuffer<float> res_lo, uniform int off, uniform int width,
+    uniform int height, uniform int stride)
+{
+    const int tx = int(gt.x), ty = int(gt.y), t = ty * 32 + tx;
+    const int x0 = int(gid.x) * 32, y0 = int(gid.y) * 8;
+    const int plane = height * stride;
+    const int wb = off + plane;
+    // positions (y0 - 7 .. y0 + 7, x0 - 7 .. x0 + 31); outside the frame: 0
+    for (int i = t; i < 15 * 39; i += 256)
+    {
+        const int py = y0 - 7 + i / 39, px = x0 - 7 + i % 39;
+        const bool in = (py >= 0) & (py < height) & (px >= 0) & (px < width);
+        const int g = wb + clamp(py, 0, height - 1) * stride + clamp(px, 0, width - 1);
+        const float h = res_hi[g], l = res_lo[g];
+        b2_fh[(i / 39) * 40 + i % 39] = in ? h : 0.0f;
+        b2_fl[(i / 39) * 40 + i % 39] = in ? l : 0.0f;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (int i = t; i < 15 * 32; i += 256)
+    {
+        const int r = i / 32, c = i % 32;
+        float h = 0.0f, l = 0.0f;
+        [ForceUnroll]
+        for (int k = 0; k < 8; ++k)
+        {
+            h += b2_fh[r * 40 + c + k];
+            l += b2_fl[r * 40 + c + k];
+        }
+        b2_rh[i] = h;
+        b2_rl[i] = l;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const int x = x0 + tx, y = y0 + ty;
+    if ((x < width) & (y < height))
+    {
+        float h = 0.0f, l = 0.0f;
+        [ForceUnroll]
+        for (int k = 0; k < 8; ++k)
+        {
+            h += b2_rh[(ty + k) * 32 + tx];
+            l += b2_rl[(ty + k) * 32 + tx];
+        }
+        const int i = y * stride + x;
+        acc[i] = acc[i] + (res_hi[off + i] + res_lo[off + i]);
+        acc[i + plane] = acc[i + plane] + (h + l);
     }
 }
 

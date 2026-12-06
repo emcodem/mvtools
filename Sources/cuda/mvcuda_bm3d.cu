@@ -106,7 +106,7 @@ namespace
     float *ring_ = nullptr;    // [2 (src, ref)][window][frame_floats]
     float *win_ = nullptr;     // gather buffer: [(final ? 2 : 1)][planes in the kernel][window][h][stride]
     float *res_ = nullptr;
-    float *res_lo_ = nullptr;  // engine 2: the fine parts of the estimates, laid out as res_ (added into it per centre)
+    float *res_lo_ = nullptr;  // engine 2: the fine parts, laid out as res_ (both go into acc_ with bm3d2_acc)
     float thr_[3] = {};        // engine 2: hard threshold on the orthonormal coefficients (float units)
     float *acc_ = nullptr;     // [window][acc_floats]
   };
@@ -245,8 +245,6 @@ namespace
         if (const int rc = mvc_slang_bm3d::bm3d2(st, res, lo, win_, plane_w(q), plane_h(q), stride_, thr_[q],
               p_.block_step[q], p_.bm_range[q], p_.radius, p_.ps_num[q], p_.ps_range[q], p_.group, p_.remap != 0))
           return rc;
-        if (const int rc = mvc_slang_bm3d::add(st, res, lo, n2))
-          return rc;
         continue;
       }
       if (const int rc = mvc_slang_bm3d::bm3d(st, res, win_, plane_w(q), plane_h(q), stride_, sigma_k_[q],
@@ -272,6 +270,13 @@ namespace
       const size_t n2 = 2 * static_cast<size_t>(p_.chroma ? f_.height : plane_h(q)) * stride_;
       float *dst = acc_ + static_cast<size_t>(acc) * acc_floats_ + acc_off_[q];
       const float *src = res_ + res_off_[q] + static_cast<size_t>(z) * n2;
+      if (p_.engine == 2)
+      {
+        if (const int rc = mvc_slang_bm3d::bm3d2_acc(st, dst, res_ + res_off_[q], res_lo_ + res_off_[q],
+              static_cast<int>(static_cast<size_t>(z) * n2), plane_w(q), plane_h(q), stride_))
+          return rc;
+        continue;
+      }
       if (const int rc = mvc_slang_bm3d::add(st, dst, src, static_cast<int>(n2)))
         return rc;
     }

@@ -46,4 +46,14 @@ namespace mvc_slang_bm3d
     a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("src", src).val("a", ba);
     return mvg::dispatch(k, grid, dim3(128), st, a) == cudaSuccess ? 0 : -2;
   }
+
+  int bm3d2_acc(cudaStream_t st, float *acc, const float *res_hi, const float *res_lo, int off, int width, int height,
+    int stride)
+  {
+    mvg::Args a;
+    a.rw("acc", acc).ro("res_hi", res_hi).ro("res_lo", res_lo).val("off", off).val("width", width)
+      .val("height", height).val("stride", stride);
+    return mvg::dispatch(MVG_KERNEL(k_bm3d2_acc), dim3((width + 31) / 32, (height + 7) / 8), dim3(32, 8), st, a)
+        == cudaSuccess ? 0 : -2;
+  }
 }

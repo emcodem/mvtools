@@ -494,8 +494,7 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
     env->ThrowError("CudaBM3D: the GPU cannot be used: %s.", g.unusable_reason());
   if (!g.has_feature(MVCUDA_FEAT_BM3D) || !g.bm3d_create || !g.bm3d_free || !g.bm3d_convert || !g.bm3d_centre
     || !g.bm3d_emit)
-    env->ThrowError("CudaBM3D: the GPU library loaded has no CudaBM3D (mvtools_gpu, the Vulkan library, has none yet; "
-      "or the library is of another release).");
+    env->ThrowError("CudaBM3D: the GPU library loaded has no CudaBM3D (the library is of another release).");
 
   MvCudaFrameFormat tf = {};
   if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.BitsPerComponent() > 16 || !make_format(vi, tf))
@@ -597,7 +596,13 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
       if ((7 * p.block_step[i] + 8 + 2 * p.bm_range[i]) * (p.block_step[i] + 8 + 2 * p.bm_range[i]) > 128 * 65 - 4096)
         env->ThrowError("CudaBM3D: engine 2: block_step and bm_range too large (search tile of 16 references).");
   }
-  else if (p.group != 8 || p.remap != 0)
-    env->ThrowError("CudaBM3D: \"group\" and \"kremap\" need engine=2.");
+  else
+  {
+    if (p.group != 8 || p.remap != 0)
+      env->ThrowError("CudaBM3D: \"group\" and \"kremap\" need engine=2.");
+    if (!g.has_feature(MVCUDA_FEAT_BM3D1))
+      env->ThrowError("CudaBM3D: engine 1 (the default) runs on the CUDA library only; the GPU library loaded "
+        "(mvtools_gpu, Vulkan) has engine=2 (basic step, no ref, no chroma=true).");
+  }
   return new CudaBM3D(child, ref, p, tf, mc_window != 0, remap != 0);
 }

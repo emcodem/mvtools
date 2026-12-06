@@ -48,9 +48,9 @@ set(_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/spv")
 file(MAKE_DIRECTORY "${_host_dir}" "${_stub_dir}" "${_spv_dir}")
 
 # ---- kernels: SPIR-V per entry point ------------------------------------------------------------------------------------
-set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_band;search_aux;search_recalc;search_wave;comp;flow;gnsearch1" CACHE STRING
+set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_band;search_aux;search_recalc;search_wave;comp;flow;gnsearch1;bm3d2;bm3d_io" CACHE STRING
   "Slang kernel files (Sources/slang/<name>.slang) compiled into mvtools_gpu")
-set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample" CACHE STRING
+set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample;bm3d_io;bm3d2" CACHE STRING
   "kernel files compiled with -fp-mode precise (exact variants)")
 file(GLOB _slang_modules CONFIGURE_DEPENDS "${_slang_dir}/mvc_*.slang")
 
@@ -67,14 +67,15 @@ endforeach()
 # headers with hand-written kernels (host-only copies next to the units that include them)
 set(_host_headers mvcuda_splat.cuh mvcuda_splat_me.cuh mvcuda_splat_mo.cuh mvcuda_splat_ctx.cuh
   mvcuda_analyse.cu mvcuda_super.cu mvcuda_recalc.cu mvcuda_flow.cu mvcuda_refine.cuh mvcuda_vec4.cuh
-  mvc_slang_prelude_search.h mvc_slang_prelude_nnedi3.h)
+  mvc_slang_prelude_search.h mvc_slang_prelude_nnedi3.h mvc_slang_prelude_bm3d.h)
 # units: device frames and pools, SplatFps (both variants) and the Slang launchers of SplatFps
-# + the frame pipeline and the search (QTGMC chain); NVIDIA hardware-engine units (nvofa, nvenc) stay CUDA-only
+# + the frame pipeline and the search (QTGMC chain) + CudaBM3D (engine 2; the engine 1 kernel is CUDA-only);
+# NVIDIA hardware-engine units (nvofa, nvenc) stay CUDA-only
 file(GLOB _launchers RELATIVE "${_cuda_dir}" CONFIGURE_DEPENDS "${_cuda_dir}/mvcuda_*_slang.cu")
 set(_host_units mvcuda.cu mvcuda_core.cu mvcuda_frames.cu mvcuda_splat.cu mvcuda_splat_fast.cu mvcuda_splat_exact.cu
   mvcuda_resample.cu mvcuda_temporal.cu mvcuda_merge.cu mvcuda_kobs.cu mvcuda_nnedi3.cu mvcuda_comp.cu
   mvcuda_analyse_16.cu mvcuda_analyse_8.cu mvcuda_super_8.cu mvcuda_super_16.cu
-  mvcuda_recalc_8.cu mvcuda_recalc_16.cu mvcuda_flow_8.cu mvcuda_flow_16.cu ${_launchers})
+  mvcuda_recalc_8.cu mvcuda_recalc_16.cu mvcuda_flow_8.cu mvcuda_flow_16.cu mvcuda_bm3d.cu ${_launchers})
 set(_host_srcs)
 set(_host_deps)
 foreach(_f IN LISTS _host_headers)

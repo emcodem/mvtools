@@ -58,6 +58,7 @@ MVCUDA_API int mvcuda_selftest();
 #define MVCUDA_FEAT_GNSEARCH (1u << 18)  // CudaMAnalyseP (mvcuda_gnsearch_token)
 #define MVCUDA_FEAT_BM3D (1u << 19)      // CudaBM3D (mvcuda_bm3d_*)
 #define MVCUDA_FEAT_BM3D2 (1u << 20)     // CudaBM3D engine 2 (the portable kernel, MvCudaBm3dParams.engine)
+#define MVCUDA_FEAT_BM3D1 (1u << 21)     // CudaBM3D engine 1 (the CUDA-only kernel; not in mvtools_gpu)
 MVCUDA_API unsigned mvcuda_features(void);
 
 

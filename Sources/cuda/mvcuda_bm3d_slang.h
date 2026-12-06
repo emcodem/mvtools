@@ -18,13 +18,18 @@ namespace mvc_slang_bm3d
 
   // The portable BM3D kernel (bm3d2.slang), basic step, one plane, one launch; group = 8 or 16 members.
   // res_hi / res_lo: [2 * radius + 1][2][height][stride] floats each, zeroed by the caller; the estimates are split
-  // into a coarse and a fine pre-rounded part (deterministic sums): the caller adds res_lo into res_hi. remap: every
+  // into a coarse and a fine pre-rounded part (deterministic sums); the weights are stored once per patch at its
+  // top-left sample: bm3d2_acc adds a frame slice into an accumulator. remap: every
   // member into the centre frame at its reference block's position. thr: hard threshold on the orthonormal 3-D
   // coefficients in float sample units. The search tile must fit: bm3d2_tile_floats() <= bm3d2_tile_cap.
   constexpr int bm3d2_tile_cap = 128 * 65 - 128 * 16 * 2;
   int bm3d2_tile_floats(int block_step, int bm_range);
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
     float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap);
+  // acc ([2][height][stride]) += the frame slice at element offset off of res_hi / res_lo (estimates hi + lo; the
+  // weights spread from the patch positions over their 8x8 samples)
+  int bm3d2_acc(cudaStream_t st, float *acc, const float *res_hi, const float *res_lo, int off, int width, int height,
+    int stride);
 
   // plane of 8..16-bit samples (bytes 1 / 2, pitch in samples) -> float rows of `stride`
   int to_float(cudaStream_t st, int bytes, const void *src, int src_pitch, float *dst, int stride, int w, int h, int off_i,
