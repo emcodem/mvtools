@@ -122,6 +122,35 @@ Group-shared memory per workgroup: 32 KB group data + tile (<= 10 KB) + distance
 - Thresholds: the transform scaling is folded into sigma on the host as S1 does (sigma_k); hard threshold 2.7 sigma
   (classic lambda_3D) on the orthonormal coefficients, the 3-D DC coefficient protected.
 
+#### S2a results (2026-12-06, numpy model profile\bm3d\s2a, RESULTS.md there)
+
+Dancers 480x270 crop + Gaussian sigma 5 / 10, step 4, bm_range 9, PSNR + SSIM vs clean; film crop for eye checks.
+- Model vs CPU VapourSynth-BM3D: within 0.08 dB spatial (K 8/16/32) and 0.1 dB V-BM3D r1, once VS-BM3D gets
+  sigma x sqrt(2) (at nominal sigma it is 1.1 / 1.8 dB lower: its Basic reads sigma ~1/sqrt(2) low).
+- 3rd dimension: **Haar for every K; the DCT-8 variant is not needed for quality.** Haar >= DCT in all 12 cases: spatial
+  +0.02..0.03 dB, temporal r1 +0.04..0.23 dB, SSIM agrees; Wiener equal; no visible difference in eye crops.
+- Threshold: S1 / upstream is lam 2.025 on the orthonormal transform (sigma * 0.75 * 2.7; Wiener 0.75 sigma). At the
+  true noise sigma lam 2.7 is +0.55 dB (s5) / +0.96 dB (s10) better; Wiener best at 1.0 sigma (Final > Basic by
+  +0.3 / +0.45 dB in the model). CudaBM3D `group` must keep S1's sigma meaning (lam 2.025) so the strength does not
+  jump with `group`; CudaMDegrain3D: lam 2.7 / 1.0 sigma (sigma = real noise level) or CudaBM3D's convention: user
+  decision.
+- Temporal merge: the frame lists must merge up to K entries each, not ps_num (K16 r1: -0.3 dB with ps_num 2).
+- Admission (S4): thSAD must scale with sigma; the absolute 400 gives N = 1 everywhere at sigma 10 (-1.9 dB).
+  thSAD = 1.25 x 72 sigma (~90 sigma per 8x8 SAD at 8 bit; 72 sigma = SAD of two noisy copies) + power-of-two
+  truncation: temporal +0.2 dB (K16) / +0.4 dB (K32) over fixed K at s5, about equal at s10; for spatial-only groups it
+  costs 0.1..0.3 dB (use ~2 x 72 sigma or no admission there). Power-of-two truncation costs nothing vs any-size DCT
+  groups. SSD ranking is 0.02..0.07 dB better than SAD. A scene cut inside the window is handled by the ranking, not by
+  the threshold.
+- Aggregation: the single pre-rounding grid of 3.4 does NOT meet 1/4 code at 16 bit: weight sums reach 2856 (step 2,
+  K32, r1) while textured groups contribute weights ~1/4096, so an exact grid (exp >= 12) errs by 20..150 codes.
+  **Split pre-rounding** instead: hi = (v + 2^12) - 2^12 and lo = ((v - hi) + 2^-3) - 2^-3 into two float32
+  accumulators (two atomics per value): max 0.054 codes at 16 bit, deterministic, float atomics only.
+- Preview of the S3a question without vectors (V-BM3D search, K16, r1/r2): at lam 2.7, aggregating every member into
+  its own frame (V-BM3D, same compute, 2r+1 accumulator pairs) beats centre-only own-frame by 0.17..0.53 dB and remap
+  is inconsistent (-0.56..+0.37 dB vs own); at S1's lam 2.025 remap wins (+0.3 / +1.2 dB over own), as in S3a. remap
+  barely depends on lam, own / all gain 0.7..1.6 dB from 2.025 -> 2.7. So part of (C)'s lead in S3a may be extra
+  averaging making up for S1's low threshold: re-run S3a with sigma x 1.33 before remap becomes S4's default.
+
 ### 3.4 Aggregation
 
 Numerator (weight * estimate) and weight accumulators, float, per plane. Paths:
