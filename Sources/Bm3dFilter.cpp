@@ -7,6 +7,12 @@
 // - an output frame is emitted once all its centres are in; outputs made ahead of a request (up to kAhead) are kept,
 //   other requests start the window anew.
 // The window is one state: MT_SERIALIZED.
+//
+// Hidden measurement mode (mc_window = 2 * radius + 1, remap 0 / 1; not documented, for comparing aggregation rules):
+// the input is a clip of motion-compensated windows interleaved frame by frame (window w = input frames w * mc_window
+// .. w * mc_window + mc_window - 1, all aligned to the centre slot radius), one output frame per window. Only the
+// centre slot is a reference frame; remap 0 keeps only the estimates of the blocks that lie in the centre slot,
+// remap 1 adds the estimates of every slot (the members from the aligned neighbours) into the output.
 
 #include "Bm3dFilter.h"
 
@@ -79,9 +85,12 @@ namespace
   class CudaBM3D : public GenericVideoFilter
   {
   public:
-    CudaBM3D(PClip child, PClip ref, const MvCudaBm3dParams &p, const MvCudaFrameFormat &tf)
-      : GenericVideoFilter(child), ref_(ref), p_(p), tf_(tf), win_(2 * p.radius + 1)
+    CudaBM3D(PClip child, PClip ref, const MvCudaBm3dParams &p, const MvCudaFrameFormat &tf, bool mc, bool remap)
+      : GenericVideoFilter(child), ref_(ref), p_(p), tf_(tf), win_(2 * p.radius + 1), mc_(mc), remap_(remap)
     {
+      in_frames_ = vi.num_frames;
+      if (mc_)
+        vi.num_frames = in_frames_ / win_;
       GpuBackend &g = GpuBackend::instance();
       g.add_user();
       src_user_ = { this, child };
@@ -118,7 +127,7 @@ namespace
       n = std::clamp(n, 0, vi.num_frames - 1);
       MvCudaTokenHeader h;
       produce(n, env, h);
-      PVideoFrame src = child->GetFrame(n, env); // frame properties
+      PVideoFrame src = child->GetFrame(src_index(n), env); // frame properties
       PVideoFrame dst = env->NewVideoFrameP(vi, &src);
       GpuBackend::write_token(dst, h);
       return dst;
@@ -240,10 +249,14 @@ namespace
     }
 
     int clampf(int f) const { return std::clamp(f, 0, vi.num_frames - 1); }
+    int clampi(int f) const { return std::clamp(f, 0, in_frames_ - 1); }
     int slot(int f) const { return f % win_; }
+    // the input frame that gives output frame o its untouched planes and frame properties
+    int src_index(int o) const { return mc_ ? o * win_ + p_.radius : o; }
 
-    // the frames clamp(cc - r .. cc + r) of both clips into the float ring
-    void ensure_frames(int cc, IScriptEnvironment *env)
+    // the input frames clamp(f0 .. f1) of both clips into the float ring
+    void ensure_frames(int cc, IScriptEnvironment *env) { ensure_range(cc - p_.radius, cc + p_.radius, env); }
+    void ensure_range(int f0, int f1, IScriptEnvironment *env)
     {
       struct Need
       {
@@ -251,7 +264,7 @@ namespace
       };
       std::vector<Need> need;
       for (int k = 0; k < (ref_ ? 2 : 1); ++k)
-        for (int f = clampf(cc - p_.radius); f <= clampf(cc + p_.radius); ++f)
+        for (int f = clampi(f0); f <= clampi(f1); ++f)
           if (ring_frame_[k][slot(f)] != f)
             need.push_back({ k, f });
       GpuBackend &g = GpuBackend::instance();
@@ -327,7 +340,7 @@ namespace
       GpuBackend &g = GpuBackend::instance();
       unsigned long long src = 0;
       if (copy_planes_)
-        src = fetch(0, o, env).token;
+        src = fetch(0, src_index(o), env).token;
       const int a = slot(o);
       const int rc = g.bm3d_emit(ctx_, a, src, producer_, o, &h);
       if (src)
@@ -351,6 +364,11 @@ namespace
     void produce(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
       std::lock_guard<std::mutex> lock(m_);
+      if (mc_)
+      {
+        produce_mc(n, env, h);
+        return;
+      }
       GpuBackend &g = GpuBackend::instance();
       auto it = pending_.find(n);
       if (it != pending_.end())
@@ -389,10 +407,38 @@ namespace
       }
     }
 
+    // measurement mode: output n from the window of input frames n * win .. n * win + win - 1 (slot z = frame z of
+    // the window), the centre slot the only reference frame
+    void produce_mc(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
+    {
+      const int base = n * win_;
+      res_centre_ = INT_MIN;
+      ensure_range(base, base + win_ - 1, env);
+      ensure_ctx(env);
+      std::vector<int> slots(win_);
+      for (int z = 0; z < win_; ++z)
+        slots[z] = slot(base + z);
+      std::vector<int> acc, zz, clear;
+      for (int z = 0; z < win_; ++z)
+      {
+        if (!remap_ && z != p_.radius)
+          continue;
+        acc.push_back(slot(n)); // the accumulator emit() reads
+        zz.push_back(z);
+        clear.push_back(acc.size() == 1 ? 1 : 0);
+      }
+      const int rc = GpuBackend::instance().bm3d_centre(ctx_, 1, slots.data(), (int)acc.size(), acc.data(), zz.data(),
+        clear.data());
+      check(rc, n, "BM3D", env);
+      emit(n, env, h);
+    }
+
     PClip ref_;
     MvCudaBm3dParams p_;
     MvCudaFrameFormat tf_;
     const int win_;
+    const bool mc_, remap_;
+    int in_frames_ = 0;
     bool copy_planes_;
     Upload src_user_ = {}, ref_user_ = {};
     unsigned long long producer_ = 0, src_prod_ = 0, ref_prod_ = 0;
@@ -510,5 +556,17 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
     const int64_t range = env->propGetInt(env->getFramePropsRO(f0), "_ColorRange", 0, &err);
     p.full_range = !err && range == 0 ? 1 : 0;
   }
-  return new CudaBM3D(child, ref, p, tf);
+  // hidden measurement mode (see the top of this file)
+  const int mc_window = args[10].AsInt(0);
+  const int remap = args[11].AsInt(0);
+  if (mc_window != 0)
+  {
+    if (mc_window != 2 * p.radius + 1 || p.radius < 1)
+      env->ThrowError("CudaBM3D: \"mc_window\" must be 2 * radius + 1 with radius >= 1.");
+    if (vi.num_frames < mc_window)
+      env->ThrowError("CudaBM3D: \"mc_window\" needs at least one whole window of frames.");
+  }
+  if (remap < 0 || remap > 1)
+    env->ThrowError("CudaBM3D: \"remap\" must be 0 or 1.");
+  return new CudaBM3D(child, ref, p, tf, mc_window != 0, remap != 0);
 }
