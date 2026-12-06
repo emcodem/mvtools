@@ -9,7 +9,8 @@
 //   with at most pgrp_max() blocks), k_g1_plain (fewer than cells_min() blocks), k_g1_cells / k_g1_cells_b2 /
 //   k_g1_cells_g (the others and level 0: +-1 box, +-2 box, any other search; level 0 of a pel 2 super: k_g1_plain_p2,
 //   vectors in half samples, the reference's four sub-sample planes); each level writes its payload level, the next
-//   level reads its parents there; after
+//   level reads its parents there (optional, MVG_GNS_FINE: refinement passes k_g1_fnbr after each level below the
+//   coarsest); after
 //   level 0 the bad-block rescue (k_g1_bsel, k_g1_bres; badrange != 0); then the payload goes to pinned host memory
 //   (k_pay_out_s).
 // On CUDA the sequence runs as the graph of a pooled context (mvcuda_gnsearch_pool.h); on Vulkan it is recorded per call,
@@ -94,8 +95,9 @@ namespace
     int lo0, lstr, cstr;
     int bszV, ovV, stpV;
     int fsh, o_tp;
+    int o_ppay, fopt;
   };
-  static_assert(sizeof(G1Args) == 62 * sizeof(int), "G1Args layout");
+  static_assert(sizeof(G1Args) == 64 * sizeof(int), "G1Args layout");
 
   // the Slang struct G1ClrArgs
   struct G1ClrArgs
@@ -154,6 +156,28 @@ namespace
       const char *e = std::getenv("MVG_GNS_NBR");
       const int v = e ? std::atoi(e) : 8;
       return v < 0 ? 0 : (v > 64 ? 64 : v);
+    }();
+    return r;
+  }
+  // refinement passes (k_g1_fnbr) after the search of every level below the coarsest: each block measures the same level's
+  // neighbour vectors of the pass before (the candidates of a search in scan order) and searches around the best;
+  // environment MVG_GNS_FINE: the pass count (development; default 0: none, the vectors as without them)
+  int fine_passes()
+  {
+    static const int r = [] {
+      const char *e = std::getenv("MVG_GNS_FINE");
+      const int v = e ? std::atoi(e) : 0;
+      return v < 0 ? 0 : (v > 64 ? 64 : v);
+    }();
+    return r;
+  }
+  // their options (environment MVG_GNS_FOPT, development): bit 0 (default 0): the block's own vector of the pass before is
+  // one more candidate (a new vector; lower SADs, but further from the vectors of a search in scan order)
+  int fine_opt()
+  {
+    static const int r = [] {
+      const char *e = std::getenv("MVG_GNS_FOPT");
+      return e ? std::atoi(e) : 0;
     }();
     return r;
   }
@@ -528,7 +552,11 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     ++levels_max;
   const int npass = nl < levels_max ? nbr_passes() : 0;
   const int o_nbr = o_tp + (tp ? words : 0) + (ph_on ? 32 : 0);
-  const int pay_ints = o_nbr + (npass > 0 ? 1 + 3 * nbx[nl - 1] * nby[nl - 1] : 0);
+  // the finer levels' refinement passes (off by default): their second vector area (as large as level 0's) after that
+  const int fpass = nl > 1 ? fine_passes() : 0;
+  const int fopt = fine_opt();
+  const int o_fnb = o_nbr + (npass > 0 ? 1 + 3 * nbx[nl - 1] * nby[nl - 1] : 0);
+  const int pay_ints = o_fnb + (fpass > 0 ? 1 + 3 * nbx[0] * nby[0] : 0);
   const bool rescue = gp->bad_range != 0;
   // the kernels read the super planes in place: no workspace (the pooled context still holds a minimal one)
   // pair: the second search's buffer (and stage) follows at a 256-byte aligned stride (a storage buffer offset)
@@ -582,8 +610,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
   // the dispatches of one search in steps: 0 clears the histograms and global keys, 1 .. nl run the levels (coarsest
   // first), then with the rescue the bad-block list and the listed blocks
-  // (the coarsest level's neighbour passes right after it)
-  const int nsteps = nl + 1 + npass + (rescue ? 2 : 0);
+  // (the coarsest level's neighbour passes right after it, the refinement passes of a finer level right after its search)
+  const int nsteps = nl + 1 + npass + (nl - 1) * fpass + (rescue ? 2 : 0);
   // field shift sign: -1 while the second search of a pair runs as a single search (source and reference swapped)
   int fsh_sign = 1;
   // the arguments of level l (ps: the level's plane of the first super; the same geometry in both)
@@ -666,6 +694,19 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         pass = s - 1;
       else
         s -= npass;
+    }
+    // the finer levels' refinement passes: level nl - 2 .. 0 each take 1 + fpass steps (its search, then pass 1 .. fpass)
+    int fp = 0;
+    if (fpass > 0 && s >= 2)
+    {
+      const int k = s - 2;
+      if (k < (nl - 1) * (1 + fpass))
+      {
+        fp = k % (1 + fpass);
+        s = 2 + k / (1 + fpass);
+      }
+      else
+        s -= (nl - 1) * fpass;
     }
     if (s == 0)
     {
@@ -796,6 +837,72 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
             return e;
         }
 #undef G1KN
+#undef G1KQ
+        return cudaSuccess;
+      }
+    }
+    // a finer level with refinement passes: its search (fp 0) and pass fp write their vectors into one of two areas, the
+    // last pass into the level's payload area; the histogram, the header and the rescue flag only from the last pass
+    if (!top && fpass > 0 && s <= nl)
+    {
+      const auto farea = [&](int p) { return ((fpass - p) & 1) == 0 ? pay_off[l] : o_fnb; };
+      a.o_pay = farea(fp);
+      if (fp < fpass)
+      {
+        a.o_bins = -1;
+        a.words = 0;
+      }
+      if (fp > 0)
+      {
+        a.o_ppay = farea(fp - 1);
+        a.fopt = fopt;
+        a.o_tp = -1;
+        // single-form kernels (one wave per block, the level's pel); a pair runs the pass once per search, the second
+        // with source and reference swapped into the second payload (pair kernels: the opposite field shift)
+#define G1KQ(k) (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k))
+#define G1KF(k) (c4 ? G1K4(k) : dct ? G1KD(k) : b32 ? (ch ? G1KQ(k##_bc) : G1KQ(k##_b)) \
+                 : b8 ? (ch ? G1KQ(k##_ec) : G1KQ(k##_e)) : ch ? G1KQ(k##_c) : G1KQ(k))
+        for (unsigned z = 0; z < gz; z++)
+        {
+          const mvc::DevSuper *qa = z ? sb : sa, *qb = z ? sa : sb;
+          const mvc::DevPlane &qs = qa->pl[l * 3], &qr = qb->pl[l * 3];
+          G1Args az = a;
+          if (z != 0)
+            az.fsh = -a.fsh;
+          mvg::Args k;
+          k.val("a", az)
+            .ro("s4", (const uint32_t *)qs.sub[0])
+            .ro("s1", (const uint32_t *)qs.sub[0])
+            .ro("r4", (const uint32_t *)qr.sub[0])
+            .ro("r1", (const uint32_t *)qr.sub[0]);
+          if (pel == 4)
+          {
+            const uint32_t *bb = (const uint32_t *)qb->block;
+            k.ro("r4h", bb).ro("r1h", bb).ro("r4v", bb).ro("r1v", bb).ro("r4d", bb).ro("r1d", bb);
+          }
+          else
+          {
+            const int h = pel == 2 ? 1 : 0, v = pel == 2 ? 2 : 0, d = pel == 2 ? 3 : 0;
+            k.ro("r4h", (const uint32_t *)qr.sub[h])
+              .ro("r1h", (const uint32_t *)qr.sub[h])
+              .ro("r4v", (const uint32_t *)qr.sub[v])
+              .ro("r1v", (const uint32_t *)qr.sub[v])
+              .ro("r4d", (const uint32_t *)qr.sub[d])
+              .ro("r1d", (const uint32_t *)qr.sub[d]);
+          }
+          if (ch)
+            k.ro("cs", (const uint32_t *)qa->block).ro("cr", (const uint32_t *)qb->block);
+          else
+            k.ro("cs", (const uint32_t *)qs.sub[0]).ro("cr", (const uint32_t *)qr.sub[0]);
+          k.rw("pay", z ? p2 : p1);
+          const dim3 grid((nblk + 7) / 8, 1, 1);
+          const cudaError_t e = pel == 4 ? mvg::dispatch(G1KF(k_g1_fnbr_p4), grid, dim3(256), st, k)
+                              : pel == 2 ? mvg::dispatch(G1KF(k_g1_fnbr_p2), grid, dim3(256), st, k)
+                                         : mvg::dispatch(G1KF(k_g1_fnbr), grid, dim3(256), st, k);
+          if (e != cudaSuccess)
+            return e;
+        }
+#undef G1KF
 #undef G1KQ
         return cudaSuccess;
       }
