@@ -766,7 +766,9 @@ void k_bm3d2_basic_k16_t(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, un
 //   sub: pel 2: [nslots][3][eh][estride]: the sub-pel planes of every slot's super frame (horizontal, vertical,
 //        diagonal half-pel; padded by hpad / vpad); pel 1: unused;
 //   tab: [nby * nbx][nslots][4] ints: vector x, y (pel units), guard weight 0..256, unused;
-//   res_hi, res_lo: [2][height][stride] each, zeroed by the caller (estimates, weights), for k_bm3d2_acc.
+//   res_hi, res_lo: [2][height][stride] each, zeroed by the caller (estimates, weights), for k_bm3d2_acc;
+//   grp (mode 1, 2; read by k_md3d_chroma): [nx * ny][B2_KMAX][4] ints per reference (row-major): the members in group
+//        order (candidate index, x, y in pel units, guard weight 0..256), then [nx * ny] group sizes.
 static const int MD_CMAX = 25; // candidates per reference: the reference + up to 24 vector slots (tr <= 12)
 
 struct Md3dArgs
@@ -779,6 +781,9 @@ struct Md3dArgs
     int nbx, nby, bsx, bsy, bw, bh;  // analysis blocks: count, step (size - overlap), size
     int ew, eh, estride, hpad, vpad; // sub-pel planes
     int pic_floats, sub_floats;      // floats per picture / per sub-pel plane
+    int mode;                        // k_md3d_basic: 0 filter, 1 filter + write the groups, 2 write the groups only
+    int lnx, lny, lwidth, lheight;   // k_md3d_chroma: the luma reference grid and luma size
+    int xlog, ylog;                  // k_md3d_chroma: chroma subsampling (log2)
 };
 
 groupshared float md_cd[B2_REFS * MD_CMAX]; // candidates: SSD
@@ -838,10 +843,10 @@ int md_haar_thr<let K : int, let LOGK : int>(int rl, int pos, float thr)
 }
 
 void md3d_body(int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo,
-    StructuredBuffer<float> pic, StructuredBuffer<float> sub, StructuredBuffer<int> tab, Md3dArgs a)
+    StructuredBuffer<float> pic, StructuredBuffer<float> sub, StructuredBuffer<int> tab, RWStructuredBuffer<int> grp,
+    Md3dArgs a)
 {
     const int s = a.block_step, pel = a.pel;
-    const int plane = a.height * a.stride;
     const int team = tid >> 3, lane = tid & 7;
     const int kx = bx * 8 + (team & 7), ky = by * 2 + (team >> 3);
     const bool active = kx < a.nx && ky < a.ny;
@@ -944,7 +949,77 @@ void md3d_body(int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStru
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // 3. + 4. filtering and aggregation, 4 references per batch
+    // the groups for the chroma planes
+    if (a.mode != 0)
+    {
+        if (active)
+        {
+            const int li = ky * a.nx + kx, n = md_n[team];
+            if (lane == 0)
+                grp[a.nx * a.ny * B2_KMAX * 4 + li] = n;
+            for (int m = lane; m < n; m += 8)
+            {
+                const int c = md_gi[team * B2_KMAX + m], o = (li * B2_KMAX + m) * 4;
+                grp[o] = c;
+                grp[o + 1] = md_cx[cb + c];
+                grp[o + 2] = md_cy[cb + c];
+                grp[o + 3] = int(md_cg[cb + c] * 256.0f);
+            }
+        }
+        if (a.mode == 2)
+            return;
+    }
+    md3d_filter(tid, bx, by, res_hi, res_lo, pic, sub, a);
+}
+
+// k_md3d_chroma: the group of the luma reference whose block centre is nearest to the chroma block's centre (in luma
+// samples), the members' displacements from that luma reference converted to chroma as MDegrainN converts vectors
+// (rounded to the chroma pel grid), same order, sizes and guard weights; then filtering and aggregation as luma with
+// the plane's own threshold. pic / sub / res_hi / res_lo as k_md3d_basic with the chroma plane's geometry.
+void md3d_chroma_body(int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo,
+    StructuredBuffer<float> pic, StructuredBuffer<float> sub, StructuredBuffer<int> grp, Md3dArgs a)
+{
+    const int s = a.block_step, pel = a.pel;
+    const int team = tid >> 3, lane = tid & 7;
+    const int kx = bx * 8 + (team & 7), ky = by * 2 + (team >> 3);
+    const bool active = kx < a.nx && ky < a.ny;
+    if (active)
+    {
+        const int rx = min(kx * s, a.width - 8), ry = min(ky * s, a.height - 8);
+        const int lkx = clamp((((rx + 4) << a.xlog) - 4 + s / 2) / s, 0, a.lnx - 1);
+        const int lky = clamp((((ry + 4) << a.ylog) - 4 + s / 2) / s, 0, a.lny - 1);
+        const int lrx = min(lkx * s, a.lwidth - 8), lry = min(lky * s, a.lheight - 8);
+        const int li = lky * a.lnx + lkx;
+        const int n = grp[a.lnx * a.lny * B2_KMAX * 4 + li];
+        const int cb = team * MD_CMAX;
+        const int hx = (1 << a.xlog) >> 1, hy = (1 << a.ylog) >> 1;
+        if (lane == 0)
+            md_n[team] = n;
+        for (int m = lane; m < n; m += 8)
+        {
+            const int o = (li * B2_KMAX + m) * 4;
+            const int c = grp[o];
+            const int vx = grp[o + 1] - lrx * pel, vy = grp[o + 2] - lry * pel;
+            md_gi[team * B2_KMAX + m] = c;
+            md_cx[cb + c] = rx * pel + ((vx + hx - ((vx < 0 && a.xlog != 0) ? 1 : 0)) >> a.xlog);
+            md_cy[cb + c] = ry * pel + ((vy + hy - ((vy < 0 && a.ylog != 0) ? 1 : 0)) >> a.ylog);
+            md_cg[cb + c] = float(grp[o + 3]) * (1.0f / 256.0f);
+        }
+    }
+    else if (lane == 0)
+        md_n[team] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    md3d_filter(tid, bx, by, res_hi, res_lo, pic, sub, a);
+}
+
+// 3. + 4. of k_md3d_basic: filtering and aggregation of the groups in md_n / md_gi / md_cx / md_cy / md_cg (inlined, so
+// that the luma kernel's code stays as it was before the chroma kernel shared it)
+[ForceInline]
+void md3d_filter(int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo,
+    StructuredBuffer<float> pic, StructuredBuffer<float> sub, Md3dArgs a)
+{
+    const int s = a.block_step;
+    const int plane = a.height * a.stride;
     const int R = B2_PATCHES / B2_KMAX;
     for (int b0 = 0; b0 < B2_REFS; b0 += R)
     {
@@ -1082,7 +1157,16 @@ void md3d_body(int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStru
 [shader("compute")] [numthreads(128, 1, 1)]
 void k_md3d_basic(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> pic, uniform StructuredBuffer<float> sub,
-    uniform StructuredBuffer<int> tab, uniform Md3dArgs a)
+    uniform StructuredBuffer<int> tab, uniform RWStructuredBuffer<int> grp, uniform Md3dArgs a)
 {
-    md3d_body(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, tab, a);
+    md3d_body(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, tab, grp, a);
+}
+
+// grid ((nx + 7) / 8, (ny + 1) / 2) of the chroma plane's reference grid
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_md3d_chroma(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> pic, uniform StructuredBuffer<float> sub,
+    uniform StructuredBuffer<int> grp, uniform Md3dArgs a)
+{
+    md3d_chroma_body(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, grp, a);
 }

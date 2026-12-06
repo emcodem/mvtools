@@ -846,7 +846,7 @@ AvisynthPluginInit3(IScriptEnvironment* env, const AVS_Linkage* const vectors) {
   env->AddFunction("MTempDir", "", Create_MTempDir, 0);
   env->AddFunction("CudaBM3D", "c[ref]c[sigma]f*[block_step]i*[bm_range]i*[radius]i[ps_num]i*[ps_range]i*[chroma]b[extractor_exp]i[mc_interleaved]b[mc_centre_only]b[engine]i[group]i[kremap]i",
     Create_CudaBM3D, 0);
-  env->AddFunction("CudaMDegrain3D", "ccci[sigma]f[thSAD]i[thSADw]i[thSCD1]i[thSCD2]i[block_step]i[refine]i",
+  env->AddFunction("CudaMDegrain3D", "ccci[sigma]f*[thSAD]i[thSADw]i[thSCD1]i[thSCD2]i[block_step]i[refine]i[plane]i",
     Create_CudaMDegrain3D, 0);
   //	env->AddFunction("MVFinest",     "c[isse]b", Create_MVFinest, 0);
   return("MVTools : set of tools based on a motion estimation engine");

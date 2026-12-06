@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 37
+#define MVCUDA_API_VERSION 38
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -780,10 +780,12 @@ MVCUDA_API int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsi
   MvCudaTokenHeader *out);
 
 // ---- CudaMDegrain3D: BM3D groups from motion vectors (mvcuda_bm3d.cu) -------------------------------------------------
-// Optional exports (feature MVCUDA_FEAT_MD3D). Luma only: chroma planes are copied from the source frame. Per reference
-// block of the centre frame the group holds the block itself and the vector-compensated, refined blocks of the 2 tr
-// neighbour frames (admitted by SAD, ranked by SSD), filtered with a 3-D hard threshold; every member's estimate goes
-// back into the centre frame at the reference block's position, weighted by its guard weight. The run queues its work
+// Optional exports (feature MVCUDA_FEAT_MD3D). Per reference block of the centre frame's luma the group holds the block
+// itself and the vector-compensated, refined blocks of the 2 tr neighbour frames (admitted by SAD, ranked by SSD),
+// filtered with a 3-D hard threshold; every member's estimate goes back into the centre frame at the reference block's
+// position, weighted by its guard weight. Chroma planes use the groups found on luma (the luma reference nearest to the
+// chroma block, displacements converted to chroma as for vectors) with their own threshold; planes not selected are
+// copied from the source frame. The run queues its work
 // on the pipeline stream (as mvcuda_degrain); 0, -1 no device, -2 CUDA error, -4 bad arguments, MVCUDA_TOKEN_GONE.
 #define MVCUDA_MD3D_MAX_TR 12
 typedef struct
@@ -796,6 +798,8 @@ typedef struct
   int pel;            // 1 or 2 (the super clip's)
   int hpad, vpad;     // the super clip's luma padding
   int blk_x, blk_y, ov_x, ov_y, n_blk_x, n_blk_y; // the analysis block grid
+  int planes;         // bit 0 Y, 1 U, 2 V: planes filtered (the others copied)
+  float sigma_uv[2];  // noise sigma of U and V (8-bit scale; 0: copied)
 } MvCudaMd3dParams;
 MVCUDA_API void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);
 MVCUDA_API void mvcuda_md3d_free(void *ctx);

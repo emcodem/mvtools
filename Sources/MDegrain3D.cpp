@@ -4,17 +4,20 @@
 //
 // Parameters (8-bit scale, as MDegrain):
 //   tr       1..12, the radius of the multi clip (vector slots 2 tr: even = backward delta k / 2 + 1, odd = forward)
-//   sigma    the noise sigma of luma (the true standard deviation of the noise at 8 bit); the hard threshold is 2.7 sigma
-//            on the orthonormal transform. CudaBM3D's sigma is a different convention: its threshold is 0.75 * 2.7
-//            times its sigma, so CudaBM3D sigma s corresponds to sigma about 0.75 s here.
-//   thSAD    admission of a candidate block: SAD over 8x8 at 8 bit below thSAD; default 90 * sigma (1.25 times the
-//            SAD of two noisy copies of the same block, 72 sigma)
+//   sigma    the noise sigma per plane (Y, U, V; missing values repeat the last one, default 3): the true standard
+//            deviation of the noise at 8 bit; the hard threshold is 2.7 sigma on the orthonormal transform. 0 for a
+//            chroma plane: copied. CudaBM3D's sigma is a different convention: its threshold is 0.75 * 2.7 times its
+//            sigma, so CudaBM3D sigma s corresponds to sigma about 0.75 s here.
+//   thSAD    admission of a candidate block (luma): SAD over 8x8 at 8 bit below thSAD; default 90 * sigma of luma (1.25
+//            times the SAD of two noisy copies of the same block, 72 sigma)
 //   thSADw   guard of a vector slot: weight DegrainWeight(thSADw, vector SAD) as MDegrainN (thSADw per 8x8 at 8 bit,
-//            normalised to the block size like thSAD in MDegrainN); default 4 * thSAD
+//            normalised to the block size like thSAD in MDegrainN); default 2 * thSAD
 //   thSCD1, thSCD2  scene change per vector frame, as MDegrainN; default thSCD1 = max(400, 2 * thSAD), thSCD2 = 130
 //   block_step      reference grid (1..8)
 //   refine   search radius around each vector in units of the super clip's pel (0..4), default 0: the vector position
 //            itself (a refinement by smallest SSD follows the noise and lowered PSNR / SSIM in tests)
+//   plane    as MDegrainN: 0 Y, 1 U, 2 V, 3 U and V, 4 all (default); the groups are always found on luma, chroma uses
+//            them (the luma reference nearest to the chroma block, displacements converted to chroma as vectors)
 // Optional environment variable MVTOOLS_MD3D_DUMP=<folder>: writes the inputs of every frame (vector slots, reference
 // frame numbers, the uploaded block table) to <folder>\md3d_<n>.bin for test models.
 
@@ -26,6 +29,7 @@
 #include "MVDegrain3.h"
 #include "MVFilter.h"
 #include "MVInterface.h"
+#include "MVPlaneSet.h"
 #include "SuperParams.h"
 
 #include <algorithm>
@@ -66,8 +70,8 @@ namespace
   class CudaMDegrain3D : public GenericVideoFilter, public MVFilter
   {
   public:
-    CudaMDegrain3D(PClip child, PClip super, PClip mvmulti, int tr, float sigma, int thsad, int thsadw, int nscd1,
-      int nscd2, int block_step, int refine, IScriptEnvironment *env)
+    CudaMDegrain3D(PClip child, PClip super, PClip mvmulti, int tr, const float *sigma, int thsad, int thsadw,
+      int nscd1, int nscd2, int block_step, int refine, int planes, IScriptEnvironment *env)
       : GenericVideoFilter(child), MVFilter(mvmulti, "CudaMDegrain3D", env, 1, 0, false), super_(super), tr_(tr)
     {
       has_v8_ = true;
@@ -104,8 +108,21 @@ namespace
         env->ThrowError("CudaMDegrain3D: the super clip does not belong to a clip of this size.");
       if (_edge_blocks)
         env->ThrowError("CudaMDegrain3D: vectors of an MSuper with edgepad are not supported.");
+      if (vi.IsY())
+        planes &= YPLANE;
+      const bool uv = ((planes & UPLANE) && sigma[1] > 0.0f) || ((planes & VPLANE) && sigma[2] > 0.0f);
+      if (uv && (sp.nModeYUV & UVPLANES) != UVPLANES)
+        env->ThrowError("CudaMDegrain3D: chroma is filtered but the super clip has no chroma (CudaMSuper chroma=true, "
+          "or plane=0).");
+      if (uv && (nBlkSizeX % tf_.x_ratio_uv || nBlkSizeY % tf_.y_ratio_uv || vi.width / tf_.x_ratio_uv < 8
+        || vi.height / tf_.y_ratio_uv < 8))
+        env->ThrowError("CudaMDegrain3D: chroma needs a block size divisible by the subsampling and chroma planes of at "
+          "least 8x8.");
 
-      p_.sigma = sigma;
+      p_.sigma = sigma[0];
+      p_.sigma_uv[0] = sigma[1];
+      p_.sigma_uv[1] = sigma[2];
+      p_.planes = planes;
       p_.thsad = thsad;
       p_.tr = tr_;
       p_.block_step = block_step;
@@ -238,7 +255,7 @@ namespace
       if (!f)
         return;
       const int hdr[16] = { n, tr_, nBlkX, nBlkY, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, nPel, p_.hpad, p_.vpad,
-        p_.block_step, p_.refine, p_.thsad, thsadw_, 0 };
+        p_.block_step, p_.refine, p_.thsad, thsadw_, p_.planes };
       std::fwrite(hdr, sizeof(int), 16, f);
       std::fwrite(nref, sizeof(int), 2 * tr_, f);
       std::fwrite(table_.data(), sizeof(int), table_.size(), f);
@@ -270,13 +287,29 @@ AVSValue __cdecl Create_CudaMDegrain3D(AVSValue args, void *, IScriptEnvironment
     env->ThrowError("CudaMDegrain3D: the GPU library loaded has no CudaMDegrain3D (use the DLLs of one build "
       "together).");
   const int tr = args[3].AsInt();
-  const float sigma = args[4].AsFloatf(3.0f);
   if (tr < 1 || tr > MVCUDA_MD3D_MAX_TR)
     env->ThrowError("CudaMDegrain3D: tr must be 1 to 12.");
-  if (!(sigma > 0.0f) || sigma > 255.0f)
+  // sigma: one value or up to 3 (Y, U, V); missing values repeat the last one
+  float sigma[3] = { 3.0f, 3.0f, 3.0f };
+  {
+    const AVSValue &v = args[4];
+    const int n = !v.Defined() ? 0 : v.IsArray() ? v.ArraySize() : 1;
+    if (n > 3)
+      env->ThrowError("CudaMDegrain3D: \"sigma\" takes up to 3 values.");
+    for (int i = 0; i < 3; ++i)
+      sigma[i] = i < n ? (v.IsArray() ? v[i] : v).AsFloatf() : i > 0 ? sigma[i - 1] : 3.0f;
+  }
+  if (!(sigma[0] > 0.0f) || sigma[0] > 255.0f)
     env->ThrowError("CudaMDegrain3D: sigma must be above 0 (the noise sigma at 8 bit).");
-  const int thsad = args[5].AsInt((int)std::lround(90.0 * sigma));
-  const int thsadw = args[6].AsInt(4 * thsad);
+  if (!(sigma[1] >= 0.0f) || !(sigma[2] >= 0.0f) || sigma[1] > 255.0f || sigma[2] > 255.0f)
+    env->ThrowError("CudaMDegrain3D: the chroma sigma must be 0 to 255 (0: the plane is copied).");
+  static const int plane_mask[5] = { YPLANE, UPLANE, VPLANE, UVPLANES, YUVPLANES };
+  const int plane = args[11].AsInt(4);
+  if (plane < 0 || plane > 4)
+    env->ThrowError("CudaMDegrain3D: plane must be 0 to 4.");
+  const int thsad = args[5].AsInt((int)std::lround(90.0 * sigma[0]));
+  // 2 x thSAD: tighter guards helped on occlusions (chroma most), looser ones on fine moving texture; 2 x is the balance
+  const int thsadw = args[6].AsInt(2 * thsad);
   // the noise alone gives block SADs near 72 sigma: a fixed thSCD1 would flag every frame as a scene change at high sigma
   const int nscd1 = args[7].AsInt(std::max(MV_DEFAULT_SCD1, 2 * thsad));
   const int nscd2 = args[8].AsInt(MV_DEFAULT_SCD2);
@@ -289,5 +322,5 @@ AVSValue __cdecl Create_CudaMDegrain3D(AVSValue args, void *, IScriptEnvironment
   if (refine < 0 || refine > 4)
     env->ThrowError("CudaMDegrain3D: refine must be 0 to 4.");
   return new CudaMDegrain3D(args[0].AsClip(), args[1].AsClip(), args[2].AsClip(), tr, sigma, thsad, thsadw, nscd1,
-    nscd2, block_step, refine, env);
+    nscd2, block_step, refine, plane_mask[plane], env);
 }

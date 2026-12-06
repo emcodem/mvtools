@@ -42,9 +42,14 @@ namespace mvc_slang_bm3d
     int nbx, nby, bsx, bsy, bw, bh; // analysis blocks: count, step, size
     int ew, eh, estride, hpad, vpad;
     int pic_floats, sub_floats;
+    int mode;                    // 0 filter, 1 filter + write the groups (grp), 2 write the groups only
   };
-  int md3d(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub, const int *tab,
+  int md3d(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub, const int *tab, int *grp,
     const Md3dLaunch &l);
+  // k_md3d_chroma: one chroma plane (l: its geometry, threshold and padding) from the groups of md3d mode 1 / 2 on a luma
+  // plane of lwidth x lheight; xlog / ylog: the chroma subsampling
+  int md3d_chroma(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub, const int *grp,
+    const Md3dLaunch &l, int lwidth, int lheight, int xlog, int ylog);
 
   // plane of 8..16-bit samples (bytes 1 / 2, pitch in samples) -> float rows of `stride`
   int to_float(cudaStream_t st, int bytes, const void *src, int src_pitch, float *dst, int stride, int w, int h, int off_i,

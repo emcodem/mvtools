@@ -454,9 +454,11 @@ extern "C" int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsi
 // ---- CudaMDegrain3D (mvcuda_md3d_*) ------------------------------------------------------------------------------------
 // One call per output frame, queued on the pipeline stream (as mvcuda_degrain): the centre picture, the full-pel picture
 // and (pel 2) the sub-pel planes of every vector slot become float planes of the context (sample / (255 * 2^(bits - 8))),
-// k_md3d_basic adds the estimates of the centre frame's groups, k_bm3d2_acc folds them into one accumulator, which
-// becomes the luma plane of the output; chroma is copied from the source frame. The context's buffers are used by one
-// pipeline op after the other (stream order), so one set serves every frame.
+// k_md3d_basic adds the estimates of the centre frame's groups (and writes the groups when chroma is filtered),
+// k_bm3d2_acc folds them into one accumulator, which becomes the luma plane of the output. Each filtered chroma plane
+// then goes through the same buffers (smaller or equal to luma's) with k_md3d_chroma; planes not filtered are copied
+// from the source frame. The context's buffers are used by one pipeline op after the other (stream order), so one set
+// serves every frame.
 namespace
 {
   class Md3dCtx
@@ -474,6 +476,13 @@ namespace
     Md3dCtx(const Md3dCtx &) = delete;
     Md3dCtx &operator=(const Md3dCtx &) = delete;
 
+    bool filters(int q) const
+    {
+      if (!(p_.planes & (1 << q)) || q >= f_.planes)
+        return false;
+      return q == 0 || p_.sigma_uv[q - 1] > 0.0f;
+    }
+
     bool init()
     {
       const int w = f_.width, h = f_.height, ns = 2 * p_.tr;
@@ -487,7 +496,13 @@ namespace
       const size_t res = 2 * pic_floats_;
       if (pic_floats_ > (1u << 30) / 32 || sub_floats_ > (1u << 30) / 32)
         return false; // the kernel's int offsets
-      bytes_ = (pic + sub + 3 * res) * sizeof(float);
+      chroma_ = filters(1) || filters(2);
+      if (chroma_ && (w / f_.x_ratio_uv < 8 || h / f_.y_ratio_uv < 8))
+        return false;
+      const int s = p_.block_step;
+      const size_t nref = static_cast<size_t>((w - 8 + 2 * s - 1) / s) * ((h - 8 + 2 * s - 1) / s);
+      const size_t grp = chroma_ ? nref * (16 * 4 + 1) : 0; // B2_KMAX members of 4 ints + the size, per reference
+      bytes_ = (pic + sub + 3 * res) * sizeof(float) + grp * sizeof(int);
       buf_ = mvc::dev_alloc(bytes_);
       if (!buf_)
         return false;
@@ -496,6 +511,7 @@ namespace
       hi_ = sub_ + sub;
       lo_ = hi_ + res;
       acc_ = lo_ + res;
+      grp_ = chroma_ ? reinterpret_cast<int *>(acc_ + res) : nullptr;
       tab_bytes_ = static_cast<size_t>(p_.n_blk_x) * p_.n_blk_y * ns * 4 * sizeof(int);
       return true;
     }
@@ -510,51 +526,87 @@ namespace
     void issue(cudaStream_t st, const mvc::DevFrame &src, const mvc::DevFrame *const *refs,
       const mvc::DevSubpel *const *sp, const int *tab, const mvc::DevFrame &dst) const
     {
-      const int w = f_.width, h = f_.height, ns = 2 * p_.tr, bps = f_.bytes_per_sample;
+      const int ns = 2 * p_.tr, bps = f_.bytes_per_sample;
       const float scale = 255.0f * static_cast<float>(1 << (f_.bits_per_sample - 8));
-      const float mul = 1.0f / scale;
-      mvc_slang_bm3d::to_float(st, bps, src.plane[0], static_cast<int>(src.pitch[0] / bps), pic_, stride_, w, h, 0, mul,
-        0.0f);
-      for (int k = 0; k < ns; ++k)
+      const float maxv = static_cast<float>((1 << f_.bits_per_sample) - 1);
+      const bool luma = filters(0);
+      for (int q = 0; q < f_.planes; ++q)
       {
-        mvc_slang_bm3d::to_float(st, bps, refs[k]->plane[0], static_cast<int>(refs[k]->pitch[0] / bps),
-          pic_ + (1 + k) * pic_floats_, stride_, w, h, 0, mul, 0.0f);
-        if (p_.pel == 2)
-          for (int j = 0; j < 3; ++j)
-            mvc_slang_bm3d::to_float(st, bps, sp[k]->sub[0][j], ew_, sub_ + (static_cast<size_t>(k) * 3 + j) * sub_floats_,
-              estride_, ew_, eh_, 0, mul, 0.0f);
+        if (q > 0 && !filters(q))
+        {
+          cudaMemcpy2DAsync(dst.plane[q], dst.pitch[q], src.plane[q], src.pitch[q],
+            static_cast<size_t>(src.w[q]) * bps, src.h[q], cudaMemcpyDeviceToDevice, st);
+          continue;
+        }
+        if (q == 0 && !luma && !chroma_)
+        {
+          cudaMemcpy2DAsync(dst.plane[0], dst.pitch[0], src.plane[0], src.pitch[0],
+            static_cast<size_t>(src.w[0]) * bps, src.h[0], cudaMemcpyDeviceToDevice, st);
+          continue;
+        }
+        const int xl = q == 0 ? 0 : (f_.x_ratio_uv == 2 ? 1 : 0), yl = q == 0 ? 0 : (f_.y_ratio_uv == 2 ? 1 : 0);
+        const int w = src.w[q], h = src.h[q];
+        const int stride = q == 0 ? stride_ : (w + 63) / 64 * 64;
+        const int hp = p_.hpad >> xl, vp = p_.vpad >> yl;
+        const int ew = w + 2 * hp, eh = h + 2 * vp, estride = q == 0 ? estride_ : (ew + 63) / 64 * 64;
+        const size_t picf = static_cast<size_t>(h) * stride, subf = p_.pel == 2 ? static_cast<size_t>(eh) * estride : 0;
+        mvc_slang_bm3d::to_float(st, bps, src.plane[q], static_cast<int>(src.pitch[q] / bps), pic_, stride, w, h, 0,
+          1.0f / scale, 0.0f);
+        for (int k = 0; k < ns; ++k)
+        {
+          mvc_slang_bm3d::to_float(st, bps, refs[k]->plane[q], static_cast<int>(refs[k]->pitch[q] / bps),
+            pic_ + (1 + k) * picf, stride, w, h, 0, 1.0f / scale, 0.0f);
+          if (p_.pel == 2)
+            for (int j = 0; j < 3; ++j)
+              mvc_slang_bm3d::to_float(st, bps, sp[k]->sub[q][j], sp[k]->ew[q], sub_ + (static_cast<size_t>(k) * 3 + j) * subf,
+                estride, ew, eh, 0, 1.0f / scale, 0.0f);
+        }
+        if (q == 0)
+          cudaMemsetAsync(hi_, 0, 3 * 2 * pic_floats_ * sizeof(float), st); // hi, lo, acc
+        else
+          for (float *b : { hi_, lo_, acc_ })
+            cudaMemsetAsync(b, 0, 2 * picf * sizeof(float), st);
+        mvc_slang_bm3d::Md3dLaunch l = {};
+        l.width = w;
+        l.height = h;
+        l.stride = stride;
+        l.thr = 2.7f * (q == 0 ? p_.sigma : p_.sigma_uv[q - 1]) / 255.0f;
+        l.thsad = static_cast<float>(p_.thsad) / 255.0f;
+        l.block_step = p_.block_step;
+        l.refine = p_.refine;
+        l.pel = p_.pel;
+        l.nslots = ns;
+        l.nbx = p_.n_blk_x;
+        l.nby = p_.n_blk_y;
+        l.bsx = p_.blk_x - p_.ov_x;
+        l.bsy = p_.blk_y - p_.ov_y;
+        l.bw = p_.blk_x;
+        l.bh = p_.blk_y;
+        l.ew = ew;
+        l.eh = eh;
+        l.estride = estride;
+        l.hpad = hp;
+        l.vpad = vp;
+        l.pic_floats = static_cast<int>(picf);
+        l.sub_floats = static_cast<int>(subf);
+        if (q == 0)
+        {
+          l.mode = chroma_ ? (luma ? 1 : 2) : 0;
+          mvc_slang_bm3d::md3d(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, tab, grp_, l);
+          if (!luma)
+          {
+            cudaMemcpy2DAsync(dst.plane[0], dst.pitch[0], src.plane[0], src.pitch[0],
+              static_cast<size_t>(src.w[0]) * bps, src.h[0], cudaMemcpyDeviceToDevice, st);
+            continue;
+          }
+        }
+        else
+          mvc_slang_bm3d::md3d_chroma(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, grp_, l, f_.width, f_.height,
+            xl, yl);
+        mvc_slang_bm3d::bm3d2_acc(st, acc_, hi_, lo_, 0, w, h, stride);
+        mvc_slang_bm3d::from_float(st, bps, acc_, stride, h, dst.plane[q], static_cast<int>(dst.pitch[q] / bps), w, h,
+          0, 0.0f, scale, 0.5f, maxv);
       }
-      cudaMemsetAsync(hi_, 0, 3 * 2 * pic_floats_ * sizeof(float), st); // hi, lo, acc
-      mvc_slang_bm3d::Md3dLaunch l = {};
-      l.width = w;
-      l.height = h;
-      l.stride = stride_;
-      l.thr = 2.7f * p_.sigma / 255.0f;
-      l.thsad = static_cast<float>(p_.thsad) / 255.0f;
-      l.block_step = p_.block_step;
-      l.refine = p_.refine;
-      l.pel = p_.pel;
-      l.nslots = ns;
-      l.nbx = p_.n_blk_x;
-      l.nby = p_.n_blk_y;
-      l.bsx = p_.blk_x - p_.ov_x;
-      l.bsy = p_.blk_y - p_.ov_y;
-      l.bw = p_.blk_x;
-      l.bh = p_.blk_y;
-      l.ew = ew_;
-      l.eh = eh_;
-      l.estride = estride_;
-      l.hpad = p_.hpad;
-      l.vpad = p_.vpad;
-      l.pic_floats = static_cast<int>(pic_floats_);
-      l.sub_floats = static_cast<int>(sub_floats_);
-      mvc_slang_bm3d::md3d(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, tab, l);
-      mvc_slang_bm3d::bm3d2_acc(st, acc_, hi_, lo_, 0, w, h, stride_);
-      mvc_slang_bm3d::from_float(st, bps, acc_, stride_, h, dst.plane[0], static_cast<int>(dst.pitch[0] / bps), w, h, 0,
-        0.0f, scale, 0.5f, static_cast<float>((1 << f_.bits_per_sample) - 1));
-      for (int q = 1; q < f_.planes; ++q)
-        cudaMemcpy2DAsync(dst.plane[q], dst.pitch[q], src.plane[q], src.pitch[q],
-          static_cast<size_t>(src.w[q]) * bps, src.h[q], cudaMemcpyDeviceToDevice, st);
     }
 
   private:
@@ -562,9 +614,11 @@ namespace
     MvCudaFrameFormat f_;
     int stride_ = 0, ew_ = 0, eh_ = 0, estride_ = 0;
     size_t pic_floats_ = 0, sub_floats_ = 0, tab_bytes_ = 0;
+    bool chroma_ = false;
     void *buf_ = nullptr;
     size_t bytes_ = 0;
     float *pic_ = nullptr, *sub_ = nullptr, *hi_ = nullptr, *lo_ = nullptr, *acc_ = nullptr;
+    int *grp_ = nullptr;
   };
 }
 
@@ -573,7 +627,8 @@ extern "C" void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrame
   if (!p || !f || p->tr < 1 || p->tr > MVCUDA_MD3D_MAX_TR || (p->pel != 1 && p->pel != 2) || p->block_step < 1 || p->block_step > 8
     || p->refine < 0 || p->refine > 4 || p->blk_x < 4 || p->blk_y < 4 || p->ov_x < 0 || p->ov_x >= p->blk_x
     || p->ov_y < 0 || p->ov_y >= p->blk_y || p->n_blk_x < 1 || p->n_blk_y < 1 || p->hpad < 0 || p->vpad < 0
-    || !(p->sigma > 0.0f) || (f->planes != 1 && f->planes != 3) || (f->bytes_per_sample != 1 && f->bytes_per_sample != 2)
+    || !(p->sigma > 0.0f) || p->planes < 0 || p->planes > 7 || !(p->sigma_uv[0] >= 0.0f) || !(p->sigma_uv[1] >= 0.0f)
+    || (f->planes != 1 && f->planes != 3) || (f->bytes_per_sample != 1 && f->bytes_per_sample != 2)
     || f->bits_per_sample < 8 || f->bits_per_sample > 16 || f->width < 8 || f->height < 8)
     return nullptr;
   if (!mvc::use_device())
