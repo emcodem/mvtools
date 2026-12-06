@@ -90,7 +90,10 @@ namespace
     {
       in_frames_ = vi.num_frames;
       if (mc_)
+      {
         vi.num_frames = in_frames_ / win_;
+        vi.MulDivFPS(1, win_); // the frame rate of the clip the windows were made from
+      }
       GpuBackend &g = GpuBackend::instance();
       g.add_user();
       src_user_ = { this, child };

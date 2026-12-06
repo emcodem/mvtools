@@ -397,3 +397,22 @@ sigma 5 / 10):
    if needed, the authors' reference Python package `bm3d` (pip) as a third opinion.
 6. Only then decide: if Final > Basic in a correct setup, the Wiener pass stays in S4b (default recommendation for the
    two-pass script); if not even the oracle and the second implementation agree, S4b is dropped from the plan.
+
+## S3a results (2026-12-06)
+
+Measured with the hidden CudaBM3D arguments mc_window / remap (host only, S1 kernel unchanged, S1 md5 suite and DTL
+p1 unchanged). DTL's BM3D settings, MC pel 2 (DTL: pel 4), blk 16 ov 8, MCompensate thSAD / thSCD1 unreachable.
+Data: profilem3d\s3a\RESULTS.md.
+
+| variant | Dancers s5 PSNR / SSIM | s10 PSNR / SSIM | film x264 crf 18 kb/s | rtime 1080p 120 f (5090) |
+|---|---|---|---|---|
+| plain V-BM3D r3 | 40.53 / 0.9518 | 36.17 / 0.8794 | 7275 | 3.6 s |
+| (A) DTL route | 40.78 / 0.9543 | 36.43 / 0.8858 | 7261 | 19.0 s |
+| (B) centre-only, own frame | 40.07 / 0.9476 | 35.96 / 0.8777 | 7518 | 7.3 s |
+| (C) centre-only + remap | 42.06 / 0.9652 | 38.00 / 0.9175 | 6546 | 7.3 s |
+
+The prediction of 4.2 was wrong: (C) is well ahead of (A) (+1.3..1.6 dB, SSIM +0.01..0.03, -10 % kb/s) at 0.38x of
+its time; (B) is below plain V-BM3D. Synthetic scene cut: (C) keeps ~1 dB lead at the cut frames, no visible ghost;
+film (slow motion): no ghosting seen on moving hands / head. Not measured: DegrainWeight on remapped members (needs
+the kernel). Decision for S4: remap = default (with DegrainWeight as occlusion guard), own-frame-only not offered as
+default, no extra-references knob needed for quality.
