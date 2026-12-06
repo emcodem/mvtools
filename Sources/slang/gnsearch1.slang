@@ -158,9 +158,13 @@ struct G1ClrArgs
     int o_zero, nzero;        // payload buffer words cleared (histograms, global keys)
 };
 
-int vcode(int vx, int vy) { return ((vy + 2048) << 12) | (vx + 2048); }
-int cvx(int c) { return (c & 4095) - 2048; }
-int cvy(int c) { return (c >> 12) - 2048; }
+// vector code: 31 bits, never negative (-1: none); vx in bits 0..15 (-32768 .. 32767), vy in bits 16..30
+// (-16384 .. 16383). The code order is vy, then vx (the tie order of equal costs). The filter refuses frames whose
+// search limits leave this range.
+static const int VC_BITS = 31;
+int vcode(int vx, int vy) { return ((vy + 16384) << 16) | (vx + 32768); }
+int cvx(int c) { return (c & 0xFFFF) - 32768; }
+int cvy(int c) { return (c >> 16) - 16384; }
 
 // search limits of a block at (x0, y0): l0 <= vx < l1, l2 <= vy < l3
 struct Lim
@@ -177,14 +181,6 @@ Lim lim_of(G1Args a, int x0, int y0)
     k.l1 = (a.area_w - x0 - a.bsz + a.hpad_s) * a.pel;
     k.l2 = -(y0 + a.vpad_s) * a.pel;
     k.l3 = (a.area_h - y0 - a.bszV + a.vpad_s) * a.pel;
-    // pel 4: the vectors' code range (-2048 .. 2047, vcode) bounds the limits (512 samples)
-    if (a.pel == 4)
-    {
-        k.l0 = max(k.l0, -2048);
-        k.l1 = min(k.l1, 2048);
-        k.l2 = max(k.l2, -2048);
-        k.l3 = min(k.l3, 2048);
-    }
     return k;
 }
 
@@ -210,7 +206,8 @@ Lim lim_of(G1Args a, int x0, int y0)
 //     the dense box positions are new vectors
 //   - global vector of a finer level: the most frequent vector of the level above, doubled (MAnalyse estimates it from the
 //     level above's vectors), zero when the level above has no vector within +-GR
-// The cost is evaluated in 64 bits and kept within [0, 2^40 - 1] (MAnalyse's 32-bit cost would overflow there).
+// The cost is evaluated in 64 bits and kept within [0, 2^33 - 1] (MAnalyse's 32-bit cost would overflow there; a block's
+// own predictor costs its SAD alone, below 2^28, so the bound never decides a block's vector).
 struct BCtx
 {
     int px, py;    // predictor (clamped)
@@ -246,9 +243,9 @@ uint64_t cost_key(G1Args a, BCtx b, uint sad, int vx, int vy)
         cost = min64(cost, s + ((int64_t(a.pzero) * s) >> 8));
     if (a.gon != 0 && vx == b.gx && vy == b.gy)
         cost = min64(cost, s + ((int64_t(a.pglobal) * s) >> 8));
-    const int64_t CMAX = (int64_t(1) << 40) - 1;
+    const int64_t CMAX = (int64_t(1) << (64 - VC_BITS)) - 1;
     cost = cost < 0 ? int64_t(0) : (cost > CMAX ? CMAX : cost);
-    return (uint64_t(cost) << 24) | uint64_t(vcode(vx, vy));
+    return (uint64_t(cost) << VC_BITS) | uint64_t(vcode(vx, vy));
 }
 
 // the cost rules of a block of the coarsest level (by: its block row)
@@ -266,7 +263,7 @@ BCtx top_ctx(G1Args a, int by)
     return b;
 }
 
-int key_code(uint64_t k) { return int(uint(k & 0xFFFFFFull)); }
+int key_code(uint64_t k) { return int(uint(k & 0x7FFFFFFFull)); }
 
 // packed global key of a histogram bin with cnt votes: higher is better (count, then shorter, then smaller vy, vx)
 int gkey(int cnt, int vx, int vy)
@@ -1496,7 +1493,7 @@ int wave_max_i(int v)
 // a step's result: a move only to a strictly lower cost (as MAnalyse); an equal cost (a lower code only) is undone
 bool ps_take(inout uint64_t best, inout uint bsad, uint64_t k0, uint s0)
 {
-    if ((best >> 24) < (k0 >> 24))
+    if ((best >> VC_BITS) < (k0 >> VC_BITS))
         return true;
     best = k0;
     bsad = s0;
@@ -2210,9 +2207,9 @@ groupshared uint c_src[72 * 36];   // the tile's source samples (72 x 72; 16-bit
 groupshared uint c_src8[72 * 18];  // 8-bit samples where the SADs widen them (src8): bytes, 18 words per row
 // c_u: arrays whose lifetimes do not overlap share one region (less shared memory: the Vulkan compiler of one vendor
 // gives a group more registers the more shared memory it has, and fewer groups fit on a multiprocessor).
-// Phase A (candidates .. ranking): the hash slots [0, HS) (free: ~0u; else vector code | blocks << 24: a code has 24
-// bits, a tile adds each code at most once per block, at most 64 times), the occupied slots [CU_HL, CU_HL + HS), the
-// candidate slots of the tile's blocks [CU_CAND, CU_CAND + 512) (vector codes, ~0u: none).
+// Phase A (candidates .. ranking): the hash slots [0, HS) (free: ~0u; else a vector code; the count of blocks that added
+// it in c_hc: a tile adds each code at most once per block, at most 64 times), the occupied slots [CU_HL, CU_HL + HS),
+// the candidate slots of the tile's blocks [CU_CAND, CU_CAND + 512) (vector codes, ~0u: none).
 // Phase B (after the barrier behind the ranking): the SAD of every 8x8 cell (9 x 9) per union vector [0, UP * 81), the
 // blocks' final codes [CU_FC, CU_FC + 64) (written while other threads still read cell SADs: a separate range)
 static const int CU_HL = HS;
@@ -2221,6 +2218,7 @@ static const int CU_FC = UP * 81;
 static const int CU_N = 2 * HS + 64 * 8;
 groupshared uint c_u[CU_N];
 groupshared int c_nocc;
+groupshared uint c_hc[HS / 4];    // the block count of each hash slot: one byte per slot (at most 64)
 groupshared int c_uvec[UP];
 groupshared int c_bp[64];         // cost rules of the tile's blocks (BCtx): predictor (pk16), faded lambda, global vector
 groupshared int c_blam[64];       // (pk16), spatial predictors (5 codes per block); n is always 5
@@ -2267,28 +2265,33 @@ void hinsert(int code)
     for (int t = 0; t < HS; t++)               // linear probing; the table never fills (at most 448 entries)
     {
         uint prev;
-        InterlockedCompareExchange(c_u[h], ~0u, uint(code) | (1u << 24), prev);
+        InterlockedCompareExchange(c_u[h], ~0u, uint(code), prev);
         if (prev == ~0u)
         {
             int i;
             InterlockedAdd(c_nocc, 1, i);
             c_u[CU_HL + i] = h;
+            InterlockedAdd(c_hc[h >> 2], 1u << ((h & 3u) * 8u));
             return;
         }
-        if ((prev & 0xFFFFFFu) == uint(code))
+        if (prev == uint(code))
         {
-            InterlockedAdd(c_u[h], 1u << 24);
+            InterlockedAdd(c_hc[h >> 2], 1u << ((h & 3u) * 8u));
             return;
         }
         h = (h + 1u) & uint(HS - 1);
     }
 }
 
-// rank key of a union candidate: more blocks first, then shorter, then the code (unique)
-uint64_t rkey(int cnt, int code)
+int hcount(uint h) { return int((c_hc[h >> 2] >> ((h & 3u) * 8u)) & 255u); }
+
+// rank of a union candidate: more blocks first, then shorter, then the code (unique). Two 32-bit words compared in order
+// (rk: blocks and length; the code), not one 64-bit key
+uint rkey(int cnt, int code)
 {
-    return (uint64_t(1023 - cnt) << 40) | (uint64_t(abs(cvx(code)) + abs(cvy(code))) << 24) | uint64_t(code);
+    return (uint(1023 - cnt) << 17) | uint(abs(cvx(code)) + abs(cvy(code)));
 }
+bool rless(uint ka, int ca, uint kb, int cb) { return ka < kb || (ka == kb && ca < cb); }
 
 // five aligned words of the 20 bytes of an 8-bit plane from sample index st (st may be one or two samples before the
 // plane: the word indices are clamped, such samples are unused)
@@ -2758,6 +2761,8 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
     for (int i = tid; i < HS; i += 256)
     {
         c_u[i] = ~0u;
+        if (i < HS / 4)
+            c_hc[i] = 0u;
     }
     if (tid == 0)
         c_nocc = 0;
@@ -2904,16 +2909,18 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
     const int nocc = c_nocc;
     for (int i = tid; i < nocc; i += 256)
     {
-        const uint e = c_u[c_u[CU_HL + i]];
-        const uint64_t mk = rkey(int(e >> 24), int(e & 0xFFFFFFu));
+        const uint h = c_u[CU_HL + i];
+        const int e = int(c_u[h]);
+        const uint mk = rkey(hcount(h), e);
         int r = 0;
         for (int j = 0; j < nocc; j++)
         {
-            const uint e2 = c_u[c_u[CU_HL + j]];
-            r += rkey(int(e2 >> 24), int(e2 & 0xFFFFFFu)) < mk ? 1 : 0;
+            const uint h2 = c_u[CU_HL + j];
+            const int e2 = int(c_u[h2]);
+            r += rless(rkey(hcount(h2), e2), e2, mk, e) ? 1 : 0;
         }
         if (r < UP)
-            c_uvec[r] = int(e & 0xFFFFFFu);
+            c_uvec[r] = e;
     }
     GroupMemoryBarrierWithGroupSync();
     g1_ph(PB + 2, tid, tph, pay, a.o_ph);

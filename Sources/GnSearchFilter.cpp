@@ -143,6 +143,12 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: wrong super clip (pseudoaudio) parameters", me);
   if (sp.nPel != 1 && sp.nPel != 2 && sp.nPel != 4)
     env->ThrowError("%s: pel must be 1, 2 or 4", me);
+  // the search packs a vector into 31 bits (vx -32768..32767, vy -16384..16383 in 1 / pel samples); the search limits
+  // (the padded frame) stay within them up to (width + 2 hpad) x pel 32767 and (height + 2 vpad) x pel 16383, e.g. pel 4
+  // up to 8191 x 4095 padded, pel 2 up to 16383 x 8191
+  if ((sp.nWidth + 2 * sp.nHPad) * sp.nPel > 32767 || (sp.nHeight + 2 * sp.nVPad) * sp.nPel > 16383)
+    env->ThrowError("%s: frame %dx%d (padding %d / %d) too large for pel %d: (width + 2 hpad) x pel must be at most 32767, "
+      "(height + 2 vpad) x pel at most 16383", me, sp.nWidth, sp.nHeight, sp.nHPad, sp.nVPad, sp.nPel);
   if (chroma && (sp.nModeYUV & UPLANE) == 0)
     env->ThrowError("%s: chroma=true needs a super clip with chroma (MSuper chroma=true)", me);
   // block geometry: MAnalyse's sizes within 32x32 (blksize x blksizeV: 8x8, 8x4, 8x2, 8x1, 8x16, 8x32, 16x16, 16x12,
