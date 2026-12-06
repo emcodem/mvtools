@@ -117,7 +117,7 @@ namespace
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
   int pzero, int pglobal, bool global, int plevel, bool chroma, bool debug, int search, int searchparam, int pelsearch,
   int search_coarse, int badSAD, int badrange, bool meander, bool batch, int scaleCSAD, int levels, int divide,
-  int blksizeV, int overlapV, bool temporal, int dct, IScriptEnvironment *env)
+  int blksizeV, int overlapV, bool temporal, int dct, bool trymany, IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _temporal(temporal)
   , _debug(debug)
@@ -125,12 +125,14 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   const char *me = "CudaMAnalyseP";
   if ((vi.ComponentSize() != 1 && vi.ComponentSize() != 2) || !vi.IsPlanar() || !ClipFnc::is_yuv_any(vi))
     env->ThrowError("%s: only 8..16 bit planar YUV or Y super clips for now", me);
-  // chroma=true as MAnalyse (a Y-only clip: luma, as MAnalyse's silent fallback); 4:2:0, 4:2:2 and 4:4:4
+  // chroma=true as MAnalyse (a Y-only clip: luma, as MAnalyse's silent fallback); 4:2:0, 4:2:2 and 4:4:4 (the device
+  // frames and the GPU super take chroma subsampled by 1 or 2 per axis, the search kernels these three layouts)
   if (chroma && ClipFnc::is_grey(vi))
     chroma = false;
   if (chroma && !(vi.GetPlaneWidthSubsampling(PLANAR_U) == 1 && vi.GetPlaneHeightSubsampling(PLANAR_U) <= 1)
     && !(vi.GetPlaneWidthSubsampling(PLANAR_U) == 0 && vi.GetPlaneHeightSubsampling(PLANAR_U) == 0))
-    env->ThrowError("%s: chroma=true supports 4:2:0, 4:2:2 and 4:4:4 clips (use chroma=false, or CudaMAnalyse)", me);
+    env->ThrowError("%s: chroma=true supports 4:2:0, 4:2:2 and 4:4:4 clips (4:1:1 / 4:1:0: no GPU frame "
+      "or super format; 4:4:0: no chroma search kernels); use chroma=false, or MAnalyse", me);
   if (scaleCSAD < -2 || scaleCSAD > 2)
     env->ThrowError("%s: scaleCSAD must be -2..2", me);
   if (delta < 1)
@@ -295,6 +297,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   if (dct >= 5 && (blksize % 4 != 0 || blksizeV % 4 != 0))
     env->ThrowError("%s: dct=%d (SATD) needs a block size divisible by 4, not %d x %d", me, dct, blksize, blksizeV);
   gp.dct = dct;
+  // trymany as MAnalyse (trymanyall=false): on every level above level 0, with 2 or more levels
+  gp.trymany = trymany;
   _gp = gp;
 
   // the GPU search reproduces its configurations bit for bit; anything else is an error (there is no CPU search)
@@ -453,6 +457,8 @@ void MVAnalyseP::gpu_params(MvCudaSuperParams &sp, MvCudaGnParams &gp) const
   gp.meander = _gp.meander ? 1 : 0;
   gp.chroma_sad_scale = _gp.chroma_shift;
   gp.dct = _gp.dct;
+  // trymany: bit 1 of the temporal field (bit 0: the previous frame's payload, set per call)
+  gp.temporal = _gp.trymany ? 2 : 0;
 }
 
 // The search of one frame on the GPU (source / reference: their level-0 pictures as device frames, or host pictures
@@ -478,7 +484,7 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   if (prev)
   {
     // temporal: the GPU call reads the previous frame's payload from the payload before it writes the result there
-    gp.temporal = 1;
+    gp.temporal |= 1;
     std::memcpy(payload, prev, (size_t)words * sizeof(int));
   }
 
@@ -818,11 +824,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   // geometries: see mvcuda_gn_geometry_ok)
   // and chroma=false; truemotion=false changes the defaults of lambda, lsad, pnew (and so pzero), plevel and global as
   // MAnalyse
-  // dct: 0 and 5 (the other values are errors, see the constructor); [trymany]b: not supported yet, accepted only at
-  // its MAnalyse default so that a caller passing MAnalyse's arguments gets an error instead of a silently different
-  // search
-  if (args[29].AsBool(false))
-    env->ThrowError("CudaMAnalyseP: trymany=true is not supported yet");
+  // dct: 0 and 5 (the other values are errors, see the constructor); trymany as MAnalyse with trymanyall=false
   const int blksize = args[3].AsInt(16);
   const int blksizeV = args[30].AsInt(blksize);
   const bool tm = args[24].AsBool(true);
@@ -857,5 +859,6 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[31].AsInt(args[4].AsInt(8)),            // overlapV (as MAnalyse: overlap)
     args[28].AsBool(false),                      // temporal (see MVAnalyseP::GetFrame)
     args[27].AsInt(0),                           // dct (0 SAD, 5 SATD)
+    args[29].AsBool(false),                      // trymany
     env);
 }

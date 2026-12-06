@@ -47,6 +47,7 @@ struct GnParams
   int chroma_shift;
   int scale_csad;       // MAnalyse's scaleCSAD (-2 .. 2)
   int dct;              // MAnalyse's dct: 0 SAD, 5 SATD
+  bool trymany;         // MAnalyse's trymany: the levels above level 0 search around every candidate
 };
 
 class MVAnalyseP
@@ -56,7 +57,8 @@ public:
   MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew, int pzero,
     int pglobal, bool global, int plevel, bool chroma, bool debug,
     int search, int searchparam, int pelsearch, int search_coarse, int badSAD, int badrange, bool meander, bool batch,
-    int scaleCSAD, int levels, int divide, int blksizeV, int overlapV, bool temporal, int dct, IScriptEnvironment *env);
+    int scaleCSAD, int levels, int divide, int blksizeV, int overlapV, bool temporal, int dct, bool trymany,
+    IScriptEnvironment *env);
   ~MVAnalyseP();
 
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override;

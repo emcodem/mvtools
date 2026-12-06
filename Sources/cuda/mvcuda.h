@@ -203,8 +203,10 @@ typedef struct
   // field-based clips, as MAnalyse: the vertical shift of the zero and global vectors at level 0 (+-pel / 2 between fields
   // of different parity, pel 2 / 4; else 0). Pair calls: the first direction's (the second one is the opposite).
   int field_shift;
-  // 1 (single calls only): the payload holds on input the previous frame's payload (the same layout); each block's
-  // vector there is one more candidate of the block on every level (MAnalyse temporal=true)
+  // bit 0 (single calls only): the payload holds on input the previous frame's payload (the same layout); each block's
+  // vector there is one more candidate of the block on every level (MAnalyse temporal=true).
+  // bit 1: MAnalyse trymany=true (trymanyall=false): on the levels above level 0 the level's search runs around every
+  // candidate of a block and the best result is kept. Other bits: -4.
   int temporal;
   // MAnalyse dct: 0 SAD, 5 SATD (the luma cost of every position; block sides multiples of 4)
   int dct;

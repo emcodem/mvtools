@@ -490,7 +490,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     || gp->bad_range < -512 || gp->bad_range > 512
     // field shift: +-pel / 2 at pel 2 / 4; the temporal candidate: single searches only
     || gp->field_shift < -2 || gp->field_shift > 2 || (gp->field_shift != 0 && sp->pel == 1)
-    || (gp->temporal != 0 && pair)
+    || ((gp->temporal & 1) != 0 && pair) || (gp->temporal & ~3) != 0
     // dct: 0 SAD, 5 SATD (4x4 transforms: block sides multiples of 4)
     || (gp->dct != 0 && gp->dct != 5) || (gp->dct != 0 && (gp->blk_x % 4 != 0 || gp->blk_y % 4 != 0)))
     return -4;
@@ -544,7 +544,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // development (MVG_GNS_PH, kernels built with G1_PH): 32 words of phase sums after the rescue list (non-CUDA targets)
   static const bool ph_on = std::getenv("MVG_GNS_PH") != nullptr;
   // temporal: the previous frame's payload (words, copied in from the caller's payload) after the rescue list
-  const bool tp = gp->temporal != 0;
+  const bool tp = (gp->temporal & 1) != 0;
+  // trymany (gp->temporal bit 1): on the levels above level 0 the level's search runs around every candidate (G1Args
+  // fopt bit 1), one wave per block there (no tile or group kernels)
+  const bool many = (gp->temporal & 2) != 0;
   const int o_tp = o_list + 1 + gp->n_blk_x * gp->n_blk_y;
   const int o_ph = ph_on ? o_tp + (tp ? words : 0) : -1;
   // the coarsest level's neighbour passes: only when the levels searched are fewer than the pyramid's levels down to
@@ -685,6 +688,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     a.fsh = l == 0 ? fsh_sign * gp->field_shift : 0;
     // temporal: the level's size word in the previous frame's payload
     a.o_tp = tp ? o_tp + pay_off[l] : -1;
+    a.fopt = many && l > 0 ? 2 : 0;
     return a;
   };
   // step s of one search (sa against sb into p1), or with x2 of both (the pair kernels, grid z 2: sa against sb into
@@ -861,7 +865,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       if (fp > 0)
       {
         a.o_ppay = farea(fp - 1);
-        a.fopt = fopt;
+        a.fopt = (fopt & 1) | (a.fopt & 2);
         a.o_tp = -1;
         // single-form kernels (one wave per block, the level's pel); a pair runs the pass once per search, the second
         // with source and reference swapped into the second payload (pair kernels: the opposite field shift)
@@ -988,14 +992,16 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       return mvg::dispatch(G1KX(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     if (top)
       return mvg::dispatch(G1KX(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
-    if (l > 0 && nblk <= pgrp_max() && nblk > pgrp4_min())
+    const bool many_l = (a.fopt & 2) != 0;
+    if (l > 0 && !many_l && nblk <= pgrp_max() && nblk > pgrp4_min())
       return mvg::dispatch(G1KX(k_g1_pgrp4), dim3(nblk, 1, gz), dim3(128), st, k);
-    if (l > 0 && nblk <= pgrp_max())
+    if (l > 0 && !many_l && nblk <= pgrp_max())
       return mvg::dispatch(G1KX(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
     // no tile kernels (32x32 blocks, a step other than 8): one wave per block on the larger levels and level 0 too
+    // (trymany: on the levels above level 0)
     // (the temporal candidate: these kernels on every level, the tile kernels have no slot for it; SATD and 4:4:4 chroma:
     // no tile kernels)
-    if (!tiles || tp || dct || c4 || (l > 0 && nblk < cells_min()))
+    if (!tiles || tp || dct || c4 || many_l || (l > 0 && nblk < cells_min()))
       return mvg::dispatch(G1KX(k_g1_plain), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     const dim3 grid((nbx[l] + 7) / 8, (nby[l] + 7) / 8, gz);
     if (box1)

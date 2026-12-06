@@ -1762,6 +1762,50 @@ void search_wave<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
     }
 }
 
+// trymany (MAnalyse trymany=true, G1Args fopt bit 1; the host sets it on the levels above level 0): the level's search
+// runs around every candidate on its own instead of around the best one only, and the lowest final key wins
+bool many_on(G1Args a) { return (a.fopt & 2) != 0; }
+
+// a block's candidates cx / cy (n, at most GB; with tpo also the temporal candidate tx / ty under the cost rules bt) and
+// the level's search (search_wave, cost rules bc): without trymany the candidates are measured together and the search
+// runs around the best of them; with trymany one search per candidate (the temporal one last). Keys order by cost, then
+// by vector code, so the lowest key does not depend on the order of the searches. best / bsad: the result (start with
+// ~0 / 0).
+void cand_search<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
+    BCtx bc, int cx[GB], int cy[GB], int n, bool tpo, int tx, int ty, BCtx bt, inout uint64_t best, inout uint bsad)
+{
+    uint all = 0;
+    [ForceUnroll] for (int j = 0; j < GB; j++)
+        if (j < n)
+            all |= 1u << j;
+    const bool many = many_on(a);
+    const int iters = many ? n + (tpo ? 1 : 0) : 1; // the same in every lane of the wave
+    for (int it = 0; it < iters; it++)
+    {
+        uint64_t k = ~0ull;
+        uint ks = 0;
+        const uint m = many ? (it < n ? 1u << uint(it) : 0u) : all;
+        if (m != 0)
+            eval_group8<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, cx, cy, m, bc, k, ks);
+        if (tpo && (!many || it == n))
+        {
+            int qx[GS], qy[GS];
+            [ForceUnroll] for (int j = 0; j < GS; j++)
+            {
+                qx[j] = tx;
+                qy[j] = ty;
+            }
+            eval_group<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, 1u, bt, k, ks);
+        }
+        search_wave<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, k, ks);
+        if (k < best)
+        {
+            best = k;
+            bsad = ks;
+        }
+    }
+}
+
 void put_vec(G1Args a, RWStructuredBuffer<int> pay, int b, int code, uint sad)
 {
     const int o = a.o_pay + 1 + 3 * b;
@@ -1821,31 +1865,22 @@ void top_body_c<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let 
         // the pattern / walk from zero (the best candidate of a coarsest-level block), wave 0 alone
         if (warp == 0)
         {
-            int qx[GS], qy[GS];
-            [ForceUnroll] for (int j = 0; j < GS; j++)
+            // zero, temporal=true: the previous frame's vector; trymany: the search around each
+            int qx[GB], qy[GB];
+            [ForceUnroll] for (int j = 0; j < GB; j++)
             {
                 qx[j] = 0;
                 qy[j] = 0;
             }
-            eval_group<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, 1u, bc, best, bsad);
-            // temporal=true: the previous frame's vector
             int tx, ty;
             BCtx bt;
-            if (tp_cand(a, pay, b, L, bc, tx, ty, bt))
-            {
-                [ForceUnroll] for (int j = 0; j < GS; j++)
-                {
-                    qx[j] = tx;
-                    qy[j] = ty;
-                }
-                eval_group<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, 1u, bt, best, bsad);
-            }
-            search_wave<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, L, bc, best, bsad);
+            const bool tpo = tp_cand(a, pay, b, L, bc, tx, ty, bt);
+            cand_search<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, L, bc, qx, qy, 1, tpo, tx, ty, bt, best, bsad);
         }
     }
     else
     {
-        // temporal=true: the previous frame's vector (wave 0, before its box positions)
+        // temporal=true: the previous frame's vector (wave 0, before its box positions; trymany: with its own box)
         if (warp == 0)
         {
             int tx, ty;
@@ -1859,6 +1894,8 @@ void top_body_c<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let 
                     qy[j] = ty;
                 }
                 eval_group<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, qx, qy, 1u, bt, best, bsad);
+                if (many_on(a))
+                    search_wave<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, L, bc, best, bsad);
             }
         }
         // the +-rad box around zero, zero included, spread over the 8 waves
@@ -1967,30 +2004,12 @@ void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, le
         qq.d2 = d2;
         uint64_t best = ~0ull;
         uint bsad = 0;
-        {
-            // the candidates (at most 8) in one batch
-            uint m = 0;
-            [ForceUnroll] for (int j = 0; j < GB; j++)
-                if (j < n)
-                    m |= 1u << j;
-            eval_group8<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, cx, cy, m, bc, best, bsad);
-        }
-        {
-            // temporal=true: the previous frame's vector
-            int tx, ty;
-            BCtx bt;
-            if (tp_cand(a, pay, b, L, bc, tx, ty, bt))
-            {
-                int qx[GS], qy[GS];
-                [ForceUnroll] for (int j = 0; j < GS; j++)
-                {
-                    qx[j] = tx;
-                    qy[j] = ty;
-                }
-                eval_group<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, 1u, bt, best, bsad);
-            }
-        }
-        search_wave<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, best, bsad);
+        // the candidates (at most 8) in one batch, temporal=true: the previous frame's vector; then the search around
+        // the best (trymany: around each)
+        int tx, ty;
+        BCtx bt;
+        const bool tpo = tp_cand(a, pay, b, L, bc, tx, ty, bt);
+        cand_search<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, cx, cy, n, tpo, tx, ty, bt, best, bsad);
         code = key_code(best);
         if (lane == 0)
             put_vec(a, pay, b, code, bsad);
@@ -9987,12 +10006,7 @@ void nbr_body<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let C4
         const Q3 qq = q3_of<W16, CH, BK, C4>(s4, s1, cs, a, rb, x0, y0, lane);
         uint64_t best = ~0ull;
         uint bsad = 0;
-        uint m = 0;
-        [ForceUnroll] for (int j = 0; j < GB; j++)
-            if (j < n)
-                m |= 1u << j;
-        eval_group8<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, cx, cy, m, bc, best, bsad);
-        search_wave<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, L, bc, best, bsad);
+        cand_search<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, L, bc, cx, cy, n, false, 0, 0, bc, best, bsad);
         code = key_code(best);
         if (lane == 0)
             put_vec(a, pay, b, code, bsad);
@@ -10516,12 +10530,7 @@ void fnbr_body<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let D
         qq.d2 = d2;
         uint64_t best = ~0ull;
         uint bsad = 0;
-        uint m = 0;
-        [ForceUnroll] for (int j = 0; j < GB; j++)
-            if (j < n)
-                m |= 1u << j;
-        eval_group8<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, cx, cy, m, bc, best, bsad);
-        search_wave<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, best, bsad);
+        cand_search<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, cx, cy, n, false, 0, 0, bc, best, bsad);
         code = key_code(best);
         if (lane == 0)
             put_vec(a, pay, b, code, bsad);
