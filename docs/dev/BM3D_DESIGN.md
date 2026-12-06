@@ -402,7 +402,7 @@ sigma 5 / 10):
 
 Measured with the hidden CudaBM3D arguments mc_window / remap (host only, S1 kernel unchanged, S1 md5 suite and DTL
 p1 unchanged). DTL's BM3D settings, MC pel 2 (DTL: pel 4), blk 16 ov 8, MCompensate thSAD / thSCD1 unreachable.
-Data: profilem3d\s3a\RESULTS.md.
+Data: profile\bm3d\s3a\RESULTS.md.
 
 | variant | Dancers s5 PSNR / SSIM | s10 PSNR / SSIM | film x264 crf 18 kb/s | rtime 1080p 120 f (5090) |
 |---|---|---|---|---|
