@@ -11,7 +11,7 @@ Mark an item done by deleting it here (the commit message says what was done). *
 ## Next
 
 - **CudaMAnalyseP (the hierarchical tile search): remaining items** (notes profile\gnsp\s33\SUMMARY.md and STEPn_IMPL.md).
-  Merged into slang-port (local, not pushed): chroma 4:2:0 / 4:2:2 / 4:4:4 (scaleCSAD), search 0..7, blksize 8 / 16 /
+  Merged into slang-port (pushed df1a5df, MVCUDA_API_VERSION 35): chroma 4:2:0 / 4:2:2 / 4:4:4 (scaleCSAD), search 0..7, blksize 8 / 16 /
   32 with blksizeV and overlap 0 / quarter / half, pel 1 / 2 / 4, truemotion presets, levels (coarsest-level neighbour
   passes for levels > 0), divide, temporal (deterministic, one frame deep), field-based clips, overlap-0 fallback,
   edgepad supers, dct 0 / 5; all QTGMC presets run with QTGMC_searchp (user eye test 2026-12-05: OK).
@@ -23,9 +23,6 @@ Mark an item done by deleting it here (the commit message says what was done). *
     DCT; not recommended), block widths 4 / 12 / 24 / 48 / 64, trymany, 4:1:1.
   - Speed: pel-2 level 0 always runs the one-wave-per-block kernel (~2/3 of the GPU time); md5-identical options =
     fewer registers or true two-blocks-per-wave; tile kernels for 8 / 32 blocks, 4:4:4 and dct change the vectors.
-  - Build: the gnsearch1 CUDA kernels compile as 12 units with -Xfatbin=-compress-all (default format; DLL 51 MB,
-    without it 134 MB): confirm against the no-compression policy.
-  - Push slang-port (MVCUDA_API_VERSION 35).
   Gate of every change: md5 of the Slang kernels on CUDA == on Vulkan (same source, no hand-written CUDA),
   deterministic run to run, quality against MAnalyse at the same settings, speed against CudaMAnalyse (Vulkan first).
 - **High priority:** the GPU chain is limited per frame on the host side, not by the GPU. McDegrainSharp-style script
