@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 38
+#define MVCUDA_API_VERSION 39
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -802,6 +802,9 @@ typedef struct
   float sigma_uv[2];  // noise sigma of U and V (8-bit scale; 0: copied)
   int wiener;         // 1: final (Wiener) pass with a basic estimate (wref of mvcuda_md3d_run); sigma, sigma_uv are the
                       // noise sigma of the gains r^2 / (r^2 + sigma^2)
+  int thsad_uv[2];    // chroma admission of U and V: a member of the luma group stays in the chroma group when its chroma
+                      // SAD over 8x8 at 8 bit against the chroma reference block (on the source; final pass: on the
+                      // basic estimate) is below this; the group is then cut to a power of two; 0: no chroma check
 } MvCudaMd3dParams;
 MVCUDA_API void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);
 MVCUDA_API void mvcuda_md3d_free(void *ctx);

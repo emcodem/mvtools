@@ -588,7 +588,8 @@ namespace
         l.stride = stride;
         // basic: the hard threshold; final: the sigma of the gains, 0.5 * sigma (best on test clips)
         l.thr = (p_.wiener ? 0.5f : 2.7f) * (q == 0 ? p_.sigma : p_.sigma_uv[q - 1]) / 255.0f;
-        l.thsad = static_cast<float>(p_.thsad) / 255.0f;
+        // luma: the admission of candidates; chroma: the chroma check of the luma group's members (0: none)
+        l.thsad = static_cast<float>(q == 0 ? p_.thsad : p_.thsad_uv[q - 1]) / 255.0f;
         l.block_step = p_.block_step;
         l.refine = p_.refine;
         l.pel = p_.pel;
@@ -653,6 +654,7 @@ extern "C" void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrame
     || p->refine < 0 || p->refine > 4 || p->blk_x < 4 || p->blk_y < 4 || p->ov_x < 0 || p->ov_x >= p->blk_x
     || p->ov_y < 0 || p->ov_y >= p->blk_y || p->n_blk_x < 1 || p->n_blk_y < 1 || p->hpad < 0 || p->vpad < 0
     || !(p->sigma > 0.0f) || p->planes < 0 || p->planes > 7 || !(p->sigma_uv[0] >= 0.0f) || !(p->sigma_uv[1] >= 0.0f)
+    || p->thsad_uv[0] < 0 || p->thsad_uv[1] < 0
     || (p->wiener != 0 && p->wiener != 1) || (f->planes != 1 && f->planes != 3) || (f->bytes_per_sample != 1 && f->bytes_per_sample != 2)
     || f->bits_per_sample < 8 || f->bits_per_sample > 16 || f->width < 8 || f->height < 8)
     return nullptr;

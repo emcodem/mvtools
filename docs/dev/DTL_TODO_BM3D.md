@@ -125,10 +125,10 @@ TESTFILES\DTL_ma_s_ncs.mp4 (1080p 24p).
   profile\bm3d\s4a\RESULTS.md): DONE as CudaMDegrain3D (Slang kernels in bm3d2.slang, CUDA + Vulkan). Groups = the
   centre block + the 2 tr vector-compensated blocks (no extra 2-D search by default: `refine` 0, a refinement by SSD
   followed the noise), thSAD admission, thSADw guard per vector (default 2 x thSAD), luma and chroma (groups from
-  luma), pel 1 / 2. Basic pass (hard threshold 2.7 sigma, sigma = the true noise sigma) and final pass (`ref`, Wiener
+  luma, thinned per chroma block by a chroma SAD check thSADC: 90 sigma, with ref 45 sigma), pel 1 / 2. Basic pass (hard threshold 2.7 sigma, sigma = the true noise sigma) and final pass (`ref`, Wiener
   gains with 0.5 sigma, best factor with the basic estimate as ref). Results: Gaussian noise +0.2 to +3.4 dB over
   MDegrainN (best thSAD) one pass, the final pass +0.1 to +0.9 dB more; real film grain (DTL_ma_s_ncs): no gain over
   MDegrainN at equal detail, one or two passes. tr 12 two-pass speed fixed (input frame cache hints; the vector
   frames were searched twice).
-  Open: chroma admission (V -0.4 to -1.3 dB with the final pass at tr 12 on Dancers: a per-member chroma SAD check),
-  pel 4, ghosting of low-contrast fast objects (MDegrainN too), the gap to a clean ref (+1.8 dB Y: room for a better first pass).
+  The chroma check (S4c-1) turned Dancers V at tr 12 with the final pass from -0.4 / -1.3 dB into +0.6 / +0.4 dB.
+  Open: pel 4, ghosting of low-contrast fast objects (MDegrainN too), the gap to a clean ref (+1.8 dB Y: room for a better first pass).

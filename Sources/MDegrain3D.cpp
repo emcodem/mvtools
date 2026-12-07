@@ -18,6 +18,10 @@
 //            itself (a refinement by smallest SSD follows the noise and lowered PSNR / SSIM in tests)
 //   plane    as MDegrainN: 0 Y, 1 U, 2 V, 3 U and V, 4 all (default); the groups are always found on luma, chroma uses
 //            them (the luma reference nearest to the chroma block, displacements converted to chroma as vectors)
+//   thSADC   chroma check of the luma groups' members: a member stays in the group of a chroma block when its SAD over
+//            8x8 at 8 bit against the chroma reference block (on the source; with ref: on ref) is below thSADC, the
+//            group is then cut to a power of two as on luma; default per plane 90 * the plane's sigma, with ref 45 *
+//            the plane's sigma (ref holds little noise); 0: no check
 //   ref      a basic estimate of the source (normally CudaMDegrain3D's own output; same format): the final (Wiener)
 //            pass. The groups are found on ref (candidates, SAD admission and SSD ranking on its samples, through the
 //            same vectors), the 3-D spectrum of each ref group gives the gains r^2 / (r^2 + sigma^2) applied to the
@@ -74,8 +78,8 @@ namespace
   class CudaMDegrain3D : public GenericVideoFilter, public MVFilter
   {
   public:
-    CudaMDegrain3D(PClip child, PClip super, PClip mvmulti, int tr, const float *sigma, int thsad, int thsadw,
-      int nscd1, int nscd2, int block_step, int refine, int planes, PClip ref, IScriptEnvironment *env)
+    CudaMDegrain3D(PClip child, PClip super, PClip mvmulti, int tr, const float *sigma, int thsad, const int *thsadc,
+      int thsadw, int nscd1, int nscd2, int block_step, int refine, int planes, PClip ref, IScriptEnvironment *env)
       : GenericVideoFilter(child), MVFilter(mvmulti, "CudaMDegrain3D", env, 1, 0, false), super_(super), ref_(ref),
         tr_(tr)
     {
@@ -137,6 +141,8 @@ namespace
       p_.sigma_uv[1] = sigma[2];
       p_.planes = planes;
       p_.thsad = thsad;
+      p_.thsad_uv[0] = thsadc[0];
+      p_.thsad_uv[1] = thsadc[1];
       p_.tr = tr_;
       p_.block_step = block_step;
       p_.refine = refine;
@@ -334,6 +340,11 @@ namespace
   };
 }
 
+// default thSADC per sigma of the chroma plane: on the source (basic pass) 1.25 times the SAD of two noisy copies of
+// the same block, as thSAD; on ref (final pass) half of that, ref holds little noise (30 * sigma lost chroma detail on
+// fine moving texture)
+static const double CHROMA_ADM = 90.0, CHROMA_ADM_REF = 45.0;
+
 AVSValue __cdecl Create_CudaMDegrain3D(AVSValue args, void *, IScriptEnvironment *env)
 {
   const GpuBackend &g = GpuBackend::instance();
@@ -377,6 +388,13 @@ AVSValue __cdecl Create_CudaMDegrain3D(AVSValue args, void *, IScriptEnvironment
     env->ThrowError("CudaMDegrain3D: block_step must be 1 to 8.");
   if (refine < 0 || refine > 4)
     env->ThrowError("CudaMDegrain3D: refine must be 0 to 4.");
-  return new CudaMDegrain3D(args[0].AsClip(), args[1].AsClip(), args[2].AsClip(), tr, sigma, thsad, thsadw, nscd1,
-    nscd2, block_step, refine, plane_mask[plane], args[12].Defined() ? args[12].AsClip() : PClip(), env);
+  // chroma check of the luma groups' members, per plane a multiple of the plane's sigma by default (as thSAD on luma)
+  const double cadm = args[12].Defined() ? CHROMA_ADM_REF : CHROMA_ADM;
+  int thsadc[2];
+  for (int i = 0; i < 2; ++i)
+    thsadc[i] = args[13].AsInt((int)std::lround(cadm * sigma[1 + i]));
+  if (thsadc[0] < 0)
+    env->ThrowError("CudaMDegrain3D: thSADC must be 0 (no chroma check) or above.");
+  return new CudaMDegrain3D(args[0].AsClip(), args[1].AsClip(), args[2].AsClip(), tr, sigma, thsad, thsadc,
+    thsadw, nscd1, nscd2, block_step, refine, plane_mask[plane], args[12].Defined() ? args[12].AsClip() : PClip(), env);
 }

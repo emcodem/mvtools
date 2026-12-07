@@ -9,7 +9,7 @@ group) and hard-thresholded. Every member's estimate then goes back into the cen
 Two passes, as in BM3D: the basic pass (hard threshold, no `ref`) and an optional final pass (`ref` = the basic
 output), which finds the groups on the basic estimate and filters the source with Wiener gains from it. Pel 1 or 2
 (not 4). Luma and chroma (4:2:0, 4:2:2, 4:4:4): the groups are found on luma; each chroma plane is filtered with the
-same groups and its own sigma.
+same groups (minus the members whose chroma does not match) and its own sigma.
 
 ## Installation
 
@@ -20,7 +20,7 @@ as for every `Cuda*` function. Use the DLLs of one build together.
 
 ```
 CudaMDegrain3D(clip, clip super, clip mvmulti, int tr, float[] "sigma", int "thSAD", int "thSADw",
-               int "thSCD1", int "thSCD2", int "block_step", int "refine", int "plane", clip "ref")
+               int "thSCD1", int "thSCD2", int "block_step", int "refine", int "plane", clip "ref", int "thSADC")
 ```
 
 | Parameter | Default | Meaning |
@@ -37,6 +37,7 @@ CudaMDegrain3D(clip, clip super, clip mvmulti, int tr, float[] "sigma", int "thS
 | refine | 0 | Search radius around each vector, in units of the super clip's pel (0 to 4). 0 takes the vector's position as it is |
 | plane | 4 | As in MDegrainN: 0 Y, 1 U, 2 V, 3 U and V, 4 all. Planes not selected are copied. The groups always come from luma |
 | ref | none | Turns on the final pass. A basic estimate of the source, normally the output of a first `CudaMDegrain3D` call with the same vectors and sigma; same format, size and at least the same length as the source. Normal or token frames. See "Two passes" |
+| thSADC | 90 * the plane's sigma; with ref 45 * the plane's sigma | Chroma check: a member of the luma group stays in the group of a chroma block only if its chroma SAD to the chroma reference block (8x8, 8-bit scale; with ref: on the ref samples) is below thSADC; the group is then cut to a power of two as on luma. Per plane by default; a given value is used for U and V. 0: no check (members admitted by luma only) |
 
 ### sigma is the true noise sigma
 
@@ -53,16 +54,22 @@ default 400 would mark every frame as a scene change.
 The groups are always found on luma. A chroma block (8x8 on the chroma plane) takes the group of the luma reference
 block whose centre is nearest to its own centre, in luma samples. The members' offsets from that luma block are
 converted to chroma the way MDegrainN converts vectors (divided by the subsampling, rounded to the chroma pel grid).
-The order, the group size and the vector guard weights are the same as for luma. Only the 3-D threshold is the plane's
-own (2.7 * the plane's sigma). The super clip needs chroma (`CudaMSuper(chroma=true)`, the default) when chroma is
-filtered, and the block size must be divisible by the subsampling.
+The order and the vector guard weights are the same as for luma. Then each member's chroma block is compared with the
+chroma reference block: members with a SAD at or above thSADC leave the group (the reference always stays), and the
+group is cut to the largest power of two of the members left, as on luma. Without this check a member whose luma
+matches but whose colour does not (colour edges in fast motion) blurs the chroma; with it Dancers V gains up to 1.5 dB
+(one pass) and 3.2 dB (two passes, tr 12), see below. The 3-D threshold is the plane's own (2.7 * the plane's sigma).
+The super clip needs chroma (`CudaMSuper(chroma=true)`, the default) when chroma is filtered, and the block size must
+be divisible by the subsampling.
 
 ### Two passes (ref)
 
 With `ref`, CudaMDegrain3D runs the final pass of BM3D. The candidates, the SAD admission and the ranking of the group
 members are done on the `ref` samples (through the same vectors), so the groups are found on a cleaner picture. The
 3-D spectrum of each `ref` group gives per coefficient the gain r^2 / (r^2 + s^2), which is applied to the source group
-at the same positions. The guard weights, the aggregation and the chroma handling are those of the basic pass.
+at the same positions. The guard weights, the aggregation and the chroma handling are those of the basic pass; the
+chroma check runs on the `ref` chroma with thSADC 45 * sigma by default (ref holds little noise; 30 * sigma cost
+CrowdRun about 0.2 dB chroma, 60 * sigma gave Dancers 0.1 to 0.4 dB less V).
 
 `sigma` is the same true noise sigma as in the basic pass (and so are the thSAD / thSADw / thSCD1 defaults). The gain
 uses s = 0.5 * sigma internally: with the basic estimate as `ref`, 0.5 was the best factor on all test clips (Y, U, V,
@@ -122,16 +129,17 @@ SSIM up by 0.001 to 0.012. Against MDegrainN at its best thSAD that is +0.3 to +
 Dancers (the 48 frames with the most motion, 960x540 4:2:0 16-bit, Gaussian noise on all planes, see below for the
 clip). PSNR Y / SSIM Y / PSNR U / PSNR V:
 
-| sigma | tr | one pass | two passes |
-|---|---|---|---|
-| 5 | 6 | 41.67 / 0.9729 / 46.00 / 49.11 | 42.56 / 0.9790 / 47.08 / 49.49 |
-| 5 | 12 | 42.88 / 0.9801 / 46.80 / 48.87 | 43.43 / 0.9835 / 47.75 / 48.50 |
-| 10 | 6 | 36.93 / 0.9202 / 43.22 / 45.64 | 37.85 / 0.9412 / 44.08 / 45.62 |
-| 10 | 12 | 38.03 / 0.9395 / 43.73 / 44.79 | 38.47 / 0.9524 / 44.13 / 43.53 |
+| sigma | tr | one pass | two passes | one pass, thSADC=0 | two passes, thSADC=0 |
+|---|---|---|---|---|---|
+| 5 | 6 | 41.67 / 0.9729 / 46.03 / 49.44 | 42.56 / 0.9790 / 47.19 / 50.24 | 41.67 / 0.9729 / 46.00 / 49.11 | 42.56 / 0.9790 / 47.08 / 49.49 |
+| 5 | 12 | 42.88 / 0.9801 / 46.91 / 49.70 | 43.43 / 0.9835 / 48.03 / 50.30 | 42.88 / 0.9801 / 46.80 / 48.87 | 43.43 / 0.9835 / 47.75 / 48.50 |
+| 10 | 6 | 36.93 / 0.9202 / 43.28 / 46.15 | 37.85 / 0.9412 / 44.30 / 47.02 | 36.93 / 0.9202 / 43.22 / 45.64 | 37.85 / 0.9412 / 44.08 / 45.62 |
+| 10 | 12 | 38.03 / 0.9395 / 43.89 / 46.33 | 38.47 / 0.9524 / 44.75 / 46.72 | 38.03 / 0.9395 / 43.73 / 44.79 | 38.47 / 0.9524 / 44.13 / 43.53 |
 
-Luma and U gain everywhere (Y +0.4 to +0.9 dB, SSIM +0.003 to +0.021). V at tr 12 loses 0.4 dB (sigma 5) and 1.3 dB
-(sigma 10): the chroma members are admitted by the luma SAD only, and at tr 12 the final pass keeps more of the
-members whose chroma does not match. On content with fast motion and colour edges prefer tr 6 for two passes.
+Luma, U and V gain everywhere from the final pass (Y +0.4 to +0.9 dB, SSIM +0.003 to +0.021; V +0.4 to +0.9 dB). The
+thSADC=0 columns are the behaviour before the chroma check (members admitted by the luma SAD only): there V lost 0.4 /
+1.3 dB at tr 12 with the final pass. The chroma check leaves luma unchanged. On CrowdRun (sigma 10, tr 6) it moves
+chroma by -0.02 to +0.03 dB (U / V one pass 36.45 / 36.91 vs 36.46 / 36.93, two passes 38.24 / 38.72 vs 38.20 / 38.69).
 
 ### thSADw on fast motion and occlusions
 
@@ -228,8 +236,10 @@ search costs most of the time.
 
 ## Caveats
 
-- Chroma at tr 12 with the final pass: V lost 0.4 to 1.3 dB on fast motion with colour edges (Dancers, table above),
-  because chroma members are admitted by the luma SAD only. Luma and U still gained.
+- Chroma groups are luma groups thinned by a chroma SAD check (thSADC). On static or slow content with noisy chroma the
+  check drops a few good members (the noise alone spreads the SAD around 72 * sigma): about -0.05 dB chroma on a static
+  test crop, -0.02 dB on CrowdRun (one pass). thSADC=0 turns it off. Lower values remove too many members: 75 * sigma
+  (one pass) cost Dancers U 0.6 to 1 dB and CrowdRun 0.5 dB, 30 * sigma with ref CrowdRun about 0.2 dB.
 - Ghosting of low-contrast fast objects: where the vectors are wrong but the block SADs stay inside the noise budget
   (a dark cape whirling against dark foliage), the object turns partly transparent and shows the background of the
   neighbour frames, at tr 6 and 12, with every thSADw. MDegrainN shows the same ghost, stronger. A lower thSAD does not

@@ -775,7 +775,7 @@ struct Md3dArgs
 {
     int width, height, stride;
     float thr;                       // hard threshold on the orthonormal 3-D coefficients
-    float thsad;                     // admission: SAD over 8x8 below this
+    float thsad;                     // admission: SAD over 8x8 below this (chroma kernels: the chroma check, 0 none)
     int block_step, refine, pel, nslots;
     int nx, ny;                      // references per row / column
     int nbx, nby, bsx, bsy, bw, bh;  // analysis blocks: count, step (size - overlap), size
@@ -993,9 +993,12 @@ void md3d_body(int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStru
 }
 
 // the group of every chroma reference of the workgroup from the luma groups in grp into md_n / md_gi / md_cx / md_cy /
-// md_cg (inlined, as md3d_match)
+// md_cg (inlined, as md3d_match); with a.thsad > 0 the chroma check follows: every member's chroma SAD against the
+// chroma reference block on pic / sub (the source, or the basic estimate in the final pass) into md_cs, members at or
+// above a.thsad leave the group (order kept), the size is cut to the largest power of two <= the members left
 [ForceInline]
-void md3d_chroma_load(int tid, int bx, int by, StructuredBuffer<int> grp, Md3dArgs a)
+void md3d_chroma_load(int tid, int bx, int by, StructuredBuffer<float> pic, StructuredBuffer<float> sub,
+    StructuredBuffer<int> grp, Md3dArgs a)
 {
     const int s = a.block_step, pel = a.pel;
     const int team = tid >> 3, lane = tid & 7;
@@ -1027,16 +1030,60 @@ void md3d_chroma_load(int tid, int bx, int by, StructuredBuffer<int> grp, Md3dAr
     else if (lane == 0)
         md_n[team] = 0;
     GroupMemoryBarrierWithGroupSync();
+    if (a.thsad > 0.0f)
+    {
+        const int cb = team * MD_CMAX, gb = team * B2_KMAX;
+        const int n = md_n[team];
+        if (n > 0)
+        {
+            const int rx = min(kx * s, a.width - 8), ry = min(ky * s, a.height - 8);
+            float rp[64];
+            [ForceUnroll]
+            for (int i = 0; i < 64; ++i)
+                rp[i] = pic[(ry + (i >> 3)) * a.stride + rx + (i & 7)];
+            for (int m = lane; m < n; m += 8)
+            {
+                const int c = md_gi[gb + m];
+                float sad = 0.0f;
+                [ForceUnroll]
+                for (int row = 0; row < 8; ++row)
+                {
+                    float v[8];
+                    md_row(pic, sub, a, c, md_cx[cb + c], md_cy[cb + c], row, v);
+                    [ForceUnroll]
+                    for (int j = 0; j < 8; ++j)
+                        sad += abs(v[j] - rp[row * 8 + j]);
+                }
+                md_cs[cb + c] = sad;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane == 0 && n > 0)
+        {
+            int k = 0;
+            for (int m = 0; m < n; ++m)
+            {
+                const int c = md_gi[gb + m];
+                if (md_cs[cb + c] < a.thsad)
+                    md_gi[gb + k++] = c;
+            }
+            int p = 1;
+            while (p * 2 <= k)
+                p *= 2;
+            md_n[team] = k > 0 ? p : 0;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
 }
 
 // k_md3d_chroma: the group of the luma reference whose block centre is nearest to the chroma block's centre (in luma
 // samples), the members' displacements from that luma reference converted to chroma as MDegrainN converts vectors
-// (rounded to the chroma pel grid), same order, sizes and guard weights; then filtering and aggregation as luma with
-// the plane's own threshold. pic / sub / res_hi / res_lo as k_md3d_basic with the chroma plane's geometry.
+// (rounded to the chroma pel grid), same order and guard weights, the chroma check of md3d_chroma_load; then
+// filtering and aggregation as luma with the plane's own threshold. pic / sub / res_hi / res_lo as k_md3d_basic with the chroma plane's geometry.
 void md3d_chroma_body(int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo,
     StructuredBuffer<float> pic, StructuredBuffer<float> sub, StructuredBuffer<int> grp, Md3dArgs a)
 {
-    md3d_chroma_load(tid, bx, by, grp, a);
+    md3d_chroma_load(tid, bx, by, pic, sub, grp, a);
     md3d_filter(tid, bx, by, res_hi, res_lo, pic, sub, a);
 }
 
@@ -1416,6 +1463,6 @@ void k_md3d_wiener_chroma(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform StructuredBuffer<float> rsub, uniform StructuredBuffer<int> grp, uniform Md3dArgs a)
 {
     const int tid = int(gt.x), bx = int(gid.x), by = int(gid.y);
-    md3d_chroma_load(tid, bx, by, grp, a);
+    md3d_chroma_load(tid, bx, by, rpic, rsub, grp, a);
     md3d_wiener_filter(tid, bx, by, res_hi, res_lo, pic, sub, rpic, rsub, a);
 }
