@@ -322,6 +322,18 @@ Motion-compensated neighbours: interleave the compensated neighbours around the 
 returns one frame per window (the source's frame count, no `SelectEvery`, no `VAggregate`). `ps_range=0` turns the
 search in the neighbour frames off (for neighbours aligned to the sample).
 
+### CudaMDegrain3D
+
+Motion-compensated BM3D: `CudaMDegrainN`'s inputs (source, `CudaMSuper` clip, `CudaMAnalyse(multi=true)` vectors, `tr`
+1 to 12), but the vector-compensated blocks of each 8x8 reference block form one BM3D group (3-D DCT / Haar, hard
+threshold) instead of a weighted average. `sigma` is the true noise sigma (CudaBM3D sigma s is about 0.75 * s here).
+An optional final pass takes `ref` (the basic output) and filters with Wiener gains from it. GPU only, pel 1 or 2,
+Y / 4:2:0 / 4:2:2 / 4:4:4, 8 to 16 bit. Normal or token frames in, token frames out. Parameters, measurements and
+caveats: [cudamdegrain3d.md](cudamdegrain3d.md).
+
+Two passes, with the same vectors and sigma:
+`basic = CudaMDegrain3D(c, sup, vec, 6, sigma=5)`, then `CudaMDegrain3D(c, sup, vec, 6, sigma=5, ref=basic)`.
+
 ---
 
 ## cudafilters

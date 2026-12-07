@@ -1,4 +1,4 @@
-# CudaMDegrain3D (draft)
+# CudaMDegrain3D
 
 Motion-compensated BM3D denoising on the GPU for AviSynth+, a function of `mvtools2.dll`. It takes the same inputs as
 `CudaMDegrainN` (source, super clip, multi vector clip, `tr`). Instead of averaging the compensated blocks, it filters
@@ -6,8 +6,10 @@ them as one BM3D group: per 8x8 reference block of the centre frame, the group h
 vector-compensated blocks of the 2 * tr neighbour frames. The group is transformed in 3-D (8x8 DCT, Haar along the
 group) and hard-thresholded. Every member's estimate then goes back into the centre frame.
 
-Hard-threshold step only (no Wiener step), pel 1 or 2. Luma and chroma (4:2:0, 4:2:2, 4:4:4): the groups are found on
-luma; each chroma plane is filtered with the same groups and its own sigma.
+Two passes, as in BM3D: the basic pass (hard threshold, no `ref`) and an optional final pass (`ref` = the basic
+output), which finds the groups on the basic estimate and filters the source with Wiener gains from it. Pel 1 or 2
+(not 4). Luma and chroma (4:2:0, 4:2:2, 4:4:4): the groups are found on luma; each chroma plane is filtered with the
+same groups and its own sigma.
 
 ## Installation
 
@@ -18,7 +20,7 @@ as for every `Cuda*` function. Use the DLLs of one build together.
 
 ```
 CudaMDegrain3D(clip, clip super, clip mvmulti, int tr, float[] "sigma", int "thSAD", int "thSADw",
-               int "thSCD1", int "thSCD2", int "block_step", int "refine", int "plane")
+               int "thSCD1", int "thSCD2", int "block_step", int "refine", int "plane", clip "ref")
 ```
 
 | Parameter | Default | Meaning |
@@ -27,20 +29,21 @@ CudaMDegrain3D(clip, clip super, clip mvmulti, int tr, float[] "sigma", int "thS
 | super | | The `CudaMSuper` clip the vectors were made from (pel 1 or 2, no edgepad) |
 | mvmulti | | `CudaMAnalyse(super, multi=true, delta=tr, ...)` |
 | tr | | 1 to 12, the temporal radius of `mvmulti` |
-| sigma | 3 | The TRUE standard deviation of the noise, on the 8-bit scale, per plane: one value, or `[Y, U, V]`; missing values repeat the last one (so one value is used for all planes). The hard threshold is 2.7 * sigma. 0 for U or V: that plane is copied |
+| sigma | 3 | The TRUE standard deviation of the noise, on the 8-bit scale, per plane: one value, or `[Y, U, V]`; missing values repeat the last one (so one value is used for all planes). The hard threshold is 2.7 * sigma (final pass: Wiener gains with 0.5 * sigma, see "Two passes"). 0 for U or V: that plane is copied |
 | thSAD | 90 * luma sigma | A neighbour block joins the group only if its SAD to the reference block (8x8, 8-bit scale) is below thSAD. Two noisy copies of the same block have a SAD of about 72 * sigma |
 | thSADw | 2 * thSAD | Guard per vector: the weight of a neighbour's estimates is the MDegrainN weight of the vector's SAD with thSADw as thSAD (per 8x8 block at 8 bit, normalised to the block size as in MDegrainN) |
 | thSCD1, thSCD2 | max(400, 2 * thSAD), 130 | Scene change detection per vector frame, as in MDegrainN |
 | block_step | 4 | Step of the reference block grid, 1 to 8. Smaller: slower, slightly smoother |
 | refine | 0 | Search radius around each vector, in units of the super clip's pel (0 to 4). 0 takes the vector's position as it is |
 | plane | 4 | As in MDegrainN: 0 Y, 1 U, 2 V, 3 U and V, 4 all. Planes not selected are copied. The groups always come from luma |
+| ref | none | Turns on the final pass. A basic estimate of the source, normally the output of a first `CudaMDegrain3D` call with the same vectors and sigma; same format, size and at least the same length as the source. Normal or token frames. See "Two passes" |
 
 ### sigma is the true noise sigma
 
 `sigma` here is the real noise level: for Gaussian noise of standard deviation 5 (8-bit scale), use `sigma=5`. CudaBM3D
 uses another convention, with its threshold at 0.75 * 2.7 * its sigma. **A CudaBM3D sigma s corresponds to about
 0.75 * s here.** For the same noise, CudaBM3D's best sigma is about 1.33 times the true sigma, while CudaMDegrain3D
-takes the true sigma.
+takes the true sigma. In the final pass too, `sigma` stays the true noise sigma (see "Two passes").
 
 The thSCD1 default grows with sigma: at sigma 10 the noise alone gives block SADs above 400, and MDegrainN's fixed
 default 400 would mark every frame as a scene change.
@@ -54,7 +57,21 @@ The order, the group size and the vector guard weights are the same as for luma.
 own (2.7 * the plane's sigma). The super clip needs chroma (`CudaMSuper(chroma=true)`, the default) when chroma is
 filtered, and the block size must be divisible by the subsampling.
 
-## Example
+### Two passes (ref)
+
+With `ref`, CudaMDegrain3D runs the final pass of BM3D. The candidates, the SAD admission and the ranking of the group
+members are done on the `ref` samples (through the same vectors), so the groups are found on a cleaner picture. The
+3-D spectrum of each `ref` group gives per coefficient the gain r^2 / (r^2 + s^2), which is applied to the source group
+at the same positions. The guard weights, the aggregation and the chroma handling are those of the basic pass.
+
+`sigma` is the same true noise sigma as in the basic pass (and so are the thSAD / thSADw / thSCD1 defaults). The gain
+uses s = 0.5 * sigma internally: with the basic estimate as `ref`, 0.5 was the best factor on all test clips (Y, U, V,
+PSNR and SSIM; 0.35 to 0.6 within about 0.1 dB). The textbook value 1.0 is best only with a perfect reference; the
+hard-threshold estimate removes weak texture coefficients, so its r^2 is too low there, and a smaller s compensates.
+
+## Examples
+
+One pass:
 
 ```
 sup = CudaMSuper(c, pel=2)
@@ -63,7 +80,21 @@ CudaMDegrain3D(c, sup, vec, 6, sigma=5)
 CudaDownload()
 ```
 
-## Measurements (first version)
+Two passes (basic, then final with ref = basic; the same vectors and the same sigma):
+
+```
+sup = CudaMSuper(c, pel=2)
+vec = CudaMAnalyse(sup, multi=true, delta=6, blksize=16, overlap=8)
+basic = CudaMDegrain3D(c, sup, vec, 6, sigma=5)
+CudaMDegrain3D(c, sup, vec, 6, sigma=5, ref=basic)
+CudaDownload()
+```
+
+The basic clip stays on the GPU (token frames) between the two calls. New vectors searched on the basic estimate
+(`CudaMAnalyse(CudaMSuper(basic, pel=2), ...)` for the final pass) were not better in tests (luma within 0.1 dB, Dancers
+chroma 0.1 to 0.9 dB lower) and cost a second vector search, so use the same vectors.
+
+## Measurements
 
 Test: a clean 960x540 clip with added Gaussian noise. Luma PSNR and SSIM against the clean clip, mean over the frames
 whose window lies inside the clip. Vectors: pel 2, blksize 16, overlap 8, the same vectors for all filters.
@@ -71,17 +102,36 @@ CudaMDegrainN at its best thSAD of 1.25 / 2 / 3 * 72 * sigma (tr 12: the CPU MDe
 CudaBM3D with motion-compensated neighbours (`mc_interleaved=true`, ps_num 1, ps_range 1, block_step 2, bm_range 16,
 radius = tr, sigma = true sigma / 0.75).
 
-| sigma | tr | CudaMDegrain3D | MDegrainN (best) | CudaBM3D mc_interleaved |
-|---|---|---|---|---|
-| 5 | 2 | 41.59 / 0.9619 | 40.02 / 0.9451 | 41.39 / 0.9602 |
-| 5 | 6 | 42.38 / 0.9677 | 41.93 / 0.9648 | 42.22 / 0.9664 |
-| 5 | 12 | 42.81 / 0.9707 | 42.61 / 0.9704 | 42.28 / 0.9668 |
-| 10 | 2 | 38.35 / 0.9256 | 34.95 / 0.8447 | 37.66 / 0.9161 |
-| 10 | 6 | 39.69 / 0.9433 | 38.10 / 0.9201 | 38.70 / 0.9312 |
-| 10 | 12 | 40.73 / 0.9545 | 39.63 / 0.9450 | 39.00 / 0.9351 |
+| sigma | tr | CudaMDegrain3D | CudaMDegrain3D two passes | MDegrainN (best) | CudaBM3D mc_interleaved |
+|---|---|---|---|---|---|
+| 5 | 2 | 41.59 / 0.9619 | | 40.02 / 0.9451 | 41.39 / 0.9602 |
+| 5 | 6 | 42.38 / 0.9677 | 42.77 / 0.9709 | 41.93 / 0.9648 | 42.22 / 0.9664 |
+| 5 | 12 | 42.81 / 0.9707 | 42.93 / 0.9720 | 42.61 / 0.9704 | 42.28 / 0.9668 |
+| 10 | 2 | 38.35 / 0.9256 | | 34.95 / 0.8447 | 37.66 / 0.9161 |
+| 10 | 6 | 39.69 / 0.9433 | 40.61 / 0.9548 | 38.10 / 0.9201 | 38.70 / 0.9312 |
+| 10 | 12 | 40.73 / 0.9545 | 41.43 / 0.9619 | 39.63 / 0.9450 | 39.00 / 0.9351 |
 
-(PSNR dB / SSIM, measured with the earlier thSADw default 4 * thSAD; on this clip 2x to off are equal within
-0.003 dB.)
+(PSNR dB / SSIM. The one-pass column was measured with the earlier thSADw default 4 * thSAD; on this clip 2x to off
+are equal within 0.003 dB. Two passes: the current defaults, tr 2 not measured.)
+
+On Gaussian noise the final pass gives a clear gain: +0.4 / +0.9 dB at tr 6 (sigma 5 / 10), +0.1 / +0.7 dB at tr 12,
+SSIM up by 0.001 to 0.012. Against MDegrainN at its best thSAD that is +0.3 to +2.5 dB.
+
+### Two passes on fast motion (Dancers)
+
+Dancers (the 48 frames with the most motion, 960x540 4:2:0 16-bit, Gaussian noise on all planes, see below for the
+clip). PSNR Y / SSIM Y / PSNR U / PSNR V:
+
+| sigma | tr | one pass | two passes |
+|---|---|---|---|
+| 5 | 6 | 41.67 / 0.9729 / 46.00 / 49.11 | 42.56 / 0.9790 / 47.08 / 49.49 |
+| 5 | 12 | 42.88 / 0.9801 / 46.80 / 48.87 | 43.43 / 0.9835 / 47.75 / 48.50 |
+| 10 | 6 | 36.93 / 0.9202 / 43.22 / 45.64 | 37.85 / 0.9412 / 44.08 / 45.62 |
+| 10 | 12 | 38.03 / 0.9395 / 43.73 / 44.79 | 38.47 / 0.9524 / 44.13 / 43.53 |
+
+Luma and U gain everywhere (Y +0.4 to +0.9 dB, SSIM +0.003 to +0.021). V at tr 12 loses 0.4 dB (sigma 5) and 1.3 dB
+(sigma 10): the chroma members are admitted by the luma SAD only, and at tr 12 the final pass keeps more of the
+members whose chroma does not match. On content with fast motion and colour edges prefer tr 6 for two passes.
 
 ### thSADw on fast motion and occlusions
 
@@ -136,6 +186,29 @@ On this grain, sigma 2 to 2.5 is the point where the removed part stops being no
 head against an ornament and of a static cake, both remove the grain and look alike; no difference was visible at 2x
 zoom. On film grain CudaMDegrain3D has no clear advantage over MDegrainN.
 
+(The rows above were measured with the earlier thSADw default 4 * thSAD; with the current 2x, sigma 2 gives
+3827 kb/s at tr 6 and 3226 kb/s at tr 12, residual vs edges -0.07 / -0.01.)
+
+Two passes on the same clip (ref = the basic pass with sigma 2; current defaults; the final pass at the default and
+with a 1.5 times higher sigma for the gains, thSAD kept at the sigma 2 default):
+
+| filter | tr | kb/s | residual std (8-bit) | residual vs edges |
+|---|---|---|---|---|
+| CudaMDegrain3D sigma 2 | 6 | 3827 | 1.43 | -0.07 |
+| + final pass, sigma 2 | 6 | 3797 (-0.8 %) | 1.47 | 0.00 |
+| + final pass, sigma 3, thSAD 180 | 6 | 3708 (-3.1 %) | 1.49 | 0.01 |
+| CudaMDegrainN thSAD 200 | 6 | 3667 | 1.40 | -0.04 |
+| CudaMDegrain3D sigma 2 | 12 | 3226 | 1.49 | -0.01 |
+| + final pass, sigma 2 | 12 | 3095 (-4.1 %) | 1.56 | 0.11 |
+| + final pass, sigma 3, thSAD 180 | 12 | 3051 (-5.4 %) | 1.57 | 0.11 |
+| MDegrainN (CPU) thSAD 200 | 12 | 3011 | 1.47 | 0.02 |
+
+The final pass does not change this result: at tr 6 it costs little and removes no detail, but MDegrainN is still
+3.4 % smaller; at tr 12 it saves 4 % but the residual starts to follow the edges (0.11, some detail removed), while
+MDegrainN is 2.8 % smaller at 0.02. In 2x crops no difference between one pass, two passes and MDegrainN was visible.
+On real film grain, at equal detail, neither pass gains over MDegrainN; the gains are on noise that is close to
+Gaussian and independent from frame to frame.
+
 Speed on this clip (RTX 5090, 1080p 16-bit 4:2:0, 240 frames, end to end incl. decoding and the vector search; fps):
 
 | tr | vectors only | CudaMDegrain3D luma only | CudaMDegrain3D Y+U+V | CudaMDegrainN (tr 12: CPU MDegrainN) |
@@ -146,14 +219,37 @@ Speed on this clip (RTX 5090, 1080p 16-bit 4:2:0, 240 frames, end to end incl. d
 The vector search costs most of the time. At tr 6 CudaMDegrain3D adds about 8 ms per frame to it, chroma about 0.6 ms
 of that. The tr 12 runs varied by about 10 % from run to run (another program used the GPU at the same time).
 
+Two passes (same clip, Y+U+V, measured in a later session: one pass 10.4 / 5.8 fps at tr 6 / 12): 9.4 fps at tr 6,
+5.6 fps at tr 12. The final pass adds about 4 to 10 ms per frame; it uses the same vectors, so no second search.
+
 Speed (RTX 5090, the clip above, 480 frames, end to end with the vectors): CudaMDegrain3D adds about 2.5 to 4.5 ms per
 960x540 frame to the vector search, about the same as CudaMDegrainN and less than CudaBM3D mc_interleaved. The vector
 search costs most of the time.
 
+## Caveats
+
+- Chroma at tr 12 with the final pass: V lost 0.4 to 1.3 dB on fast motion with colour edges (Dancers, table above),
+  because chroma members are admitted by the luma SAD only. Luma and U still gained.
+- Ghosting of low-contrast fast objects: where the vectors are wrong but the block SADs stay inside the noise budget
+  (a dark cape whirling against dark foliage), the object turns partly transparent and shows the background of the
+  neighbour frames, at tr 6 and 12, with every thSADw. MDegrainN shows the same ghost, stronger. A lower thSAD does not
+  remove it and makes the area blocky.
+- Real film grain: no gain over MDegrainN at equal detail (see "Real film grain"); the gains are on Gaussian-like noise.
+- pel 4 is not supported (pel 1 or 2), nor vectors of an MSuper with edgepad.
+- Exact sigma matters more than for MDegrainN's thSAD: a sigma above the true noise level removes detail (on the film
+  grain clip sigma 2.5 instead of 2 already made the residual follow the edges).
+
 ## Notes
 
 - Device memory: (1 + 2 * tr) float copies of the luma plane, plus 3 padded sub-pel float planes per neighbour at pel 2;
-  the chroma planes reuse these buffers. With chroma, a group table of 260 bytes per reference block (about 33 MB at
+  the chroma planes reuse these buffers. With `ref` these buffers are needed twice
+  (the ref pictures and their sub-pel planes): at 1080p tr 12 pel 2 about 1.8 GB for the final pass, 0.9 GB for the
+  basic pass. With chroma, a group table of 260 bytes per reference block (about 33 MB at
   1080p, block_step 4).
 - `MVTOOLS_MD3D_DUMP=<folder>` writes the inputs of every frame (vectors, reference frames, block table) for test models.
-- The output does not change from run to run (checked on CUDA and Vulkan). CUDA and Vulkan outputs are not bit-identical.
+- The output does not change from run to run, one or two passes (checked on CUDA and Vulkan with fixed vectors).
+  CUDA and Vulkan outputs are not bit-identical, but equal in quality (Dancers sigma 10 tr 6, one and two passes:
+  PSNR Y / U / V and SSIM equal to 0.0001).
+- Vulkan speed (RTX 5090, the grain clip above, end to end, the Vulkan vector search included): 8.3 / 7.8 fps at tr 6,
+  4.4 / 4.3 fps at tr 12 (one / two passes), against CUDA 10.4 / 9.4 and 5.8 / 5.6; the difference is mostly the
+  vector search.
