@@ -136,6 +136,16 @@ On this grain, sigma 2 to 2.5 is the point where the removed part stops being no
 head against an ornament and of a static cake, both remove the grain and look alike; no difference was visible at 2x
 zoom. On film grain CudaMDegrain3D has no clear advantage over MDegrainN.
 
+Speed on this clip (RTX 5090, 1080p 16-bit 4:2:0, 240 frames, end to end incl. decoding and the vector search; fps):
+
+| tr | vectors only | CudaMDegrain3D luma only | CudaMDegrain3D Y+U+V | CudaMDegrainN (tr 12: CPU MDegrainN) |
+|---|---|---|---|---|
+| 6 | 12.9 | 11.7 | 11.7 | 11.4 |
+| 12 | 6.5 | 5.6 to 6.2 | 5.5 to 5.7 | 5.3 |
+
+The vector search costs most of the time. At tr 6 CudaMDegrain3D adds about 8 ms per frame to it, chroma about 0.6 ms
+of that. The tr 12 runs varied by about 10 % from run to run (another program used the GPU at the same time).
+
 Speed (RTX 5090, the clip above, 480 frames, end to end with the vectors): CudaMDegrain3D adds about 2.5 to 4.5 ms per
 960x540 frame to the vector search, about the same as CudaMDegrainN and less than CudaBM3D mc_interleaved. The vector
 search costs most of the time.
