@@ -84,8 +84,8 @@ public:
   // optional exports (CudaMDegrain3D, mvcuda_md3d_*); null when the library has none
   void *(*md3d_create)(const MvCudaMd3dParams *, const MvCudaFrameFormat *, unsigned long long *);
   void (*md3d_free)(void *);
-  int (*md3d_run)(void *, unsigned long long, const unsigned long long *, const int *, unsigned long long, int,
-    MvCudaTokenHeader *);
+  int (*md3d_run)(void *, unsigned long long, const unsigned long long *, const unsigned long long *, const int *,
+    unsigned long long, int, MvCudaTokenHeader *);
 
   // A picture that is a token frame (cudafilters output: a MvCudaTokenHeader in its first bytes instead of pixels).
   // p: first byte of the picture's luma plane, row_bytes: its row size.
@@ -131,10 +131,10 @@ public:
   template <class Op>
   int with_inputs(Input *in, int count, IScriptEnvironment *env, Op op)
   {
-    // up to 32 inputs: CudaMDegrain3D tr 12 = source + 24 references
-    unsigned long long tk[32];
-    bool pinned[32] = {};
-    if (count > 32)
+    // up to 64 inputs: CudaMDegrain3D tr 12 with ref = source + 24 references + their 25 basic estimates
+    unsigned long long tk[64];
+    bool pinned[64] = {};
+    if (count > 64)
       return -4;
     for (int i = 0; i < count; i++)
     {

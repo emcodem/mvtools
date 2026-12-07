@@ -101,4 +101,36 @@ namespace mvc_slang_bm3d
     return mvg::dispatch(MVG_KERNEL(k_md3d_chroma), dim3((nx + 7) / 8, (ny + 1) / 2), dim3(128), st, a) == cudaSuccess
       ? 0 : -2;
   }
+
+  int md3d_wiener(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub, const float *rpic,
+    const float *rsub, const int *tab, int *grp, const Md3dLaunch &l)
+  {
+    const int s = l.block_step;
+    const int nx = (l.width - 8 + 2 * s - 1) / s, ny = (l.height - 8 + 2 * s - 1) / s;
+    const Md3dArgs ma = { l.width, l.height, l.stride, l.thr, l.thsad, s, l.refine, l.pel, l.nslots, nx, ny, l.nbx,
+      l.nby, l.bsx, l.bsy, l.bw, l.bh, l.ew, l.eh, l.estride, l.hpad, l.vpad, l.pic_floats, l.sub_floats, l.mode, 0, 0,
+      0, 0, 0, 0 };
+    mvg::Args a;
+    a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("pic", pic).ro("sub", sub ? sub : pic).ro("rpic", rpic)
+      .ro("rsub", rsub ? rsub : rpic).ro("tab", tab).rw("grp", grp ? grp : reinterpret_cast<int *>(res_hi)).val("a", ma);
+    return mvg::dispatch(MVG_KERNEL(k_md3d_wiener), dim3((nx + 7) / 8, (ny + 1) / 2), dim3(128), st, a) == cudaSuccess
+      ? 0 : -2;
+  }
+
+  int md3d_wiener_chroma(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub,
+    const float *rpic, const float *rsub, const int *grp, const Md3dLaunch &l, int lwidth, int lheight, int xlog,
+    int ylog)
+  {
+    const int s = l.block_step;
+    const int nx = (l.width - 8 + 2 * s - 1) / s, ny = (l.height - 8 + 2 * s - 1) / s;
+    const int lnx = (lwidth - 8 + 2 * s - 1) / s, lny = (lheight - 8 + 2 * s - 1) / s;
+    const Md3dArgs ma = { l.width, l.height, l.stride, l.thr, l.thsad, s, l.refine, l.pel, l.nslots, nx, ny, l.nbx,
+      l.nby, l.bsx, l.bsy, l.bw, l.bh, l.ew, l.eh, l.estride, l.hpad, l.vpad, l.pic_floats, l.sub_floats, 0, lnx, lny,
+      lwidth, lheight, xlog, ylog };
+    mvg::Args a;
+    a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("pic", pic).ro("sub", sub ? sub : pic).ro("rpic", rpic)
+      .ro("rsub", rsub ? rsub : rpic).ro("grp", grp).val("a", ma);
+    return mvg::dispatch(MVG_KERNEL(k_md3d_wiener_chroma), dim3((nx + 7) / 8, (ny + 1) / 2), dim3(128), st, a)
+        == cudaSuccess ? 0 : -2;
+  }
 }

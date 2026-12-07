@@ -458,7 +458,8 @@ extern "C" int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsi
 // k_bm3d2_acc folds them into one accumulator, which becomes the luma plane of the output. Each filtered chroma plane
 // then goes through the same buffers (smaller or equal to luma's) with k_md3d_chroma; planes not filtered are copied
 // from the source frame. The context's buffers are used by one pipeline op after the other (stream order), so one set
-// serves every frame.
+// serves every frame. The final (Wiener) pass converts the basic estimate's frames the same way into rpic / rsub (laid
+// out as pic / sub) and runs k_md3d_wiener / k_md3d_wiener_chroma instead.
 namespace
 {
   class Md3dCtx
@@ -494,6 +495,7 @@ namespace
       sub_floats_ = p_.pel == 2 ? static_cast<size_t>(eh_) * estride_ : 0;
       const size_t pic = (1 + ns) * pic_floats_, sub = static_cast<size_t>(ns) * 3 * sub_floats_;
       const size_t res = 2 * pic_floats_;
+      const size_t wn = p_.wiener ? 2 : 1; // the final pass: pic and sub twice (rpic, rsub)
       if (pic_floats_ > (1u << 30) / 32 || sub_floats_ > (1u << 30) / 32)
         return false; // the kernel's int offsets
       chroma_ = filters(1) || filters(2);
@@ -502,7 +504,7 @@ namespace
       const int s = p_.block_step;
       const size_t nref = static_cast<size_t>((w - 8 + 2 * s - 1) / s) * ((h - 8 + 2 * s - 1) / s);
       const size_t grp = chroma_ ? nref * (16 * 4 + 1) : 0; // B2_KMAX members of 4 ints + the size, per reference
-      bytes_ = (pic + sub + 3 * res) * sizeof(float) + grp * sizeof(int);
+      bytes_ = (wn * (pic + sub) + 3 * res) * sizeof(float) + grp * sizeof(int);
       buf_ = mvc::dev_alloc(bytes_);
       if (!buf_)
         return false;
@@ -511,7 +513,9 @@ namespace
       hi_ = sub_ + sub;
       lo_ = hi_ + res;
       acc_ = lo_ + res;
-      grp_ = chroma_ ? reinterpret_cast<int *>(acc_ + res) : nullptr;
+      rpic_ = p_.wiener ? acc_ + res : nullptr;
+      rsub_ = p_.wiener ? rpic_ + pic : nullptr;
+      grp_ = chroma_ ? reinterpret_cast<int *>(acc_ + res + (wn - 1) * (pic + sub)) : nullptr;
       tab_bytes_ = static_cast<size_t>(p_.n_blk_x) * p_.n_blk_y * ns * 4 * sizeof(int);
       return true;
     }
@@ -522,9 +526,11 @@ namespace
     int ew() const { return ew_; }
     int eh() const { return eh_; }
 
-    // the work of one frame on the pipeline stream st; sp[k]: the sub-pel planes of slot k (pel 2)
+    // the work of one frame on the pipeline stream st; sp[k]: the sub-pel planes of slot k (pel 2); final pass: wr[0]
+    // the basic estimate's centre frame, wr[1 + k] / wsp[k] its frame / sub-pel planes of slot k
     void issue(cudaStream_t st, const mvc::DevFrame &src, const mvc::DevFrame *const *refs,
-      const mvc::DevSubpel *const *sp, const int *tab, const mvc::DevFrame &dst) const
+      const mvc::DevSubpel *const *sp, const mvc::DevFrame *const *wr, const mvc::DevSubpel *const *wsp, const int *tab,
+      const mvc::DevFrame &dst) const
     {
       const int ns = 2 * p_.tr, bps = f_.bytes_per_sample;
       const float scale = 255.0f * static_cast<float>(1 << (f_.bits_per_sample - 8));
@@ -561,6 +567,16 @@ namespace
               mvc_slang_bm3d::to_float(st, bps, sp[k]->sub[q][j], sp[k]->ew[q], sub_ + (static_cast<size_t>(k) * 3 + j) * subf,
                 estride, ew, eh, 0, 1.0f / scale, 0.0f);
         }
+        if (p_.wiener)
+          for (int k = 0; k <= ns; ++k)
+          {
+            mvc_slang_bm3d::to_float(st, bps, wr[k]->plane[q], static_cast<int>(wr[k]->pitch[q] / bps),
+              rpic_ + k * picf, stride, w, h, 0, 1.0f / scale, 0.0f);
+            if (p_.pel == 2 && k > 0)
+              for (int j = 0; j < 3; ++j)
+                mvc_slang_bm3d::to_float(st, bps, wsp[k - 1]->sub[q][j], wsp[k - 1]->ew[q],
+                  rsub_ + (static_cast<size_t>(k - 1) * 3 + j) * subf, estride, ew, eh, 0, 1.0f / scale, 0.0f);
+          }
         if (q == 0)
           cudaMemsetAsync(hi_, 0, 3 * 2 * pic_floats_ * sizeof(float), st); // hi, lo, acc
         else
@@ -570,7 +586,8 @@ namespace
         l.width = w;
         l.height = h;
         l.stride = stride;
-        l.thr = 2.7f * (q == 0 ? p_.sigma : p_.sigma_uv[q - 1]) / 255.0f;
+        // basic: the hard threshold; final: the sigma of the gains
+        l.thr = (p_.wiener ? 1.0f : 2.7f) * (q == 0 ? p_.sigma : p_.sigma_uv[q - 1]) / 255.0f;
         l.thsad = static_cast<float>(p_.thsad) / 255.0f;
         l.block_step = p_.block_step;
         l.refine = p_.refine;
@@ -592,7 +609,11 @@ namespace
         if (q == 0)
         {
           l.mode = chroma_ ? (luma ? 1 : 2) : 0;
-          mvc_slang_bm3d::md3d(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, tab, grp_, l);
+          if (p_.wiener)
+            mvc_slang_bm3d::md3d_wiener(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, rpic_,
+              p_.pel == 2 ? rsub_ : nullptr, tab, grp_, l);
+          else
+            mvc_slang_bm3d::md3d(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, tab, grp_, l);
           if (!luma)
           {
             cudaMemcpy2DAsync(dst.plane[0], dst.pitch[0], src.plane[0], src.pitch[0],
@@ -600,6 +621,9 @@ namespace
             continue;
           }
         }
+        else if (p_.wiener)
+          mvc_slang_bm3d::md3d_wiener_chroma(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, rpic_,
+            p_.pel == 2 ? rsub_ : nullptr, grp_, l, f_.width, f_.height, xl, yl);
         else
           mvc_slang_bm3d::md3d_chroma(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, grp_, l, f_.width, f_.height,
             xl, yl);
@@ -618,6 +642,7 @@ namespace
     void *buf_ = nullptr;
     size_t bytes_ = 0;
     float *pic_ = nullptr, *sub_ = nullptr, *hi_ = nullptr, *lo_ = nullptr, *acc_ = nullptr;
+    float *rpic_ = nullptr, *rsub_ = nullptr;
     int *grp_ = nullptr;
   };
 }
@@ -628,7 +653,7 @@ extern "C" void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrame
     || p->refine < 0 || p->refine > 4 || p->blk_x < 4 || p->blk_y < 4 || p->ov_x < 0 || p->ov_x >= p->blk_x
     || p->ov_y < 0 || p->ov_y >= p->blk_y || p->n_blk_x < 1 || p->n_blk_y < 1 || p->hpad < 0 || p->vpad < 0
     || !(p->sigma > 0.0f) || p->planes < 0 || p->planes > 7 || !(p->sigma_uv[0] >= 0.0f) || !(p->sigma_uv[1] >= 0.0f)
-    || (f->planes != 1 && f->planes != 3) || (f->bytes_per_sample != 1 && f->bytes_per_sample != 2)
+    || (p->wiener != 0 && p->wiener != 1) || (f->planes != 1 && f->planes != 3) || (f->bytes_per_sample != 1 && f->bytes_per_sample != 2)
     || f->bits_per_sample < 8 || f->bits_per_sample > 16 || f->width < 8 || f->height < 8)
     return nullptr;
   if (!mvc::use_device())
@@ -649,8 +674,8 @@ extern "C" void mvcuda_md3d_free(void *ctx)
   delete static_cast<Md3dCtx *>(ctx);
 }
 
-extern "C" int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned long long *refs, const int *table,
-  unsigned long long producer, int frame, MvCudaTokenHeader *out)
+extern "C" int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned long long *refs,
+  const unsigned long long *wref, const int *table, unsigned long long producer, int frame, MvCudaTokenHeader *out)
 {
   if (!ctx || !refs || !table || !out)
     return -4;
@@ -677,6 +702,25 @@ extern "C" int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned
     for (int k = 0; k < ns; ++k)
       if (!(sp[k] = mvc::frame_subpel(fr[k], p.hpad, p.vpad)) || sp[k]->ew[0] != c.ew() || sp[k]->eh[0] != c.eh())
         return -2;
+  std::shared_ptr<mvc::DevFrame> wf[2 * MVCUDA_MD3D_MAX_TR + 1];
+  std::shared_ptr<mvc::DevSubpel> wsp[2 * MVCUDA_MD3D_MAX_TR];
+  if ((wref != nullptr) != (p.wiener != 0))
+    return -4;
+  if (p.wiener)
+  {
+    for (int k = 0; k <= ns; ++k)
+    {
+      if (!(wf[k] = mvc::frame_get(wref[k])))
+        return MVCUDA_TOKEN_GONE;
+      if (!same_format(wf[k]->f, c.format()))
+        return -4;
+    }
+    if (p.pel == 2)
+      for (int k = 0; k < ns; ++k)
+        if (!(wsp[k] = mvc::frame_subpel(wf[1 + k], p.hpad, p.vpad)) || wsp[k]->ew[0] != c.ew()
+          || wsp[k]->eh[0] != c.eh())
+          return -2;
+  }
   int *d_tab = static_cast<int *>(mvc::pipe_upload(table, c.tab_bytes()));
   if (!d_tab)
     return -2;
@@ -688,8 +732,8 @@ extern "C" int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned
   }
   struct Hold
   {
-    std::shared_ptr<mvc::DevFrame> fs, dst, fr[2 * MVCUDA_MD3D_MAX_TR];
-    std::shared_ptr<mvc::DevSubpel> sp[2 * MVCUDA_MD3D_MAX_TR];
+    std::shared_ptr<mvc::DevFrame> fs, dst, fr[2 * MVCUDA_MD3D_MAX_TR], wf[2 * MVCUDA_MD3D_MAX_TR + 1];
+    std::shared_ptr<mvc::DevSubpel> sp[2 * MVCUDA_MD3D_MAX_TR], wsp[2 * MVCUDA_MD3D_MAX_TR];
   };
   auto hold = std::make_shared<Hold>();
   hold->fs = fs;
@@ -698,17 +742,24 @@ extern "C" int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned
   {
     hold->fr[k] = fr[k];
     hold->sp[k] = sp[k];
+    hold->wsp[k] = wsp[k];
   }
+  for (int k = 0; k <= ns; ++k)
+    hold->wf[k] = wf[k];
   const Md3dCtx *cp = &c;
   mvc::pipe_submit([cp, hold, d_tab, ns](cudaStream_t s) {
     const mvc::DevFrame *r[2 * MVCUDA_MD3D_MAX_TR] = {};
-    const mvc::DevSubpel *q[2 * MVCUDA_MD3D_MAX_TR] = {};
+    const mvc::DevSubpel *q[2 * MVCUDA_MD3D_MAX_TR] = {}, *wq[2 * MVCUDA_MD3D_MAX_TR] = {};
+    const mvc::DevFrame *wr[2 * MVCUDA_MD3D_MAX_TR + 1] = {};
     for (int k = 0; k < ns; ++k)
     {
       r[k] = hold->fr[k].get();
       q[k] = hold->sp[k].get();
+      wq[k] = hold->wsp[k].get();
     }
-    cp->issue(s, *hold->fs, r, q, d_tab, *hold->dst);
+    for (int k = 0; k <= ns; ++k)
+      wr[k] = hold->wf[k].get();
+    cp->issue(s, *hold->fs, r, q, wr, wq, d_tab, *hold->dst);
   });
   mvc::up_free(d_tab, c.tab_bytes()); // reused once the pipeline stream has passed this point
   mvc::frame_put(dst, producer, frame, *out);

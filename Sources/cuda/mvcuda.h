@@ -800,14 +800,18 @@ typedef struct
   int blk_x, blk_y, ov_x, ov_y, n_blk_x, n_blk_y; // the analysis block grid
   int planes;         // bit 0 Y, 1 U, 2 V: planes filtered (the others copied)
   float sigma_uv[2];  // noise sigma of U and V (8-bit scale; 0: copied)
+  int wiener;         // 1: final (Wiener) pass with a basic estimate (wref of mvcuda_md3d_run); sigma, sigma_uv are the
+                      // noise sigma of the gains r^2 / (r^2 + sigma^2)
 } MvCudaMd3dParams;
 MVCUDA_API void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);
 MVCUDA_API void mvcuda_md3d_free(void *ctx);
 // one output frame: src = the centre frame's token, refs[k] = the super frame tokens of vector slot k (any frame of
 // the format when the slot is unusable), table [n_blk_y * n_blk_x][2 tr][4] ints: vector x, y (pel units), guard
-// weight 0..256 (0: no candidate from this slot), unused
-MVCUDA_API int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned long long *refs, const int *table,
-  unsigned long long producer, int frame, MvCudaTokenHeader *out);
+// weight 0..256 (0: no candidate from this slot), unused; wref (wiener contexts only, else null): the basic estimate's
+// frame tokens, [0] = the centre frame, [1 + k] = the frame of vector slot k (any frame of the format when unusable);
+// the groups are found on them, the gains come from them
+MVCUDA_API int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned long long *refs,
+  const unsigned long long *wref, const int *table, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
 #ifdef __cplusplus
 }

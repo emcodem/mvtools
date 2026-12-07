@@ -50,6 +50,13 @@ namespace mvc_slang_bm3d
   // plane of lwidth x lheight; xlog / ylog: the chroma subsampling
   int md3d_chroma(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub, const int *grp,
     const Md3dLaunch &l, int lwidth, int lheight, int xlog, int ylog);
+  // the final (Wiener) pass: as md3d / md3d_chroma with the groups found on rpic / rsub (the basic estimate, laid out
+  // as pic / sub) and l.thr = the noise sigma (float sample units) of the gains
+  int md3d_wiener(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub, const float *rpic,
+    const float *rsub, const int *tab, int *grp, const Md3dLaunch &l);
+  int md3d_wiener_chroma(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub,
+    const float *rpic, const float *rsub, const int *grp, const Md3dLaunch &l, int lwidth, int lheight, int xlog,
+    int ylog);
 
   // plane of 8..16-bit samples (bytes 1 / 2, pitch in samples) -> float rows of `stride`
   int to_float(cudaStream_t st, int bytes, const void *src, int src_pitch, float *dst, int stride, int w, int h, int off_i,

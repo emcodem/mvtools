@@ -18,6 +18,10 @@
 //            itself (a refinement by smallest SSD follows the noise and lowered PSNR / SSIM in tests)
 //   plane    as MDegrainN: 0 Y, 1 U, 2 V, 3 U and V, 4 all (default); the groups are always found on luma, chroma uses
 //            them (the luma reference nearest to the chroma block, displacements converted to chroma as vectors)
+//   ref      a basic estimate of the source (normally CudaMDegrain3D's own output; same format): the final (Wiener)
+//            pass. The groups are found on ref (candidates, SAD admission and SSD ranking on its samples, through the
+//            same vectors), the 3-D spectrum of each ref group gives the gains r^2 / (r^2 + sigma^2) applied to the
+//            source group at the same positions; sigma is then the true noise sigma of the source
 // Optional environment variable MVTOOLS_MD3D_DUMP=<folder>: writes the inputs of every frame (vector slots, reference
 // frame numbers, the uploaded block table) to <folder>\md3d_<n>.bin for test models.
 
@@ -71,8 +75,9 @@ namespace
   {
   public:
     CudaMDegrain3D(PClip child, PClip super, PClip mvmulti, int tr, const float *sigma, int thsad, int thsadw,
-      int nscd1, int nscd2, int block_step, int refine, int planes, IScriptEnvironment *env)
-      : GenericVideoFilter(child), MVFilter(mvmulti, "CudaMDegrain3D", env, 1, 0, false), super_(super), tr_(tr)
+      int nscd1, int nscd2, int block_step, int refine, int planes, PClip ref, IScriptEnvironment *env)
+      : GenericVideoFilter(child), MVFilter(mvmulti, "CudaMDegrain3D", env, 1, 0, false), super_(super), ref_(ref),
+        tr_(tr)
     {
       has_v8_ = true;
       try { env->CheckVersion(8); }
@@ -94,6 +99,14 @@ namespace
       thsadw_ = (int)((uint64_t)thsadw * mv_thscd1 / std::min(nscd1, 8 * 8 * 255));
       thsadw_sq_ = double(thsadw_) * double(thsadw_);
 
+      if (ref_)
+      {
+        const VideoInfo &rvi = ref_->GetVideoInfo();
+        if (!vi.IsSameColorspace(rvi) || rvi.width != vi.width || rvi.height != vi.height)
+          env->ThrowError("CudaMDegrain3D: ref must have the format and size of the source.");
+        if (rvi.num_frames < vi.num_frames)
+          env->ThrowError("CudaMDegrain3D: ref is shorter than the source.");
+      }
       const VideoInfo &svi = super_->GetVideoInfo();
       if (!vi.IsSameColorspace(svi))
         env->ThrowError("CudaMDegrain3D: the source and the super clip have different formats.");
@@ -136,6 +149,7 @@ namespace
       p_.ov_y = nOverlapY;
       p_.n_blk_x = nBlkX;
       p_.n_blk_y = nBlkY;
+      p_.wiener = ref_ ? 1 : 0;
       GpuBackend &g = GpuBackend::instance();
       unsigned long long bytes = 0;
       ctx_ = g.md3d_create(&p_, &tf_, &bytes);
@@ -203,7 +217,7 @@ namespace
       PVideoFrame src = child->GetFrame(n, env);
       if (props_src)
         *props_src = src;
-      GpuBackend::Input in[2 * MVCUDA_MD3D_MAX_TR + 1];
+      GpuBackend::Input in[2 * (2 * MVCUDA_MD3D_MAX_TR + 1)];
       if (!GpuBackend::frame_input(src, vi, (const void *)child.operator->(), n, in[0]))
         return -4;
       const VideoInfo &svi = super_->GetVideoInfo();
@@ -224,6 +238,28 @@ namespace
             return -4;
         }
       }
+      // the final pass: the basic estimate's centre frame and the frame of every usable slot (unusable: the centre)
+      PVideoFrame wfr[2 * MVCUDA_MD3D_MAX_TR + 1];
+      int nin = 1 + ns;
+      if (ref_)
+      {
+        const VideoInfo &rvi = ref_->GetVideoInfo();
+        const void *rclip = (const void *)ref_.operator->();
+        wfr[0] = ref_->GetFrame(n, env);
+        if (!GpuBackend::frame_input(wfr[0], rvi, rclip, n, in[nin]))
+          return -4;
+        for (int k = 0; k < ns; ++k)
+        {
+          in[nin + 1 + k] = in[nin];
+          if (nref_arr[k] >= 0)
+          {
+            wfr[1 + k] = ref_->GetFrame(nref_arr[k], env);
+            if (!GpuBackend::frame_input(wfr[1 + k], rvi, rclip, nref_arr[k], in[nin + 1 + k]))
+              return -4;
+          }
+        }
+        nin += 1 + ns;
+      }
       // per analysis block and slot: vector, guard weight (0: no candidate), unused
       const int nb = nBlkX * nBlkY;
       table_.assign((size_t)nb * ns * 4, 0);
@@ -243,8 +279,9 @@ namespace
       if (!dump_.empty())
         write_dump(n, nref_arr);
       GpuBackend &g = GpuBackend::instance();
-      return g.with_inputs(in, 1 + ns, env, [&](const unsigned long long *tk) {
-        return g.md3d_run(ctx_, tk[0], tk + 1, table_.data(), producer_, n, &h);
+      const bool wiener = (bool)ref_;
+      return g.with_inputs(in, nin, env, [&](const unsigned long long *tk) {
+        return g.md3d_run(ctx_, tk[0], tk + 1, wiener ? tk + 1 + ns : nullptr, table_.data(), producer_, n, &h);
       });
     }
 
@@ -263,6 +300,7 @@ namespace
     }
 
     PClip super_;
+    PClip ref_;
     int tr_;
     std::vector<std::unique_ptr<MVClip>> clips_;
     int thsadw_ = 0;
@@ -322,5 +360,5 @@ AVSValue __cdecl Create_CudaMDegrain3D(AVSValue args, void *, IScriptEnvironment
   if (refine < 0 || refine > 4)
     env->ThrowError("CudaMDegrain3D: refine must be 0 to 4.");
   return new CudaMDegrain3D(args[0].AsClip(), args[1].AsClip(), args[2].AsClip(), tr, sigma, thsad, thsadw, nscd1,
-    nscd2, block_step, refine, plane_mask[plane], env);
+    nscd2, block_step, refine, plane_mask[plane], args[12].Defined() ? args[12].AsClip() : PClip(), env);
 }
