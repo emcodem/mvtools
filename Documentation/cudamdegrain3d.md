@@ -227,8 +227,8 @@ Speed on this clip (RTX 5090, 1080p 16-bit 4:2:0, 240 frames, end to end incl. d
 The vector search costs most of the time. At tr 6 CudaMDegrain3D adds about 8 ms per frame to it, chroma about 0.6 ms
 of that. The tr 12 runs varied by about 10 % from run to run (another program used the GPU at the same time).
 
-Two passes (same clip, Y+U+V, measured in a later session: one pass 10.4 / 5.8 fps at tr 6 / 12): 9.4 fps at tr 6,
-5.6 fps at tr 12. The final pass adds about 4 to 10 ms per frame; it uses the same vectors, so no second search.
+Two passes (same clip, Y+U+V, measured with the chroma check: one pass 11.5 / 6.2 fps at tr 6 / 12): 10.6 fps at tr 6,
+5.9 fps at tr 12. The final pass adds about 4 to 10 ms per frame; it uses the same vectors, so no second search.
 
 Speed (RTX 5090, the clip above, 480 frames, end to end with the vectors): CudaMDegrain3D adds about 2.5 to 4.5 ms per
 960x540 frame to the vector search, about the same as CudaMDegrainN and less than CudaBM3D mc_interleaved. The vector
@@ -260,6 +260,6 @@ search costs most of the time.
 - The output does not change from run to run, one or two passes (checked on CUDA and Vulkan with fixed vectors).
   CUDA and Vulkan outputs are not bit-identical, but equal in quality (Dancers sigma 10 tr 6, one and two passes:
   PSNR Y / U / V and SSIM equal to 0.0001).
-- Vulkan speed (RTX 5090, the grain clip above, end to end, the Vulkan vector search included): 8.3 / 7.8 fps at tr 6,
-  4.4 / 4.3 fps at tr 12 (one / two passes), against CUDA 10.4 / 9.4 and 5.8 / 5.6; the difference is mostly the
+- Vulkan speed (RTX 5090, the grain clip above, end to end, the Vulkan vector search included): 8.6 / 8.1 fps at tr 6,
+  4.6 / 4.6 fps at tr 12 (one / two passes), against CUDA 11.5 / 10.6 and 6.2 / 5.9; the difference is mostly the
   vector search.
