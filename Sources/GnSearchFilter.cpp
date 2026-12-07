@@ -289,11 +289,14 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   gp.scale_csad = scaleCSAD;
   gp.chroma_shift = chroma ? (2 - (vi.GetPlaneWidthSubsampling(PLANAR_U) + vi.GetPlaneHeightSubsampling(PLANAR_U)))
     - scaleCSAD : 0;
-  // dct as MAnalyse: 0 SAD, 5 SATD (sums of 4x4 transforms: block sides multiples of 4, as MAnalyse requires)
+  // dct as MAnalyse: 0 SAD, 5 SATD, 6 .. 10 SAD and SATD mixed (sums of 4x4 transforms: block sides multiples of 4, as
+  // MAnalyse requires). 1 .. 4 compare floating-point DCT coefficients: a GPU transform cannot round them the same way,
+  // so those stay errors.
   if (dct < 0 || dct > 10)
     env->ThrowError("%s: dct must be between 0 and 10", me);
-  if (dct != 0 && dct != 5)
-    env->ThrowError("%s: dct=%d is not supported yet (dct 0 SAD, 5 SATD)", me, dct);
+  if (dct >= 1 && dct <= 4)
+    env->ThrowError("%s: dct=%d is not supported (dct 1 .. 4 use a floating-point DCT whose rounding a GPU transform "
+      "cannot match; use dct 0, 5 .. 10, or MAnalyse)", me, dct);
   if (dct >= 5 && (blksize % 4 != 0 || blksizeV % 4 != 0))
     env->ThrowError("%s: dct=%d (SATD) needs a block size divisible by 4, not %d x %d", me, dct, blksize, blksizeV);
   gp.dct = dct;
@@ -824,7 +827,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   // geometries: see mvcuda_gn_geometry_ok)
   // and chroma=false; truemotion=false changes the defaults of lambda, lsad, pnew (and so pzero), plevel and global as
   // MAnalyse
-  // dct: 0 and 5 (the other values are errors, see the constructor); trymany as MAnalyse with trymanyall=false
+  // dct: 0 and 5 .. 10 (1 .. 4 are errors, see the constructor); trymany as MAnalyse with trymanyall=false
   const int blksize = args[3].AsInt(16);
   const int blksizeV = args[30].AsInt(blksize);
   const bool tm = args[24].AsBool(true);
@@ -858,7 +861,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     blksizeV,
     args[31].AsInt(args[4].AsInt(8)),            // overlapV (as MAnalyse: overlap)
     args[28].AsBool(false),                      // temporal (see MVAnalyseP::GetFrame)
-    args[27].AsInt(0),                           // dct (0 SAD, 5 SATD)
+    args[27].AsInt(0),                           // dct (0 SAD, 5 SATD, 6 .. 10 mixed)
     args[29].AsBool(false),                      // trymany
     env);
 }

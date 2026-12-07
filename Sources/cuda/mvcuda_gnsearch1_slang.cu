@@ -96,8 +96,9 @@ namespace
     int bszV, ovV, stpV;
     int fsh, o_tp;
     int o_ppay, fopt;
+    int dmode, o_dl, dln, dw;
   };
-  static_assert(sizeof(G1Args) == 64 * sizeof(int), "G1Args layout");
+  static_assert(sizeof(G1Args) == 68 * sizeof(int), "G1Args layout");
 
   // the Slang struct G1ClrArgs
   struct G1ClrArgs
@@ -491,10 +492,11 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     // field shift: +-pel / 2 at pel 2 / 4; the temporal candidate: single searches only
     || gp->field_shift < -2 || gp->field_shift > 2 || (gp->field_shift != 0 && sp->pel == 1)
     || ((gp->temporal & 1) != 0 && pair) || (gp->temporal & ~3) != 0
-    // dct: 0 SAD, 5 SATD (4x4 transforms: block sides multiples of 4)
-    || (gp->dct != 0 && gp->dct != 5) || (gp->dct != 0 && (gp->blk_x % 4 != 0 || gp->blk_y % 4 != 0)))
+    // dct: 0 SAD, 5 SATD, 6 .. 10 SAD and SATD mixed (4x4 transforms: block sides multiples of 4)
+    || (gp->dct != 0 && (gp->dct < 5 || gp->dct > 10)) || (gp->dct != 0 && (gp->blk_x % 4 != 0 || gp->blk_y % 4 != 0)))
     return -4;
-  // SATD: the _d kernels (one wave per block on every level; a pair runs as two single searches)
+  // SATD: the _d kernels (one wave per block on every level; a pair runs as two single searches); dct 6 .. 10 run in
+  // them too (G1Args dmode)
   const bool dct = gp->dct != 0;
   const bool px16 = sp->bits_per_pixel > 8;
   const int esize = px16 ? 2 : 1;
@@ -540,7 +542,12 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   }
   // payload buffer: the payload, then the histograms (NBINS per level) and the global keys (one per level)
   // and the rescue list (count, block indices of level 0)
-  const int o_bins = (words + 63) & ~63, o_gk = o_bins + nl * NBINS, o_list = o_gk + nl;
+  // dct 6 / 9 with more than one level: the coarsest level's luma change sums (3 words, see k_g1_lchg) after the global
+  // keys (cleared with them); the finer levels weight SAD and SATD by its mean
+  const bool lchg = (gp->dct == 6 || gp->dct == 9) && nl > 1;
+  if (lchg && nbx[nl - 1] * nby[nl - 1] >= (1 << 21))
+    return -4;
+  const int o_bins = (words + 63) & ~63, o_gk = o_bins + nl * NBINS, o_dl = o_gk + nl, o_list = o_dl + (lchg ? 3 : 0);
   // development (MVG_GNS_PH, kernels built with G1_PH): 32 words of phase sums after the rescue list (non-CUDA targets)
   static const bool ph_on = std::getenv("MVG_GNS_PH") != nullptr;
   // temporal: the previous frame's payload (words, copied in from the caller's payload) after the rescue list
@@ -689,6 +696,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     // temporal: the level's size word in the previous frame's payload
     a.o_tp = tp ? o_tp + pay_off[l] : -1;
     a.fopt = many && l > 0 ? 2 : 0;
+    // the luma cost mode (DCT 1 kernels); dct 6 / 9: the finer levels' SATD weight from the coarsest level's sums
+    a.dmode = gp->dct;
+    a.o_dl = lchg && !top ? o_dl : -1;
+    a.dln = nbx[nl - 1] * nby[nl - 1];
     return a;
   };
   // step s of one search (sa against sb into p1), or with x2 of both (the pair kernels, grid z 2: sa against sb into
@@ -991,7 +1002,21 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     if (pel == 2)
       return mvg::dispatch(G1KX(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     if (top)
+    {
+      if (lchg)
+      {
+        // dct 6 / 9: the coarsest level's luma change sums (read by the finer levels' kernels)
+        G1Args al = a;
+        al.o_dl = o_dl;
+        mvg::Args kl;
+        kl.val("a", al).ro("s1", (const uint32_t *)ps.sub[0]).ro("r1", (const uint32_t *)pr.sub[0]).rw("pay", p1);
+        const cudaError_t e = mvg::dispatch(px16 ? MVG_KERNEL(k_g1_lchg_16) : MVG_KERNEL(k_g1_lchg),
+                                            dim3((nblk + 7) / 8, 1, 1), dim3(256), st, kl);
+        if (e != cudaSuccess)
+          return e;
+      }
       return mvg::dispatch(G1KX(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
+    }
     const bool many_l = (a.fopt & 2) != 0;
     if (l > 0 && !many_l && nblk <= pgrp_max() && nblk > pgrp4_min())
       return mvg::dispatch(G1KX(k_g1_pgrp4), dim3(nblk, 1, gz), dim3(128), st, k);

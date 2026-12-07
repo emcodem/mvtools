@@ -142,6 +142,10 @@ struct G1Args
     // refinement passes of a finer level (k_g1_fnbr): payload buffer word of the previous pass's size word (the same
     // block grid as this level), options (bit 0: the block's own vector of the previous pass is a candidate)
     int o_ppay, fopt;
+    // luma cost mode of the DCT 1 kernels (dct 5: SATD; 6 .. 10: SAD and SATD mixed, see mix_fin); the mean luma change
+    // of the coarsest level (dct 6 / 9): payload buffer word of its three partial sums (< 0: none, weight 0), the
+    // coarsest level's block count; dw: the level's SATD weight (0 .. 16, set in the kernel from the sums)
+    int dmode, o_dl, dln, dw;
 };
 
 // the reference plane's four sub-sample planes (pel 2: full, horizontal half, vertical half, both; pel 1: the plane four
@@ -591,6 +595,183 @@ uint luma_fin<let DCT : int>(uint v)
     return v >> 1;
 }
 
+// ---- dct 6 .. 10: SAD and SATD mixed per position (runtime mode a.dmode of the DCT 1 kernels) ----
+// A position's parts: x the doubled SATD, y the SAD, z the source block's luma sum, w the reference block's luma sum
+// (lane parts first, block totals after the sums). The cost from the totals is integer: SAD, SATD and the sums are
+// exact, the mix truncates as the formulas in mix_fin.
+
+// whether the DCT 1 kernels mix SAD and SATD (dct 6 .. 10; dct 5: SATD only, the other paths)
+bool mix_on(G1Args a) { return a.dmode > 5; }
+
+// the luma sum of a lane's 8 samples (two 16-bit samples per word)
+uint lsum8(uint4 v)
+{
+    const uint4 t = (v & 0xFFFFu) + (v >> 16);
+    return t.x + t.y + t.z + t.w;
+}
+
+// a lane's mix parts of a position (the doubled SATD with rows at lane distance D, see satd_lane; wave operations)
+uint4 mix_lane<let D : int>(uint4 s, uint4 r) { return uint4(satd_lane<D>(s, r), sad4(s, r), lsum8(s), lsum8(r)); }
+
+// the parts masked (m: all ones or 0)
+uint4 mix_mask(uint4 v, uint m) { return uint4(v.x & m, v.y & m, v.z & m, v.w & m); }
+
+// the block totals of the lane parts (wave sums; dct 6 / 9 need no luma sums, and no SATD while the weight is 0)
+uint4 mix_sum(G1Args a, uint4 v)
+{
+    const bool gw = a.dmode == 6 || a.dmode == 9;
+    uint4 t = uint4(0, 0, 0, 0);
+    t.y = uint(wave_sum(int(v.y)));
+    if (!gw || a.dw > 1 || (a.dmode == 6 && a.dw > 0))
+        t.x = uint(wave_sum(int(v.x)));
+    if (!gw)
+    {
+        t.z = uint(wave_sum(int(v.z)));
+        t.w = uint(wave_sum(int(v.w)));
+    }
+    return t;
+}
+
+// the parts summed over lane groups of 2^K lanes (xor shuffles; every lane of a group gets its group's totals)
+uint4 mix_xsum<let K : int>(uint4 v)
+{
+    [ForceUnroll] for (int d = 1; d < (1 << K); d <<= 1)
+        v += uint4(wave_xor(v.x, d), wave_xor(v.y, d), wave_xor(v.z, d), wave_xor(v.w, d));
+    return v;
+}
+
+// the luma cost of a position from its totals t:
+//  6: SAD and SATD weighted by w = a.dw (0 .. 16, from the coarsest level's mean luma change): (SAD (16 - w) + SATD w) / 16
+//  9: as 6 with half the weight (w / 2, from w 2 on)
+//  7 / 8 / 10: SAD, or where the luma sums differ by more than (source + reference) / 32 (10: / 16) a mix:
+//  7: SAD / 2 + SATD / 2; 8: SAD / 4 + SATD / 2 + SATD / 4; 10: SAD / 2 + SATD / 4 + SAD / 4
+uint mix_fin(G1Args a, uint4 t)
+{
+    const uint satd = t.x >> 1, sad = t.y;
+    const int m = a.dmode;
+    if (m == 6 || m == 9)
+    {
+        const int w = m == 6 ? a.dw : (a.dw > 1 ? a.dw / 2 : 0);
+        if (w <= 0)
+            return sad;
+        // (sad (16 - w) + satd w) / 16 without a 32-bit overflow (all terms non-negative)
+        const uint wa = uint(16 - w), wb = uint(w);
+        return (sad >> 4) * wa + (satd >> 4) * wb + (((sad & 15u) * wa + (satd & 15u) * wb) >> 4);
+    }
+    const int sl = int(t.z), rl = int(t.w);
+    if (abs(sl - rl) <= ((sl + rl) >> (m == 10 ? 4 : 5)))
+        return sad;
+    if (m == 7)
+        return sad / 2 + satd / 2;
+    if (m == 8)
+        return sad / 4 + satd / 2 + satd / 4;
+    return sad / 2 + satd / 4 + sad / 4;
+}
+
+// the luma cost of a position of a lane layout with rows at lane distance D over the whole wave (m: the lane's mask)
+uint luma_wave<let DCT : int, let D : int>(G1Args a, uint4 s, uint4 r, uint m)
+{
+    if (DCT != 0 && mix_on(a))
+        return mix_fin(a, mix_sum(a, mix_mask(mix_lane<D>(s, r), m)));
+    return luma_fin<DCT>(uint(wave_sum(int(luma_lane<DCT, D>(s, r) & m))));
+}
+
+// the SATD weight of a finer level (dct 6 / 9): min(16, (|mean luma change| >> (bits - 8)) / block area), the mean
+// over the coarsest level's blocks of (reference luma sum at vector 0 - source luma sum), truncated towards 0. The
+// coarsest level's kernel k_g1_lchg adds each block's difference d into three words: d >> 20, (d >> 10) & 1023,
+// d & 1023 (exact int32 sums for up to 2^21 blocks); the division runs in 10-bit steps (no 64-bit arithmetic).
+int luma_weight(G1Args a, RWStructuredBuffer<int> pay)
+{
+    int h = pay[a.o_dl], m = pay[a.o_dl + 1], l = pay[a.o_dl + 2];
+    m += l >> 10;
+    l &= 1023;
+    h += m >> 10;
+    m &= 1023;
+    int r = (m << 10) | l; // total = h 2^20 + r, 0 <= r < 2^20
+    if (h < 0)
+    {
+        // |total| = h' 2^20 + r'
+        if (r != 0)
+        {
+            h = -h - 1;
+            r = (1 << 20) - r;
+        }
+        else
+            h = -h;
+    }
+    const int n = a.dln;
+    const int qh = h / n;
+    int rem = h - qh * n;
+    int x = (rem << 10) | (r >> 10);
+    const int qm = x / n;
+    rem = x - qm * n;
+    x = (rem << 10) | (r & 1023);
+    const int ql = x / n;
+    const int mean = (qh << 20) + (qm << 10) + ql; // trunc(|total| / n)
+    // bits - 8 = 8 - mdsh (mdsh: 8 for 8-bit samples, else 16 - bits)
+    return min(16, (mean >> (8 - a.mdsh)) / (a.bsz * a.bszV));
+}
+
+// the arguments with the level's SATD weight (DCT 1 kernels with a.o_dl >= 0; else unchanged)
+G1Args dw_of<let DCT : int>(G1Args a, RWStructuredBuffer<int> pay)
+{
+    G1Args b = a;
+    if (DCT != 0 && a.o_dl >= 0)
+        b.dw = luma_weight(a, pay);
+    return b;
+}
+
+// one sample of a plane held as 4-byte words (8-bit: 4 samples per word, 16-bit: 2; the first in the low bits)
+uint sample1<let W16 : bool>(StructuredBuffer<uint> b1, int i)
+{
+    if (W16)
+        return (b1[i >> 1] >> (uint(i & 1) * 16u)) & 0xFFFFu;
+    return (b1[i >> 2] >> (uint(i & 3) * 8u)) & 0xFFu;
+}
+
+// dct 6 / 9, coarsest level: each block's (reference luma sum at vector 0 - source luma sum) into the three words at
+// a.o_dl (see luma_weight); one wave per block
+void lchg_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint> s1, StructuredBuffer<uint> r1,
+    RWStructuredBuffer<int> pay)
+{
+    const int tid = int(gtid.x), lane = tid & 31;
+    const int b = int(gid.x) * 8 + (tid >> 5);
+    if (b >= a.nbx * a.nby) // the same in every lane of a wave
+        return;
+    const int bx = b % a.nbx, by = b / a.nbx;
+    const int p0 = a.org + by * a.stpV * a.pitch + bx * a.stp;
+    int d = 0;
+    for (int i = lane; i < a.bsz * a.bszV; i += 32)
+    {
+        const int y = i / a.bsz, x = i - y * a.bsz;
+        const int p = p0 + y * a.pitch + x;
+        d += int(sample1<W16>(r1, p)) - int(sample1<W16>(s1, p));
+    }
+    d = wave_sum(d);
+    if (lane == 0)
+    {
+        InterlockedAdd(pay[a.o_dl], d >> 20);
+        InterlockedAdd(pay[a.o_dl + 1], (d >> 10) & 1023);
+        InterlockedAdd(pay[a.o_dl + 2], d & 1023);
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_lchg(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay)
+{
+    lchg_body<false>(gid, gtid, a, s1, r1, pay);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_g1_lchg_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
+    uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint> r1, uniform RWStructuredBuffer<int> pay)
+{
+    lchg_body<true>(gid, gtid, a, s1, r1, pay);
+}
+
 // two bytes (bits 0..15 of v) as two 16-bit lanes
 uint wid(uint v) { return (v & 0xFFu) | ((v & 0xFF00u) << 8); }
 
@@ -864,6 +1045,37 @@ uint lsad_w<let W16 : bool, let PEL : int, let DCT : int>(REF_PARAMS, Structured
     return acc;
 }
 
+// dct 6 .. 10: the mix parts (see mix_lane) of the units first, first + stride, ... of the block at (vx, vy), units of
+// 4 rows (the height is a multiple of 4); a unit 4 wide takes its first 4 columns only (the others 0 in both)
+uint4 lsad_w_mix<let W16 : bool, let PEL : int>(REF_PARAMS, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
+    G1Args a, int rb, int first, int stride, int vx, int vy)
+{
+    const int ntx = (a.bsz + 7) >> 3, nt = ntx * (a.bszV / 4);
+    uint4 acc = uint4(0, 0, 0, 0);
+    for (int t = first; t < nt; t += stride)
+    {
+        const int ty = t / ntx, tx = t - ty * ntx;
+        const int b = rb + ty * 4 * a.pitch + 8 * tx;
+        const bool w4 = a.bsz - 8 * tx < 8;
+        uint4 s[4], r[4];
+        [ForceUnroll] for (int i = 0; i < 4; i++)
+        {
+            s[i] = load8<W16>(s4, s1, b + i * a.pitch, a.ns);
+            r[i] = load_ref<W16, PEL>(REF_ARGS, a, b + i * a.pitch, vx, vy);
+            if (w4)
+            {
+                s[i] = uint4(s[i].x, s[i].y, 0, 0);
+                r[i] = uint4(r[i].x, r[i].y, 0, 0);
+            }
+            acc.y += sad4(s[i], r[i]);
+            acc.z += lsum8(s[i]);
+            acc.w += lsum8(r[i]);
+        }
+        acc.x += satd_rows4(s[0], s[1], s[2], s[3], r[0], r[1], r[2], r[3]);
+    }
+    return acc;
+}
+
 // the chroma SAD (U + V, not scaled) of the parts first, first + stride, ... of the chroma block of the luma block at
 // (x0, y0) at vector (vx, vy)
 uint csad_w<let W16 : bool, let PEL : int>(StructuredBuffer<uint> cs, StructuredBuffer<uint> cr, G1Args a, int x0, int y0,
@@ -1104,6 +1316,16 @@ uint lsad_b32<let W16 : bool, let PEL : int, let DCT : int>(REF_PARAMS, G1Args a
     return acc;
 }
 
+// dct 6 .. 10: the lane's mix parts of the four quadrants at (vx, vy) (wave operations: every quadrant, masked)
+uint4 lsad_b32_mix<let W16 : bool, let PEL : int>(REF_PARAMS, G1Args a, int rb, uint4 s, Q3 q, int vx, int vy)
+{
+    const int d = 16 * a.pitch;
+    return mix_mask(mix_lane<2>(s, load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy)), q.m0)
+        + mix_mask(mix_lane<2>(q.s1, load_ref<W16, PEL>(REF_ARGS, a, rb + 16, vx, vy)), q.m1)
+        + mix_mask(mix_lane<2>(q.s2, load_ref<W16, PEL>(REF_ARGS, a, rb + d, vx, vy)), q.m2)
+        + mix_mask(mix_lane<2>(q.s3, load_ref<W16, PEL>(REF_ARGS, a, rb + d + 16, vx, vy)), q.m3);
+}
+
 // the lane's chroma SAD (U + V, not scaled) of the four chroma quadrants at (vx, vy)
 uint lcsad_b32<let W16 : bool, let PEL : int, let C4 : bool>(StructuredBuffer<uint> cr, G1Args a, CLane cl, Q3 q, int vx, int vy)
 {
@@ -1126,6 +1348,24 @@ uint lcsad_b32<let W16 : bool, let PEL : int, let C4 : bool>(StructuredBuffer<ui
 void eval_b32<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT : int, let C4 : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb,
     uint4 s, int qx[N], int qy[N], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
 {
+    if (DCT != 0 && mix_on(a))
+    {
+        // dct 6 .. 10: one position at a time (four sums each)
+        [ForceUnroll] for (int j = 0; j < N; j++)
+            if (((m >> j) & 1u) != 0)
+            {
+                uint sad = mix_fin(a, mix_sum(a, lsad_b32_mix<W16, PEL>(REF_ARGS, a, rb, s, qq, qx[j], qy[j])));
+                if (CH)
+                    sad += cscale(a, uint(wave_sum(int(lcsad_b32<W16, PEL, C4>(cr, a, cl, qq, qx[j], qy[j])))));
+                const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
+                if (k < best)
+                {
+                    best = k;
+                    bsad = sad;
+                }
+            }
+        return;
+    }
     uint ls[N], lc[N];
     [ForceUnroll] for (int j = 0; j < N; j++)
     {
@@ -1195,7 +1435,11 @@ void eval_b8<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
             }
         }
         // SATD outside the branch (wave operations in every lane; rows at lane distance 1 inside a lane group)
-        if (DCT != 0)
+        // (dct 6 .. 10: the mix parts, summed over the lane group here)
+        uint4 lm = uint4(0, 0, 0, 0);
+        if (DCT != 0 && mix_on(a))
+            lm = mix_xsum<3>(mix_mask(mix_lane<1>(s, rs), qq.m0));
+        else if (DCT != 0)
             ls = satd_lane<1>(s, rs) & qq.m0;
         [ForceUnroll] for (int d = 1; d < 8; d <<= 1)
         {
@@ -1209,6 +1453,9 @@ void eval_b8<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
             if (j < N && ((m >> j) & 1u) != 0)
             {
                 uint sad = luma_fin<DCT>(wave_read(ls, jj * 8));
+                if (DCT != 0 && mix_on(a))
+                    sad = mix_fin(a, uint4(wave_read(lm.x, jj * 8), wave_read(lm.y, jj * 8), wave_read(lm.z, jj * 8),
+                        wave_read(lm.w, jj * 8)));
                 if (CH)
                     sad += cscale(a, wave_read(lc, jj * 8));
                 const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
@@ -1260,7 +1507,14 @@ void eval_d2<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
     [ForceUnroll] for (int rr = 0; rr < (N + 1) / 2; rr++)
     {
         // SATD outside the branch (wave operations in every lane; rows at lane distance 2 inside a half)
-        uint ls = luma_lane<DCT, 2>(s, r[rr]) & qq.m0, lc = 0;
+        // (dct 6 .. 10: the mix parts, summed over the half here)
+        const bool mx = DCT != 0 && mix_on(a);
+        uint4 lm = uint4(0, 0, 0, 0);
+        if (mx)
+            lm = mix_xsum<4>(mix_mask(mix_lane<2>(s, r[rr]), qq.m0));
+        uint ls = 0, lc = 0;
+        if (!mx)
+            ls = luma_lane<DCT, 2>(s, r[rr]) & qq.m0;
         if (!on[rr])
             ls = 0;
         if (CH && on[rr])
@@ -1277,6 +1531,9 @@ void eval_d2<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
             if (j < N && ((m >> j) & 1u) != 0)
             {
                 uint sad = luma_fin<DCT>(wave_read(ls, h * 16));
+                if (mx)
+                    sad = mix_fin(a, uint4(wave_read(lm.x, h * 16), wave_read(lm.y, h * 16), wave_read(lm.z, h * 16),
+                        wave_read(lm.w, h * 16)));
                 if (CH)
                     sad += cscale(a, wave_read(lc, h * 16));
                 const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
@@ -1298,6 +1555,24 @@ void eval_w<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT :
     int qx[N], int qy[N], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
 {
     const int lane = wave_lane();
+    if (DCT != 0 && mix_on(a))
+    {
+        // dct 6 .. 10: one position at a time (four sums each)
+        [ForceUnroll] for (int j = 0; j < N; j++)
+            if (((m >> j) & 1u) != 0)
+            {
+                uint sad = mix_fin(a, mix_sum(a, lsad_w_mix<W16, PEL>(REF_ARGS, s4, s1, a, rb, lane, 32, qx[j], qy[j])));
+                if (CH)
+                    sad += cscale(a, uint(wave_sum(int(csad_w<W16, PEL>(cs, cr, a, qq.x0, qq.y0, lane, 32, qx[j], qy[j])))));
+                const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
+                if (k < best)
+                {
+                    best = k;
+                    bsad = sad;
+                }
+            }
+        return;
+    }
     uint ls[N], lc[N];
     [ForceUnroll] for (int j = 0; j < N; j++)
     {
@@ -1367,7 +1642,7 @@ void eval_group8<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
     [ForceUnroll] for (int j = 0; j < GB; j++)
         if (((m >> j) & 1u) != 0)
         {
-            uint sad = luma_fin<DCT>(uint(wave_sum(int(luma_lane<DCT, 2>(s, r[j]) & qq.m0))));
+            uint sad = luma_wave<DCT, 2>(a, s, r[j], qq.m0);
             if (CH)
                 sad += cscale(a, uint(wave_sum(int(csad_lane<C4>(cl, rc[j], rt[j])))));
             const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
@@ -1422,7 +1697,7 @@ void eval_group<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let 
     [ForceUnroll] for (int j = 0; j < GS; j++)
         if (((m >> j) & 1u) != 0)
         {
-            uint sad = luma_fin<DCT>(uint(wave_sum(int(luma_lane<DCT, 2>(s, r[j]) & qq.m0))));
+            uint sad = luma_wave<DCT, 2>(a, s, r[j], qq.m0);
             if (CH)
                 sad += cscale(a, uint(wave_sum(int(csad_lane<C4>(cl, rc[j], rt[j])))));
             const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
@@ -1980,7 +2255,7 @@ void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, le
     StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1, REF_PARAMS, StructuredBuffer<uint> cs, StructuredBuffer<uint> cr,
     RWStructuredBuffer<int> pay)
 {
-    const G1Args a = fsh_z(a_in, gid);
+    const G1Args a = dw_of<DCT>(fsh_z(a_in, gid), pay);
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31;
     const int b = int(gid.x) * 8 + warp, nblk = a.nbx * a.nby;
     int code = -1;
@@ -2106,7 +2381,7 @@ void eval1<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let C4 : 
         rc = cref_lane<W16, 1>(cr, a, cl, qx, qy);
     if (CH && C4)
         rt = cref_lane_t<W16, 1>(cr, a, cl, qx, qy);
-    uint sad = luma_fin<DCT>(uint(wave_sum(int(luma_lane<DCT, 2>(s, r) & qq.m0))));
+    uint sad = luma_wave<DCT, 2>(a, s, r, qq.m0);
     if (CH)
         sad += cscale(a, uint(wave_sum(int(csad_lane<C4>(cl, rc, rt)))));
     const uint64_t k = cost_key(a, bc, sad, qx, qy);
@@ -2146,10 +2421,11 @@ void pgrp_body<let W16 : bool, let NW : int>(uint3 gid, uint3 gtid, G1Args a, St
 
 // CH: with chroma (cs / cr: the source / reference super frame's buffer)
 [ForceInline]
-void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid, uint3 gtid, G1Args a, StructuredBuffer<uint4> s4,
+void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid, uint3 gtid, G1Args a_in, StructuredBuffer<uint4> s4,
     StructuredBuffer<uint> s1, StructuredBuffer<uint4> r4, StructuredBuffer<uint> r1, StructuredBuffer<uint> cs,
     StructuredBuffer<uint> cr, RWStructuredBuffer<int> pay)
 {
+    const G1Args a = dw_of<DCT>(a_in, pay);
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31, b = int(gid.x), nblk = a.nbx * a.nby;
     const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stpV;
     const Lim L = lim_of(a, x0, y0);
@@ -3594,9 +3870,57 @@ uint bres_satd4<let W16 : bool, let PEL : int>(REF_PARAMS, G1Args a, int o, int 
     return satd_rows4(s[0], s[1], s[2], s[3], r[0], r[1], r[2], r[3]);
 }
 
+// dct 6 .. 10: the mix parts (see mix_lane) of 4 rows of 8 samples of the listed block (one thread; as bres_satd4)
+uint4 bres_mix4<let W16 : bool, let PEL : int>(REF_PARAMS, G1Args a, int o, int rb, int vx, int vy)
+{
+    uint4 s[4], r[4];
+    uint4 acc = uint4(0, 0, 0, 0);
+    [ForceUnroll] for (int i = 0; i < 4; i++)
+    {
+        const int w = o + 8 * i;
+        s[i] = uint4(e_src[w], e_src[w + 1], e_src[w + 2], e_src[w + 3]);
+        r[i] = load_ref<W16, PEL>(REF_ARGS, a, rb + i * a.pitch, vx, vy);
+        acc.y += sad4(s[i], r[i]);
+        acc.z += lsum8(s[i]);
+        acc.w += lsum8(r[i]);
+    }
+    acc.x = satd_rows4(s[0], s[1], s[2], s[3], r[0], r[1], r[2], r[3]);
+    return acc;
+}
+
+// dct 6 .. 10: the luma cost of the listed block at (vx, vy) by one thread (the blocks of bres_sad's SATD branch)
+uint bres_mix<let W16 : bool, let PEL : int, let BK : int>(REF_PARAMS, G1Args a, int x0, int y0, int vx, int vy)
+{
+    uint4 acc = uint4(0, 0, 0, 0);
+    if (BK == 2)
+    {
+        for (int r = 0; r < a.bszV; r += 4)
+            acc += bres_mix4<W16, PEL>(REF_ARGS, a, r * 8, a.org + (y0 + r) * a.pitch + x0, vx, vy);
+        return mix_fin(a, acc);
+    }
+    [ForceUnroll] for (int k = 0; k < (BK == 1 ? 4 : 1); k++)
+    {
+        const int hq = min(16, a.bszV - 16 * (k >> 1)), wq = a.bsz - 16 * (k & 1);
+        if (hq <= 0 || wq <= 0)
+            continue;
+        const int xq = x0 + 16 * (k & 1), yq = y0 + 16 * (k >> 1);
+        for (int r = 0; r < hq; r += 4)
+        {
+            const int rb = a.org + (yq + r) * a.pitch + xq;
+            const int o = k * 128 + r * 8;
+            acc += bres_mix4<W16, PEL>(REF_ARGS, a, o, rb, vx, vy);
+            if (wq > 8)
+                acc += bres_mix4<W16, PEL>(REF_ARGS, a, o + 4, rb + 8, vx, vy);
+        }
+    }
+    return mix_fin(a, acc);
+}
+
 uint bres_sad<let W16 : bool, let PEL : int, let BK : int, let DCT : int>(REF_PARAMS, G1Args a, int x0, int y0, int vx, int vy)
 {
     uint acc = 0;
+    if (DCT != 0 && mix_on(a))
+        return bres_mix<W16, PEL, BK>(REF_ARGS, a, x0, y0, vx, vy);
     if (DCT != 0)
     {
         // SATD: rows in groups of 4 (the block height is a multiple of 4), 8 columns at a time
@@ -3692,7 +4016,9 @@ void bres_eval<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let D
         return;
     // BK 3 (any geometry): the source block from the plane (s4 / s1), not from e_src
     uint sad;
-    if (BK == 3)
+    if (BK == 3 && DCT != 0 && mix_on(a))
+        sad = mix_fin(a, lsad_w_mix<W16, PEL>(REF_ARGS, s4, s1, a, a.org + y0 * a.pitch + x0, 0, 1, vx, vy));
+    else if (BK == 3)
         sad = luma_fin<DCT>(lsad_w<W16, PEL, DCT>(REF_ARGS, s4, s1, a, a.org + y0 * a.pitch + x0, 0, 1, vx, vy));
     else
         sad = bres_sad<W16, PEL, BK, DCT>(REF_ARGS, a, x0, y0, vx, vy);
@@ -3721,7 +4047,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
     StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1, REF_PARAMS, StructuredBuffer<uint> cs, StructuredBuffer<uint> cr,
     RWStructuredBuffer<int> pay)
 {
-    const G1Args a = fsh_z(a_in, gid);
+    const G1Args a = dw_of<DCT>(fsh_z(a_in, gid), pay);
     const int tid = int(gtid.x);
     const int cnt = pay[a.o_list];
     for (int li = int(gid.x); li < cnt; li += BGRID) // the same trip count in every thread of the group
@@ -10505,9 +10831,10 @@ groupshared int f_code[8];
 // sub-sample planes, pel 4 the super frame's buffer; cs / cr: the super frames' buffers with chroma, else unused)
 [ForceInline]
 void fnbr_body<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid,
-    uint3 gtid, G1Args a, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1, REF_PARAMS, StructuredBuffer<uint> cs,
+    uint3 gtid, G1Args a_in, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1, REF_PARAMS, StructuredBuffer<uint> cs,
     StructuredBuffer<uint> cr, RWStructuredBuffer<int> pay)
 {
+    const G1Args a = dw_of<DCT>(a_in, pay);
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31;
     const int b = int(gid.x) * 8 + warp, nblk = a.nbx * a.nby;
     int code = -1;

@@ -208,7 +208,7 @@ typedef struct
   // bit 1: MAnalyse trymany=true (trymanyall=false): on the levels above level 0 the level's search runs around every
   // candidate of a block and the best result is kept. Other bits: -4.
   int temporal;
-  // MAnalyse dct: 0 SAD, 5 SATD (the luma cost of every position; block sides multiples of 4)
+  // MAnalyse dct: 0 SAD, 5 SATD, 6 .. 10 SAD and SATD mixed (the luma cost of every position; block sides multiples of 4)
   int dct;
 } MvCudaGnParams;
 

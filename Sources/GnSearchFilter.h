@@ -46,7 +46,7 @@ struct GnParams
   bool chroma;
   int chroma_shift;
   int scale_csad;       // MAnalyse's scaleCSAD (-2 .. 2)
-  int dct;              // MAnalyse's dct: 0 SAD, 5 SATD
+  int dct;              // MAnalyse's dct: 0 SAD, 5 SATD, 6 .. 10 SAD and SATD mixed
   bool trymany;         // MAnalyse's trymany: the levels above level 0 search around every candidate
 };
 
