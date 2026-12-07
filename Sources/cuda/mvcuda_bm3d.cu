@@ -586,8 +586,8 @@ namespace
         l.width = w;
         l.height = h;
         l.stride = stride;
-        // basic: the hard threshold; final: the sigma of the gains
-        l.thr = (p_.wiener ? 1.0f : 2.7f) * (q == 0 ? p_.sigma : p_.sigma_uv[q - 1]) / 255.0f;
+        // basic: the hard threshold; final: the sigma of the gains, 0.5 * sigma (best on test clips)
+        l.thr = (p_.wiener ? 0.5f : 2.7f) * (q == 0 ? p_.sigma : p_.sigma_uv[q - 1]) / 255.0f;
         l.thsad = static_cast<float>(p_.thsad) / 255.0f;
         l.block_step = p_.block_step;
         l.refine = p_.refine;
