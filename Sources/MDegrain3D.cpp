@@ -160,6 +160,24 @@ namespace
       g.add_user();
       if (const char *d = std::getenv("MVTOOLS_MD3D_DUMP"))
         dump_ = d;
+      // Frame cache of the inputs. In the two-pass chain the basic pass reads the source, vectors and super of frame
+      // m (asked for through ref) tr output frames before the final pass reads them for m; with the windows of tr
+      // frames on each side that is a reuse distance of up to 2 tr + 1 frames (2 tr vector frames each). The
+      // self-tuning cache did not keep them at tr 12, so every vector frame was searched twice (half the speed).
+      // Raise the minimum capacity, never lower it.
+      if (ref_)
+      {
+        min_cache(child, 2 * tr_ + 2);
+        min_cache(mvmulti, 2 * tr_ * (2 * tr_ + 2)); // a multi clip has 2 tr frames (one per slot) per frame
+        min_cache(super_, 4 * tr_ + 2);
+        min_cache(ref_, 2 * tr_ + 2);
+      }
+    }
+
+    static void min_cache(const PClip &c, int frames)
+    {
+      if (c && c->SetCacheHints(CACHE_GET_MIN_CAPACITY, 0) < frames)
+        c->SetCacheHints(CACHE_SET_MIN_CAPACITY, frames);
     }
 
     ~CudaMDegrain3D()
