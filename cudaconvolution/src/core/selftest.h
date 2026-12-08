@@ -16,12 +16,14 @@ struct SelftestCase {
   int factor_h = 1, factor_v = 1;
   SampleFormat format;
   int width = 0, height = 0;  // source size (small, the engine is size independent)
+  bool progressive = false;   // output scan forced to progressive (else the preset's)
   std::string md5;            // expected output (planes in order, uint16 little endian); empty when generating
-  std::string label() const;  // "balanced/h2v2 YUV422P10" (key in selftest/vectors.json)
+  std::string label() const;  // "balanced/h2v2 YUV422P10", "... YUV420P10 progressive" (key in selftest/vectors.json)
 };
 
 // The case list per embedded preset: factors 1x1 and 2x2 in every supported format, factors 3x3, 4x4, 8x8, 2x1, 1x2,
-// 3x2 in YUV422P10. Expected MD5 from the embedded vectors file.
+// 3x2 in YUV422P10; 4:2:0 (progressive only) at factors 1x1 and 2x2 in every bit depth and 3x2, 2x1 in YUV420P10.
+// Expected MD5 from the embedded vectors file.
 std::vector<SelftestCase> selftest_cases();
 
 // Runs one case through `run` (an engine) and returns the MD5 of its output. 8-bit cases: with `run8` the engine gets

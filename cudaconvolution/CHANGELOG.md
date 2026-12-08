@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 4:2:0 input (YUV420P8/10/12/16) stays 4:2:0 for progressive output (preset `target.scan` = `progressive`, e.g.
+  `CudaFocus`): the chroma planes get the chroma H kernel and the normal V kernel on their half height; the output
+  height must be even with a chroma height that divides the input chroma height. 4:2:0 with interlaced output is
+  still converted to 4:2:2 (`convert=false`: an error). Self-test: 40 vectors (10 new 4:2:0).
+
 - The GPU engine moved into the shared GPU library of the mvtools plugins (conv module of `mvtools_cuda.dll` /
   `mvtools_gpu.dll`, C API `mvcuda_conv_create` / `mvcuda_conv_run` / `mvcuda_conv_free`). The plugin has no GPU code
   any more and opens the library from its folder with the backend choice of the other GPU plugins

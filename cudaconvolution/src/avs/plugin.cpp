@@ -74,9 +74,11 @@ cudaconvolution::SampleFormat sample_format(const VideoInfo& vi) {
   if (vi.IsPlanarRGB() && depth_ok) f.layout = cudaconvolution::Layout::RGB;
   else if (vi.IsYUV() && vi.IsPlanar() && !vi.IsYUVA() && vi.Is422() && depth_ok) f.layout = cudaconvolution::Layout::YUV422;
   else if (vi.IsYUV() && vi.IsPlanar() && !vi.IsYUVA() && vi.Is444() && depth_ok) f.layout = cudaconvolution::Layout::YUV444;
+  else if (vi.IsYUV() && vi.IsPlanar() && !vi.IsYUVA() && vi.Is420() && depth_ok) f.layout = cudaconvolution::Layout::YUV420;
   else
     throw std::runtime_error("input format " + format_name(vi) +
-                             " is not supported. Supported: YUV422P8/10/12/16, YUV444P8/10/12/16, RGBP8/10/12/16 "
+                             " is not supported. Supported: YUV420P8/10/12/16 (progressive output only), "
+                             "YUV422P8/10/12/16, YUV444P8/10/12/16, RGBP8/10/12/16 "
                              "(planar, no alpha). Convert upstream, e.g. ConvertBits(10), ConvertToYUV422(), "
                              "ConvertToPlanarRGB(), RemoveAlphaPlane(), or drop convert=false.");
   return f;
@@ -104,8 +106,9 @@ class TokenRead : public GenericVideoFilter {
 
 // convert=true: brings an unsupported input to the nearest supported format with the AviSynth+ built-ins, keeping
 // YUV as YUV and RGB as RGB (no matrix is guessed): packed RGB -> planar, alpha removed, other YUV layouts
-// (4:2:0, 4:1:1, Y, YUY2) -> 4:2:2, other bit depths (14, 32 float) -> 16.
-PClip to_supported(PClip c, IScriptEnvironment* env) {
+// (4:1:1, Y, YUY2) -> 4:2:2 (4:2:0 stays 4:2:0 for progressive output, interlaced output gets 4:2:2), other bit
+// depths (14, 32 float) -> 16.
+PClip to_supported(PClip c, bool interlaced, IScriptEnvironment* env) {
   auto call = [&](const char* fn, int bits = 0) {
     try {
       const AVSValue args[2] = {c, bits};
@@ -116,12 +119,13 @@ PClip to_supported(PClip c, IScriptEnvironment* env) {
       env->ThrowError("CudaConvolution: automatic conversion needs %s(), which this AviSynth does not have.", fn);
     }
   };
-  if (supported(c->GetVideoInfo())) return c;
+  const bool interlaced420 = interlaced && c->GetVideoInfo().Is420();
+  if (supported(c->GetVideoInfo()) && !interlaced420) return c;
   c = new TokenRead(c);
   if (c->GetVideoInfo().IsRGB() && !c->GetVideoInfo().IsPlanar()) call("ConvertToPlanarRGB");
   if (c->GetVideoInfo().IsPlanarRGBA() || c->GetVideoInfo().IsYUVA()) call("RemoveAlphaPlane");
   const VideoInfo& vi = c->GetVideoInfo();
-  if (vi.IsYUV() && (!vi.IsPlanar() || !(vi.Is422() || vi.Is444()))) call("ConvertToYUV422");
+  if (vi.IsYUV() && (!vi.IsPlanar() || !((vi.Is420() && !interlaced) || vi.Is422() || vi.Is444()))) call("ConvertToYUV422");
   const int bits = c->GetVideoInfo().BitsPerComponent();
   if (bits != 8 && bits != 10 && bits != 12 && bits != 16) call("ConvertBits", 16);
   return c;
@@ -269,6 +273,17 @@ class CudaConvolution : public GenericVideoFilter {
       env->ThrowError("CudaConvolution: 4:2:2 needs an even output width whose chroma is an integer part of the input chroma: "
                       "%dx%d -> %dx%d (chroma %d -> %d) does not fit. Choose another width or crop the input.",
                       vi.width, vi.height, out_w, out_h, vi.width / 2, out_w / 2);
+    if (format_.layout == cudaconvolution::Layout::YUV420) {
+      if (p_.interlaced)
+        env->ThrowError("CudaConvolution: interlaced output from 4:2:0 input is not supported (4:2:0 interlaced chroma "
+                        "siting). Convert first with ConvertToYUV422() (convert=true does it), or use a preset with progressive target "
+                        "scan.");
+      if ((vi.width / 2) % p_.factor_h || (vi.height / 2) % p_.factor_v || out_w % 2 || out_h % 2)
+        env->ThrowError("CudaConvolution: 4:2:0 needs an even output width and height whose chroma is an integer part of the "
+                        "input chroma: %dx%d -> %dx%d (chroma %dx%d -> %dx%d) does not fit. Choose another size or crop the "
+                        "input.",
+                        vi.width, vi.height, out_w, out_h, vi.width / 2, vi.height / 2, out_w / 2, out_h / 2);
+    }
     if (p_.interlaced && out_h % 2)
       env->ThrowError("CudaConvolution: interlaced output needs an even height, got %d. Choose another height or crop the input.",
                       out_h);
@@ -286,9 +301,12 @@ class CudaConvolution : public GenericVideoFilter {
       // route in compute()); RGB goes as 4:4:4 planes in engine order (G, B, R)
       const tk::Registry& reg = tk::Registry::get();
       const VideoInfo& cvi = child->GetVideoInfo();
-      const int sub = format_.layout == cudaconvolution::Layout::YUV422 ? 2 : 1;
-      in_format_ = engine_format(cvi.width, cvi.height, cvi.width / sub, cvi.height, cvi.ComponentSize(), cvi.BitsPerComponent());
-      gpu_format_ = engine_format(vi.width, vi.height, vi.width / sub, vi.height, vi.ComponentSize(), vi.BitsPerComponent());
+      using cudaconvolution::chroma_height;
+      using cudaconvolution::chroma_width;
+      in_format_ = engine_format(cvi.width, cvi.height, chroma_width(format_, cvi.width), chroma_height(format_, cvi.height),
+                                 cvi.ComponentSize(), cvi.BitsPerComponent());
+      gpu_format_ = engine_format(vi.width, vi.height, chroma_width(format_, vi.width), chroma_height(format_, vi.height),
+                                  vi.ComponentSize(), vi.BitsPerComponent());
       conv_ = reg.conv_create(conv_params(p_, eight_bit(), lo8_, hi8_));
       if (!conv_) env->ThrowError("CudaConvolution: the GPU library (%s) refused the preset.", reg.lib_name());
     }
@@ -551,7 +569,6 @@ std::string gpu_info() {
 AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment* env) {
   // args: c, width, height, preset, field_order, clip_min, clip_max, device, cpu, threads, convert, token_out
   PClip clip = args[0].AsClip();
-  if (args[10].AsBool(true)) clip = to_supported(clip, env);
   const int width = args[1].AsInt(0), height = args[2].AsInt(0);  // 0: not given
   const char* preset = args[3].AsString(nullptr);
   const char* field_order = args[4].AsString(nullptr);
@@ -566,8 +583,9 @@ AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment
   if ((args[5].Defined() && clip_min < 0) || (args[6].Defined() && clip_max < 0))
     env->ThrowError("CudaConvolution: clip_min / clip_max must not be negative.");
 
-  // output size: default = input size (pure P -> i); if only one is given, the other axis uses the same factor
-  const VideoInfo& in = clip->GetVideoInfo();
+  // output size: default = input size (pure P -> i); if only one is given, the other axis uses the same factor (the
+  // automatic conversion below keeps the frame size)
+  const VideoInfo in = clip->GetVideoInfo();
   Preset p;
   try {
     int fh = 1, fv = 1;
@@ -591,6 +609,7 @@ AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment
     if (fo != "tff" && fo != "bff") env->ThrowError("CudaConvolution: field_order must be \"tff\" or \"bff\", got \"%s\"", field_order);
     p.tff = fo == "tff";
   }
+  if (args[10].AsBool(true)) clip = to_supported(clip, p.interlaced, env);
 
   if (!cpu) {
     const std::string why = gpu_unavailable(device);

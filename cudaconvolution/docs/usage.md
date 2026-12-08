@@ -108,13 +108,14 @@ To reproduce the measured reference exactly (UHD -> 1080i, YUV422P10):
 CudaConvolution(width=1920, height=1080, clip_min=1, clip_max=1020)
 ```
 
-- Input formats: YUV422P8/10/12/16 (bit-exact path: YUV422P10), YUV444P8/10/12/16, RGBP8/10/12/16 (planar, no
-  alpha). Anything else is converted to the nearest of these with the AviSynth+ built-ins (with `convert=false` it
+- Input formats: YUV422P8/10/12/16 (bit-exact path: YUV422P10), YUV444P8/10/12/16, RGBP8/10/12/16, and
+  YUV420P8/10/12/16 for progressive output (preset `target.scan` = `progressive`) (planar, no alpha). 4:2:0: the
+  chroma planes get the chroma H kernel (as 4:2:2) and the normal V kernel on their half height. Anything else is converted to the nearest of these with the AviSynth+ built-ins (with `convert=false` it
   is an error naming the format):
 
   | input | conversion |
   |---|---|
-  | YUV 4:2:0, 4:1:1, Y (greyscale), YUY2 | `ConvertToYUV422()` |
+  | YUV 4:1:1, Y (greyscale), YUY2; 4:2:0 with interlaced output | `ConvertToYUV422()` |
   | YUVA, planar RGBA | `RemoveAlphaPlane()` |
   | packed RGB24 / RGB32 / RGB48 / RGB64 | `ConvertToPlanarRGB()` (alpha dropped) |
   | 14 bit, 32-bit float | `ConvertBits(16)` |
@@ -127,13 +128,15 @@ CudaConvolution(width=1920, height=1080, clip_min=1, clip_max=1020)
   8-bit codes. If the source is 10-bit, feed it to CudaConvolution before any reduction to 8 bit (e.g. a `ConvertBits(8)`
   added by a workflow tool): reducing UHD with error-diffusion dither is slow, and the dither noise then goes
   through the filter.
-- Input sizes: any. 4:2:2 needs an even output width whose chroma width divides the input chroma width; interlaced
-  output needs an even height.
+- Input sizes: any. 4:2:2 needs an even output width whose chroma width divides the input chroma width; 4:2:0 also
+  an even output height whose chroma height divides the input chroma height; interlaced output needs an even height.
+  4:2:0 with interlaced output is converted to 4:2:2 (`convert=false`: an error; 4:2:0 interlaced chroma siting is not
+  handled).
 - Output: same format, size from `width` / `height`, frame rate halved, frame count halved (a trailing odd frame is
   dropped), audio unchanged. Output frame k = top field from input frame 2k, bottom field from input frame 2k+1 (TFF; BFF swapped).
 - Frame properties: `_FieldBased` = 2 (TFF) / 1 (BFF); others passed through.
 - Errors are never silent: if the GPU engine cannot run, `CudaConvolution()` stops with the reason and suggests `cpu=true`.
-- `CudaConvolution_Version()` returns the version and the detected GPU / driver; `CudaConvolution_SelfTest()` runs the 30 built-in
+- `CudaConvolution_Version()` returns the version and the detected GPU / driver; `CudaConvolution_SelfTest()` runs the 40 built-in
   test vectors (factors 1..8, all formats) on all engines.
 
 ## Own preset files

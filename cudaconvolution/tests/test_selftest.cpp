@@ -26,7 +26,7 @@ TEST_CASE("generate selftest/vectors.json from the scalar reference", "[.gen-sel
 
 TEST_CASE("self-test vectors: scalar and AVX2 reproduce the embedded MD5") {
   const auto cases = selftest_cases();
-  REQUIRE(cases.size() == 30);
+  REQUIRE(cases.size() == 40);
   for (const SelftestCase& c : cases) {
     INFO(c.label() << " (regenerate with [.gen-selftest] after intended changes)");
     REQUIRE_FALSE(c.md5.empty());
