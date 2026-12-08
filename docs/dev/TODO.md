@@ -329,6 +329,13 @@ build behaves the same. Fix (fixed-point atomics, see todo_performance.md) or do
 - CudaNVOFAnalyse: HD (pel 4) path not verified (uc_FRC's HD branch keeps the normal search); visual defects AB15
   (frame 53), AF13-16 (frame 42), Z13 (frame 50), suspect: per-block median of blocks straddling two motions.
 - Not done on purpose: `_gpu_mutex` over the MCompensate / MDegrain CPU path (would race with regeneration).
+- GPU format conversion: `CudaConvertToYUV420 / 422 / 444` (and `ConvertBits`) on token frames, built on the
+  `Cuda*Resize` kernels (chroma planes only, AviSynth+ default chroma resampler and placement, bit-exact goal). Today
+  every format change between GPU filters is a download, the CPU built-in, and an upload (e.g. CudaConvolution's
+  automatic conversion of unsupported formats).
+- CudaConvolution: interlaced output from 4:2:0 (field chroma siting); not needed for now (user 2026-12-08). Today
+  4:2:0 input with interlaced output is converted to 4:2:2 (`convert=true`, the default); only `convert=false` stops
+  with an error.
 
 ## VapourSynth / bridge
 
