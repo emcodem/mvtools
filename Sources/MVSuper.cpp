@@ -446,8 +446,10 @@ PVideoFrame MVSuper::CompleteLite(PVideoFrame lite, const VideoInfo &lite_vi, bo
   const MVPlaneSet planes[3] = { YPLANE, UPLANE, VPLANE };
   for (int p = 0; p < 3; ++p)
     gof.SetPlane(pSrc[p], spitch[p], planes[p]);
-  gof.Reduce((MVPlaneSet)params.nModeYUV);
+  // level 0 is padded first, as in MSuper: with an odd (chroma) real width / height the reduction to level 1
+  // reads its padding (otherwise uninitialised memory of the new frame)
   gof.Pad((MVPlaneSet)params.nModeYUV);
+  gof.Reduce((MVPlaneSet)params.nModeYUV);
   gof.Refine((MVPlaneSet)params.nModeYUV);
   return dst;
 }
