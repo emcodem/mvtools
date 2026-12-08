@@ -98,7 +98,7 @@ Mark an item done by deleting it here (the commit message says what was done). *
 - Vulkan, new search (CudaMAnalyseP, branch gpu-native-search, not merged; the pass-based search was removed there
   2026-12-05): Vulkan ~= CUDA in the full QTGMC chain (HD Fast 634 vs 654 fps, SD Fast 2457 vs 2408; 2026-12-03,
   Vulkan at 2 queues), search alone 79.5 vs 54 us (8 bit, 2026-12-05, Vulkan at 6 queues). Takes blksize 16 /
-  overlap 8, pel 1 / 2, search / search_coarse 3 / 4 only; QTGMC uses it only with `QTGMC_searchp = true`.
+  overlap 8, pel 1 / 2, search / search_coarse 3 / 4 only; QTGMC uses it by default with QTGMC_gpu (opt out: `QTGMC_searchp = false`).
   That branch defaults to 6 Vulkan queues (887365c), slang-port to 2: **User**. Measured so far (RTX 5090, search
   alone, HD, Prefetch 8, us per search): 2 queues 115.9, 4 101.6, 6 90.4, 8 90.9; Prefetch 1 unchanged; soak at 6
   queues 97 short runs clean, md5 equal. UConvert bisect 2 (2026-12-05, `profile\vk_chain\results\
