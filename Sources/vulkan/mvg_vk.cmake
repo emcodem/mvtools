@@ -1,12 +1,10 @@
 # Helpers for binaries that use the Vulkan backend of mvg (mvtools_gpu, the Vulkan engine of CudaConvolution).
 # Needs Python3_EXECUTABLE and SLANGC_EXECUTABLE (Sources/vulkan/CMakeLists.txt finds them) and is included from there.
 #
-# mvg_vk_kernels(<target> <table name> <file.slang> <include dir> [PRECISE] [LIST_CUDA] [DEPENDS files...])
+# mvg_vk_kernels(<target> <table name> <file.slang> <include dir> [PRECISE] [DEPENDS files...])
 #   compiles the Slang file to SPIR-V (one module per entry point, tools/slang_spv.py) into a C++ table
-#   mvg_vk_table_<table name> and adds it to the target; PRECISE: -fp-mode precise (exact variants); LIST_CUDA: the
-#   entry point list from a CUDA-target reflection instead of a whole-file SPIR-V compile (files with hundreds of
-#   large entry points, where that compile takes hours). The step depends on the files slangc reports reading
-#   (depfile); DEPENDS is only used by generators without depfile support
+#   mvg_vk_table_<table name> and adds it to the target; PRECISE: -fp-mode precise (exact variants). The step depends
+#   on the files slangc reports reading (depfile); DEPENDS is only used by generators without depfile support
 # mvg_vk_backend(<target> <table names...>)
 #   adds the backend (mvg_vk.cpp, volk) with the table list of the target, the CUDA-runtime compat headers first in the
 #   include path, and the definitions / flags the backend and the host code need
@@ -17,16 +15,13 @@ set(MVG_VK_SLANG_OPT "-O3" CACHE STRING "slangc optimisation flag of the SPIR-V 
 option(MVG_VK_DEFLATE "store the SPIR-V of the kernel tables compressed (raw deflate, inflated when a pipeline is made)" ON)
 
 function(mvg_vk_kernels target name src inc)
-  cmake_parse_arguments(A "PRECISE;LIST_CUDA" "" "DEPENDS" ${ARGN})
+  cmake_parse_arguments(A "PRECISE" "" "DEPENDS" ${ARGN})
   set(dir "${CMAKE_CURRENT_BINARY_DIR}/spv")
   file(MAKE_DIRECTORY "${dir}")
   set(out "${dir}/${name}_spv.cpp")
   set(flags "--opt=${MVG_VK_SLANG_OPT}")
   if(A_PRECISE)
     list(APPEND flags --precise)
-  endif()
-  if(A_LIST_CUDA)
-    list(APPEND flags --list-cuda)
   endif()
   if(MVG_VK_DEFLATE)
     list(APPEND flags --deflate)

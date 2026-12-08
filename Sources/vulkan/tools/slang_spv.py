@@ -10,13 +10,15 @@
 #   --deflate: store each module as raw deflate (level 9; mvg_vk_inflate.cpp inflates it when the pipeline is made)
 #   --depfile=<path>: write the files the kernels were compiled from (Makefile syntax, from slangc -depfile), for the
 #     build system's dependency tracking
-# Child processes run without a console window.
+# The entry points compile in parallel, one slangc per entry point, as many at a time as there are CPUs (environment
+# MVG_VK_SPV_JOBS: another number, e.g. on machines with little memory). Child processes run without a console window.
 import concurrent.futures
 import json
 import os
 import struct
 import subprocess
 import sys
+import time
 import zlib
 
 CREATE_NO_WINDOW = 0x08000000
@@ -169,19 +171,22 @@ def main():
     os.makedirs(work, exist_ok=True)
     name = os.path.splitext(os.path.basename(src))[0]
     base = [slangc, src, '-I', inc, '-target', 'spirv', '-DMVG_TAB_INDIRECT']
-    # the entry points of the file (from the [shader("compute")] attributes). --list-cuda: from the reflection of a
-    # CUDA C++ output (the whole file as one SPIR-V module took hours for a file with several hundred large entry
-    # points); the whole-file SPIR-V compile otherwise or when that fails
-    rc = 1
-    if '--list-cuda' in sys.argv[6:]:
-        cu = [a if a != 'spirv' else 'cuda' for a in base]
-        rc, msg = run(cu + ['-O0', '-o', os.path.join(work, 'all.cu'), '-reflection-json', os.path.join(work, 'all.json')])
-    if rc:
-        rc, msg = run(base + ['-O0', '-o', os.path.join(work, 'all.spv'), '-reflection-json', os.path.join(work, 'all.json')])
+    # the entry points of the file (from the [shader("compute")] attributes): front end and layout only, no code
+    # generation (a whole-file SPIR-V compile of a file with many large entry points took up to an hour)
+    rc, msg = run(base + ['-O0', '-no-codegen', '-reflection-json', os.path.join(work, 'all.json')])
     if rc:
         sys.stderr.write(msg)
         return 1
     entries = [e['name'] for e in json.load(open(os.path.join(work, 'all.json')))['entryPoints']]
+
+    # compile times of the previous run: the longest entry points start first (a shorter tail with many workers)
+    times_path = os.path.join(work, 'times.json')
+    try:
+        prev = json.load(open(times_path))
+    except (OSError, ValueError):
+        prev = {}
+    order = sorted(entries, key=lambda e: -prev.get(e, 1e9))
+    times = {}
 
     def compile_one(e, fp_precise):
         tag = e
@@ -191,7 +196,9 @@ def main():
             cmd += ['-fp-mode', 'precise']
         if depfile:
             cmd += ['-depfile', os.path.join(work, tag + '.d')]
+        t0 = time.time()
         rc, msg = run(cmd)
+        times[e] = round(time.time() - t0, 3)
         if rc:
             return None, msg
         d = open(spv, 'rb').read()
@@ -204,9 +211,14 @@ def main():
         r, msg = compile_one(e, precise)
         return e, r, msg
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
-        res = list(ex.map(one, entries))
+    jobs = int(os.environ.get('MVG_VK_SPV_JOBS', '0') or 0) or os.cpu_count() or 4
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+        res = list(ex.map(one, order))
     res.sort(key=lambda r: r[0])
+    try:
+        json.dump(times, open(times_path, 'w'), indent=0, sort_keys=True)
+    except OSError:
+        pass
     if depfile:
         # the files the compiles read (the source, its imports and includes): the union of the entry points' lists
         deps = {os.path.normcase(os.path.abspath(src)): os.path.abspath(src)}
