@@ -12,6 +12,17 @@
 # like a kernel in the launcher's own unit. The kernel code is the text slangc wrote, unchanged; the kernels are
 # spread over the groups by size (greedy, in file order). Shared definitions are everything that is not a kernel
 # (slangc writes types and helper functions right before their first use, also between kernels): every unit gets them.
+# a file is only written when its text changes: units whose text is the same keep their time stamp, so the build does
+# not compile them again (a change to a shared module often leaves most of a split module's units as they were)
+function(_write_if_changed path text)
+  if(EXISTS "${path}")
+    file(READ "${path}" _old)
+    if(_old STREQUAL text)
+      return()
+    endif()
+  endif()
+  file(WRITE "${path}" "${text}")
+endfunction()
 file(READ "${IN}" _head)
 set(_tag "extern \"C\" __global__ ")
 # cut the kernels off the end of the text, last one first. A kernel runs from its header to the first closing brace in
@@ -72,13 +83,13 @@ foreach(_r RANGE 0 ${_last})
   unset(_k_${_k})
   unset(_g_${_k})
 endforeach()
-file(WRITE "${OUT_DIR}/${NAME}_slang.cu" "${_head}\n${_decls}")
+_write_if_changed("${OUT_DIR}/${NAME}_slang.cu" "${_head}\n${_decls}")
 set(_inc "")
 foreach(_h IN LISTS LAUNCHER_INCLUDES)
   string(APPEND _inc "#include \"${_h}\"\n")
 endforeach()
 foreach(_i RANGE 0 ${_pm})
-  file(WRITE "${OUT_DIR}/${NAME}_slang_p${_i}.cu" "${_head}\n${_text_${_i}}")
-  file(WRITE "${OUT_DIR}/mvcuda_${NAME}_slang_p${_i}.cu"
+  _write_if_changed("${OUT_DIR}/${NAME}_slang_p${_i}.cu" "${_head}\n${_text_${_i}}")
+  _write_if_changed("${OUT_DIR}/mvcuda_${NAME}_slang_p${_i}.cu"
     "// generated: kernels of group ${_i} of ${NAME}_slang.cu (cmake/MvtoolsSlangSplit.cmake)\n${_inc}#include \"${NAME}_slang_p${_i}.cu\"\n")
 endforeach()

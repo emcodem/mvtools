@@ -5,7 +5,8 @@
 #   compiles the Slang file to SPIR-V (one module per entry point, tools/slang_spv.py) into a C++ table
 #   mvg_vk_table_<table name> and adds it to the target; PRECISE: -fp-mode precise (exact variants); LIST_CUDA: the
 #   entry point list from a CUDA-target reflection instead of a whole-file SPIR-V compile (files with hundreds of
-#   large entry points, where that compile takes hours)
+#   large entry points, where that compile takes hours). The step depends on the files slangc reports reading
+#   (depfile); DEPENDS is only used by generators without depfile support
 # mvg_vk_backend(<target> <table names...>)
 #   adds the backend (mvg_vk.cpp, volk) with the table list of the target, the CUDA-runtime compat headers first in the
 #   include path, and the definitions / flags the backend and the host code need
@@ -30,10 +31,19 @@ function(mvg_vk_kernels target name src inc)
   if(MVG_VK_DEFLATE)
     list(APPEND flags --deflate)
   endif()
+  # dependencies: the files slangc read (the source, its imports and includes) from its dependency output, where the
+  # generator reads depfiles; otherwise the DEPENDS list
+  set(dep_args DEPENDS "${src}" "${MVG_VK_DIR}/tools/slang_spv.py")
+  if(CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
+    list(APPEND flags "--depfile=${dir}/${name}.d")
+    list(APPEND dep_args DEPFILE "${dir}/${name}.d")
+  else()
+    list(APPEND dep_args ${A_DEPENDS})
+  endif()
   add_custom_command(OUTPUT "${out}"
     COMMAND "${MVG_VK_PYTHON}" "${MVG_VK_DIR}/tools/slang_spv.py" "${MVG_VK_SLANGC}" "${src}" "${inc}" "${out}"
       "${dir}/${name}" ${flags}
-    DEPENDS "${src}" ${A_DEPENDS} "${MVG_VK_DIR}/tools/slang_spv.py"
+    ${dep_args}
     COMMENT "slangc: ${name} -> SPIR-V"
     VERBATIM)
   target_sources(${target} PRIVATE "${out}")

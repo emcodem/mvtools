@@ -54,12 +54,26 @@ if(MVTOOLS_SLANG)
   endforeach()
   set(_slang_outs)
   set(_slang_split_units)
+  # dependencies of a generation step: the files slangc read (the source, its imports and includes) from its dependency
+  # output, where the generator reads depfiles; otherwise every .slang file
+  set(_slang_depfiles OFF)
+  if(CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
+    set(_slang_depfiles ON)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/slang_deps")
+  endif()
   foreach(_src IN LISTS _slang_all)
     if(_src IN_LIST _slang_modules)
       continue()
     endif()
     get_filename_component(_name "${_src}" NAME_WE)
     set(_out "${CMAKE_CURRENT_BINARY_DIR}/${_name}_slang.cu")
+    if(_slang_depfiles)
+      set(_dep_flags -depfile "${CMAKE_CURRENT_BINARY_DIR}/slang_deps/${_name}.d")
+      set(_dep_args DEPENDS "${_src}" DEPFILE "${CMAKE_CURRENT_BINARY_DIR}/slang_deps/${_name}.d")
+    else()
+      set(_dep_flags)
+      set(_dep_args DEPENDS "${_src}" ${_slang_all})
+    endif()
     if(DEFINED _split_launcher_${_name})
       # a module with a few huge kernel units: slangc writes the whole source to a temporary file, then
       # cmake/MvtoolsSlangSplit.cmake cuts it into one compilation unit per group of kernels (see MVTOOLS_SLANG_SPLIT)
@@ -82,17 +96,20 @@ if(MVTOOLS_SLANG)
       add_custom_command(OUTPUT ${_split_outs} ${_split_units}
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/split"
         COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda -DMVG_SLANG_CUDA=1 ${_slang_flags} -o "${_full}"
+          ${_dep_flags}
         COMMAND "${CMAKE_COMMAND}" "-DIN=${_full}" "-DNAME=${_name}" "-DPARTS=${_parts}"
           "-DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}" "-DLAUNCHER_INCLUDES=${_incs}"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
-        DEPENDS "${_src}" ${_slang_all} "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
+        ${_dep_args}
         COMMENT "slangc: ${_name}.slang -> CUDA, ${_parts} units")
       list(APPEND _slang_outs ${_split_outs} ${_split_units})
       list(APPEND _slang_split_units ${_split_units})
     else()
       add_custom_command(OUTPUT "${_out}"
         COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda -DMVG_SLANG_CUDA=1 ${_slang_flags} -o "${_out}"
-        DEPENDS "${_src}" ${_slang_all}
+          ${_dep_flags}
+        ${_dep_args}
         COMMENT "slangc: ${_name}.slang -> CUDA")
       list(APPEND _slang_outs "${_out}")
     endif()
@@ -100,12 +117,22 @@ if(MVTOOLS_SLANG)
   target_sources(mvtools_cuda PRIVATE ${_slang_split_units})
   # the generated units of split modules include mvg.h and the preludes from the source folder
   target_include_directories(mvtools_cuda PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  # slangc writes '#line 1 "token paste"' for code from macro token pasting; nvcc's dependency output lists that name as
+  # an included file, relative to the build folder. Without a file of that name the build tool sees a missing input and
+  # compiles every unit with such a line (launchers, split units) again on every build. An empty placeholder ends that.
+  if(NOT EXISTS "${CMAKE_BINARY_DIR}/token paste")
+    file(WRITE "${CMAKE_BINARY_DIR}/token paste" "")
+  endif()
   add_custom_target(mvtools_cuda_slang DEPENDS ${_slang_outs})
   add_dependencies(mvtools_cuda mvtools_cuda_slang)
   target_include_directories(mvtools_cuda PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
   target_compile_definitions(mvtools_cuda PRIVATE MVC_SLANG)
-  # a launcher includes its generated source: rebuild the launchers when any generated source changes
-  set_source_files_properties(${MVCUDA_SLANG_LAUNCHERS} PROPERTIES OBJECT_DEPENDS "${_slang_outs}")
+  # a launcher includes its generated source. Ninja: the compiler's dependency output tracks that include (each launcher
+  # rebuilds when its own generated source changes; the mvtools_cuda_slang dependency orders the first build). Other
+  # generators: rebuild the launchers when any generated source changes
+  if(NOT CMAKE_GENERATOR MATCHES "Ninja")
+    set_source_files_properties(${MVCUDA_SLANG_LAUNCHERS} PROPERTIES OBJECT_DEPENDS "${_slang_outs}")
+  endif()
 endif()
 # SplatFps exact variant: float arithmetic in source order (no a * b + c contraction), bit-identical with the CPU
 # reference in splatfps/core
