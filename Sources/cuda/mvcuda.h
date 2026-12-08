@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 35
+#define MVCUDA_API_VERSION 36
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -205,11 +205,16 @@ typedef struct
   int field_shift;
   // bit 0 (single calls only): the payload holds on input the previous frame's payload (the same layout); each block's
   // vector there is one more candidate of the block on every level (MAnalyse temporal=true).
-  // bit 1: MAnalyse trymany=true (trymanyall=false): on the levels above level 0 the level's search runs around every
-  // candidate of a block and the best result is kept. Other bits: -4.
+  // Other bits: -4.
   int temporal;
   // MAnalyse dct: 0 SAD, 5 SATD, 6 .. 10 SAD and SATD mixed (the luma cost of every position; block sides multiples of 4)
   int dct;
+  // MAnalyse trymany=true (API 36): with 2 or more levels, the levels above level 0 search around every candidate of a
+  // block and keep the best result; try_many_all (MAnalyse trymanyall=true, with try_many): level 0 too
+  int try_many, try_many_all;
+  // refinement passes after the search of every level below the coarsest (API 36; 0 none, at most 64, else -4): each
+  // pass measures every block's same-level neighbour vectors of the pass before and searches around the best of them
+  int fine_passes;
 } MvCudaGnParams;
 
 // The block sizes of the parallel search with a fixed lane layout: MAnalyse's sizes that fit an 8x8, 16x16 or 32x32

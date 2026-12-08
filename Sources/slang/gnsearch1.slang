@@ -140,7 +140,7 @@ struct G1Args
     // the block is one more candidate, with the spatial predictors' cost rule); < 0: none
     int o_tp;
     // refinement passes of a finer level (k_g1_fnbr): payload buffer word of the previous pass's size word (the same
-    // block grid as this level), options (bit 0: the block's own vector of the previous pass is a candidate)
+    // block grid as this level); options: bit 1 trymany (see many_on)
     int o_ppay, fopt;
     // luma cost mode of the DCT 1 kernels (dct 5: SATD; 6 .. 10: SAD and SATD mixed, see mix_fin); the mean luma change
     // of the coarsest level (dct 6 / 9): payload buffer word of its three partial sums (< 0: none, weight 0), the
@@ -2037,8 +2037,9 @@ void search_wave<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
     }
 }
 
-// trymany (MAnalyse trymany=true, G1Args fopt bit 1; the host sets it on the levels above level 0): the level's search
-// runs around every candidate on its own instead of around the best one only, and the lowest final key wins
+// trymany (MAnalyse trymany=true, G1Args fopt bit 1; the host sets it on the levels above level 0, with trymanyall on
+// level 0 too): the level's search runs around every candidate on its own instead of around the best one only, and the
+// lowest final key wins
 bool many_on(G1Args a) { return (a.fopt & 2) != 0; }
 
 // a block's candidates cx / cy (n, at most GB; with tpo also the temporal candidate tx / ty under the cost rules bt) and
@@ -10740,8 +10741,8 @@ void k_g1_nbr_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 // count): every block of a pass takes the vectors of the pass before (a.o_ppay: that pass's size word, the same block
 // grid) as its neighbours' vectors, with the cost rules of the scan-order search: the predictor interpolated from the
 // level above (the lambda term's centre, its SAD fading the lambda; the first row: no lambda term), the four vectors
-// above with the lambda term but no new-vector penalty, the zero and the global vector with their penalties, the
-// block's own vector of the pass before as a new vector (a.fopt bit 0); then the level's search around the best. A
+// above with the lambda term but no new-vector penalty, the zero and the global vector with their penalties; then the
+// level's search around the best. A
 // vector travels one block per pass; all blocks of a pass are independent, so the result does not depend on the order
 // the blocks run in.
 int fnbr_cands(G1Args a, RWStructuredBuffer<int> pay, Lim L, int gx, int gy, int bx, int by, inout int ox[8],
@@ -10796,7 +10797,6 @@ int fnbr_cands(G1Args a, RWStructuredBuffer<int> pay, Lim L, int gx, int gy, int
     vx[nv] = rx; vy[nv] = ry; nv++;
     vx[nv] = 0; vy[nv] = a.fsh; nv++;
     if (a.o_cgk >= 0) { vx[nv] = gx; vy[nv] = gy; nv++; }
-    if ((a.fopt & 1) != 0) { vx[nv] = pay[o]; vy[nv] = pay[o + 1]; nv++; }
     bc.px = clampi(ip, L.l0, L.l1 - 1);
     bc.py = clampi(jp, L.l2, L.l3 - 1);
     bc.nlam = calc_nlambda_int(a.lambda, a.lsad, ps, by == 0 ? 1 : 0);

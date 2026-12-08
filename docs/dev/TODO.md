@@ -15,12 +15,12 @@ Mark an item done by deleting it here (the commit message says what was done). *
   32 with blksizeV and overlap 0 / quarter / half, pel 1 / 2 / 4, truemotion presets, levels (coarsest-level neighbour
   passes for levels > 0), divide, temporal (deterministic, one frame deep), field-based clips, overlap-0 fallback,
   edgepad supers, dct 0 / 5; all QTGMC presets run with QTGMC_searchp (user eye test 2026-12-05: OK).
-  **User** decisions / open:
-  - Second search pass with the same level's refined neighbours on the finer levels (agreement with MAnalyse pel 2
-    ~72 %, pel 4 ~50 %; changes every md5). The coarsest-level neighbour passes of the levels fix are the same idea.
-  - pel-4 vectors capped at +-2048 quarter samples.
-  - Still errors: dct 6..10 (~1 day, design in s33\STEP11_IMPL.md), dct 1..4 (2-3 days, cannot match the CPU's float
-    DCT; not recommended), block widths 4 / 12 / 24 / 48 / 64, trymany, 4:1:1.
+  Done since (branch cmp-open, notes profile\gnsp\s34, MVCUDA_API_VERSION 36): refinement passes on the finer levels
+  (parameter finepasses, default 0 = off), full vector range (31-bit code), block widths 4 / 12 / 24 / 48 / 64 and
+  16x64 / 32x64, trymany and trymanyall (own MvCudaGnParams fields), dct 6 .. 10.
+  Open:
+  - Still errors: 4:1:1 / 4:1:0 with chroma=true (no GPU frame / super format), dct 1 .. 4 (the CPU's floating-point
+    DCT cannot be matched; not recommended).
   - Speed: pel-2 level 0 always runs the one-wave-per-block kernel (~2/3 of the GPU time); md5-identical options =
     fewer registers or true two-blocks-per-wave; tile kernels for 8 / 32 blocks, 4:4:4 and dct change the vectors.
   Gate of every change: md5 of the Slang kernels on CUDA == on Vulkan (same source, no hand-written CUDA),
@@ -268,6 +268,15 @@ build behaves the same. Fix (fixed-point atomics, see todo_performance.md) or do
 - Decode floor: ffms2 `threads=`, Prefetch contention on the source (decode alone is slower than decode + Bob).
 - Share analysis results between cloned Prefetch chains.
 - NNEDI3 predictor on int8 tensor cores (only for high nns presets).
+- Low priority: CudaMAnalyseP finepasses: a faster row-wise vector propagation (a vector travels one block per pass, so
+  pel-4 truemotion needs many passes, ~0.5 ms per pass per frame at HD on a 5090); e.g. a pass that carries a vector
+  along a whole row in one dispatch.
+- Low priority: CudaMAnalyseP 4x4 and 12x12 blocks are slow (any-geometry kernels): 5090 4x4 22.5 fps vs CPU MAnalyse
+  7.5, 12x12 94 vs 36; scaled to an RTX 3060 estimated slower than the CPU.
+- Low priority: CudaMAnalyseP with trymany=false is 1-3 % slower since the trymany commit (c37744f: the candidate
+  search became a per-candidate loop, the candidates stay live through the level's search). Fix: a compile-time MANY
+  variant for the plain family only (the hot default kernel); watch the SPIR-V size (a runtime branch with both code
+  paths doubled every kernel's SPIR-V, k_g1_plain 692 -> 1338 KB, gnsearch1 SPIR-V ~1.8 GB, rejected).
 
 ## Non-exact options (each behind its own switch, default off) - User
 

@@ -117,7 +117,8 @@ namespace
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
   int pzero, int pglobal, bool global, int plevel, bool chroma, bool debug, int search, int searchparam, int pelsearch,
   int search_coarse, int badSAD, int badrange, bool meander, bool batch, int scaleCSAD, int levels, int divide,
-  int blksizeV, int overlapV, bool temporal, int dct, bool trymany, IScriptEnvironment *env)
+  int blksizeV, int overlapV, bool temporal, int dct, bool trymany, bool trymanyall, int finepasses,
+  IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _temporal(temporal)
   , _debug(debug)
@@ -300,8 +301,14 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   if (dct >= 5 && (blksize % 4 != 0 || blksizeV % 4 != 0))
     env->ThrowError("%s: dct=%d (SATD) needs a block size divisible by 4, not %d x %d", me, dct, blksize, blksizeV);
   gp.dct = dct;
-  // trymany as MAnalyse (trymanyall=false): on every level above level 0, with 2 or more levels
+  // trymany as MAnalyse: on every level above level 0, with trymanyall on level 0 too, with 2 or more levels
   gp.trymany = trymany;
+  gp.trymanyall = trymanyall;
+  // refinement passes on the levels below the coarsest (with 2 or more levels): each pass gives every block its same
+  // level neighbours' vectors of the pass before as candidates, so that coherent vectors spread one block per pass
+  if (finepasses < 0 || finepasses > 64)
+    env->ThrowError("%s: finepasses must be between 0 and 64", me);
+  gp.finepasses = finepasses;
   _gp = gp;
 
   // the GPU search reproduces its configurations bit for bit; anything else is an error (there is no CPU search)
@@ -460,8 +467,9 @@ void MVAnalyseP::gpu_params(MvCudaSuperParams &sp, MvCudaGnParams &gp) const
   gp.meander = _gp.meander ? 1 : 0;
   gp.chroma_sad_scale = _gp.chroma_shift;
   gp.dct = _gp.dct;
-  // trymany: bit 1 of the temporal field (bit 0: the previous frame's payload, set per call)
-  gp.temporal = _gp.trymany ? 2 : 0;
+  gp.try_many = _gp.trymany ? 1 : 0;
+  gp.try_many_all = _gp.trymanyall ? 1 : 0;
+  gp.fine_passes = _gp.finepasses;
 }
 
 // The search of one frame on the GPU (source / reference: their level-0 pictures as device frames, or host pictures
@@ -821,13 +829,14 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
 {
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
   // [debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b[scaleCSAD]i
-  // [truemotion]b[levels]i[divide]i[dct]i[temporal]b[trymany]b[blksizeV]i[overlapV]i
+  // [truemotion]b[levels]i[divide]i[dct]i[temporal]b[trymany]b[blksizeV]i[overlapV]i[trymanyall]b[finepasses]i
   // (threads: ignored, kept so that old scripts load)
   // defaults as MAnalyse, except blksize 16 / overlap 8 (blksizeV / overlapV default to blksize / overlap as MAnalyse;
   // geometries: see mvcuda_gn_geometry_ok)
   // and chroma=false; truemotion=false changes the defaults of lambda, lsad, pnew (and so pzero), plevel and global as
   // MAnalyse
-  // dct: 0 and 5 .. 10 (1 .. 4 are errors, see the constructor); trymany as MAnalyse with trymanyall=false
+  // dct: 0 and 5 .. 10 (1 .. 4 are errors, see the constructor); trymany, trymanyall as MAnalyse; finepasses: refinement
+  // passes on the finer levels (default 0: none)
   const int blksize = args[3].AsInt(16);
   const int blksizeV = args[30].AsInt(blksize);
   const bool tm = args[24].AsBool(true);
@@ -863,5 +872,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[28].AsBool(false),                      // temporal (see MVAnalyseP::GetFrame)
     args[27].AsInt(0),                           // dct (0 SAD, 5 SATD, 6 .. 10 mixed)
     args[29].AsBool(false),                      // trymany
+    args[32].AsBool(false),                      // trymanyall
+    args[33].AsInt(0),                           // finepasses
     env);
 }

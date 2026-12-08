@@ -262,6 +262,26 @@ CPU threads; the GPU gains at HD / UHD and in whole GPU chains.
 
 The output is a normal vector clip; every consumer of vectors works unchanged.
 
+### CudaMAnalyseP
+
+`CudaMAnalyseP(clip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew, int pzero,
+int pglobal, bool global, int plevel, bool chroma, bool debug, int threads, int search, int searchparam, int pelsearch,
+int search_coarse, int badSAD, int badrange, bool meander, bool batch, int scaleCSAD, bool truemotion, int levels,
+int divide, int dct, bool temporal, bool trymany, int blksizeV, int overlapV, bool trymanyall, int finepasses)`
+
+The parallel block search (GPU only, `MAnalyseP` is an alias): every block of a level is searched at the same time,
+with the level above's vectors as candidates instead of the same level's left / top neighbours of a search in scan
+order. The parameters mean the same as in `MAnalyse`, except: defaults `blksize=16`, `overlap=8`, `chroma=false`;
+`threads` is ignored; `batch=true` runs the backward and forward searches of a frame pair in one call; `debug=true`
+prints timings. Settings the GPU cannot do are a creation error (there is no CPU path): `dct` 1 .. 4, 4:1:1 / 4:4:0
+with `chroma=true`.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `trymany` | false | as `MAnalyse`: with 2 or more levels the levels above the finest one search around every candidate of a block, the best result is kept |
+| `trymanyall` | false | as `MAnalyse`: with `trymany=true`, the finest level too |
+| `finepasses` | 0 | 0 .. 64 refinement passes after the search of every level below the coarsest: each pass gives every block its same-level neighbours' vectors of the pass before as candidates (as a search in scan order does) and searches around the best; a coherent vector spreads one block per pass. Closer to `MAnalyse`'s vectors, about 0.5 ms per pass per frame at HD (RTX 5090) |
+
 ### CudaMRecalculate
 
 The same super, format, `blksize` and `divide` / `dct` / `outfile` conditions as CudaMAnalyse, and:

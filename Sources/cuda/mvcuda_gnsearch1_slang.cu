@@ -9,7 +9,7 @@
 //   with at most pgrp_max() blocks), k_g1_plain (fewer than cells_min() blocks), k_g1_cells / k_g1_cells_b2 /
 //   k_g1_cells_g (the others and level 0: +-1 box, +-2 box, any other search; level 0 of a pel 2 super: k_g1_plain_p2,
 //   vectors in half samples, the reference's four sub-sample planes); each level writes its payload level, the next
-//   level reads its parents there (optional, MVG_GNS_FINE: refinement passes k_g1_fnbr after each level below the
+//   level reads its parents there (optional, gp->fine_passes: refinement passes k_g1_fnbr after each level below the
 //   coarsest); after
 //   level 0 the bad-block rescue (k_g1_bsel, k_g1_bres; badrange != 0); then the payload goes to pinned host memory
 //   (k_pay_out_s).
@@ -157,28 +157,6 @@ namespace
       const char *e = std::getenv("MVG_GNS_NBR");
       const int v = e ? std::atoi(e) : 8;
       return v < 0 ? 0 : (v > 64 ? 64 : v);
-    }();
-    return r;
-  }
-  // refinement passes (k_g1_fnbr) after the search of every level below the coarsest: each block measures the same level's
-  // neighbour vectors of the pass before (the candidates of a search in scan order) and searches around the best;
-  // environment MVG_GNS_FINE: the pass count (development; default 0: none, the vectors as without them)
-  int fine_passes()
-  {
-    static const int r = [] {
-      const char *e = std::getenv("MVG_GNS_FINE");
-      const int v = e ? std::atoi(e) : 0;
-      return v < 0 ? 0 : (v > 64 ? 64 : v);
-    }();
-    return r;
-  }
-  // their options (environment MVG_GNS_FOPT, development): bit 0 (default 0): the block's own vector of the pass before is
-  // one more candidate (a new vector; lower SADs, but further from the vectors of a search in scan order)
-  int fine_opt()
-  {
-    static const int r = [] {
-      const char *e = std::getenv("MVG_GNS_FOPT");
-      return e ? std::atoi(e) : 0;
     }();
     return r;
   }
@@ -491,7 +469,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     || gp->bad_range < -512 || gp->bad_range > 512
     // field shift: +-pel / 2 at pel 2 / 4; the temporal candidate: single searches only
     || gp->field_shift < -2 || gp->field_shift > 2 || (gp->field_shift != 0 && sp->pel == 1)
-    || ((gp->temporal & 1) != 0 && pair) || (gp->temporal & ~3) != 0
+    || ((gp->temporal & 1) != 0 && pair) || (gp->temporal & ~1) != 0
+    // refinement passes after each level below the coarsest
+    || gp->fine_passes < 0 || gp->fine_passes > 64
     // dct: 0 SAD, 5 SATD, 6 .. 10 SAD and SATD mixed (4x4 transforms: block sides multiples of 4)
     || (gp->dct != 0 && (gp->dct < 5 || gp->dct > 10)) || (gp->dct != 0 && (gp->blk_x % 4 != 0 || gp->blk_y % 4 != 0)))
     return -4;
@@ -552,9 +532,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   static const bool ph_on = std::getenv("MVG_GNS_PH") != nullptr;
   // temporal: the previous frame's payload (words, copied in from the caller's payload) after the rescue list
   const bool tp = (gp->temporal & 1) != 0;
-  // trymany (gp->temporal bit 1): on the levels above level 0 the level's search runs around every candidate (G1Args
-  // fopt bit 1), one wave per block there (no tile or group kernels)
-  const bool many = (gp->temporal & 2) != 0;
+  // trymany (as MAnalyse, with 2 or more levels): on the levels above level 0, with try_many_all on level 0 too, the
+  // level's search runs around every candidate (G1Args fopt bit 1), one wave per block there (no tile or group kernels)
+  const bool many = gp->try_many != 0 && nl > 1, many_all = many && gp->try_many_all != 0;
   const int o_tp = o_list + 1 + gp->n_blk_x * gp->n_blk_y;
   const int o_ph = ph_on ? o_tp + (tp ? words : 0) : -1;
   // the coarsest level's neighbour passes: only when the levels searched are fewer than the pyramid's levels down to
@@ -566,8 +546,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   const int npass = nl < levels_max ? nbr_passes() : 0;
   const int o_nbr = o_tp + (tp ? words : 0) + (ph_on ? 32 : 0);
   // the finer levels' refinement passes (off by default): their second vector area (as large as level 0's) after that
-  const int fpass = nl > 1 ? fine_passes() : 0;
-  const int fopt = fine_opt();
+  const int fpass = nl > 1 ? gp->fine_passes : 0;
   const int o_fnb = o_nbr + (npass > 0 ? 1 + 3 * nbx[nl - 1] * nby[nl - 1] : 0);
   const int pay_ints = o_fnb + (fpass > 0 ? 1 + 3 * nbx[0] * nby[0] : 0);
   const bool rescue = gp->bad_range != 0;
@@ -695,7 +674,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     a.fsh = l == 0 ? fsh_sign * gp->field_shift : 0;
     // temporal: the level's size word in the previous frame's payload
     a.o_tp = tp ? o_tp + pay_off[l] : -1;
-    a.fopt = many && l > 0 ? 2 : 0;
+    a.fopt = many && (l > 0 || many_all) ? 2 : 0;
     // the luma cost mode (DCT 1 kernels); dct 6 / 9: the finer levels' SATD weight from the coarsest level's sums
     a.dmode = gp->dct;
     a.o_dl = lchg && !top ? o_dl : -1;
@@ -876,7 +855,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       if (fp > 0)
       {
         a.o_ppay = farea(fp - 1);
-        a.fopt = (fopt & 1) | (a.fopt & 2);
         a.o_tp = -1;
         // single-form kernels (one wave per block, the level's pel); a pair runs the pass once per search, the second
         // with source and reference swapped into the second payload (pair kernels: the opposite field shift)
