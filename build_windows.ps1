@@ -27,6 +27,14 @@
                                                 # one per GPU generation, ~30 % less build time)
   .\build_windows.ps1 -CudaArch 61-virtual      # Pascal code only, JIT-compiled for the local GPU (tests those paths)
   .\build_windows.ps1 -NoCuda                    # CPU plugins + bridge + cudafilters only, about 1 minute
+  .\build_windows.ps1 -Fresh                     # wipe the build folder first (-Clean is the old name of it)
+
+  The build folder is reused: only changed sources rebuild. It holds build_stamp.txt (source tree, arguments, versions
+  of cl / MSVC toolset, nvcc, slangc, CMake, Ninja, NASM), written after a successful build. When the stamp is missing
+  or differs, the folder's contents are wiped and the build starts fresh; one output line says which:
+  "build folder: incremental" or "build folder: fresh (<reason>)". -Fresh wipes anyway (after a toolchain update in
+  place that keeps every version string, or a folder that keeps failing). A -BuildDir that is a drive root, holds the
+  source tree, contains .git, or is not empty without being a build folder is never wiped (the script stops).
 #>
 [CmdletBinding()]
 param(
@@ -40,7 +48,7 @@ param(
   [string]$VcvarsVer = '',
   [switch]$NoCuda,
   [switch]$NoVapourSynth,
-  [switch]$Clean,
+  [Alias('Clean')][switch]$Fresh,
   [string[]]$CMakeArgs = @()
 )
 $ErrorActionPreference = 'Stop'
@@ -145,9 +153,80 @@ if (-not $Nasm) { throw 'nasm.exe not found (-Nasm or NASMPATH); mvtools2 needs 
 
 $vsArgs = @()
 $vsArgs += $(if ($NoVapourSynth) { '-DMVTOOLS_VAPOURSYNTH=OFF' } else { '-DMVTOOLS_VAPOURSYNTH=ON' })
+$BuildDir = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDir))
+if ($BuildDir.Length -gt [IO.Path]::GetPathRoot($BuildDir).Length) { $BuildDir = $BuildDir.TrimEnd('\') }
 if (-not $Out) { $Out = Join-Path $BuildDir 'bin' }
 
-if ($Clean -and (Test-Path (Join-Path $BuildDir 'CMakeCache.txt'))) { Remove-Item (Join-Path $BuildDir 'CMakeCache.txt') }
+# --- build folder: incremental or fresh -----------------------------------------------------------------------------
+# The folder is reused (incremental build) only when its stamp file says it was built successfully from the same source
+# tree, with the same arguments and the same tools. CMake and Ninja do not follow every such change (another compiler,
+# CUDA toolkit or slangc, a cache variable that a later configure keeps): a missing or differing stamp wipes the
+# folder's contents first. The stamp is written after a successful build only, so an interrupted or failed first build
+# is retried fresh; a failed incremental build keeps its stamp (Ninja resumes it).
+function Get-ToolLine([string]$exe, [string[]]$toolArgs) {
+  if (-not $exe) { return 'none' }
+  $ErrorActionPreference = 'Continue'
+  $o = try { & $exe @toolArgs 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ } } catch { @('(no version output)') }
+  return "$exe | " + (@($o) -join ' | ')
+}
+$slangc = if ($env:SLANG_DIR -and (Test-Path -LiteralPath (Join-Path $env:SLANG_DIR 'bin\slangc.exe'))) {
+  Join-Path $env:SLANG_DIR 'bin\slangc.exe' } else { Find-OnPath 'slangc' }
+$stamp = [ordered]@{
+  src         = $PSScriptRoot
+  builddir    = $BuildDir
+  out         = $Out
+  config      = $Config
+  cuda        = ($cudaArgs -join ' ')
+  vapoursynth = ($vsArgs -join ' ')
+  cmakeargs   = ($CMakeArgs -join ' ')
+  cmake       = (Get-ToolLine $cmake @('--version') | Select-Object -First 1)
+  ninja       = (Get-ToolLine $ninja @('--version'))
+  nasm        = (Get-ToolLine $Nasm @('-v'))
+  cl          = $(if ($cl = Find-OnPath 'cl') { "$cl | " + (& cmd.exe /d /c "`"$cl`" 2>&1" | Select-String 'Version' | Select-Object -First 1) } else { 'none' })
+  msvc        = "$env:VCToolsInstallDir"
+  nvcc        = $(if ($Nvcc) { Get-ToolLine $Nvcc @('--version') } else { 'none' })
+  slangc      = $(if ($slangc) { Get-ToolLine $slangc @('-version') } else { 'none: the pinned release is downloaded into the build folder' })
+}
+$stampFile = Join-Path $BuildDir 'build_stamp.txt'
+$old = [ordered]@{}
+if (Test-Path -LiteralPath $stampFile) {
+  foreach ($line in [IO.File]::ReadAllLines($stampFile)) {
+    $i = $line.IndexOf('=')
+    if ($i -gt 0 -and -not $line.StartsWith('#')) { $old[$line.Substring(0, $i)] = $line.Substring($i + 1) }
+  }
+}
+$hasContent = (Test-Path -LiteralPath $BuildDir) -and (Get-ChildItem -LiteralPath $BuildDir -Force | Select-Object -First 1)
+$reason = $null
+$changed = @()
+if ($Fresh) {
+  $reason = '-Fresh'
+} elseif (-not $hasContent) {
+  $reason = 'new folder'
+} elseif ($old.Count -eq 0) {
+  $reason = 'no build stamp (folder of an older build script, or an interrupted / failed first build): one-time full build'
+} else {
+  $changed = @($stamp.Keys | Where-Object { $old[$_] -ne $stamp[$_] })
+  if ($changed.Count) { $reason = "changed: $($changed -join ', ')" }
+}
+if ($reason) {
+  Write-Host "build folder: fresh ($reason)"
+  foreach ($k in $changed) { Write-Host "  $k`n    was: $($old[$k])`n    now: $($stamp[$k])" }
+  if ($hasContent) {
+    $src = $PSScriptRoot.TrimEnd('\')
+    if ($BuildDir.TrimEnd('\') -eq [IO.Path]::GetPathRoot($BuildDir).TrimEnd('\')) { throw "refusing to wipe -BuildDir $BuildDir`: a drive root" }
+    if ($src -eq $BuildDir -or $src.StartsWith($BuildDir + '\', [StringComparison]::OrdinalIgnoreCase)) {
+      throw "refusing to wipe -BuildDir $BuildDir`: it holds the source tree"
+    }
+    if (Test-Path -LiteralPath (Join-Path $BuildDir '.git')) { throw "refusing to wipe -BuildDir $BuildDir`: it contains .git" }
+    if (-not (Test-Path -LiteralPath $stampFile) -and -not (Test-Path -LiteralPath (Join-Path $BuildDir 'CMakeCache.txt'))) {
+      throw "refusing to wipe -BuildDir $BuildDir`: not empty and not a build folder (no build_stamp.txt, no CMakeCache.txt)"
+    }
+    Get-ChildItem -LiteralPath $BuildDir -Force | Remove-Item -Recurse -Force
+  }
+} else {
+  Write-Host 'build folder: incremental'
+}
+New-Item -ItemType Directory -Force $BuildDir | Out-Null
 
 $configure = @('-G', 'Ninja', '-S', $PSScriptRoot, '-B', $BuildDir,
   "-DCMAKE_MAKE_PROGRAM=$($ninja -replace '\\','/')",
@@ -162,5 +241,10 @@ if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
 $sw = [Diagnostics.Stopwatch]::StartNew()
 & $cmake --build $BuildDir --config $Config
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
+if ($reason) {
+  $lines = @('# build_windows.ps1: the build this folder was last built with successfully; a differing one wipes it') +
+    @($stamp.Keys | ForEach-Object { "$_=$($stamp[$_])" })
+  [IO.File]::WriteAllLines($stampFile, [string[]]$lines)
+}
 Write-Host ("Built in {0:N0} s. Plugins in {1}:" -f $sw.Elapsed.TotalSeconds, $Out)
 Get-ChildItem $Out -Filter *.dll | ForEach-Object { Write-Host ("  {0,-24} {1,12:N0} bytes" -f $_.Name, $_.Length) }

@@ -97,8 +97,20 @@ installer the component "MSVC v143 - VS 2022 C++ x64/x86 build tools". CUDA 12 d
 newest installed 12.x toolkit / `CUDA_PATH` / the PATH (the first CUDA 12.8+ one), loads `vcvars64.bat` into the session
 (with CUDA: the newest MSVC 14.4x toolset, or `-VcvarsVer`), takes CMake and Ninja from Visual Studio, NASM from `-Nasm` /
 `NASMPATH` / the PATH, and passes further arguments with `-CMakeArgs '-DX=Y'`. Other switches: `-Out <dir>` (collect
-folder), `-Config Release|RelWithDebInfo|Debug`, `-NoVapourSynth`, `-Clean`. With CUDA the whole build uses the 14.4x
-toolset. By hand, from a prompt with that toolset (`vcvars64.bat -vcvars_ver=14.44`):
+folder), `-Config Release|RelWithDebInfo|Debug`, `-NoVapourSynth`, `-Fresh`. With CUDA the whole build uses the 14.4x
+toolset.
+
+The build folder (`-BuildDir`) is reused: a second build rebuilds only the changed sources. After each successful build
+the script writes `build_stamp.txt` into the folder: source tree, arguments (`-Config`, `-CudaArch`, `-CudaArchSet`,
+`-NoCuda`, `-NoVapourSynth`, `-Out`, `-CMakeArgs`) and the versions of cl / the MSVC toolset, nvcc, slangc, CMake, Ninja
+and NASM. When the stamp is missing (a new folder, a folder of an older script, an interrupted first build) or anything
+in it differs, the folder's contents are wiped and the build starts fresh; the output says which with one line
+`build folder: incremental` or `build folder: fresh (<reason>)`, listing the changed entries. `-Fresh` (old name
+`-Clean`) wipes it anyway, e.g. after a toolchain update in place that keeps every version string. A `-BuildDir` that
+is a drive root, holds the source tree, contains `.git`, or is not empty without being a build folder is never wiped
+(the script stops).
+
+By hand, from a prompt with that toolset (`vcvars64.bat -vcvars_ver=14.44`):
 
     cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_ASM_NASM_COMPILER=C:/tools/nasm/nasm.exe ^
           -DCMAKE_CUDA_COMPILER="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9/bin/nvcc.exe"
@@ -130,6 +142,12 @@ or by hand:
   branch is tested on x86-64). A C-only build for testing: `-DENABLE_INTEL_SIMD=OFF -DENABLE_NEON_SIMD=OFF`.
 * `build_linux.sh` reads `NVCC`, `CUDA_HOST_CXX`, `CUDA_ARCH`, `BUILD_TYPE`, `CMAKE_EXTRA` from the environment
   (`NVCC=none` skips libmvtools_cuda.so); CMake and Ninja can come from `pip install cmake ninja`.
+* `build_linux.sh` reuses the build folder (only changed sources rebuild). After each successful build it writes
+  `build_stamp.txt` there (source tree, all CMake arguments, versions of the C / C++ compilers, nvcc, slangc, CMake,
+  Ninja); when the stamp is missing or differs, the folder's contents are wiped and the build starts fresh, and the
+  output says which (`build folder: incremental` / `build folder: fresh (<reason>)`). `FRESH=1 ./build_linux.sh`
+  wipes it anyway. A folder that is `/`, holds the source tree, contains `.git`, or is not empty without being a build
+  folder is never wiped.
 * GPU part: `libmvtools_cuda.so` is built when a CUDA 12.8 .. 12.x compiler is found (CUDA 12.9 recommended; CUDA 13 is
   not used, it has no Pascal / Volta targets), `libcudafilters.so` always. CUDA 12.9 accepts GCC 14 and older as host
   compiler: with a newer default g++ pass `-DCMAKE_CUDA_HOST_COMPILER=g++-14` (build_linux.sh: `CUDA_HOST_CXX=g++-14`).

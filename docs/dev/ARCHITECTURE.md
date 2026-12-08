@@ -210,6 +210,12 @@ slice search with trymany = `k_stm_*`, with exhaustive radius > 3 = `k_sgx_*`; k
   Arch sets: `-CudaArchSet full` (releases: SASS 6.1-12.0 plus PTX 6.0 / 8.0) and `nightly` (default: one SASS per
   generation, faster build). The fatbinary stays uncompressed (compressed ones need R550+ drivers). slangc runs before
   nvcc (see "Kernels in Slang").
+- Build folders are reused (incremental). Both build scripts write `build_stamp.txt` into the folder after a successful
+  build (source tree, arguments, cl / MSVC toolset, gcc, nvcc, slangc, CMake, Ninja, NASM versions) and wipe the
+  folder's contents when the stamp is missing or differs, because CMake / Ninja do not follow a new toolchain or a kept
+  cache variable; `-Fresh` / `FRESH=1` forces it. The wipe refuses drive roots, the source tree, folders with `.git`
+  and non-empty folders that are not build folders. A failed incremental build keeps its stamp; an interrupted first
+  build has none and starts fresh again.
 - Linux: export only the entry points (`cmake/plugin_exports.map`; exporting everything makes `AVS_linkage` resolve to
   libavisynth's copy and crash). `dynlib::open` refuses truncated ELF files (glibc dlopen SIGBUS). Release builds in
   docker ubuntu:22.04 with dynamic libstdc++: static libstdc++ aborts when AviSynth errors cross .so boundaries.
