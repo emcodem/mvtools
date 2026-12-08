@@ -160,7 +160,11 @@ TEST_CASE("automatic conversion: same output as the explicit conversion; convert
     CHECK(pixel_type(a->GetVideoInfo()) == c.output);
     CHECK(compare(a, b) == "");
     const std::string err = avs.error_of(std::string(c.make) + ".CudaConvolution(convert=false" + conv);
-    CHECK(err.find(std::string("input format ") + c.format + " is not supported") != std::string::npos);
+    // 4:2:0 is a supported input for progressive output; the default preset is interlaced, so convert=false names that
+    if (std::string(c.format).rfind("YUV420", 0) == 0)
+      CHECK(err.find("interlaced output from 4:2:0 input is not supported") != std::string::npos);
+    else
+      CHECK(err.find(std::string("input format ") + c.format + " is not supported") != std::string::npos);
   }
 }
 
@@ -267,8 +271,8 @@ TEST_CASE("parameter errors are reported with the reason", "[avs]") {
 }
 
 // GPU token frames of the companion GPU plugins. Needs CUDACONVOLUTION_TOKEN_TEST_DIR = a folder with cudafilters.dll and
-// mvtools_cuda.dll (skipped otherwise). CudaConvolution.dll stays in the build folder: it must use the library instance
-// cudafilters loaded, not look for one next to itself.
+// the GPU library (mvtools_cuda.dll / mvtools_gpu.dll; skipped otherwise). CudaConvolution.dll opens the library from its
+// own folder, so for a GPU run that folder is the build folder of the DLL with the libraries copied next to it.
 TEST_CASE("GPU token frames: identical to ordinary frames, every frame checked", "[avs][tokens]") {
   const char* dir = std::getenv("CUDACONVOLUTION_TOKEN_TEST_DIR");
   if (!dir) SKIP("CUDACONVOLUTION_TOKEN_TEST_DIR not set");
@@ -306,13 +310,18 @@ TEST_CASE("GPU token frames: identical to ordinary frames, every frame checked",
   GetTempPathW(MAX_PATH, tmp);
   const std::wstring copy_dir = std::wstring(tmp) + L"cudaconvolution_token_test_copy";
   CreateDirectoryW(copy_dir.c_str(), nullptr);
-  const std::wstring src_lib = std::wstring(d.begin(), d.end()) + L"/mvtools_cuda.dll", copy = copy_dir + L"\\mvtools_cuda.dll";
+  // the copy of the library of the backend in use (MVTOOLS_GPU_BACKEND=vulkan: mvtools_gpu.dll)
+  const char* be = std::getenv("MVTOOLS_GPU_BACKEND");
+  const bool vk = be && std::string(be) == "vulkan";
+  const std::string lib = vk ? "mvtools_gpu.dll" : "mvtools_cuda.dll";
+  const std::wstring wlib(lib.begin(), lib.end());
+  const std::wstring src_lib = std::wstring(d.begin(), d.end()) + L"/" + wlib, copy = copy_dir + L"\\" + wlib;
   // a real copy: Windows maps a hard link of an already loaded file to the loaded module
   if (GetFileAttributesW(copy.c_str()) == INVALID_FILE_ATTRIBUTES) REQUIRE(CopyFileW(src_lib.c_str(), copy.c_str(), FALSE));
   REQUIRE(LoadLibraryW(copy.c_str()) != nullptr);
   const std::string err = avs.error_of("src8.ConvertToYUV422().ConvertBits(10).CudaUpload().CudaConvolution()");
   INFO(err);
-  CHECK(err.find("different copies of mvtools_cuda.dll") != std::string::npos);
+  CHECK(err.find("different copies of " + lib) != std::string::npos);
 }
 
 TEST_CASE("CudaConvolution_SelfTest() through the DLL: PASS on every engine of this machine", "[avs]") {
