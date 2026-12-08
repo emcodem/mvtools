@@ -3,7 +3,8 @@
 //
 // Device: the first discrete GPU with the needed features (Vulkan 1.3, buffer device addresses, timeline semaphores,
 // 8 / 16-bit storage, float32 buffer atomics, push descriptors, 32-lane subgroups), else an integrated one.
-// MVG_VK_DEVICE=<index or part of the name> picks another; MVG_VK_LOG=1 prints the choice and the kernels' pipelines.
+// GpuDevice() (mvcuda_device_select) or MVG_VK_DEVICE=<number, part of the name or PCI address> picks another
+// (mvcuda_devsel.h); the device is made at the first real use. MVG_VK_LOG=1 prints the devices and the kernels' pipelines.
 //
 // Memory: every buffer has a device address, which is the "device pointer" the host code passes around; a kernel
 // argument is bound as the buffer containing the address (push descriptor, offset = address - buffer start, which
@@ -27,6 +28,7 @@
 
 #include "mvg.h"
 #include "mvg_vk_kernels.h"
+#include "mvcuda_devsel.h"
 
 #include <algorithm>
 #include <atomic>
@@ -935,12 +937,6 @@ namespace
     return false;
   }
 
-  std::string lower(std::string s)
-  {
-    for (auto &c : s)
-      c = (char)std::tolower((unsigned char)c);
-    return s;
-  }
 
   // why device pd cannot run the kernels ("" = it can)
   std::string unsuitable(VkPhysicalDevice pd)
@@ -987,73 +983,176 @@ namespace
     return "";
   }
 
+  // ---- device choice (mvcuda_devsel.h): GpuDevice() > MVG_VK_DEVICE > the first suitable discrete GPU > any suitable
+  std::atomic<bool> g_init_started{ false }; // ready() ran (the choice is fixed)
+
+  mvdevsel::Chooser &chooser()
+  {
+    static mvdevsel::Chooser *c = [] {
+      mvdevsel::Chooser *r = new mvdevsel::Chooser;
+      r->env_name = "MVG_VK_DEVICE";
+      return r;
+    }();
+    return *c;
+  }
+
+  int auto_pick(const std::vector<mvdevsel::Dev> &d, std::string &text)
+  {
+    for (int i = 0; i < (int)d.size(); i++)
+      if (d[i].why.empty() && d[i].type == MVCUDA_DEVTYPE_DISCRETE)
+      {
+        text = "first discrete GPU";
+        return i;
+      }
+    for (int i = 0; i < (int)d.size(); i++)
+      if (d[i].why.empty())
+      {
+        text = "first suitable GPU (no suitable discrete one)";
+        return i;
+      }
+    return -1;
+  }
+
+  // the Vulkan instance (once; the device is made later by init_device): false with D().why
+  bool init_instance()
+  {
+    static std::once_flag once;
+    static bool ok = false;
+    std::call_once(once, [] {
+      Dev &d = D();
+      if (volkInitialize() != VK_SUCCESS)
+      {
+        d.why = "no Vulkan loader (vulkan-1) found";
+        return;
+      }
+      if (volkGetInstanceVersion() < VK_API_VERSION_1_3)
+      {
+        d.why = "the Vulkan loader is older than 1.3";
+        return;
+      }
+      VkApplicationInfo ai{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
+      ai.pApplicationName = "mvtools_gpu";
+      ai.apiVersion = VK_API_VERSION_1_3;
+      VkInstanceCreateInfo ci{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+      ci.pApplicationInfo = &ai;
+      const char *layer = "VK_LAYER_KHRONOS_validation";
+      if (env_on("MVG_VK_VALIDATION"))
+      {
+        ci.enabledLayerCount = 1;
+        ci.ppEnabledLayerNames = &layer;
+      }
+      if (vkCreateInstance(&ci, nullptr, &d.inst) != VK_SUCCESS)
+      {
+        d.why = "no Vulkan instance could be created";
+        return;
+      }
+      volkLoadInstanceOnly(d.inst);
+      ok = true;
+    });
+    return ok;
+  }
+
+  // the physical devices (pds) and what the choice needs of them; with_free: the free memory too
+  std::vector<mvdevsel::Dev> vk_devices(std::vector<VkPhysicalDevice> &pds, bool with_free)
+  {
+    std::vector<mvdevsel::Dev> r;
+    pds.clear();
+    if (!init_instance())
+      return r;
+    uint32_t n = 0;
+    vkEnumeratePhysicalDevices(D().inst, &n, nullptr);
+    pds.resize(n);
+    vkEnumeratePhysicalDevices(D().inst, &n, pds.data());
+    pds.resize(n);
+    for (uint32_t i = 0; i < n; i++)
+    {
+      mvdevsel::Dev x;
+      VkPhysicalDeviceProperties p;
+      vkGetPhysicalDeviceProperties(pds[i], &p);
+      x.name = p.deviceName;
+      x.type = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? MVCUDA_DEVTYPE_DISCRETE
+        : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU   ? MVCUDA_DEVTYPE_INTEGRATED
+        : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU      ? MVCUDA_DEVTYPE_VIRTUAL
+        : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU              ? MVCUDA_DEVTYPE_CPU
+                                                                   : MVCUDA_DEVTYPE_OTHER;
+      x.why = unsuitable(pds[i]);
+      uint32_t ne = 0;
+      vkEnumerateDeviceExtensionProperties(pds[i], nullptr, &ne, nullptr);
+      std::vector<VkExtensionProperties> ext(ne);
+      vkEnumerateDeviceExtensionProperties(pds[i], nullptr, &ne, ext.data());
+      if (p.apiVersion >= VK_API_VERSION_1_2)
+      {
+        VkPhysicalDeviceDriverProperties dp{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+        VkPhysicalDevicePCIBusInfoPropertiesEXT pci{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT };
+        const bool has_pci = has_ext(ext, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+        if (has_pci)
+          dp.pNext = &pci;
+        VkPhysicalDeviceProperties2 pp{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+        pp.pNext = &dp;
+        vkGetPhysicalDeviceProperties2(pds[i], &pp);
+        x.driver = dp.driverInfo;
+        if (has_pci)
+        {
+          char b[16];
+          std::snprintf(b, sizeof b, "%02x:%02x.%x", pci.pciBus & 0xff, pci.pciDevice & 0x1f, pci.pciFunction & 7);
+          x.pci = b;
+        }
+      }
+      if (x.driver.empty())
+        x.driver = std::to_string(p.driverVersion);
+      // memory: the largest device-local heap; free = budget - usage (VK_EXT_memory_budget)
+      const bool budget = with_free && p.apiVersion >= VK_API_VERSION_1_1 &&
+        has_ext(ext, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+      VkPhysicalDeviceMemoryBudgetPropertiesEXT bp{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+      VkPhysicalDeviceMemoryProperties2 mp2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 };
+      if (budget)
+      {
+        mp2.pNext = &bp;
+        vkGetPhysicalDeviceMemoryProperties2(pds[i], &mp2);
+      }
+      else
+        vkGetPhysicalDeviceMemoryProperties(pds[i], &mp2.memoryProperties);
+      for (uint32_t h = 0; h < mp2.memoryProperties.memoryHeapCount; h++)
+        if ((mp2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+            mp2.memoryProperties.memoryHeaps[h].size > x.total)
+        {
+          x.total = mp2.memoryProperties.memoryHeaps[h].size;
+          // (integrated GPUs may report a budget above the heap size: at most the heap)
+          x.free = budget ? std::min<unsigned long long>(x.total,
+                              bp.heapBudget[h] > bp.heapUsage[h] ? bp.heapBudget[h] - bp.heapUsage[h] : 0)
+                          : MVCUDA_VRAM_UNKNOWN;
+        }
+      r.push_back(x);
+    }
+    return r;
+  }
+
   bool init_device()
   {
     Dev &d = D();
     const bool log = env_on("MVG_VK_LOG");
-    if (volkInitialize() != VK_SUCCESS)
+    g_init_started = true;
+    std::vector<VkPhysicalDevice> pds;
+    const std::vector<mvdevsel::Dev> devs = vk_devices(pds, false);
+    if (d.inst == VK_NULL_HANDLE)
+      return false; // d.why: no loader / instance
+    const uint32_t n = (uint32_t)pds.size();
+    if (log)
+      for (uint32_t i = 0; i < n; i++)
+        std::fprintf(stderr, "mvtools_gpu: Vulkan device %u: %s%s%s\n", i, devs[i].name.c_str(),
+          devs[i].why.empty() ? "" : ": ", devs[i].why.c_str());
+    // the choice (fixed now, also when the device cannot be made below)
+    int pick;
+    std::string by, err;
     {
-      d.why = "no Vulkan loader (vulkan-1) found";
-      return false;
+      std::lock_guard<std::mutex> lk(chooser().m);
+      pick = chooser().resolve(devs, by, err, auto_pick);
+      if (pick >= 0)
+        chooser().take(pick, by);
     }
-    if (volkGetInstanceVersion() < VK_API_VERSION_1_3)
-    {
-      d.why = "the Vulkan loader is older than 1.3";
-      return false;
-    }
-    VkApplicationInfo ai{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
-    ai.pApplicationName = "mvtools_gpu";
-    ai.apiVersion = VK_API_VERSION_1_3;
-    VkInstanceCreateInfo ci{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
-    ci.pApplicationInfo = &ai;
-    const char *layer = "VK_LAYER_KHRONOS_validation";
-    if (env_on("MVG_VK_VALIDATION"))
-    {
-      ci.enabledLayerCount = 1;
-      ci.ppEnabledLayerNames = &layer;
-    }
-    if (vkCreateInstance(&ci, nullptr, &d.inst) != VK_SUCCESS)
-    {
-      d.why = "no Vulkan instance could be created";
-      return false;
-    }
-    volkLoadInstanceOnly(d.inst);
-    uint32_t n = 0;
-    vkEnumeratePhysicalDevices(d.inst, &n, nullptr);
-    std::vector<VkPhysicalDevice> pds(n);
-    vkEnumeratePhysicalDevices(d.inst, &n, pds.data());
-    // the choice: MVG_VK_DEVICE (index or part of the name), else the first suitable discrete GPU, else any suitable
-    const char *want = std::getenv("MVG_VK_DEVICE");
-    int pick = -1;
-    std::string reasons;
-    for (int pass = 0; pass < 2 && pick < 0; pass++)
-      for (uint32_t i = 0; i < n && pick < 0; i++)
-      {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(pds[i], &p);
-        if (want && *want)
-        {
-          char *end = nullptr;
-          const long idx = std::strtol(want, &end, 10);
-          const bool by_idx = end && *end == 0;
-          if (by_idx ? (long)i != idx : lower(p.deviceName).find(lower(want)) == std::string::npos)
-            continue;
-        }
-        else if (pass == 0 && p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
-          continue;
-        const std::string why = unsuitable(pds[i]);
-        if (log)
-          std::fprintf(stderr, "mvtools_gpu: Vulkan device %u: %s%s%s\n", i, p.deviceName, why.empty() ? "" : ": ",
-            why.c_str());
-        if (why.empty())
-          pick = (int)i;
-        else if (pass == 1 || (want && *want))
-          reasons += std::string(reasons.empty() ? "" : "; ") + p.deviceName + ": " + why;
-      }
     if (pick < 0)
     {
-      d.why = n == 0 ? "no Vulkan device" : (want && *want) ? "MVG_VK_DEVICE names no suitable device (" + reasons + ")"
-                                                             : "no suitable Vulkan device (" + reasons + ")";
+      d.why = n == 0 ? "no Vulkan device" : err;
       return false;
     }
     d.pd = pds[pick];
@@ -1345,6 +1444,7 @@ namespace
         VK_API_VERSION_MINOR(d.props.apiVersion), VK_API_VERSION_PATCH(d.props.apiVersion), d.subgroup, d.sub_ctl,
         d.max_push, d.max_push_desc, d.props.limits.maxComputeSharedMemorySize, d.host_import, d.qf, d.nq, d.coop, d.pc_ubo);
     d.why.clear();
+    mvdevsel::Chooser::announce(devs, pick, by, "Vulkan");
     return true;
   }
 
@@ -2751,6 +2851,63 @@ namespace mvg
   {
     ok = ready();
     return ok ? D().props.deviceName : D().why.c_str();
+  }
+
+  // mvcuda_device_count: 1 when there is a device to use. Before the device is made, what the choice would give now
+  // (no device is made, so GpuDevice() can still choose).
+  int vk_device_count()
+  {
+    if (g_init_started)
+      return ready() ? 1 : 0;
+    std::vector<VkPhysicalDevice> pds;
+    const std::vector<mvdevsel::Dev> d = vk_devices(pds, false);
+    std::string by, err;
+    int i;
+    {
+      std::lock_guard<std::mutex> lk(chooser().m);
+      i = chooser().resolve(d, by, err, auto_pick);
+    }
+    if (i < 0 && std::getenv("MVG_VK_DEVICE") && *std::getenv("MVG_VK_DEVICE") && !d.empty())
+      chooser().report_env_error(err);
+    return i >= 0 ? 1 : 0;
+  }
+
+  int vk_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max)
+  {
+    std::vector<VkPhysicalDevice> pds;
+    const std::vector<mvdevsel::Dev> d = vk_devices(pds, true);
+    if (info)
+    {
+      std::memset(info, 0, sizeof *info);
+      std::snprintf(info->backend, sizeof info->backend, "Vulkan");
+#ifdef _WIN32
+      std::snprintf(info->library, sizeof info->library, "mvtools_gpu.dll");
+#else
+      std::snprintf(info->library, sizeof info->library, "libmvtools_gpu.so");
+#endif
+      const uint32_t v = D().inst != VK_NULL_HANDLE ? volkGetInstanceVersion() : 0;
+      if (v)
+        std::snprintf(info->version, sizeof info->version, "Vulkan loader %u.%u.%u", VK_API_VERSION_MAJOR(v),
+          VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v));
+      else
+        std::snprintf(info->version, sizeof info->version, "%s", D().why.c_str());
+    }
+    const int n = chooser().list(d, info, out, max, auto_pick);
+    if (info && n == 0 && !info->error[0])
+      std::snprintf(info->error, sizeof info->error, "%s", D().inst == VK_NULL_HANDLE ? D().why.c_str() : "no Vulkan device");
+    return n;
+  }
+
+  int vk_device_select(const char *spec, const char *who, char *err, int err_len)
+  {
+    std::vector<VkPhysicalDevice> pds;
+    const std::vector<mvdevsel::Dev> d = vk_devices(pds, false);
+    std::string e;
+    const int r = chooser().select(d, spec, who, e);
+    if (r != 0 && d.empty() && D().inst == VK_NULL_HANDLE)
+      e = std::string(who && *who ? who : "GpuDevice") + ": " + D().why;
+    mvdevsel::copy_str(err, err_len > 0 ? (size_t)err_len : 0, e);
+    return r;
   }
 }
 

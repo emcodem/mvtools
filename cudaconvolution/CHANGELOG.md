@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `device` parameter removed (CudaConvolution and CudaConvolution_SelfTest); use `GpuDevice()`.
+- GPU choice: `GpuDevice(N)` (number, part of the name or PCI address) and `GpuDeviceList()` (clip, or a string with
+  `text=true`) are registered by CudaConvolution as by the other mvtools GPU plugins; the GPU of the process is chosen
+  with `GpuDevice` before the first GPU filter.
+
 - 4:2:0 input (YUV420P8/10/12/16) stays 4:2:0 for progressive output (preset `target.scan` = `progressive`, e.g.
   `CudaFocus`): the chroma planes get the chroma H kernel and the normal V kernel on their half height; the output
   height must be even with a chroma height that divides the input chroma height. 4:2:0 with interlaced output is

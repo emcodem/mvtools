@@ -19,6 +19,7 @@
 #include "core/selftest.h"
 #include "core/preset.h"
 #include "core/presets.h"
+#include "gpu_device_avs.h"
 
 const AVS_Linkage* AVS_linkage = nullptr;
 
@@ -546,15 +547,12 @@ int axis_factor(int n_in, int n_out, const char* what) {
   throw std::runtime_error(axis + " is not an integer ratio (" + ratio + ")" + hint);
 }
 
-// why the GPU engine cannot run on device (empty: it can)
-std::string gpu_unavailable(int device) {
+// why the GPU engine cannot run (empty: it can); the GPU is the library's (GpuDevice())
+std::string gpu_unavailable() {
   const tk::Registry& reg = tk::Registry::get();
   if (!reg.available())
     return reg.why() + ". Use CudaConvolution(..., cpu=true) to run on the CPU instead (identical output, slower).";
   if (!reg.has_conv()) return reg.why_no_conv();
-  if (device != 0)
-    return "the GPU library runs on one device (device=0; MVCUDA_DEVICE selects the CUDA device, MVG_VK_DEVICE the Vulkan "
-           "device), got device=" + std::to_string(device);
   return {};
 }
 
@@ -562,22 +560,28 @@ std::string gpu_unavailable(int device) {
 std::string gpu_info() {
   const tk::Registry& reg = tk::Registry::get();
   std::string name = reg.device_name();
+  // the device in use (device_name: CUDA device 0)
+  if (const gpudev::Lib& l = gpudev::lib(); l.list) {
+    MvCudaDeviceListInfo info{};
+    const int n = l.list(&info, nullptr, 0);
+    std::vector<MvCudaDeviceEntry> d(static_cast<size_t>(std::max(n, 0)));
+    if (n > 0 && info.chosen >= 0 && info.chosen < l.list(nullptr, d.data(), n)) name = d[info.chosen].name;
+  }
   if (name.find("(Vulkan)") == std::string::npos) name += std::string(" (") + reg.backend() + ")";
   return name;
 }
 
 AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment* env) {
-  // args: c, width, height, preset, field_order, clip_min, clip_max, device, cpu, threads, convert, token_out
+  // args: c, width, height, preset, field_order, clip_min, clip_max, cpu, threads, convert, token_out
   PClip clip = args[0].AsClip();
   const int width = args[1].AsInt(0), height = args[2].AsInt(0);  // 0: not given
   const char* preset = args[3].AsString(nullptr);
   const char* field_order = args[4].AsString(nullptr);
   const int clip_min = args[5].AsInt(-1), clip_max = args[6].AsInt(-1);  // -1: no clipping
-  const int device = args[7].AsInt(0);
-  const bool cpu = args[8].AsBool(false);
+  const bool cpu = args[7].AsBool(false);
   // CPU engine threads per frame: default all hardware threads (with Prefetch(N) at the end, threads=1 avoids
   // oversubscription); no effect on the GPU engine
-  int threads = args[9].AsInt(0);
+  int threads = args[8].AsInt(0);
   if (threads < 0) env->ThrowError("CudaConvolution: threads must be >= 0 (0 = all hardware threads), got %d.", threads);
   if (threads == 0) threads = std::max(1u, std::thread::hardware_concurrency());
   if ((args[5].Defined() && clip_min < 0) || (args[6].Defined() && clip_max < 0))
@@ -609,18 +613,19 @@ AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment
     if (fo != "tff" && fo != "bff") env->ThrowError("CudaConvolution: field_order must be \"tff\" or \"bff\", got \"%s\"", field_order);
     p.tff = fo == "tff";
   }
-  if (args[10].AsBool(true)) clip = to_supported(clip, p.interlaced, env);
+  if (args[9].AsBool(true)) clip = to_supported(clip, p.interlaced, env);
 
   if (!cpu) {
-    const std::string why = gpu_unavailable(device);
+    const std::string why = gpu_unavailable();
     if (!why.empty()) env->ThrowError("CudaConvolution: GPU engine not available: %s", why.c_str());
   }
-  return new CudaConvolution(clip, std::move(p), clip_min, clip_max, cpu ? -1 : device, threads, args[11].AsBool(false), env);
+  // engine: 0 = the GPU library's device (GpuDevice()), -1 = CPU
+  return new CudaConvolution(clip, std::move(p), clip_min, clip_max, cpu ? -1 : 0, threads, args[10].AsBool(false), env);
 }
 
 AVSValue __cdecl cudaconvolution_version(AVSValue, void*, IScriptEnvironment* env) {
   std::string v = "CudaConvolution " CUDACONVOLUTION_VERSION;
-  const std::string why = gpu_unavailable(0);
+  const std::string why = gpu_unavailable();
   v += why.empty() ? " - GPU: " + gpu_info() : " - GPU not available: " + why;
   const tk::Registry& reg = tk::Registry::get();
   v += reg.available() ? " - GPU token frames: available (" + std::string(reg.lib_name()) + " API " +
@@ -630,8 +635,7 @@ AVSValue __cdecl cudaconvolution_version(AVSValue, void*, IScriptEnvironment* en
 }
 
 // Runs the embedded test vectors through every engine; one line per engine, e.g. "GPU: 18/18 OK (<device>)".
-AVSValue __cdecl cudaconvolution_selftest(AVSValue args, void*, IScriptEnvironment* env) {
-  const int device = args[0].AsInt(0);
+AVSValue __cdecl cudaconvolution_selftest(AVSValue, void*, IScriptEnvironment* env) {
   std::string report = "CudaConvolution " CUDACONVOLUTION_VERSION " self-test";
   bool all_ok = true;
   auto run = [&](const char* label, const cudaconvolution::EngineFn& fn, const cudaconvolution::EngineFn8& fn8 = {}) {
@@ -662,7 +666,7 @@ AVSValue __cdecl cudaconvolution_selftest(AVSValue args, void*, IScriptEnvironme
   run("CPU scalar", cpu(cudaconvolution::CpuPath::Scalar));
   if (cudaconvolution::cpu_has_avx2_fma()) run("CPU AVX2", cpu(cudaconvolution::CpuPath::Avx2));
   else report += "\nCPU AVX2: not available on this CPU (scalar path is used)";
-  if (const std::string why = gpu_unavailable(device); why.empty()) {
+  if (const std::string why = gpu_unavailable(); why.empty()) {
     run(("GPU " + gpu_info()).c_str(),
         [](const cudaconvolution::ConstFrame& a, const cudaconvolution::ConstFrame& b, const cudaconvolution::Frame& o,
            const Preset& p) { library_frame<uint16_t>(a, b, o, p); },
@@ -696,8 +700,9 @@ extern "C" __declspec(dllexport) const char* __stdcall AvisynthPluginInit3(IScri
     env->AddFunction("CudaConvolution_SelfTest", ".*", too_old_avisynth, nullptr);
     return "CudaConvolution: needs AviSynth+ 3.7 or newer";
   }
-  env->AddFunction("CudaConvolution", "c[width]i[height]i[preset]s[field_order]s[clip_min]i[clip_max]i[device]i[cpu]b[threads]i[convert]b[token_out]b", create_cudaconvolution, nullptr);
+  env->AddFunction("CudaConvolution", "c[width]i[height]i[preset]s[field_order]s[clip_min]i[clip_max]i[cpu]b[threads]i[convert]b[token_out]b", create_cudaconvolution, nullptr);
   env->AddFunction("CudaConvolution_Version", "", cudaconvolution_version, nullptr);
-  env->AddFunction("CudaConvolution_SelfTest", "[device]i", cudaconvolution_selftest, nullptr);
+  env->AddFunction("CudaConvolution_SelfTest", "", cudaconvolution_selftest, nullptr);
+  gpudev::register_functions(env);  // GpuDevice, GpuDeviceList (as the other mvtools GPU plugins: the GPU of the process)
   return "CudaConvolution: progressive UHD/HD -> interlaced 1080i resampler";
 }

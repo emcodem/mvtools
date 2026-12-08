@@ -1,6 +1,7 @@
 // Pooled device memory, stream pool and the super frames kept with device frames, of mvtools_cuda.dll.
 
 #include "mvcuda_internal.h"
+#include "mvcuda_devsel.h"
 #include "mvg.h"
 
 #include <atomic>
@@ -24,35 +25,211 @@ namespace mvc
       int count = 0;
     };
 
+#ifndef MVG_VULKAN
+    // the device choice (mvcuda_devsel.h): GpuDevice() > MVCUDA_DEVICE > the first device with compute capability 6.0
+    mvdevsel::Chooser &chooser()
+    {
+      static mvdevsel::Chooser *c = [] {
+        mvdevsel::Chooser *r = new mvdevsel::Chooser;
+        r->env_name = "MVCUDA_DEVICE";
+        return r;
+      }();
+      return *c;
+    }
+    std::atomic<bool> g_fixed{ false };
+
+    int auto_pick(const std::vector<mvdevsel::Dev> &d, std::string &text)
+    {
+      text = "first device with compute capability 6.0 or newer";
+      for (int i = 0; i < (int)d.size(); i++)
+        if (d[i].why.empty())
+          return i;
+      return -1;
+    }
+
+    int usable_in(const std::vector<mvdevsel::Dev> &d)
+    {
+      int n = 0;
+      for (auto &x : d)
+        n += x.why.empty();
+      return n;
+    }
+
+#if CUDART_VERSION >= 12050
+    // free memory of a device without making it current or keeping a context: its primary context is retained (made
+    // when no one has it) and released again
+    unsigned long long free_mem(int i)
+    {
+      typedef int (*Retain)(void **, int);
+      typedef int (*Release)(int);
+      typedef int (*Push)(void *);
+      typedef int (*Pop)(void **);
+      typedef int (*MemInfo)(size_t *, size_t *);
+      typedef int (*DevGet)(int *, int);
+      void *f[6] = {};
+      const char *names[6] = { "cuDevicePrimaryCtxRetain", "cuDevicePrimaryCtxRelease", "cuCtxPushCurrent",
+        "cuCtxPopCurrent", "cuMemGetInfo", "cuDeviceGet" };
+      for (int k = 0; k < 6; k++)
+      {
+        cudaDriverEntryPointQueryResult q;
+        if (cudaGetDriverEntryPointByVersion(names[k], &f[k], 12000, cudaEnableDefault, &q) != cudaSuccess ||
+            q != cudaDriverEntryPointSuccess || !f[k])
+          return MVCUDA_VRAM_UNKNOWN;
+      }
+      int dev = 0;
+      if (((DevGet)f[5])(&dev, i) != 0)
+        return MVCUDA_VRAM_UNKNOWN;
+      void *ctx = nullptr;
+      if (((Retain)f[0])(&ctx, dev) != 0)
+        return MVCUDA_VRAM_UNKNOWN;
+      unsigned long long r = MVCUDA_VRAM_UNKNOWN;
+      if (((Push)f[2])(ctx) == 0)
+      {
+        size_t fr = 0, tot = 0;
+        if (((MemInfo)f[4])(&fr, &tot) == 0)
+          r = fr;
+        void *old = nullptr;
+        ((Pop)f[3])(&old);
+      }
+      ((Release)f[1])(dev);
+      return r;
+    }
+#else
+    unsigned long long free_mem(int) { return MVCUDA_VRAM_UNKNOWN; }
+#endif
+
+    // the CUDA devices; with_free: their free memory too (creates no lasting context)
+    std::vector<mvdevsel::Dev> cuda_devices(bool with_free)
+    {
+      std::vector<mvdevsel::Dev> d;
+      int n = 0;
+      if (cudaGetDeviceCount(&n) != cudaSuccess)
+        return d;
+      int drv = 0;
+      cudaDriverGetVersion(&drv);
+      char dv[32];
+      std::snprintf(dv, sizeof dv, "CUDA %d.%d", drv / 1000, drv % 1000 / 10);
+      for (int i = 0; i < n; i++)
+      {
+        mvdevsel::Dev x;
+        cudaDeviceProp p;
+        if (cudaGetDeviceProperties(&p, i) != cudaSuccess)
+        {
+          x.name = "?";
+          x.why = "its properties cannot be read";
+          d.push_back(x);
+          continue;
+        }
+        x.name = p.name;
+        char pci[16];
+        std::snprintf(pci, sizeof pci, "%02x:%02x.0", p.pciBusID & 0xff, p.pciDeviceID & 0x1f);
+        x.pci = pci;
+        x.driver = dv;
+        x.type = p.integrated ? MVCUDA_DEVTYPE_INTEGRATED : MVCUDA_DEVTYPE_DISCRETE;
+        x.total = (unsigned long long)p.totalGlobalMem;
+        // compute capability 6.0 (Pascal) or newer: the oldest the device code has paths for (MVC_ARCH_BELOW)
+        if (p.major < 6)
+          x.why = "compute capability " + std::to_string(p.major) + "." + std::to_string(p.minor) + " (needs 6.0 or newer)";
+        if (with_free)
+          x.free = free_mem(i);
+        d.push_back(x);
+      }
+      return d;
+    }
+
+    // the device in use: fixed at the first real use of the GPU
+    const DeviceChoice &device_choice()
+    {
+      static const DeviceChoice c = [] {
+        DeviceChoice r;
+        const std::vector<mvdevsel::Dev> d = cuda_devices(false);
+        std::string by, err;
+        {
+          std::lock_guard<std::mutex> lk(chooser().m);
+          r.index = chooser().resolve(d, by, err, auto_pick);
+          if (r.index >= 0)
+            chooser().take(r.index, by);
+        }
+        if (r.index >= 0)
+        {
+          r.count = usable_in(d);
+          mvdevsel::Chooser::announce(d, r.index, by, "CUDA");
+        }
+        else if (!d.empty() && usable_in(d) > 0)
+          chooser().report_env_error(err);
+        g_fixed = true;
+        return r;
+      }();
+      return c;
+    }
+#else
+    // the Vulkan library: its one device (the choice is mvg_vk.cpp's)
     const DeviceChoice &device_choice()
     {
       static const DeviceChoice c = [] {
         DeviceChoice r;
         int n = 0;
-        if (cudaGetDeviceCount(&n) != cudaSuccess)
-          return r;
-        const char *e = std::getenv("MVCUDA_DEVICE");
-        const int wanted = e ? std::atoi(e) : -1;
-        for (int i = 0; i < n; i++)
-        {
-          cudaDeviceProp p;
-          // compute capability 6.0 (Pascal) or newer: the oldest the device code has paths for (MVC_ARCH_BELOW)
-          if (cudaGetDeviceProperties(&p, i) != cudaSuccess || p.major < 6)
-            continue;
-          r.count++;
-          if (r.index < 0 && (wanted < 0 || wanted == i))
-            r.index = i;
-        }
+        if (cudaGetDeviceCount(&n) == cudaSuccess && n > 0)
+          r.index = 0, r.count = 1;
         return r;
       }();
       return c;
     }
+#endif
   }
 
   int usable_device_count()
   {
+#ifndef MVG_VULKAN
+    // before the first use: what the choice would give now (does not fix it, so GpuDevice() can still choose)
+    if (!g_fixed)
+    {
+      const std::vector<mvdevsel::Dev> d = cuda_devices(false);
+      std::string by, err;
+      int i;
+      {
+        std::lock_guard<std::mutex> lk(chooser().m);
+        i = chooser().resolve(d, by, err, auto_pick);
+      }
+      if (i < 0 && usable_in(d) > 0)
+        chooser().report_env_error(err);
+      return i >= 0 ? usable_in(d) : 0;
+    }
+#endif
     return device_choice().index >= 0 ? device_choice().count : 0;
   }
+
+#ifndef MVG_VULKAN
+  int device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max)
+  {
+    const std::vector<mvdevsel::Dev> d = cuda_devices(true);
+    if (info)
+    {
+      std::memset(info, 0, sizeof *info);
+      int drv = 0, rt = 0;
+      cudaDriverGetVersion(&drv);
+      cudaRuntimeGetVersion(&rt);
+      std::snprintf(info->backend, sizeof info->backend, "CUDA");
+#ifdef _WIN32
+      std::snprintf(info->library, sizeof info->library, "mvtools_cuda.dll");
+#else
+      std::snprintf(info->library, sizeof info->library, "libmvtools_cuda.so");
+#endif
+      std::snprintf(info->version, sizeof info->version, "driver CUDA %d.%d, runtime %d.%d", drv / 1000, drv % 1000 / 10,
+        rt / 1000, rt % 1000 / 10);
+    }
+    return chooser().list(d, info, out, max, auto_pick);
+  }
+
+  int device_select(const char *spec, const char *who, char *err, int err_len)
+  {
+    const std::vector<mvdevsel::Dev> d = cuda_devices(false);
+    std::string e;
+    const int r = chooser().select(d, spec, who, e);
+    mvdevsel::copy_str(err, err_len > 0 ? (size_t)err_len : 0, e);
+    return r;
+  }
+#endif
 
   bool use_device()
   {

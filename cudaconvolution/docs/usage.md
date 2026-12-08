@@ -52,7 +52,7 @@ instead of one after the other. Example: `QTGMC(...).Prefetch(8).CudaSplatFps(60
 (RTX 5050, 1080i25 -> 1080i29.97: 0.91x -> 1.16x real time).
 
 `CudaConvolution(clip c, int "width", int "height", string "preset", string "field_order", int "clip_min", int "clip_max",
-int "device", bool "cpu", int "threads", bool "convert", bool "token_out")`
+bool "cpu", int "threads", bool "convert", bool "token_out")`
 
 | parameter | default | meaning |
 |---|---|---|
@@ -60,11 +60,14 @@ int "device", bool "cpu", int "threads", bool "convert", bool "token_out")`
 | `preset` | built-in `balanced` | path to your own preset file (JSON) to use instead |
 | `field_order` | `"tff"` | `"tff"` or `"bff"` |
 | `clip_min`, `clip_max` | none | output limits for all planes, in the input's bit depth (e.g. 10 bit: `clip_min=64, clip_max=940`). Without them only the storage range applies (0..1023 at 10 bit) |
-| `device` | 0 | must be 0: the GPU library uses one device per process, chosen with the environment variable `MVCUDA_DEVICE` (CUDA) or `MVG_VK_DEVICE` (Vulkan) |
 | `cpu` | false | true: CPU engine instead of the GPU |
 | `threads` | 0 = all | CPU engine worker threads per frame (results identical for any value); use 1 only with a `Prefetch(N)` after CudaConvolution |
 | `convert` | true | unsupported input formats are converted automatically (see below); false: stop with an error instead |
 | `token_out` | false | true: return GPU token frames (see "GPU token frames" below); needs the GPU engine (not `cpu=true`) |
+
+The GPU is the one of the whole process: to use another than the automatic choice, put `GpuDevice(N)` (number,
+part of the name or PCI address, see `GpuDeviceList()`) before the first GPU filter of the script. Both functions come
+with CudaConvolution and the other mvtools GPU plugins (mvtools2 `Documentation/gpu.md`, "Choosing the GPU").
 
 ### GPU token frames (optional)
 

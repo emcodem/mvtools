@@ -54,8 +54,8 @@ nothing changes.
   `CudaNVENCAnalyse`). MAnalyse searches without a Vulkan kernel (ChromaMotion, trymany, temporal predictor clips: QTGMC
   Slower and up) compute those frames on the CPU, with the same vectors.
 - Slower than CUDA on the same NVIDIA card (RTX 5090, QTGMC SD Fast about 2.3 instead of 1.4 ms per frame).
-- Device: the first suitable discrete GPU, else any suitable one; `MVG_VK_DEVICE` (index or part of the name) picks one.
-  `mvtools_gpu: using Vulkan device ...` on stderr shows the choice.
+- Device: the first suitable discrete GPU, else any suitable one; `GpuDevice()` or `MVG_VK_DEVICE` picks another (see
+  "Choosing the GPU"). `mvtools gpu: using device ...` on stderr shows the choice.
 - CudaConvolution has its own Vulkan build, `CudaConvolution_vk.dll`: load it instead of `CudaConvolution.dll`, never
   both (they register the same functions).
 
@@ -78,7 +78,8 @@ Requirements:
   VapourSynth has no script globals: the CPU fallback is switched with the environment variable `CUDA_CPU_FALLBACK`; for the limits of their CPU fallbacks under VapourSynth and
   `MVBRIDGE_FALLBACK` see README "VapourSynth".
 - An NVIDIA GPU with compute capability 6.0 or newer (GTX 10xx / Pascal, Volta, RTX 20xx .. 50xx); older cards count as
-  "no usable device". The first usable device is used; `MVCUDA_DEVICE=n` picks another. Pascal / Volta are verified
+  "no usable device". The first usable device is used; `GpuDevice()` or `MVCUDA_DEVICE` picks another (see
+  "Choosing the GPU"). Pascal / Volta are verified
   only as PTX 6.1 on an RTX 50xx, not yet on real 6.x / 7.0 hardware.
 - Windows: hardware-accelerated GPU scheduling on (Settings > System > Display > Graphics > Change default graphics
   settings; a restart is needed after changing it). The GPU work of the frames in flight (`Prefetch`) only runs at the
@@ -88,6 +89,43 @@ Requirements:
 - `CudaNNEDI3` needs the nnedi3 weights: from a loaded `plugins_JPSDR.dll` (nnedi3), else `nnedi3_weights.bin` next to
   cudafilters (under AviSynth+ its CPU fallback still needs nnedi3 itself). `CudaKeepOnlyBobShimmerFixes` needs
   `QTGMC.avsi` (`QTGMC_KeepOnlyBobShimmerFixes`) with masktools2 and RgTools loaded.
+
+## Choosing the GPU
+
+A process uses one GPU for all GPU plugins (mvtools2, cudafilters, splatfps, CudaConvolution). Without any setting the
+choice is automatic, as before: CUDA takes the first device with compute capability 6.0 or newer, Vulkan the first
+suitable discrete GPU, else any suitable one. Two script functions (registered by every GPU plugin) show and change it:
+
+```
+GpuDeviceList()             # a clip showing the GPU backend and its devices (like Version())
+GpuDeviceList(text=true)    # the same as a string
+GpuDevice(1)                # use device 1 of the list
+GpuDevice("5090")           # ... or the device whose name contains this text (case-insensitive)
+GpuDevice("02:00.0")        # ... or the device at this PCI address (bus:device.function, as in the list)
+```
+
+- `GpuDevice` must come before the first GPU filter of the script. The device is fixed when the GPU is first used;
+  after that, or after an earlier `GpuDevice` with another device, `GpuDevice` stops the script with an error
+  (`GpuDevice(1): the GPU is already in use on device 0 "..."; put GpuDevice() before the first GPU filter`). The same
+  device again is fine. It returns the device number.
+- One or two digits are a device number; three or more (`GpuDevice(5090)`, `"5090"`) are a part of the name. A name
+  that matches more than one device (two cards of the same model) is an error that lists the matches; use the number
+  or the PCI address then. A device the library cannot use (old GPU, missing Vulkan features) is an error too.
+- Precedence: `GpuDevice` > the environment variable (`MVG_VK_DEVICE` for Vulkan, `MVCUDA_DEVICE` for CUDA, same
+  forms: number, part of the name or PCI address, same errors) > the automatic choice.
+- The numbers are those of the backend in use (CUDA and Vulkan may number the same cards differently): take them from
+  `GpuDeviceList()` of the same setup (`MVTOOLS_GPU_BACKEND` included).
+- `GpuDeviceList` columns: number, name, VRAM total and free (Vulkan: free = the driver's memory budget, `-` when the
+  driver does not report it), driver (Vulkan: the driver version; CUDA: the CUDA version of the driver), PCI address,
+  type (discrete / integrated), and why a device cannot be used. `*` marks the device that is in use, or would be used
+  if a GPU filter started now, with how it was chosen. The first line names the backend, library and its versions.
+  Listing does not fix the choice: `GpuDeviceList()` before `GpuDevice()` is fine.
+- The list is also written to stderr (ffmpeg and vspipe show it; stdout is left alone, it may carry the video). When
+  the GPU is first used, one line on stderr tells the choice, e.g.
+  `mvtools gpu: using device 0 "NVIDIA GeForce RTX 5090" (Vulkan, PCI 01:00.0), automatic choice: first discrete GPU`.
+- VapourSynth: `core.mvpf.GpuDevice("1")` (the device as a string: name, PCI address or number) and
+  `core.mvpf.GpuDeviceList()`, which returns the list as text (there are no text clips under VapourSynth) and writes
+  it to stderr. The functions sit in the namespace of the GPU plugin VapourSynth loads first (`mvpf`, `cuda`, ...).
 
 ## Token frames
 
@@ -606,8 +644,8 @@ Read once per process.
 | Variable | Effect |
 |---|---|
 | `MVTOOLS_GPU_BACKEND` | `cuda` or `vulkan`: which GPU library the plugins load (default: `mvtools_cuda` when it finds an NVIDIA GPU, else `mvtools_gpu`, see "Vulkan") |
-| `MVG_VK_DEVICE` | Vulkan library only: the device to use, by index or part of its name |
-| `MVCUDA_DEVICE=n` | Use CUDA device n (it must have compute capability 6.0 or newer) |
+| `MVG_VK_DEVICE` | Vulkan library only: the device to use, by number, part of its name or PCI address (`GpuDevice()` in the script takes precedence; see "Choosing the GPU") |
+| `MVCUDA_DEVICE` | CUDA library only: the device to use, by number, part of its name or PCI address (it must have compute capability 6.0 or newer; `GpuDevice()` takes precedence) |
 | `MVCUDA_CACHE_MB=n` | Fixed byte budget of the device frame registry (token frames, uploaded pictures and the super pyramids kept with them), in MB. Default: automatic; starts at 256 MB (or 128 frames, whichever is larger, at most 1024 MB) and grows while frames have to be made again, up to a third of the free device memory at first use, at most 4096 |
 | `MVCUDA_WAVE=0` | MAnalyse with `meander=false` uses the slice kernel instead of the wavefront kernel (for comparisons) |
 | `MVCUDA_SPIN` | Waits for the GPU spin a CPU core instead of sleeping |

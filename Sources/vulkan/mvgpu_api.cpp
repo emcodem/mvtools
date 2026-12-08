@@ -18,16 +18,25 @@
 namespace mvg
 {
   const char *vk_device_name(bool &ok);
+  int vk_device_count();
+  int vk_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max);
+  int vk_device_select(const char *spec, const char *who, char *err, int err_len);
 }
 
 extern "C" int mvcuda_api_version() { return MVCUDA_API_VERSION; }
 
-// the Vulkan device (1) or none; which filters can use it: mvcuda_features
-extern "C" int mvcuda_device_count()
+// the Vulkan device (1) or none; which filters can use it: mvcuda_features. Does not make the device (the choice stays
+// open for GpuDevice() until the first real use).
+extern "C" int mvcuda_device_count() { return mvg::vk_device_count(); }
+
+extern "C" int mvcuda_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max)
 {
-  bool ok = false;
-  mvg::vk_device_name(ok);
-  return ok ? 1 : 0;
+  return mvg::vk_device_list(info, out, max);
+}
+
+extern "C" int mvcuda_device_select(const char *spec, const char *who, char *err, int err_len)
+{
+  return mvg::vk_device_select(spec, who, err, err_len);
 }
 
 // the features with Vulkan kernels (the plugins take the CPU path or report an error for the others); for tests,

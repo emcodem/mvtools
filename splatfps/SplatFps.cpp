@@ -30,6 +30,7 @@
 #include "avisynth.h"
 #include "dyn_lib.h"
 #include "mvcuda.h"
+#include "gpu_device_avs.h"
 #include "core/splat_core.h"
 #include "core/splat_me.h"
 #include "core/splat_motion.h"
@@ -667,5 +668,6 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   env->AddFunction("SplatFps", sig_cpu.c_str(), Create_SplatFps, 0);
   env->AddFunction("CudaSplatFps", sig_gpu.c_str(), Create_CudaSplatFps, 0);
   splat_register_analyse(env);
+  gpudev::register_functions(env); // GpuDevice, GpuDeviceList (as mvtools2: the GPU of the process)
   return "splatfps: motion-compensated frame-rate conversion (SplatFps, CudaSplatFps, SplatAnalyse)";
 }

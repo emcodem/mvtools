@@ -64,6 +64,7 @@
 #include <stdint.h>
 #include <cstdlib>
 #include <string>
+#include "cuda/gpu_device_avs.h"
 
 // user_data bit of the MDegrain1..6 registrations: the CudaMDegrain1..6 names (the other filters: user_data != nullptr)
 static constexpr intptr_t CUDA_FLAG = 0x100;
@@ -842,6 +843,7 @@ AvisynthPluginInit3(IScriptEnvironment* env, const AVS_Linkage* const vectors) {
   env->AddFunction("MRestoreVect", "c[index]i", Create_MRestoreVect, 0);
   env->AddFunction("MScaleVect", "c[scale]f[scaleV]f[mode]i[flip]b[adjustSubPel]b[bits]i", Create_MScaleVect, 0);
   env->AddFunction("MTempDir", "", Create_MTempDir, 0);
+  gpudev::register_functions(env); // GpuDevice, GpuDeviceList
   //	env->AddFunction("MVFinest",     "c[isse]b", Create_MVFinest, 0);
   return("MVTools : set of tools based on a motion estimation engine");
 }

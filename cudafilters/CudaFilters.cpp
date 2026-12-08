@@ -9,6 +9,7 @@
 
 #include "CudaCommon.h"
 #include "dyn_lib.h"
+#include "gpu_device_avs.h"
 
 #include <atomic>
 #include <cctype>
@@ -516,5 +517,6 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   env->AddFunction("CudaQtgmcBinomial0", "c[luma_threshold]i[chroma_threshold]i[scenechange]i[chroma]b", Create_CudaQtgmcBinomial0, 0);
   env->AddFunction("CudaNVOFAnalyse", "c[isb]b[delta]i[blksize]i[blksizeV]i[overlap]i[overlapV]i[pel]i[hpad]i[vpad]i[chroma]b[preset]i", Create_CudaNVOFAnalyse, 0);
   env->AddFunction("CudaNVOFAvailable", "", Create_CudaNVOFAvailable, 0);
+  gpudev::register_functions(env); // GpuDevice, GpuDeviceList (as mvtools2: the GPU of the process)
   return "cudafilters: GPU filters for AviSynth+ (token frames through mvtools_cuda.dll)";
 }

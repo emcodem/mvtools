@@ -54,8 +54,8 @@ CudaConvolution(width=1920, height=1080)       # -> 1920x1080 interlaced R/2, TF
 ```
 
 `CudaConvolution(clip c, int "width", int "height", string "preset", string "field_order", int "clip_min", int "clip_max",
-int "device", bool "cpu", int "threads", bool "convert", bool "token_out")`,
-`CudaConvolution_SelfTest(int "device")`, `CudaConvolution_Version()`. `preset` = path to an own preset file (format:
+bool "cpu", int "threads", bool "convert", bool "token_out")`,
+`CudaConvolution_SelfTest()`, `CudaConvolution_Version()`; the GPU is chosen with `GpuDevice(N)` (see `docs/usage.md`). `preset` = path to an own preset file (format:
 `presets/balanced.json`, regenerate the designed factors with `python -I tools/design_taps.py`).
 
 ## Layout

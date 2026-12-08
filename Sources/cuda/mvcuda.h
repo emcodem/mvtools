@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 37
+#define MVCUDA_API_VERSION 38
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -832,6 +832,48 @@ typedef struct
 MVCUDA_API int mvcuda_degrain_vec(const MvCudaBlockGeom *g, int level, unsigned long long src, const unsigned long long *ref_b,
   const unsigned long long *ref_f, const MvCudaDegrainVectors *v, int plane_mask, unsigned long long producer, int frame,
   MvCudaTokenHeader *out);
+
+// ---- Device choice (API 38; optional for the plugins) -----------------------------------------------------------------
+// The library uses one device per process. It is chosen, in this order, by mvcuda_device_select (the script function
+// GpuDevice), the environment variable (MVCUDA_DEVICE for CUDA, MVG_VK_DEVICE for Vulkan), else automatically (CUDA: the
+// first device with compute capability 6.0 or newer; Vulkan: the first suitable discrete GPU, else any suitable one). A
+// device is named by its number in the backend's list (one or two digits), a part of its name (case-insensitive, must
+// match one device; three or more digits count as a name part, "5090") or its PCI address ("01:00.0"). The choice is
+// fixed when the device is created (the first real use of the GPU).
+#define MVCUDA_DEVTYPE_OTHER 0
+#define MVCUDA_DEVTYPE_DISCRETE 1
+#define MVCUDA_DEVTYPE_INTEGRATED 2
+#define MVCUDA_DEVTYPE_VIRTUAL 3
+#define MVCUDA_DEVTYPE_CPU 4
+#define MVCUDA_VRAM_UNKNOWN (~0ull)
+typedef struct
+{
+  char name[256];
+  char pci[16];       // "bb:dd.f" (hex), "" when the driver does not say
+  char driver[64];    // driver version
+  char unusable[192]; // why this library cannot use the device, "" = it can
+  int type;           // MVCUDA_DEVTYPE_*
+  unsigned long long vram_total, vram_free; // bytes; MVCUDA_VRAM_UNKNOWN when not known
+} MvCudaDeviceEntry;
+typedef struct
+{
+  char backend[16];    // "CUDA" or "Vulkan"
+  char library[64];    // file name of the library
+  char version[128];   // API / driver versions of the backend
+  int chosen;          // the device in use, or the one that would be used now; -1 when there is none (see error)
+  int in_use;          // 1: the device is created and the choice fixed
+  char chosen_by[160]; // "chosen by GpuDevice(0)", "chosen by MVG_VK_DEVICE=1", "automatic choice: first discrete GPU"
+  char error[512];     // chosen -1: why
+} MvCudaDeviceListInfo;
+
+// The backend's devices, numbered as the choice takes them: fills info (optional) and at most max entries of out
+// (optional); returns the number of devices (0 = none, e.g. no driver). Does not create the device or fix the choice.
+MVCUDA_API int mvcuda_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max);
+
+// Chooses the device named by spec (number, part of the name, PCI address) for this process; who names the caller in
+// the messages (e.g. "GpuDevice(1)"). 0 = done (also when the same device was chosen before); -1 = not possible (no such
+// device, more than one matches, the device cannot be used, another device is in use or was chosen): message in err.
+MVCUDA_API int mvcuda_device_select(const char *spec, const char *who, char *err, int err_len);
 
 #ifdef __cplusplus
 }

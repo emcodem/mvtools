@@ -69,6 +69,16 @@ extern "C" int mvcuda_device_count()
   return mvc::usable_device_count();
 }
 
+extern "C" int mvcuda_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max)
+{
+  return mvc::device_list(info, out, max);
+}
+
+extern "C" int mvcuda_device_select(const char *spec, const char *who, char *err, int err_len)
+{
+  return mvc::device_select(spec, who, err, err_len);
+}
+
 extern "C" unsigned mvcuda_features(void)
 {
   // all (the hardware engines report their own availability); MVCUDA_FEATURES (a number) limits them for tests
