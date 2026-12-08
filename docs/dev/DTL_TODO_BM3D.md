@@ -131,4 +131,27 @@ TESTFILES\DTL_ma_s_ncs.mp4 (1080p 24p).
   MDegrainN at equal detail, one or two passes. tr 12 two-pass speed fixed (input frame cache hints; the vector
   frames were searched twice).
   The chroma check (S4c-1) turned Dancers V at tr 12 with the final pass from -0.4 / -1.3 dB into +0.6 / +0.4 dB.
-  Open: pel 4, ghosting of low-contrast fast objects (MDegrainN too), the gap to a clean ref (+1.8 dB Y: room for a better first pass).
+  Open: ghosting of low-contrast fast objects (MDegrainN too), the gap to a clean ref (+1.8 dB Y: room for a better first pass).
+
+## Decision: no pel 4 in CudaMDegrain3D (user, 2026-12-09)
+
+Pel 4 does not pay off; CudaMDegrain3D stays at pel 1 / 2. Reasons:
+- No proven gain: at pel 2 CudaMDegrain3D already shows no gain over MDegrainN on real film grain; nothing suggests a
+  finer vector grid changes that. DTL never asked for pel 4 in BM3D (his pel 4 wishes, doom9 #2 / #7 / #35, are about
+  the motion search and MDegrain in general).
+- Cost: 16 sub-pel planes per frame instead of 4, about 2.8 GB device memory at tr 12 1080p 16 bit instead of ~0.7 GB
+  (tight on a 6 GB card), and slower.
+- Finishing it was 2-4 hours of gates (the first build changed the pel 1 / 2 output through nvcc FMA contraction once
+  a runtime pel-4 branch was inlined; fixed with compile-time `_p4` kernels, never built).
+The code is kept, not committed: `git stash list` in wt_bm3d, "s4c3-pel4" (first version) and "s4c5-pel4-fix" (with the
+compile-time `_p4` kernels); details in profile\bm3d\s4a\RESULTS.md (S4c-3 to S4c-5 handovers). Reopen only with a
+measured quality gain on real content.
+
+## Faster vector input (2026-12-09)
+
+CudaMDegrain3D (and CudaMDegrainN) take `Interleave(bv1, fv1, bv2, fv2, ..., bvN, fvN)` of single-direction vector
+clips as the multi clip: md5 identical to `CudaMAnalyse(multi=true)`. So the parallel search `CudaMAnalyseP` (no
+`multi` option) feeds them. 1080p 8-bit, Prefetch(8), Vulkan, 5090: CudaMDegrain3D tr 6 10.1 -> 35.0 fps, tr 12
+5.1 -> 14.1 fps (profile\bm3d\ap, sp.log / il.log). CudaMDegrain3D is MT_SERIALIZED, so Prefetch cannot run frames
+through it in parallel (CudaMDegrain6 with the same search: 87 fps); making it multi-instance safe is the next
+speed step, not started.

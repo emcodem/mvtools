@@ -388,7 +388,7 @@ and few: base vs change, stop early):
 | S2a | numpy model: Haar vs DCT 3rd dim, K 8/16/32, power-of-two truncation, thSAD admission, pre-rounded aggregation | ~400 lines py, 1-2 days | transform choice; the model becomes the test oracle |
 | S2b | bm3d2.slang spatial + V-BM3D, K 8/16/32, smem layout, deterministic atomics; mvcuda_bm3d2.cu in both builds; CudaBM3D `group`, Vulkan path | kernel ~700 lines, host ~500, 4-6 days | determinism, model diff, vs CPU BM3D within 0.1 dB, CUDA K 8 not slower than S1 |
 | S4a | CudaMDegrain3D basic: vector candidates (pel 1/2), refine, thSAD, scene change, centre-only aggregation, luma + chroma | kernel +400 lines, host ~700, 4-6 days | model diff, quality vs V-BM3D / CudaMDegrainN / route (A), speed |
-| S4b | Wiener pass with ref (matching on ref, ref frames on device), pel 4 device sub-pel planes | +300 / +300 lines, 3 days | V0 decision applied; two-pass script documented |
+| S4b | Wiener pass with ref (matching on ref, ref frames on device); pel 4 dropped (user 2026-12-09, no gain, see DTL_TODO_BM3D.md) | +300 / +300 lines, 3 days | V0 decision applied; two-pass script documented |
 | S4c | defaults tuning on all test content (group, block_step, bm_range, refine, thSAD, remap), docs Documentation/cudamdegrain3d.md + gpu.md section, test cases in all suites (Win AVS now, Win VS / Linux at release) | 2-3 days | defaults fixed with numbers + eye notes |
 | S4d | package for DTL (nightly arch set incl. sm_61, AviSynth+ plugins of one build) | 0.5 day | only after the user's OK |
 

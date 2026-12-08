@@ -245,7 +245,8 @@ search costs most of the time.
   neighbour frames, at tr 6 and 12, with every thSADw. MDegrainN shows the same ghost, stronger. A lower thSAD does not
   remove it and makes the area blocky.
 - Real film grain: no gain over MDegrainN at equal detail (see "Real film grain"); the gains are on Gaussian-like noise.
-- pel 4 is not supported (pel 1 or 2), nor vectors of an MSuper with edgepad.
+- pel 4 is not supported (pel 1 or 2), nor vectors of an MSuper with edgepad. Pel 4 was tried and left out on
+  purpose: no measured quality gain, and four times the sub-pel plane memory.
 - Exact sigma matters more than for MDegrainN's thSAD: a sigma above the true noise level removes detail (on the film
   grain clip sigma 2.5 instead of 2 already made the residual follow the edges).
 
