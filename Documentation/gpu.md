@@ -11,7 +11,7 @@ This page covers the CUDA part of this mvtools build:
 Until 2026-11-02 the mvtools2 GPU paths were switched on with a `gpu=true` parameter on MSuper, MAnalyse, ...; that
 parameter is gone. MSuper, MAnalyse and the other M* functions are the CPU filters, as upstream.
 
-This page describes what the functions do now (library API version 34). Design notes for developers:
+This page describes what the functions do now (library API version 38). Design notes for developers:
 `docs/dev/ARCHITECTURE.md`.
 
 ## Principles

@@ -38,6 +38,15 @@ reference .md files (links to online resources are fine).
   64-bit sums, tensor-core NNEDI3); other targets get portable forms with the same results.
 - `slangc` is needed at build time only (`cmake/MvtoolsSlang.cmake`: `SLANGC_EXECUTABLE`, `SLANG_DIR`, the PATH, else the
   pinned release is downloaded and hash-checked); the kernels are tested with the pinned version.
+- Build dependencies: every slangc step writes a depfile (`-depfile`; CMake `DEPFILE` with Ninja / Makefiles), so a
+  change to a `.slang` file rebuilds only the modules that import or include it. Split CUDA units are rewritten only
+  when their text changes. An empty file `token paste` in the build folder stops nvcc's depfile (slangc writes
+  `#line 1 "token paste"`) from recompiling the launchers on every build.
+- Vulkan: the entry-point list of a module comes from `slangc -no-codegen -reflection-json` (about 1 s; a whole-module
+  compile took up to 30 min for search_fix); `slang_spv.py` then compiles one SPIR-V per entry point in parallel,
+  longest first (times kept in `times.json` in the module's work folder); `MVG_VK_SPV_JOBS` sets the parallel slangc count per
+  module (default: CPU count). Several entry points in one slangc call are not possible for SPIR-V (one output per
+  target).
 
 ## Groups that wait for each other (cooperative launch; DECISIONS.md D14)
 

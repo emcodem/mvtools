@@ -244,6 +244,9 @@ Display > Graphics): with it off, the GPU work of parallel frames runs one after
 Experimental: `mvtools_gpu.dll` runs the same kernels on Vulkan 1.3 for GPUs without CUDA (AMD, Intel; same output,
 tested on an RTX 5090 and an Intel integrated GPU, not yet on AMD). The plugins load it only when `mvtools_cuda` finds
 no NVIDIA GPU (`MVTOOLS_GPU_BACKEND=vulkan` / `cuda` forces one); see `Documentation/gpu.md` "Vulkan".
+The GPU is chosen automatically (the first suitable discrete GPU); `GpuDeviceList()` shows the devices with their free
+memory, `GpuDevice(N)` (number, part of the name or PCI address) before the first GPU filter picks another; see
+`Documentation/gpu.md` "Choosing the GPU".
 
 * Reference of every `Cuda*` function, the `cudafilters` plugin, the CPU fallback and the environment variables:
   `Documentation/gpu.md`.
