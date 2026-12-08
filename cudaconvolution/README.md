@@ -20,16 +20,15 @@ is built into `mvtools_cuda` / `mvtools_gpu` (`Sources/cuda/mvcuda_conv.cu`, ker
 standalone build of this folder below is the one with the tests and the release package; it builds the plugin only (the
 GPU library comes from the mvtools build).
 
-Requirements: Visual Studio 2022 (C++ workload, its bundled CMake and Ninja work). Older notes below about a CUDA
-Toolkit for this folder refer to the former built-in CUDA engine; the plugin itself needs no CUDA. Toolkit as a conda
-env (for the GPU library of the mvtools build):
-`mamba create -p <env folder> -c nvidia -c conda-forge cuda-nvcc=12.9.* cuda-cudart-dev=12.9.* cuda-cudart-static=12.9.* cuda-version=12.9`
+Requirements: Visual Studio 2022 (C++ workload, its bundled CMake and Ninja work); the plugin itself needs no CUDA.
 
 ```
-pwsh -File tools\build.ps1 -Cuda <env folder>\Library -BuildDir build-cuda12   # GPU build -> build-cuda12\CudaConvolution.dll
-pwsh -File tools\build.ps1 -Cuda "" -BuildDir build-cpu                                 # CPU-only build
-pwsh -File tools\package.ps1                                                            # release build + tests + dist\*.zip
+pwsh -File tools\build.ps1 -BuildDir build      # -> build\CudaConvolution.dll + tests
+pwsh -File tools\package.ps1                    # release build + tests + dist\*.zip (the plugin only)
 ```
+
+The GPU tests and the GPU engine need the GPU library of an mvtools build (`mvtools_cuda.dll` / `mvtools_gpu.dll`)
+next to the DLL; the package holds the plugin only, ship it together with that library.
 
 The build script runs CMake + Ninja inside the VS x64 environment and then the tests:
 
@@ -41,7 +40,7 @@ The build script runs CMake + Ninja inside the VS x64 environment and then the t
 | `dll_dependencies` | the DLL imports nothing besides system DLLs |
 
 After an intended change of the arithmetic or the presets, regenerate
-the self-test vectors with `build-cuda12\cudaconvolution_tests.exe "[.gen-selftest]"` and rebuild.
+the self-test vectors with `build\cudaconvolution_tests.exe "[.gen-selftest]"` and rebuild.
 
 ## Usage
 

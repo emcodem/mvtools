@@ -16,9 +16,9 @@ Runs on the GPU (NVIDIA CUDA) by default, or on the CPU with `cpu=true`; both gi
 ## Requirements
 
 - Windows x64, AviSynth+ 3.7 or newer.
-- GPU engine: NVIDIA GPU, compute capability 6.0+ (Pascal e.g. GTX 10xx / Quadro P, Volta, Turing, Ampere e.g. RTX A4000, Ada,
-  Hopper, Blackwell), NVIDIA driver
-  R525 or newer. Nothing else: the CUDA runtime is built into the DLL, no VC++ redistributable needed.
+- GPU engine: the shared GPU library of the mvtools GPU plugins next to `CudaConvolution.dll` (`mvtools_cuda.dll`
+  for CUDA: NVIDIA GPU, compute capability 6.0+, driver R525 or newer; `mvtools_gpu.dll` for Vulkan). Without it only
+  the CPU engine (`cpu=true`) is available.
 - CPU engine: any x64 CPU (AVX2/FMA3 used when available).
 
 ## Install
@@ -60,17 +60,18 @@ int "device", bool "cpu", int "threads", bool "convert", bool "token_out")`
 | `preset` | built-in `balanced` | path to your own preset file (JSON) to use instead |
 | `field_order` | `"tff"` | `"tff"` or `"bff"` |
 | `clip_min`, `clip_max` | none | output limits for all planes, in the input's bit depth (e.g. 10 bit: `clip_min=64, clip_max=940`). Without them only the storage range applies (0..1023 at 10 bit) |
-| `device` | 0 | CUDA device index |
+| `device` | 0 | must be 0: the GPU library uses one device per process, chosen with the environment variable `MVCUDA_DEVICE` (CUDA) or `MVG_VK_DEVICE` (Vulkan) |
 | `cpu` | false | true: CPU engine instead of the GPU |
 | `threads` | 0 = all | CPU engine worker threads per frame (results identical for any value); use 1 only with a `Prefetch(N)` after CudaConvolution |
 | `convert` | true | unsupported input formats are converted automatically (see below); false: stop with an error instead |
-| `token_out` | false | true: return GPU token frames (see "GPU token frames" below); needs the GPU engine and the GPU plugins' `mvtools_cuda.dll` |
+| `token_out` | false | true: return GPU token frames (see "GPU token frames" below); needs the GPU engine (not `cpu=true`) |
 
 ### GPU token frames (optional)
 
 The companion GPU filter plugins pass *token frames* between their filters: ordinary frames whose first row holds a
-reference to a picture in GPU memory, kept by their library `mvtools_cuda.dll`. CudaConvolution understands them when that
-library is usable: it takes the instance the GPU plugins have already loaded, or the copy in CudaConvolution's own folder.
+reference to a picture in GPU memory, kept by their shared GPU library (`mvtools_cuda.dll` or `mvtools_gpu.dll`), which
+is also CudaConvolution's GPU engine: it takes the instance the GPU plugins have already loaded, or the copy in
+CudaConvolution's own folder.
 Without it nothing changes, except that a token frame CudaConvolution cannot read is an error, never picture data.
 
 - **Input:** token frames are read back from the GPU automatically (frames the library evicted are made again by
@@ -82,7 +83,7 @@ Without it nothing changes, except that a token frame CudaConvolution cannot rea
   12 or 16 bit on CudaConvolution's GPU are read in place, and with `token_out=true` the result stays on the GPU: no copies
   between GPU and CPU for CudaConvolution at all. Otherwise (older library, RGB, another GPU, an input evicted meanwhile)
   the frames are copied as above; the output is identical either way.
-- **One library per process:** two different copies of `mvtools_cuda.dll` loaded at the same time are two separate
+- **One library per process:** two different copies of the GPU library loaded at the same time are two separate
   registries; CudaConvolution stops with an error then. Load CudaConvolution.dll and all GPU plugins from one folder.
 - Only library versions with a known token interface are used (otherwise: "update CudaConvolution" in the error).
 - A CPU filter that changes a token frame without overwriting its first row (e.g. `Subtitle`, `MergeChroma`) has no
