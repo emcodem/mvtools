@@ -32,6 +32,20 @@ Mark an item done by deleting it here (the commit message says what was done). *
     fewer registers or true two-blocks-per-wave; tile kernels for 8 / 32 blocks, 4:4:4 and dct change the vectors.
   Gate of every change: md5 of the Slang kernels on CUDA == on Vulkan (same source, no hand-written CUDA),
   deterministic run to run, quality against MAnalyse at the same settings, speed against CudaMAnalyse (Vulkan first).
+- **DTL doom9 #55 (t=187172, predictor clips, 2026-12-08)**: tracked at the user's request, not decided, no reply on
+  doom9 yet.
+  1. `pelsearch=0` = no fine search at the finest level. Today `_pelSearch <= 0` means nPel (`MVAnalyse.cpp:459`,
+     `nPelSearch = (_pelSearch <= 0) ? analysisData.nPel : _pelSearch`); he suggests `< 0`. Use: the zero-vector
+     predictor clip (`pnew=1000, pzero=-1000, search=3, searchparam=1`) can still drift in the last refinement;
+     pelsearch=0 would also skip that work. Changes the meaning of an existing value (today 0 = nPel).
+  2. Global predictor at full sub-pel precision: it is estimated before the finest level, so with pel 2 / 4 it stays
+     at pel-1 precision. Ask: one extra pass after the finest level that re-estimates it at pel precision and updates
+     its SAD.
+  3. Better global motion: a new filter `GlobalMVExtract(super, (super_src), mvclip, ...)` with the DePan / MDepan
+     method (reject bad-SAD vectors, frame-edge blocks, outliers against the neighbours, lower weight for zero
+     vectors) instead of the median in `PlaneOfBlocks::EstimateGlobalMVDoubled`, or `NVENCAnalyse(outputglobalmv=true)`.
+     Later: MAnalyse takes the external global vector (and its super_prglobal) as one more candidate and keeps the
+     cheaper one.
 - **High priority:** the GPU chain is limited per frame on the host side, not by the GPU. McDegrainSharp-style script
   (CudaMSuper + 4x CudaMAnalyse 16x16 ov 8 pel 2 + CudaMDegrain2, 1080p 4:2:2 8 bit, frames from RAM, 2026-12-02,
   profile\mcds): RTX 5090 CUDA 33-37 fps without Prefetch (about 28 ms per frame, one stage after the other),
