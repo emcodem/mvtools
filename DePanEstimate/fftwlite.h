@@ -80,9 +80,21 @@ struct FFTFunctionPointers {
   func_t fftw3_address(LPCSTR func) { return GetProcAddress(library, func); }
 #else
   void fftw3_open() {
+#ifdef __APPLE__
+    // macOS: the bare name searches DYLD_LIBRARY_PATH / DYLD_FALLBACK_LIBRARY_PATH (default /usr/local/lib, /usr/lib);
+    // Homebrew on Apple Silicon installs to /opt/homebrew/lib, which is not searched
+    library = dlopen("libfftw3f_threads.3.dylib", RTLD_NOW);
+    if (library == nullptr)
+      library = dlopen("/opt/homebrew/lib/libfftw3f_threads.3.dylib", RTLD_NOW);
+    if (library == nullptr)
+      library = dlopen("/usr/local/lib/libfftw3f_threads.3.dylib", RTLD_NOW);
+    if (library == nullptr)
+      throw std::runtime_error("libfftw3f_threads.3.dylib not found. Please install fftw (brew install fftw) or set DYLD_LIBRARY_PATH");
+#else
     library = dlopen("libfftw3f_threads.so.3", RTLD_NOW);
     if (library == nullptr)
       throw std::runtime_error("libfftw3f_threads.so.3 not found. Please install libfftw3-single3 (deb) or fftw-devel (rpm) package");
+#endif
     // sudo apt-get update
     // sudo apt-get install libfftw3-dev
     // sudo apt install libfftw3-3

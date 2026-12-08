@@ -99,6 +99,7 @@ namespace
     std::atomic<int> next_q{ 0 };
     uint32_t qf = 0;
     VkPhysicalDeviceProperties props{};
+    bool portability = false; // a portability implementation (VK_KHR_portability_subset: MoltenVK on macOS)
     VkPhysicalDeviceMemoryProperties mp{};
     bool sub_ctl = false;  // required subgroup size 32 can be set per pipeline
     uint32_t subgroup = 0; // default subgroup size
@@ -991,6 +992,12 @@ namespace
   {
     Dev &d = D();
     const bool log = env_on("MVG_VK_LOG");
+#ifdef __APPLE__
+    // MoltenVK compiles every shader with Metal fast math by default, which breaks the exact float kernels (SplatFps
+    // exact path, MVTOOLS_VULKAN_PRECISE): off unless the user chose otherwise. Read by MoltenVK when the loader first
+    // loads it, so before volkInitialize / the first Vulkan call.
+    setenv("MVK_CONFIG_FAST_MATH_ENABLED", "0", 0);
+#endif
     if (volkInitialize() != VK_SUCCESS)
     {
       d.why = "no Vulkan loader (vulkan-1) found";
@@ -1006,6 +1013,22 @@ namespace
     ai.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ci{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ci.pApplicationInfo = &ai;
+    // portability drivers (MoltenVK / KosmicKrisp on macOS): the loader lists their devices only when the instance asks
+    // for them with VK_KHR_portability_enumeration; without it macOS has no Vulkan device ("device count 0")
+    std::vector<const char *> iext;
+    {
+      uint32_t ni = 0;
+      vkEnumerateInstanceExtensionProperties(nullptr, &ni, nullptr);
+      std::vector<VkExtensionProperties> ie(ni);
+      vkEnumerateInstanceExtensionProperties(nullptr, &ni, ie.data());
+      if (has_ext(ie, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
+      {
+        iext.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+        ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+      }
+    }
+    ci.enabledExtensionCount = (uint32_t)iext.size();
+    ci.ppEnabledExtensionNames = iext.data();
     const char *layer = "VK_LAYER_KHRONOS_validation";
     if (env_on("MVG_VK_VALIDATION"))
     {
@@ -1235,6 +1258,11 @@ namespace
       en.push_back(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
     if (d.fault)
       en.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    // a portability (non-conformant) implementation such as MoltenVK: the spec requires enabling VK_KHR_portability_subset
+    // (a beta extension: named by string, its header macro needs VK_ENABLE_BETA_EXTENSIONS)
+    d.portability = has_ext(ext, "VK_KHR_portability_subset");
+    if (d.portability)
+      en.push_back("VK_KHR_portability_subset");
     VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.pNext = &e2;
     di.queueCreateInfoCount = 1;
@@ -2497,6 +2525,12 @@ namespace mvg
     if (dump_on())
       dump_dispatch(k, a, st, push, K.push_bytes);
     return cudaSuccess;
+  }
+
+  // the device is a portability implementation (MoltenVK); false before the device is made
+  bool vk_portability()
+  {
+    return D().portability;
   }
 
   cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream st, const Args &a, const Seq *seq)

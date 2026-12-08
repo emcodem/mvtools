@@ -35,8 +35,10 @@ def raw_source(path, width, height, fmt, fpsnum, fpsden):
 
 
 def lib_name(name):
-    """File name of a library of this repo on this platform: mvtools2 -> libmvtools2.so / mvtools2.dll."""
-    return name + '.dll' if sys.platform == 'win32' else 'lib%s.so' % name
+    """File name of a library of this repo on this platform: mvtools2 -> libmvtools2.so / mvtools2.dll / libmvtools2.dylib."""
+    if sys.platform == 'win32':
+        return name + '.dll'
+    return 'lib%s.dylib' % name if sys.platform == 'darwin' else 'lib%s.so' % name
 
 
 def load_mvtools(plugin_dir=None):

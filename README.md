@@ -172,6 +172,33 @@ or by hand:
   A plugin built with the bundled header runs on older Avisynth+ releases (e.g. 3.7.5) too, while an older
   system header fails to compile (`'class IScriptEnvironment' has no member named 'AcquireGlobalLock'`).
 
+### macOS (Apple Silicon)
+
+`build_linux.sh` runs unchanged on macOS (bash 3.2, Xcode or the Command Line Tools for clang):
+
+    NVCC=none SLANG_DIR=<slang folder> CMAKE_EXTRA="-DMVTOOLS_VULKAN=ON" ./build_linux.sh build/macos-arm64
+
+* NEON paths on (ENABLE_NEON_SIMD, automatic on arm64). Tested on an M1 Ultra, macOS 13.3, Apple clang 14.0.3,
+  CMake 4.5, Ninja 1.13.
+* No CUDA on macOS (NVIDIA has no toolkit for it): `NVCC=none`; `libcudafilters.dylib` is built with its CPU
+  fallbacks. The GPU library is `libmvtools_gpu.dylib` (Vulkan, `-DMVTOOLS_VULKAN=ON`); it needs Python 3 and slangc at
+  build time. CMake's pinned Slang download has no macOS asset: download the same release
+  (`slang-<MVTOOLS_SLANG_VERSION>-macos-aarch64`) from github.com/shader-slang/slang and set `SLANG_DIR`.
+* Run time of `libmvtools_gpu.dylib`: a Vulkan loader + MoltenVK, e.g. the LunarG Vulkan SDK
+  (`source <sdk>/setup-env.sh`; the loader `libvulkan.1.dylib` must be found: `DYLD_LIBRARY_PATH=<sdk>/macOS/lib` or
+  the SDK's system-wide install) or Homebrew `vulkan-loader` + `molten-vk`. Check with `vulkaninfo --summary`.
+  `MVG_VK_LOG=1` prints the device the library picks and why one is rejected.
+* GPU motion search: `CudaMAnalyse` runs the exact CPU search per frame by default on MoltenVK, because the GPU search
+  kernels, while correct there, are much slower than the CPU on Apple GPUs (`docs/dev/ARCHITECTURE.md`, "macOS");
+  `MVG_PORTABILITY_SEARCH=1` runs them on the GPU. The other GPU stages run on the GPU.
+* FFTW (DCT modes, DePanEstimate): `libfftw3f_threads.3.dylib` from `DYLD_LIBRARY_PATH`, `/opt/homebrew/lib` or
+  `/usr/local/lib` (`brew install fftw`).
+* Libraries in `<build dir>/bin`: `libmvtools2.dylib`, `libdepan.dylib`, `libdepanestimate.dylib`,
+  `libcudafilters.dylib`, `libmvtools_gpu.dylib`, `libmvtools_vsbridge.dylib`, `libsplatfps.dylib`, ... Keep them in
+  one folder: the plugins open the bridge and the GPU library from their own folder.
+* `DYLD_*` variables are dropped when macOS starts a protected system binary (`/usr/bin/env`, `/bin/sh`, ...): export
+  them in the shell that starts python / ffmpeg directly.
+
 ### Windows on ARM64
 
 Upstream's recipes, not tested with this branch's CMake files (CPU plugins only; no CUDA on ARM64 Windows).
@@ -309,7 +336,7 @@ redistributable folder (every plugin in `dlls\`), which the GitHub releases ship
   generated clips, the GPU's state under load and the GPU scheduling setting, one JSON file to post.
 * Design and decision tables: `uconvert/DESIGN.md`.
 
-## VapourSynth (this branch; Linux and Windows)
+## VapourSynth (this branch; Linux, Windows and macOS)
 
 Release bundles: the VapourSynth bundle for Windows and the Linux bundle (VapourSynth and AviSynth+) of this fork's
 GitHub pre-releases.

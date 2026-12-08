@@ -942,6 +942,11 @@ namespace mvc
 
   DevFrame::~DevFrame()
   {
+    // process exit (g_exiting): g_frames / g_pins are destroyed after the event and upload pools (their mutexes are
+    // declared later in this file), so nothing goes back to a pool; the device memory goes with the process. glibc
+    // tolerates locking a destroyed mutex, macOS (libc++ on pthread) throws: "mutex lock failed: Invalid argument"
+    if (g_exiting.load(std::memory_order_relaxed))
+      return;
     event_put(up_done);
     if (upload)
       up_free(plane[0], bytes);
@@ -1488,4 +1493,31 @@ extern "C" void mvcuda_frame_stats(MvCudaFrameStats *s)
   s->bytes = mvc::g_bytes;
   s->budget = mvc::budget();
   s->frames = mvc::g_frames.size();
+}
+
+namespace mvc
+{
+  namespace
+  {
+    // The last static of this file, so it is destroyed first (process exit, library unload). The registry's frames are
+    // leaked instead of destroyed: a DevFrame and what hangs on it (DevSuper pyramids, events, pool buffers) give their
+    // memory back through pools whose mutexes are statics too, some of them already destroyed by now. glibc tolerates
+    // locking a destroyed mutex; macOS (libc++ on pthread) throws "mutex lock failed: Invalid argument" -> abort at exit.
+    // The device memory goes with the process. Also sets g_exiting when the atexit handler of the pipeline thread was
+    // never registered (no pipeline op ran).
+    struct ExitGuard
+    {
+      ~ExitGuard()
+      {
+        g_exiting.store(true, std::memory_order_relaxed);
+        std::unique_lock<std::mutex> lk(g_mutex, std::try_to_lock); // a thread stuck inside: leave the maps alone
+        if (!lk.owns_lock())
+          return;
+        new std::unordered_map<unsigned long long, Slot>(std::move(g_frames)); // never deleted
+        new std::unordered_map<unsigned long long, Pin>(std::move(g_pins));    // never deleted
+        g_frames.clear();
+        g_pins.clear();
+      }
+    } g_exit_guard;
+  }
 }

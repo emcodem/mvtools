@@ -7,10 +7,12 @@ env:   MVPF_PLUGIN_DIR  folder with libmvtools2.so and libmvtools_vsbridge.so (+
                         without it the gpu_* chains run the CPU fallback in both hosts and must still match); Windows:
                         mvtools2.dll, mvtools_vsbridge.dll, mvtools_cuda.dll, cudafilters.dll
        MVPF_CLIPS       folder with seg1_40.yuv, seg1_40_hd420p8.yuv, seg1_40_hd444p10.yuv (default ~/clips)
-       AVSMD5           avsmd5 binary (default ~/opt/bin/avsmd5; Windows: avsmd5.py next to this file, AviSynth+'s C API)
+       AVSMD5           avsmd5 binary (default ~/opt/bin/avsmd5; Windows / macOS: avsmd5.py next to this file, AviSynth+'s
+                        C API; macOS: $AVS_LIB = libavisynth.dylib)
        MVPF_THREADS     VapourSynth threads (default: VS's own)
-Windows: AviSynth+ has no RawSource, so the AviSynth side reads lossless FFV1 copies of the raw files (<name>.mkv next to
-the .yuv, made by `python compare.py mkv` with ffmpeg) through LSMASHSource ($MVPF_LSMASH = LSMASHSource.dll); the chains
+Windows / macOS: AviSynth+ has no RawSource, so the AviSynth side reads lossless FFV1 copies of the raw files (<name>.mkv next to
+the .yuv, made by `python compare.py mkv` with ffmpeg) through LSMASHSource ($MVPF_LSMASH = LSMASHSource.dll, macOS:
+libLSMASHSource.dylib); the chains
 `source*` check that both hosts see the same input. lin_cpu / lin_gpu use the AviSynth script built in here (Linux:
 ~/build/test/lin_*.avs when present).
 """
@@ -21,16 +23,18 @@ import sys
 import time
 
 WIN = sys.platform == 'win32'
+MAC = sys.platform == 'darwin'
+LSW_SRC = WIN or MAC  # no RawSource in AviSynth+: the AviSynth side reads FFV1 copies through LSMASHSource
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLIPS = os.environ.get('MVPF_CLIPS', os.path.expanduser('~/clips')).replace('\\', '/')
 PLUGINS = os.environ.get('MVPF_PLUGIN_DIR', os.path.expanduser('~/build/test/vsplugins')).replace('\\', '/')
-AVSMD5 = os.environ.get('AVSMD5', os.path.join(HERE, 'avsmd5.py') if WIN else os.path.expanduser('~/opt/bin/avsmd5'))
+AVSMD5 = os.environ.get('AVSMD5', os.path.join(HERE, 'avsmd5.py') if WIN or MAC else os.path.expanduser('~/opt/bin/avsmd5'))
 TMP = os.environ.get('TMPDIR', os.environ.get('TEMP', '/tmp')).replace('\\', '/')
 LSMASH = os.environ.get('MVPF_LSMASH', '').replace('\\', '/')  # Windows: LSMASHSource.dll, required there
 
 
 def lib_name(name):
-    return name + '.dll' if WIN else 'lib%s.so' % name
+    return name + '.dll' if WIN else 'lib%s.dylib' % name if MAC else 'lib%s.so' % name
 
 
 # raw inputs: name -> (file, width, height, AviSynth pixel type, VS format, ffmpeg pix_fmt)
@@ -43,7 +47,7 @@ RAW = {
 
 def avs_raw(name):
     f, w, h, pt, _, _ = RAW[name]
-    if WIN:  # the lossless FFV1 copy (docstring); cache=false: no .lwi file next to the clip. CombinePlanes sets the
+    if LSW_SRC:  # the lossless FFV1 copy (docstring); cache=false: no .lwi file next to the clip. CombinePlanes sets the
         # pixel type RawSource reports (LSMASH gives I420 for 4:2:0 8 bit; MAnalyse stores the type in the vector header)
         return ('CombinePlanes(LWLibavVideoSource("%s/%s", cache=false), planes="YUV", source_planes="YUV", '
                 'pixel_type="%s").AssumeFPS(30000, 1001)' % (CLIPS, f.replace('.yuv', '.mkv'), pt))
@@ -355,9 +359,9 @@ def run_chain(name):
     avs_src, vs_src = SOURCES[src]
     avs = os.path.join(TMP, 'vsb_%s.avs' % name)
     vpy = os.path.join(TMP, 'vsb_%s.vpy' % name)
-    if WIN and not LSMASH:
-        sys.exit('set MVPF_LSMASH (LSMASHSource.dll)')
-    pre = 'LoadPlugin("%s")\n' % LSMASH if WIN else ''
+    if LSW_SRC and not LSMASH:
+        sys.exit('set MVPF_LSMASH (LSMASHSource.dll / libLSMASHSource.dylib)')
+    pre = 'LoadPlugin("%s")\n' % LSMASH if LSW_SRC else ''
     if avs_body is None:
         stored = os.path.expanduser('~/build/test/%s.avs' % name)
         if not WIN and os.path.exists(stored):
@@ -403,7 +407,7 @@ def run_chain(name):
 
 
 def make_mkv():
-    """Windows: the lossless FFV1 copies of the raw inputs for the AviSynth side (ffmpeg on the PATH)."""
+    """Windows / macOS: the lossless FFV1 copies of the raw inputs for the AviSynth side (ffmpeg on the PATH)."""
     for f, w, h, _, _, pix in RAW.values():
         src = os.path.join(CLIPS, f)
         dst = src[:-4] + '.mkv'

@@ -228,6 +228,7 @@ namespace mvg
   };
 #ifdef MVG_VULKAN
   cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a, const Seq *seq = nullptr);
+  bool vk_portability();
 #endif
 
   // one launch (seq == false: grid groups) or dispatch sequence (seq == true: steps, patching val at off0 / off1) of a
@@ -292,6 +293,24 @@ namespace mvg
       return e && e[0] == '0';
     }();
     return off;
+  }
+
+  // false when the GPU motion search (MAnalyse) should not run on this device, so it returns MVCUDA_NEEDS_CPU (exact
+  // CPU search per frame). So far: Vulkan portability drivers (MoltenVK on Apple Silicon, 2026-12): the search kernels
+  // give the CPU's vectors there but run far slower than the CPU search (HD 16x16 chroma: 237 ms per call on an M1
+  // Ultra; MDegrain2 1.1 fps against 129 fps with the CPU search; docs/dev/ARCHITECTURE.md, "macOS").
+  // MVG_PORTABILITY_SEARCH=1 runs them anyway (tests, kernel work).
+  inline bool search_on_gpu()
+  {
+#ifdef MVG_VULKAN
+    static const bool forced = [] {
+      const char *e = std::getenv("MVG_PORTABILITY_SEARCH");
+      return e && e[0] == '1';
+    }();
+    return forced || !vk_portability();
+#else
+    return true;
+#endif
   }
 
   // true when the device can launch cooperatively (CUDA backend; false on the others, which have no such guarantee)

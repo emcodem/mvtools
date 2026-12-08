@@ -779,7 +779,8 @@ public int ld_cg(RWStructuredBuffer<int> b, int i)
     }
 }
 
-// orders this thread's earlier global writes before its later ones for every other thread of the device
+// orders this thread's earlier global writes before its later ones for every other thread of the device.
+// Not in thread-dependent control flow outside CUDA (see fence_in_branch).
 public void device_fence()
 {
     __target_switch
@@ -788,6 +789,22 @@ public void device_fence()
         __intrinsic_asm "__threadfence()";
     default:
         DeviceMemoryBarrier();
+    }
+}
+
+// true where device_fence may sit in thread-dependent control flow (only some threads of the group run it): CUDA. On
+// MoltenVK (macOS before 15: Metal Shading Language < 3.2, no memory fence of its own) SPIRV-Cross turns a memory
+// barrier into threadgroup_barrier(mem_device), a control barrier: run by only some threads, it puts the group's later
+// barriers out of step (macOS 13, Apple M1: the slice tail's global vector read glob_estimate's shared state before it
+// was written). Elsewhere a fence of every thread before the group barrier (AllMemoryBarrierWithGroupSync) instead.
+public bool fence_in_branch()
+{
+    __target_switch
+    {
+    case cuda:
+        return true;
+    default:
+        return false;
     }
 }
 

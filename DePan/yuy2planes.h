@@ -18,7 +18,11 @@
 #ifndef __YUY2PLANES_H__
 #define __YUY2PLANES_H__
 
+#ifndef __APPLE__ // macOS has no <malloc.h>; malloc / free come from <stdlib.h>
 #include <malloc.h>
+#else
+#include <stdlib.h>
+#endif
 #include "def.h"
 
 class YUY2Planes

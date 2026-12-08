@@ -3017,12 +3017,20 @@ void fix_slice<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcB
     fix_body<T, PB, WF, EV, B, NR, G, NS>(a, tid, 0, slice, st, sw, 0, rw32, rw64, 0, pay, glob, 0);
     if (a.glob_tail != 0)
     {
-        if (WF == 1 && tid == 32)
-            device_fence(); // WF: thread 32 wrote the vectors
-        GroupMemoryBarrierWithGroupSync();
+        // the vectors (written by thread 0, WF: thread 32) before the count: CUDA fences in the writers, elsewhere every
+        // thread (mvc_search.slang fence_in_branch: a fence in thread-dependent code breaks the barriers on MoltenVK)
+        if (fence_in_branch())
+        {
+            if (WF == 1 && tid == 32)
+                device_fence(); // WF: thread 32 wrote the vectors
+            GroupMemoryBarrierWithGroupSync();
+        }
+        else
+            AllMemoryBarrierWithGroupSync();
         if (tid == 0)
         {
-            device_fence();
+            if (fence_in_branch())
+                device_fence();
             int old;
             InterlockedAdd(pay[a.bad_off + 1], 1, old);
             s_last = old == a.n_slices - 1 ? 1 : 0;

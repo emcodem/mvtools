@@ -206,6 +206,126 @@ slice search with trymany = `k_stm_*`, with exhaustive radius > 3 = `k_sgx_*`; k
   docker ubuntu:22.04 with dynamic libstdc++: static libstdc++ aborts when AviSynth errors cross .so boundaries.
 - cudafilters uses only AviSynth+ interface V8 calls (users run 3.7.3).
 
+### macOS (Apple Silicon): keep it building and correct
+
+Builds with `build_linux.sh` (README, "macOS"): NEON, no CUDA, `libmvtools_gpu.dylib` on MoltenVK. Tested 2026-12 on
+an M1 Ultra, macOS 13.3, Apple clang 14; check before a release when any of the points below was touched. glibc and
+Linux tolerate several things macOS does not, so a change that is fine on Linux can break macOS silently:
+
+- **No `<malloc.h>`**: include it only under `#ifndef __APPLE__` (`<stdlib.h>` there).
+- **`aligned_alloc` needs `size % alignment == 0`**: macOS returns NULL otherwise (glibc does not care). The POSIX
+  `_aligned_malloc` macro in `Sources/def.h`, `DePan/def.h`, `DePanEstimate/def.h` rounds the size up; never call
+  `aligned_alloc` directly with an arbitrary size (seen: NULL in SimpleResize -> crash in every MFlow / MBlockFps chain).
+- **`int64_t` is `long long`, `intptr_t` / `size_t` are `long`** (Linux: all `long`): overloads on `int64_t` do not take
+  `intptr_t` (`conc::Interlocked::IntPtr` is therefore `int64_t` / `int32_t`). Prefer the fixed-width types.
+- **`__APPLE__` is not x86**: no x86 asm, `<immintrin.h>` or `_mm_*` without an x86 guard (`__x86_64__ || _M_X64 ||
+  __i386__ || _M_IX86`); old code that took `__APPLE__` for an Intel Mac (`conc/Interlocked.hpp`) was removed.
+  x86-only GPU mirrors of CPU code (CudaNNEDI3's rcpps / rsqrtps tables) report "not available" off x86, and the
+  filter takes its exact CPU path.
+- **Library names are `.dylib`**: run-time names of our own libraries (`Sources/cuda/dyn_lib.h`: mvtools_cuda,
+  mvtools_gpu, mvtools_vsbridge), FFTW (`fftwlite.h`: `libfftw3f_threads.3.dylib`, also `/opt/homebrew/lib`) and the
+  test scripts (`vsbridge/test`: `lib_name`, `AVS_LIB`). A new `dlopen` of a `.so` name needs an `__APPLE__` branch.
+- **Static destruction at exit**: locking a destroyed `std::mutex` throws on macOS (`mutex lock failed: Invalid
+  argument` -> abort at exit; glibc ignores it). Statics that free GPU objects at exit must not reach pools whose
+  mutexes are declared later in the same file or live in another file. `mvcuda_frames.cu` leaks the frame registry at
+  exit (`ExitGuard`, last static of the file); do not move statics above it, and do not add pool frees in destructors
+  that run from static destruction ("Lessons learned" below: never destroy static pools at exit).
+- **Vulkan on macOS is a portability driver**: the instance must enable `VK_KHR_portability_enumeration` with
+  `VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR` (else the loader lists no device), the device
+  `VK_KHR_portability_subset` (`mvg_vk.cpp init_device`). Keep both when the instance / device setup changes.
+- **MoltenVK limits** (M1 Ultra, MoltenVK 1.4.2): group-shared memory 32 KB (`k_sgx_e2_u8`, the exhaustive search
+  with radius > 3, needs 34.5 KB: pipeline creation fails, CudaMAnalyse falls back to the CPU per frame); no
+  required subgroup size (`requiredSubgroupSizeStages` none; the default subgroup is 32); no cooperative matrix; no
+  64-bit buffer atomics; timestamps inside compute passes read 0, so `MVG_VK_PROFILE` shows nothing. A new kernel must
+  stay within 32 KB shared memory or have a fallback.
+- **No memory fence in thread-dependent code (Slang kernels)**: Metal before MSL 3.2 (macOS < 15) has no memory fence
+  of its own, so SPIRV-Cross (MoltenVK) turns `DeviceMemoryBarrier()` / `device_fence()` into
+  `threadgroup_barrier(mem_device)`, a *control* barrier. Run by only some threads (`if (tid == 0) device_fence();`),
+  it puts every later barrier of the group out of step: waves pass different barriers and read group-shared state
+  that is not written yet. NVIDIA / AMD / Intel Vulkan drivers treat the fence as a fence, so only the Mac shows it.
+  Seen: the slice search's tail (`search_fix.slang fix_slice`, every `k_sfix*` / `k_sgen*` / `k_sgx*` / `k_stm*`)
+  fenced in thread 0 only; wave 1 of `glob_estimate` then read `g_min` / `g_max` before wave 0's atomics, the global
+  vector of the next level was wrong (e.g. (0, 16382) for all-zero vectors) and the vectors differed from the CPU and
+  from run to run. Fixed with `fence_in_branch()` (`mvc_search.slang`: true only on CUDA): off CUDA every thread runs
+  `AllMemoryBarrierWithGroupSync()` instead. Rules: off CUDA, call `device_fence` / `st_release` / `ld_acquire` /
+  `DeviceMemoryBarrier` only where every thread of the group gets there; to check a kernel, translate its SPIR-V
+  (`<build>/Sources/vulkan/spv/<file>/<kernel>.spv`) with the SDK's `spirv-cross --msl --msl-version 30000` and look
+  for a `threadgroup_barrier` inside a thread-dependent `if`. Still with such fences (they never run on MoltenVK,
+  which has no cooperative launch): the waiting wavefront kernels `k_wave*`, `k_wavg*`, `k_wfix16*`, `k_sfix16w*`.
+- **GPU motion search on MoltenVK: correct, but slow, so off by default**: with that fix every search kernel that runs
+  there (`k_sfix*`, `k_sfix16`, `k_sdiag16`, `k_sgen*`, `k_stm*`, 8 and 16 bit) gives the CPU's vectors, 19 MAnalyse
+  settings x 20 frames x both directions, deterministic over repeated runs (M1 Ultra, MoltenVK 1.4.2; run them with
+  `MVG_PORTABILITY_SEARCH=1`). But they are far slower than the CPU search there: HD 4:2:2 10 bit, 16x16 overlap 8,
+  pel 2: 237 ms per CudaMAnalyse call (slice kernel, chroma); MDegrain2 (4 searches) 1.1 fps, luma only with
+  `meander=false` (`k_sdiag16`) 6.7 fps, against 217 / 376 fps on the CPU and 129 fps for CudaMDegrain2 with the CPU
+  search (the Intel iGPU over Vulkan: 57-66 fps for a similar chain, docs/dev/TODO.md). So `mvg::search_on_gpu()`
+  (mvg.h) keeps the CPU search per frame on portability drivers unless `MVG_PORTABILITY_SEARCH=1`. Why it is slow: to
+  give the CPU's vectors the search takes the CPU's slicing, and without the avstp pool (always on macOS) that is one
+  slice per frame: one 256-thread group walks ~40,000 dependent blocks on one of the 48 GPU cores (~210 ms). 4 / 16 /
+  64 slices take 61 / 28 / 21 ms but give other vectors; even with every frame in parallel the limit is ~4 ms per
+  frame, against 2.3-3.5 ms for the CPU search (20 threads). So the exact search cannot beat the CPU on this machine;
+  keep the default. Without a cooperative launch the chroma `meander=false` search (`k_wave`) falls back to the CPU
+  per frame anyway, as on every non-CUDA backend.
+- **CudaMAnalyseP (gnsearch1) on Metal** (measured 2026-12, M1 Ultra, HD 4:2:2 10 bit, 16x16 overlap 8, pel 2):
+  deterministic, 12.5 ms per frame warm (~8 ms GPU time); from the hardware ratio to an RTX 5090 (80-90 us per search)
+  0.5-0.7 ms would be expected, so ~10x off, and still slower than the CPU search here. GPU time per frame, each
+  dispatch timed alone: level 0 `k_g1_plain_p2` (4004 groups) 2.4-2.7 ms, level 1 `k_g1_cells_b2` (135 groups)
+  2.7 ms, level 2 `k_g1_cells_b2` (32 groups) 1.7 ms, `k_su_level0_u8` (CudaMSuper) 0.9 ms, all others < 0.1 ms.
+  Causes: register pressure (Metal allows at most 384 threads per group for these kernels, so one 256-thread group
+  per core), too few groups for the cell kernel on levels 1-2, and very likely the 64-bit cost arithmetic (emulated on
+  Apple GPUs) and no packed SAD instruction; a per-line attribution needs Xcode's GPU shader profiler (not done).
+  `MVG_GNS_CELLS=100000` (one wave per block on levels 1-2 too) gives 9 ms per frame but other vectors (MC error
+  +0.4% on a synthetic clip): a macOS default only after a check on real footage. No gain (output identical): a
+  32-bit `funnel_r`, 128-thread groups for `k_g1_plain_p2` (3.6 instead of 2.7 ms). Consequence for scripts: QTGMC
+  with `QTGMC_searchp = true` is slower on the Mac than the default (UConvert deint 54 instead of 123 fps), because
+  the default CudaMAnalyse runs the CPU search there while CudaMAnalyseP has no CPU path.
+- **No concurrency gain from Metal queues or untracked buffers**: MoltenVK offers 4 queue families x 1 queue (the
+  backend asks for 6 queues of one family and gets 1) and its buffers are hazard-tracked (a standalone Metal test:
+  two kernels on two queues sharing a tracked buffer run one after the other). One queue per family plus untracked
+  `MTLBuffer`s imported via `VK_EXT_metal_objects` (local experiment) made kernels of different frames overlap, but
+  throughput did not change (exact GPU search chain, 40 frames, 20 threads: 8.1-8.5 s -> 8.0 s; CudaMAnalyseP 0.43
+  s either way): Prefetch threads already submit in parallel (20 calls waiting at once) and one large dispatch fills
+  the GPU by itself. Not worth a change. Open: with untracked buffers alone CudaMAnalyseP failed, possibly a missing
+  barrier that Metal's hazard tracking hides today.
+- **Slang straight to Metal is not worth a second backend** (Slang 2026.23): `slangc -target metal` plus `xcrun metal
+  -std=metal3.0` compiles 882 / 895 Vulkan entry points (all 496 of gnsearch1). Failing, both Slang limits: the 12
+  nnedi3 cooperative-matrix kernels `k_nn_mma_*_cm` (Metal cooperative matrices are 8x8 only) and `k_sfix16_u8`
+  (`[vk::constant_id]`: internal compiler error). Slang emits real `threadgroup_barrier`s, so the fence problem above
+  does not arise there. `k_g1_plain_p2` on dumped real inputs, run on the Metal API (best of 40, both outputs
+  bit-identical to MoltenVK's): SPIRV-Cross 2.16-2.18 ms (max 384 threads per group), Slang 1.99-2.02 ms (448), so
+  ~8%. With no host-side gain (above), the time is in the kernels: Apple-specific kernel variants in the existing
+  Slang / Vulkan path are the lever, not a Metal backend.
+- **Stale kernel list in old build directories**: `MVTOOLS_VULKAN_SLANG` is a CMake CACHE variable; a build directory
+  configured before a module joined its default never compiles that module (seen: CudaMAnalyseP failing with "kernel
+  k_g1_clear is not part of this library" after gnsearch1 was added). Configure afresh or set the variable to the
+  current default.
+- **Debugging a kernel on the Mac** (minutes instead of a 25-minute rebuild): compile one entry point with
+  `slangc <file>.slang -I Sources/slang -target spirv -DMVG_TAB_INDIRECT -O3 -entry <kernel> -fvk-use-entrypoint-name
+  -o <dir>/<kernel>.spv` and run with `MVG_VK_SPV_DIR=<dir>` (same parameters as the built-in kernel); write
+  intermediate values into an output buffer to read them back. `MVG_VK_DUMP` hangs on this backend (the dump copies
+  synchronously on the stream whose lock the dispatch holds; a local workaround submitted and waited first, then
+  copied on another stream). To time one kernel outside the plugin, translate its SPIR-V with `spirv-cross --msl` (or
+  Slang `-target metal`), feed it the dumped buffers through the Metal API and read `GPUStartTime` / `GPUEndTime` of
+  the command buffer; per-dispatch submit-and-wait inside the plugin adds ~245 us of fixed overhead per dispatch.
+- **MoltenVK fast math**: MoltenVK compiles every shader with Metal fast math unless `MVK_CONFIG_FAST_MATH_ENABLED=0`;
+  that breaks the exact float kernels (SplatFps stage "errors" differed from the CPU). `init_device` sets it to 0 on
+  Apple (not when the user set it). Keep that before the first Vulkan call.
+- **SplatFps exact path on MoltenVK** (`splatfps/test/check_cuda.py` with `libmvtools_gpu.dylib`): 67 / 107 stages
+  identical to the exact CPU path; `build` / `prep` differ by float rounding (max 3e-5, output codes max 1, a few
+  pixels), the fast path stays within bounds. Open: which operation Metal rounds differently (division, sqrt or exp in
+  the build); `check_cuda.py` expects identity for the exact path.
+- **CPU reference on arm64**: the NEON paths are the CPU reference on macOS; GPU-vs-CPU exactness is defined against
+  SSE4.1 / AVX2 (see "Exactness rule"), so compare GPU results with an x86 run when they differ from the Mac's CPU.
+- **Toolchain**: Apple clang 14 (Xcode 14.3) is the oldest compiler this was built with; it lacks some C++20 library
+  parts (`std::to_chars` for floats needs `MACOSX_DEPLOYMENT_TARGET >= 13.3`). Plugins are not code-signed; Gatekeeper
+  quarantine (downloaded builds) must be cleared by the user (`xattr -dr com.apple.quarantine <folder>`).
+- **Checks before a release** (Mac with the LunarG SDK, AviSynth+ and VapourSynth with LSMASHSource): the build without
+  warnings; `vk_lib_test`, `vk_splat_test`, `vk_stage_test`, `vk_super_test` exit 0 (also at process exit);
+  `vsbridge/test/compare.py cpu`, `gpu`, `cf` all "same" (run `gpu` twice, also with `MVG_PORTABILITY_SEARCH=1`:
+  the GPU search must be deterministic and give the CPU's vectors, see `gpu_vectors` against `vectors`);
+  `splatfps/test/check_fast.py` passes; `check_cuda.py` with `libmvtools_gpu.dylib` no worse than the 67 / 107 exact
+  stages above. `run_suite.py` still names the Windows DLLs: run the checks one by one with the `.dylib` paths.
+
 ## Lessons learned (measured)
 
 - Pageable `cudaMemcpyAsync` is synchronous in the driver and stalled every thread's launches (163 us each): pinned

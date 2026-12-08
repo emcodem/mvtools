@@ -416,6 +416,8 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   // meander=false: wavefront kernel = CPU result with meander=false, mt=false (slice_threads is ignored); meander=true:
   // slice kernel = CPU result with slice_threads threads. MVCUDA_WAVE=0 forces the slice kernel (comparisons only).
   // The GPU QTGMC uses meander=false only; meander=true stays for direct CudaMAnalyse calls (stock result).
+  if (!mvg::search_on_gpu())
+    return MVCUDA_NEEDS_CPU; // the CPU search is faster on this device (mvg::search_on_gpu)
   static const bool wave_allowed = [] { const char *e = getenv("MVCUDA_WAVE"); return !(e && e[0] == '0'); }();
   bool wave = !ap->meander && wave_allowed;
   if (use_pr && !wave)

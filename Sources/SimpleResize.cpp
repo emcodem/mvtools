@@ -35,7 +35,11 @@
 #include "SimpleResize.h"
 
 #include	"avisynth.h"
+#ifndef __APPLE__ // macOS has no <malloc.h>; malloc / free come from <stdlib.h>
 #include	"malloc.h"
+#else
+#include <stdlib.h>
+#endif
 #ifdef INTEL_INTRINSICS
 #include <emmintrin.h>
 #include <smmintrin.h>
