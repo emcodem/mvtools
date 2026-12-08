@@ -334,6 +334,18 @@ with `chroma=true`.
 | `trymanyall` | false | as `MAnalyse`: with `trymany=true`, the finest level too |
 | `finepasses` | 0 | 0 .. 64 refinement passes after the search of every level below the coarsest: each pass gives every block its same-level neighbours' vectors of the pass before as candidates (as a search in scan order does) and searches around the best; a coherent vector spreads one block per pass. Closer to `MAnalyse`'s vectors, about 0.5 ms per pass per frame at HD (RTX 5090) |
 
+There is no `multi` parameter: for `CudaMDegrainN` / `CudaMDegrain3D`, interleave single clips in the order of
+`MAnalyse(multi=true)`, delta 1 backward, delta 1 forward, delta 2 backward, ...:
+
+    bv1 = CudaMAnalyseP(sup, isb=true,  delta=1)
+    fv1 = CudaMAnalyseP(sup, isb=false, delta=1)
+    bv2 = CudaMAnalyseP(sup, isb=true,  delta=2)
+    fv2 = CudaMAnalyseP(sup, isb=false, delta=2)
+    CudaMDegrainN(c, sup, Interleave(bv1, fv1, bv2, fv2), 2)   # tr = 2
+
+With CudaMAnalyse the interleaved single clips give the same output as `multi=true` (md5). With 12 CudaMAnalyseP clips
+(tr 6, 1080p, Prefetch(8), RTX 5090, Vulkan) this ran at 87 fps against 48 fps for CudaMAnalyse with `multi=true`.
+
 ### CudaMRecalculate
 
 The same super, format, `blksize` and `divide` / `dct` / `outfile` conditions as CudaMAnalyse, and:
