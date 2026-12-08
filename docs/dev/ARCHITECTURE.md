@@ -259,14 +259,54 @@ Linux tolerate several things macOS does not, so a change that is fine on Linux 
   pel 2: 237 ms per CudaMAnalyse call (slice kernel, chroma); MDegrain2 (4 searches) 1.1 fps, luma only with
   `meander=false` (`k_sdiag16`) 6.7 fps, against 217 / 376 fps on the CPU and 129 fps for CudaMDegrain2 with the CPU
   search (the Intel iGPU over Vulkan: 57-66 fps for a similar chain, docs/dev/TODO.md). So `mvg::search_on_gpu()`
-  (mvg.h) keeps the CPU search per frame on portability drivers unless `MVG_PORTABILITY_SEARCH=1`. Open: why these
-  kernels are so slow on Metal (register spills of the large search kernels? one dispatch per anti-diagonal?); drop
-  the default once the GPU search beats the CPU there. Without a cooperative launch the chroma `meander=false` search
-  (`k_wave`) falls back to the CPU per frame anyway, as on every non-CUDA backend.
+  (mvg.h) keeps the CPU search per frame on portability drivers unless `MVG_PORTABILITY_SEARCH=1`. Why it is slow: to
+  give the CPU's vectors the search takes the CPU's slicing, and without the avstp pool (always on macOS) that is one
+  slice per frame: one 256-thread group walks ~40,000 dependent blocks on one of the 48 GPU cores (~210 ms). 4 / 16 /
+  64 slices take 61 / 28 / 21 ms but give other vectors; even with every frame in parallel the limit is ~4 ms per
+  frame, against 2.3-3.5 ms for the CPU search (20 threads). So the exact search cannot beat the CPU on this machine;
+  keep the default. Without a cooperative launch the chroma `meander=false` search (`k_wave`) falls back to the CPU
+  per frame anyway, as on every non-CUDA backend.
+- **CudaMAnalyseP (gnsearch1) on Metal** (measured 2026-12, M1 Ultra, HD 4:2:2 10 bit, 16x16 overlap 8, pel 2):
+  deterministic, 12.5 ms per frame warm (~8 ms GPU time); from the hardware ratio to an RTX 5090 (80-90 us per search)
+  0.5-0.7 ms would be expected, so ~10x off, and still slower than the CPU search here. GPU time per frame, each
+  dispatch timed alone: level 0 `k_g1_plain_p2` (4004 groups) 2.4-2.7 ms, level 1 `k_g1_cells_b2` (135 groups)
+  2.7 ms, level 2 `k_g1_cells_b2` (32 groups) 1.7 ms, `k_su_level0_u8` (CudaMSuper) 0.9 ms, all others < 0.1 ms.
+  Causes: register pressure (Metal allows at most 384 threads per group for these kernels, so one 256-thread group
+  per core), too few groups for the cell kernel on levels 1-2, and very likely the 64-bit cost arithmetic (emulated on
+  Apple GPUs) and no packed SAD instruction; a per-line attribution needs Xcode's GPU shader profiler (not done).
+  `MVG_GNS_CELLS=100000` (one wave per block on levels 1-2 too) gives 9 ms per frame but other vectors (MC error
+  +0.4% on a synthetic clip): a macOS default only after a check on real footage. No gain (output identical): a
+  32-bit `funnel_r`, 128-thread groups for `k_g1_plain_p2` (3.6 instead of 2.7 ms). Consequence for scripts: QTGMC
+  with `QTGMC_searchp = true` is slower on the Mac than the default (UConvert deint 54 instead of 123 fps), because
+  the default CudaMAnalyse runs the CPU search there while CudaMAnalyseP has no CPU path.
+- **No concurrency gain from Metal queues or untracked buffers**: MoltenVK offers 4 queue families x 1 queue (the
+  backend asks for 6 queues of one family and gets 1) and its buffers are hazard-tracked (a standalone Metal test:
+  two kernels on two queues sharing a tracked buffer run one after the other). One queue per family plus untracked
+  `MTLBuffer`s imported via `VK_EXT_metal_objects` (local experiment) made kernels of different frames overlap, but
+  throughput did not change (exact GPU search chain, 40 frames, 20 threads: 8.1-8.5 s -> 8.0 s; CudaMAnalyseP 0.43
+  s either way): Prefetch threads already submit in parallel (20 calls waiting at once) and one large dispatch fills
+  the GPU by itself. Not worth a change. Open: with untracked buffers alone CudaMAnalyseP failed, possibly a missing
+  barrier that Metal's hazard tracking hides today.
+- **Slang straight to Metal is not worth a second backend** (Slang 2026.23): `slangc -target metal` plus `xcrun metal
+  -std=metal3.0` compiles 882 / 895 Vulkan entry points (all 496 of gnsearch1). Failing, both Slang limits: the 12
+  nnedi3 cooperative-matrix kernels `k_nn_mma_*_cm` (Metal cooperative matrices are 8x8 only) and `k_sfix16_u8`
+  (`[vk::constant_id]`: internal compiler error). Slang emits real `threadgroup_barrier`s, so the fence problem above
+  does not arise there. `k_g1_plain_p2` on dumped real inputs, run on the Metal API (best of 40, both outputs
+  bit-identical to MoltenVK's): SPIRV-Cross 2.16-2.18 ms (max 384 threads per group), Slang 1.99-2.02 ms (448), so
+  ~8%. With no host-side gain (above), the time is in the kernels: Apple-specific kernel variants in the existing
+  Slang / Vulkan path are the lever, not a Metal backend.
+- **Stale kernel list in old build directories**: `MVTOOLS_VULKAN_SLANG` is a CMake CACHE variable; a build directory
+  configured before a module joined its default never compiles that module (seen: CudaMAnalyseP failing with "kernel
+  k_g1_clear is not part of this library" after gnsearch1 was added). Configure afresh or set the variable to the
+  current default.
 - **Debugging a kernel on the Mac** (minutes instead of a 25-minute rebuild): compile one entry point with
   `slangc <file>.slang -I Sources/slang -target spirv -DMVG_TAB_INDIRECT -O3 -entry <kernel> -fvk-use-entrypoint-name
   -o <dir>/<kernel>.spv` and run with `MVG_VK_SPV_DIR=<dir>` (same parameters as the built-in kernel); write
-  intermediate values into an output buffer to read them back. `MVG_VK_DUMP` hangs on this backend.
+  intermediate values into an output buffer to read them back. `MVG_VK_DUMP` hangs on this backend (the dump copies
+  synchronously on the stream whose lock the dispatch holds; a local workaround submitted and waited first, then
+  copied on another stream). To time one kernel outside the plugin, translate its SPIR-V with `spirv-cross --msl` (or
+  Slang `-target metal`), feed it the dumped buffers through the Metal API and read `GPUStartTime` / `GPUEndTime` of
+  the command buffer; per-dispatch submit-and-wait inside the plugin adds ~245 us of fixed overhead per dispatch.
 - **MoltenVK fast math**: MoltenVK compiles every shader with Metal fast math unless `MVK_CONFIG_FAST_MATH_ENABLED=0`;
   that breaks the exact float kernels (SplatFps stage "errors" differed from the CPU). `init_device` sets it to 0 on
   Apple (not when the user set it). Keep that before the first Vulkan call.
