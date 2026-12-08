@@ -2,8 +2,10 @@
 // CudaConvolution): each plugin registers the same two functions, which talk to the one GPU library of the process
 // (dynlib::open_gpu: mvtools_cuda or mvtools_gpu) through its device-choice entries (mvcuda.h, API 38).
 //
-//   GpuDevice(x)          x = device number, part of the name, or PCI address ("01:00.0"): the GPU this process uses.
-//                         Must come before the first GPU filter; the same device again is fine. Returns the number.
+//   GpuDevice(x, log)     the GPU this process uses: x int = device number, x string = part of the name or PCI address
+//                         ("01:00.0"). Must come before the first GPU filter; the same device again is fine. Returns the
+//                         number. log="stderr": print the "mvtools gpu: using device ..." line (default "": silent);
+//                         without x only that (the automatic / environment choice stays).
 //   GpuDeviceList()       a clip showing the backend and its devices (like Version()); text=true: the text as a string.
 //                         The list also goes to stderr (stdout may carry the video).
 //
@@ -15,6 +17,7 @@
 #include "mvcuda.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -25,7 +28,7 @@ namespace gpudev
   {
     const char *name = nullptr;
     int (*list)(MvCudaDeviceListInfo *, MvCudaDeviceEntry *, int) = nullptr;
-    int (*select)(const char *, const char *, char *, int) = nullptr;
+    int (*select)(const char *, int, const char *, char *, int) = nullptr;
     std::string why; // why list / select are missing
   };
 
@@ -174,20 +177,35 @@ namespace gpudev
   {
     const Lib &l = lib();
     std::string spec, who;
+    int flags = 0;
+    const bool given = args[0].Defined();
+    // the argument type decides: an int is a device number, a string a part of the name or a PCI address ("5090")
     if (args[0].IsInt())
     {
       spec = std::to_string(args[0].AsInt());
       who = "GpuDevice(" + spec + ")";
+      flags |= MVCUDA_DEVSEL_NUMBER;
     }
-    else
+    else if (given)
     {
       spec = args[0].AsString("");
       who = "GpuDevice(\"" + spec + "\")";
     }
+    const std::string log = args[1].AsString("");
+    if (!given)
+      who = "GpuDevice(log=\"" + log + "\")";
+    std::string log_l = log;
+    for (char &c : log_l)
+      c = (char)std::tolower((unsigned char)c);
+    if (log_l == "stderr")
+      flags |= MVCUDA_DEVSEL_LOG;
+    else if (!log_l.empty())
+      env->ThrowError("%s: log=\"%s\" is not known; use log=\"stderr\" (print the device in use) or leave it out "
+        "(silent)", who.c_str(), log.c_str());
     if (!l.select)
       env->ThrowError("%s: %s", who.c_str(), l.why.c_str());
     char err[1024] = {};
-    if (l.select(spec.c_str(), who.c_str(), err, (int)sizeof err) != 0)
+    if (l.select(given ? spec.c_str() : nullptr, flags, who.c_str(), err, (int)sizeof err) != 0)
       env->ThrowError("%s", err);
     MvCudaDeviceListInfo info{};
     l.list(&info, nullptr, 0);
@@ -196,10 +214,10 @@ namespace gpudev
 
   inline void register_functions(IScriptEnvironment *env)
   {
-    // the string form first: the VapourSynth bridge keeps the first signature of a name (pass the number as a string
-    // there); AviSynth takes either
-    env->AddFunction("GpuDevice", "[device]s", fn_select, nullptr);
-    env->AddFunction("GpuDevice", "i", fn_select, nullptr);
+    // the string form first: the VapourSynth bridge keeps the first signature of a name (there the device is a part of
+    // the name or a PCI address); AviSynth takes either
+    env->AddFunction("GpuDevice", "[device]s[log]s", fn_select, nullptr);
+    env->AddFunction("GpuDevice", "i[log]s", fn_select, nullptr);
     env->AddFunction("GpuDeviceList", "[text]b", fn_list, nullptr);
   }
 }

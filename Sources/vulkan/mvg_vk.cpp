@@ -991,6 +991,7 @@ namespace
     static mvdevsel::Chooser *c = [] {
       mvdevsel::Chooser *r = new mvdevsel::Chooser;
       r->env_name = "MVG_VK_DEVICE";
+      r->backend = "Vulkan";
       return r;
     }();
     return *c;
@@ -1444,7 +1445,7 @@ namespace
         VK_API_VERSION_MINOR(d.props.apiVersion), VK_API_VERSION_PATCH(d.props.apiVersion), d.subgroup, d.sub_ctl,
         d.max_push, d.max_push_desc, d.props.limits.maxComputeSharedMemorySize, d.host_import, d.qf, d.nq, d.coop, d.pc_ubo);
     d.why.clear();
-    mvdevsel::Chooser::announce(devs, pick, by, "Vulkan");
+    chooser().announce(devs, pick, by);
     return true;
   }
 
@@ -2898,12 +2899,12 @@ namespace mvg
     return n;
   }
 
-  int vk_device_select(const char *spec, const char *who, char *err, int err_len)
+  int vk_device_select(const char *spec, int flags, const char *who, char *err, int err_len)
   {
     std::vector<VkPhysicalDevice> pds;
     const std::vector<mvdevsel::Dev> d = vk_devices(pds, false);
     std::string e;
-    const int r = chooser().select(d, spec, who, e);
+    const int r = chooser().select(d, spec, flags, who, e);
     if (r != 0 && d.empty() && D().inst == VK_NULL_HANDLE)
       e = std::string(who && *who ? who : "GpuDevice") + ": " + D().why;
     mvdevsel::copy_str(err, err_len > 0 ? (size_t)err_len : 0, e);

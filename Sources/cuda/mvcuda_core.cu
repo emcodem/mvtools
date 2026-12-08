@@ -32,6 +32,7 @@ namespace mvc
       static mvdevsel::Chooser *c = [] {
         mvdevsel::Chooser *r = new mvdevsel::Chooser;
         r->env_name = "MVCUDA_DEVICE";
+        r->backend = "CUDA";
         return r;
       }();
       return *c;
@@ -153,7 +154,7 @@ namespace mvc
         if (r.index >= 0)
         {
           r.count = usable_in(d);
-          mvdevsel::Chooser::announce(d, r.index, by, "CUDA");
+          chooser().announce(d, r.index, by);
         }
         else if (!d.empty() && usable_in(d) > 0)
           chooser().report_env_error(err);
@@ -221,11 +222,11 @@ namespace mvc
     return chooser().list(d, info, out, max, auto_pick);
   }
 
-  int device_select(const char *spec, const char *who, char *err, int err_len)
+  int device_select(const char *spec, int flags, const char *who, char *err, int err_len)
   {
     const std::vector<mvdevsel::Dev> d = cuda_devices(false);
     std::string e;
-    const int r = chooser().select(d, spec, who, e);
+    const int r = chooser().select(d, spec, flags, who, e);
     mvdevsel::copy_str(err, err_len > 0 ? (size_t)err_len : 0, e);
     return r;
   }

@@ -14,6 +14,8 @@ Mark an item done by deleting it here (the commit message says what was done). *
   returns the text only (a VSMap cannot hold a list of dicts; the bridge would need a native function) and the
   functions are registered once, in the namespace of the first GPU plugin loaded; not yet run under VapourSynth. Not
   tested on a machine with two NVIDIA GPUs (ambiguous names, CUDA device numbers vs Vulkan numbers).
+  Under VapourSynth GpuDevice takes only the string form (the bridge keeps the first signature), so no device
+  number there (PCI address, name part or the environment variable instead).
 
 - **CudaMAnalyseP (the hierarchical tile search): remaining items** (notes profile\gnsp\s33\SUMMARY.md and STEPn_IMPL.md).
   Merged into slang-port (pushed df1a5df, MVCUDA_API_VERSION 35): chroma 4:2:0 / 4:2:2 / 4:4:4 (scaleCSAD), search 0..7, blksize 8 / 16 /

@@ -20,7 +20,7 @@ namespace mvg
   const char *vk_device_name(bool &ok);
   int vk_device_count();
   int vk_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max);
-  int vk_device_select(const char *spec, const char *who, char *err, int err_len);
+  int vk_device_select(const char *spec, int flags, const char *who, char *err, int err_len);
 }
 
 extern "C" int mvcuda_api_version() { return MVCUDA_API_VERSION; }
@@ -34,9 +34,9 @@ extern "C" int mvcuda_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry 
   return mvg::vk_device_list(info, out, max);
 }
 
-extern "C" int mvcuda_device_select(const char *spec, const char *who, char *err, int err_len)
+extern "C" int mvcuda_device_select(const char *spec, int flags, const char *who, char *err, int err_len)
 {
-  return mvg::vk_device_select(spec, who, err, err_len);
+  return mvg::vk_device_select(spec, flags, who, err, err_len);
 }
 
 // the features with Vulkan kernels (the plugins take the CPU path or report an error for the others); for tests,

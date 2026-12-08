@@ -837,9 +837,11 @@ MVCUDA_API int mvcuda_degrain_vec(const MvCudaBlockGeom *g, int level, unsigned 
 // The library uses one device per process. It is chosen, in this order, by mvcuda_device_select (the script function
 // GpuDevice), the environment variable (MVCUDA_DEVICE for CUDA, MVG_VK_DEVICE for Vulkan), else automatically (CUDA: the
 // first device with compute capability 6.0 or newer; Vulkan: the first suitable discrete GPU, else any suitable one). A
-// device is named by its number in the backend's list (one or two digits), a part of its name (case-insensitive, must
-// match one device; three or more digits count as a name part, "5090") or its PCI address ("01:00.0"). The choice is
-// fixed when the device is created (the first real use of the GPU).
+// device is named by its number in the backend's list, a part of its name (case-insensitive, must match one device) or
+// its PCI address ("01:00.0"); mvcuda_device_select says which (flags), the environment variable counts all digits as
+// a number. The choice is fixed when the device is created (the first real use of the GPU). The line
+// "mvtools gpu: using device ..." on stderr is printed only when asked for: MVCUDA_DEVSEL_LOG, MVTOOLS_GPU_LOG or
+// MVG_VK_LOG.
 #define MVCUDA_DEVTYPE_OTHER 0
 #define MVCUDA_DEVTYPE_DISCRETE 1
 #define MVCUDA_DEVTYPE_INTEGRATED 2
@@ -870,10 +872,14 @@ typedef struct
 // (optional); returns the number of devices (0 = none, e.g. no driver). Does not create the device or fix the choice.
 MVCUDA_API int mvcuda_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max);
 
-// Chooses the device named by spec (number, part of the name, PCI address) for this process; who names the caller in
-// the messages (e.g. "GpuDevice(1)"). 0 = done (also when the same device was chosen before); -1 = not possible (no such
-// device, more than one matches, the device cannot be used, another device is in use or was chosen): message in err.
-MVCUDA_API int mvcuda_device_select(const char *spec, const char *who, char *err, int err_len);
+// Chooses the device named by spec for this process: with MVCUDA_DEVSEL_NUMBER a device number (decimal), else a part
+// of the name or a PCI address; spec nullptr = no device, only the flags. MVCUDA_DEVSEL_LOG: print the "using device"
+// line on stderr (when the device is created; at once when it is in use already). who names the caller in the messages
+// (e.g. "GpuDevice(1)"). 0 = done (also when the same device was chosen before); -1 = not possible (no such device,
+// more than one matches, the device cannot be used, another device is in use or was chosen): message in err.
+#define MVCUDA_DEVSEL_NUMBER 1
+#define MVCUDA_DEVSEL_LOG 2
+MVCUDA_API int mvcuda_device_select(const char *spec, int flags, const char *who, char *err, int err_len);
 
 #ifdef __cplusplus
 }

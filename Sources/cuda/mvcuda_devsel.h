@@ -1,15 +1,18 @@
 // Device choice of the GPU libraries (mvtools_cuda: CUDA, mvtools_gpu: Vulkan), shared by both: which of the backend's
 // devices is used, from (in this order) the script function GpuDevice() (mvcuda_device_select), the library's environment
 // variable (MVCUDA_DEVICE / MVG_VK_DEVICE), else the automatic choice of the backend. A device is named by its number in
-// the backend's list (one or two digits), a part of its name (case-insensitive; must match one device only; three or
-// more digits are a name part, "5090") or its PCI address
-// ("01:00.0", optionally with the domain "0000:01:00.0"). The choice is fixed when the library creates the device (its
-// first real use); listing the devices does not fix it.
+// the backend's list or by text: a part of its name (case-insensitive; must match one device only) or its PCI address
+// ("01:00.0", optionally with the domain "0000:01:00.0"). GpuDevice() says which of the two it passes (its argument
+// type: int = number, string = text); the environment variable is text, all digits there are a number. The choice is
+// fixed when the library creates the device (its first real use); listing the devices does not fix it. The line
+// "mvtools gpu: using device ..." on stderr is printed only when asked for (GpuDevice(log="stderr"), MVTOOLS_GPU_LOG,
+// MVG_VK_LOG).
 #ifndef MVCUDA_DEVSEL_H
 #define MVCUDA_DEVSEL_H
 
 #include "mvcuda.h"
 
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -104,9 +107,21 @@ namespace mvdevsel
     return s;
   }
 
-  // The device spec names (number, part of the name, PCI address), or -1 with the message in err ("<who>: ...").
-  // Unusable devices are an error too.
-  inline int find(const std::vector<Dev> &d, const std::string &spec_in, const std::string &who, std::string &err)
+  // all digits (the environment variables: a device number, else a part of the name or a PCI address)
+  inline bool all_digits(const std::string &s)
+  {
+    if (s.empty())
+      return false;
+    for (char c : s)
+      if (!std::isdigit((unsigned char)c))
+        return false;
+    return true;
+  }
+
+  // The device spec names, or -1 with the message in err ("<who>: ..."). number: spec is a device number (decimal,
+  // maybe negative); else a part of the name or a PCI address. Unusable devices are an error too.
+  inline int find(const std::vector<Dev> &d, const std::string &spec_in, bool number, const std::string &who,
+    std::string &err)
   {
     const std::string spec = trim(spec_in);
     if (spec.empty())
@@ -115,14 +130,11 @@ namespace mvdevsel
       return -1;
     }
     int idx = -1;
-    bool digits = true;
-    for (char c : spec)
-      digits = digits && std::isdigit((unsigned char)c);
-    // one or two digits are the device number; three or more are a part of the name (a model number: "5090")
-    if (digits && spec.size() <= 2)
+    if (number)
     {
-      idx = std::stoi(spec);
-      if (idx >= (int)d.size())
+      const bool neg = spec[0] == '-';
+      const std::string mag = neg ? spec.substr(1) : spec;
+      if (neg || !all_digits(mag) || mag.size() > 9 || (idx = std::stoi(mag)) >= (int)d.size())
       {
         err = who + ": there is no device " + spec + "; " + all_devices(d);
         return -1;
@@ -185,7 +197,10 @@ namespace mvdevsel
     int used = -1;           // the device created (the choice is fixed)
     std::string used_by;     // how it was chosen
     std::string env_name;    // MVCUDA_DEVICE / MVG_VK_DEVICE
+    std::string backend;     // "CUDA" / "Vulkan" (the "using device" line)
     bool env_reported = false;
+    std::atomic<bool> log_asked{ false }; // GpuDevice(log="stderr")
+    bool announced = false;  // the "using device" line was printed
 
     // The device to use now: index, and how it was chosen ("chosen by GpuDevice(0)", "chosen by MVG_VK_DEVICE=1",
     // "automatic choice: <auto_text>"); -1 with err when there is none. Caller holds m. auto_pick: the backend's rule.
@@ -205,7 +220,7 @@ namespace mvdevsel
       const char *e = std::getenv(env_name.c_str());
       if (e && *e)
       {
-        const int i = find(d, e, env_name + "=" + e, err);
+        const int i = find(d, e, all_digits(trim(e)), env_name + "=" + e, err);
         if (i >= 0)
           by = "chosen by " + env_name + "=" + e;
         return i;
@@ -224,31 +239,58 @@ namespace mvdevsel
       return i;
     }
 
-    // GpuDevice(spec): who = "GpuDevice(1)" for the messages. 0 or -1 with err.
-    int select(const std::vector<Dev> &d, const char *spec, const char *who_c, std::string &err)
+    // GpuDevice(spec): flags MVCUDA_DEVSEL_*; spec nullptr = no device (only the flags); who = "GpuDevice(1)" for the
+    // messages. 0 or -1 with err.
+    int select(const std::vector<Dev> &d, const char *spec, int flags, const char *who_c, std::string &err)
     {
       const std::string who = who_c && *who_c ? who_c : "GpuDevice";
-      const int i = find(d, spec ? spec : "", who, err);
-      if (i < 0)
-        return -1;
-      std::lock_guard<std::mutex> lk(m);
-      if (used >= 0 && used != i)
+      int i = -1;
+      if (spec)
       {
-        err = who + ": the GPU is already in use on device " + describe(d, used) +
-          "; put GpuDevice() before the first GPU filter";
-        return -1;
+        i = find(d, spec, (flags & MVCUDA_DEVSEL_NUMBER) != 0, who, err);
+        if (i < 0)
+          return -1;
       }
-      if (sel >= 0 && sel != i)
+      int late = -1; // the device is in use already and the line was asked for now: print it now
+      std::string late_by;
       {
-        err = who + ": " + sel_by + " chose device " + describe(d, sel) + " already; a process uses one GPU";
-        return -1;
+        std::lock_guard<std::mutex> lk(m);
+        if (i >= 0 && used >= 0 && used != i)
+        {
+          err = who + ": the GPU is already in use on device " + describe(d, used) +
+            "; put GpuDevice() before the first GPU filter";
+          return -1;
+        }
+        if (i >= 0 && sel >= 0 && sel != i)
+        {
+          err = who + ": " + sel_by + " chose device " + describe(d, sel) + " already; a process uses one GPU";
+          return -1;
+        }
+        if (i >= 0 && sel < 0)
+        {
+          sel = i;
+          sel_by = who;
+        }
+        if (flags & MVCUDA_DEVSEL_LOG)
+        {
+          log_asked = true;
+          if (used >= 0 && used < (int)d.size())
+            late = used, late_by = used_by;
+        }
       }
-      if (sel < 0)
-      {
-        sel = i;
-        sel_by = who;
-      }
+      if (late >= 0)
+        announce(d, late, late_by);
       return 0;
+    }
+
+    // the "using device" line is asked for: GpuDevice(log="stderr") or a debug environment variable
+    bool log_on() const
+    {
+      auto on = [](const char *n) {
+        const char *e = std::getenv(n);
+        return e && *e && std::strcmp(e, "0") != 0;
+      };
+      return log_asked || on("MVTOOLS_GPU_LOG") || on("MVG_VK_LOG");
     }
 
     // the device is being created: the choice is fixed (caller holds m)
@@ -258,11 +300,21 @@ namespace mvdevsel
       used_by = by;
     }
 
-    // the one line about the device in use, when it was created
-    static void announce(const std::vector<Dev> &d, int i, const std::string &by, const char *backend)
+    // the one line about the device in use (when it is created, or later when asked for then), once and only when
+    // asked for (log_on); caller does not hold m
+    void announce(const std::vector<Dev> &d, int i, const std::string &by)
     {
-      std::fprintf(stderr, "mvtools gpu: using device %d \"%s\" (%s%s%s), %s\n", i, d[i].name.c_str(), backend,
+      if (!log_on())
+        return;
+      {
+        std::lock_guard<std::mutex> lk(m);
+        if (announced)
+          return;
+        announced = true;
+      }
+      std::fprintf(stderr, "mvtools gpu: using device %d \"%s\" (%s%s%s), %s\n", i, d[i].name.c_str(), backend.c_str(),
         d[i].pci.empty() ? "" : ", PCI ", d[i].pci.c_str(), by.c_str());
+      std::fflush(stderr);
     }
 
     // the environment variable names no usable device: said once (the library then reports no device)

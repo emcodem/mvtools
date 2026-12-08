@@ -74,9 +74,9 @@ extern "C" int mvcuda_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry 
   return mvc::device_list(info, out, max);
 }
 
-extern "C" int mvcuda_device_select(const char *spec, const char *who, char *err, int err_len)
+extern "C" int mvcuda_device_select(const char *spec, int flags, const char *who, char *err, int err_len)
 {
-  return mvc::device_select(spec, who, err, err_len);
+  return mvc::device_select(spec, flags, who, err, err_len);
 }
 
 extern "C" unsigned mvcuda_features(void)

@@ -55,7 +55,7 @@ nothing changes.
   Slower and up) compute those frames on the CPU, with the same vectors.
 - Slower than CUDA on the same NVIDIA card (RTX 5090, QTGMC SD Fast about 2.3 instead of 1.4 ms per frame).
 - Device: the first suitable discrete GPU, else any suitable one; `GpuDevice()` or `MVG_VK_DEVICE` picks another (see
-  "Choosing the GPU"). `mvtools gpu: using device ...` on stderr shows the choice.
+  "Choosing the GPU"). `GpuDevice(log="stderr")` prints the choice on stderr.
 - CudaConvolution has its own Vulkan build, `CudaConvolution_vk.dll`: load it instead of `CudaConvolution.dll`, never
   both (they register the same functions).
 
@@ -102,17 +102,30 @@ GpuDeviceList(text=true)    # the same as a string
 GpuDevice(1)                # use device 1 of the list
 GpuDevice("5090")           # ... or the device whose name contains this text (case-insensitive)
 GpuDevice("02:00.0")        # ... or the device at this PCI address (bus:device.function, as in the list)
+GpuDevice(1, log="stderr")  # ... and print the device in use on stderr
+GpuDevice(log="stderr")     # keep the automatic / environment choice, only print it
 ```
 
 - `GpuDevice` must come before the first GPU filter of the script. The device is fixed when the GPU is first used;
   after that, or after an earlier `GpuDevice` with another device, `GpuDevice` stops the script with an error
   (`GpuDevice(1): the GPU is already in use on device 0 "..."; put GpuDevice() before the first GPU filter`). The same
   device again is fine. It returns the device number.
-- One or two digits are a device number; three or more (`GpuDevice(5090)`, `"5090"`) are a part of the name. A name
-  that matches more than one device (two cards of the same model) is an error that lists the matches; use the number
-  or the PCI address then. A device the library cannot use (old GPU, missing Vulkan features) is an error too.
-- Precedence: `GpuDevice` > the environment variable (`MVG_VK_DEVICE` for Vulkan, `MVCUDA_DEVICE` for CUDA, same
-  forms: number, part of the name or PCI address, same errors) > the automatic choice.
+- The type of the argument decides what it is. A number (int) is the device number of the list: `GpuDevice(1)` is
+  device 1, `GpuDevice(5090)` stops the script with
+  `GpuDevice(5090): there is no device 5090; the devices are ...` (the list follows). A string is a part of the name or a PCI address, also when it is all digits: `GpuDevice("5090")` is
+  the RTX 5090, `GpuDevice("02:00.0")` the card at that address. A name that matches more than one device (two cards
+  of the same model) is an error that lists the matches; use the number or the PCI address then. A device the library
+  cannot use (old GPU, missing Vulkan features) is an error too.
+- Precedence: `GpuDevice` > the environment variable (`MVG_VK_DEVICE` for Vulkan, `MVCUDA_DEVICE` for CUDA) > the
+  automatic choice. The environment variable is text, so there a value of digits only is the device number, anything
+  else a part of the name or a PCI address: `MVG_VK_DEVICE=1` is device 1, `MVG_VK_DEVICE=RTX 5090` the RTX 5090,
+  `MVCUDA_DEVICE=02:00.0` the card at that address. `MVG_VK_DEVICE=5090` is device number 5090 (an error): a name
+  part there needs a character other than a digit. Same errors as `GpuDevice`.
+- `log` (string, default `""`): `log="stderr"` prints one line on stderr when the GPU is first used (at once when it
+  is in use already), e.g.
+  `mvtools gpu: using device 0 "NVIDIA GeForce RTX 5090" (Vulkan, PCI 01:00.0), automatic choice: first discrete GPU`.
+  Without it nothing is printed. Any other value is an error. `GpuDevice(log="stderr")` without a device changes
+  nothing else. The debug variables `MVTOOLS_GPU_LOG=1` and `MVG_VK_LOG=1` print the line too.
 - The numbers are those of the backend in use (CUDA and Vulkan may number the same cards differently): take them from
   `GpuDeviceList()` of the same setup (`MVTOOLS_GPU_BACKEND` included).
 - `GpuDeviceList` columns: number, name, VRAM total and free (Vulkan: free = the driver's memory budget, `-` when the
@@ -120,10 +133,11 @@ GpuDevice("02:00.0")        # ... or the device at this PCI address (bus:device.
   type (discrete / integrated), and why a device cannot be used. `*` marks the device that is in use, or would be used
   if a GPU filter started now, with how it was chosen. The first line names the backend, library and its versions.
   Listing does not fix the choice: `GpuDeviceList()` before `GpuDevice()` is fine.
-- The list is also written to stderr (ffmpeg and vspipe show it; stdout is left alone, it may carry the video). When
-  the GPU is first used, one line on stderr tells the choice, e.g.
-  `mvtools gpu: using device 0 "NVIDIA GeForce RTX 5090" (Vulkan, PCI 01:00.0), automatic choice: first discrete GPU`.
-- VapourSynth: `core.mvpf.GpuDevice("1")` (the device as a string: name, PCI address or number) and
+- `GpuDeviceList` also writes the list to stderr (ffmpeg and vspipe show it; stdout is left alone, it may carry the
+  video).
+- VapourSynth: `core.mvpf.GpuDevice("02:00.0")` or `core.mvpf.GpuDevice("5090", log="stderr")` (the device is
+  always a string there, so a part of the name or a PCI address; a device number is not possible, use the PCI address
+  or the environment variable) and
   `core.mvpf.GpuDeviceList()`, which returns the list as text (there are no text clips under VapourSynth) and writes
   it to stderr. The functions sit in the namespace of the GPU plugin VapourSynth loads first (`mvpf`, `cuda`, ...).
 

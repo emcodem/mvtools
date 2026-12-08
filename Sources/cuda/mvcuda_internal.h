@@ -53,7 +53,7 @@ namespace mvc
   bool use_device();
   // mvcuda_device_list / mvcuda_device_select of the CUDA library (the Vulkan library has its own)
   int device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max);
-  int device_select(const char *spec, const char *who, char *err, int err_len);
+  int device_select(const char *spec, int flags, const char *who, char *err, int err_len);
 
   // ---- pooled device memory and streams (mvcuda_core.cu) ---------------------------------------------------------
   // cudaMalloc / cudaFree synchronise the whole device and cost milliseconds; frame-sized buffers repeat every call,
