@@ -1,3 +1,24 @@
+# BM3D side project for DTL (branch bm3d-dtl2) - start here
+
+This branch is a separate side project, not part of slang-port. Filters: CudaBM3D (BM3D on token frames, engine 1 =
+the original CUDA kernel, engine 2 = portable Slang kernel) and CudaMDegrain3D (mvtools vectors build the BM3D groups;
+CUDA and Vulkan). Worktree C:\dev\wt_bm3d; test notes profile\bm3d (RESULTS.md files per step). The sections below
+this history keep the full request, design steps and measurements.
+
+## History (doings and decisions, newest last; append with every step)
+
+- 2026-11-30 user: CudaBM3D for DTL (doom9 #40), CUDA version first; branch bm3d-cuda, test zip on gofile.
+- 2026-12-06 user: do all of DTL's BM3D ideas (#42, #47-#49) and move BM3D into mvtools; branch bm3d-dtl2.
+- 2026-12-06..08: S0-S4 done (group size, ps_range 0, mc_interleaved, CudaMDegrain3D with Wiener pass and chroma
+  check, CUDA + Vulkan); last code commit cd82937. Gaussian noise: clear gain over MDegrainN; DTL's film grain: none.
+- 2026-12-09 user: pel 4 in CudaMDegrain3D dropped, does not pay off (section "Decision: no pel 4" below); 83cf287.
+- 2026-12-09: Interleave(bv1, fv1, ..., bvN, fvN) of single CudaMAnalyseP clips = multi clip (md5 identical);
+  CudaMDegrain3D tr 6 10.1 -> 35.0 fps, tr 12 5.1 -> 14.1 fps at 1080p (section "Faster vector input").
+- 2026-12-09 user: not merged into slang-port (maintenance cost, CUDA-only engine 1, no shown benefit beyond DTL);
+  kept as side branch; prereleases for DTL from it; rebase onto slang-port only when DTL needs a new build; API
+  number taken only if ever merged. Possible later merge: CudaMDegrain3D alone (no CUDA-only engine 1) if an eye test
+  on normal content beats CudaMDegrain at similar speed.
+
 # DTL post #40: BM3D_CUDA on token frames (doom9 t=187172, 2026-11-30)
 
 ## His request (summary)
