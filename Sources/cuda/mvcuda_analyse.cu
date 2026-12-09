@@ -4,7 +4,8 @@
 // mvcuda_wave_slang.h); this file prepares the levels, the buffers and the predictor clips and picks the kernels:
 // - meander=false: the wavefront search (one launch for all levels: k_wave fixed plans, k_wavg general plans / trymany /
 //   temporal predictor clips), or for luma-only 16x16 blocks with fixed plans the wavefront form of the slice search
-//   (k_wfix16 for the coarse levels, k_sfix16w per finer level);
+//   (k_wfix16 for the coarse levels, k_sfix16w per finer level); without a cooperative launch its anti-diagonal form
+//   (k_sdiag16, and k_sdiag_e2 / k_sdiag_e3 for 16x16 blocks with 4:2:0 / 4:2:2 chroma);
 // - meander=true: the slice search, one group per slice as the multi-threaded CPU result (slices = min(slice_threads,
 //   64, blkY / 4), at least 1): k_sfix16 / k_sfix_e* (fixed plans), k_sgen_e* (general plans), k_stm_e* (trymany),
 //   k_sgx_e* (exhaustive radius > 3).
@@ -428,15 +429,6 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   // only for luma-only 16x16 blocks (k_search_fix<1, true>, the QTGMC search without ChromaMotion): the other block
   // evaluators of this kernel need a stack frame on 12.0 and run slower than k_wave there (QTGMC Slower, ChromaMotion:
   // HD 1.9 s with k_wave against 3.1 s), so they keep k_wave (same vectors)
-  bool wf = wave && wf_allowed && fix_allowed0 && !use_pr && ap->blk_x == 16 && ap->blk_y == 16 && !sp->chroma;
-  for (int l = 0; l < nl && wf; l++)
-  {
-    const int type = lvl_type[l], radius = (l == 0) ? ap->pel_search : ap->search_param;
-    const bool tm = ap->try_many && (l > 0 || (ap->try_many_all && nl > 1));
-    const int fsh = l == 0 ? ap->field_shift : 0;
-    wf = !tm && fsh == 0 && !(type == mvc_refine::S_EXHAUSTIVE && radius > 3)
-      && ((type == mvc_refine::S_EXHAUSTIVE && radius <= 3) || wave_plan(type, radius) != WP_GEN);
-  }
   // The wavefront kernels (k_sfix16w, k_wfix16, k_wave, k_wavg) let groups wait for other groups. That is only
   // guaranteed to end when every group is resident: a cooperative launch (CUDA, mvg::dispatch_coop). Without one (the
   // Vulkan backend, or a device without cooperative launch) the waits could hang.
@@ -449,6 +441,19 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       return e[0] != '0';
     return !coop;
   }();
+  // without the cooperative launch also 16x16 blocks with 4:2:0 / 4:2:2 chroma (8x8 / 8x16 chroma blocks: the
+  // anti-diagonal instances k_sdiag_e2 / k_sdiag_e3); with it the luma-only rule above
+  const bool wf_chroma = !coop && diag_allowed && sp->x_ratio_uv == 2 && (sp->y_ratio_uv == 2 || sp->y_ratio_uv == 1);
+  bool wf = wave && wf_allowed && fix_allowed0 && !use_pr && ap->blk_x == 16 && ap->blk_y == 16
+    && (!sp->chroma || wf_chroma);
+  for (int l = 0; l < nl && wf; l++)
+  {
+    const int type = lvl_type[l], radius = (l == 0) ? ap->pel_search : ap->search_param;
+    const bool tm = ap->try_many && (l > 0 || (ap->try_many_all && nl > 1));
+    const int fsh = l == 0 ? ap->field_shift : 0;
+    wf = !tm && fsh == 0 && !(type == mvc_refine::S_EXHAUSTIVE && radius > 3)
+      && ((type == mvc_refine::S_EXHAUSTIVE && radius <= 3) || wave_plan(type, radius) != WP_GEN);
+  }
   // the waiting kernels k_wave / k_wavg (cases the anti-diagonal form does not cover yet) never run without the
   // cooperative launch: the CPU search (exact). MVCUDA_WAVE_DIAG=0 runs them anyway (comparisons only).
   if (wave && !wf && diag_allowed && !coop)
@@ -876,6 +881,13 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
             else
               mvc_slang_search::search_fix16((int)sizeof(pix), wf, st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
                 const_cast<int *>(a.glob), a.freq);
+          }
+          else if (fix_level && diag)
+          {
+            // 16x16 with chroma (wf_chroma: every level is instance 2 or 3, packed_s is always set)
+            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, wf);
+            mvc_slang_search::search_diag_any((int)sizeof(pix), fix_eval_id(a), st, fa, (const void *const *)a.src,
+              (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
           }
           else if (fix_level)
           {
