@@ -18,6 +18,12 @@ this history keep the full request, design steps and measurements.
   kept as side branch; prereleases for DTL from it; rebase onto slang-port only when DTL needs a new build; API
   number taken only if ever merged. Possible later merge: CudaMDegrain3D alone (no CUDA-only engine 1) if an eye test
   on normal content beats CudaMDegrain at similar speed.
+- 2026-12-09 user: pre-release build CUDA only, sm_61 + sm_120 (no Vulkan: CudaBM3D has no Vulkan path, DTL uses
+  NVIDIA; Vulkan work only if CudaMDegrain3D is ever merged). Build build_rel (61-real;120-real), all md5 gates of
+  cd82937 pass (det, wdet, detc, s1, p1, engine-2). Gotcha: avstp.dll is not built, copy it into bin; without it the
+  motion search slices differently and the luma gates fail. Bundle release\mvtools_bm3d_dtl_2026-12-09.zip (12-08
+  AviSynth+ bundle minus Vulkan, DLLs of this build, BM3D docs, README); smoke QTGMC Fast / CudaMDegrain3D two-pass /
+  CudaBM3D from the bundle OK. Scripts profile\bm3d\rel.
 
 # DTL post #40: BM3D_CUDA on token frames (doom9 t=187172, 2026-11-30)
 
