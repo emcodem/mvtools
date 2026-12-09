@@ -6,8 +6,10 @@
 //
 // The output is a one-level vector clip in MAnalyse's format (as CudaNVOFAnalyse's): MRecalculate, MFlowFps, MDegrain,
 // MCompensate of any MVTools2 build accept it. It takes the plain clip, not a super clip. Input frames may be ordinary
-// frames (uploaded once per picture) or token frames of the Cuda* filters (used in place). The device work runs in
-// mvtools_cuda (next to this plugin, the same file mvtools2 / cudafilters load); NVENC needs Pascal (GTX 10xx) or newer.
+// frames (uploaded once per picture) or token frames of the Cuda* filters. The device work runs in mvtools_cuda (next to
+// this plugin); NVENC needs Pascal (GTX 10xx) or newer. Token frames are used in place when mvtools_cuda is also the
+// process's main GPU library (the one mvtools2 / cudafilters load); when that is mvtools_gpu (Vulkan, e.g.
+// MVTOOLS_GPU_BACKEND=vulkan on NVIDIA), they are read through it as pixels and uploaded into mvtools_cuda.
 // NOT MAnalyse's search and not bit-exact with anything: an encoder's block matching plus our candidate selection, made
 // for experiments with every engine option (see the parameter list in AvisynthPluginInit3).
 
@@ -26,6 +28,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifndef _WIN32
@@ -45,6 +48,12 @@ namespace
     decltype(&mvcuda_nvenc_token) nvenc_token = nullptr;
     decltype(&mvcuda_nvenc_grid) nvenc_grid = nullptr;
     decltype(&mvcuda_nvenc_available) nvenc_available = nullptr;
+    // the process's main GPU library (dynlib::open_gpu: the same choice every plugin of the process makes, so token
+    // frames come from its registry). When it is not mvtools_cuda, token numbers mean nothing to mvtools_cuda: the
+    // frames are read through these two (downloaded, made again by their producer when evicted) and uploaded as pixels.
+    bool main_is_nvenc = true;
+    decltype(&mvcuda_frame_download_checked) main_download = nullptr;
+    decltype(&mvcuda_token_regenerate) main_regenerate = nullptr;
     std::string why;
     bool ok = false;
     static CudaLib &get()
@@ -62,7 +71,23 @@ namespace
         return;
       }
       const std::filesystem::path dir = dynlib::module_dir(reinterpret_cast<const void *>(&CudaLib::get));
-      void *lib = dir.empty() ? nullptr : dynlib::open(dir / dynlib::cuda_lib_name);
+      const char *main_name = nullptr;
+      void *main_lib = dir.empty() ? nullptr : dynlib::open_gpu(dir, &main_name);
+      main_is_nvenc = main_name && std::strcmp(main_name, dynlib::cuda_lib_name) == 0;
+      void *lib = main_is_nvenc ? main_lib : dir.empty() ? nullptr : dynlib::open(dir / dynlib::cuda_lib_name);
+      if (!main_is_nvenc && !dir.empty())
+      {
+        const std::string mn = main_name ? main_name : "the GPU library";
+        auto mversion = reinterpret_cast<int (*)()>(dynlib::symbol(main_lib, "mvcuda_api_version"));
+        main_download = reinterpret_cast<decltype(main_download)>(dynlib::symbol(main_lib, "mvcuda_frame_download_checked"));
+        main_regenerate = reinterpret_cast<decltype(main_regenerate)>(dynlib::symbol(main_lib, "mvcuda_token_regenerate"));
+        if (!main_lib || !mversion || mversion() != MVCUDA_API_VERSION || !main_download || !main_regenerate)
+        {
+          why = mn + " (the process's GPU library, whose frames NVENC would read) was not found, is from another build, or "
+            "lacks the frame download";
+          return;
+        }
+      }
       if (!lib)
       {
         why = std::string(dynlib::cuda_lib_name) + " was not found or could not be loaded from the plugin folder";
@@ -223,17 +248,74 @@ namespace
       return _fallback;
     }
 
-    // the device token of frame n of the child: its own token, or the picture uploaded under its key
-    int token_of(const PVideoFrame &f, int n, unsigned long long &tok, MvCudaTokenHeader *hdr = nullptr)
+    // token frames of a main library other than mvtools_cuda: mvtools_cuda's token of the pixels uploaded last time per
+    // frame number (checked by a pin before use: the registry may have evicted it since)
+    std::mutex _known_m;
+    std::unordered_map<int, unsigned long long> _known;
+
+    // a token of the main library (not the one running NVENC): its pixels, downloaded through the main library (made
+    // again by their producer when evicted there), uploaded into mvtools_cuda under the frame's key
+    int from_main(const MvCudaTokenHeader &h, int n, unsigned long long &tok, IScriptEnvironment *env)
+    {
+      CudaLib &lib = CudaLib::get();
+      {
+        std::lock_guard<std::mutex> lk(_known_m);
+        auto it = _known.find(n);
+        if (it != _known.end())
+        {
+          if (lib.pin(it->second) == 0)
+          {
+            lib.unpin(it->second);
+            tok = it->second;
+            return 0;
+          }
+          _known.erase(it);
+        }
+      }
+      PVideoFrame px = env->NewVideoFrame(_src_vi);
+      void *planes[3] = {};
+      const void *cplanes[3] = {};
+      int pitches[3] = {};
+      for (int p = 0; p < _fmt.planes; p++)
+      {
+        planes[p] = px->GetWritePtr(g_planes[p]);
+        cplanes[p] = planes[p];
+        pitches[p] = px->GetPitch(g_planes[p]);
+      }
+      int rc = lib.main_download(h.token, &_fmt, planes, pitches);
+      if (rc == MVCUDA_TOKEN_GONE && h.producer)
+      {
+        MvCudaTokenHeader h2;
+        rc = lib.main_regenerate(h.producer, h.frame, env, &h2);
+        if (rc == 0)
+          rc = lib.main_download(h2.token, &_fmt, planes, pitches);
+      }
+      if (rc != 0)
+        return rc;
+      MvCudaTokenHeader u;
+      rc = lib.upload_keyed(&_fmt, cplanes, pitches, frame_key((const void *)child.operator->(), n), &u);
+      if (rc != 0)
+        return rc;
+      tok = u.token;
+      std::lock_guard<std::mutex> lk(_known_m);
+      if (_known.size() >= 256)
+        _known.clear();
+      _known[n] = tok;
+      return 0;
+    }
+
+    // the device token of frame n of the child in mvtools_cuda: its own token (a token of the main library when that is
+    // not mvtools_cuda: see from_main), or the picture uploaded under its key
+    int token_of(const PVideoFrame &f, int n, unsigned long long &tok, IScriptEnvironment *env)
     {
       MvCudaTokenHeader h;
       if (read_token(f, _src_vi, h))
       {
         if (!same_format(h.format, _fmt))
           return -4;
+        if (!CudaLib::get().main_is_nvenc)
+          return from_main(h, n, tok, env);
         tok = h.token;
-        if (hdr)
-          *hdr = h;
         return 0;
       }
       const void *planes[3] = {};
@@ -263,7 +345,7 @@ namespace
       for (int i = 0; i < 2; i++)
       {
         is_tok[i] = read_token(fr[i], _src_vi, hdr[i]);
-        const int rc = token_of(fr[i], nn[i], tok[i]);
+        const int rc = token_of(fr[i], nn[i], tok[i], env);
         if (rc)
           return rc;
       }
@@ -283,7 +365,7 @@ namespace
           continue;
         }
         MvCudaTokenHeader h;
-        if (is_tok[i])
+        if (is_tok[i] && lib.main_is_nvenc)
         {
           if (!hdr[i].producer || lib.regenerate(hdr[i].producer, hdr[i].frame, env, &h) != 0)
             rc = MVCUDA_TOKEN_GONE;
@@ -291,7 +373,7 @@ namespace
             tok[i] = h.token;
         }
         else
-          rc = token_of(fr[i], nn[i], tok[i]);
+          rc = token_of(fr[i], nn[i], tok[i], env); // pixels (also a main library's token, read through it) uploaded again
         if (rc == 0)
         {
           rc = lib.pin(tok[i]) == 0 ? 0 : MVCUDA_TOKEN_GONE;
