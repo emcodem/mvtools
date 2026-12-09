@@ -32,6 +32,10 @@ Mark an item done by deleting it here (the commit message says what was done). *
     fewer registers or true two-blocks-per-wave; tile kernels for 8 / 32 blocks, 4:4:4 and dct change the vectors.
   Gate of every change: md5 of the Slang kernels on CUDA == on Vulkan (same source, no hand-written CUDA),
   deterministic run to run, quality against MAnalyse at the same settings, speed against CudaMAnalyse (Vulkan first).
+- **Run-to-run md5 change of a small CudaMSuper / CudaMAnalyse / CudaMDegrain1 chain** (2026-12-08, both backends,
+  old and new DLLs alike; profile\gpudev\mv_chain_repeat.out, scripts in profile\gpudev\devtests). Earlier gates of
+  the same filters were deterministic: first check the test script (source decoder, frame count, Prefetch), then the
+  filters.
 - **DTL doom9 #55 (t=187172, predictor clips, 2026-12-08)**: tracked at the user's request, not decided, no reply on
   doom9 yet.
   1. `pelsearch=0` = no fine search at the finest level. Today `_pelSearch <= 0` means nPel (`MVAnalyse.cpp:459`,
