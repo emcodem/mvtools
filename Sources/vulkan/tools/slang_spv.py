@@ -6,7 +6,10 @@
 #
 # usage: slang_spv.py <slangc> <file.slang> <include dir> <out.cpp> <work dir> [--precise]
 #   --precise: slangc -fp-mode precise (no a * b + c contraction: the exact variants)
-#   --opt=<slangc optimisation flag>: instead of -O3
+#   --opt=<slangc optimisation flag>: instead of -O3 (the last one counts)
+#   --define=<NAME>: slangc -D<NAME> (repeatable)
+#   --table=<name>: the table's name (mvg_vk_table_<name>) instead of the file's name, for more than one table of a file
+#   --entries=<regex> / --exclude=<regex>: only the entry points whose names match / do not match (re.match)
 #   --deflate: store each module as raw deflate (level 9; mvg_vk_inflate.cpp inflates it when the pipeline is made)
 #   --depfile=<path>: write the files the kernels were compiled from (Makefile syntax, from slangc -depfile), for the
 #     build system's dependency tracking
@@ -15,6 +18,7 @@
 import concurrent.futures
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -166,11 +170,14 @@ def main():
     slangc, src, inc, out_cpp, work = sys.argv[1:6]
     precise = '--precise' in sys.argv[6:]
     deflate = '--deflate' in sys.argv[6:]
-    opt = ([a[6:] for a in sys.argv[6:] if a.startswith('--opt=')] or ['-O3'])[0]
+    opt = ([a[6:] for a in sys.argv[6:] if a.startswith('--opt=')] or ['-O3'])[-1]
     depfile = ([a[10:] for a in sys.argv[6:] if a.startswith('--depfile=')] or [None])[0]
+    defines = ['-D' + a[9:] for a in sys.argv[6:] if a.startswith('--define=')]
+    inc_re = ([a[10:] for a in sys.argv[6:] if a.startswith('--entries=')] or [None])[0]
+    exc_re = ([a[10:] for a in sys.argv[6:] if a.startswith('--exclude=')] or [None])[0]
     os.makedirs(work, exist_ok=True)
-    name = os.path.splitext(os.path.basename(src))[0]
-    base = [slangc, src, '-I', inc, '-target', 'spirv', '-DMVG_TAB_INDIRECT']
+    name = ([a[8:] for a in sys.argv[6:] if a.startswith('--table=')] or [os.path.splitext(os.path.basename(src))[0]])[0]
+    base = [slangc, src, '-I', inc, '-target', 'spirv', '-DMVG_TAB_INDIRECT'] + defines
     # the entry points of the file (from the [shader("compute")] attributes): front end and layout only, no code
     # generation (a whole-file SPIR-V compile of a file with many large entry points took up to an hour)
     rc, msg = run(base + ['-O0', '-no-codegen', '-reflection-json', os.path.join(work, 'all.json')])
@@ -178,6 +185,10 @@ def main():
         sys.stderr.write(msg)
         return 1
     entries = [e['name'] for e in json.load(open(os.path.join(work, 'all.json')))['entryPoints']]
+    if inc_re:
+        entries = [e for e in entries if re.match(inc_re, e)]
+    if exc_re:
+        entries = [e for e in entries if not re.match(exc_re, e)]
 
     # compile times of the previous run: the longest entry points start first (a shorter tail with many workers)
     times_path = os.path.join(work, 'times.json')

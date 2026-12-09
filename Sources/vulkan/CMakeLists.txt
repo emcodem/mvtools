@@ -108,9 +108,24 @@ foreach(_name IN LISTS MVTOOLS_VULKAN_SLANG)
   if(_name IN_LIST MVTOOLS_VULKAN_PRECISE OR _name STREQUAL "conv")
     set(_p PRECISE)
   endif()
+  set(_f)
+  if(_name STREQUAL "gnsearch1")
+    # the one-wave-per-block kernels (k_g1_plain*) come from the general entry points of the table gnsearch1g below,
+    # except the set the QTGMC presets and McDegrainSharp-type calls reach (pel 1 / 2, 16x16 / 32x32 / 8x8 layouts,
+    # luma or 4:2:x chroma, no SATD; single and pair, 8 / 16 bit): fixed kernels as before
+    set(_f FLAGS "--exclude=k_g1_plain(?!(_p2)?(_[cbe])?(_x2)?(_16)?$)")
+  endif()
   # DEPENDS: for generators without depfile support only (Ninja / Makefiles track the files slangc reads)
-  mvg_vk_kernels(mvtools_gpu ${_name} "${_slang_dir}/${_name}.slang" "${_slang_dir}" ${_p} DEPENDS ${_slang_all})
+  mvg_vk_kernels(mvtools_gpu ${_name} "${_slang_dir}/${_name}.slang" "${_slang_dir}" ${_p} DEPENDS ${_slang_all} ${_f})
   list(APPEND _tables ${_name})
+  if(_name STREQUAL "gnsearch1")
+    # general entry points with specialization constants (MVG_G1_SPEC; the backend maps the fixed-parameter names to
+    # them when the table above does not have the name). -O3 with the per-position helpers kept as functions; -O0 would
+    # be 4x smaller still, but the NVIDIA driver then takes 8..20x longer to make the pipeline (minutes).
+    mvg_vk_kernels(mvtools_gpu gnsearch1g "${_slang_dir}/gnsearch1.slang" "${_slang_dir}" DEPENDS ${_slang_all}
+      FLAGS "--define=MVG_G1_SPEC" "--entries=k_g1_plain_g_")
+    list(APPEND _tables gnsearch1g)
+  endif()
 endforeach()
 # the self-test kernel of the library (mvcuda_selftest)
 mvg_vk_kernels(mvtools_gpu vk_selftest "${CMAKE_CURRENT_SOURCE_DIR}/vk_selftest.slang" "${_slang_dir}" DEPENDS ${_slang_all})

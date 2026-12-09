@@ -4,7 +4,8 @@
 # mvg_vk_kernels(<target> <table name> <file.slang> <include dir> [PRECISE] [DEPENDS files...])
 #   compiles the Slang file to SPIR-V (one module per entry point, tools/slang_spv.py) into a C++ table
 #   mvg_vk_table_<table name> and adds it to the target; PRECISE: -fp-mode precise (exact variants). The step depends
-#   on the files slangc reports reading (depfile); DEPENDS is only used by generators without depfile support
+#   on the files slangc reports reading (depfile); DEPENDS is only used by generators without depfile support;
+#   FLAGS: more options of tools/slang_spv.py (--opt=, --define=, --entries=, --exclude=), after the defaults
 # mvg_vk_backend(<target> <table names...>)
 #   adds the backend (mvg_vk.cpp, volk) with the table list of the target, the CUDA-runtime compat headers first in the
 #   include path, and the definitions / flags the backend and the host code need
@@ -15,7 +16,7 @@ set(MVG_VK_SLANG_OPT "-O3" CACHE STRING "slangc optimisation flag of the SPIR-V 
 option(MVG_VK_DEFLATE "store the SPIR-V of the kernel tables compressed (raw deflate, inflated when a pipeline is made)" ON)
 
 function(mvg_vk_kernels target name src inc)
-  cmake_parse_arguments(A "PRECISE" "" "DEPENDS" ${ARGN})
+  cmake_parse_arguments(A "PRECISE" "" "DEPENDS;FLAGS" ${ARGN})
   set(dir "${CMAKE_CURRENT_BINARY_DIR}/spv")
   file(MAKE_DIRECTORY "${dir}")
   set(out "${dir}/${name}_spv.cpp")
@@ -26,6 +27,7 @@ function(mvg_vk_kernels target name src inc)
   if(MVG_VK_DEFLATE)
     list(APPEND flags --deflate)
   endif()
+  list(APPEND flags "--table=${name}" ${A_FLAGS})
   # dependencies: the files slangc read (the source, its imports and includes) from its dependency output, where the
   # generator reads depfiles; otherwise the DEPENDS list
   set(dep_args DEPENDS "${src}" "${MVG_VK_DIR}/tools/slang_spv.py")

@@ -51,6 +51,31 @@
 import mvc_common;
 import mvc_search;
 
+// Value uses of the body parameters W16 / CH / C4 / DCT in the functions of the one-wave-per-block search (V_*).
+// MVG_G1_SPEC (a Vulkan-only compile of this file): they read specialization constants instead, so one general entry
+// point per pel and block layout (k_g1_plain_g*) serves every combination, the driver removing the paths the constants
+// switch off when it makes the pipeline. The generic arguments of those entry points are then placeholders: only PEL
+// and BK (code layout, buffers) come from them. Without MVG_G1_SPEC the macros are the generic parameters themselves.
+#ifdef MVG_G1_SPEC
+[vk::constant_id(2)] const bool SC_W16 = false; // 9..16-bit super
+[vk::constant_id(3)] const bool SC_CH = false;  // with chroma
+[vk::constant_id(4)] const bool SC_C4 = false;  // chroma 4:4:4
+[vk::constant_id(5)] const int SC_DCT = 0;      // 1: SATD / SAD-SATD mix
+#define V_W16 SC_W16
+#define V_CH SC_CH
+#define V_C4 SC_C4
+#define V_DCT SC_DCT
+// the per-position helpers stay functions there: inlined into every unrolled position with every constant-switched
+// path, an entry point grows to several MB (the driver inlines them when it makes the pipeline)
+#define G1_NOINLINE [noinline]
+#else
+#define G1_NOINLINE
+#define V_W16 W16
+#define V_CH CH
+#define V_C4 C4
+#define V_DCT DCT
+#endif
+
 static const int GR = 32;  // global vector histogram: |vx|, |vy| <= GR
 static const int GW = 2 * GR + 1;
 static const int UP = 16;    // union vectors measured per tile
@@ -580,9 +605,10 @@ uint satd_rows4(uint4 s0, uint4 s1, uint4 s2, uint4 s3, uint4 r0, uint4 r1, uint
 }
 
 // a lane's luma part of a position (DCT 0: SAD; 1: the doubled SATD, lanes in rows at distance D, see satd_lane)
+G1_NOINLINE
 uint luma_lane<let DCT : int, let D : int>(uint4 s, uint4 r)
 {
-    if (DCT == 0)
+    if (V_DCT == 0)
         return sad4(s, r);
     return satd_lane<D>(s, r);
 }
@@ -590,7 +616,7 @@ uint luma_lane<let DCT : int, let D : int>(uint4 s, uint4 r)
 // the luma cost of a position from the sum of its lane parts
 uint luma_fin<let DCT : int>(uint v)
 {
-    if (DCT == 0)
+    if (V_DCT == 0)
         return v;
     return v >> 1;
 }
@@ -671,7 +697,7 @@ uint mix_fin(G1Args a, uint4 t)
 // the luma cost of a position of a lane layout with rows at lane distance D over the whole wave (m: the lane's mask)
 uint luma_wave<let DCT : int, let D : int>(G1Args a, uint4 s, uint4 r, uint m)
 {
-    if (DCT != 0 && mix_on(a))
+    if (V_DCT != 0 && mix_on(a))
         return mix_fin(a, mix_sum(a, mix_mask(mix_lane<D>(s, r), m)));
     return luma_fin<DCT>(uint(wave_sum(int(luma_lane<DCT, D>(s, r) & m))));
 }
@@ -716,7 +742,7 @@ int luma_weight(G1Args a, RWStructuredBuffer<int> pay)
 G1Args dw_of<let DCT : int>(G1Args a, RWStructuredBuffer<int> pay)
 {
     G1Args b = a;
-    if (DCT != 0 && a.o_dl >= 0)
+    if (V_DCT != 0 && a.o_dl >= 0)
         b.dw = luma_weight(a, pay);
     return b;
 }
@@ -724,7 +750,7 @@ G1Args dw_of<let DCT : int>(G1Args a, RWStructuredBuffer<int> pay)
 // one sample of a plane held as 4-byte words (8-bit: 4 samples per word, 16-bit: 2; the first in the low bits)
 uint sample1<let W16 : bool>(StructuredBuffer<uint> b1, int i)
 {
-    if (W16)
+    if (V_W16)
         return (b1[i >> 1] >> (uint(i & 1) * 16u)) & 0xFFFFu;
     return (b1[i >> 2] >> (uint(i & 3) * 8u)) & 0xFFu;
 }
@@ -781,7 +807,7 @@ uint wid(uint v) { return (v & 0xFFu) | ((v & 0xFF00u) << 8); }
 uint4 load8<let W16 : bool>(StructuredBuffer<uint4> b4, StructuredBuffer<uint> b1, int i0, int ns)
 {
     const int i = clampi(i0, 0, ns - 1);
-    if (!W16)
+    if (!V_W16)
     {
         const int w0 = i >> 2, wl = (ns - 1) >> 2;
         const uint sh = uint(i & 3) * 8u;
@@ -816,6 +842,7 @@ uint64_t wave_xor64(uint64_t v, int m)
 // in every lane of a wave in the callers (one position per wave), so the branch does not diverge. PEL 4 (vectors in
 // quarter samples): 16 sub-sample planes (index fx + 4 fy), read from the whole super frame buffer in r1h at the sample
 // offset lo0 + index * lstr (the planes lie at equal distances in the buffer).
+G1_NOINLINE
 uint4 load_ref<let W16 : bool, let PEL : int>(REF_PARAMS, G1Args a, int rb, int vx, int vy)
 {
     if (PEL == 1)
@@ -845,7 +872,7 @@ uint4 load_ref<let W16 : bool, let PEL : int>(REF_PARAMS, G1Args a, int rb, int 
 uint4 cload<let W16 : bool>(StructuredBuffer<uint> b1, int base, int i0, int ns)
 {
     const int i = clampi(i0, 0, ns - 1);
-    if (!W16)
+    if (!V_W16)
     {
         const int wb = base >> 2, w0 = i >> 2, wl = (ns - 1) >> 2;
         const uint sh = uint(i & 3) * 8u;
@@ -934,12 +961,12 @@ CLane clane_of<let W16 : bool, let CH : bool, let C4 : bool>(StructuredBuffer<ui
     c.on = false;
     c.w4 = false;
     c.w16 = false;
-    if (CH)
+    if (V_CH)
     {
         const int hh = min(h, 16);
         c.on = w > 0 && lane < 2 * (max(hh, 0) >> a.cys);
         c.ci = crow_ih(a, x0, y0, lane, max(hh, 1 << a.cys), c.p);
-        if (C4)
+        if (V_C4)
         {
             c.w16 = w >= 16;
             if (c.on)
@@ -964,6 +991,7 @@ CLane clane_of<let W16 : bool, let CH : bool, let C4 : bool>(StructuredBuffer<ui
 }
 
 // the lane's reference chroma samples at (vx, vy) (0 in idle lanes)
+G1_NOINLINE
 uint4 cref_lane<let W16 : bool, let PEL : int>(StructuredBuffer<uint> cr, G1Args a, CLane c, int vx, int vy)
 {
     if (!c.on)
@@ -973,6 +1001,7 @@ uint4 cref_lane<let W16 : bool, let PEL : int>(StructuredBuffer<uint> cr, G1Args
 }
 
 // C4: the reference samples 8 .. 15 of the lane's chroma row at (vx, vy) (0 in idle lanes and 8-sample rows)
+G1_NOINLINE
 uint4 cref_lane_t<let W16 : bool, let PEL : int>(StructuredBuffer<uint> cr, G1Args a, CLane c, int vx, int vy)
 {
     if (!c.on || !c.w16)
@@ -981,10 +1010,11 @@ uint4 cref_lane_t<let W16 : bool, let PEL : int>(StructuredBuffer<uint> cr, G1Ar
 }
 
 // C4: the lane's chroma SAD (not scaled) of both halves of its row, references r (samples 0 .. 7) and q (8 .. 15)
+G1_NOINLINE
 uint csad_lane<let C4 : bool>(CLane c, uint4 r, uint4 q)
 {
     uint acc = sad4(c.s, r);
-    if (C4)
+    if (V_C4)
         acc += sad4(c.t, q);
     return acc;
 }
@@ -1005,6 +1035,7 @@ uint4 keep_n(uint4 v, int n) { return uint4(keep_w(v.x, n, 0), keep_w(v.y, n, 1)
 
 // the luma part (DCT 0: SAD, else the doubled SATD) of the units first, first + stride, ... of the block at (vx, vy)
 // (rb: the block's first sample at vector 0; s4 / s1: the source plane)
+G1_NOINLINE
 uint lsad_w<let W16 : bool, let PEL : int, let DCT : int>(REF_PARAMS, StructuredBuffer<uint4> s4, StructuredBuffer<uint> s1,
     G1Args a, int rb, int first, int stride, int vx, int vy)
 {
@@ -1015,7 +1046,7 @@ uint lsad_w<let W16 : bool, let PEL : int, let DCT : int>(REF_PARAMS, Structured
         const int ty = t / ntx, tx = t - ty * ntx;
         const int b = rb + ty * ur * a.pitch + 8 * tx;
         const bool w4 = a.bsz - 8 * tx < 8;
-        if (DCT != 0)
+        if (V_DCT != 0)
         {
             // SATD: the height is a multiple of 4 (ur 4); a unit 4 wide transforms its first 4 columns only
             uint4 s[4], r[4];
@@ -1078,6 +1109,7 @@ uint4 lsad_w_mix<let W16 : bool, let PEL : int>(REF_PARAMS, StructuredBuffer<uin
 
 // the chroma SAD (U + V, not scaled) of the parts first, first + stride, ... of the chroma block of the luma block at
 // (x0, y0) at vector (vx, vy)
+G1_NOINLINE
 uint csad_w<let W16 : bool, let PEL : int>(StructuredBuffer<uint> cs, StructuredBuffer<uint> cr, G1Args a, int x0, int y0,
     int first, int stride, int vx, int vy)
 {
@@ -1132,7 +1164,7 @@ CLane clane8_of<let W16 : bool, let CH : bool, let C4 : bool>(StructuredBuffer<u
     c.on = false;
     c.w4 = false;
     c.w16 = false;
-    if (CH)
+    if (V_CH)
     {
         const int r = (lane & 7) + 8 * k;
         c.on = r < 2 * (a.bszV >> a.cys);
@@ -1140,7 +1172,7 @@ CLane clane8_of<let W16 : bool, let CH : bool, let C4 : bool>(StructuredBuffer<u
         if (c.on)
         {
             const uint4 v = cload<W16>(cs, c_off(a, c.p, 0), c.ci, a.cns);
-            c.s = C4 ? v : uint4(v.x, v.y, 0, 0); // C4: chroma rows of 8 samples
+            c.s = V_C4 ? v : uint4(v.x, v.y, 0, 0); // C4: chroma rows of 8 samples
         }
     }
     return c;
@@ -1170,7 +1202,7 @@ uint csad_1<let W16 : bool, let PEL : int, let BK : int, let C4 : bool>(Structur
         {
             int p;
             const int ci = crow_i8(a, x0, y0, r, p);
-            if (C4)
+            if (V_C4)
                 acc += sad4(cload<W16>(cs, c_off(a, p, 0), ci, a.cns), cref<W16, PEL>(cr, a, p, ci, vx, vy));
             else
                 acc += sad2(cload<W16>(cs, c_off(a, p, 0), ci, a.cns), cref<W16, PEL>(cr, a, p, ci, vx, vy));
@@ -1189,7 +1221,7 @@ uint csad_1<let W16 : bool, let PEL : int, let BK : int, let C4 : bool>(Structur
             int p;
             const int ci = crow_ih(a, xq, yq, r, hq, p);
             const uint4 s = cload<W16>(cs, c_off(a, p, 0), ci, a.cns), q = cref<W16, PEL>(cr, a, p, ci, vx, vy);
-            if (C4)
+            if (V_C4)
             {
                 // rows of wq samples: 8 or 16
                 acc += sad4(s, q);
@@ -1294,10 +1326,11 @@ Q3 q3_of<let W16 : bool, let CH : bool, let BK : int, let C4 : bool>(StructuredB
 }
 
 // the lane's luma SAD of the four quadrants at (vx, vy)
+G1_NOINLINE
 uint lsad_b32<let W16 : bool, let PEL : int, let DCT : int>(REF_PARAMS, G1Args a, int rb, uint4 s, Q3 q, int vx, int vy)
 {
     const int d = 16 * a.pitch;
-    if (DCT != 0)
+    if (V_DCT != 0)
     {
         // SATD: wave operations in every lane, so every quadrant (masked)
         return (satd_lane<2>(s, load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy)) & q.m0)
@@ -1327,9 +1360,10 @@ uint4 lsad_b32_mix<let W16 : bool, let PEL : int>(REF_PARAMS, G1Args a, int rb, 
 }
 
 // the lane's chroma SAD (U + V, not scaled) of the four chroma quadrants at (vx, vy)
+G1_NOINLINE
 uint lcsad_b32<let W16 : bool, let PEL : int, let C4 : bool>(StructuredBuffer<uint> cr, G1Args a, CLane cl, Q3 q, int vx, int vy)
 {
-    if (C4)
+    if (V_C4)
         return csad_lane<true>(cl, cref_lane<W16, PEL>(cr, a, cl, vx, vy), cref_lane_t<W16, PEL>(cr, a, cl, vx, vy))
             + csad_lane<true>(q.c1, cref_lane<W16, PEL>(cr, a, q.c1, vx, vy), cref_lane_t<W16, PEL>(cr, a, q.c1, vx, vy))
             + csad_lane<true>(q.c2, cref_lane<W16, PEL>(cr, a, q.c2, vx, vy), cref_lane_t<W16, PEL>(cr, a, q.c2, vx, vy))
@@ -1348,14 +1382,14 @@ uint lcsad_b32<let W16 : bool, let PEL : int, let C4 : bool>(StructuredBuffer<ui
 void eval_b32<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT : int, let C4 : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb,
     uint4 s, int qx[N], int qy[N], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
 {
-    if (DCT != 0 && mix_on(a))
+    if (V_DCT != 0 && mix_on(a))
     {
         // dct 6 .. 10: one position at a time (four sums each)
         [ForceUnroll] for (int j = 0; j < N; j++)
             if (((m >> j) & 1u) != 0)
             {
                 uint sad = mix_fin(a, mix_sum(a, lsad_b32_mix<W16, PEL>(REF_ARGS, a, rb, s, qq, qx[j], qy[j])));
-                if (CH)
+                if (V_CH)
                     sad += cscale(a, uint(wave_sum(int(lcsad_b32<W16, PEL, C4>(cr, a, cl, qq, qx[j], qy[j])))));
                 const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
                 if (k < best)
@@ -1374,7 +1408,7 @@ void eval_b32<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT
         if (((m >> j) & 1u) != 0)
         {
             ls[j] = lsad_b32<W16, PEL, DCT>(REF_ARGS, a, rb, s, qq, qx[j], qy[j]);
-            if (CH)
+            if (V_CH)
                 lc[j] = lcsad_b32<W16, PEL, C4>(cr, a, cl, qq, qx[j], qy[j]);
         }
     }
@@ -1382,7 +1416,7 @@ void eval_b32<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT
         if (((m >> j) & 1u) != 0)
         {
             uint sad = luma_fin<DCT>(uint(wave_sum(int(ls[j]))));
-            if (CH)
+            if (V_CH)
                 sad += cscale(a, uint(wave_sum(int(lc[j]))));
             const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
             if (k < best)
@@ -1414,11 +1448,11 @@ void eval_b8<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
         uint4 rs = s; // SATD: the lane's reference samples (a lane group without a position: its own, difference 0)
         if (on)
         {
-            if (DCT == 0)
+            if (V_DCT == 0)
                 ls = sad4(s, load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy)) & qq.m0;
             else
                 rs = load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy);
-            if (CH && C4)
+            if (V_CH && V_C4)
             {
                 // chroma rows of 8 samples
                 if (cl.on)
@@ -1426,7 +1460,7 @@ void eval_b8<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
                 if (qq.c1.on)
                     lc += sad4(qq.c1.s, cref<W16, PEL>(cr, a, qq.c1.p, qq.c1.ci, vx, vy));
             }
-            else if (CH)
+            else if (V_CH)
             {
                 if (cl.on)
                     lc = sad2(cl.s, cref<W16, PEL>(cr, a, cl.p, cl.ci, vx, vy));
@@ -1437,14 +1471,14 @@ void eval_b8<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
         // SATD outside the branch (wave operations in every lane; rows at lane distance 1 inside a lane group)
         // (dct 6 .. 10: the mix parts, summed over the lane group here)
         uint4 lm = uint4(0, 0, 0, 0);
-        if (DCT != 0 && mix_on(a))
+        if (V_DCT != 0 && mix_on(a))
             lm = mix_xsum<3>(mix_mask(mix_lane<1>(s, rs), qq.m0));
-        else if (DCT != 0)
+        else if (V_DCT != 0)
             ls = satd_lane<1>(s, rs) & qq.m0;
         [ForceUnroll] for (int d = 1; d < 8; d <<= 1)
         {
             ls += wave_xor(ls, d);
-            if (CH)
+            if (V_CH)
                 lc += wave_xor(lc, d);
         }
         [ForceUnroll] for (int jj = 0; jj < 4; jj++)
@@ -1453,10 +1487,10 @@ void eval_b8<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
             if (j < N && ((m >> j) & 1u) != 0)
             {
                 uint sad = luma_fin<DCT>(wave_read(ls, jj * 8));
-                if (DCT != 0 && mix_on(a))
+                if (V_DCT != 0 && mix_on(a))
                     sad = mix_fin(a, uint4(wave_read(lm.x, jj * 8), wave_read(lm.y, jj * 8), wave_read(lm.z, jj * 8),
                         wave_read(lm.w, jj * 8)));
-                if (CH)
+                if (V_CH)
                     sad += cscale(a, wave_read(lc, jj * 8));
                 const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
                 if (k < best)
@@ -1498,9 +1532,9 @@ void eval_d2<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
         if (on[rr])
         {
             r[rr] = load_ref<W16, PEL>(REF_ARGS, a, rb, vx, vy);
-            if (CH)
+            if (V_CH)
                 rc[rr] = cref_lane<W16, PEL>(cr, a, cl, vx, vy);
-            if (CH && C4)
+            if (V_CH && V_C4)
                 rt[rr] = cref_lane_t<W16, PEL>(cr, a, cl, vx, vy);
         }
     }
@@ -1508,7 +1542,7 @@ void eval_d2<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
     {
         // SATD outside the branch (wave operations in every lane; rows at lane distance 2 inside a half)
         // (dct 6 .. 10: the mix parts, summed over the half here)
-        const bool mx = DCT != 0 && mix_on(a);
+        const bool mx = V_DCT != 0 && mix_on(a);
         uint4 lm = uint4(0, 0, 0, 0);
         if (mx)
             lm = mix_xsum<4>(mix_mask(mix_lane<2>(s, r[rr]), qq.m0));
@@ -1517,12 +1551,12 @@ void eval_d2<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
             ls = luma_lane<DCT, 2>(s, r[rr]) & qq.m0;
         if (!on[rr])
             ls = 0;
-        if (CH && on[rr])
+        if (V_CH && on[rr])
             lc = csad_lane<C4>(cl, rc[rr], rt[rr]);
         [ForceUnroll] for (int d = 1; d < 16; d <<= 1)
         {
             ls += wave_xor(ls, d);
-            if (CH)
+            if (V_CH)
                 lc += wave_xor(lc, d);
         }
         [ForceUnroll] for (int h = 0; h < 2; h++)
@@ -1534,7 +1568,7 @@ void eval_d2<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
                 if (mx)
                     sad = mix_fin(a, uint4(wave_read(lm.x, h * 16), wave_read(lm.y, h * 16), wave_read(lm.z, h * 16),
                         wave_read(lm.w, h * 16)));
-                if (CH)
+                if (V_CH)
                     sad += cscale(a, wave_read(lc, h * 16));
                 const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
                 if (k < best)
@@ -1555,14 +1589,14 @@ void eval_w<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT :
     int qx[N], int qy[N], uint m, BCtx bc, inout uint64_t best, inout uint bsad)
 {
     const int lane = wave_lane();
-    if (DCT != 0 && mix_on(a))
+    if (V_DCT != 0 && mix_on(a))
     {
         // dct 6 .. 10: one position at a time (four sums each)
         [ForceUnroll] for (int j = 0; j < N; j++)
             if (((m >> j) & 1u) != 0)
             {
                 uint sad = mix_fin(a, mix_sum(a, lsad_w_mix<W16, PEL>(REF_ARGS, s4, s1, a, rb, lane, 32, qx[j], qy[j])));
-                if (CH)
+                if (V_CH)
                     sad += cscale(a, uint(wave_sum(int(csad_w<W16, PEL>(cs, cr, a, qq.x0, qq.y0, lane, 32, qx[j], qy[j])))));
                 const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
                 if (k < best)
@@ -1581,7 +1615,7 @@ void eval_w<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT :
         if (((m >> j) & 1u) != 0)
         {
             ls[j] = lsad_w<W16, PEL, DCT>(REF_ARGS, s4, s1, a, rb, lane, 32, qx[j], qy[j]);
-            if (CH)
+            if (V_CH)
                 lc[j] = csad_w<W16, PEL>(cs, cr, a, qq.x0, qq.y0, lane, 32, qx[j], qy[j]);
         }
     }
@@ -1589,7 +1623,7 @@ void eval_w<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT :
         if (((m >> j) & 1u) != 0)
         {
             uint sad = luma_fin<DCT>(uint(wave_sum(int(ls[j]))));
-            if (CH)
+            if (V_CH)
                 sad += cscale(a, uint(wave_sum(int(lc[j]))));
             const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
             if (k < best)
@@ -1633,9 +1667,9 @@ void eval_group8<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
         if (((m >> j) & 1u) != 0)
         {
             r[j] = load_ref<W16, PEL>(REF_ARGS, a, rb, qx[j], qy[j]);
-            if (CH)
+            if (V_CH)
                 rc[j] = cref_lane<W16, PEL>(cr, a, cl, qx[j], qy[j]);
-            if (CH && C4)
+            if (V_CH && V_C4)
                 rt[j] = cref_lane_t<W16, PEL>(cr, a, cl, qx[j], qy[j]);
         }
     }
@@ -1643,7 +1677,7 @@ void eval_group8<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
         if (((m >> j) & 1u) != 0)
         {
             uint sad = luma_wave<DCT, 2>(a, s, r[j], qq.m0);
-            if (CH)
+            if (V_CH)
                 sad += cscale(a, uint(wave_sum(int(csad_lane<C4>(cl, rc[j], rt[j])))));
             const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
             if (k < best)
@@ -1688,9 +1722,9 @@ void eval_group<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let 
         if (((m >> j) & 1u) != 0)
         {
             r[j] = load_ref<W16, PEL>(REF_ARGS, a, rb, qx[j], qy[j]);
-            if (CH)
+            if (V_CH)
                 rc[j] = cref_lane<W16, PEL>(cr, a, cl, qx[j], qy[j]);
-            if (CH && C4)
+            if (V_CH && V_C4)
                 rt[j] = cref_lane_t<W16, PEL>(cr, a, cl, qx[j], qy[j]);
         }
     }
@@ -1698,7 +1732,7 @@ void eval_group<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let 
         if (((m >> j) & 1u) != 0)
         {
             uint sad = luma_wave<DCT, 2>(a, s, r[j], qq.m0);
-            if (CH)
+            if (V_CH)
                 sad += cscale(a, uint(wave_sum(int(csad_lane<C4>(cl, rc[j], rt[j])))));
             const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
             if (k < best)
@@ -13346,3 +13380,84 @@ void k_g1_fnbr_p4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 {
     fnbr_body<true, 4, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
+
+#ifdef MVG_G1_SPEC
+// ---- general one-wave-per-block entry points (Vulkan) -----------------------------------------------------------------
+// k_g1_plain_g_<layout>_p<pel>[_x2]: one entry point per parameter list, pel and block layout BK (l: 16x16 layout luma
+// without chroma parameters, c: 16x16 layout with them, b: 32x32, e: 8x8, w: any geometry). 8/16-bit samples, chroma
+// (4:2:0 / 4:2:2 / 4:4:4) and SATD are the specialization constants SC_W16, SC_CH, SC_C4 and SC_DCT; the backend makes
+// one pipeline per set, so a launch of a fixed-parameter name (k_g1_plain_p2_bc_x2_16, ...) that has no SPIR-V kernel
+// of its own runs this code with the constants of that name. The parameter lists are those of the fixed-parameter
+// kernels of the same layout and pel.
+#define G1G_L1 uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4, \
+    uniform StructuredBuffer<uint> r1
+#define G1G_L2 G1G_L1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h, \
+    uniform StructuredBuffer<uint4> r4v, uniform StructuredBuffer<uint> r1v, uniform StructuredBuffer<uint4> r4d, \
+    uniform StructuredBuffer<uint> r1d
+#define G1G_Q2 uniform StructuredBuffer<uint4> q4h, uniform StructuredBuffer<uint> q1h, \
+    uniform StructuredBuffer<uint4> q4v, uniform StructuredBuffer<uint> q1v, uniform StructuredBuffer<uint4> q4d, \
+    uniform StructuredBuffer<uint> q1d
+#define G1G_PAY uniform RWStructuredBuffer<int> pay
+#define G1G_PAY2 uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2
+#define G1G_CSR uniform StructuredBuffer<uint> cs, uniform StructuredBuffer<uint> cr
+#define G1G_CAB uniform StructuredBuffer<uint> ca, uniform StructuredBuffer<uint> cb
+#define G1G_PL1 G1G_L1, G1G_PAY
+#define G1G_PL2 G1G_L2, G1G_PAY
+#define G1G_PC1 G1G_L1, G1G_CSR, G1G_PAY
+#define G1G_PC2 G1G_L2, G1G_CSR, G1G_PAY
+#define G1G_PX1 G1G_L1, G1G_CAB, G1G_PAY2
+#define G1G_PX2 G1G_L2, G1G_Q2, G1G_CAB, G1G_PAY2
+
+// single search: PRM the parameter list, REF the reference planes, CS / CR the chroma buffers
+#define G1G_ONE(NM, PEL, BK, PRM, REF, CS, CR) \
+[shader("compute")] \
+[numthreads(256, 1, 1)] \
+void NM(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PRM) \
+{ \
+    plain_body_c<false, PEL, false, BK, 0, false>(gid, gtid, a, s4, s1, REF, CS, CR, pay); \
+}
+
+// pair: z 0 frame A against B into pay, z 1 B against A into pay2 (as the fixed-parameter pair kernels)
+#define G1G_TWO(NM, PEL, BK, PRM, REF, REFA, CA, CB) \
+[shader("compute")] \
+[numthreads(256, 1, 1)] \
+void NM(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PRM) \
+{ \
+    if (gid.z == 0) \
+        plain_body_c<false, PEL, false, BK, 0, false>(gid, gtid, a, s4, s1, REF, CA, CB, pay); \
+    else \
+        plain_body_c<false, PEL, false, BK, 0, false>(gid, gtid, a, r4, r1, REFA, CB, CA, pay2); \
+}
+
+G1G_ONE(k_g1_plain_g_l_p1, 1, 0, G1G_PL1, REF_ONE, s1, r1)
+G1G_ONE(k_g1_plain_g_l_p2, 2, 0, G1G_PL2, REF_ARGS, s1, r1)
+G1G_ONE(k_g1_plain_g_l_p4, 4, 0, G1G_PL2, REF_ARGS, s1, r1)
+G1G_TWO(k_g1_plain_g_l_p1_x2, 1, 0, PAIR_PEL1, REF_ONE, REF_ONE_A, s1, r1)
+G1G_TWO(k_g1_plain_g_l_p2_x2, 2, 0, PAIR_PEL2, REF_ARGS, REF_ARGS_A, s1, r1)
+G1G_TWO(k_g1_plain_g_l_p4_x2, 4, 0, PAIR_PEL2, REF_ARGS, REF_ARGS_A, s1, r1)
+
+G1G_ONE(k_g1_plain_g_c_p1, 1, 0, G1G_PC1, REF_ONE, cs, cr)
+G1G_ONE(k_g1_plain_g_c_p2, 2, 0, G1G_PC2, REF_ARGS, cs, cr)
+G1G_ONE(k_g1_plain_g_c_p4, 4, 0, G1G_PC2, REF_ARGS, cs, cr)
+G1G_TWO(k_g1_plain_g_c_p1_x2, 1, 0, G1G_PX1, REF_ONE, REF_ONE_A, ca, cb)
+G1G_TWO(k_g1_plain_g_c_p2_x2, 2, 0, G1G_PX2, REF_ARGS, REF_ARGS_A, ca, cb)
+G1G_TWO(k_g1_plain_g_c_p4_x2, 4, 0, G1G_PX2, REF_ARGS, REF_ARGS_A, ca, cb)
+
+G1G_ONE(k_g1_plain_g_b_p1, 1, 1, G1G_PC1, REF_ONE, cs, cr)
+G1G_ONE(k_g1_plain_g_b_p2, 2, 1, G1G_PC2, REF_ARGS, cs, cr)
+G1G_ONE(k_g1_plain_g_b_p4, 4, 1, G1G_PC2, REF_ARGS, cs, cr)
+G1G_TWO(k_g1_plain_g_b_p1_x2, 1, 1, G1G_PX1, REF_ONE, REF_ONE_A, ca, cb)
+G1G_TWO(k_g1_plain_g_b_p2_x2, 2, 1, G1G_PX2, REF_ARGS, REF_ARGS_A, ca, cb)
+G1G_TWO(k_g1_plain_g_b_p4_x2, 4, 1, G1G_PX2, REF_ARGS, REF_ARGS_A, ca, cb)
+
+G1G_ONE(k_g1_plain_g_e_p1, 1, 2, G1G_PC1, REF_ONE, cs, cr)
+G1G_ONE(k_g1_plain_g_e_p2, 2, 2, G1G_PC2, REF_ARGS, cs, cr)
+G1G_ONE(k_g1_plain_g_e_p4, 4, 2, G1G_PC2, REF_ARGS, cs, cr)
+G1G_TWO(k_g1_plain_g_e_p1_x2, 1, 2, G1G_PX1, REF_ONE, REF_ONE_A, ca, cb)
+G1G_TWO(k_g1_plain_g_e_p2_x2, 2, 2, G1G_PX2, REF_ARGS, REF_ARGS_A, ca, cb)
+G1G_TWO(k_g1_plain_g_e_p4_x2, 4, 2, G1G_PX2, REF_ARGS, REF_ARGS_A, ca, cb)
+
+G1G_ONE(k_g1_plain_g_w_p1, 1, 3, G1G_PC1, REF_ONE, cs, cr)
+G1G_ONE(k_g1_plain_g_w_p2, 2, 3, G1G_PC2, REF_ARGS, cs, cr)
+G1G_ONE(k_g1_plain_g_w_p4, 4, 3, G1G_PC2, REF_ARGS, cs, cr)
+#endif

@@ -87,6 +87,8 @@ namespace
     std::vector<VkDescriptorType> type; // per binding
     bool ubo = false; // plain values in a uniform buffer at binding nbuf instead of push constants (see pc_to_ubo)
     bool ok = false;
+    bool gen = false;   // k is a general entry point run with the specialization constants sc (see g1_general)
+    uint32_t sc[4] = {};
   };
 
   struct Dev
@@ -1821,6 +1823,52 @@ namespace
     return nullptr;
   }
 
+  // The one-wave-per-block search kernels of CudaMAnalyseP, k_g1_plain[_p2|_p4][_<layout>][_d][_x2][_16] (the names
+  // the host code launches), except a frequently used set that stays fixed kernels (the tables have those names), are
+  // one general entry point per parameter list, pel and block layout on Vulkan, k_g1_plain_g_<l|c|b|e|w>_p<pel>[_x2],
+  // with the specialization constants (ids 2..5) 16-bit, chroma, 4:4:4 and SATD.
+  // Layouts: none = 16x16 (l without chroma parameters, c with them: chroma or SATD), c / c4 16x16 with chroma 4:2:x /
+  // 4:4:4, b / bc / bc4 32x32, e / ec / ec4 8x8, w / wc any geometry. False: not such a name.
+  bool g1_general(const char *name, std::string &gen, uint32_t sc[4])
+  {
+    static const char pre[] = "k_g1_plain";
+    if (std::strncmp(name, pre, sizeof pre - 1) != 0 || (name[sizeof pre - 1] && name[sizeof pre - 1] != '_'))
+      return false;
+    std::vector<std::string> t;
+    for (const char *p = name + sizeof pre - 1; *p == '_';)
+    {
+      const char *e = std::strchr(p + 1, '_');
+      t.emplace_back(p + 1, e ? (size_t)(e - p - 1) : std::strlen(p + 1));
+      p = e ? e : p + std::strlen(p);
+    }
+    size_t i = 0;
+    int pel = 1;
+    if (i < t.size() && (t[i] == "p2" || t[i] == "p4"))
+      pel = t[i++][1] - '0';
+    std::string lay;
+    static const char *const lays[] = { "c", "c4", "b", "bc", "bc4", "e", "ec", "ec4", "w", "wc" };
+    for (const char *l : lays)
+      if (i < t.size() && t[i] == l)
+      {
+        lay = t[i++];
+        break;
+      }
+    const bool dct = i < t.size() && t[i] == "d" && ++i;
+    const bool x2 = i < t.size() && t[i] == "x2" && ++i;
+    const bool w16 = i < t.size() && t[i] == "16" && ++i;
+    if (i != t.size())
+      return false;
+    const bool ch = !lay.empty() && lay.back() != 'b' && lay.back() != 'e' && lay.back() != 'w';
+    const bool c4 = !lay.empty() && lay.back() == '4';
+    char grp = lay.empty() ? (dct ? 'c' : 'l') : lay[0];
+    gen = std::string("k_g1_plain_g_") + grp + "_p" + char('0' + pel) + (x2 ? "_x2" : "");
+    sc[0] = w16;
+    sc[1] = ch;
+    sc[2] = c4;
+    sc[3] = dct;
+    return true;
+  }
+
   // (kmu held) the pipeline of kernel k, made on first use
   bool make_pipe(Pipe &P)
   {
@@ -1976,6 +2024,31 @@ namespace
     VkSpecializationInfo sc_info{ 2, sc_entries, sizeof sc, sc };
     if (std::strncmp(k.name, "k_sfix16_u8", 11) == 0 || std::strncmp(k.name, "k_sfix16w_u8", 12) == 0)
       cpi.stage.pSpecializationInfo = &sc_info;
+    // general entry points (g1_general): the constants of the launched name, ids 2..5
+    const VkSpecializationMapEntry g_entries[4] = { { 2, 0, 4 }, { 3, 4, 4 }, { 4, 8, 4 }, { 5, 12, 4 } };
+    VkSpecializationInfo g_info{ 4, g_entries, sizeof P.sc, P.sc };
+    if (P.gen)
+      cpi.stage.pSpecializationInfo = &g_info;
+    // (tests) MVG_VK_SPEC_SALT=n: one more constant (id 99, used by no kernel) with value n in every pipeline, so the
+    // driver's own shader cache misses and the creation time is the compile time
+    VkSpecializationMapEntry s_entries[8];
+    uint32_t s_data[8];
+    VkSpecializationInfo s_info{};
+    if (const char *salt = std::getenv("MVG_VK_SPEC_SALT"))
+    {
+      const VkSpecializationInfo *o = cpi.stage.pSpecializationInfo;
+      const uint32_t n = o ? std::min<uint32_t>(o->mapEntryCount, 7) : 0;
+      for (uint32_t i = 0; i < n; i++)
+      {
+        s_entries[i] = o->pMapEntries[i];
+        s_entries[i].offset = 4 * i;
+        std::memcpy(&s_data[i], (const char *)o->pData + o->pMapEntries[i].offset, 4);
+      }
+      s_entries[n] = { 99, 4 * n, 4 };
+      s_data[n] = (uint32_t)std::strtoul(salt, nullptr, 10);
+      s_info = { n + 1, s_entries, 4 * (n + 1), s_data };
+      cpi.stage.pSpecializationInfo = &s_info;
+    }
     cpi.layout = P.pl;
     const auto t0 = std::chrono::steady_clock::now();
     if (env_on("MVG_VK_LOG"))
@@ -2023,7 +2096,14 @@ namespace
     if (!P)
     {
       P = new Pipe;
-      P->k = find_kernel(name);
+      // (tests) MVG_VK_G1_GENERAL=1: the general entry points also for the names that have a fixed kernel
+      P->k = env_on("MVG_VK_G1_GENERAL") && std::strncmp(name, "k_g1_plain", 10) == 0 ? nullptr : find_kernel(name);
+      std::string gen;
+      if (!P->k && g1_general(name, gen, P->sc))
+      {
+        P->k = find_kernel(gen.c_str());
+        P->gen = P->k != nullptr;
+      }
       if (P->k && d.coop)
       {
         // the cooperative-matrix variant of the kernel, when it has one (same parameters, same results)
