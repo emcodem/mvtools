@@ -137,7 +137,7 @@ GpuDevice(log="stderr")     # keep the automatic / environment choice, only prin
   video).
 - VapourSynth: `core.mvpf.GpuDevice("02:00.0")` or `core.mvpf.GpuDevice("5090", log="stderr")` (the device is
   always a string there, so a part of the name or a PCI address; a device number is not possible, use the PCI address
-  or the environment variable) and
+  or the environment variable; a number given from Python, `GpuDevice(1)`, is taken as the text `"1"`, a name part) and
   `core.mvpf.GpuDeviceList()`, which returns the list as text (there are no text clips under VapourSynth) and writes
   it to stderr. The functions sit in the namespace of the GPU plugin VapourSynth loads first (`mvpf`, `cuda`, ...).
 
