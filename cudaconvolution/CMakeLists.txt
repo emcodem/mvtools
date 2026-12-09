@@ -74,6 +74,22 @@ foreach(_t CudaConvolution CudaConvolution_vk)
   target_link_libraries(${_t} PRIVATE cudaconvolution_core)
 endforeach()
 
+# Inside the mvtools build: copy the GPU library (and cudafilters, the device-frame producer of the tests) next to the
+# plugin after each build, so this build folder can be loaded and tested in place. Only targets of this configuration
+# (none in the standalone build).
+set(_cc_runtime_cmds "")
+foreach(_t mvtools_cuda mvtools_gpu cudafilters)
+  if(TARGET ${_t})
+    add_dependencies(CudaConvolution ${_t})
+    list(APPEND _cc_runtime_cmds COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${_t}>"
+      "$<TARGET_FILE_DIR:CudaConvolution>/")
+  endif()
+endforeach()
+if(_cc_runtime_cmds)
+  add_custom_command(TARGET CudaConvolution POST_BUILD ${_cc_runtime_cmds}
+    COMMENT "Copying the GPU libraries next to CudaConvolution" VERBATIM)
+endif()
+
 # --- tests ----------------------------------------------------------------------------------------------------------
 if(CUDACONVOLUTION_TESTS)
   include(FetchContent)

@@ -28,7 +28,9 @@ pwsh -File tools\package.ps1                    # release build + tests + dist\*
 ```
 
 The GPU tests and the GPU engine need the GPU library of an mvtools build (`mvtools_cuda.dll` / `mvtools_gpu.dll`)
-next to the DLL; the package holds the plugin only, ship it together with that library.
+next to the DLL; the package holds the plugin only, ship it together with that library. Inside the mvtools build the
+GPU libraries of that build (and `cudafilters.dll`) are copied next to `CudaConvolution.dll` after each build, so its
+build folder (`<build>\cudaconvolution`) can be loaded and tested in place.
 
 The build script runs CMake + Ninja inside the VS x64 environment and then the tests:
 
