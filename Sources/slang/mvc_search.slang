@@ -122,299 +122,420 @@ public void expanding_point(int r, int k, out int dx, out int dy)
     }
 }
 
-// one candidate, as its own (dependent) batch
-void check_one<C : ISearchChecker>(inout C c, int mode, int x, int y, inout int dir, int val)
-{
-    int xs[1] = { x }, ys[1] = { y }, vs[1] = { val };
-    c.run_batch<1>(mode, 1, xs, ys, vs, dir);
-}
-
-// ExpandingSearch(r, s, mvx, mvy) with r <= 1 (the square refine of Hex2Search)
-void expanding1<C : ISearchChecker>(inout C c, int mvx, int mvy)
-{
-    int xs[8] = { mvx, mvx, mvx - 1, mvx + 1, mvx - 1, mvx - 1, mvx + 1, mvx + 1 };
-    int ys[8] = { mvy - 1, mvy + 1, mvy, mvy, mvy - 1, mvy + 1, mvy - 1, mvy + 1 };
-    int vs[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
-    int dummy = 0;
-    c.run_batch<8>(M_CHECK, 8, xs, ys, vs, dummy);
-}
-
-void one_time<C : ISearchChecker>(inout C c, int length)
-{
-    int direction = 0;
-    int dx = c.best_x(), dy = c.best_y();
-    {
-        int xs[2] = { dx - length, dx + length }, ys[2] = { dy, dy }, vs[2] = { 2, 1 };
-        c.run_batch<2>(M_CHECK2, 2, xs, ys, vs, direction);
-    }
-    if (direction == 1)
-    {
-        while (direction != 0)
-        {
-            direction = 0;
-            dx += length;
-            check_one(c, M_CHECK2, dx + length, dy, direction, 1);
-        }
-    }
-    else if (direction == 2)
-    {
-        while (direction != 0)
-        {
-            direction = 0;
-            dx -= length;
-            check_one(c, M_CHECK2, dx - length, dy, direction, 1);
-        }
-    }
-    {
-        int xs[2] = { dx, dx }, ys[2] = { dy - length, dy + length }, vs[2] = { 2, 1 };
-        c.run_batch<2>(M_CHECK2, 2, xs, ys, vs, direction);
-    }
-    if (direction == 1)
-    {
-        while (direction != 0)
-        {
-            direction = 0;
-            dy += length;
-            check_one(c, M_CHECK2, dx, dy + length, direction, 1);
-        }
-    }
-    else if (direction == 2)
-    {
-        while (direction != 0)
-        {
-            direction = 0;
-            dy -= length;
-            check_one(c, M_CHECK2, dx, dy - length, direction, 1);
-        }
-    }
-}
-
-void nstep<C : ISearchChecker>(inout C c, int stp)
-{
-    int dummy = 0;
-    for (int length = stp; length > 0; length--)
-    {
-        const int dx = c.best_x(), dy = c.best_y();
-        int xs[8] = { dx + length, dx + length, dx + length, dx, dx, dx - length, dx - length, dx - length };
-        int ys[8] = { dy + length, dy, dy - length, dy - length, dy + length, dy + length, dy, dy - length };
-        int vs[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
-        c.run_batch<8>(M_CHECK, 8, xs, ys, vs, dummy);
-    }
-}
-
-// DiamondSearch: the candidates of each step are relative to the centre taken at the start of the step
-void diamond<C : ISearchChecker>(inout C c, int length)
-{
-    int direction = 15;
-    while (direction > 0)
-    {
-        int dx = c.best_x(), dy = c.best_y();
-        int last = direction;
-        direction = 0;
-        {
-            int xs[4] = { 0, 0, 0, 0 }, ys[4] = { 0, 0, 0, 0 }, vs[4] = { 0, 0, 0, 0 };
-            int n = 0;
-            if ((last & 1) != 0) { xs[n] = dx + length; ys[n] = dy; vs[n] = 1; n++; }
-            if ((last & 2) != 0) { xs[n] = dx - length; ys[n] = dy; vs[n] = 2; n++; }
-            if ((last & 4) != 0) { xs[n] = dx; ys[n] = dy + length; vs[n] = 4; n++; }
-            if ((last & 8) != 0) { xs[n] = dx; ys[n] = dy - length; vs[n] = 8; n++; }
-            if (n != 0)
-                c.run_batch<4>(M_CHECK2, n, xs, ys, vs, direction);
-        }
-        if (direction != 0)
-        {
-            last = direction;
-            dx = c.best_x();
-            dy = c.best_y();
-            if ((last & 3) != 0)
-            {
-                int xs[2] = { dx, dx }, ys[2] = { dy + length, dy - length }, vs[2] = { 4, 8 };
-                c.run_batch<2>(M_CHECK2, 2, xs, ys, vs, direction);
-            }
-            else
-            {
-                int xs[2] = { dx + length, dx - length }, ys[2] = { dy, dy }, vs[2] = { 1, 2 };
-                c.run_batch<2>(M_CHECK2, 2, xs, ys, vs, direction);
-            }
-        }
-        else
-        {
-            // the corner candidates (ax, ay, dir value) of each last direction, in CPU order
-            int ax[4], ay[4], av[4], n;
-            switch (last)
-            {
-            case 1: ax = { 1, 1, 0, 0 }; ay = { 1, -1, 0, 0 }; av = { 5, 9, 0, 0 }; n = 2; break;
-            case 2: ax = { -1, -1, 0, 0 }; ay = { 1, -1, 0, 0 }; av = { 6, 10, 0, 0 }; n = 2; break;
-            case 4: ax = { 1, -1, 0, 0 }; ay = { 1, 1, 0, 0 }; av = { 5, 6, 0, 0 }; n = 2; break;
-            case 8: ax = { 1, -1, 0, 0 }; ay = { -1, -1, 0, 0 }; av = { 9, 10, 0, 0 }; n = 2; break;
-            case 5: ax = { 1, -1, 1, 0 }; ay = { 1, 1, -1, 0 }; av = { 5, 6, 9, 0 }; n = 3; break;
-            case 6: ax = { 1, -1, -1, 0 }; ay = { 1, 1, -1, 0 }; av = { 5, 6, 10, 0 }; n = 3; break;
-            case 9: ax = { 1, -1, 1, 0 }; ay = { 1, -1, -1, 0 }; av = { 5, 10, 9, 0 }; n = 3; break;
-            case 10: ax = { -1, -1, 1, 0 }; ay = { -1, 1, -1, 0 }; av = { 10, 6, 9, 0 }; n = 3; break;
-            default: ax = { 1, -1, 1, -1 }; ay = { 1, 1, -1, -1 }; av = { 5, 6, 9, 10 }; n = 4; break;
-            }
-            int xs[4], ys[4];
-            [ForceUnroll]
-            for (int k = 0; k < 4; k++)
-            {
-                xs[k] = dx + ax[k] * length;
-                ys[k] = dy + ay[k] * length;
-            }
-            c.run_batch<4>(M_CHECK2, n, xs, ys, av, direction);
-        }
-    }
-}
-
 // radius 2 hexagon, repeated entries avoid a modulo (x264)
 static const int HEX2_X[8] = { -1, -2, -1, 1, 2, 1, -1, -2 };
 static const int HEX2_Y[8] = { -2, 0, 2, 2, 0, -2, -2, 0 };
 static const int MOD6M1[8] = { 5, 0, 1, 2, 3, 4, 5, 0 };
-
-void hex2<C : ISearchChecker>(inout C c, int range)
-{
-    int dir = -2;
-    int bmx = c.best_x(), bmy = c.best_y();
-    if (range > 1)
-    {
-        {
-            int xs[6] = { bmx - 2, bmx - 1, bmx + 1, bmx + 2, bmx + 1, bmx - 1 };
-            int ys[6] = { bmy, bmy + 2, bmy + 2, bmy, bmy - 2, bmy - 2 };
-            int vs[6] = { 0, 1, 2, 3, 4, 5 };
-            c.run_batch<6>(M_CHECKDIR, 6, xs, ys, vs, dir);
-        }
-        if (dir != -2)
-        {
-            bmx += HEX2_X[dir + 1];
-            bmy += HEX2_Y[dir + 1];
-            for (int i = 1; i < range / 2 && c.ok(bmx, bmy); i++)
-            {
-                const int odir = MOD6M1[dir + 1];
-                dir = -2;
-                int xs[3] = { bmx + HEX2_X[odir], bmx + HEX2_X[odir + 1], bmx + HEX2_X[odir + 2] };
-                int ys[3] = { bmy + HEX2_Y[odir], bmy + HEX2_Y[odir + 1], bmy + HEX2_Y[odir + 2] };
-                int vs[3] = { odir - 1, odir, odir + 1 };
-                c.run_batch<3>(M_CHECKDIR, 3, xs, ys, vs, dir);
-                if (dir == -2)
-                    break;
-                bmx += HEX2_X[dir + 1];
-                bmy += HEX2_Y[dir + 1];
-            }
-        }
-        c.set_best(bmx, bmy);
-    }
-    expanding1(c, bmx, bmy);
-}
-
 static const int HEX4_X[16] = { -4, -4, -4, -4, -4, 4, 4, 4, 4, 4, 2, 0, -2, -2, 0, 2 };
 static const int HEX4_Y[16] = { 2, 1, 0, -1, -2, -2, -1, 0, 1, 2, 3, 4, 3, -3, -4, -3 };
 
-void umh<C : ISearchChecker>(inout C c, int range, int omx, int omy)
+// steps of the Refine walk (RefineWalk.pc): each search type as a sequence of batches, resumed after every batch
+static const int RW_DONE = 0;
+static const int RW_OT = 1;      // OneTimeSearch(len): the horizontal pair
+static const int RW_OT_H = 2;    //   after a pair (h: horizontal, else vertical): walk on in the taken direction
+static const int RW_OT_WALK = 3; //   after one walk step
+static const int RW_OT_V = 4;    //   the vertical pair
+static const int RW_NSTEP = 5;   // NStepSearch: the 8 points at distance len
+static const int RW_DM = 6;      // DiamondSearch(len): the axis points of the last direction
+static const int RW_DM_2 = 7;    //   after them: the next pair, or the corners
+static const int RW_EXH = 8;     // ExpandingSearch(1 .. r), in batches of MAX_BATCH
+static const int RW_HEX = 9;     // Hex2Search: the hexagon
+static const int RW_HEX_A = 10;  //   after the hexagon
+static const int RW_HEX_L = 11;  //   the half hexagons
+static const int RW_HEX_B = 12;  //   after a half hexagon
+static const int RW_SQ = 13;     //   the square around the result
+static const int RW_UMH = 14;    // UMHSearch: cross and hex grid rings around the start, then Hex2Search
+static const int RW_LINE = 15;   // horizontal / vertical: the points at distance 1 .. r on the line
+
+// state of one Refine walk; dir is the batch's direction value (run_batch's inout argument)
+public struct RefineWalk
 {
-    // CrossSearch(1, range, range), then the hex grid rings: all candidates are relative to the fixed centre (omx, omy)
-    int xs[MAX_BATCH], ys[MAX_BATCH];
-    int dummy = 0, n = 0;
-    for (int i = 1; i < range; i += 2)
-    {
-        xs[n] = omx - i; ys[n] = omy; n++;
-        xs[n] = omx + i; ys[n] = omy; n++;
-    }
-    for (int j = 1; j < range; j += 2)
-    {
-        xs[n] = omx; ys[n] = omy + j; n++;
-        xs[n] = omx; ys[n] = omy - j; n++;
-    }
-    int i = 1;
-    do
-    {
-        for (int j = 0; j < 16; j++)
-        {
-            xs[n] = omx + HEX4_X[j] * i;
-            ys[n] = omy + HEX4_Y[j] * i;
-            n++;
-        }
-    } while (++i <= range / 4);
-    c.run_batch<MAX_BATCH>(M_CHECK, n, xs, ys, xs, dummy);
-    hex2(c, range);
+    int type, param, pc, dir;
+    int len, h, sgn, dx, dy, last, i, k, bmx, bmy;
 }
 
-// PlaneOfBlocks::Refine (tryMany off)
-public void refine<C : ISearchChecker>(inout C c, int type, int param)
+public RefineWalk refine_begin(int type, int param)
 {
-    int dummy = 0;
-    switch (type)
+    RefineWalk w;
+    w.type = type;
+    w.param = param;
+    w.dir = 0;
+    w.len = param;
+    w.h = 0;
+    w.sgn = 0;
+    w.dx = 0;
+    w.dy = 0;
+    w.last = 0;
+    w.i = 1;
+    w.k = 0;
+    w.bmx = 0;
+    w.bmy = 0;
+    w.pc = type == S_ONETIME ? RW_OT : type == S_NSTEP ? RW_NSTEP : type == S_LOGARITHMIC ? RW_DM
+        : type == S_EXHAUSTIVE ? RW_EXH : type == S_HEX2 ? RW_HEX : type == S_UMH ? RW_UMH
+        : (type == S_HORIZONTAL || type == S_VERTICAL) ? RW_LINE : RW_DONE;
+    // (one-time / logarithmic: len = param, param / 2 .. 1; n-step: len = param .. 1; none for len 0)
+    if ((type == S_ONETIME || type == S_NSTEP || type == S_LOGARITHMIC) && param <= 0)
+        w.pc = RW_DONE;
+    if (type == S_LOGARITHMIC)
+        w.dir = 15;
+    return w;
+}
+
+void rw_put(inout int xs[MAX_BATCH], inout int ys[MAX_BATCH], inout int vs[MAX_BATCH], inout int n, int x, int y, int v)
+{
+    xs[n] = x;
+    ys[n] = y;
+    vs[n] = v;
+    n++;
+}
+
+// The next batch of the walk w (after the previous batch's result: the checker's best vector and w.dir): n candidates
+// in xs / ys with direction values vs, tested with mode. false: the search is done. No candidate is evaluated here, so
+// the walk has one run_batch call site (the SAD code exists once per Refine). The batches, their order and their
+// direction values are those of the routines of PlaneOfBlocks (OneTimeSearch, NStepSearch, DiamondSearch,
+// ExpandingSearch, Hex2Search, UMHSearch, the line searches).
+public bool refine_next<C : ISearchChecker>(inout C c, inout RefineWalk w, inout int xs[MAX_BATCH], inout int ys[MAX_BATCH],
+    inout int vs[MAX_BATCH], out int n, out int mode)
+{
+    n = 0;
+    mode = M_CHECK;
+    while (true)
     {
-    case S_ONETIME:
-        for (int i = param; i > 0; i /= 2)
-            one_time(c, i);
-        break;
-    case S_NSTEP:
-        nstep(c, param);
-        break;
-    case S_LOGARITHMIC:
-        for (int i = param; i > 0; i /= 2)
-            diamond(c, i);
-        break;
-    case S_EXHAUSTIVE:
-    {
-        // all radii are centred on the vector at the start, so the whole search is one sequence of CheckMV in a fixed
-        // order. Folding it in consecutive batches (the running minimum carried from one to the next) accepts exactly
-        // what one long fold would.
-        const int mvx = c.best_x(), mvy = c.best_y();
-        int xs[MAX_BATCH], ys[MAX_BATCH];
-        int n = 0;
-        for (int i = 1; i <= param; i++)
-            for (int k = 0; k < 8 * i; k++)
+        if (w.pc == RW_DONE)
+            return false;
+        if (w.pc == RW_OT)
+        {
+            // OneTimeSearch(len): horizontal pair (direction 2: left, 1: right)
+            w.dir = 0;
+            w.dx = c.best_x();
+            w.dy = c.best_y();
+            rw_put(xs, ys, vs, n, w.dx - w.len, w.dy, 2);
+            rw_put(xs, ys, vs, n, w.dx + w.len, w.dy, 1);
+            mode = M_CHECK2;
+            w.h = 1;
+            w.pc = RW_OT_H;
+            return true;
+        }
+        if (w.pc == RW_OT_H || w.pc == RW_OT_WALK)
+        {
+            if (w.pc == RW_OT_H)
+                w.sgn = w.dir == 1 ? 1 : -1;
+            if (w.dir != 0)
             {
-                int dx, dy;
-                expanding_point(i, k, dx, dy);
-                xs[n] = mvx + dx;
-                ys[n] = mvy + dy;
-                n++;
-                if (n == MAX_BATCH)
+                // one more step in the taken direction (one candidate, direction value 1)
+                w.dir = 0;
+                if (w.h != 0)
                 {
-                    c.run_batch<MAX_BATCH>(M_CHECK, n, xs, ys, xs, dummy);
-                    n = 0;
+                    w.dx += w.sgn * w.len;
+                    rw_put(xs, ys, vs, n, w.dx + w.sgn * w.len, w.dy, 1);
+                }
+                else
+                {
+                    w.dy += w.sgn * w.len;
+                    rw_put(xs, ys, vs, n, w.dx, w.dy + w.sgn * w.len, 1);
+                }
+                mode = M_CHECK2;
+                w.pc = RW_OT_WALK;
+                return true;
+            }
+            if (w.h != 0)
+                w.pc = RW_OT_V;
+            else
+            {
+                w.len /= 2;
+                w.pc = w.len > 0 ? RW_OT : RW_DONE;
+            }
+            continue;
+        }
+        if (w.pc == RW_OT_V)
+        {
+            // the vertical pair from the walked position (direction 2: up, 1: down)
+            rw_put(xs, ys, vs, n, w.dx, w.dy - w.len, 2);
+            rw_put(xs, ys, vs, n, w.dx, w.dy + w.len, 1);
+            mode = M_CHECK2;
+            w.h = 0;
+            w.pc = RW_OT_H;
+            return true;
+        }
+        if (w.pc == RW_NSTEP)
+        {
+            const int dx = c.best_x(), dy = c.best_y(), l = w.len;
+            rw_put(xs, ys, vs, n, dx + l, dy + l, 0);
+            rw_put(xs, ys, vs, n, dx + l, dy, 1);
+            rw_put(xs, ys, vs, n, dx + l, dy - l, 2);
+            rw_put(xs, ys, vs, n, dx, dy - l, 3);
+            rw_put(xs, ys, vs, n, dx, dy + l, 4);
+            rw_put(xs, ys, vs, n, dx - l, dy + l, 5);
+            rw_put(xs, ys, vs, n, dx - l, dy, 6);
+            rw_put(xs, ys, vs, n, dx - l, dy - l, 7);
+            w.len--;
+            w.pc = w.len > 0 ? RW_NSTEP : RW_DONE;
+            return true;
+        }
+        if (w.pc == RW_DM)
+        {
+            // DiamondSearch(len), direction bits 1 right, 2 left, 4 down, 8 up: while a direction is left, the axis
+            // points of the last direction around the current best vector
+            if (w.dir <= 0)
+            {
+                w.len /= 2;
+                w.dir = 15;
+                w.pc = w.len > 0 ? RW_DM : RW_DONE;
+                continue;
+            }
+            w.dx = c.best_x();
+            w.dy = c.best_y();
+            w.last = w.dir;
+            w.dir = 0;
+            const int l = w.len;
+            if ((w.last & 1) != 0) rw_put(xs, ys, vs, n, w.dx + l, w.dy, 1);
+            if ((w.last & 2) != 0) rw_put(xs, ys, vs, n, w.dx - l, w.dy, 2);
+            if ((w.last & 4) != 0) rw_put(xs, ys, vs, n, w.dx, w.dy + l, 4);
+            if ((w.last & 8) != 0) rw_put(xs, ys, vs, n, w.dx, w.dy - l, 8);
+            mode = M_CHECK2;
+            w.pc = RW_DM_2;
+            if (n != 0)
+                return true;
+            continue;
+        }
+        if (w.pc == RW_DM_2)
+        {
+            const int l = w.len;
+            mode = M_CHECK2;
+            w.pc = RW_DM;
+            if (w.dir != 0)
+            {
+                // a move: the perpendicular pair around the new best vector (the direction stays unless one is taken)
+                const int dx = c.best_x(), dy = c.best_y();
+                if ((w.dir & 3) != 0)
+                {
+                    rw_put(xs, ys, vs, n, dx, dy + l, 4);
+                    rw_put(xs, ys, vs, n, dx, dy - l, 8);
+                }
+                else
+                {
+                    rw_put(xs, ys, vs, n, dx + l, dy, 1);
+                    rw_put(xs, ys, vs, n, dx - l, dy, 2);
+                }
+                return true;
+            }
+            // no move: the corners of the last direction, in CPU order (corner values 5, 6, 9, 10)
+            const int dx = w.dx, dy = w.dy;
+            switch (w.last)
+            {
+            case 1:
+                rw_put(xs, ys, vs, n, dx + l, dy + l, 5);
+                rw_put(xs, ys, vs, n, dx + l, dy - l, 9);
+                break;
+            case 2:
+                rw_put(xs, ys, vs, n, dx - l, dy + l, 6);
+                rw_put(xs, ys, vs, n, dx - l, dy - l, 10);
+                break;
+            case 4:
+                rw_put(xs, ys, vs, n, dx + l, dy + l, 5);
+                rw_put(xs, ys, vs, n, dx - l, dy + l, 6);
+                break;
+            case 8:
+                rw_put(xs, ys, vs, n, dx + l, dy - l, 9);
+                rw_put(xs, ys, vs, n, dx - l, dy - l, 10);
+                break;
+            case 5:
+                rw_put(xs, ys, vs, n, dx + l, dy + l, 5);
+                rw_put(xs, ys, vs, n, dx - l, dy + l, 6);
+                rw_put(xs, ys, vs, n, dx + l, dy - l, 9);
+                break;
+            case 6:
+                rw_put(xs, ys, vs, n, dx + l, dy + l, 5);
+                rw_put(xs, ys, vs, n, dx - l, dy + l, 6);
+                rw_put(xs, ys, vs, n, dx - l, dy - l, 10);
+                break;
+            case 9:
+                rw_put(xs, ys, vs, n, dx + l, dy + l, 5);
+                rw_put(xs, ys, vs, n, dx - l, dy - l, 10);
+                rw_put(xs, ys, vs, n, dx + l, dy - l, 9);
+                break;
+            case 10:
+                rw_put(xs, ys, vs, n, dx - l, dy - l, 10);
+                rw_put(xs, ys, vs, n, dx - l, dy + l, 6);
+                rw_put(xs, ys, vs, n, dx + l, dy - l, 9);
+                break;
+            default:
+                rw_put(xs, ys, vs, n, dx + l, dy + l, 5);
+                rw_put(xs, ys, vs, n, dx - l, dy + l, 6);
+                rw_put(xs, ys, vs, n, dx + l, dy - l, 9);
+                rw_put(xs, ys, vs, n, dx - l, dy - l, 10);
+                break;
+            }
+            return true;
+        }
+        if (w.pc == RW_EXH)
+        {
+            // all radii are centred on the vector at the start, so the whole search is one sequence of CheckMV in a
+            // fixed order. Folding it in consecutive batches (the running minimum carried from one to the next)
+            // accepts exactly what one long fold would.
+            if (w.i == 1 && w.k == 0)
+            {
+                w.bmx = c.best_x();
+                w.bmy = c.best_y();
+            }
+            while (w.i <= w.param && n < MAX_BATCH)
+            {
+                int ex, ey;
+                expanding_point(w.i, w.k, ex, ey);
+                rw_put(xs, ys, vs, n, w.bmx + ex, w.bmy + ey, 0);
+                w.k++;
+                if (w.k == 8 * w.i)
+                {
+                    w.k = 0;
+                    w.i++;
                 }
             }
-        if (n != 0)
-            c.run_batch<MAX_BATCH>(M_CHECK, n, xs, ys, xs, dummy);
-    }
-    break;
-    case S_HEX2:
-        hex2(c, param);
-        break;
-    case S_UMH:
-        umh(c, param, c.best_x(), c.best_y());
-        break;
-    case S_HORIZONTAL:
-    {
-        const int mvx = c.best_x(), mvy = c.best_y();
-        int xs[48], ys[48];
-        int n = 0;
-        for (int i = 1; i <= param; i++)
-        {
-            xs[n] = mvx - i; ys[n] = mvy; n++;
-            xs[n] = mvx + i; ys[n] = mvy; n++;
+            if (w.i > w.param)
+                w.pc = RW_DONE;
+            if (n != 0)
+                return true;
+            continue;
         }
-        c.run_batch<48>(M_CHECK, n, xs, ys, xs, dummy);
-    }
-    break;
-    case S_VERTICAL:
-    {
-        const int mvx = c.best_x(), mvy = c.best_y();
-        int xs[48], ys[48];
-        int n = 0;
-        for (int i = 1; i <= param; i++)
+        if (w.pc == RW_HEX)
         {
-            xs[n] = mvx; ys[n] = mvy - i; n++;
-            xs[n] = mvx; ys[n] = mvy + i; n++;
+            // Hex2Search(range): the radius-2 hexagon (CheckMVdir, dir: index of the taken point)
+            w.dir = -2;
+            w.bmx = c.best_x();
+            w.bmy = c.best_y();
+            if (w.param > 1)
+            {
+                rw_put(xs, ys, vs, n, w.bmx - 2, w.bmy, 0);
+                rw_put(xs, ys, vs, n, w.bmx - 1, w.bmy + 2, 1);
+                rw_put(xs, ys, vs, n, w.bmx + 1, w.bmy + 2, 2);
+                rw_put(xs, ys, vs, n, w.bmx + 2, w.bmy, 3);
+                rw_put(xs, ys, vs, n, w.bmx + 1, w.bmy - 2, 4);
+                rw_put(xs, ys, vs, n, w.bmx - 1, w.bmy - 2, 5);
+                mode = M_CHECKDIR;
+                w.pc = RW_HEX_A;
+                return true;
+            }
+            w.pc = RW_SQ;
+            continue;
         }
-        c.run_batch<48>(M_CHECK, n, xs, ys, xs, dummy);
+        if (w.pc == RW_HEX_A)
+        {
+            if (w.dir != -2)
+            {
+                w.bmx += HEX2_X[w.dir + 1];
+                w.bmy += HEX2_Y[w.dir + 1];
+                w.i = 1;
+                w.pc = RW_HEX_L;
+            }
+            else
+            {
+                c.set_best(w.bmx, w.bmy);
+                w.pc = RW_SQ;
+            }
+            continue;
+        }
+        if (w.pc == RW_HEX_L)
+        {
+            if (w.i < w.param / 2 && c.ok(w.bmx, w.bmy))
+            {
+                const int odir = MOD6M1[w.dir + 1];
+                w.dir = -2;
+                rw_put(xs, ys, vs, n, w.bmx + HEX2_X[odir], w.bmy + HEX2_Y[odir], odir - 1);
+                rw_put(xs, ys, vs, n, w.bmx + HEX2_X[odir + 1], w.bmy + HEX2_Y[odir + 1], odir);
+                rw_put(xs, ys, vs, n, w.bmx + HEX2_X[odir + 2], w.bmy + HEX2_Y[odir + 2], odir + 1);
+                mode = M_CHECKDIR;
+                w.pc = RW_HEX_B;
+                return true;
+            }
+            c.set_best(w.bmx, w.bmy);
+            w.pc = RW_SQ;
+            continue;
+        }
+        if (w.pc == RW_HEX_B)
+        {
+            if (w.dir == -2)
+            {
+                c.set_best(w.bmx, w.bmy);
+                w.pc = RW_SQ;
+                continue;
+            }
+            w.bmx += HEX2_X[w.dir + 1];
+            w.bmy += HEX2_Y[w.dir + 1];
+            w.i++;
+            w.pc = RW_HEX_L;
+            continue;
+        }
+        if (w.pc == RW_SQ)
+        {
+            // ExpandingSearch(1) around the hexagon's result (the square refine)
+            const int x = w.bmx, y = w.bmy;
+            rw_put(xs, ys, vs, n, x, y - 1, 0);
+            rw_put(xs, ys, vs, n, x, y + 1, 1);
+            rw_put(xs, ys, vs, n, x - 1, y, 2);
+            rw_put(xs, ys, vs, n, x + 1, y, 3);
+            rw_put(xs, ys, vs, n, x - 1, y - 1, 4);
+            rw_put(xs, ys, vs, n, x - 1, y + 1, 5);
+            rw_put(xs, ys, vs, n, x + 1, y - 1, 6);
+            rw_put(xs, ys, vs, n, x + 1, y + 1, 7);
+            w.pc = RW_DONE;
+            return true;
+        }
+        if (w.pc == RW_UMH)
+        {
+            // CrossSearch(1, range, range), then the hex grid rings: all candidates are relative to the fixed centre
+            const int omx = c.best_x(), omy = c.best_y(), range = w.param;
+            for (int i = 1; i < range; i += 2)
+            {
+                rw_put(xs, ys, vs, n, omx - i, omy, 0);
+                rw_put(xs, ys, vs, n, omx + i, omy, 0);
+            }
+            for (int j = 1; j < range; j += 2)
+            {
+                rw_put(xs, ys, vs, n, omx, omy + j, 0);
+                rw_put(xs, ys, vs, n, omx, omy - j, 0);
+            }
+            int i = 1;
+            do
+            {
+                for (int j = 0; j < 16; j++)
+                    rw_put(xs, ys, vs, n, omx + HEX4_X[j] * i, omy + HEX4_Y[j] * i, 0);
+            } while (++i <= range / 4);
+            w.pc = RW_HEX;
+            return true;
+        }
+        if (w.pc == RW_LINE)
+        {
+            const int mvx = c.best_x(), mvy = c.best_y();
+            for (int i = 1; i <= w.param; i++)
+            {
+                if (w.type == S_HORIZONTAL)
+                {
+                    rw_put(xs, ys, vs, n, mvx - i, mvy, 0);
+                    rw_put(xs, ys, vs, n, mvx + i, mvy, 0);
+                }
+                else
+                {
+                    rw_put(xs, ys, vs, n, mvx, mvy - i, 0);
+                    rw_put(xs, ys, vs, n, mvx, mvy + i, 0);
+                }
+            }
+            w.pc = RW_DONE;
+            if (n != 0)
+                return true;
+            continue;
+        }
+        return false;
     }
-    break;
-    default:
-        break;
-    }
+    return false;
+}
+
+// PlaneOfBlocks::Refine (tryMany off): the walk of the search type, one batch after the other
+public void refine<C : ISearchChecker>(inout C c, int type, int param)
+{
+    RefineWalk w = refine_begin(type, param);
+    int xs[MAX_BATCH], ys[MAX_BATCH], vs[MAX_BATCH];
+    int n, mode;
+    while (refine_next(c, w, xs, ys, vs, n, mode))
+        c.run_batch<MAX_BATCH>(mode, n, xs, ys, vs, w.dir);
 }
 
 // ---- wave reductions and other helpers of the MAnalyse kernels --------------------------------------------------

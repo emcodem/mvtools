@@ -1456,51 +1456,57 @@ struct TmChecker<let PB : int, let EV : int, B : ISrcBuf, let NR : int> : ISearc
         }
     }
 
-    // The batch in chunks of 32: lane j checks candidate b0 + j (in range, motion cost below the minimum at the start of
-    // the chunk: the minimum only falls, so a candidate failing this is never taken); the candidates that can still be
-    // taken are evaluated in order, TG at a time (a short group repeats its first candidate, never folded twice), the
-    // last one or two alone, then folded with the cost chain. Out of line: one copy per batch size, lists by reference.
+    // The batch in chunks of 32: lane j checks candidate b0 + j (run_chunk). Out of line: one copy per batch size, lists
+    // by reference; the evaluation itself is in run_chunk, one copy for all batch sizes.
     [noinline] [mutating] void run_batch<let N : int>(int mode, int n, inout int xs[N], inout int ys[N], inout int vals[N],
         inout int dir)
     {
         for (int b0 = 0; b0 < n; b0 += 32)
         {
             const int j = min(min(b0 + lane, n - 1), N - 1);
-            const int lx = xs[j], ly = ys[j], lv = vals[j];
-            uint live = wave_ballot(b0 + lane < n && ok(lx, ly) && motion_cost(lx, ly) < min_cost);
-            while (live != 0)
+            run_chunk(mode, b0 + lane < n, xs[j], ys[j], vals[j], dir);
+        }
+    }
+
+    // One chunk of a batch, lane j holding candidate (lx, ly) with value lv (in: inside the batch). The candidates in
+    // range with a motion cost below the minimum at the start of the chunk (the minimum only falls, so a candidate
+    // failing this is never taken) are evaluated in order, TG at a time (a short group repeats its first candidate,
+    // never folded twice), the last one or two alone, then folded with the cost chain.
+    [noinline] [mutating] void run_chunk(int mode, bool in_n, int lx, int ly, int lv, inout int dir)
+    {
+        uint live = wave_ballot(in_n && ok(lx, ly) && motion_cost(lx, ly) < min_cost);
+        while (live != 0)
+        {
+            const int left = int(countbits(live));
+            if (left >= (TG > 4 ? 3 : 2))
             {
-                const int left = int(countbits(live));
-                if (left >= (TG > 4 ? 3 : 2))
+                int cx[TG], cy[TG], dv[TG], ci[TG];
+                const int first = int(firstbitlow(live));
+                [ForceUnroll]
+                for (int k = 0; k < TG; k++)
                 {
-                    int cx[TG], cy[TG], dv[TG], ci[TG];
-                    const int first = int(firstbitlow(live));
-                    [ForceUnroll]
-                    for (int k = 0; k < TG; k++)
-                    {
-                        const int c = live != 0 ? int(firstbitlow(live)) : first;
-                        live = live != 0 ? live & (live - 1u) : 0u;
-                        ci[k] = k < left ? 1 : 0;
-                        cx[k] = wave_read(lx, c);
-                        cy[k] = wave_read(ly, c);
-                        dv[k] = wave_read(lv, c);
-                    }
-                    int sl[TG], sc[TG];
-                    eval_group<TG>(cx, cy, sl, sc);
-                    [ForceUnroll]
-                    for (int k = 0; k < TG; k++)
-                        if (ci[k] != 0)
-                            fold_one(mode, cx[k], cy[k], sl[k], sc[k], dv[k], dir);
+                    const int c = live != 0 ? int(firstbitlow(live)) : first;
+                    live = live != 0 ? live & (live - 1u) : 0u;
+                    ci[k] = k < left ? 1 : 0;
+                    cx[k] = wave_read(lx, c);
+                    cy[k] = wave_read(ly, c);
+                    dv[k] = wave_read(lv, c);
                 }
-                else
-                {
-                    const int c = int(firstbitlow(live));
-                    live &= live - 1u;
-                    const int cx = wave_read(lx, c), cy = wave_read(ly, c);
-                    int sc;
-                    const int sl = eval_ev<EV, PB, B>(s_lv, rw32, rw64, 0, sbase, x0, y0, x1, y1, cx, cy, lane, sc);
-                    fold_one(mode, cx, cy, sl, sc, wave_read(lv, c), dir);
-                }
+                int sl[TG], sc[TG];
+                eval_group<TG>(cx, cy, sl, sc);
+                [ForceUnroll]
+                for (int k = 0; k < TG; k++)
+                    if (ci[k] != 0)
+                        fold_one(mode, cx[k], cy[k], sl[k], sc[k], dv[k], dir);
+            }
+            else
+            {
+                const int c = int(firstbitlow(live));
+                live &= live - 1u;
+                const int cx = wave_read(lx, c), cy = wave_read(ly, c);
+                int sc;
+                const int sl = eval_ev<EV, PB, B>(s_lv, rw32, rw64, 0, sbase, x0, y0, x1, y1, cx, cy, lane, sc);
+                fold_one(mode, cx, cy, sl, sc, wave_read(lv, c), dir);
             }
         }
     }
@@ -1739,53 +1745,67 @@ void tm_search<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(TmChecker<
             }
         }
     }
-    // the independent Refines, one per wave (constant indices into the start arrays: a run-time index would put them
-    // in local memory)
-    else if (warp < 7 && ((dep >> uint(warp)) & 1u) == 0)
+    // The Refines in one loop with a single refine call: the first pass runs the independent Refines, one per wave (not
+    // after the exhaustive table above, which made them); then wave 0 runs the dependent ones in order, each from the
+    // result of the Refine before it. (Constant indices into the start arrays: a run-time index would put them in local
+    // memory.)
+    const bool exh3 = s_lv.search_type == S_EXHAUSTIVE && s_lv.radius <= 3;
+    int m = (!exh3 && warp < 7 && ((dep >> uint(warp)) & 1u) == 0) ? warp : -1;
+    int mn = 3;
+    bool first = true;
+    while (true)
     {
-        [ForceUnroll]
-        for (int m = 0; m < 7; m++)
-            if (m == warp)
-            {
-                ck.bx = st_x[m];
-                ck.by = st_y[m];
-                ck.best_sad = st_s[m];
-                ck.min_cost = st_c[m];
-            }
-        refine(ck, s_lv.search_type, s_lv.radius);
-        if (ck.lane == 0)
+        if (m >= 0)
         {
-            s_tm[4 * warp + 0] = ck.bx;
-            s_tm[4 * warp + 1] = ck.by;
-            s_tm[4 * warp + 2] = ck.best_sad;
-            s_tm[4 * warp + 3] = ck.min_cost;
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (dep != 0)
-    {
-        if (warp == 0)
-            for (int m = 3; m < 7; m++)
+            if (first)
             {
-                if (((dep >> uint(m)) & 1u) == 0)
-                    continue;
+                [ForceUnroll]
+                for (int j = 0; j < 7; j++)
+                    if (j == warp)
+                    {
+                        ck.bx = st_x[j];
+                        ck.by = st_y[j];
+                        ck.best_sad = st_s[j];
+                        ck.min_cost = st_c[j];
+                    }
+            }
+            else
+            {
                 ck.bx = s_tm[4 * (m - 1) + 0];
                 ck.by = s_tm[4 * (m - 1) + 1];
                 ck.best_sad = s_tm[4 * (m - 1) + 2];
                 ck.min_cost = verybig + 1;
-                refine(ck, s_lv.search_type, s_lv.radius);
-                wave_sync();
-                if (ck.lane == 0)
-                {
-                    s_tm[4 * m + 0] = ck.bx;
-                    s_tm[4 * m + 1] = ck.by;
-                    s_tm[4 * m + 2] = ck.best_sad;
-                    s_tm[4 * m + 3] = ck.min_cost;
-                }
-                wave_sync();
             }
-        GroupMemoryBarrierWithGroupSync();
+            refine(ck, s_lv.search_type, s_lv.radius);
+            if (!first)
+                wave_sync();
+            if (ck.lane == 0)
+            {
+                s_tm[4 * m + 0] = ck.bx;
+                s_tm[4 * m + 1] = ck.by;
+                s_tm[4 * m + 2] = ck.best_sad;
+                s_tm[4 * m + 3] = ck.min_cost;
+            }
+            if (!first)
+                wave_sync();
+        }
+        if (first)
+        {
+            // (every thread of the group is here in the first pass)
+            GroupMemoryBarrierWithGroupSync();
+            first = false;
+            if (dep == 0 || warp != 0)
+                break;
+        }
+        while (mn < 7 && ((dep >> uint(mn)) & 1u) == 0)
+            mn++;
+        if (mn >= 7)
+            break;
+        m = mn;
+        mn++;
     }
+    if (dep != 0)
+        GroupMemoryBarrierWithGroupSync();
     // no saved cost below verybigSAD + 1: the CPU keeps workarea.bestMV, the last Refine's result
     bx = s_tm[4 * 6 + 0];
     by = s_tm[4 * 6 + 1];
