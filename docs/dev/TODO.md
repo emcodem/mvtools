@@ -148,6 +148,9 @@ Mark an item done by deleting it here (the commit message says what was done). *
   `MVG_VK_LOG=1` (`Sources/vulkan/mvg_vk.cpp`). Print it always, or fix the doc.
 - `mvtools_cuda.dll` grew from 263 to 402 MB (full arch set, uncompressed by decision); look at what the Slang
   instances add if size matters.
+- Release build critical path (2026-12-10): `search_fix`'s CUDA slangc is one process for the whole module and, starved
+  under full nvcc load, ends last (~1400-1500 s of a ~1550 s fresh build while everything else is done at ~1300 s).
+  Split it into parallel `-entry` jobs (as the Vulkan SPIR-V build does per entry).
 
 ## SplatFps (branch splatfps, own DLL splatfps.dll)
 
