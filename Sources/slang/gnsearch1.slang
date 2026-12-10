@@ -1578,6 +1578,7 @@ void eval_d2<let W16 : bool, let PEL : int, let CH : bool, let N : int, let DCT 
 }
 
 static const int GB = 8; // positions in flight per wave of the one-wave-per-block searches (fewer round trips)
+static const int GH = 4; // positions whose loads are in flight at once in eval_group8's 16x16 path
 
 // BK 3 (any geometry): eval_group8 of a block, up to N positions (bit mask m): lane parts first, then the
 // wave sums (rb: the block's first sample at vector 0)
@@ -1655,34 +1656,43 @@ void eval_group8<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
         eval_d2<W16, PEL, CH, GB, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bc, best, bsad);
         return;
     }
-    uint4 r[GB], rc[GB], rt[GB];
-    [ForceUnroll] for (int j = 0; j < GB; j++)
+    // two halves of GH positions: the loads of all GB positions at once kept too many registers live inside the walk
+    // loop of cand_search (half the blocks per SM); same positions, same order, same keys
+    [ForceUnroll] for (int h = 0; h < GB; h += GH)
     {
-        r[j] = uint4(0, 0, 0, 0);
-        rc[j] = uint4(0, 0, 0, 0);
-        rt[j] = rc[j];
-        if (((m >> j) & 1u) != 0)
+        uint4 r[GH], rc[GH], rt[GH];
+        [ForceUnroll] for (int i = 0; i < GH; i++)
         {
-            r[j] = load_ref<W16, PEL>(REF_ARGS, a, rb, qx[j], qy[j]);
-            if (V_CH)
-                rc[j] = cref_lane<W16, PEL>(cr, a, cl, qx[j], qy[j]);
-            if (V_CH && V_C4)
-                rt[j] = cref_lane_t<W16, PEL>(cr, a, cl, qx[j], qy[j]);
-        }
-    }
-    [ForceUnroll] for (int j = 0; j < GB; j++)
-        if (((m >> j) & 1u) != 0)
-        {
-            uint sad = luma_wave<DCT, 2>(a, s, r[j], qq.m0);
-            if (V_CH)
-                sad += cscale(a, uint(wave_sum(int(csad_lane<C4>(cl, rc[j], rt[j])))));
-            const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
-            if (k < best)
+            const int j = h + i;
+            r[i] = uint4(0, 0, 0, 0);
+            rc[i] = uint4(0, 0, 0, 0);
+            rt[i] = rc[i];
+            if (((m >> j) & 1u) != 0)
             {
-                best = k;
-                bsad = sad;
+                r[i] = load_ref<W16, PEL>(REF_ARGS, a, rb, qx[j], qy[j]);
+                if (V_CH)
+                    rc[i] = cref_lane<W16, PEL>(cr, a, cl, qx[j], qy[j]);
+                if (V_CH && V_C4)
+                    rt[i] = cref_lane_t<W16, PEL>(cr, a, cl, qx[j], qy[j]);
             }
         }
+        [ForceUnroll] for (int i = 0; i < GH; i++)
+        {
+            const int j = h + i;
+            if (((m >> j) & 1u) != 0)
+            {
+                uint sad = luma_wave<DCT, 2>(a, s, r[i], qq.m0);
+                if (V_CH)
+                    sad += cscale(a, uint(wave_sum(int(csad_lane<C4>(cl, rc[i], rt[i])))));
+                const uint64_t k = cost_key(a, bc, sad, qx[j], qy[j]);
+                if (k < best)
+                {
+                    best = k;
+                    bsad = sad;
+                }
+            }
+        }
+    }
 }
 
 // the radius-2 hexagon, direction d = 0..5: (-2, 0), (-1, 2), (1, 2), (2, 0), (1, -2), (-1, -2) (selects, no table:
@@ -1899,7 +1909,7 @@ static const int CW_EXH = 10;  // exhaustive +-rad box around a fixed centre (wi
 static const int CW_DONE = 11;
 static const int CW_BOX = 12;  // the coarsest level's +-rad box around zero (zero included), the wave's share of it
 
-// a block's candidates cx / cy (n, at most GB; with tpo also the temporal candidate tx / ty under the cost rules bt) and
+// a block's candidates cx / cy (n, at most GB; with tpo also the temporal candidate tx / ty, cost rules as tp_cand) and
 // the level's search (cost rules bc; srch false: no search): without trymany the candidates are measured together and
 // the search runs around the best of them; with trymany one search per candidate (the temporal one last). Keys order by
 // cost, then by vector code, so the lowest key does not depend on the order of the searches. best / bsad: the result
@@ -1914,7 +1924,7 @@ static const int CW_BOX = 12;  // the coarsest level's +-rad box around zero (ze
 // zero (GB positions per wave in turn).
 // Every lane of the wave takes the same path (the keys are wave sums).
 void cand_search<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(REF_PARAMS, CREF_PARAMS, G1Args a, int rb, uint4 s, Lim L,
-    BCtx bc, int cx[GB], int cy[GB], int n, bool tpo, int tx, int ty, BCtx bt, bool srch, int bw, inout uint64_t best, inout uint bsad)
+    BCtx bc, int cx[GB], int cy[GB], int n, bool tpo, int tx, int ty, bool srch, int bw, inout uint64_t best, inout uint bsad)
 {
     uint all = 0;
     [ForceUnroll] for (int j = 0; j < GB; j++)
@@ -2063,81 +2073,116 @@ void cand_search<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
         if (ph == CW_DONE)
             break;
         // the step's positions: a valid bit per position, the search's positions inside the limits only
+        // (one branch per step kind around its own unrolled loop: a branch chain inside the loop cost a test chain per
+        // position)
         int qx[GB], qy[GB];
         uint m = 0;
-        [ForceUnroll] for (int j = 0; j < GB; j++)
+        if (ph == CW_CAND)
         {
-            int x = ox, y = oy;
-            bool v = true, chk = true;
-            if (ph == CW_CAND)
+            [ForceUnroll] for (int j = 0; j < GB; j++)
             {
-                x = cx[j];
-                y = cy[j];
-                v = ((mc >> j) & 1u) != 0;
-                chk = false;
+                qx[j] = cx[j];
+                qy[j] = cy[j];
             }
-            else if (ph == CW_TEMP)
+            m = mc;
+        }
+        else if (ph == CW_TEMP)
+        {
+            [ForceUnroll] for (int j = 0; j < GB; j++)
             {
-                x = tx;
-                y = ty;
-                v = j == 0;
-                chk = false;
+                qx[j] = tx;
+                qy[j] = ty;
             }
-            else if (ph == CW_STEP)
+            m = 1;
+        }
+        else
+        {
+            uint v = 0;
+            if (ph == CW_STEP)
             {
-                const int3 o = ps_off(ps, j);
-                x += o.x;
-                y += o.y;
-                v = o.z != 0;
-            }
-            else if (ph == CW_PAT)
-            {
-                const int2 o = pat_off(a, base + j);
-                x += o.x;
-                y += o.y;
-                v = base + j < npat;
+                [ForceUnroll] for (int j = 0; j < GB; j++)
+                {
+                    const int3 o = ps_off(ps, j);
+                    qx[j] = ox + o.x;
+                    qy[j] = oy + o.y;
+                    if (o.z != 0)
+                        v |= 1u << j;
+                }
             }
             else if (ph == CW_HEX0)
             {
-                x += hex_dx(j);
-                y += hex_dy(j);
-                v = j < 6;
+                [ForceUnroll] for (int j = 0; j < GB; j++)
+                {
+                    qx[j] = ox + hex_dx(j);
+                    qy[j] = oy + hex_dy(j);
+                }
+                v = 0x3Fu;
             }
             else if (ph == CW_HEXW)
             {
-                const int d = (dir + 5 + j) % 6;
-                x += hex_dx(d);
-                y += hex_dy(d);
-                v = j < 3;
+                [ForceUnroll] for (int j = 0; j < GB; j++)
+                {
+                    const int d = (dir + 5 + j) % 6;
+                    qx[j] = ox + hex_dx(d);
+                    qy[j] = oy + hex_dy(d);
+                }
+                v = 0x7u;
             }
             else if (ph == CW_SQ)
             {
-                const int q = j + (j >= 4 ? 1 : 0); // 0..8 without the centre 4
-                x += q - (q / 3) * 3 - 1;
-                y += q / 3 - 1;
+                [ForceUnroll] for (int j = 0; j < GB; j++)
+                {
+                    const int q = j + (j >= 4 ? 1 : 0); // 0..8 without the centre 4
+                    qx[j] = ox + q - (q / 3) * 3 - 1;
+                    qy[j] = oy + q / 3 - 1;
+                }
+                v = 0xFFu;
+            }
+            else if (ph == CW_PAT)
+            {
+                [ForceUnroll] for (int j = 0; j < GB; j++)
+                {
+                    const int2 o = pat_off(a, base + j);
+                    qx[j] = ox + o.x;
+                    qy[j] = oy + o.y;
+                    if (base + j < npat)
+                        v |= 1u << j;
+                }
             }
             else if (ph == CW_BOX)
             {
-                const int q = base + j;
-                x = q - (q / D) * D - a.rad;
-                y = q / D - a.rad;
-                v = q < nbox;
+                [ForceUnroll] for (int j = 0; j < GB; j++)
+                {
+                    const int q = base + j;
+                    qx[j] = q - (q / D) * D - a.rad;
+                    qy[j] = q / D - a.rad;
+                    if (q < nbox)
+                        v |= 1u << j;
+                }
             }
             else
             {
-                const int q0 = base + j, q = q0 + (q0 >= nc ? 1 : 0);
-                x += q - (q / D) * D - a.rad;
-                y += q / D - a.rad;
-                v = q0 < nbox - 1;
+                [ForceUnroll] for (int j = 0; j < GB; j++)
+                {
+                    const int q0 = base + j, q = q0 + (q0 >= nc ? 1 : 0);
+                    qx[j] = ox + q - (q / D) * D - a.rad;
+                    qy[j] = oy + q / D - a.rad;
+                    if (q0 < nbox - 1)
+                        v |= 1u << j;
+                }
             }
-            qx[j] = x;
-            qy[j] = y;
-            if (v && (!chk || L.ok(x, y)))
-                m |= 1u << j;
+            [ForceUnroll] for (int j = 0; j < GB; j++)
+                if (((v >> j) & 1u) != 0 && L.ok(qx[j], qy[j]))
+                    m |= 1u << j;
         }
+        // the temporal candidate's cost rules: bc with that vector as the only spatial predictor (as tp_cand's); made
+        // here and not kept in registers across the walk
         BCtx bx = bc;
         if (ph == CW_TEMP)
-            bx = bt;
+        {
+            bx.n = 1;
+            bx.c[0] = vcode(tx, ty);
+        }
         eval_group8<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, qx, qy, m, bx, k, ks);
         // the step's result
         if (ph == CW_CAND)
@@ -2241,7 +2286,7 @@ void top_body_c<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let 
             qx[j] = 0;
             qy[j] = 0;
         }
-        cand_search<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, L, bc, qx, qy, tw ? 1 : 0, tpo, tx, ty, bt,
+        cand_search<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, L, bc, qx, qy, tw ? 1 : 0, tpo, tx, ty,
             tw || many_on(a), tw ? -1 : warp, best, bsad);
     }
     if (lane == 0)
@@ -2338,7 +2383,7 @@ void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, le
         int tx, ty;
         BCtx bt;
         const bool tpo = tp_cand(a, pay, b, L, bc, tx, ty, bt);
-        cand_search<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, cx, cy, n, tpo, tx, ty, bt, true, -1, best, bsad);
+        cand_search<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, cx, cy, n, tpo, tx, ty, true, -1, best, bsad);
         code = key_code(best);
         if (lane == 0)
             put_vec(a, pay, b, code, bsad);
@@ -10386,7 +10431,7 @@ void nbr_body<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let C4
         const Q3 qq = q3_of<W16, CH, BK, C4>(s4, s1, cs, a, rb, x0, y0, lane);
         uint64_t best = ~0ull;
         uint bsad = 0;
-        cand_search<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, L, bc, cx, cy, n, false, 0, 0, bc, true, -1, best, bsad);
+        cand_search<W16, 1, CH, BK, DCT, C4>(REF_ONE, CREF_ARGS, a, rb, s, L, bc, cx, cy, n, false, 0, 0, true, -1, best, bsad);
         code = key_code(best);
         if (lane == 0)
             put_vec(a, pay, b, code, bsad);
@@ -10910,7 +10955,7 @@ void fnbr_body<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let D
         qq.d2 = d2;
         uint64_t best = ~0ull;
         uint bsad = 0;
-        cand_search<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, cx, cy, n, false, 0, 0, bc, true, -1, best, bsad);
+        cand_search<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, cx, cy, n, false, 0, 0, true, -1, best, bsad);
         code = key_code(best);
         if (lane == 0)
             put_vec(a, pay, b, code, bsad);
