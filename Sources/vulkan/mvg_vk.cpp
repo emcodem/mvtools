@@ -28,6 +28,7 @@
 
 #include "mvg.h"
 #include "mvg_vk_kernels.h"
+#include "mvg_g1name.h"
 #include "mvcuda_devsel.h"
 
 #include <algorithm>
@@ -1823,52 +1824,6 @@ namespace
     return nullptr;
   }
 
-  // The one-wave-per-block search kernels of CudaMAnalyseP, k_g1_plain[_p2|_p4][_<layout>][_d][_x2][_16] (the names
-  // the host code launches), except a frequently used set that stays fixed kernels (the tables have those names), are
-  // one general entry point per parameter list, pel and block layout on Vulkan, k_g1_plain_g_<l|c|b|e|w>_p<pel>[_x2],
-  // with the specialization constants (ids 2..5) 16-bit, chroma, 4:4:4 and SATD.
-  // Layouts: none = 16x16 (l without chroma parameters, c with them: chroma or SATD), c / c4 16x16 with chroma 4:2:x /
-  // 4:4:4, b / bc / bc4 32x32, e / ec / ec4 8x8, w / wc any geometry. False: not such a name.
-  bool g1_general(const char *name, std::string &gen, uint32_t sc[4])
-  {
-    static const char pre[] = "k_g1_plain";
-    if (std::strncmp(name, pre, sizeof pre - 1) != 0 || (name[sizeof pre - 1] && name[sizeof pre - 1] != '_'))
-      return false;
-    std::vector<std::string> t;
-    for (const char *p = name + sizeof pre - 1; *p == '_';)
-    {
-      const char *e = std::strchr(p + 1, '_');
-      t.emplace_back(p + 1, e ? (size_t)(e - p - 1) : std::strlen(p + 1));
-      p = e ? e : p + std::strlen(p);
-    }
-    size_t i = 0;
-    int pel = 1;
-    if (i < t.size() && (t[i] == "p2" || t[i] == "p4"))
-      pel = t[i++][1] - '0';
-    std::string lay;
-    static const char *const lays[] = { "c", "c4", "b", "bc", "bc4", "e", "ec", "ec4", "w", "wc" };
-    for (const char *l : lays)
-      if (i < t.size() && t[i] == l)
-      {
-        lay = t[i++];
-        break;
-      }
-    const bool dct = i < t.size() && t[i] == "d" && ++i;
-    const bool x2 = i < t.size() && t[i] == "x2" && ++i;
-    const bool w16 = i < t.size() && t[i] == "16" && ++i;
-    if (i != t.size())
-      return false;
-    const bool ch = !lay.empty() && lay.back() != 'b' && lay.back() != 'e' && lay.back() != 'w';
-    const bool c4 = !lay.empty() && lay.back() == '4';
-    char grp = lay.empty() ? (dct ? 'c' : 'l') : lay[0];
-    gen = std::string("k_g1_plain_g_") + grp + "_p" + char('0' + pel) + (x2 ? "_x2" : "");
-    sc[0] = w16;
-    sc[1] = ch;
-    sc[2] = c4;
-    sc[3] = dct;
-    return true;
-  }
-
   // (kmu held) the pipeline of kernel k, made on first use
   bool make_pipe(Pipe &P)
   {
@@ -2099,7 +2054,7 @@ namespace
       // (tests) MVG_VK_G1_GENERAL=1: the general entry points also for the names that have a fixed kernel
       P->k = env_on("MVG_VK_G1_GENERAL") && std::strncmp(name, "k_g1_plain", 10) == 0 ? nullptr : find_kernel(name);
       std::string gen;
-      if (!P->k && g1_general(name, gen, P->sc))
+      if (!P->k && mvg::g1_general(name, gen, P->sc))
       {
         P->k = find_kernel(gen.c_str());
         P->gen = P->k != nullptr;

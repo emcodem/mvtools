@@ -49,6 +49,7 @@ __device__ __forceinline__ void mvc_g1_ph_add(int i, unsigned long long dt)
 #endif
 #include "gnsearch1_slang.cu"
 #include "mvcuda_gnsearch_pool.h"
+#include "mvg_g1name.h"
 
 #include <algorithm>
 #include <atomic>
@@ -187,6 +188,54 @@ namespace
 #endif
     }();
     return r;
+  }
+}
+
+#ifndef MVG_VULKAN
+namespace mvc
+{
+  // mvcuda_gnsearch1g.cu: the CUDA entry function of a general entry point k_g1_plain_g_* (nullptr: none)
+  const void *gnsearch1g_kernel(const char *name);
+}
+#endif
+
+namespace
+{
+  // The kernel that runs one-wave-per-block search kernel k (k_g1_plain*, by name). Vulkan: k (the backend maps a
+  // name without a SPIR-V kernel of its own to the general entry point, with specialization constants). CUDA: the
+  // fixed-parameter kernel of that name when the build has one, else the general entry point (mvg::g1_general), whose
+  // 16-bit / chroma / 4:4:4 / SATD values go into fopt bits 4..7. (tests) Environment MVG_G1_GENERAL=1: the general
+  // entry points also for the names that have a fixed kernel (CUDA).
+  mvg::Kernel g1_plain_kernel(mvg::Kernel k, int &fopt)
+  {
+#if !defined(MVG_VULKAN) && defined(g1fix_TABLE)
+    static const bool all_general = [] {
+      const char *e = std::getenv("MVG_G1_GENERAL");
+      return e && e[0] == '1';
+    }();
+    if (!all_general)
+      for (int i = 0; i < g1fix_n; i++)
+        if (std::strcmp(g1fix_names[i], k.name) == 0)
+        {
+          k.fn = g1fix_fns[i];
+          return k;
+        }
+    std::string gen;
+    uint32_t fl[4];
+    if (mvg::g1_general(k.name, gen, fl))
+    {
+      if (const void *f = mvc::gnsearch1g_kernel(gen.c_str()))
+      {
+        k.fn = f;
+        fopt = (fopt & ~0xf0) | (int)(fl[0] << 4 | fl[1] << 5 | fl[2] << 6 | fl[3] << 7);
+        return k;
+      }
+    }
+    std::fprintf(stderr, "mvtools_cuda: kernel %s is not part of this library\n", k.name);
+#else
+    (void)fopt;
+#endif
+    return k;
   }
 }
 
@@ -583,23 +632,39 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 #endif
   int *const d_pay2 = d_pay && pair ? d_pay + pay_stride : nullptr;
   int *const h_stage2 = h_stage && pair ? h_stage + pay_stride : nullptr;
-  // the kernel of a dispatch: single or pair form, 8-bit or 16-bit samples
-#define G1K(k) (x2 ? (px16 ? MVG_KERNEL(k##_x2_16) : MVG_KERNEL(k##_x2)) : (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k)))
+  // the kernel of a dispatch: single or pair form, 8-bit or 16-bit samples (the *_ forms: M makes the mvg::Kernel)
+#define G1K_(M, k) (x2 ? (px16 ? M(k##_x2_16) : M(k##_x2)) : (px16 ? M(k##_16) : M(k)))
+#define G1K(k) G1K_(MVG_KERNEL, k)
 #define G1K8(k) (x2 ? MVG_KERNEL(k##_x2) : MVG_KERNEL(k))
   // the level and rescue kernels: luma, or with chroma (the _c kernels)
-#define G1KC(k) (ch ? G1K(k##_c) : G1K(k))
+#define G1KC_(M, k) (ch ? G1K_(M, k##_c) : G1K_(M, k))
+#define G1KC(k) G1KC_(MVG_KERNEL, k)
   // the one-wave-per-block kernels with 32x32 blocks (_b luma, _bc luma + chroma) or as G1KC
-#define G1KB(k) (b32 ? (ch ? G1K(k##_bc) : G1K(k##_b)) : b8 ? (ch ? G1K(k##_ec) : G1K(k##_e)) : G1KC(k))
+#define G1KB_(M, k) (b32 ? (ch ? G1K_(M, k##_bc) : G1K_(M, k##_b)) : b8 ? (ch ? G1K_(M, k##_ec) : G1K_(M, k##_e)) \
+                                                                       : G1KC_(M, k))
   // SATD (dct): the _d kernels of the block layout (single searches only)
-#define G1KS(k) (px16 ? MVG_KERNEL(k##_d_16) : MVG_KERNEL(k##_d))
-#define G1KD(k) (b32 ? (ch ? G1KS(k##_bc) : G1KS(k##_b)) : b8 ? (ch ? G1KS(k##_ec) : G1KS(k##_e)) : ch ? G1KS(k##_c) : G1KS(k))
+#define G1KS_(M, k) (px16 ? M(k##_d_16) : M(k##_d))
+#define G1KD_(M, k) (b32 ? (ch ? G1KS_(M, k##_bc) : G1KS_(M, k##_b)) : b8 ? (ch ? G1KS_(M, k##_ec) : G1KS_(M, k##_e)) \
+                                                                         : ch ? G1KS_(M, k##_c) : G1KS_(M, k))
   // 4:4:4 chroma (c4): the _c4 / _bc4 / _ec4 kernels of the block layout, SAD or SATD (_d) (single searches only)
-#define G1K4S(k) (dct ? G1KS(k) : px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k))
-#define G1K4(k) (b32 ? G1K4S(k##_bc4) : b8 ? G1K4S(k##_ec4) : G1K4S(k##_c4))
+#define G1K4S_(M, k) (dct ? G1KS_(M, k) : px16 ? M(k##_16) : M(k))
+#define G1K4_(M, k) (b32 ? G1K4S_(M, k##_bc4) : b8 ? G1K4S_(M, k##_ec4) : G1K4S_(M, k##_c4))
   // the any-geometry kernels (bg): single form; luma or with chroma (any subsampling), SAD or SATD (_d)
-#define G1KW1(k) (px16 ? MVG_KERNEL(k##_16) : MVG_KERNEL(k))
-#define G1KW(k) (dct ? (ch ? G1KW1(k##_wc_d) : G1KW1(k##_w_d)) : ch ? G1KW1(k##_wc) : G1KW1(k##_w))
-#define G1KX(k) (bg ? G1KW(k) : c4 ? G1K4(k) : dct ? G1KD(k) : G1KB(k))
+#define G1KW1_(M, k) (px16 ? M(k##_16) : M(k))
+#define G1KW_(M, k) (dct ? (ch ? G1KW1_(M, k##_wc_d) : G1KW1_(M, k##_w_d)) : ch ? G1KW1_(M, k##_wc) : G1KW1_(M, k##_w))
+#define G1KX_(M, k) (bg ? G1KW_(M, k) : c4 ? G1K4_(M, k) : dct ? G1KD_(M, k) : G1KB_(M, k))
+#define G1KW(k) G1KW_(MVG_KERNEL, k)
+#define G1K4(k) G1K4_(MVG_KERNEL, k)
+#define G1KD(k) G1KD_(MVG_KERNEL, k)
+#define G1KX(k) G1KX_(MVG_KERNEL, k)
+  // the one-wave-per-block kernels k_g1_plain*: by name, resolved by g1_plain_kernel (CUDA: fixed kernel or general
+  // entry point; without the kernel table of the split build every name is a fixed kernel)
+#if defined(MVG_VULKAN) || defined(g1fix_TABLE)
+#define G1KNM(k) (::mvg::Kernel{ nullptr, #k })
+#else
+#define G1KNM(k) MVG_KERNEL(k)
+#endif
+#define G1PX(k) G1KX_(G1KNM, k)
   std::shared_ptr<mvc::DevSuper> s_src, s_ref;
   int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
@@ -946,6 +1011,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       binp1(ks);
       return mvg::dispatch(G1K8(k_g1_bsel), dim3(1, 1, gz), dim3(1024), st, ks);
     }
+    // the one-wave-per-block kernel of the step (the k_g1_plain dispatches below). One without a fixed-parameter kernel
+    // runs a general entry point, with 16-bit / chroma / 4:4:4 / SATD in fopt bits 4..7 (no other kernel reads them)
+    const mvg::Kernel kplain = g1_plain_kernel(pel == 4 ? G1PX(k_g1_plain_p4) : pel == 2 ? G1PX(k_g1_plain_p2)
+                                                                         : G1PX(k_g1_plain), a.fopt);
     mvg::Args k;
     k.val("a", a)
       .ro("s4", (const uint32_t *)ps.sub[0])
@@ -976,9 +1045,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
            : pel == 2 ? mvg::dispatch(G1KX(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, k)
                       : mvg::dispatch(G1KX(k_g1_bres), dim3(BGRID, 1, gz), dim3(64), st, k);
     if (pel == 4)
-      return mvg::dispatch(G1KX(k_g1_plain_p4), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
+      return mvg::dispatch(kplain, dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     if (pel == 2)
-      return mvg::dispatch(G1KX(k_g1_plain_p2), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
+      return mvg::dispatch(kplain, dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     if (top)
     {
       if (lchg)
@@ -1005,7 +1074,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     // (the temporal candidate: these kernels on every level, the tile kernels have no slot for it; SATD and 4:4:4 chroma:
     // no tile kernels)
     if (!tiles || tp || dct || c4 || many_l || (l > 0 && nblk < cells_min()))
-      return mvg::dispatch(G1KX(k_g1_plain), dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
+      return mvg::dispatch(kplain, dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     const dim3 grid((nbx[l] + 7) / 8, (nby[l] + 7) / 8, gz);
     if (box1)
       return mvg::dispatch(G1KC(k_g1_cells), grid, dim3(256), st, k);
@@ -1348,17 +1417,25 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       std::memcpy(payload2, h_stage2, (size_t)words * sizeof(int));
 #endif
   }
+#undef G1K_
 #undef G1K
 #undef G1K8
+#undef G1KC_
 #undef G1KC
-#undef G1KB
-#undef G1KS
+#undef G1KB_
+#undef G1KS_
+#undef G1KD_
 #undef G1KD
-#undef G1K4S
+#undef G1K4S_
+#undef G1K4_
 #undef G1K4
-#undef G1KW1
+#undef G1KW1_
+#undef G1KW_
 #undef G1KW
+#undef G1KX_
 #undef G1KX
+#undef G1KNM
+#undef G1PX
   // leased_call has waited for the stream in every case
 #ifdef MVG_VULKAN
   mvc::dev_free(d_ws, ws_bytes);

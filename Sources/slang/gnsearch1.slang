@@ -52,11 +52,20 @@ import mvc_common;
 import mvc_search;
 
 // Value uses of the body parameters W16 / CH / C4 / DCT in the functions of the one-wave-per-block search (V_*).
-// MVG_G1_SPEC (a Vulkan-only compile of this file): they read specialization constants instead, so one general entry
-// point per pel and block layout (k_g1_plain_g*) serves every combination, the driver removing the paths the constants
-// switch off when it makes the pipeline. The generic arguments of those entry points are then placeholders: only PEL
-// and BK (code layout, buffers) come from them. Without MVG_G1_SPEC the macros are the generic parameters themselves.
+// MVG_G1_SPEC (a second compile of this file, only for the general entry points k_g1_plain_g*): they read run-time
+// values instead, so one general entry point per pel and block layout serves every combination. SPIR-V: specialization
+// constants (the driver removes the paths they switch off when it makes the pipeline). CUDA: bits 4..7 of G1Args fopt,
+// copied into g1_rt by the entry point; the host sets them from the launched name. The generic arguments of those
+// entry points are then placeholders: only PEL and BK (code layout, buffers) come from them. Without MVG_G1_SPEC the
+// macros are the generic parameters themselves.
 #ifdef MVG_G1_SPEC
+#ifdef MVG_SLANG_CUDA
+static int g1_rt = 0; // G1Args fopt of the launch: bit 4 16-bit, 5 chroma, 6 4:4:4, 7 SATD
+#define V_W16 ((g1_rt & 16) != 0)
+#define V_CH ((g1_rt & 32) != 0)
+#define V_C4 ((g1_rt & 64) != 0)
+#define V_DCT ((g1_rt >> 7) & 1)
+#else
 [vk::constant_id(2)] const bool SC_W16 = false; // 9..16-bit super
 [vk::constant_id(3)] const bool SC_CH = false;  // with chroma
 [vk::constant_id(4)] const bool SC_C4 = false;  // chroma 4:4:4
@@ -65,6 +74,7 @@ import mvc_search;
 #define V_CH SC_CH
 #define V_C4 SC_C4
 #define V_DCT SC_DCT
+#endif
 #else
 #define V_W16 W16
 #define V_CH CH
@@ -13391,13 +13401,18 @@ void k_g1_fnbr_p4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 }
 
 #ifdef MVG_G1_SPEC
-// ---- general one-wave-per-block entry points (Vulkan) -----------------------------------------------------------------
+// ---- general one-wave-per-block entry points ------------------------------------------------------------------------
 // k_g1_plain_g_<layout>_p<pel>[_x2]: one entry point per parameter list, pel and block layout BK (l: 16x16 layout luma
 // without chroma parameters, c: 16x16 layout with them, b: 32x32, e: 8x8, w: any geometry). 8/16-bit samples, chroma
-// (4:2:0 / 4:2:2 / 4:4:4) and SATD are the specialization constants SC_W16, SC_CH, SC_C4 and SC_DCT; the backend makes
-// one pipeline per set, so a launch of a fixed-parameter name (k_g1_plain_p2_bc_x2_16, ...) that has no SPIR-V kernel
-// of its own runs this code with the constants of that name. The parameter lists are those of the fixed-parameter
-// kernels of the same layout and pel.
+// (4:2:0 / 4:2:2 / 4:4:4) and SATD are run-time values (V_*): on SPIR-V the specialization constants SC_W16, SC_CH,
+// SC_C4 and SC_DCT (the backend makes one pipeline per set), on CUDA bits 4..7 of G1Args fopt. A launch of a
+// fixed-parameter name (k_g1_plain_p2_bc_x2_16, ...) that has no kernel of its own runs this code with the values of
+// that name. The parameter lists are those of the fixed-parameter kernels of the same layout and pel.
+#ifdef MVG_SLANG_CUDA
+#define G1G_SET g1_rt = a.fopt;
+#else
+#define G1G_SET
+#endif
 #define G1G_L1 uniform StructuredBuffer<uint4> s4, uniform StructuredBuffer<uint> s1, uniform StructuredBuffer<uint4> r4, \
     uniform StructuredBuffer<uint> r1
 #define G1G_L2 G1G_L1, uniform StructuredBuffer<uint4> r4h, uniform StructuredBuffer<uint> r1h, \
@@ -13423,10 +13438,31 @@ void k_g1_fnbr_p4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 [numthreads(256, 1, 1)] \
 void NM(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PRM) \
 { \
+    G1G_SET \
     plain_body_c<false, PEL, false, BK, 0, false>(gid, gtid, a, s4, s1, REF, CS, CR, pay); \
 }
 
-// pair: z 0 frame A against B into pay, z 1 B against A into pay2 (as the fixed-parameter pair kernels)
+// pair: z 0 frame A against B into pay, z 1 B against A into pay2 (as the fixed-parameter pair kernels; CUDA: buffers
+// picked by z, one call of the body)
+#ifdef MVG_SLANG_CUDA
+#define G1G_SEL_1 PAIR_SEL1
+#define G1G_SEL_2 PAIR_SEL2
+#define G1G_SEL_4 PAIR_SEL2
+#define G1G_XREF_1 XREF_ONE
+#define G1G_XREF_2 XREF_ARGS
+#define G1G_XREF_4 XREF_ARGS
+#define G1G_TWO(NM, PEL, BK, PRM, REF, REFA, CA, CB) \
+[shader("compute")] \
+[numthreads(256, 1, 1)] \
+void NM(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PRM) \
+{ \
+    G1G_SET \
+    G1G_SEL_##PEL \
+    StructuredBuffer<uint> xcs = z1 ? CB : CA; \
+    StructuredBuffer<uint> xcr = z1 ? CA : CB; \
+    plain_body_c<false, PEL, false, BK, 0, false>(gid, gtid, a, xs4, xs1, G1G_XREF_##PEL, xcs, xcr, xp); \
+}
+#else
 #define G1G_TWO(NM, PEL, BK, PRM, REF, REFA, CA, CB) \
 [shader("compute")] \
 [numthreads(256, 1, 1)] \
@@ -13437,6 +13473,7 @@ void NM(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     else \
         plain_body_c<false, PEL, false, BK, 0, false>(gid, gtid, a, r4, r1, REFA, CB, CA, pay2); \
 }
+#endif
 
 G1G_ONE(k_g1_plain_g_l_p1, 1, 0, G1G_PL1, REF_ONE, s1, r1)
 G1G_ONE(k_g1_plain_g_l_p2, 2, 0, G1G_PL2, REF_ARGS, s1, r1)

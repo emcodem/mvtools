@@ -74,37 +74,9 @@ if(MVTOOLS_SLANG)
       set(_dep_flags)
       set(_dep_args DEPENDS "${_src}" ${_slang_all})
     endif()
+    set(_jobs)
     if(DEFINED _split_launcher_${_name})
-      # a module with a few huge kernel units: slangc writes the whole source to a temporary file, then
-      # cmake/MvtoolsSlangSplit.cmake cuts it into one compilation unit per group of kernels (see MVTOOLS_SLANG_SPLIT)
-      set(_launcher "${CMAKE_CURRENT_SOURCE_DIR}/${_split_launcher_${_name}}")
-      set(_parts ${_split_parts_${_name}})
-      set(_full "${CMAKE_CURRENT_BINARY_DIR}/split/${_name}_slang_full.cu")
-      file(STRINGS "${_launcher}" _lines REGEX "^#include \"(mvg\.h|mvc_slang_prelude[^\"]*)\"")
-      set(_incs)
-      foreach(_l IN LISTS _lines)
-        string(REGEX REPLACE "^#include \"([^\"]*)\".*$" "\\1" _h "${_l}")
-        list(APPEND _incs "${_h}")
-      endforeach()
-      set(_split_outs "${_out}")
-      set(_split_units)
-      math(EXPR _pm "${_parts} - 1")
-      foreach(_i RANGE 0 ${_pm})
-        list(APPEND _split_outs "${CMAKE_CURRENT_BINARY_DIR}/${_name}_slang_p${_i}.cu")
-        list(APPEND _split_units "${CMAKE_CURRENT_BINARY_DIR}/mvcuda_${_name}_slang_p${_i}.cu")
-      endforeach()
-      add_custom_command(OUTPUT ${_split_outs} ${_split_units}
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/split"
-        COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda -DMVG_SLANG_CUDA=1 ${_slang_flags} -o "${_full}"
-          ${_dep_flags}
-        COMMAND "${CMAKE_COMMAND}" "-DIN=${_full}" "-DNAME=${_name}" "-DPARTS=${_parts}"
-          "-DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}" "-DLAUNCHER_INCLUDES=${_incs}"
-          -P "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
-        ${_dep_args}
-        COMMENT "slangc: ${_name}.slang -> CUDA, ${_parts} units")
-      list(APPEND _slang_outs ${_split_outs} ${_split_units})
-      list(APPEND _slang_split_units ${_split_units})
+      list(APPEND _jobs "${_name}")
     else()
       add_custom_command(OUTPUT "${_out}"
         COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda -DMVG_SLANG_CUDA=1 ${_slang_flags} -o "${_out}"
@@ -113,6 +85,66 @@ if(MVTOOLS_SLANG)
         COMMENT "slangc: ${_name}.slang -> CUDA")
       list(APPEND _slang_outs "${_out}")
     endif()
+    if(_name STREQUAL "gnsearch1")
+      # CudaMAnalyseP's one-wave-per-block search kernels k_g1_plain*: fixed-parameter kernels only for the set the
+      # QTGMC presets and McDegrainSharp-type calls reach (pel 1 / 2, 16x16 / 32x32 / 8x8 layouts, luma or 4:2:x
+      # chroma, no SATD; single and pair, 8 / 16 bit; the same set as the Vulkan build). The others run the general
+      # entry points k_g1_plain_g_* (gnsearch1.slang compiled again with MVG_G1_SPEC, launcher
+      # mvcuda_gnsearch1g.cu), with 16-bit / chroma / 4:4:4 / SATD as run-time values.
+      set(_split_launcher_gnsearch1g "mvcuda_gnsearch1g.cu")
+      target_sources(mvtools_cuda PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/mvcuda_gnsearch1g.cu")
+      set(_split_parts_gnsearch1g 4)
+      file(STRINGS "${_src}" _g1g_lines REGEX "^G1G_(ONE|TWO)\\(k_g1_plain_g_[a-z0-9_]+")
+      set(_split_slang_gnsearch1g -DMVG_G1_SPEC=1)
+      foreach(_l IN LISTS _g1g_lines)
+        string(REGEX REPLACE "^G1G_(ONE|TWO)\\((k_g1_plain_g_[a-z0-9_]+).*$" "\\2" _e "${_l}")
+        list(APPEND _split_slang_gnsearch1g -entry ${_e})
+      endforeach()
+      set(_split_args_gnsearch1g "-DTABLE=g1gen" "-DTABLE_RE=^k_g1_plain_g_")
+      if(DEFINED _split_launcher_gnsearch1)
+        set(_split_args_gnsearch1 "-DDROP=^k_g1_plain" "-DKEEP=^k_g1_plain(_p2)?(_[cbe])?(_x2)?(_16)?$"
+          "-DTABLE=g1fix" "-DTABLE_RE=^k_g1_plain")
+      endif()
+      list(APPEND _jobs gnsearch1g)
+    endif()
+    foreach(_job IN LISTS _jobs)
+      # a module with a few huge kernel units: slangc writes the whole source to a temporary file, then
+      # cmake/MvtoolsSlangSplit.cmake cuts it into one compilation unit per group of kernels (see MVTOOLS_SLANG_SPLIT)
+      set(_jout "${CMAKE_CURRENT_BINARY_DIR}/${_job}_slang.cu")
+      set(_launcher "${CMAKE_CURRENT_SOURCE_DIR}/${_split_launcher_${_job}}")
+      set(_parts ${_split_parts_${_job}})
+      set(_full "${CMAKE_CURRENT_BINARY_DIR}/split/${_job}_slang_full.cu")
+      if(_slang_depfiles)
+        set(_dep_flags -depfile "${CMAKE_CURRENT_BINARY_DIR}/slang_deps/${_job}.d")
+        set(_dep_args DEPENDS "${_src}" DEPFILE "${CMAKE_CURRENT_BINARY_DIR}/slang_deps/${_job}.d")
+      endif()
+      file(STRINGS "${_launcher}" _lines REGEX "^#include \"(mvg\.h|mvc_slang_prelude[^\"]*)\"")
+      set(_incs)
+      foreach(_l IN LISTS _lines)
+        string(REGEX REPLACE "^#include \"([^\"]*)\".*$" "\\1" _h "${_l}")
+        list(APPEND _incs "${_h}")
+      endforeach()
+      set(_split_outs "${_jout}")
+      set(_split_units)
+      math(EXPR _pm "${_parts} - 1")
+      foreach(_i RANGE 0 ${_pm})
+        list(APPEND _split_outs "${CMAKE_CURRENT_BINARY_DIR}/${_job}_slang_p${_i}.cu")
+        list(APPEND _split_units "${CMAKE_CURRENT_BINARY_DIR}/mvcuda_${_job}_slang_p${_i}.cu")
+      endforeach()
+      add_custom_command(OUTPUT ${_split_outs} ${_split_units}
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/split"
+        COMMAND "${SLANGC_EXECUTABLE}" "${_src}" -I "${_slang_dir}" -target cuda -DMVG_SLANG_CUDA=1 ${_slang_flags}
+          ${_split_slang_${_job}} -o "${_full}" ${_dep_flags}
+        COMMAND "${CMAKE_COMMAND}" "-DIN=${_full}" "-DNAME=${_job}" "-DPARTS=${_parts}"
+          "-DOUT_DIR=${CMAKE_CURRENT_BINARY_DIR}" "-DLAUNCHER_INCLUDES=${_incs}" ${_split_args_${_job}}
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MvtoolsSlangSplit.cmake"
+        ${_dep_args}
+        COMMENT "slangc: ${_job} -> CUDA, ${_parts} units"
+        VERBATIM)
+      list(APPEND _slang_outs ${_split_outs} ${_split_units})
+      list(APPEND _slang_split_units ${_split_units})
+    endforeach()
   endforeach()
   target_sources(mvtools_cuda PRIVATE ${_slang_split_units})
   # the generated units of split modules include mvg.h and the preludes from the source folder

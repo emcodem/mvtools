@@ -120,8 +120,8 @@ foreach(_name IN LISTS MVTOOLS_VULKAN_SLANG)
   list(APPEND _tables ${_name})
   if(_name STREQUAL "gnsearch1")
     # general entry points with specialization constants (MVG_G1_SPEC; the backend maps the fixed-parameter names to
-    # them when the table above does not have the name). -O3 with the per-position helpers kept as functions; -O0 would
-    # be 4x smaller still, but the NVIDIA driver then takes 8..20x longer to make the pipeline (minutes).
+    # them when the table above does not have the name; the CUDA build has the same set). -O3; -O0 would be smaller
+    # still, but the NVIDIA driver then takes 8..20x longer to make the pipeline (minutes).
     mvg_vk_kernels(mvtools_gpu gnsearch1g "${_slang_dir}/gnsearch1.slang" "${_slang_dir}" DEPENDS ${_slang_all}
       FLAGS "--define=MVG_G1_SPEC" "--entries=k_g1_plain_g_")
     list(APPEND _tables gnsearch1g)
