@@ -15,6 +15,10 @@
 # like a kernel in the launcher's own unit. The kernel code is the text slangc wrote, unchanged; the kernels are
 # spread over the groups by size (greedy, in file order). Shared definitions are everything that is not a kernel
 # (slangc writes types and helper functions right before their first use, also between kernels): every unit gets them.
+
+# script mode starts without policies: CMake 3.x would then take while(TRUE) as false (CMP0012) and find no kernels
+cmake_minimum_required(VERSION 3.18...3.31)
+
 # a file is only written when its text changes: units whose text is the same keep their time stamp, so the build does
 # not compile them again (a change to a shared module often leaves most of a split module's units as they were)
 function(_write_if_changed path text)
