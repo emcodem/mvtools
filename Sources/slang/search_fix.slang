@@ -2252,13 +2252,13 @@ bool exh_fast<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(inout GenCh
         { xruns<PB, 8, 0, 1, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
         else if (EV == 0 && s_lv.bs_x == 8 && cwx == 4)
         { xruns<PB, 8, 4, 2, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
-        // 4:4:4 (chroma as wide as luma: chroma step = luma step)
+        // 4:4:4 (chroma as wide as luma: chroma step = luma step). 32x32 4:4:4 takes exh_generic below (same
+        // vectors): its packed form was the slowest instance to compile (about a quarter of the module's CUDA source
+        // generation time) for a rare case.
         else if (EV == 0 && s_lv.bs_x == 8 && cwx == 8)
         { xruns<PB, 8, 8, 1, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
         else if (EV == 0 && s_lv.bs_x == 16 && cwx == 16)
         { xruns<PB, 16, 16, 1, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
-        else if (EV == 0 && s_lv.bs_x == 32 && cwx == 32)
-        { xruns<PB, 32, 32, 1, B>(xc, r, g, tid, ck.lane, ck.warp, best, bidx, bsad, odd); done = true; }
     }
     if (!done)
         exh_generic(ck, rw32, r, g, use_win, tid, best, bidx, bsad, odd);
