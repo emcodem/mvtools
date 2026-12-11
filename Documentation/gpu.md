@@ -52,7 +52,8 @@ nothing changes.
 - Same output as CUDA and the CPU (checked on an RTX 5090 and an Intel integrated GPU; AMD GPUs are not tested yet).
 - Every `Cuda*` function of mvtools2 and cudafilters, except the NVIDIA hardware paths (`CudaNVOFAnalyse`, nvencmv's
   `CudaNVENCAnalyse`). MAnalyse searches without a Vulkan kernel (ChromaMotion, trymany, temporal predictor clips: QTGMC
-  Slower and up) compute those frames on the CPU, with the same vectors.
+  Slower and up) compute those frames on the CPU, with the same vectors. CudaMAnalyse with `meander=false`: see
+  [known_issues.md](known_issues.md).
 - Slower than CUDA on the same NVIDIA card (RTX 5090, QTGMC SD Fast about 2.3 instead of 1.4 ms per frame).
 - Device: the first suitable discrete GPU, else any suitable one; `GpuDevice()` or `MVG_VK_DEVICE` picks another (see
   "Choosing the GPU"). `GpuDevice(log="stderr")` prints the choice on stderr.

@@ -69,10 +69,15 @@ DTL_COMMENTS_TODO.md.
     kernel's SPIR-V, k_g1_plain 692 -> 1338 KB, rejected).
   Gate of every change: md5 of the Slang kernels on CUDA == on Vulkan (same source), deterministic run to run,
   quality against MAnalyse at the same settings, speed against CudaMAnalyse (Vulkan first).
-- **Odd plane sizes** (gispos doom9 #57; GPU super takes them since 93ce504, 2026-12-11). Left: Vulkan CudaMAnalyse
-  meander=false falls back to the CPU for 4:4:4 chroma / pel 4 / blksize 8 + chroma (no cooperative launch,
-  `mvcuda_analyse.cu` ~444-460); CudaMAnalyse refuses edgepad supers. Not ours: a frame-0 GetFrame error crashes
-  FFAStrans' ffmpeg (its AviSynth demuxer passes a NULL frame to avs_get_frame_props_ro).
+- **Odd plane sizes** (gispos doom9 #57; GPU super takes them since 93ce504, 2026-12-11). Left: CudaMAnalyse refuses
+  edgepad supers (CudaMAnalyseP takes them). Not ours: a frame-0 GetFrame error crashes FFAStrans' ffmpeg (its
+  AviSynth demuxer passes a NULL frame to avs_get_frame_props_ro). Vulkan `meander=false` CPU fallback: won't fix,
+  Documentation/known_issues.md (user 2026-12-11).
+- **Vulkan CudaMAnalyse `meander=true` differs from the CPU** at YV12 528x576 8 bit pel 4, blksize 8 overlap 4
+  chroma=true, isb=false (md5 8A439ECD6F7C vs CPU 5A16D718222B; CUDA = CPU; same before and after 93ce504). The odd
+  sizes (526x574 etc.) and pel 1 / 2 match. Case `D_YV12_b8_528x576_p4_vecm_gpu` in profile\oddsize\run_matrix.ps1
+  (results res_new_vk.csv). gpu.md promises CPU = Vulkan output for CudaMAnalyse: find the stage (super pel-4 planes vs
+  search).
 - **Classic search (CudaMAnalyse) on Vulkan** is slower than on CUDA (2026-12-03, QTGMC Fast HD 10-bit 4:2:2: 279 vs
   580 fps; search alone 1502 vs 337 us on an RTX 5090; the diagonal search with fewer dispatches was merged since,
   613bef2). Check whether `k_wave` / `k_wavg` (ChromaMotion, Slower and up) still run on the CPU there. Less urgent
