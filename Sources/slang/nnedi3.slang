@@ -642,35 +642,47 @@ void mma_sums<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS], in
 #if defined(MVG_TAB_INDIRECT)
 // mma_sums as cooperative-matrix products (the _cm entry points). Only signed x signed int8 products: an unsigned byte
 // x is (x - 128) + 128, so low-byte products get the corrections 128 x (column sums of B) / 128 x (row sums of A), each
-// as two products with a matrix of 64s; u8 x u8 also the constant 32 x 128 x 128 per k step. The same int32 sums as
+// as one product with a matrix of -128s, subtracted; u8 x u8 also the constant 32 x 128 x 128 per k step. The row sum
+// corrections depend on the window only: mma_rows_cm makes them once for all neuron groups. The same int32 sums as
 // mma_sums (wrapping adds). Results go through the wave's scratch into the tensor core accumulator layout.
+// rl, rh: -128 x the row sums of the low bytes (as x - 128) / of the high bytes, over all k steps
+void mma_rows_cm<let KS : int, let NP : int, S : IShw>(int wo, out NnMC rl, out NnMC rh)
+{
+    const int SW = (KS * 32 + 16) / 4;
+    const NnMA m128a = NnMA(int8_t(-128));
+    const NnMB m128b = NnMB(int8_t(-128));
+    rl = NnMC(int32_t(0));
+    rh = NnMC(int32_t(0));
+    for (int ks = 0; ks < KS; ks++)
+    {
+        rl = linalg::coopMatMulAdd<int32_t, false>(S.lda(wo + ks * 8, SW) + m128a, m128b, rl);
+        if (NP == 2)
+            rh = linalg::coopMatMulAdd<int32_t, false>(S.lda(wo + 16 * SW + ks * 8, SW), m128b, rh);
+    }
+}
 void mma_sums_cm<let KS : int, let NP : int, S : IShw>(int lane, int wo, StructuredBuffer<uint4> wmma, int jt,
-    out int4 ds[2 * NP], out int4 de[2 * NP])
+    NnMC rl, NnMC rh, out int4 ds[2 * NP], out int4 de[2 * NP])
 {
     const int SW = (KS * 32 + 16) / 4, wv = wo / (NP * 16 * SW), g = lane >> 2, t = lane & 3;
     const int bo = wv * 128, co = wv * 128;
-    const NnMA c64a = NnMA(int8_t(64)), m128a = NnMA(int8_t(-128));
-    const NnMB c64b = NnMB(int8_t(64)), m128b = NnMB(int8_t(-128));
+    const NnMA m128a = NnMA(int8_t(-128));
+    const NnMB m128b = NnMB(int8_t(-128));
+    const NnMC zero = NnMC(int32_t(0));
     NnMC acc[2][4];
     [ForceUnroll]
     for (int e = 0; e < 2; e++)
     {
-        acc[e][0] = NnMC(int32_t(0));
-        acc[e][1] = NnMC(int32_t(KS * 32 * 128 * 128));
-        acc[e][2] = NnMC(int32_t(0));
-        acc[e][3] = NnMC(int32_t(0));
+        acc[e][0] = zero;
+        acc[e][1] = NnMC(int32_t(KS * 32 * 128 * 128)) - rl;
+        acc[e][2] = zero;
+        acc[e][3] = zero - rh;
     }
     for (int ks = 0; ks < KS; ks++)
     {
         const NnMA alo = S.lda(wo + ks * 8, SW) + m128a; // low bytes x as x - 128
-        const NnMC rlo = linalg::coopMatMulAdd<int32_t, false>(alo, c64b, linalg::coopMatMulAdd<int32_t, false>(alo, c64b, NnMC(int32_t(0))));
-        NnMA ahi = c64a;
-        NnMC rhi = NnMC(int32_t(0));
+        NnMA ahi = m128a;
         if (NP == 2)
-        {
             ahi = S.lda(wo + 16 * SW + ks * 8, SW);
-            rhi = linalg::coopMatMulAdd<int32_t, false>(ahi, c64b, linalg::coopMatMulAdd<int32_t, false>(ahi, c64b, rhi));
-        }
         [ForceUnroll]
         for (int e = 0; e < 2; e++)
         {
@@ -684,14 +696,15 @@ void mma_sums_cm<let KS : int, let NP : int, S : IShw>(int lane, int wo, Structu
             wave_sync();
             const NnMB bh = NnMB.Load<linalg::CoopMatMatrixLayout.ColumnMajor>(nn_cm_b, bo, 8);
             const NnMB bl = NnMB.Load<linalg::CoopMatMatrixLayout.ColumnMajor>(nn_cm_b, bo + 64, 8) + m128b;
-            acc[e][0] = linalg::coopMatMulAdd<int32_t, false>(alo, bh, linalg::coopMatMulAdd<int32_t, false>(c64a, bh,
-                linalg::coopMatMulAdd<int32_t, false>(c64a, bh, acc[e][0])));
-            acc[e][1] = linalg::coopMatMulAdd<int32_t, false>(alo, bl, linalg::coopMatMulAdd<int32_t, false>(c64a, bl,
-                linalg::coopMatMulAdd<int32_t, false>(c64a, bl, acc[e][1]))) + rlo;
+            // + 128 x the column sums of B: - (-128 x them)
+            acc[e][0] = linalg::coopMatMulAdd<int32_t, false>(alo, bh, acc[e][0])
+                - linalg::coopMatMulAdd<int32_t, false>(m128a, bh, zero);
+            acc[e][1] = linalg::coopMatMulAdd<int32_t, false>(alo, bl, acc[e][1])
+                - linalg::coopMatMulAdd<int32_t, false>(m128a, bl, zero);
             if (NP == 2)
             {
                 acc[e][2] = linalg::coopMatMulAdd<int32_t, false>(ahi, bh, acc[e][2]);
-                acc[e][3] = linalg::coopMatMulAdd<int32_t, false>(ahi, bl, acc[e][3]) + rhi;
+                acc[e][3] = linalg::coopMatMulAdd<int32_t, false>(ahi, bl, acc[e][3]);
             }
         }
     }
@@ -725,12 +738,17 @@ float mma_quality<let KS : int, let NP : int, S : IShw, let COOP : bool>(int lan
     const int g = lane >> 2, t = lane & 3;
     float lw00 = 0.0f, lw01 = 0.0f, lw10 = 0.0f, lw11 = 0.0f; // [pixel][column]
     float lv00 = 0.0f, lv01 = 0.0f, lv10 = 0.0f, lv11 = 0.0f;
+#if defined(MVG_TAB_INDIRECT)
+    NnMC rl = NnMC(int32_t(0)), rh = NnMC(int32_t(0));
+    if (COOP)
+        mma_rows_cm<KS, NP, S>(wo, rl, rh);
+#endif
     for (int jt = 0; jt < nns / 8; jt++)
     {
         int4 ds[2 * NP], de[2 * NP];
 #if defined(MVG_TAB_INDIRECT)
         if (COOP)
-            mma_sums_cm<KS, NP, S>(lane, wo, wmma, jt, ds, de);
+            mma_sums_cm<KS, NP, S>(lane, wo, wmma, jt, rl, rh, ds, de);
         else
 #endif
             mma_sums<KS, NP, S>(lane, a, wo, wmma, jt, ds, de);
