@@ -65,6 +65,19 @@ int dot_i16(uint w, uint v, int c)
     return c + ((int(w) << 16) >> 16) * ((int(v) << 16) >> 16) + (int(w) >> 16) * (int(v) >> 16);
 }
 
+// packed 2-way int16 x byte products in one instruction (dp2a); elsewhere the 8-bit prescreener splits each weight into
+// bytes for the packed 4-way byte dot product
+bool has_dp2a()
+{
+    __target_switch
+    {
+    case cuda:
+        return true;
+    default:
+        return false;
+    }
+}
+
 int sx8(uint v, int k) { return (int(v << (24 - k))) >> 24; }
 // c + the 4 byte products of a and b, signedness per operand
 int dot4_mixed(uint a, uint b, bool sa, bool sb, int c)
@@ -279,8 +292,24 @@ void nn_pre<T : IPix>(int tid, int bx, int r, int p, StructuredBuffer<T> src, RW
         }
         nn_tile[y][xw] = word;
     }
-    for (int i = tid; i < 4 * 32; i += PRE_NT)
-        nn_sw[i >> 5][i & 31] = pre_w[i]; // words 32 .. 35 of a row unused
+    const bool split = sizeof(T) == 1 && !has_dp2a();
+    if (split)
+    {
+        // neuron j's 64 int16 weights w = 256 hi + lo as bytes: row j words 0 .. 15 the bytes hi + 128, words 16 .. 31
+        // the bytes lo, 4 columns per word as the tile
+        for (int i = tid; i < 4 * 32; i += PRE_NT)
+        {
+            const int j = i >> 5, hl = (i >> 4) & 1, k = i & 15;
+            const uint w0 = pre_w[j * 32 + 2 * k], w1 = pre_w[j * 32 + 2 * k + 1];
+            const uint s = hl == 0 ? 8u : 0u;
+            const uint v = ((w0 >> s) & 0xffu) | (((w0 >> (16u + s)) & 0xffu) << 8) | (((w1 >> s) & 0xffu) << 16)
+                | (((w1 >> (16u + s)) & 0xffu) << 24);
+            nn_sw[j][hl * 16 + k] = hl == 0 ? v ^ 0x80808080u : v;
+        }
+    }
+    else
+        for (int i = tid; i < 4 * 32; i += PRE_NT)
+            nn_sw[i >> 5][i & 31] = pre_w[i]; // words 32 .. 35 of a row unused
     GroupMemoryBarrierWithGroupSync();
     const int tc = c - base + 6; // tile column of c
 
@@ -303,24 +332,45 @@ void nn_pre<T : IPix>(int tid, int bx, int r, int p, StructuredBuffer<T> src, RW
     const int gx = c & ~3, lane = c & 3;
     const int wb = (gx - base) / spw; // first word of the 16 columns in a tile row
     int sj = 0;
-    [ForceUnroll]
-    for (int y = 0; y < 4; y++)
+    if (split)
     {
-        if (sizeof(T) == 1)
+        // sum w v = 256 (sum (hi + 128) v - 128 sum v) + sum lo v, every term exact
+        uint sh = 0, sl = 0, sv = 0;
+        [ForceUnroll]
+        for (int y = 0; y < 4; y++)
         {
             [ForceUnroll]
             for (int q = 0; q < 4; q++)
             {
                 const uint v = nn_tile[y][wb + q];
-                sj = dp2a_lo(nn_sw[lane][y * 8 + 2 * q], v, sj);
-                sj = dp2a_hi(nn_sw[lane][y * 8 + 2 * q + 1], v, sj);
+                sh = dot4add_u8packed(nn_sw[lane][y * 4 + q], v, sh);
+                sl = dot4add_u8packed(nn_sw[lane][16 + y * 4 + q], v, sl);
+                sv = dot4add_u8packed(v, 0x01010101u, sv);
             }
         }
-        else
+        sj = int(256u * sh - 32768u * sv + sl);
+    }
+    else
+    {
+        [ForceUnroll]
+        for (int y = 0; y < 4; y++)
         {
-            [ForceUnroll]
-            for (int q = 0; q < 8; q++)
-                sj = dot_i16(nn_sw[lane][y * 8 + q], nn_tile[y][wb + q], sj);
+            if (sizeof(T) == 1)
+            {
+                [ForceUnroll]
+                for (int q = 0; q < 4; q++)
+                {
+                    const uint v = nn_tile[y][wb + q];
+                    sj = dp2a_lo(nn_sw[lane][y * 8 + 2 * q], v, sj);
+                    sj = dp2a_hi(nn_sw[lane][y * 8 + 2 * q + 1], v, sj);
+                }
+            }
+            else
+            {
+                [ForceUnroll]
+                for (int q = 0; q < 8; q++)
+                    sj = dot_i16(nn_sw[lane][y * 8 + q], nn_tile[y][wb + q], sj);
+            }
         }
     }
     const float t = float(sj) * pre_f[lane] + pre_f[4 + lane];

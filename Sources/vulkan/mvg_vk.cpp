@@ -1371,6 +1371,7 @@ namespace
     e13.subgroupSizeControl = f13.subgroupSizeControl;
     e13.computeFullSubgroups = f13.computeFullSubgroups;
     e13.maintenance4 = f13.maintenance4;
+    e13.shaderIntegerDotProduct = f13.shaderIntegerDotProduct; // (required by 1.3) the packed byte dot products
     VkPhysicalDeviceVulkan12Features e12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     e12.pNext = &e13;
     e12.bufferDeviceAddress = VK_TRUE;

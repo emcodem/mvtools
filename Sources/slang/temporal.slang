@@ -52,6 +52,38 @@ void ts_sad<T : IPix, let NN : int>(int tid, int y, int j, int slot, BufTab<T, T
     const int k = j < radius ? j : j + 1;
     const int base = a.off[p] + y * a.pitch[p], w = a.width[p];
     int s = 0;
+#if defined(MVG_TAB_INDIRECT)
+    // the two frames' addresses read once; 8-bit rows that start on a word: 4 samples per load. The row sum by wave sums
+    // and the 8 wave totals (integers: the same sum as the tree below)
+    T *pc = bit_cast<T *>(f.p[radius]), *pk = bit_cast<T *>(f.p[k]);
+    if (sizeof(T) == 1 && (base & 3) == 0)
+    {
+        uint *wc = bit_cast<uint *>(f.p[radius]), *wk = bit_cast<uint *>(f.p[k]);
+        const int wb = base >> 2, nw = w >> 2;
+        for (int x = tid; x < nw; x += TS_SAD_NT)
+        {
+            const uint u = wc[wb + x], v = wk[wb + x];
+            [ForceUnroll] for (int e = 0; e < 32; e += 8)
+                s += abs(int((u >> uint(e)) & 0xffu) - int((v >> uint(e)) & 0xffu));
+        }
+        for (int x = nw * 4 + tid; x < w; x += TS_SAD_NT)
+            s += abs(T.get(pc[base + x]) - T.get(pk[base + x]));
+    }
+    else
+        for (int x = tid; x < w; x += TS_SAD_NT)
+            s += abs(T.get(pc[base + x]) - T.get(pk[base + x]));
+    s = wave_sum(s);
+    if ((tid & 31) == 0)
+        ts_red[tid >> 5] = s;
+    GroupMemoryBarrierWithGroupSync();
+    if (tid == 0)
+    {
+        int r = 0;
+        [ForceUnroll] for (int i = 0; i < TS_SAD_NT / 32; i++)
+            r += ts_red[i];
+        add64(scr, slot * TS_MAX_NEIGH + j, uint(r));
+    }
+#else
     for (int x = tid; x < w; x += TS_SAD_NT)
         s += abs(T.get(f.ld(radius, base + x)) - T.get(f.ld(k, base + x)));
     ts_red[tid] = s;
@@ -65,6 +97,7 @@ void ts_sad<T : IPix, let NN : int>(int tid, int y, int j, int slot, BufTab<T, T
     }
     if (tid == 0)
         add64(scr, slot * TS_MAX_NEIGH + j, uint(ts_red[0]));
+#endif
 }
 
 // ---- the decisions of TemporalSoften::GetFrame: for each processed plane the bit mask of averaged neighbours and the

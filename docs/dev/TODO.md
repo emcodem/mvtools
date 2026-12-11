@@ -44,7 +44,15 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
     the same ~100 fps every run); with frames from RAM no drop in 24 runs (Vulkan 478-496, CUDA 340-446 fps). So:
     benchmark from RAM. Fix for users: `.Prefetch(1)` right after the source (one thread reads ahead in order): no
     drop in 24 runs (CUDA 378-436, Vulkan 396-485 fps, ~1-2 s more CPU); put it into the docs / script examples.
-  - Not measured on this build: Pascal / Ada (GT 1030, RTX 4060 Ti in the Linux test PC), Turing.
+  - Gap 2 on the RTX 4060 Ti (2026-12-11, HD deint, same session): Vulkan 409 vs CUDA 537 fps (76 %), chain_gpu 96 %.
+    Shader profiles (profile\vk4060\nsg): stalls per instruction are equal or lower on Vulkan, the kernels execute
+    more instructions (search cells +85 %, b2 +130 %, NNEDI3 nn_pre +55 %, ko_sharp +25 %, kobs +16 %). Gains so far
+    (branch vk-copy-engine, local): bus copies on the copy engines (424 -> 457 fps, desktop session); NNEDI3
+    cooperative-matrix path 14 -> 8 products per step; 03d6b95 8-bit search SADs on packed half lanes (exact; deint
+    409 -> 425, chain +2.4 %). Open for 03d6b95: Vulkan devices without shaderFloat16 cannot load the search kernels;
+    plan: compile the two kernels a second time with the integer path, the host picks by the feature.
+    Next: nn_pre, ko_sharp, kobs.
+  - Not measured on this build: Pascal / Turing.
   Next: (1) re-run the vkcu1209 set on today's slang-port on the 5090 and a mid-range card (5060 Ti tester, A4000,
   RTX 5050, 4060 Ti); (2) find the deinterlace / search kernels behind gap 2 (per-kernel time, `MVG_VK_PROFILE=1`
   drains the queue per dispatch, so short kernels need unprofiled checks); (3) gap 1: proposal to the user: move the
