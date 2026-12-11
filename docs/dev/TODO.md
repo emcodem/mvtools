@@ -42,7 +42,8 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
     under Prefetch(8) (CrowdRun 1080p MXF, default threads) sometimes falls to about 100 fps for a whole run, on CUDA
     and Vulkan alike (about 1 run in 6; ~10 cores busy, the CPU samples in ffms2's decoder threads; threads=1 gives
     the same ~100 fps every run); with frames from RAM no drop in 24 runs (Vulkan 478-496, CUDA 340-446 fps). So:
-    benchmark from RAM; for users a note on ffms2 + Prefetch (see "Decode floor" below).
+    benchmark from RAM. Fix for users: `.Prefetch(1)` right after the source (one thread reads ahead in order): no
+    drop in 24 runs (CUDA 378-436, Vulkan 396-485 fps, ~1-2 s more CPU); put it into the docs / script examples.
   - Not measured on this build: Pascal / Ada (GT 1030, RTX 4060 Ti in the Linux test PC), Turing.
   Next: (1) re-run the vkcu1209 set on today's slang-port on the 5090 and a mid-range card (5060 Ti tester, A4000,
   RTX 5050, 4060 Ti); (2) find the deinterlace / search kernels behind gap 2 (per-kernel time, `MVG_VK_PROFILE=1`
