@@ -17,16 +17,18 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
 ## Next
 
 - **TOP PRIORITY (user 2026-12-11): Vulkan at least as fast as CUDA in every chain**, so the full CUDA build can be
-  dropped (mvtools_cuda.dll ~1.4 GB, full-arch release build ~6800 s): Vulkan becomes the default backend, CUDA is
-  built only for what cannot run on Vulkan (NVOFA / NVENC filters). Today Vulkan is used only when no CUDA device is
-  found (gpu.md "Vulkan (experimental)"). The goal is speed and quality. Exact output (CPU / CUDA md5) is kept
-  where it is cheap; where staying exact costs a lot of development or speed, say so and ask the user whether a drift
-  is acceptable (user 2026-12-11); always deterministic run to run per backend. Known case: the exact search orders
-  are serial and slow on any GPU, the fast search (CudaMAnalyseP) is not CPU-exact.
+  dropped (release gpu-2026-12-11: mvtools_cuda.dll 643 MB, full-arch release build ~31 min; Vulkan library 108 MB):
+  Vulkan becomes the default backend, CUDA is built only for what cannot run on Vulkan (NVOFA / NVENC filters). Today
+  Vulkan is used only when no CUDA device is found (gpu.md "Vulkan (experimental)"). The goal is speed and quality.
+  Exact output (CPU / CUDA md5) is kept where it is cheap; where staying exact costs a lot of development or speed,
+  say so and ask the user whether a drift is acceptable (user 2026-12-11); always deterministic run to run per
+  backend. Known case: the exact search orders are serial and slow on any GPU, the fast search (CudaMAnalyseP) is not
+  CPU-exact.
   State (RTX 5090 benchmark 2026-12-09, profile\vkcu1209\results.txt; later fixes noted):
   - Parity or better: QTGMC full GPU with CudaMAnalyseP (HD Fast 803 vs 876 fps = 92 %, HD Slow 568 vs 562, SD Fast /
     Slow 103 % / 99 %), UConvert stages deint / deint_sd / interlace / scale 100-104 %, frc (SplatFps) 150 %,
-    chain_gpu 112 %; McDegrainSharp with CudaMAnalyseP 99 % (after 1974ab7: Vulkan 477-490 vs CUDA 432 fps).
+    chain_gpu 112 %; McDegrainSharp with CudaMAnalyseP 99 % (release gpu-2026-12-11 = 1974ab7: Vulkan ~480 vs CUDA
+    432 fps).
   - Gap 1, classic CudaMAnalyse with meander=false (default chroma=true): was all frames on the CPU (McDegrainSharp
     62 vs 308 fps); 6942add (anti-diagonal search with 4:2:0 / 4:2:2 chroma) brought it to about 137 vs 308 fps
     (44 %). The cases without an anti-diagonal kernel still run on the CPU (Documentation/known_issues.md: won't fix
@@ -34,6 +36,8 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
   - Gap 2, mid-range GPUs: tester's RTX 5060 Ti (2026-12-11) UConvert chain_gpu Vulkan 51.8 vs CUDA 58.3 fps (-11 %);
     the frc stage is equal (151 vs 151), so the gap is in the deinterlace / search stages; kernel time over the chain
     +12.7 % (profile\splatvk\RESULTS.md). The 5090 hides it (host-bound).
+  - Vulkan on an Intel iGPU with the default QTGMC search (CudaMAnalyseP): a few of 200 frames differ run to run (PAL /
+    HD Fast; release gpu-2026-12-11 known issue); `QTGMC_searchp = false` is stable. Determinism is required.
   - Not measured on this build: Pascal / Ada (GT 1030, RTX 4060 Ti in the Linux test PC), Turing.
   Next: (1) re-run the vkcu1209 set on today's slang-port on the 5090 and a mid-range card (5060 Ti tester, A4000,
   RTX 5050, 4060 Ti); (2) find the deinterlace / search kernels behind gap 2 (per-kernel time, `MVG_VK_PROFILE=1`
@@ -213,8 +217,6 @@ Speed steps: todo_performance.md.
 
 - Release build critical path (2026-12-10): `search_fix`'s CUDA slangc is one process for the whole module and ends
   last (~1400-1500 s of a ~1550 s fresh build). Split it into parallel `-entry` jobs (as the Vulkan SPIR-V build).
-- `mvtools_cuda.dll` grew from 263 to 402 MB (full arch set, uncompressed by decision); look at what the Slang
-  instances add if size matters (branch gn-size works on the build size).
 - Dead code from the port: `mvg::slang_on` / the `MVC_SLANG` module switch has no callers any more; its comments in
   `mvg.h`, `mvg_cuda.cu` and `Sources/cuda/CMakeLists.txt` still describe the hand-CUDA transition.
 - Some cudafilters arguments are unnamed in the `AddFunction` strings (positional only), though gpu.md names them:
