@@ -70,11 +70,14 @@ Posts read up to #59 (2026-12-10). Single posts: `https://forum.doom9.org/showpo
    estimation ideas in his doom9 post 2053073.
 31. Token frames cost host memory traffic. Each token frame is a full-size AviSynth frame of the declared format;
    `write_token` (`Sources/GpuBackend.cpp`) writes the header and zeroes every 8th luma row (1/8 of luma, about
-   0.5 MB per HD 10-bit token frame) that is never read; new buffers also fault in their pages. DTL's proposals:
-   smallest possible token buffers (not possible: AviSynth requires the declared size) and no access to the unused
-   part (write only the header; the stripes only in a debug mode - trade-off: a missing CudaDownload then shows
-   garbage instead of stripes). Share of the host bandwidth cap measured on the 5090: to be filled in (measurement
-   running 2026-12-12).
+   0.25-0.5 MB per HD token frame) that is never read; cudafilters (`CudaFilters.cpp`) and CudaConvolution
+   (`token_interop.cpp`) have their own copies of the writer. DTL's proposals: smallest possible token buffers (not
+   possible: AviSynth requires the declared size) and no access to the unused part (write only the header; the
+   stripes only in a debug mode - trade-off: a missing CudaDownload then shows garbage instead of stripes).
+   Measured 2026-12-12, UConvert HD deint pulled without ffmpeg on an RTX 5090 / 285K (host memory bandwidth bound):
+   ~12.5 token frames per output frame (9.5 cudafilters, 3.0 mvtools), stripes ~3.2 MB per output frame; the AviSynth
+   frame cache reuses token buffers (no fresh-page faults in steady state). Header-only writers in all three places:
+   1011 -> 1095 fps (+8.4 %, 5 of 5 rounds). Cheapest of the host copy cuts.
 
 ## C. Sub-pel, chroma, area mode (#2, #3)
 
