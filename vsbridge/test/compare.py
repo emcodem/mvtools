@@ -79,6 +79,11 @@ SOURCES = {n: (avs_raw(n), vs_raw(n)) for n in RAW}
 SOURCES['hdrgbp10'] = ('CombinePlanes(%s, planes="GBR", source_planes="YUV", pixel_type="RGBP10")' % avs_raw('hd444p10'),
                        'core.std.ShufflePlanes(%s, planes=[2, 0, 1], colorfamily=vs.RGB)' % vs_raw('hd444p10'))
 
+# odd plane sizes: hd420p8 cropped by 2 right / 2 bottom = 1918x1078, chroma planes 959x539 (the GPU super build accepts odd
+# plane sizes; used by the gpu_odd_* chains)
+SOURCES['odd420p8'] = ('Crop(%s, 0, 0, -2, -2)' % avs_raw('hd420p8'),
+                       'core.std.CropRel(%s, right=2, bottom=2)' % vs_raw('hd420p8'))
+
 # common analysis prefixes (AviSynth, VapourSynth)
 ANA = ('sup = MSuper(c, pel=2)\n'
        'bv = MAnalyse(sup, isb=true, blksize=16, overlap=8)\n'
@@ -250,6 +255,13 @@ GPU_CHAINS = {
                     'bv = MAnalyse(sup, isb=true, blksize=32, overlap=16, search=3, truemotion=true, chroma=true, gpu=true)\n'
                     'fv = MAnalyse(sup, isb=false, blksize=32, overlap=16, search=3, truemotion=true, chroma=true, gpu=true)\n'
                     'out = MFlowFps(c, sup, bv, fv, num=60000, den=1001, mask=2, ml=200, gpu=true)\n'),
+    # odd plane sizes (959x539 chroma): the CudaMAnalyseP chain must run (it failed at frame 0 before the odd-size
+    # super build) and the exact GPU chain must equal its CPU twin (baseline.py gpucpu)
+    'gpu_odd_analysep': ('odd420p8', 'sup = CudaMSuper(c, pel=2)\n'
+                         'bv = CudaMAnalyseP(sup, isb=true, blksize=16, overlap=8)\n'
+                         'fv = CudaMAnalyseP(sup, isb=false, blksize=16, overlap=8)\n'
+                         'out = MDegrain1(c, sup, bv, fv)\n'),
+    'gpu_odd_exact': ('odd420p8', GPU_ANA + 'out = MCompensate(c, sup, fv, gpu=true)\n'),
     'lin_gpu': ('uhd422p10', None),  # the stored Linux GPU test chain (lin_gpu.avs / lin_gpu.vpy)
 }
 CPU_NAMES = list(CHAINS)
