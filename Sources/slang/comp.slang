@@ -174,10 +174,12 @@ void ref4<let W16 : bool, let PEL : int>(CompArgs a, Refs R, int r, int p, Plane
         v[k] = ref_at<W16, PEL>(a, R, r, p, pl, X, Y, i0 + k, j);
 }
 
-// the blocks along one axis covering coordinate v (>= 0): [b0, b1]
+// the blocks along one axis covering coordinate v (>= 0): [b0, b1]; a power-of-two step (the usual case) shifts
+// (a branch the same for the whole dispatch), others divide
 void cover(int v, int step, int bsize, int nb, out int b0, out int b1)
 {
-    int hi = udiv(v, step);
+    const uint us = uint(step);
+    int hi = (us & (us - 1u)) == 0u ? int(uint(v) >> firstbitlow(us)) : udiv(v, step);
     if (hi > nb - 1)
         hi = nb - 1;
     int lo = hi - 1;
