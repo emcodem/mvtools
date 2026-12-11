@@ -68,6 +68,11 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
     +44 (79 registers vs 56: 3 blocks per SM vs 4) and cells_b2 +25 (96 bytes of spills), cb_c +27..52, cb_d1 +38
     (the block loops recompute their bounds each row), kobs +39 (now 30 registers), ko_sharp +16, nn_mma +15
     (87 registers vs 72). Tried and not usable: SPIR-V through Slang's GLSL route (no device pointers).
+    Then 5f84eda / aea1356: shifts instead of divisions for power-of-two block steps (cover in comp, the interpolated
+    predictor in gnsearch1; a division runs on the slow conversion / reciprocal unit): +1.6 %. Measured and dropped:
+    half-lane SAD sums taken out by a mask instead of a conversion (-0.5 .. -0.7 %), box positions by 3 selects
+    instead of a chain (0 %). Same run on the 4060 Ti (the box is ~10 % slower since an afternoon GPU Trace, cause
+    unknown; ratios hold): morning package 444, now 468, CUDA 528 fps (89 %).
   - Not measured on this build: Pascal / Turing.
   Next: (1) re-run the vkcu1209 set on today's slang-port on the 5090 and a mid-range card (5060 Ti tester, A4000,
   RTX 5050, 4060 Ti); (2) find the deinterlace / search kernels behind gap 2 (per-kernel time, `MVG_VK_PROFILE=1`
