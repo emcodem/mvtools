@@ -16,9 +16,27 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
 
 ## Next
 
-- **Next release with Vulkan as the default backend** (user 2026-12-09): CUDA only for NVOF / NVENC-type filters.
-  Design study first: what changes for users (device choice, fallback order, the NVIDIA-only filters, speed gap
-  below), then the switch. Today Vulkan is used only when no CUDA device is found (gpu.md "Vulkan (experimental)").
+- **TOP PRIORITY (user 2026-12-11): Vulkan at least as fast as CUDA in every chain**, so the full CUDA build can be
+  dropped (mvtools_cuda.dll ~1.4 GB, full-arch release build ~6800 s): Vulkan becomes the default backend, CUDA is
+  built only for what cannot run on Vulkan (NVOFA / NVENC filters). Today Vulkan is used only when no CUDA device is
+  found (gpu.md "Vulkan (experimental)").
+  State (RTX 5090 benchmark 2026-12-09, profile\vkcu1209\results.txt; later fixes noted):
+  - Parity or better: QTGMC full GPU with CudaMAnalyseP (HD Fast 803 vs 876 fps = 92 %, HD Slow 568 vs 562, SD Fast /
+    Slow 103 % / 99 %), UConvert stages deint / deint_sd / interlace / scale 100-104 %, frc (SplatFps) 150 %,
+    chain_gpu 112 %; McDegrainSharp with CudaMAnalyseP 99 % (after 1974ab7: Vulkan 477-490 vs CUDA 432 fps).
+  - Gap 1, classic CudaMAnalyse with meander=false (default chroma=true): was all frames on the CPU (McDegrainSharp
+    62 vs 308 fps); 6942add (anti-diagonal search with 4:2:0 / 4:2:2 chroma) brought it to about 137 vs 308 fps
+    (44 %). The cases without an anti-diagonal kernel still run on the CPU (Documentation/known_issues.md: won't fix
+    as long as meander=true / CudaMAnalyseP cover them).
+  - Gap 2, mid-range GPUs: tester's RTX 5060 Ti (2026-12-11) UConvert chain_gpu Vulkan 51.8 vs CUDA 58.3 fps (-11 %);
+    the frc stage is equal (151 vs 151), so the gap is in the deinterlace / search stages; kernel time over the chain
+    +12.7 % (profile\splatvk\RESULTS.md). The 5090 hides it (host-bound).
+  - Not measured on this build: Pascal / Ada (GT 1030, RTX 4060 Ti in the Linux test PC), Turing.
+  Next: (1) re-run the vkcu1209 set on today's slang-port on the 5090 and a mid-range card (5060 Ti tester, A4000,
+  RTX 5050, 4060 Ti); (2) find the deinterlace / search kernels behind gap 2 (per-kernel time, `MVG_VK_PROFILE=1`
+  drains the queue per dispatch, so short kernels need unprofiled checks); (3) gap 1: faster anti-diagonal search,
+  or move the remaining CudaMAnalyse users (McDegrainSharp-style scripts) to CudaMAnalyseP; (4) design study of the
+  switch (device choice, fallback order, the NVIDIA-only filters in a small CUDA DLL), then the release.
 - **GPU chain limited per frame on the host side** (first measured 2026-12-02: McDegrainSharp-style CudaMSuper +
   4x CudaMAnalyse + CudaMDegrain2, 1080p, RTX 5090 CUDA 33-37 fps without Prefetch, GPU mostly idle). Done since
   (mcds-host, in slang-port 2451567; 1974ab7): degrain block table on the GPU, CudaConvolution on token frames,
