@@ -20,10 +20,6 @@ import mvc_pipe;
 typealias NnMA = linalg::CoopMat<int8_t, MemoryScope.Subgroup, 16, 32, linalg::CoopMatMatrixUse.MatrixA>;
 typealias NnMB = linalg::CoopMat<int8_t, MemoryScope.Subgroup, 32, 8, linalg::CoopMatMatrixUse.MatrixB>;
 typealias NnMC = linalg::CoopMat<int32_t, MemoryScope.Subgroup, 16, 8, linalg::CoopMatMatrixUse.MatrixAccumulator>;
-// per wave (at most 4 per group): the B bytes of a k step (high, then low; column-major, 64 words each) and one stored
-// accumulator (16 x 8)
-groupshared uint nn_cm_b[4 * 128];
-groupshared int nn_cm_c[4 * 128];
 #endif
 
 // ---- helpers -------------------------------------------------------------------------------------------------------
@@ -572,9 +568,17 @@ interface IShw
     static uint ld(int i);
     static void st(int i, uint v);
     static NnMA lda(int i, int stride); // 16 window rows of 32 bytes from word i, rows stride words apart
+    // the _cm products' scratch, 128 words per wave: the B bytes of a k step (high, then low; column-major, 64 words
+    // each), later one stored accumulator (16 x 8). Its own array (CM words, sized with the group's waves), so only the
+    // _cm entry points hold it
+    static void stb(int i, uint v);
+    static uint ldc(int i);
+    static NnMB ldb(int i);         // 8 columns of 32 bytes (column-major) from scratch word i
+    static void stc(int i, NnMC m); // an accumulator row-major from scratch word i (rows 8 words apart)
 }
-#define NN_SHW(NAME, WORDS) \
+#define NN_SHW(NAME, WORDS, CM) \
 groupshared uint NAME##_a[WORDS]; \
+groupshared uint NAME##_c[CM]; \
 struct NAME : IShw \
 { \
     static uint ld(int i) { return NAME##_a[i]; } \
@@ -583,6 +587,10 @@ struct NAME : IShw \
     { \
         return NnMA.Load<linalg::CoopMatMatrixLayout.RowMajor>(NAME##_a, i, stride); \
     } \
+    static void stb(int i, uint v) { NAME##_c[i] = v; } \
+    static uint ldc(int i) { return NAME##_c[i]; } \
+    static NnMB ldb(int i) { return NnMB.Load<linalg::CoopMatMatrixLayout.ColumnMajor>(NAME##_c, i, 8); } \
+    static void stc(int i, NnMC m) { m.Store<linalg::CoopMatMatrixLayout.RowMajor>(NAME##_c, i, 8); } \
 }
 #else
 interface IShw
@@ -590,7 +598,7 @@ interface IShw
     static uint ld(int i);
     static void st(int i, uint v);
 }
-#define NN_SHW(NAME, WORDS) \
+#define NN_SHW(NAME, WORDS, CM) \
 groupshared uint NAME##_a[WORDS]; \
 struct NAME : IShw \
 { \
@@ -599,18 +607,18 @@ struct NAME : IShw \
 }
 #endif
 // 16 rows of (KS * 32 + 16) / 4 words per sample part (16-bit: 4 waves)
-NN_SHW(Shw1_1, 16 * 12)
-NN_SHW(Shw1_2, 16 * 20)
-NN_SHW(Shw1_3, 16 * 28)
-NN_SHW(Shw1_4, 16 * 36)
-NN_SHW(Shw1_6, 16 * 52)
-NN_SHW(Shw1_9, 16 * 76)
-NN_SHW(Shw2_1, 4 * 32 * 12)
-NN_SHW(Shw2_2, 4 * 32 * 20)
-NN_SHW(Shw2_3, 4 * 32 * 28)
-NN_SHW(Shw2_4, 4 * 32 * 36)
-NN_SHW(Shw2_6, 4 * 32 * 52)
-NN_SHW(Shw2_9, 4 * 32 * 76)
+NN_SHW(Shw1_1, 16 * 12, 128)
+NN_SHW(Shw1_2, 16 * 20, 128)
+NN_SHW(Shw1_3, 16 * 28, 128)
+NN_SHW(Shw1_4, 16 * 36, 128)
+NN_SHW(Shw1_6, 16 * 52, 128)
+NN_SHW(Shw1_9, 16 * 76, 128)
+NN_SHW(Shw2_1, 4 * 32 * 12, 4 * 128)
+NN_SHW(Shw2_2, 4 * 32 * 20, 4 * 128)
+NN_SHW(Shw2_3, 4 * 32 * 28, 4 * 128)
+NN_SHW(Shw2_4, 4 * 32 * 36, 4 * 128)
+NN_SHW(Shw2_6, 4 * 32 * 52, 4 * 128)
+NN_SHW(Shw2_9, 4 * 32 * 76, 4 * 128)
 
 // the byte-part dot products of lane (g, t) for neuron group jt, in the tensor core accumulator layout: ds / de[part][x]
 // for the softmax / elliott neuron of column 2t + (x & 1) and pixel g + 8 (x >> 1); parts: sample low bytes x weight
@@ -739,13 +747,13 @@ void mma_sums_cm<let KS : int, let NP : int, S : IShw>(int lane, int wo, RoBuf<u
             // the lane's B fragment (column g: high bytes of taps 4t.. / 16 + 4t.., low bytes the same) column-major
             const uint4 b = wmma[((jt * 2 + e) * KS + ks) * 32 + lane];
             wave_sync();
-            nn_cm_b[bo + g * 8 + t] = b.x;
-            nn_cm_b[bo + g * 8 + 4 + t] = b.y;
-            nn_cm_b[bo + 64 + g * 8 + t] = b.z;
-            nn_cm_b[bo + 64 + g * 8 + 4 + t] = b.w;
+            S.stb(bo + g * 8 + t, b.x);
+            S.stb(bo + g * 8 + 4 + t, b.y);
+            S.stb(bo + 64 + g * 8 + t, b.z);
+            S.stb(bo + 64 + g * 8 + 4 + t, b.w);
             wave_sync();
-            const NnMB bh = NnMB.Load<linalg::CoopMatMatrixLayout.ColumnMajor>(nn_cm_b, bo, 8);
-            const NnMB bl = NnMB.Load<linalg::CoopMatMatrixLayout.ColumnMajor>(nn_cm_b, bo + 64, 8) + m128b;
+            const NnMB bh = S.ldb(bo);
+            const NnMB bl = S.ldb(bo + 64) + m128b;
             // + 128 x the column sums of B: - (-128 x them)
             acc[e][0] = linalg::coopMatMulAdd<int32_t, false>(alo, bh, acc[e][0])
                 - linalg::coopMatMulAdd<int32_t, false>(m128a, bh, zero);
@@ -765,12 +773,12 @@ void mma_sums_cm<let KS : int, let NP : int, S : IShw>(int lane, int wo, RoBuf<u
         for (int u = 0; u < 2 * NP; u++)
         {
             wave_sync();
-            acc[e][u].Store<linalg::CoopMatMatrixLayout.RowMajor>(nn_cm_c, co, 8);
+            S.stc(co, acc[e][u]);
             wave_sync();
             int4 v;
             [ForceUnroll]
             for (int x = 0; x < 4; x++)
-                v[x] = nn_cm_c[co + (g + 8 * (x >> 1)) * 8 + 2 * t + (x & 1)];
+                v[x] = int(S.ldc(co + (g + 8 * (x >> 1)) * 8 + 2 * t + (x & 1)));
             if (e == 0)
                 ds[u] = v;
             else
