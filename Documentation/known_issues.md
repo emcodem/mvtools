@@ -3,6 +3,20 @@
 Limitations of the GPU plugins that are known and will not be fixed, each with its workaround. Bugs that will be
 fixed are not listed here. More on the GPU functions: [gpu.md](gpu.md).
 
+## Both backends
+
+### CudaMAnalyse does not take super clips with `edgepad` (will not be fixed)
+
+A super clip made with `MSuper` / `CudaMSuper` `edgepad` or `edgepadV` > 0 stops `CudaMAnalyse` at creation with
+"super clips with edgepad are not supported". With `cuda_cpu_fallback = true` the search runs on the CPU instead: the
+same vectors, only slower.
+
+Reason: CudaMAnalyse is the older GPU search; its kernels assume the block grid of a super clip without the edge
+extension. New work on motion search goes into `CudaMAnalyseP`.
+
+Workaround: `CudaMAnalyseP` takes edgepad super clips (its block grid covers the whole frame, as `MAnalyse` with
+edgepad), or `cuda_cpu_fallback = true`.
+
 ## Vulkan backend
 
 ### CudaMAnalyse with `meander=false` runs some searches on the CPU (will not be fixed)

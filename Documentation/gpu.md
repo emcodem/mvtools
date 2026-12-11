@@ -263,7 +263,7 @@ The GPU path is used when all of these hold:
 
 | Setting | Supported on the GPU |
 |---|---|
-| super clip | from `CudaMSuper` or this build's `MSuper`, `sharp=2`, `rfilter` 2 or 4, no `pelclip`, `pel` 1, 2 or 4 |
+| super clip | from `CudaMSuper` or this build's `MSuper`, `sharp=2`, `rfilter` 2 or 4, no `pelclip`, `pel` 1, 2 or 4, no `edgepad` / `edgepadV` (use `CudaMAnalyseP`, see [known_issues.md](known_issues.md)) |
 | format | planar, 8 to 16 bit integer; with `chroma=true` chroma subsampling 1 or 2 |
 | `blksize` | up to 32 |
 | `levels` | up to 12 (counted levels) |
