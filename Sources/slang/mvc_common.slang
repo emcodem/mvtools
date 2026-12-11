@@ -457,3 +457,36 @@ public typealias ValBlock<T> = ConstantBuffer<T, ScalarDataLayout>;
 #else
 public typealias ValBlock<T> = T;
 #endif
+
+// ---- buffers by device address (appended) --------------------------------------------------------------------------
+// RoBuf<T> / RwBuf<T>: an entry-point buffer parameter (`uniform RoBuf<uint> up`, b[i], b[i] = v for RwBuf), passed by
+// the host like a StructuredBuffer / RWStructuredBuffer (a device pointer).
+//   CUDA (default): StructuredBuffer<T> / RWStructuredBuffer<T> themselves.
+//   MVG_BUF_ADDR (defined by the SPIR-V build): the buffer's device address in the push constants. A storage-buffer
+//     descriptor costs a range check (compare + predicate) at every load and store on some GPUs; an address does not.
+//     Use it for buffers read or written in hot loops; without the range check an index past the buffer is not
+//     caught, as on CUDA.
+// (the address is held as uint2: Intel's Vulkan driver strides arrays of pointers wrongly, see BufTab)
+// Loads and stores state the element's natural alignment (as a bound buffer's array stride does), so a uint4 stays one
+// 16-byte access.
+#if defined(MVG_BUF_ADDR)
+public struct RoBuf<T>
+{
+    public uint2 a;
+    static const int AL = (sizeof(T) & (sizeof(T) - 1)) == 0 && sizeof(T) <= 16 ? sizeof(T) : 4;
+    public __subscript(int i) -> T { get { T *q = bit_cast<T *>(a); return loadAligned<AL>(q + i); } }
+};
+public struct RwBuf<T>
+{
+    public uint2 a;
+    static const int AL = (sizeof(T) & (sizeof(T) - 1)) == 0 && sizeof(T) <= 16 ? sizeof(T) : 4;
+    public __subscript(int i) -> T
+    {
+        get { T *q = bit_cast<T *>(a); return loadAligned<AL>(q + i); }
+        set { T *q = bit_cast<T *>(a); storeAligned<AL>(q + i, newValue); }
+    }
+};
+#else
+public typealias RoBuf<T> = StructuredBuffer<T>;
+public typealias RwBuf<T> = RWStructuredBuffer<T>;
+#endif

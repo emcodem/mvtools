@@ -223,7 +223,7 @@ int ts_add(int sum, int cur, int v, bool max_thr, int thr)
 
 // accumulate_line for one plane (group z; luma and chroma have their own threshold), or a copy of the centre when the
 // plane is not processed / the filter stopped; block 128
-void ts_accumulate<T : IPix, let NN : int>(int x, int y, int p, BufTab<T, TS_NF> f, RWStructuredBuffer<T> dst,
+void ts_accumulate<T : IPix, let NN : int>(int x, int y, int p, BufTab<T, TS_NF> f, RwBuf<T> dst,
     RWStructuredBuffer<uint> scr, TsArgs a, int thr_y, int thr_c, int bits)
 {
     const int threshold = p == 0 ? thr_y : thr_c;
@@ -264,7 +264,7 @@ void k_ts_sad_##SUF##_n##NN(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID
 } \
 [shader("compute")] [numthreads(128, 1, 1)] \
 void k_ts_acc_##SUF##_n##NN(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform BufTab<T, TS_NF> f, \
-    uniform RWStructuredBuffer<T> dst, uniform RWStructuredBuffer<uint> scr, uniform TsArgs a, uniform int thr_y, \
+    uniform RwBuf<T> dst, uniform RWStructuredBuffer<uint> scr, uniform TsArgs a, uniform int thr_y, \
     uniform int thr_c, uniform int bits) \
 { \
     ts_accumulate<T, NN>(int(gid.x) * 128 + int(tid.x), int(gid.y), int(gid.z), f, dst, scr, a, thr_y, thr_c, bits); \
@@ -293,10 +293,10 @@ struct TbArgs
     int thr_y, thr_c, bits, w1, inv1, w2, inv2, tail_y, merge_chroma, tail_c;
 };
 
-void tb_binomial<T : IPix>(int x0, int y, int p, StructuredBuffer<T> f0, StructuredBuffer<uint> w0,
-    StructuredBuffer<T> f1, StructuredBuffer<uint> w1, StructuredBuffer<T> f2, StructuredBuffer<uint> w2,
-    StructuredBuffer<T> f3, StructuredBuffer<uint> w3, StructuredBuffer<T> f4, StructuredBuffer<uint> w4,
-    RWStructuredBuffer<T> dst, RWStructuredBuffer<T.Word4> dstw, RWStructuredBuffer<uint> scr, TsArgs a, TbArgs b)
+void tb_binomial<T : IPix>(int x0, int y, int p, RoBuf<T> f0, RoBuf<uint> w0,
+    RoBuf<T> f1, RoBuf<uint> w1, RoBuf<T> f2, RoBuf<uint> w2,
+    RoBuf<T> f3, RoBuf<uint> w3, RoBuf<T> f4, RoBuf<uint> w4,
+    RwBuf<T> dst, RwBuf<T.Word4> dstw, RWStructuredBuffer<uint> scr, TsArgs a, TbArgs b)
 {
     const int threshold = p == 0 ? b.thr_y : b.thr_c;
     if (x0 >= a.width[p] || y >= a.height[p])
@@ -365,10 +365,10 @@ void tb_binomial<T : IPix>(int x0, int y, int p, StructuredBuffer<T> f0, Structu
 #define TB_ENTRY(SUF, T) \
 [shader("compute")] [numthreads(128, 1, 1)] \
 void k_tb_binomial_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, \
-    uniform StructuredBuffer<T> f0, uniform StructuredBuffer<uint> w0, uniform StructuredBuffer<T> f1, \
-    uniform StructuredBuffer<uint> w1, uniform StructuredBuffer<T> f2, uniform StructuredBuffer<uint> w2, \
-    uniform StructuredBuffer<T> f3, uniform StructuredBuffer<uint> w3, uniform StructuredBuffer<T> f4, \
-    uniform StructuredBuffer<uint> w4, uniform RWStructuredBuffer<T> dst, uniform RWStructuredBuffer<T.Word4> dstw, \
+    uniform RoBuf<T> f0, uniform RoBuf<uint> w0, uniform RoBuf<T> f1, \
+    uniform RoBuf<uint> w1, uniform RoBuf<T> f2, uniform RoBuf<uint> w2, \
+    uniform RoBuf<T> f3, uniform RoBuf<uint> w3, uniform RoBuf<T> f4, \
+    uniform RoBuf<uint> w4, uniform RwBuf<T> dst, uniform RwBuf<T.Word4> dstw, \
     uniform RWStructuredBuffer<uint> scr, uniform TsArgs a, uniform TbArgs b) \
 { \
     tb_binomial<T>((int(gid.x) * 128 + int(tid.x)) * 4, int(gid.y), int(gid.z), f0, w0, f1, w1, f2, w2, f3, w3, f4, w4, \

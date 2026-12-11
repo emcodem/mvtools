@@ -2593,6 +2593,45 @@ namespace mvg
         w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         w.pBufferInfo = &bi[kp.a];
       }
+      else if (kp.kind == vk::KParam::ADDR || kp.kind == vk::KParam::ADDRW)
+      {
+        // a buffer by device address (RoBuf / RwBuf): the address in the push constants, no descriptor; the buffer
+        // joins the read / written sets like a bound one
+        if (ak != Args::RO && ak != Args::RW)
+          return fail(cudaErrorInvalidValue);
+        const void *p;
+        std::memcpy(&p, a.data(i), sizeof p);
+        uint64_t v = 0;
+        if (p)
+        {
+          VkDeviceSize off = 0;
+          bool hb = false;
+          Alloc *al = find_any(p, off, hb);
+          if (!al)
+          {
+            warn_once(std::string("p:") + k.name + a.name(i), std::string("kernel ") + k.name + ", argument " +
+              a.name(i) + ": not a device address of this library");
+            return fail(cudaErrorInvalidDevicePointer);
+          }
+          if (off % align)
+          {
+            // (as for a bound buffer: elements up to 16 bytes are accessed with their natural alignment)
+            warn_once(std::string("a:") + k.name + a.name(i), std::string("kernel ") + k.name + ", argument " +
+              a.name(i) + ": buffer offset " + std::to_string((unsigned long long)off) + " is not a multiple of " +
+              std::to_string((unsigned long long)align));
+            return fail(cudaErrorInvalidValue);
+          }
+          v = al->addr + off;
+          const bool w = kp.kind == vk::KParam::ADDRW;
+          if (hb && w)
+            host_wr = true;
+          VkBuffer *set = w ? wrb : rdb;
+          int &cnt = w ? nwr : nrd;
+          if (cnt < 160 && std::find(set, set + cnt, al->buf) == set + cnt)
+            set[cnt++] = al->buf;
+        }
+        std::memcpy(push + kp.a, &v, sizeof v);
+      }
       else if (kp.kind == vk::KParam::VAL)
       {
         if (ak != Args::VAL || a.size(i) != kp.b)
