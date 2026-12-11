@@ -69,10 +69,10 @@ DTL_COMMENTS_TODO.md.
     kernel's SPIR-V, k_g1_plain 692 -> 1338 KB, rejected).
   Gate of every change: md5 of the Slang kernels on CUDA == on Vulkan (same source), deterministic run to run,
   quality against MAnalyse at the same settings, speed against CudaMAnalyse (Vulkan first).
-- **Odd plane sizes** (gispos doom9 #57; GPU super takes them since 93ce504, 2026-12-11). Left: CudaMAnalyse refuses
-  edgepad supers (CudaMAnalyseP takes them). Not ours: a frame-0 GetFrame error crashes FFAStrans' ffmpeg (its
-  AviSynth demuxer passes a NULL frame to avs_get_frame_props_ro). Vulkan `meander=false` CPU fallback: won't fix,
-  Documentation/known_issues.md (user 2026-12-11).
+- **Odd plane sizes** (gispos doom9 #57; GPU super takes them since 93ce504, 2026-12-11). Not ours: a frame-0
+  GetFrame error crashes FFAStrans' ffmpeg (its AviSynth demuxer passes a NULL frame to avs_get_frame_props_ro).
+  Won't fix (user 2026-12-11, Documentation/known_issues.md): Vulkan `meander=false` CPU fallback, CudaMAnalyse
+  refusing edgepad supers.
 - **Vulkan CudaMAnalyse `meander=true` differs from the CPU** at YV12 528x576 8 bit pel 4, blksize 8 overlap 4
   chroma=true, isb=false (md5 8A439ECD6F7C vs CPU 5A16D718222B; CUDA = CPU; same before and after 93ce504). The odd
   sizes (526x574 etc.) and pel 1 / 2 match. Case `D_YV12_b8_528x576_p4_vecm_gpu` in profile\oddsize\run_matrix.ps1
