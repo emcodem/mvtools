@@ -58,6 +58,16 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
     (block select = 64-bit cost math, ~50 us of 154), ko_sharp +40, cb_d1 / cb_c +31 / +26, NNEDI3 mma / pre ~+19 each.
     MVG_VK_PIPESTATS=k_ prints the driver's register counts. Measured and dropped: packed-vector byte min / max, per-wave
     queue atomics, hoisting the block context (the driver does these already).
+    Later on 2026-12-11 (same branch, local; CUDA same session 599-600 fps): f654a2b hot kernels read / write their
+    buffers by device address (RoBuf / RwBuf in mvc_common; a storage-buffer descriptor costs a range check at every
+    load and store in the driver's code, an address none; also cut registers: kobs 59 -> 30, cb_c 40 -> 30): 494 -> 507;
+    2ebe56b + 8620b39 unsigned division for non-negative indices (udiv / umod; a signed division compiles to a long
+    float sequence) and the TemporalSoften divisor once per thread: 507 -> 511 fps (85 % of CUDA). All exact.
+    The driver's machine code: profile\vk4060\nsg\pcsass.py disassembles the pipeline cache file (nvdisasm);
+    the CUDA side with cuobjdump -sass. Per-kernel gap now (us per frame, trace t_b1 vs CUDA nsys): search cells
+    +44 (79 registers vs 56: 3 blocks per SM vs 4) and cells_b2 +25 (96 bytes of spills), cb_c +27..52, cb_d1 +38
+    (the block loops recompute their bounds each row), kobs +39 (now 30 registers), ko_sharp +16, nn_mma +15
+    (87 registers vs 72). Tried and not usable: SPIR-V through Slang's GLSL route (no device pointers).
   - Not measured on this build: Pascal / Turing.
   Next: (1) re-run the vkcu1209 set on today's slang-port on the 5090 and a mid-range card (5060 Ti tester, A4000,
   RTX 5050, 4060 Ti); (2) find the deinterlace / search kernels behind gap 2 (per-kernel time, `MVG_VK_PROFILE=1`
