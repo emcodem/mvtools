@@ -2931,8 +2931,11 @@ void refine25b(RoBuf<uint> r1, int rb, int pitch, int ns, int sw, inout uint acc
     }
 }
 
-// two bytes of v (bits 0-15) as the halves 1024 + b (exact), lanes x / y
-uint hw2(uint v) { return ((v & 0xFFu) | ((v & 0xFF00u) << 8)) | 0x64006400u; }
+// bytes of a packed word as the halves 1024 + b (exact): hwl = bytes 0 / 2, hwh = bytes 1 / 3 (lanes x / y). The SADs
+// below are sums, so pairing even / odd bytes (1-2 instructions per word, against 4-5 for bytes 0 / 1 and 2 / 3) gives
+// the same totals as long as source and reference use the same pairing.
+uint hwl(uint v) { return (v & 0x00FF00FFu) | 0x64006400u; }
+uint hwh(uint v) { return ((v >> 8) & 0x00FF00FFu) | 0x64006400u; }
 
 // refine_s for 8-bit samples on packed half-precision lanes (one instruction subtracts / adds two lanes where the GPU
 // has packed half arithmetic): (1024 + s) - (1024 + r) = s - r exactly, |s - r| from the abs of the difference, and a
@@ -2951,15 +2954,20 @@ void refine_h<let R : int, let NP : int>(RoBuf<uint> r1, int rb, int pitch, int 
         uint x[6];
         [ForceUnroll] for (int i = 0; i < 6; i++)
             x[i] = r1[clampi(w0 + i, 0, wl)];
-        uint e[10], o[9]; // e[i]: samples 2i, 2i + 1; o[i]: samples 2i + 1, 2i + 2
+        // L[k]: samples k, k + 2 (k < 18 covers d + 15 for D <= 5). Word t holds samples 4t..4t + 3: L[4t] / L[4t + 1]
+        // are its even / odd bytes, L[4t + 2] / L[4t + 3] the high half of those joined with the low half of word t + 1.
+        uint L[18];
         [ForceUnroll] for (int k = 0; k < 5; k++)
         {
             const uint v = funnel_r(x[k], x[k + 1], sh);
-            e[2 * k] = hw2(v);
-            e[2 * k + 1] = hw2(v >> 16);
+            L[4 * k] = hwl(v);
+            L[4 * k + 1] = hwh(v);
         }
-        [ForceUnroll] for (int i = 0; i < 9; i++)
-            o[i] = funnel_r(e[i], e[i + 1], 16u);
+        [ForceUnroll] for (int k = 0; k < 4; k++)
+        {
+            L[4 * k + 2] = funnel_r(L[4 * k], L[4 * k + 4], 16u);
+            L[4 * k + 3] = funnel_r(L[4 * k + 1], L[4 * k + 5], 16u);
+        }
         [ForceUnroll] for (int r = 0; r < 4; r++)
         {
             const int dy = j - R - r;
@@ -2969,14 +2977,17 @@ void refine_h<let R : int, let NP : int>(RoBuf<uint> r1, int rb, int pitch, int 
                 [ForceUnroll] for (int i = 0; i < 4; i++)
                 {
                     const uint w = c_src8[sw + r * 18 + i];
-                    s[2 * i] = bit_cast<half2>(hw2(w));
-                    s[2 * i + 1] = bit_cast<half2>(hw2(w >> 16));
+                    s[2 * i] = bit_cast<half2>(hwl(w)); // samples 4i, 4i + 2
+                    s[2 * i + 1] = bit_cast<half2>(hwh(w)); // samples 4i + 1, 4i + 3
                 }
                 [ForceUnroll] for (int d = 0; d < D; d++)
                 {
                     half2 h = half2(half(0.0), half(0.0));
-                    [ForceUnroll] for (int i = 0; i < 8; i++)
-                        h += abs(s[i] - bit_cast<half2>((d & 1) != 0 ? o[i + (d >> 1)] : e[i + (d >> 1)]));
+                    [ForceUnroll] for (int i = 0; i < 4; i++)
+                    {
+                        h += abs(s[2 * i] - bit_cast<half2>(L[4 * i + d]));
+                        h += abs(s[2 * i + 1] - bit_cast<half2>(L[4 * i + d + 1]));
+                    }
                     acc[(dy + R) * D + d] += uint(float(h.x)) + uint(float(h.y));
                 }
             }
@@ -3548,10 +3559,10 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
                         const uint2 r = load8b(r1, (ya + k) * a.pitch + xa, a.ns);
                         const int sb = (cy * 8 + k) * 18 + cx * 2;
                         const uint s0 = c_src8[sb], s1 = c_src8[sb + 1];
-                        ha += abs(bit_cast<half2>(hw2(s0)) - bit_cast<half2>(hw2(r.x)));
-                        hb += abs(bit_cast<half2>(hw2(s0 >> 16)) - bit_cast<half2>(hw2(r.x >> 16)));
-                        ha += abs(bit_cast<half2>(hw2(s1)) - bit_cast<half2>(hw2(r.y)));
-                        hb += abs(bit_cast<half2>(hw2(s1 >> 16)) - bit_cast<half2>(hw2(r.y >> 16)));
+                        ha += abs(bit_cast<half2>(hwl(s0)) - bit_cast<half2>(hwl(r.x)));
+                        hb += abs(bit_cast<half2>(hwh(s0)) - bit_cast<half2>(hwh(r.x)));
+                        ha += abs(bit_cast<half2>(hwl(s1)) - bit_cast<half2>(hwl(r.y)));
+                        hb += abs(bit_cast<half2>(hwh(s1)) - bit_cast<half2>(hwh(r.y)));
                     }
                     acc += uint(float(ha.x)) + uint(float(ha.y)) + uint(float(hb.x)) + uint(float(hb.y));
                 }
