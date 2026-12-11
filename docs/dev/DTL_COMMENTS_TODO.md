@@ -59,6 +59,22 @@ Posts read up to #59 (2026-12-10). Single posts: `https://forum.doom9.org/showpo
    the docs meanwhile.
 29. Shorter scripts for MDegrainN `SkipFrame` and the per-delta predictor clips (#56 item 1). The built-in zero
    clip (`przero_radius`) already replaces one script chain; check what is left for the global clip.
+   The built-in zero clip cannot fully replace the external MDegrainN-based chain yet (DTL's comment of 2026-12-12):
+   MDegrainN's thSAD weighting skips blocks with too high SAD in moving areas (otherwise the predictor clip passes
+   the reference object view and causes false low SAD / search errors). So `przero_radius` needs a thSAD-like
+   threshold (or the auto threshold of item 30) before the script chain can go.
+30. Auto noise-level estimation and automatic thSAD: estimate the noise variance of the input clip and set the
+   threshold just above the noise level. Users of it: MAnalyse (internal predictor generation), MDegrainN (skip and
+   smooth weighting of blocks above the noise variance), CudaBM3D (non-local spatial and temporal group members),
+   MCompensate, MDegrain3D / MDegrain4D (link to the existing auto thSCD1 derived from thSAD). DTL points to noise
+   estimation ideas in his doom9 post 2053073.
+31. Token frames cost host memory traffic. Each token frame is a full-size AviSynth frame of the declared format;
+   `write_token` (`Sources/GpuBackend.cpp`) writes the header and zeroes every 8th luma row (1/8 of luma, about
+   0.5 MB per HD 10-bit token frame) that is never read; new buffers also fault in their pages. DTL's proposals:
+   smallest possible token buffers (not possible: AviSynth requires the declared size) and no access to the unused
+   part (write only the header; the stripes only in a debug mode - trade-off: a missing CudaDownload then shows
+   garbage instead of stripes). Share of the host bandwidth cap measured on the 5090: to be filled in (measurement
+   running 2026-12-12).
 
 ## C. Sub-pel, chroma, area mode (#2, #3)
 
