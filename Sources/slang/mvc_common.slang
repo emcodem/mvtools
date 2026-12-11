@@ -34,6 +34,10 @@ public float fast_div(float a, float b)
 public static const float INF = asfloat(0x7f800000u);
 
 public int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+// a / b and a % b for a >= 0, b > 0, divided as unsigned: a signed division (also by a constant) can compile to a
+// much longer sequence on some GPUs
+public int udiv(int a, int b) { return int(uint(a) / uint(b)); }
+public int umod(int a, int b) { return int(uint(a) % uint(b)); }
 
 // 2^-k for 0 <= k < 127
 public float pow2_recip(int k) { return asfloat(uint((127 - k) << 23)); }

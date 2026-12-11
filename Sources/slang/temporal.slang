@@ -198,18 +198,30 @@ void k_tb_decide(uniform RWStructuredBuffer<uint> scr, uniform int n_slots, unif
     clear_sads(scr);
 }
 
-// ---- one sample of accumulate_line: the averaged neighbours' sum (sum includes cur), d of them
-int ts_div<T : IPix>(int sum, int d, int bits)
+// ---- one sample of accumulate_line: the averaged neighbours' sum (sum includes cur), d of them; the divisor of d once
+// per thread (ts_divisor), not per sample (a run-time division is a long sequence)
+struct TsDivisor
+{
+    int q;   // 8 bit: 32768 / (d + 1)
+    float r; // 10..16 bit: 1 / (d + 1)
+};
+TsDivisor ts_divisor<T : IPix>(int d)
+{
+    TsDivisor v;
+    v.q = sizeof(T) == 1 ? 32768 / (d + 1) : 0;
+    v.r = sizeof(T) == 1 ? 0.0f : 1.0f / float(d + 1);
+    return v;
+}
+int ts_div<T : IPix>(int sum, TsDivisor dv, int bits)
 {
     if (sizeof(T) == 1)
     {
         // fixed point divide (accumulate_line_c and the SSE2 / SSSE3 paths agree)
-        const int div = 32768 / (d + 1);
-        return (sum * div + 16384) >> 15;
+        return (sum * dv.q + 16384) >> 15;
     }
     // 10..16 bit (accumulate_line_16_sse41): float multiply by 1 / (d + 1), round to nearest even, unsigned 16-bit
     // saturation, then the bit-depth limit
-    const float r = float(sum) * (1.0f / float(d + 1));
+    const float r = float(sum) * dv.r;
     int v = clampi(f2i_rn(r), 0, 65535);
     if (bits < 16)
         v = min(v, (1 << bits) - 1);
@@ -250,7 +262,7 @@ void ts_accumulate<T : IPix, let NN : int>(int x, int y, int p, BufTab<T, TS_NF>
                 sum = ts_add(sum, cur, T.get(f.ld(k, at)), max_thr, thr);
             }
         }
-        out = ts_div<T>(sum, d, bits);
+        out = ts_div<T>(sum, ts_divisor<T>(d), bits);
     }
     dst[at] = T.make(out);
 }
@@ -322,6 +334,7 @@ void tb_binomial<T : IPix>(int x0, int y, int p, RoBuf<T> f0, RoBuf<uint> w0,
     const int thr = sizeof(T) == 2 ? threshold * (1 << (b.bits - 8)) : threshold;
     const int m1 = do1 ? int(scr[TB_MASK1 + slot]) : 0, d1 = do1 ? int(scr[TB_COUNT1 + slot]) : 0;
     const int m2 = do2 ? int(scr[TS_MASK + slot]) : 0, d2 = do2 ? int(scr[TS_COUNT + slot]) : 0;
+    const TsDivisor dv1 = ts_divisor<T>(d1), dv2 = ts_divisor<T>(d2);
     int out[4];
     [ForceUnroll]
     for (int e = 0; e < 4; e++)
@@ -335,7 +348,7 @@ void tb_binomial<T : IPix>(int x0, int y, int p, RoBuf<T> f0, RoBuf<uint> w0,
                 sum = ts_add(sum, cur, v1[e], max_thr, thr);
             if ((m1 & 2) != 0)
                 sum = ts_add(sum, cur, v3[e], max_thr, thr);
-            ts1 = ts_div<T>(sum, d1, b.bits);
+            ts1 = ts_div<T>(sum, dv1, b.bits);
         }
         out[e] = ts1;
         if (merge)
@@ -351,7 +364,7 @@ void tb_binomial<T : IPix>(int x0, int y, int p, RoBuf<T> f0, RoBuf<uint> w0,
                     sum = ts_add(sum, cur, v3[e], max_thr, thr);
                 if ((m2 & 8) != 0)
                     sum = ts_add(sum, cur, v4[e], max_thr, thr);
-                ts2 = ts_div<T>(sum, d2, b.bits);
+                ts2 = ts_div<T>(sum, dv2, b.bits);
             }
             const bool simd = x0 + e < (p == 0 ? b.tail_y : b.tail_c);
             const bool is16 = sizeof(T) == 2;

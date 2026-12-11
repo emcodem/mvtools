@@ -537,7 +537,7 @@ void sharp_body<T : IPix>(int tid, int bx, int by, int p, RoBuf<T> edi, RoBuf<T>
     // binomial on rows y0 - 2 .. y0 + SL_Y + 1, columns x0 - 1 .. x0 + SL_X, from the clamped coordinates
     for (int i = tid; i < (SL_Y + 4) * (SL_X + 2); i += SL_NT)
     {
-        const int r = i / (SL_X + 2), c = i % (SL_X + 2);
+        const int r = udiv(i, SL_X + 2), c = umod(i, SL_X + 2);
         const int gy = min(max(y0 - 2 + r, 0), h - 1), gx = min(max(x0 - 1 + c, 0), w - 1);
         const int o = base + gy * pitch + gx;
         int b = T.get(edi[o]);
@@ -556,7 +556,7 @@ void sharp_body<T : IPix>(int tid, int bx, int by, int p, RoBuf<T> edi, RoBuf<T>
     {
         for (int i = tid; i < (SL_Y + 2) * (SL_X + 2); i += SL_NT)
         {
-            const int r = i / (SL_X + 2), c = i % (SL_X + 2);
+            const int r = udiv(i, SL_X + 2), c = umod(i, SL_X + 2);
             const int u = sl_bin[r][c], m = sl_bin[r + 1][c], dn = sl_bin[r + 2][c];
             int v = avgr(max(m, max(u, dn)), min(m, min(u, dn)));
             if (k.has_lutp != 0)
@@ -567,10 +567,10 @@ void sharp_body<T : IPix>(int tid, int bx, int by, int p, RoBuf<T> edi, RoBuf<T>
     }
     for (int i = tid; i < SL_X * SL_Y; i += SL_NT)
     {
-        const int x = x0 + i % SL_X, y = y0 + i / SL_X;
+        const int x = x0 + umod(i, SL_X), y = y0 + udiv(i, SL_X);
         if (x >= w || y >= h)
             continue;
-        const int r = 1 + i / SL_X, c = 1 + i % SL_X; // (x, y) in sl_vr; sl_bin row r + 1
+        const int r = 1 + udiv(i, SL_X), c = 1 + umod(i, SL_X); // (x, y) in sl_vr; sl_bin row r + 1
         int res = sl_bin[r + 1][c];
         if (k.smode != 0)
         {

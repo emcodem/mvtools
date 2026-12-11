@@ -282,7 +282,7 @@ void nn_pre<T : IPix>(int tid, int bx, int r, int p, RoBuf<T> src, RwBuf<T> dst,
     const int spw = 4 / int(sizeof(T)), wr = PRE_TW / spw;
     for (int i = tid; i < 4 * wr; i += PRE_NT)
     {
-        const int y = i / wr, xw = i - y * wr;
+        const int y = udiv(i, wr), xw = i - y * wr;
         uint word = 0;
         [ForceUnroll]
         for (int e = 0; e < 4; e++)
@@ -713,7 +713,7 @@ void mma_rows_cm<let KS : int, let NP : int, S : IShw>(int wo, out NnMC rl, out 
 void mma_sums_cm<let KS : int, let NP : int, S : IShw>(int lane, int wo, RoBuf<uint4> wmma, int jt,
     NnMC rl, NnMC rh, out int4 ds[2 * NP], out int4 de[2 * NP])
 {
-    const int SW = (KS * 32 + 16) / 4, wv = wo / (NP * 16 * SW), g = lane >> 2, t = lane & 3;
+    const int SW = (KS * 32 + 16) / 4, wv = udiv(wo, NP * 16 * SW), g = lane >> 2, t = lane & 3;
     const int bo = wv * 128, co = wv * 128;
     const NnMA m128a = NnMA(int8_t(-128));
     const NnMB m128b = NnMB(int8_t(-128));
@@ -873,7 +873,7 @@ void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int, let COOP : bool>
             const int x0 = c - ((xdia >> 1) - 1);
             for (int m = h; m < asize / 4; m += 2)
             {
-                const int k0 = 4 * m, y = k0 / xdia, x = k0 - y * xdia;
+                const int k0 = 4 * m, y = udiv(k0, xdia), x = k0 - y * xdia;
                 uint lo = 0, hi = 0;
                 [ForceUnroll]
                 for (int b = 0; b < 4; b++)

@@ -174,10 +174,10 @@ void ref4<let W16 : bool, let PEL : int>(CompArgs a, Refs R, int r, int p, Plane
         v[k] = ref_at<W16, PEL>(a, R, r, p, pl, X, Y, i0 + k, j);
 }
 
-// the blocks along one axis covering coordinate v: [b0, b1]
+// the blocks along one axis covering coordinate v (>= 0): [b0, b1]
 void cover(int v, int step, int bsize, int nb, out int b0, out int b1)
 {
-    int hi = v / step;
+    int hi = udiv(v, step);
     if (hi > nb - 1)
         hi = nb - 1;
     int lo = hi - 1;
