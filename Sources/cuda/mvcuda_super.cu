@@ -70,8 +70,10 @@ namespace MVC_NS
         MvCudaPlaneDims d, s;
         plane_dims(pr, l, plane, d);
         plane_dims(pr, l - 1, plane, s);
-        // the CPU reads one row/column beyond an unpadded level-0 plane for odd sizes: not reproducible, refuse
-        if (d.w < 1 || d.h < 1 || (l == 1 && (2 * d.w > s.w || 2 * d.h > s.h)))
+        // an odd plane size rounds the coarser level up (only with hpad / vpad >= the subsampling ratio, so the padding
+        // is wide enough): its last column / row then reads the edge-replicated padding just beyond the level above, as
+        // the CPU MSuper (which pads every level before reducing it)
+        if (d.w < 1 || d.h < 1)
           return -4;
       }
       for (int l = 0; l < p.levels; l++)
@@ -124,8 +126,8 @@ namespace MVC_NS
         MvCudaPlaneDims d0;
         plane_dims(pr, 0, plane, d0);
         // level 0 with its padding straight from the device frame, then each pyramid level with its padding (one
-        // kernel per level, Sources/slang/super.slang: the reduction reads only the inner area of the level above, so
-        // padding it first changes nothing)
+        // kernel per level, Sources/slang/super.slang: the reduction reads the inner area of the level above and, for
+        // an odd size, the padding just beyond it, which the kernel of that level has written already)
         const int bps = (int)sizeof(pix);
         mvc_slang_su::level0(bps, st, bp[plane].sub[0], d0, src[plane], src_pitch_bytes[plane] / bps);
         for (int l = 0; l + 1 < p.levels; l++)

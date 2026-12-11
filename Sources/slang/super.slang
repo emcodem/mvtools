@@ -51,7 +51,8 @@ int reduce_v_at<T : IPix>(StructuredBuffer<T> src, Dims sd, int x, int y, int nh
 }
 
 // one reduction level with its padding: each sample of the extended plane of level l + 1 computes the reduced sample at
-// its clamped inner position from level l's inner area (cubic: 6 taps 1 5 10 10 5 1 / 32, else 4 taps 1 3 3 1 / 8; the
+// its clamped inner position from level l's inner area, plus the padding just beyond it when level l + 1 was rounded
+// up from an odd size (cubic: 6 taps 1 5 10 10 5 1 / 32, else 4 taps 1 3 3 1 / 8; the
 // first and last row / column are a plain average of two)
 void su_level<T : IPix>(int x, int y, RWStructuredBuffer<T> dst, Dims dd, StructuredBuffer<T> src, Dims sd, int cubic)
 {
