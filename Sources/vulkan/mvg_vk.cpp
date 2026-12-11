@@ -55,6 +55,7 @@ namespace
 {
   constexpr int FLUSH_CMDS = 256;           // commands per submission at most
   constexpr size_t STAGE_CHUNK = 4u << 20;  // staging chunk size
+  constexpr size_t XFER_MIN = 1u << 20;     // bytes from which a copy over the bus runs on a copy engine (see copy2d)
   constexpr uint32_t QUERY_SLOTS = 1024;    // timestamp slots of timing events
 
   bool env_on(const char *n)
@@ -70,6 +71,7 @@ namespace
     uint64_t addr = 0;
     size_t size = 0;
     char *host = nullptr; // mapped (host-visible memory)
+    bool sys = false;     // in system memory (not device-local): the device reaches it over the bus
   };
 
   struct Staging : Alloc
@@ -103,6 +105,13 @@ namespace
     int nq = 1;
     std::atomic<int> next_q{ 0 };
     uint32_t qf = 0;
+    // a transfer-only queue family (the copy engines): copies over the bus run there, next to the kernels, as CUDA's
+    // memory copies do (MVG_VK_XFER=0: none, the copies stay on the compute queues)
+    VkQueue xq[2] = {};
+    int nxq = 0;
+    uint32_t xf = 0;
+    std::atomic<int> next_xq{ 0 };
+    std::mutex xmu[2];
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties mp{};
     bool sub_ctl = false;  // required subgroup size 32 can be set per pipeline
@@ -256,6 +265,14 @@ namespace
     bi.size = a.size;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    // used by the compute queues and the copy engines (no ownership transfers)
+    const uint32_t fams[2] = { d.qf, d.xf };
+    if (d.nxq)
+    {
+      bi.sharingMode = VK_SHARING_MODE_CONCURRENT;
+      bi.queueFamilyIndexCount = 2;
+      bi.pQueueFamilyIndices = fams;
+    }
     if (vkCreateBuffer(d.dev, &bi, nullptr, &a.buf) != VK_SUCCESS)
       return false;
     VkMemoryRequirements req;
@@ -292,6 +309,7 @@ namespace
     VkBufferDeviceAddressInfo dai{ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
     dai.buffer = a.buf;
     a.addr = vkGetBufferDeviceAddress(d.dev, &dai);
+    a.sys = !(d.mp.memoryTypes[ai.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     return true;
   }
 
@@ -538,10 +556,13 @@ struct MvgVkStream
     uint64_t value;
     std::vector<Staging *> stage;
     std::vector<std::pair<const char *, uint32_t>> prof; // MVG_VK_PROFILE: kernel, first of its two timestamp slots
+    bool xfer = false; // from xpool (a copy-engine submission)
   };
   std::vector<std::pair<const char *, uint32_t>> rec_prof;
   std::deque<Pending> inflight;
   std::vector<VkCommandBuffer> spare;
+  VkCommandPool xpool = VK_NULL_HANDLE; // copy-engine command buffers (made on first use)
+  std::vector<VkCommandBuffer> xspare;
   Staging *cur = nullptr;
   std::vector<Staging *> rec_stage;
 
@@ -570,6 +591,8 @@ struct MvgVkStream
       stage_put(s);
     if (pool)
       vkDestroyCommandPool(d.dev, pool, nullptr);
+    if (xpool)
+      vkDestroyCommandPool(d.dev, xpool, nullptr);
     if (tl)
       vkDestroySemaphore(d.dev, tl, nullptr);
   }
@@ -584,7 +607,7 @@ struct MvgVkStream
     {
       prof_collect(inflight.front().prof);
       vkResetCommandBuffer(inflight.front().cb, 0);
-      spare.push_back(inflight.front().cb);
+      (inflight.front().xfer ? xspare : spare).push_back(inflight.front().cb);
       for (Staging *s : inflight.front().stage)
         stage_put(s);
       inflight.pop_front();
@@ -826,6 +849,84 @@ struct MvgVkStream
   {
     if (++ncmd >= FLUSH_CMDS || env_on("MVG_VK_SYNC"))
       submit();
+  }
+  // (lock held) a copy over the bus on a copy engine (Dev::xq, Dev::nxq > 0), as a submission of its own: after what
+  // this stream submitted and waits for, before what follows (the next value of the stream's timeline, whichever queue
+  // runs it). host_read: the host reads dst once the value is reached. false on failure
+  bool xfer_copy(VkBuffer src, VkBuffer dst, const VkBufferCopy *rg, uint32_t n, bool host_read)
+  {
+    Dev &d = D();
+    if (!submit()) // what is recorded (and the pending waits) goes first
+      return false;
+    recycle();
+    if (!xpool)
+    {
+      VkCommandPoolCreateInfo pci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+      pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+      pci.queueFamilyIndex = d.xf;
+      if (vkCreateCommandPool(d.dev, &pci, nullptr, &xpool) != VK_SUCCESS)
+      {
+        xpool = VK_NULL_HANDLE;
+        return false;
+      }
+    }
+    VkCommandBuffer x = VK_NULL_HANDLE;
+    if (!xspare.empty())
+    {
+      x = xspare.back();
+      xspare.pop_back();
+    }
+    else
+    {
+      VkCommandBufferAllocateInfo ai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+      ai.commandPool = xpool;
+      ai.commandBufferCount = 1;
+      if (vkAllocateCommandBuffers(d.dev, &ai, &x) != VK_SUCCESS)
+        return false;
+    }
+    VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(x, &bi);
+    vkCmdCopyBuffer(x, src, dst, n, rg);
+    if (host_read)
+      barrier(x, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        VK_ACCESS_HOST_READ_BIT);
+    vkEndCommandBuffer(x);
+    const uint64_t value = submitted + 1;
+    uint64_t done = 0;
+    vkGetSemaphoreCounterValue(d.dev, tl, &done);
+    const bool wait = submitted && done < submitted;
+    const VkPipelineStageFlags wst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkTimelineSemaphoreSubmitInfo ti{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+    ti.waitSemaphoreValueCount = wait ? 1 : 0;
+    ti.pWaitSemaphoreValues = &submitted;
+    ti.signalSemaphoreValueCount = 1;
+    ti.pSignalSemaphoreValues = &value;
+    VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.pNext = &ti;
+    si.waitSemaphoreCount = wait ? 1 : 0;
+    si.pWaitSemaphores = &tl;
+    si.pWaitDstStageMask = &wst;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &x;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &tl;
+    const int i = d.next_xq++ % d.nxq;
+    VkResult r;
+    {
+      // the same lock rule as submit (one lock for all queues unless MVG_VK_SUBMIT_LOCK=0)
+      static const bool one_lock = !std::getenv("MVG_VK_SUBMIT_LOCK") || std::atoi(std::getenv("MVG_VK_SUBMIT_LOCK")) != 0;
+      std::lock_guard<std::mutex> lk(one_lock ? d.qmu[0] : d.xmu[i]);
+      r = vkQueueSubmit(d.xq[i], 1, &si, VK_NULL_HANDLE);
+    }
+    if (r != VK_SUCCESS)
+    {
+      vkfail(r);
+      return false;
+    }
+    submitted = value;
+    inflight.push_back({ x, value, {}, {}, true });
+    return true;
   }
 };
 
@@ -1327,6 +1428,19 @@ namespace
     const float prios[8] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
     qi.queueCount = (uint32_t)d.nq;
     qi.pQueuePriorities = prios;
+    // copy engines: a family with transfer and neither compute nor graphics (discrete GPUs; up to 2 queues)
+    VkDeviceQueueCreateInfo qis[2] = { qi, { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO } };
+    if (!d.uma && !(std::getenv("MVG_VK_XFER") && std::atoi(std::getenv("MVG_VK_XFER")) == 0))
+      for (uint32_t i = 0; i < qn && !d.nxq; i++)
+        if ((qp[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qp[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) &&
+            qp[i].queueCount > 0)
+        {
+          d.xf = i;
+          d.nxq = (int)std::min<uint32_t>(qp[i].queueCount, 2);
+          qis[1].queueFamilyIndex = i;
+          qis[1].queueCount = (uint32_t)d.nxq;
+          qis[1].pQueuePriorities = prios;
+        }
     std::vector<const char *> en = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME };
     if (d.budget)
       en.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -1340,8 +1454,8 @@ namespace
       en.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
     VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.pNext = &e2;
-    di.queueCreateInfoCount = 1;
-    di.pQueueCreateInfos = &qi;
+    di.queueCreateInfoCount = d.nxq ? 2 : 1;
+    di.pQueueCreateInfos = qis;
     di.enabledExtensionCount = (uint32_t)en.size();
     di.ppEnabledExtensionNames = en.data();
     const VkResult r = vkCreateDevice(d.pd, &di, nullptr, &d.dev);
@@ -1353,6 +1467,8 @@ namespace
     volkLoadDevice(d.dev);
     for (int i = 0; i < d.nq; i++)
       vkGetDeviceQueue(d.dev, d.qf, (uint32_t)i, &d.q[i]);
+    for (int i = 0; i < d.nxq; i++)
+      vkGetDeviceQueue(d.dev, d.xf, (uint32_t)i, &d.xq[i]);
 
     VkQueryPoolCreateInfo qpi{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
     qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -2093,6 +2209,7 @@ namespace
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceSize off = 0;
     bool host = false; // pageable host memory (buf null)
+    bool sys = false;  // buf is in system memory
   };
   bool locate(const void *p, bool dev_side, Loc &l)
   {
@@ -2102,6 +2219,7 @@ namespace
     {
       l.buf = a->buf;
       l.off = off;
+      l.sys = a->sys;
       return true;
     }
     if (dev_side)
@@ -2144,6 +2262,11 @@ namespace
       return cudaSuccess;
     }
     MvgVkStream *s = S(st);
+    // copies over the bus (one side in system memory) run on a copy engine when there is one (not on stream 0, which
+    // is ordered with every other stream by barriers on its queue). Only large copies: a copy-engine submission costs a
+    // second submission and a hop between queues, more than the overlap gains for small ones (planes are copied one by
+    // one; RTX 4060 Ti, PCIe 4 x8, 4:2:2 10-bit: HD planes of 2 and 4 MB +3.5 %, SD planes of 0.4 and 0.8 MB -10 %)
+    const bool xfer = D().nxq > 0 && !s->legacy && width * height >= XFER_MIN;
     if (ld.host)
     {
       // device -> pageable host: through a staging buffer of our own, then the host copy after the wait
@@ -2153,20 +2276,26 @@ namespace
       uint64_t v;
       {
         std::lock_guard<std::mutex> lk(s->m);
-        if (!s->rec())
-        {
-          stage_put(tmp);
-          return fail(cudaErrorLaunchFailure);
-        }
-        s->order(&ls.buf, 1, &tmp->buf, 1);
         std::vector<VkBufferCopy> rg(height);
         for (size_t y = 0; y < height; y++)
           rg[y] = { ls.off + y * spitch, y * width, width };
-        vkCmdCopyBuffer(s->cb, ls.buf, tmp->buf, (uint32_t)height, rg.data());
-        if (!s->submit())
+        bool ok;
+        if (xfer && tmp->sys)
+          ok = s->xfer_copy(ls.buf, tmp->buf, rg.data(), (uint32_t)height, true);
+        else
+        {
+          ok = s->rec() != VK_NULL_HANDLE;
+          if (ok)
+          {
+            s->order(&ls.buf, 1, &tmp->buf, 1);
+            vkCmdCopyBuffer(s->cb, ls.buf, tmp->buf, (uint32_t)height, rg.data());
+            ok = s->submit();
+          }
+        }
+        if (!ok)
         {
           stage_put(tmp);
-          return cudaErrorLaunchFailure;
+          return fail(cudaErrorLaunchFailure);
         }
         v = s->submitted;
       }
@@ -2177,6 +2306,17 @@ namespace
       stage_put(tmp);
       return ok ? cudaSuccess : cudaErrorLaunchFailure;
     }
+    if (xfer && !ls.host && (ls.sys || ld.sys))
+    {
+      // page-locked host memory <-> device on a copy engine
+      std::lock_guard<std::mutex> lk(s->m);
+      std::vector<VkBufferCopy> rg(height);
+      for (size_t y = 0; y < height; y++)
+        rg[y] = { ls.off + y * spitch, ld.off + y * dpitch, width };
+      if (!s->xfer_copy(ls.buf, ld.buf, rg.data(), (uint32_t)height, !dd))
+        return fail(cudaErrorLaunchFailure);
+    }
+    else
     {
       std::lock_guard<std::mutex> lk(s->m);
       if (!s->rec())
