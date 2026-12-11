@@ -71,8 +71,8 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
     Then 5f84eda / aea1356: shifts instead of divisions for power-of-two block steps (cover in comp, the interpolated
     predictor in gnsearch1; a division runs on the slow conversion / reciprocal unit): +1.6 %. Measured and dropped:
     half-lane SAD sums taken out by a mask instead of a conversion (-0.5 .. -0.7 %), box positions by 3 selects
-    instead of a chain (0 %). Same run on the 4060 Ti (the box is ~10 % slower since an afternoon GPU Trace, cause
-    unknown; ratios hold): morning package 444, now 468, CUDA 528 fps (89 %).
+    instead of a chain (0 %). On the 4060 Ti, same run after a
+    reboot: morning package 494, now 519, CUDA 595.5 fps (87 %).
   - Not measured on this build: Pascal / Turing.
   Next: (1) re-run the vkcu1209 set on today's slang-port on the 5090 and a mid-range card (5060 Ti tester, A4000,
   RTX 5050, 4060 Ti); (2) find the deinterlace / search kernels behind gap 2 (per-kernel time, `MVG_VK_PROFILE=1`
