@@ -48,10 +48,14 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
     Shader profiles (profile\vk4060\nsg): stalls per instruction are equal or lower on Vulkan, the kernels execute
     more instructions (search cells +85 %, b2 +130 %, NNEDI3 nn_pre +55 %, ko_sharp +25 %, kobs +16 %). Gains so far
     (branch vk-copy-engine, local): bus copies on the copy engines (424 -> 457 fps, desktop session); NNEDI3
-    cooperative-matrix path 14 -> 8 products per step; 03d6b95 8-bit search SADs on packed half lanes (exact; deint
-    409 -> 425, chain +2.4 %). Open for 03d6b95: Vulkan devices without shaderFloat16 cannot load the search kernels;
-    plan: compile the two kernels a second time with the integer path, the host picks by the feature.
-    Next: nn_pre, ko_sharp, kobs.
+    cooperative-matrix path 14 -> 8 products per step; 03d6b95 8-bit search SADs on packed half lanes; ef104cf NNEDI3
+    prescreener on packed byte dot products (weights split into bytes), TemporalSoften SAD rows with word loads and wave
+    sums. All exact; together deint 409 -> 436 fps (81 % of CUDA). Open for 03d6b95: Vulkan devices without
+    shaderFloat16 cannot load the search kernels; plan: compile the two kernels a second time with the integer path,
+    the host picks by the feature. Remaining gaps per frame (us): kobs ~+35 (59 registers vs 32), search cells ~+40
+    (block select = 64-bit cost math, ~50 us of 154), ko_sharp +40, cb_d1 / cb_c +31 / +26, NNEDI3 mma / pre ~+19 each.
+    MVG_VK_PIPESTATS=k_ prints the driver's register counts. Measured and dropped: packed-vector byte min / max, per-wave
+    queue atomics, hoisting the block context (the driver does these already).
   - Not measured on this build: Pascal / Turing.
   Next: (1) re-run the vkcu1209 set on today's slang-port on the 5090 and a mid-range card (5060 Ti tester, A4000,
   RTX 5050, 4060 Ti); (2) find the deinterlace / search kernels behind gap 2 (per-kernel time, `MVG_VK_PROFILE=1`
