@@ -38,6 +38,8 @@ public int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v
 // much longer sequence on some GPUs
 public int udiv(int a, int b) { return int(uint(a) / uint(b)); }
 public int umod(int a, int b) { return int(uint(a) % uint(b)); }
+// a / 2^sh truncated toward zero (as a / b in C), 0 <= sh < 31
+public int sdiv_p2(int a, int sh) { return (a + ((a >> 31) & ((1 << sh) - 1))) >> sh; }
 
 // 2^-k for 0 <= k < 127
 public float pow2_recip(int k) { return asfloat(uint((127 - k) << 23)); }

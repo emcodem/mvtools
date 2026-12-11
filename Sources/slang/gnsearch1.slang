@@ -391,10 +391,17 @@ void interp_of(G1Args a, IpBlk w, int x1, int y1, uint s1, int x2, int y2, uint 
     uint s4, out int px, out int py, out int ps)
 {
     const int nov = a.stp * a.stpV; // MAnalyse's normov
-    const int x = (w.a11 * x1 + w.a21 * x2 + w.a12 * x3 + w.a22 * x4) / nov;
-    const int y = (w.a11 * y1 + w.a21 * y2 + w.a12 * y3 + w.a22 * y4) / nov;
-    const int64_t s = (int64_t(w.a11) * int64_t(s1) + int64_t(w.a21) * int64_t(s2) + int64_t(w.a12) * int64_t(s3)
-        + int64_t(w.a22) * int64_t(s4)) / nov;
+    // nov is a power of two for the usual block steps: shifts then (a branch the same for the whole dispatch)
+    const uint un = uint(nov);
+    const bool p2 = (un & (un - 1u)) == 0u;
+    const int sh = int(firstbitlow(un));
+    const int xn = w.a11 * x1 + w.a21 * x2 + w.a12 * x3 + w.a22 * x4;
+    const int yn = w.a11 * y1 + w.a21 * y2 + w.a12 * y3 + w.a22 * y4;
+    const int x = p2 ? sdiv_p2(xn, sh) : xn / nov;
+    const int y = p2 ? sdiv_p2(yn, sh) : yn / nov;
+    const int64_t sn = int64_t(w.a11) * int64_t(s1) + int64_t(w.a21) * int64_t(s2) + int64_t(w.a12) * int64_t(s3)
+        + int64_t(w.a22) * int64_t(s4); // >= 0
+    const int64_t s = p2 ? (sn >> sh) : sn / nov;
     const int nf = a.pel == 2 ? 2 : (a.pel == 4 ? 1 : 3); // 3 - log2(pel)
     px = x >> nf;
     py = y >> nf;
