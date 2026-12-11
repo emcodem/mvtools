@@ -768,12 +768,12 @@ void lchg_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, RoBuf<uint> s1, 
     const int b = int(gid.x) * 8 + (tid >> 5);
     if (b >= a.nbx * a.nby) // the same in every lane of a wave
         return;
-    const int bx = b % a.nbx, by = b / a.nbx;
+    const int bx = umod(b, a.nbx), by = udiv(b, a.nbx);
     const int p0 = a.org + by * a.stpV * a.pitch + bx * a.stp;
     int d = 0;
     for (int i = lane; i < a.bsz * a.bszV; i += 32)
     {
-        const int y = i / a.bsz, x = i - y * a.bsz;
+        const int y = udiv(i, a.bsz), x = i - y * a.bsz;
         const int p = p0 + y * a.pitch + x;
         d += int(sample1<W16>(r1, p)) - int(sample1<W16>(s1, p));
     }
@@ -1724,7 +1724,7 @@ int2 umh_off(int q, int R)
     }
     else
     {
-        const int k = q - 4 * nc, i = k / 16 + 1, j = k - (k / 16) * 16;
+        const int k = q - 4 * nc, i = udiv(k, 16) + 1, j = k - udiv(k, 16) * 16;
         vx = hex4_dx(j) * i;
         vy = hex4_dy(j) * i;
     }
@@ -1785,7 +1785,7 @@ int3 ps_off(PS p, int j)
     if (p.st == 1)
     {
         const int q = j + (j >= 4 ? 1 : 0); // 0..8 without the centre 4
-        return int3((q - (q / 3) * 3 - 1) * L, (q / 3 - 1) * L, j < 8 ? 1 : 0);
+        return int3((q - udiv(q, 3) * 3 - 1) * L, (udiv(q, 3) - 1) * L, j < 8 ? 1 : 0);
     }
     if (p.st == 0)
     {
@@ -2122,7 +2122,7 @@ void cand_search<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
             {
                 [ForceUnroll] for (int j = 0; j < GB; j++)
                 {
-                    const int d = (dir + 5 + j) % 6;
+                    const int d = umod(dir + 5 + j, 6);
                     qx[j] = ox + hex_dx(d);
                     qy[j] = oy + hex_dy(d);
                 }
@@ -2133,8 +2133,8 @@ void cand_search<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
                 [ForceUnroll] for (int j = 0; j < GB; j++)
                 {
                     const int q = j + (j >= 4 ? 1 : 0); // 0..8 without the centre 4
-                    qx[j] = ox + q - (q / 3) * 3 - 1;
-                    qy[j] = oy + q / 3 - 1;
+                    qx[j] = ox + q - udiv(q, 3) * 3 - 1;
+                    qy[j] = oy + udiv(q, 3) - 1;
                 }
                 v = 0xFFu;
             }
@@ -2154,8 +2154,8 @@ void cand_search<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
                 [ForceUnroll] for (int j = 0; j < GB; j++)
                 {
                     const int q = base + j;
-                    qx[j] = q - (q / D) * D - a.rad;
-                    qy[j] = q / D - a.rad;
+                    qx[j] = q - udiv(q, D) * D - a.rad;
+                    qy[j] = udiv(q, D) - a.rad;
                     if (q < nbox)
                         v |= 1u << j;
                 }
@@ -2165,8 +2165,8 @@ void cand_search<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
                 [ForceUnroll] for (int j = 0; j < GB; j++)
                 {
                     const int q0 = base + j, q = q0 + (q0 >= nc ? 1 : 0);
-                    qx[j] = ox + q - (q / D) * D - a.rad;
-                    qy[j] = oy + q / D - a.rad;
+                    qx[j] = ox + q - udiv(q, D) * D - a.rad;
+                    qy[j] = oy + udiv(q, D) - a.rad;
                     if (q0 < nbox - 1)
                         v |= 1u << j;
                 }
@@ -2260,7 +2260,7 @@ void top_body_c<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let 
     RoBuf<uint> cr, RWStructuredBuffer<int> pay)
 {
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31, b = int(gid.x);
-    const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stpV;
+    const int bx = umod(b, a.nbx), by = udiv(b, a.nbx), x0 = bx * a.stp, y0 = by * a.stpV;
     const Lim L = lim_of(a, x0, y0);
     const int rb = lane_rb<BK>(a, x0, y0, lane);
     const uint4 s = load8<W16>(s4, s1, rb, a.ns);
@@ -2360,7 +2360,7 @@ void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, le
     int code = -1;
     if (b < nblk) // the same in every lane of a wave
     {
-        const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stpV;
+        const int bx = umod(b, a.nbx), by = udiv(b, a.nbx), x0 = bx * a.stp, y0 = by * a.stpV;
         const Lim L = lim_of(a, x0, y0);
         int gx, gy;
         global_of(a, pay, gx, gy);
@@ -2526,7 +2526,7 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let 
 {
     const G1Args a = dw_of<DCT>(a_in, pay);
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31, b = int(gid.x), nblk = a.nbx * a.nby;
-    const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stpV;
+    const int bx = umod(b, a.nbx), by = udiv(b, a.nbx), x0 = bx * a.stp, y0 = by * a.stpV;
     const Lim L = lim_of(a, x0, y0);
     int gx, gy;
     global_of(a, pay, gx, gy);
@@ -2617,7 +2617,7 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let 
                 const uint64_t k1 = best;
                 [ForceUnroll] for (int k = 0; k < 3; k += NW)
                 {
-                    const int d = (dir + 5 + k + warp) % 6;
+                    const int d = umod(dir + 5 + k + warp, 6);
                     const int qx = cx0 + hex_dx(d), qy = cy0 + hex_dy(d);
                     eval1<W16, CH, BK, DCT, C4>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, k + warp < 3 && L.ok(qx, qy), bc, best, bsad);
                 }
@@ -2632,7 +2632,7 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let 
             [ForceUnroll] for (int k = 0; k < 8; k += NW)
             {
                 const int q = k + warp + (k + warp >= 4 ? 1 : 0); // 0..8 without the centre 4
-                const int qx = wx + q - (q / 3) * 3 - 1, qy = wy + q / 3 - 1;
+                const int qx = wx + q - udiv(q, 3) * 3 - 1, qy = wy + udiv(q, 3) - 1;
                 eval1<W16, CH, BK, DCT, C4>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, L.ok(qx, qy), bc, best, bsad);
             }
             grp_min<NW>(warp, lane, best, bsad);
@@ -2646,7 +2646,7 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let 
         for (int base = 0; base < np - 1; base += NW) // the same trip count in every thread
         {
             const int q0 = base + warp, q = q0 + (q0 >= nc ? 1 : 0);
-            const int qx = wx + q - (q / D) * D - a.rad, qy = wy + q / D - a.rad;
+            const int qx = wx + q - udiv(q, D) * D - a.rad, qy = wy + udiv(q, D) - a.rad;
             eval1<W16, CH, BK, DCT, C4>(r4, r1, CREF_ARGS, a, rb, s, qx, qy, q0 < np - 1 && L.ok(qx, qy), bc, best, bsad);
         }
         grp_min<NW>(warp, lane, best, bsad);
@@ -3318,7 +3318,7 @@ void box_eval<let R : int, let NP : int>(G1Args a, int b, Lim L, uint acc[NP], i
         uint sad = acc[0];
         [ForceUnroll] for (int k = 1; k < NP; k++)
             sad = q == k ? acc[k] : sad;
-        const int dy = q / D - R, dx = q - (q / D) * D - R;
+        const int dy = udiv(q, D) - R, dx = q - udiv(q, D) * D - R;
         const int vx = wx + dx, vy = wy + dy;
         if (on && q < NP && ((dx | dy) != 0 || cen) && L.ok(vx, vy))
         {
@@ -3361,7 +3361,7 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
         c_nocc = 0;
     for (int i = tid; i < 72 * 9; i += 256)
     {
-        const int r = i / 9, c = i - r * 9;
+        const int r = udiv(i, 9), c = i - r * 9;
         if (src8<W16>())
         {
             const uint2 v = load8b(s1, a.org + (Y0 + r) * a.pitch + X0 + c * 8, a.ns);
@@ -3522,7 +3522,7 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
     // cell SADs of the union vectors
     for (int item = tid; item < nu * 81; item += 256)
     {
-        const int q = item / 81, cell = item - q * 81, cy = cell / 9, cx = cell - cy * 9;
+        const int q = udiv(item, 81), cell = item - q * 81, cy = udiv(cell, 9), cx = cell - cy * 9;
         const int c = c_uvec[q], vx = cvx(c), vy = cvy(c);
         const int xa = X0 + cx * 8 + vx + a.hpad, ya = Y0 + cy * 8 + vy + a.vpad; // in the padded plane
         uint acc = 0x3FFFFFFFu; // outside the plane: no block may use it (its vector is out of its limits)
@@ -3753,7 +3753,7 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
                 const uint64_t k1 = best;
                 for (int t = 0; t < 3; t++)
                 {
-                    const int d = (dir + 5 + t) % 6;
+                    const int d = umod(dir + 5 + t, 6);
                     const int vx = cx + hex_dx(d), vy = cy + hex_dy(d);
                     uint sad = sad_pos<W16>(r1, rb0 + vy * a.pitch + vx, a.pitch, a.ns, sw);
                     if (CH)
@@ -3792,7 +3792,7 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
             const int D = 2 * a.rad + 1, np = D * D;
             for (int q = 0; q < np; q++)
             {
-                const int dyo = q / D - a.rad, dxo = q - (q / D) * D - a.rad;
+                const int dyo = udiv(q, D) - a.rad, dxo = q - udiv(q, D) * D - a.rad;
                 const int vx = ex + dxo, vy = ey + dyo;
                 uint sad = sad_pos<W16>(r1, rb0 + vy * a.pitch + vx, a.pitch, a.ns, sw);
                 if (CH)
@@ -3923,7 +3923,7 @@ groupshared uint l_any;
 // scan position sidx of MAnalyse's order (rows top to bottom; with meander the odd rows right to left) -> block index
 int scan_blk(G1Args a, int sidx)
 {
-    const int row = sidx / a.nbx;
+    const int row = udiv(sidx, a.nbx);
     int col = sidx - row * a.nbx;
     if (a.meander != 0 && (row & 1) != 0)
         col = a.nbx - 1 - col;
@@ -4239,7 +4239,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
     for (int li = int(gid.x); li < cnt; li += BGRID) // the same trip count in every thread of the group
     {
         const int b = pay[a.o_list + 1 + li];
-        const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stpV;
+        const int bx = umod(b, a.nbx), by = udiv(b, a.nbx), x0 = bx * a.stp, y0 = by * a.stpV;
         const Lim L = lim_of(a, x0, y0);
         if (tid == 0)
         {
@@ -4313,7 +4313,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
                         const uint64_t k1 = best;
                         if (tid < 3)
                         {
-                            const int d = (dir + 5 + tid) % 6;
+                            const int d = umod(dir + 5 + tid, 6);
                             bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, s4, s1, cs, cr, a, bc, L, x0, y0, cx + hex_dx(d), cy + hex_dy(d), best, bsad);
                         }
                         bres_min(tid, best, bsad);
@@ -4328,7 +4328,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
             {
                 const int q = tid + (tid >= 4 ? 1 : 0);
                 const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
-                bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, s4, s1, cs, cr, a, bc, L, x0, y0, wx + q - (q / 3) * 3 - 1, wy + q / 3 - 1, best, bsad);
+                bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, s4, s1, cs, cr, a, bc, L, x0, y0, wx + q - udiv(q, 3) * 3 - 1, wy + udiv(q, 3) - 1, best, bsad);
             }
             bres_min(tid, best, bsad);
         }
@@ -4339,7 +4339,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
             const int R = -a.brange * a.pel, sp = a.pel;
             for (int i = 1; i < R; i += sp)
             {
-                const int nq = 2 * i / sp; // positions per side (its first corner included)
+                const int nq = udiv(2 * i, sp); // positions per side (its first corner included)
                 for (int q = tid; q < 4 * nq; q += BG)
                 {
                     int vx, vy;
@@ -4378,7 +4378,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
             {
                 const int q = tid + (tid >= 24 ? 1 : 0);
                 const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
-                bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, s4, s1, cs, cr, a, bc, L, x0, y0, wx + q - (q / 7) * 7 - 3, wy + q / 7 - 3, best, bsad);
+                bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, s4, s1, cs, cr, a, bc, L, x0, y0, wx + q - udiv(q, 7) * 7 - 3, wy + udiv(q, 7) - 3, best, bsad);
             }
             bres_min(tid, best, bsad);
         }
@@ -4390,7 +4390,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
             {
                 const int q = tid + (tid >= 4 ? 1 : 0);
                 const int wx = cvx(key_code(best)), wy = cvy(key_code(best));
-                bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, s4, s1, cs, cr, a, bc, L, x0, y0, wx + q - (q / 3) * 3 - 1, wy + q / 3 - 1, best, bsad);
+                bres_eval<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, s4, s1, cs, cr, a, bc, L, x0, y0, wx + q - udiv(q, 3) * 3 - 1, wy + udiv(q, 3) - 1, best, bsad);
             }
             bres_min(tid, best, bsad);
         }
@@ -10507,7 +10507,7 @@ void nbr_body<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let C4
     int code = -1;
     if (b < nblk) // the same in every lane of a wave
     {
-        const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stpV;
+        const int bx = umod(b, a.nbx), by = udiv(b, a.nbx), x0 = bx * a.stp, y0 = by * a.stpV;
         const Lim L = lim_of(a, x0, y0);
         int cx[8], cy[8];
         BCtx bc;
@@ -11025,7 +11025,7 @@ void fnbr_body<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let D
     int code = -1;
     if (b < nblk) // the same in every lane of a wave
     {
-        const int bx = b % a.nbx, by = b / a.nbx, x0 = bx * a.stp, y0 = by * a.stpV;
+        const int bx = umod(b, a.nbx), by = udiv(b, a.nbx), x0 = bx * a.stp, y0 = by * a.stpV;
         const Lim L = lim_of(a, x0, y0);
         int gx, gy;
         global_of(a, pay, gx, gy);
