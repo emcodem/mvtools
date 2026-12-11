@@ -293,6 +293,19 @@ void ko_op(KobsArgs k, int j, out int kind, out int nv, out bool second)
     nv = i == 0 ? k.n2 : 0;
 }
 
+// 8-bit RemoveGrain 20 of whole words in 16-bit lanes where no packed byte instructions exist (the CUDA build has them:
+// __vmaxu4 / __vminu4 and keeps the sample code)
+bool swar_rg()
+{
+    __target_switch
+    {
+    case cuda:
+        return false;
+    default:
+        return true;
+    }
+}
+
 // sample e of a buffer word
 int ko_ws<T : IPix>(uint v, int e)
 {
@@ -337,6 +350,27 @@ uint ko_rword<T : IPix, S : IKoSm>(int src, int r, int wd, bool is_max, int c0, 
         Q[i] = S.ld(src, r - 1 + i, wr);
     }
     const bool rows_in = gy > 0 && gy < h - 1;
+    const int cw = wd * spw, gw = gx0 + cw; // first column of the word (buffer, plane)
+    if (sizeof(T) == 1 && swar_rg() && rows_in && wd > 0 && wd < wpr - 1 && cw >= c0 && cw + 3 < c1 && gw > 0 &&
+        gw + 3 < w - 1)
+    {
+        // all 4 samples inside: the 3 x 3 sums in two 16-bit lanes per word (even samples 0, 2 / odd 1, 3; at most
+        // 9 x 255 + 4, no carry into the other lane): column sums of the 3 rows, then the left / right neighbours
+        uint ve = 0, vo = 0, vl = 0, vr = 0;
+        [ForceUnroll]
+        for (int i = 0; i < 3; i++)
+        {
+            ve += M[i] & 0x00ff00ffu;
+            vo += (M[i] >> 8) & 0x00ff00ffu;
+            vl += L[i] >> 24;           // sample 3 of the left word
+            vr += Q[i] & 0xffu;         // sample 0 of the right word
+        }
+        const uint se = ve + vo + ((vo << 16) | vl) + 0x00040004u;   // samples 0, 2: + samples -1, 1
+        const uint so = vo + ve + ((ve >> 16) | (vr << 16)) + 0x00040004u; // samples 1, 3: + samples 2, 4
+        const uint rw = rg20<T>(se & 0xffffu) | (rg20<T>(so & 0xffffu) << 8) | (rg20<T>(se >> 16) << 16)
+            | (rg20<T>(so >> 16) << 24);
+        return vmm<T>(M[1], rw, is_max);
+    }
     int out[4] = { 0, 0, 0, 0 };
     [ForceUnroll]
     for (int q = 0; q < 4; q++)
