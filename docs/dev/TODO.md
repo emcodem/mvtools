@@ -38,11 +38,11 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
     +12.7 % (profile\splatvk\RESULTS.md). The 5090 hides it (host-bound).
   - Vulkan on an Intel iGPU with the default QTGMC search (CudaMAnalyseP): a few of 200 frames differ run to run (PAL /
     HD Fast; release gpu-2026-12-11 known issue); `QTGMC_searchp = false` is stable. Determinism is required.
-  - Vulkan speed varies run to run: McDegrainSharp (release gpu-2026-12-11, CudaMAnalyseP, CrowdRun 500 frames from
-    ffms2, Prefetch 8, 5090) gave 92 and 144 fps with 31-48 s CPU in ffmpeg's process in two runs, 487-491 fps with
-    7 s CPU in three later runs (CUDA 400-434 fps every time); all searches on the GPU (MVTOOLS_GPU_LOG). Cause not
-    found (scripts in the 2026-12-11 session scratchpad: mcds_full.avs). Repeat runs, catch a slow one with a CPU
-    profile.
+  - Run-to-run speed drops in McDegrainSharp benchmarks are the source, not mvtools (2026-12-11): FFVideoSource
+    under Prefetch(8) (CrowdRun 1080p MXF, default threads) sometimes falls to about 100 fps for a whole run, on CUDA
+    and Vulkan alike (about 1 run in 6; ~10 cores busy, the CPU samples in ffms2's decoder threads; threads=1 gives
+    the same ~100 fps every run); with frames from RAM no drop in 24 runs (Vulkan 478-496, CUDA 340-446 fps). So:
+    benchmark from RAM; for users a note on ffms2 + Prefetch (see "Decode floor" below).
   - Not measured on this build: Pascal / Ada (GT 1030, RTX 4060 Ti in the Linux test PC), Turing.
   Next: (1) re-run the vkcu1209 set on today's slang-port on the 5090 and a mid-range card (5060 Ti tester, A4000,
   RTX 5050, 4060 Ti); (2) find the deinterlace / search kernels behind gap 2 (per-kernel time, `MVG_VK_PROFILE=1`
