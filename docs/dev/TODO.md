@@ -19,13 +19,14 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
 - **Next release with Vulkan as the default backend** (user 2026-12-09): CUDA only for NVOF / NVENC-type filters.
   Design study first: what changes for users (device choice, fallback order, the NVIDIA-only filters, speed gap
   below), then the switch. Today Vulkan is used only when no CUDA device is found (gpu.md "Vulkan (experimental)").
-- **High priority: the GPU chain is limited per frame on the host side**, not by the GPU. McDegrainSharp-style script
-  (CudaMSuper + 4x CudaMAnalyse 16x16 ov 8 pel 2 + CudaMDegrain2, 1080p 4:2:2 8 bit, frames from RAM, 2026-12-02,
-  profile\mcds): RTX 5090 CUDA 33-37 fps without Prefetch (about 28 ms per frame, one stage after the other),
-  215-257 fps with Prefetch(8); Intel iGPU Vulkan 11 fps / 57-66 fps, iGPU load about 7 % / 40 % while the CPU is busy
-  (66 s CPU in 8 s). Same pattern as QTGMC (output-path host work / pipeline stream). Next: a trace of the bare chain
-  (Vulkan first) to see what each frame waits for. Related: 2026-12-10 the UConvert chain gap Vulkan vs CUDA (-11 %)
-  is outside SplatFps (frc stage equal on a 5060 Ti).
+- **GPU chain limited per frame on the host side** (first measured 2026-12-02: McDegrainSharp-style CudaMSuper +
+  4x CudaMAnalyse + CudaMDegrain2, 1080p, RTX 5090 CUDA 33-37 fps without Prefetch, GPU mostly idle). Done since
+  (mcds-host, in slang-port 2451567; 1974ab7): degrain block table on the GPU, CudaConvolution on token frames,
+  Vulkan pipeline cache per build, CudaMAnalyseP search: the McDegrainSharp token chain (profile\mcds\rel1209) runs
+  1080p 8-bit from RAM at 161-184 fps without Prefetch and 432-490 fps with Prefetch(8) (CUDA / Vulkan). Left (host
+  profile 2026-12-05, profile\mcds\ap\stages\RESULTS.md): frame upload / download memcpy (~21-27 % of host time),
+  vectors parsed on the host, lock / GPU waits, a driver thread busy with the 6 Vulkan queues; Intel iGPU not
+  re-measured. Related: the UConvert chain gap Vulkan vs CUDA (-11 %, 2026-12-10) is outside SplatFps.
 - **Run-to-run md5 change of a small CudaMSuper / CudaMAnalyse / CudaMDegrain1 chain** (2026-12-08, both backends,
   old and new DLLs alike; profile\gpudev\mv_chain_repeat.out, scripts in profile\gpudev\devtests). Earlier gates of
   the same filters were deterministic: first check the test script (source decoder, frame count, Prefetch), then the
@@ -43,11 +44,9 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
   frames 40-46 in profile\out\hd_catch); `hd_repeat.ps1 -Runs 8 -Preset Slow` lists the distinct md5 sets. Both
   point at old builds: set the DLL folder to the current build first, run inside the GPU lock. HAGS off is not
   supported (user 2026-12-05).
-- **GpuDevice / GpuDeviceList follow-ups** (API 38): under VapourSynth GpuDeviceList returns the text only (a VSMap
-  cannot hold a list of dicts; the bridge would need a native function), the functions are registered once, in the
-  namespace of the first GPU plugin loaded, and GpuDevice takes only the string form (the bridge keeps the first
-  signature): no device number there (PCI address, name part or the environment variable instead). Not yet run under
-  VapourSynth; not tested on a machine with two NVIDIA GPUs (ambiguous names, CUDA vs Vulkan device numbers).
+- **GpuDevice / GpuDeviceList** (API 38; VapourSynth tested 2026-12-09, behaves as gpu.md says): not tested on a
+  machine with two NVIDIA GPUs (ambiguous names, CUDA vs Vulkan device numbers). Optional: a native VapourSynth
+  function so GpuDeviceList returns a list (a VSMap cannot hold a list of dicts) and GpuDevice takes a number.
 
 ## Motion search on the GPU
 
@@ -64,9 +63,8 @@ DTL_COMMENTS_TODO.md.
     along a whole row in one dispatch.
   - Low priority: 4x4 and 12x12 blocks are slow (any-geometry kernels): 5090 4x4 22.5 fps vs CPU MAnalyse 7.5, 12x12
     94 vs 36; on an RTX 3060 estimated slower than the CPU.
-  - Low priority: trymany=false is 1-3 % slower since c37744f (the candidate search became a per-candidate loop).
-    Fix: a compile-time MANY variant for the plain family only; watch the SPIR-V size (a runtime branch doubled every
-    kernel's SPIR-V, k_g1_plain 692 -> 1338 KB, rejected).
+  - trymany=false after c37744f (per-candidate loop): the register pressure it caused (+20-40 % per search call with
+    chroma) is fixed by 1974ab7; whether luma-only 10-bit is still 1-3 % slower than before c37744f: not re-measured.
   Gate of every change: md5 of the Slang kernels on CUDA == on Vulkan (same source), deterministic run to run,
   quality against MAnalyse at the same settings, speed against CudaMAnalyse (Vulkan first).
 - **Odd plane sizes** (gispos doom9 #57; GPU super takes them since 93ce504, 2026-12-11). Not ours: a frame-0
@@ -80,8 +78,9 @@ DTL_COMMENTS_TODO.md.
   search).
 - **Classic search (CudaMAnalyse) on Vulkan** is slower than on CUDA (2026-12-03, QTGMC Fast HD 10-bit 4:2:2: 279 vs
   580 fps; search alone 1502 vs 337 us on an RTX 5090; the diagonal search with fewer dispatches was merged since,
-  613bef2). Check whether `k_wave` / `k_wavg` (ChromaMotion, Slower and up) still run on the CPU there. Less urgent
-  since QTGMC uses CudaMAnalyseP.
+  613bef2). The cases the anti-diagonal search does not cover (`k_wave` / `k_wavg`: ChromaMotion, Slower and up, ...)
+  run on the CPU there (no cooperative launch; won't fix, Documentation/known_issues.md). Less urgent since QTGMC
+  uses CudaMAnalyseP.
 - CudaMAnalyse `meander=true` (slice kernel) is slower than the CPU at 1080p (300 frames 10-bit 4:2:2, pel 2, 16 / 8,
   MShow chain incl. 2.6 s decode: CPU 5.5 s, meander=false 6.3 s, meander=true 7.9 s). Left: three dependent SAD
   rounds per block plus barriers; coarse levels ~45 % (fewer slices); the slice kernel uses ~32 of 170 SMs. Lever:
@@ -93,7 +92,7 @@ DTL_COMMENTS_TODO.md.
 - Vulkan queues: default 6 (887365c). Not measured: QTGMC alone at 2 vs 6 queues (steady-state bench422 QTGMC Fast
   HD), Intel iGPU at 6 queues, long runs at 6 queues.
 
-## Other GPU filters and features (each falls back to the CPU exactly today)
+## Other GPU filters and features (not on the GPU today: error, or the CPU with cuda_cpu_fallback)
 
 - pel 4 for CudaMCompensate / CudaMDegrain (CudaMSuper is lite at pel 4, the CPU MCompensate / MDegrain complete it).
 - Lookup tables above 10 bit and at 9 bit; SharpLimit at 16 bit (Merge rounds differently); CudaNNEDI3 above 10 bit
@@ -110,8 +109,6 @@ DTL_COMMENTS_TODO.md.
   every format change between GPU filters is a download, the CPU built-in, and an upload.
 - CudaConvolution: interlaced output from 4:2:0 (field chroma siting); not needed for now (user 2026-12-08); today
   converted to 4:2:2 (`convert=true`), `convert=false` stops with an error.
-- CudaConvolution_vk.dll: `token_out=true` with the Vulkan backend stopped with "needs the GPU plugins'
-  mvtools_cuda.dll" (release 2026-12-01; the message has changed since): check token in / out with Vulkan again.
 - CudaNVOFAnalyse: HD (pel 4) path not verified (uc_FRC's HD branch keeps the normal search); visual defects AB15
   (frame 53), AF13-16 (frame 42), Z13 (frame 50), suspect: per-block median of blocks straddling two motions.
   Defaults hpad / vpad 16 vs MSuper 8: CPU MCompensate / MDegrain1 then crash (exit 139) - **User** (NVOFA default 8,
@@ -131,15 +128,10 @@ DTL_COMMENTS_TODO.md.
 
 ## UConvert / FRC
 
-- uconvert.avsi (`uconvert/`): switch `uc_frc_gpu` to the Cuda* names (+ CudaDownload at the end of the FRC chain,
-  cudafilters.dll loaded), deploy a new all-arch DLL set, uc_FRC HD branch with the whole pel-4 chain on the GPU
-  (`run_frc_pel4.ps1` passes), the MxfSource -> LWLibav fallback (LWLibav was dropped for ffms2 in bda8938: check what
-  is left). The `profile\avs\m\frc_ucdep_*` / `frc_uc_*` templates follow uconvert.avsi.
-- mc FRC fallback is too weak: no MAnalyse / MRecalculate / NVOFA setting keeps Dancers' fast leg whole (frames 15
-  and 37 at 50p). Detection: `TESTFILES\reach_for_phc\03_detection` D9 covers the limbs (open: false positives on
-  pans, seams, cost of the CPU MFlowInter / MFlow at pel 4). SplatFps inside the mask does not help (same ghosts,
-  2026-11-12). **User**: judge D9 + nearest picture against the production soft mask in motion.
-- meander=false for uc_FRC (vectors differ from stock; FRC 8.71 -> 5.51 s at the time) - **User**.
+- UConvert's GPU chain converts frame rates with CudaSplatFps; the motion-compensated route (MBlockFps) is left only
+  in the CPU chain (gpu=false). Its known weakness: no MAnalyse / MRecalculate setting keeps Dancers' fast leg whole
+  (frames 15 and 37 at 50p); the detection prototype `TESTFILES\reach_for_phc\03_detection` D9 was never judged
+  (**User**: only if the CPU chain still matters).
 - DTL's downscaler defaults: DTL_COMMENTS_TODO.md items 19-21.
 
 ## SplatFps (splatfps.dll)
@@ -187,9 +179,6 @@ Speed steps: todo_performance.md.
 - trymany / trymanyall / search_coarse cases for `vsbridge/test/compare.py` and the Linux test run (agreed 2026-11-02).
 - Golden dumps (`profile\golden`) predate upstream #59: 11 failures per 4:2:0 / 4:2:2 tag (f444 passes). Regenerate
   with the merged CPU build.
-- VapourSynth bundle examples (`examples/*.vpy`, written in the release folder) and
-  `profile\release_tools\vs_example_test.py` / `lin_ex.sh`: check they use the Cuda* names (+ CudaDownload), not
-  `gpu=True`.
 - Old hardware: cooperative launch on Pascal (sm_61) and older drivers untested (GT 1030 in the Linux test PC);
   Turing not run.
 - Not done from the first plan: R2-R8 test matrix for the GPU variant, R10 side-by-side by the user, R12 soak test
@@ -258,8 +247,8 @@ CUDA-only ones (marked) are frozen.
 - Report upstream (pinterf/mvtools): MScaleVect crashes on `divide > 0` vector clips (stock 2.7.48 too; fixed here,
   73af318); a74dcb6 built with its own CMake crashes in `AvisynthPluginInit3` on Linux; ask to reserve bits 1-7 of
   `SuperParams64Bits::param`.
-- Classic search frame overlap (analysis lookahead) design, NVOFA padding default, uc_FRC meander=false, FRC fallback
-  D9 eye test, SplatFps field export: see the items above.
+- Classic search frame overlap (analysis lookahead) design, NVOFA padding default, CPU FRC fallback D9 eye test,
+  SplatFps field export: see the items above.
 - SplatFps, postponed 2026-11-09: the quality option `speed_change_cost=0.25, splat_err_scale=30` stays a documented
   option, not the default (better in every case measured; the HD acceptance encodes use it). The temporal fallback
   (`pull_strength`, `pull_error_lo`, `pull_error_hi`, off by default): keep or remove (costs judder against ground
