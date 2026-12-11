@@ -157,11 +157,11 @@ public uint vmax_u8x4(uint a, uint b)
     case cuda:
         __intrinsic_asm "__vmaxu4($0, $1)";
     default:
-        uint r = 0;
-        [ForceUnroll]
-        for (int k = 0; k < 32; k += 8)
-            r |= max((a >> k) & 0xffu, (b >> k) & 0xffu) << k;
-        return r;
+        // per-byte a >= b in 9-bit lanes (even bytes, odd bytes), widened to byte masks
+        const uint ge = (((a & 0x00ff00ffu) | 0x01000100u) - (b & 0x00ff00ffu)) & 0x01000100u;
+        const uint go = ((((a >> 8) & 0x00ff00ffu) | 0x01000100u) - ((b >> 8) & 0x00ff00ffu)) & 0x01000100u;
+        const uint m = ((ge >> 8) * 0xffu) | (go * 0xffu);
+        return (a & m) | (b & ~m);
     }
 }
 public uint vmin_u8x4(uint a, uint b)
@@ -171,11 +171,11 @@ public uint vmin_u8x4(uint a, uint b)
     case cuda:
         __intrinsic_asm "__vminu4($0, $1)";
     default:
-        uint r = 0;
-        [ForceUnroll]
-        for (int k = 0; k < 32; k += 8)
-            r |= min((a >> k) & 0xffu, (b >> k) & 0xffu) << k;
-        return r;
+        // per-byte a >= b in 9-bit lanes (even bytes, odd bytes), widened to byte masks
+        const uint ge = (((a & 0x00ff00ffu) | 0x01000100u) - (b & 0x00ff00ffu)) & 0x01000100u;
+        const uint go = ((((a >> 8) & 0x00ff00ffu) | 0x01000100u) - ((b >> 8) & 0x00ff00ffu)) & 0x01000100u;
+        const uint m = ((ge >> 8) * 0xffu) | (go * 0xffu);
+        return (b & m) | (a & ~m);
     }
 }
 public uint vmax_u16x2(uint a, uint b)
