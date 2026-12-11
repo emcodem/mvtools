@@ -149,6 +149,15 @@ public int merge_w(int a, int b, int w, int inv, int bits, bool is16, bool simd)
     return (a * inv + b * w + 16384) >> 15;
 }
 
+// per-byte unsigned a >= b of two words as byte masks (0xff / 0): the low 7 bits compared in 8-bit lanes with a guard
+// bit (128 + a_lo - b_lo, no borrow into the next byte), then the top bits decide where they differ
+uint ge_u8x4(uint a, uint b)
+{
+    const uint t = (a | 0x80808080u) - (b & 0x7f7f7f7fu);
+    const uint ge = ((a & ~b) | (~(a ^ b) & t)) & 0x80808080u;
+    return (ge >> 7) * 0xffu;
+}
+
 // per-byte / per-halfword unsigned max and min of two words (CUDA __vmaxu4 / __vminu4 / __vmaxu2 / __vminu2)
 public uint vmax_u8x4(uint a, uint b)
 {
@@ -157,10 +166,7 @@ public uint vmax_u8x4(uint a, uint b)
     case cuda:
         __intrinsic_asm "__vmaxu4($0, $1)";
     default:
-        // per-byte a >= b in 9-bit lanes (even bytes, odd bytes), widened to byte masks
-        const uint ge = (((a & 0x00ff00ffu) | 0x01000100u) - (b & 0x00ff00ffu)) & 0x01000100u;
-        const uint go = ((((a >> 8) & 0x00ff00ffu) | 0x01000100u) - ((b >> 8) & 0x00ff00ffu)) & 0x01000100u;
-        const uint m = ((ge >> 8) * 0xffu) | (go * 0xffu);
+        const uint m = ge_u8x4(a, b);
         return (a & m) | (b & ~m);
     }
 }
@@ -171,10 +177,7 @@ public uint vmin_u8x4(uint a, uint b)
     case cuda:
         __intrinsic_asm "__vminu4($0, $1)";
     default:
-        // per-byte a >= b in 9-bit lanes (even bytes, odd bytes), widened to byte masks
-        const uint ge = (((a & 0x00ff00ffu) | 0x01000100u) - (b & 0x00ff00ffu)) & 0x01000100u;
-        const uint go = ((((a >> 8) & 0x00ff00ffu) | 0x01000100u) - ((b >> 8) & 0x00ff00ffu)) & 0x01000100u;
-        const uint m = ((ge >> 8) * 0xffu) | (go * 0xffu);
+        const uint m = ge_u8x4(a, b);
         return (b & m) | (a & ~m);
     }
 }
