@@ -50,9 +50,11 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
     (branch vk-copy-engine, local): bus copies on the copy engines (424 -> 457 fps, desktop session); NNEDI3
     cooperative-matrix path 14 -> 8 products per step; 03d6b95 8-bit search SADs on packed half lanes; ef104cf NNEDI3
     prescreener on packed byte dot products (weights split into bytes), TemporalSoften SAD rows with word loads and wave
-    sums. All exact; together deint 409 -> 436 fps (81 % of CUDA). Open for 03d6b95: Vulkan devices without
-    shaderFloat16 cannot load the search kernels; plan: compile the two kernels a second time with the integer path,
-    the host picks by the feature. Remaining gaps per frame (us): kobs ~+35 (59 registers vs 32), search cells ~+40
+    sums; 43d8bc4 / 3aee9b9 bob shimmer fix: byte min / max in 9-bit lanes, RemoveGrain 20 of interior words in 16-bit
+    lanes. All exact; together deint 409 -> 444 fps (83 % of CUDA 537, same session), chain_gpu 36.7 -> 37.6 (98 %).
+    Open for 03d6b95: Vulkan devices without shaderFloat16 cannot load the search kernels; plan: compile the two
+    kernels a second time with the integer path, the host picks by the feature. Remaining gaps per frame (us): kobs
+    ~+50 (59 registers vs 32), search cells ~+40
     (block select = 64-bit cost math, ~50 us of 154), ko_sharp +40, cb_d1 / cb_c +31 / +26, NNEDI3 mma / pre ~+19 each.
     MVG_VK_PIPESTATS=k_ prints the driver's register counts. Measured and dropped: packed-vector byte min / max, per-wave
     queue atomics, hoisting the block context (the driver does these already).
