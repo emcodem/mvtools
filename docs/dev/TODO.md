@@ -19,10 +19,10 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
 - **TOP PRIORITY (user 2026-12-11): Vulkan at least as fast as CUDA in every chain**, so the full CUDA build can be
   dropped (mvtools_cuda.dll ~1.4 GB, full-arch release build ~6800 s): Vulkan becomes the default backend, CUDA is
   built only for what cannot run on Vulkan (NVOFA / NVENC filters). Today Vulkan is used only when no CUDA device is
-  found (gpu.md "Vulkan (experimental)"). The goal is speed, not identical output: Vulkan may differ slightly from
-  CUDA and the CPU as long as the quality is not noticeably affected (user 2026-12-04 / 12-11); deterministic run to
-  run per backend. Exact CPU output stays only where it costs no speed (the exact search orders are serial and slow
-  on any GPU; the fast search, CudaMAnalyseP, is not CPU-exact).
+  found (gpu.md "Vulkan (experimental)"). The goal is speed and quality. Exact output (CPU / CUDA md5) is kept
+  where it is cheap; where staying exact costs a lot of development or speed, say so and ask the user whether a drift
+  is acceptable (user 2026-12-11); always deterministic run to run per backend. Known case: the exact search orders
+  are serial and slow on any GPU, the fast search (CudaMAnalyseP) is not CPU-exact.
   State (RTX 5090 benchmark 2026-12-09, profile\vkcu1209\results.txt; later fixes noted):
   - Parity or better: QTGMC full GPU with CudaMAnalyseP (HD Fast 803 vs 876 fps = 92 %, HD Slow 568 vs 562, SD Fast /
     Slow 103 % / 99 %), UConvert stages deint / deint_sd / interlace / scale 100-104 %, frc (SplatFps) 150 %,
@@ -37,10 +37,10 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
   - Not measured on this build: Pascal / Ada (GT 1030, RTX 4060 Ti in the Linux test PC), Turing.
   Next: (1) re-run the vkcu1209 set on today's slang-port on the 5090 and a mid-range card (5060 Ti tester, A4000,
   RTX 5050, 4060 Ti); (2) find the deinterlace / search kernels behind gap 2 (per-kernel time, `MVG_VK_PROFILE=1`
-  drains the queue per dispatch, so short kernels need unprofiled checks); (3) gap 1: move the remaining CudaMAnalyse
-  users (McDegrainSharp-style scripts) to CudaMAnalyseP (fast, not CPU-exact) rather than speeding up the exact
-  search; (4) design study of the switch (device choice, fallback order, the NVIDIA-only filters in a small CUDA
-  DLL), then the release.
+  drains the queue per dispatch, so short kernels need unprofiled checks); (3) gap 1: proposal to the user: move the
+  remaining CudaMAnalyse users (McDegrainSharp-style scripts) to CudaMAnalyseP (fast, not CPU-exact) rather than
+  speeding up the exact search; (4) design study of the switch (device choice, fallback order, the NVIDIA-only
+  filters in a small CUDA DLL), then the release.
 - **GPU chain limited per frame on the host side** (first measured 2026-12-02: McDegrainSharp-style CudaMSuper +
   4x CudaMAnalyse + CudaMDegrain2, 1080p, RTX 5090 CUDA 33-37 fps without Prefetch, GPU mostly idle). Done since
   (mcds-host, in slang-port 2451567; 1974ab7): degrain block table on the GPU, CudaConvolution on token frames,
@@ -88,7 +88,7 @@ DTL_COMMENTS_TODO.md.
   - trymany=false after c37744f (per-candidate loop): the register pressure it caused (+20-40 % per search call with
     chroma) is fixed by 1974ab7; whether luma-only 10-bit is still 1-3 % slower than before c37744f: not re-measured.
   Gate of every change: deterministic run to run, quality against MAnalyse at the same settings (no visible loss),
-  speed (Vulkan first); CUDA == Vulkan md5 is informational only.
+  speed (Vulkan first); CUDA == Vulkan md5 kept where cheap, else ask the user before accepting a drift.
 - **Odd plane sizes** (gispos doom9 #57; GPU super takes them since 93ce504, 2026-12-11). Not ours: a frame-0
   GetFrame error crashes FFAStrans' ffmpeg (its AviSynth demuxer passes a NULL frame to avs_get_frame_props_ro).
   Won't fix (user 2026-12-11, Documentation/known_issues.md): Vulkan `meander=false` CPU fallback, CudaMAnalyse
@@ -96,8 +96,8 @@ DTL_COMMENTS_TODO.md.
 - **Vulkan CudaMAnalyse `meander=true` differs from the CPU** at YV12 528x576 8 bit pel 4, blksize 8 overlap 4
   chroma=true, isb=false (md5 8A439ECD6F7C vs CPU 5A16D718222B; CUDA = CPU; same before and after 93ce504). The odd
   sizes (526x574 etc.) and pel 1 / 2 match. Case `D_YV12_b8_528x576_p4_vecm_gpu` in profile\oddsize\run_matrix.ps1
-  (results res_new_vk.csv). Low priority (slight differences are OK): check how many vectors differ and by how much;
-  fix only if large, else correct gpu.md, which promises CPU = Vulkan output.
+  (results res_new_vk.csv). Find the cause and how many vectors differ; if an exact fix is a hassle, ask the user
+  whether the drift is acceptable (then correct gpu.md, which promises CPU = Vulkan output).
 - **Classic search (CudaMAnalyse) on Vulkan** is slower than on CUDA (2026-12-03, QTGMC Fast HD 10-bit 4:2:2: 279 vs
   580 fps; search alone 1502 vs 337 us on an RTX 5090; the diagonal search with fewer dispatches was merged since,
   613bef2). The cases the anti-diagonal search does not cover (`k_wave` / `k_wavg`: ChromaMotion, Slower and up, ...)
