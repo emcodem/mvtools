@@ -162,6 +162,15 @@ fine at HD, UHD needs checking.
 
 Decided 2026-12-12: gate (steps 1 + 2) before kernel work; name `CudaMDegrain4D`.
 
+Decided 2026-12-12, for the implementation:
+
+- numpy first, Slang after the gate. The numpy version is the gate's prototype and stays as the layer-1
+  reference. The Slang kernel is not a bit-exact port: its output must lie within a stated tolerance of numpy,
+  and its own md5 must be stable from run to run on each backend (CUDA and Vulkan need not match).
+- Stays in this repository and branch (shared token frames, GPU library API, super / vector clip formats, Slang
+  and CMake build). The numpy prototype and the test-set scripts go into `tools/mdegrain4d` in this branch: no
+  build dependency.
+
 Open:
 
 1. Go for step 1 (build the test set).
