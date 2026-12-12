@@ -103,7 +103,7 @@ uint64_t g1_clock()
         return 0;
     }
 }
-void g1_ph_add(int i, uint64_t dt, RWStructuredBuffer<int> pay, int o)
+void g1_ph_add(int i, uint64_t dt, RwBuf<int> pay, int o)
 {
     __target_switch
     {
@@ -111,11 +111,11 @@ void g1_ph_add(int i, uint64_t dt, RWStructuredBuffer<int> pay, int o)
         __intrinsic_asm "mvc_g1_ph_add($0, $1)";
     default:
         if (o >= 0)
-            InterlockedAdd(pay[o + i], int(uint(dt)));
+            buf_atomic_add(pay, o + i, int(uint(dt)));
         return;
     }
 }
-void g1_ph(int i, int tid, inout uint64_t t, RWStructuredBuffer<int> pay, int o)
+void g1_ph(int i, int tid, inout uint64_t t, RwBuf<int> pay, int o)
 {
     if (G1_PH && tid == 0)
     {
@@ -309,7 +309,7 @@ int gkey(int cnt, int vx, int vy)
 
 // the global vector of the level above, doubled (0, 0 without one), times pel (MAnalyse's global predictor in the level's
 // vector units)
-void global_of(G1Args a, RWStructuredBuffer<int> pay, out int gx, out int gy)
+void global_of(G1Args a, RwBuf<int> pay, out int gx, out int gy)
 {
     gx = 0;
     gy = a.fsh; // field-based: shifted vertically as the zero vector
@@ -325,14 +325,13 @@ void global_of(G1Args a, RWStructuredBuffer<int> pay, out int gx, out int gy)
 }
 
 // one vote of n blocks for vector code c in this level's histogram
-void hist_add(G1Args a, RWStructuredBuffer<int> pay, int c, int n)
+void hist_add(G1Args a, RwBuf<int> pay, int c, int n)
 {
     const int vx = cvx(c), vy = cvy(c);
     if (abs(vx) > GR || abs(vy) > GR)
         return;
-    int old;
-    InterlockedAdd(pay[a.o_bins + (vy + GR) * GW + vx + GR], n, old);
-    InterlockedMax(pay[a.o_gk], gkey(old + n, vx, vy));
+    const int old = buf_atomic_add(pay, a.o_bins + (vy + GR) * GW + vx + GR, n);
+    buf_atomic_max(pay, a.o_gk, gkey(old + n, vx, vy));
 }
 
 // the predictor of block (bx, by) interpolated from the vectors and SADs of the level above as MAnalyse's
@@ -409,7 +408,7 @@ void interp_of(G1Args a, IpBlk w, int x1, int y1, uint s1, int x2, int y2, uint 
     ps = int((s + (a.ov == 0 && a.ovV == 0 ? 8 : 0)) >> 4);
 }
 
-void interp_pred(G1Args a, RWStructuredBuffer<int> pay, int bx, int by, out int px, out int py, out int ps)
+void interp_pred(G1Args a, RwBuf<int> pay, int bx, int by, out int px, out int py, out int ps)
 {
     const IpBlk w = interp_blocks(a, bx, by);
     const int b1 = w.b1, b2 = w.b2, b3 = w.b3, b4 = w.b4;
@@ -421,7 +420,7 @@ void interp_pred(G1Args a, RWStructuredBuffer<int> pay, int bx, int by, out int 
 
 // the candidates of block (bx, by) (at most 8, clamped to the limits, without duplicates: the predictor, 2 x the
 // parent block's vector and its 4 neighbours, zero, the global vector) and the block's cost rules
-int make_cands(G1Args a, RWStructuredBuffer<int> pay, Lim L, int gx, int gy, int bx, int by, inout int ox[8],
+int make_cands(G1Args a, RwBuf<int> pay, Lim L, int gx, int gy, int bx, int by, inout int ox[8],
     inout int oy[8], out BCtx bc)
 {
     const int cbx = min(bx >> 1, a.cnbx - 1), cby = min(by >> 1, a.cnby - 1);
@@ -478,7 +477,7 @@ G1Args fsh_z(G1Args a, uint3 gid)
 // temporal=true: the previous frame's vector of block b of this level (clamped) as one more candidate, with the cost
 // rules of the block where it counts as a spatial predictor (SAD + the lambda term); false (the same in the whole
 // dispatch): no temporal candidate
-bool tp_cand(G1Args a, RWStructuredBuffer<int> pay, int b, Lim L, BCtx bc, out int tx, out int ty, out BCtx bt)
+bool tp_cand(G1Args a, RwBuf<int> pay, int b, Lim L, BCtx bc, out int tx, out int ty, out BCtx bt)
 {
     bt = bc;
     tx = 0;
@@ -724,7 +723,7 @@ uint luma_wave<let DCT : int, let D : int>(G1Args a, uint4 s, uint4 r, uint m)
 // over the coarsest level's blocks of (reference luma sum at vector 0 - source luma sum), truncated towards 0. The
 // coarsest level's kernel k_g1_lchg adds each block's difference d into three words: d >> 20, (d >> 10) & 1023,
 // d & 1023 (exact int32 sums for up to 2^21 blocks); the division runs in 10-bit steps (no 64-bit arithmetic).
-int luma_weight(G1Args a, RWStructuredBuffer<int> pay)
+int luma_weight(G1Args a, RwBuf<int> pay)
 {
     int h = pay[a.o_dl], m = pay[a.o_dl + 1], l = pay[a.o_dl + 2];
     m += l >> 10;
@@ -757,7 +756,7 @@ int luma_weight(G1Args a, RWStructuredBuffer<int> pay)
 }
 
 // the arguments with the level's SATD weight (DCT 1 kernels with a.o_dl >= 0; else unchanged)
-G1Args dw_of<let DCT : int>(G1Args a, RWStructuredBuffer<int> pay)
+G1Args dw_of<let DCT : int>(G1Args a, RwBuf<int> pay)
 {
     G1Args b = a;
     if (V_DCT != 0 && a.o_dl >= 0)
@@ -776,7 +775,7 @@ uint sample1<let W16 : bool>(RoBuf<uint> b1, int i)
 // dct 6 / 9, coarsest level: each block's (reference luma sum at vector 0 - source luma sum) into the three words at
 // a.o_dl (see luma_weight); one wave per block
 void lchg_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, RoBuf<uint> s1, RoBuf<uint> r1,
-    RWStructuredBuffer<int> pay)
+    RwBuf<int> pay)
 {
     const int tid = int(gtid.x), lane = tid & 31;
     const int b = int(gid.x) * 8 + (tid >> 5);
@@ -794,16 +793,16 @@ void lchg_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, RoBuf<uint> s1, 
     d = wave_sum(d);
     if (lane == 0)
     {
-        InterlockedAdd(pay[a.o_dl], d >> 20);
-        InterlockedAdd(pay[a.o_dl + 1], (d >> 10) & 1023);
-        InterlockedAdd(pay[a.o_dl + 2], d & 1023);
+        buf_atomic_add(pay, a.o_dl, d >> 20);
+        buf_atomic_add(pay, a.o_dl + 1, (d >> 10) & 1023);
+        buf_atomic_add(pay, a.o_dl + 2, d & 1023);
     }
 }
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void k_g1_lchg(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
-    uniform RoBuf<uint> s1, uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> s1, uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     lchg_body<false>(gid, gtid, a, s1, r1, pay);
 }
@@ -811,7 +810,7 @@ void k_g1_lchg(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void k_g1_lchg_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
-    uniform RoBuf<uint> s1, uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> s1, uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     lchg_body<true>(gid, gtid, a, s1, r1, pay);
 }
@@ -2229,7 +2228,7 @@ void cand_search<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
     }
 }
 
-void put_vec(G1Args a, RWStructuredBuffer<int> pay, int b, int code, uint sad)
+void put_vec(G1Args a, RwBuf<int> pay, int b, int code, uint sad)
 {
     const int o = a.o_pay + 1 + 3 * b;
     pay[o] = cvx(code);
@@ -2238,7 +2237,7 @@ void put_vec(G1Args a, RWStructuredBuffer<int> pay, int b, int code, uint sad)
     // level 0 with the rescue on: a block that k_g1_bsel would test (bad_cand) sets the list count word (cleared by
     // k_g1_clear), so k_g1_bsel can skip its scan when no block is a candidate
     if (a.words > 0 && a.brange != 0 && b > 1 && (a.bsad < 0 || int(sad) > a.bsad))
-        InterlockedOr(pay[a.o_list], 1);
+        buf_atomic_or(pay, a.o_list, 1);
 }
 
 // ---- clearing ------------------------------------------------------------------------------------------------------
@@ -2247,7 +2246,7 @@ void put_vec(G1Args a, RWStructuredBuffer<int> pay, int b, int code, uint sad)
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void k_g1_clear(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1ClrArgs p,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     const int i = int(gid.x) * 256 + int(gtid.x);
     if (i < p.nzero)
@@ -2262,7 +2261,7 @@ groupshared uint t_sad[8];
 // s4 / s1, r4 / r1: the level's source / reference plane as 16-byte and as 4-byte words (W16: 16-bit samples)
 [ForceInline] // inlined into each entry point: no call stack
 void top_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, RoBuf<uint4> s4, RoBuf<uint> s1,
-    RoBuf<uint4> r4, RoBuf<uint> r1, RWStructuredBuffer<int> pay)
+    RoBuf<uint4> r4, RoBuf<uint> r1, RwBuf<int> pay)
 {
     top_body_c<W16, false, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, s1, r1, pay);
 }
@@ -2271,7 +2270,7 @@ void top_body<let W16 : bool>(uint3 gid, uint3 gtid, G1Args a, RoBuf<uint4> s4, 
 [ForceInline]
 void top_body_c<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid, uint3 gtid, G1Args a, RoBuf<uint4> s4,
     RoBuf<uint> s1, RoBuf<uint4> r4, RoBuf<uint> r1, RoBuf<uint> cs,
-    RoBuf<uint> cr, RWStructuredBuffer<int> pay)
+    RoBuf<uint> cr, RwBuf<int> pay)
 {
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31, b = int(gid.x);
     const int bx = umod(b, a.nbx), by = udiv(b, a.nbx), x0 = bx * a.stp, y0 = by * a.stpV;
@@ -2337,7 +2336,7 @@ void top_body_c<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let 
 [numthreads(256, 1, 1)]
 void k_g1_top(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     top_body<false>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
@@ -2346,7 +2345,7 @@ void k_g1_top(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1A
 [numthreads(256, 1, 1)]
 void k_g1_top_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     top_body<true>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
@@ -2357,7 +2356,7 @@ groupshared int p_code[8];
 
 [ForceInline] // inlined into each entry point: no call stack
 void plain_body<let W16 : bool, let PEL : int>(uint3 gid, uint3 gtid, G1Args a, RoBuf<uint4> s4,
-    RoBuf<uint> s1, REF_PARAMS, RWStructuredBuffer<int> pay)
+    RoBuf<uint> s1, REF_PARAMS, RwBuf<int> pay)
 {
     plain_body_c<W16, PEL, false, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, s1, r1, pay);
 }
@@ -2366,7 +2365,7 @@ void plain_body<let W16 : bool, let PEL : int>(uint3 gid, uint3 gtid, G1Args a, 
 [ForceInline]
 void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid, uint3 gtid, G1Args a_in,
     RoBuf<uint4> s4, RoBuf<uint> s1, REF_PARAMS, RoBuf<uint> cs, RoBuf<uint> cr,
-    RWStructuredBuffer<int> pay)
+    RwBuf<int> pay)
 {
     const G1Args a = dw_of<DCT>(fsh_z(a_in, gid), pay);
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31;
@@ -2439,7 +2438,7 @@ void plain_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, le
 [numthreads(256, 1, 1)]
 void k_g1_plain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     plain_body<false, 1>(gid, gtid, a, s4, s1, REF_ONE, pay);
 }
@@ -2448,7 +2447,7 @@ void k_g1_plain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
 [numthreads(256, 1, 1)]
 void k_g1_plain_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     plain_body<true, 1>(gid, gtid, a, s4, s1, REF_ONE, pay);
 }
@@ -2527,7 +2526,7 @@ void grp_min<let NW : int>(int warp, int lane, inout uint64_t best, inout uint b
 // over the waves (position k + wave, k += NW), the same positions in every form
 [ForceInline] // inlined into each entry point: no call stack
 void pgrp_body<let W16 : bool, let NW : int>(uint3 gid, uint3 gtid, G1Args a, RoBuf<uint4> s4, RoBuf<uint> s1,
-    RoBuf<uint4> r4, RoBuf<uint> r1, RWStructuredBuffer<int> pay)
+    RoBuf<uint4> r4, RoBuf<uint> r1, RwBuf<int> pay)
 {
     pgrp_body_c<W16, NW, false, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, s1, r1, pay);
 }
@@ -2536,7 +2535,7 @@ void pgrp_body<let W16 : bool, let NW : int>(uint3 gid, uint3 gtid, G1Args a, Ro
 [ForceInline]
 void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid, uint3 gtid, G1Args a_in, RoBuf<uint4> s4,
     RoBuf<uint> s1, RoBuf<uint4> r4, RoBuf<uint> r1, RoBuf<uint> cs,
-    RoBuf<uint> cr, RWStructuredBuffer<int> pay)
+    RoBuf<uint> cr, RwBuf<int> pay)
 {
     const G1Args a = dw_of<DCT>(a_in, pay);
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31, b = int(gid.x), nblk = a.nbx * a.nby;
@@ -2687,7 +2686,7 @@ void pgrp_body_c<let W16 : bool, let NW : int, let CH : bool, let BK : int, let 
 [numthreads(256, 1, 1)]
 void k_g1_pgrp(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     pgrp_body<false, 8>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
@@ -2696,7 +2695,7 @@ void k_g1_pgrp(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1
 [numthreads(128, 1, 1)]
 void k_g1_pgrp4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     pgrp_body<false, 4>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
@@ -2705,7 +2704,7 @@ void k_g1_pgrp4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
 [numthreads(256, 1, 1)]
 void k_g1_pgrp_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     pgrp_body<true, 8>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
@@ -2714,7 +2713,7 @@ void k_g1_pgrp_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 [numthreads(128, 1, 1)]
 void k_g1_pgrp4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     pgrp_body<true, 4>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
@@ -2727,7 +2726,7 @@ void k_g1_plain_p2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
-    uniform RoBuf<uint> r1d, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1d, uniform RwBuf<int> pay)
 {
     plain_body<false, 2>(gid, gtid, a, s4, s1, REF_ARGS, pay);
 }
@@ -2738,7 +2737,7 @@ void k_g1_plain_p2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
-    uniform RoBuf<uint> r1d, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1d, uniform RwBuf<int> pay)
 {
     plain_body<true, 2>(gid, gtid, a, s4, s1, REF_ARGS, pay);
 }
@@ -3363,7 +3362,7 @@ void box_eval<let R : int, let NP : int>(G1Args a, int b, Lim L, uint acc[NP], i
 
 [ForceInline] // inlined into each entry point: no call stack
 void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a, RoBuf<uint4> s4, RoBuf<uint> s1,
-    RoBuf<uint4> r4, RoBuf<uint> r1, RWStructuredBuffer<int> pay)
+    RoBuf<uint4> r4, RoBuf<uint> r1, RwBuf<int> pay)
 {
     cells_body_c<W16, MODE, false, 0>(gid, gtid, a, s4, s1, r4, r1, s1, r1, pay);
 }
@@ -3372,7 +3371,7 @@ void cells_body<let W16 : bool, let MODE : int>(uint3 gid, uint3 gtid, G1Args a,
 [ForceInline]
 void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(uint3 gid, uint3 gtid, G1Args a, RoBuf<uint4> s4,
     RoBuf<uint> s1, RoBuf<uint4> r4, RoBuf<uint> r1, RoBuf<uint> cs,
-    RoBuf<uint> cr, RWStructuredBuffer<int> pay)
+    RoBuf<uint> cr, RwBuf<int> pay)
 {
     const int tid = int(gtid.x), tx = int(gid.x), ty = int(gid.y);
     const int X0 = tx * 64, Y0 = ty * 64;
@@ -3894,7 +3893,7 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
 [numthreads(256, 1, 1)]
 void k_g1_cells(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     cells_body<false, 0>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
@@ -3903,7 +3902,7 @@ void k_g1_cells(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
 [numthreads(256, 1, 1)]
 void k_g1_cells_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     cells_body<true, 0>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
@@ -3912,7 +3911,7 @@ void k_g1_cells_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 [numthreads(256, 1, 1)]
 void k_g1_cells_b2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     cells_body<false, 1>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
@@ -3921,7 +3920,7 @@ void k_g1_cells_b2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 [numthreads(256, 1, 1)]
 void k_g1_cells_b2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     cells_body<true, 1>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
@@ -3930,7 +3929,7 @@ void k_g1_cells_b2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 [numthreads(256, 1, 1)]
 void k_g1_cells_g(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     cells_body<false, 2>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
@@ -3939,7 +3938,7 @@ void k_g1_cells_g(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 [numthreads(256, 1, 1)]
 void k_g1_cells_g_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     cells_body<true, 2>(gid, gtid, a, s4, s1, r4, r1, pay);
 }
@@ -3963,7 +3962,7 @@ int scan_blk(G1Args a, int sidx)
 }
 
 // a candidate of the rescue: from the third block on, SAD above bsad (the lowest threshold)
-bool bad_cand(G1Args a, RWStructuredBuffer<int> pay, int b)
+bool bad_cand(G1Args a, RwBuf<int> pay, int b)
 {
     const int sad = pay[a.o_pay + 1 + 3 * b + 2];
     return b > 1 && (a.bsad < 0 || sad > a.bsad);
@@ -3974,7 +3973,7 @@ bool bad_cand(G1Args a, RWStructuredBuffer<int> pay, int b)
 // of a span of 32768 scan positions with independent loads (chunk c of 1024 positions: bit c); only the chunks with
 // candidates (usually none) are then walked in scan order by one thread.
 [ForceInline] // inlined into each entry point: no call stack
-void bsel_body(uint3 gtid, G1Args a, RWStructuredBuffer<int> pay)
+void bsel_body(uint3 gtid, G1Args a, RwBuf<int> pay)
 {
     const int tid = int(gtid.x), nblk = a.nbx * a.nby;
     // no candidate at all (the flag put_vec sets at level 0): an empty list without the scan
@@ -4043,7 +4042,7 @@ void bsel_body(uint3 gtid, G1Args a, RWStructuredBuffer<int> pay)
 
 [shader("compute")]
 [numthreads(1024, 1, 1)]
-void k_g1_bsel(uint3 gtid : SV_GroupThreadID, uniform G1Args a, uniform RWStructuredBuffer<int> pay)
+void k_g1_bsel(uint3 gtid : SV_GroupThreadID, uniform G1Args a, uniform RwBuf<int> pay)
 {
     bsel_body(gtid, a, pay);
 }
@@ -4254,7 +4253,7 @@ void bres_eval<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let D
 // positions of a step spread over the group. Each block writes only its own vector.
 [ForceInline] // inlined into each entry point: no call stack
 void bres_body<let W16 : bool, let PEL : int>(uint3 gid, uint3 gtid, G1Args a, RoBuf<uint4> s4,
-    RoBuf<uint> s1, REF_PARAMS, RWStructuredBuffer<int> pay)
+    RoBuf<uint> s1, REF_PARAMS, RwBuf<int> pay)
 {
     bres_body_c<W16, PEL, false, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, s1, r1, pay);
 }
@@ -4263,7 +4262,7 @@ void bres_body<let W16 : bool, let PEL : int>(uint3 gid, uint3 gtid, G1Args a, R
 [ForceInline]
 void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid, uint3 gtid, G1Args a_in,
     RoBuf<uint4> s4, RoBuf<uint> s1, REF_PARAMS, RoBuf<uint> cs, RoBuf<uint> cr,
-    RWStructuredBuffer<int> pay)
+    RwBuf<int> pay)
 {
     const G1Args a = dw_of<DCT>(fsh_z(a_in, gid), pay);
     const int tid = int(gtid.x);
@@ -4436,7 +4435,7 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
 [numthreads(64, 1, 1)]
 void k_g1_bres(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     bres_body<false, 1>(gid, gtid, a, s4, s1, REF_ONE, pay);
 }
@@ -4445,7 +4444,7 @@ void k_g1_bres(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1
 [numthreads(64, 1, 1)]
 void k_g1_bres_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
-    uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1, uniform RwBuf<int> pay)
 {
     bres_body<true, 1>(gid, gtid, a, s4, s1, REF_ONE, pay);
 }
@@ -4457,7 +4456,7 @@ void k_g1_bres_p2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
-    uniform RoBuf<uint> r1d, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1d, uniform RwBuf<int> pay)
 {
     bres_body<false, 2>(gid, gtid, a, s4, s1, REF_ARGS, pay);
 }
@@ -4468,7 +4467,7 @@ void k_g1_bres_p2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
-    uniform RoBuf<uint> r1d, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1d, uniform RwBuf<int> pay)
 {
     bres_body<true, 2>(gid, gtid, a, s4, s1, REF_ARGS, pay);
 }
@@ -4479,26 +4478,25 @@ void k_g1_bres_p2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 // payload buffer), so each payload is bit-identical to a single search. Planes: s4 / s1 frame A's level plane, r4 / r1
 // frame B's; pel 2: r4h..r1d B's sub-sample planes, q4h..q1d A's. The choice depends only on z, the same in the whole
 // group, so the group barriers of the bodies are reached by every thread of the group.
-// The buffers are picked by z before one call of the body (one copy of its code in the binary): CUDA device pointers;
-// on SPIR-V the read-only planes are device addresses (MVG_BUF_ADDR), picked once, and pay / pay2 stay descriptors,
-// which slangc cannot hold in a variable: it turns each access of xp (and each non-inlined call that takes it) into a
-// branch on z1 between pay and pay2 (its warning E56021 about that branch is harmless here: z1 is the same for the
-// whole group, so no group or subgroup operation is reached by part of a group).
+// The buffers are picked by z once, before one call of the body (one copy of its code in the binary): CUDA device
+// pointers, on SPIR-V device addresses (RoBuf / RwBuf with MVG_BUF_ADDR), the payload buffers included. (A storage
+// buffer descriptor cannot be held in a variable: slangc would branch on z between the two descriptors at every
+// access, copying the body's code at each.)
 #define PAIR_PEL1 uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, \
-    uniform RoBuf<uint4> r4, uniform RoBuf<uint> r1, uniform RWStructuredBuffer<int> pay, \
-    uniform RWStructuredBuffer<int> pay2
+    uniform RoBuf<uint4> r4, uniform RoBuf<uint> r1, uniform RwBuf<int> pay, \
+    uniform RwBuf<int> pay2
 #define PAIR_PEL2 uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, \
     uniform RoBuf<uint4> r4, uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, \
     uniform RoBuf<uint> r1h, uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, \
     uniform RoBuf<uint4> r4d, uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, \
     uniform RoBuf<uint> q1h, uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, \
-    uniform RoBuf<uint4> q4d, uniform RoBuf<uint> q1d, uniform RWStructuredBuffer<int> pay, \
-    uniform RWStructuredBuffer<int> pay2
+    uniform RoBuf<uint4> q4d, uniform RoBuf<uint> q1d, uniform RwBuf<int> pay, \
+    uniform RwBuf<int> pay2
 // the search's buffers (x...): z 0 as given, z 1 with the frames swapped
 #define PAIR_SEL1 const bool z1 = gid.z != 0; \
     RoBuf<uint4> xs4 = z1 ? r4 : s4; RoBuf<uint> xs1 = z1 ? r1 : s1; \
     RoBuf<uint4> xr4 = z1 ? s4 : r4; RoBuf<uint> xr1 = z1 ? s1 : r1; \
-    RWStructuredBuffer<int> xp = z1 ? pay2 : pay;
+    RwBuf<int> xp = z1 ? pay2 : pay;
 #define PAIR_SEL2 PAIR_SEL1 \
     RoBuf<uint4> xr4h = z1 ? q4h : r4h; RoBuf<uint> xr1h = z1 ? q1h : r1h; \
     RoBuf<uint4> xr4v = z1 ? q4v : r4v; RoBuf<uint> xr1v = z1 ? q1v : r1v; \
@@ -4509,16 +4507,12 @@ void k_g1_bres_p2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void k_g1_clear_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1ClrArgs p,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     const int i = int(gid.x) * 256 + int(gtid.x);
+    RwBuf<int> xp = gid.z != 0 ? pay2 : pay;
     if (i < p.nzero)
-    {
-        if (gid.z == 0)
-            pay[p.o_zero + i] = 0;
-        else
-            pay2[p.o_zero + i] = 0;
-    }
+        xp[p.o_zero + i] = 0;
 }
 
 [shader("compute")]
@@ -4620,9 +4614,9 @@ void k_g1_cells_g_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 [shader("compute")]
 [numthreads(1024, 1, 1)]
 void k_g1_bsel_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
-    RWStructuredBuffer<int> xp = gid.z != 0 ? pay2 : pay;
+    RwBuf<int> xp = gid.z != 0 ? pay2 : pay;
     bsel_body(gtid, a, xp);
 }
 
@@ -4699,7 +4693,7 @@ void k_g1_pgrp4_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_top_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -4709,7 +4703,7 @@ void k_g1_top_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
 void k_g1_top_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -4719,7 +4713,7 @@ void k_g1_top_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_top_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -4732,7 +4726,7 @@ void k_g1_top_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_top_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -4745,7 +4739,7 @@ void k_g1_top_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_plain_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -4755,7 +4749,7 @@ void k_g1_plain_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_plain_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -4765,7 +4759,7 @@ void k_g1_plain_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_plain_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -4778,7 +4772,7 @@ void k_g1_plain_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_plain_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -4791,7 +4785,7 @@ void k_g1_plain_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_pgrp_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -4801,7 +4795,7 @@ void k_g1_pgrp_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_pgrp_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -4811,7 +4805,7 @@ void k_g1_pgrp_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -4824,7 +4818,7 @@ void k_g1_pgrp_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -4837,7 +4831,7 @@ void k_g1_pgrp_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_pgrp4_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -4847,7 +4841,7 @@ void k_g1_pgrp4_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_pgrp4_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -4857,7 +4851,7 @@ void k_g1_pgrp4_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp4_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -4870,7 +4864,7 @@ void k_g1_pgrp4_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp4_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -4885,7 +4879,7 @@ void k_g1_plain_p2_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -4897,7 +4891,7 @@ void k_g1_plain_p2_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -4911,7 +4905,7 @@ void k_g1_plain_p2_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -4928,7 +4922,7 @@ void k_g1_plain_p2_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -4941,7 +4935,7 @@ void k_g1_plain_p2_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
 void k_g1_cells_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     cells_body_c<false, 0, true, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -4951,7 +4945,7 @@ void k_g1_cells_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_cells_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     cells_body_c<true, 0, true, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -4961,7 +4955,7 @@ void k_g1_cells_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_cells_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -4974,7 +4968,7 @@ void k_g1_cells_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_cells_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -4987,7 +4981,7 @@ void k_g1_cells_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_cells_b2_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     cells_body_c<false, 1, true, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -4997,7 +4991,7 @@ void k_g1_cells_b2_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_cells_b2_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     cells_body_c<true, 1, true, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5007,7 +5001,7 @@ void k_g1_cells_b2_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_cells_b2_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5020,7 +5014,7 @@ void k_g1_cells_b2_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_cells_b2_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5033,7 +5027,7 @@ void k_g1_cells_b2_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
 void k_g1_cells_g_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     cells_body_c<false, 2, true, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5043,7 +5037,7 @@ void k_g1_cells_g_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_cells_g_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     cells_body_c<true, 2, true, 0>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5053,7 +5047,7 @@ void k_g1_cells_g_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_cells_g_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5066,7 +5060,7 @@ void k_g1_cells_g_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_cells_g_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5079,7 +5073,7 @@ void k_g1_cells_g_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 void k_g1_bres_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -5089,7 +5083,7 @@ void k_g1_bres_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_bres_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -5099,7 +5093,7 @@ void k_g1_bres_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_bres_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5112,7 +5106,7 @@ void k_g1_bres_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_bres_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5127,7 +5121,7 @@ void k_g1_bres_p2_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -5139,7 +5133,7 @@ void k_g1_bres_p2_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -5153,7 +5147,7 @@ void k_g1_bres_p2_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5170,7 +5164,7 @@ void k_g1_bres_p2_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5186,7 +5180,7 @@ void k_g1_bres_p2_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 void k_g1_top_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5196,7 +5190,7 @@ void k_g1_top_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
 void k_g1_top_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5206,7 +5200,7 @@ void k_g1_top_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_top_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5219,7 +5213,7 @@ void k_g1_top_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_top_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5232,7 +5226,7 @@ void k_g1_top_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_plain_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -5242,7 +5236,7 @@ void k_g1_plain_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_plain_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -5252,7 +5246,7 @@ void k_g1_plain_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_plain_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5265,7 +5259,7 @@ void k_g1_plain_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_plain_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5278,7 +5272,7 @@ void k_g1_plain_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_pgrp_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5288,7 +5282,7 @@ void k_g1_pgrp_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_pgrp_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5298,7 +5292,7 @@ void k_g1_pgrp_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5311,7 +5305,7 @@ void k_g1_pgrp_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5324,7 +5318,7 @@ void k_g1_pgrp_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_pgrp4_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5334,7 +5328,7 @@ void k_g1_pgrp4_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_pgrp4_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5344,7 +5338,7 @@ void k_g1_pgrp4_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp4_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5357,7 +5351,7 @@ void k_g1_pgrp4_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp4_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5372,7 +5366,7 @@ void k_g1_plain_p2_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -5384,7 +5378,7 @@ void k_g1_plain_p2_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -5398,7 +5392,7 @@ void k_g1_plain_p2_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5415,7 +5409,7 @@ void k_g1_plain_p2_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5428,7 +5422,7 @@ void k_g1_plain_p2_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
 void k_g1_bres_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -5438,7 +5432,7 @@ void k_g1_bres_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_bres_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -5448,7 +5442,7 @@ void k_g1_bres_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_bres_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5461,7 +5455,7 @@ void k_g1_bres_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_bres_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5476,7 +5470,7 @@ void k_g1_bres_p2_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -5488,7 +5482,7 @@ void k_g1_bres_p2_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -5502,7 +5496,7 @@ void k_g1_bres_p2_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5519,7 +5513,7 @@ void k_g1_bres_p2_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5532,7 +5526,7 @@ void k_g1_bres_p2_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 void k_g1_top_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5542,7 +5536,7 @@ void k_g1_top_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_top_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5552,7 +5546,7 @@ void k_g1_top_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_top_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5565,7 +5559,7 @@ void k_g1_top_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_top_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5578,7 +5572,7 @@ void k_g1_top_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_plain_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -5588,7 +5582,7 @@ void k_g1_plain_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_plain_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -5598,7 +5592,7 @@ void k_g1_plain_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_plain_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5611,7 +5605,7 @@ void k_g1_plain_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_plain_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5624,7 +5618,7 @@ void k_g1_plain_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
 void k_g1_pgrp_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5634,7 +5628,7 @@ void k_g1_pgrp_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_pgrp_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5644,7 +5638,7 @@ void k_g1_pgrp_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5657,7 +5651,7 @@ void k_g1_pgrp_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5670,7 +5664,7 @@ void k_g1_pgrp_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_pgrp4_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5680,7 +5674,7 @@ void k_g1_pgrp4_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_pgrp4_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5690,7 +5684,7 @@ void k_g1_pgrp4_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp4_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5703,7 +5697,7 @@ void k_g1_pgrp4_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp4_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5718,7 +5712,7 @@ void k_g1_plain_p2_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -5730,7 +5724,7 @@ void k_g1_plain_p2_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -5744,7 +5738,7 @@ void k_g1_plain_p2_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5761,7 +5755,7 @@ void k_g1_plain_p2_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5774,7 +5768,7 @@ void k_g1_plain_p2_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
 void k_g1_bres_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -5784,7 +5778,7 @@ void k_g1_bres_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_bres_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -5794,7 +5788,7 @@ void k_g1_bres_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_bres_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5807,7 +5801,7 @@ void k_g1_bres_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_bres_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5822,7 +5816,7 @@ void k_g1_bres_p2_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -5834,7 +5828,7 @@ void k_g1_bres_p2_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -5848,7 +5842,7 @@ void k_g1_bres_p2_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5865,7 +5859,7 @@ void k_g1_bres_p2_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5881,7 +5875,7 @@ void k_g1_bres_p2_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
 void k_g1_top_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5891,7 +5885,7 @@ void k_g1_top_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
 void k_g1_top_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5901,7 +5895,7 @@ void k_g1_top_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_top_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5914,7 +5908,7 @@ void k_g1_top_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_top_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5927,7 +5921,7 @@ void k_g1_top_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_plain_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -5937,7 +5931,7 @@ void k_g1_plain_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_plain_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -5947,7 +5941,7 @@ void k_g1_plain_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_plain_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5960,7 +5954,7 @@ void k_g1_plain_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_plain_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -5973,7 +5967,7 @@ void k_g1_plain_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_pgrp_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5983,7 +5977,7 @@ void k_g1_pgrp_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_pgrp_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -5993,7 +5987,7 @@ void k_g1_pgrp_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6006,7 +6000,7 @@ void k_g1_pgrp_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6019,7 +6013,7 @@ void k_g1_pgrp_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_pgrp4_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -6029,7 +6023,7 @@ void k_g1_pgrp4_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_pgrp4_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -6039,7 +6033,7 @@ void k_g1_pgrp4_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp4_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6052,7 +6046,7 @@ void k_g1_pgrp4_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp4_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6067,7 +6061,7 @@ void k_g1_plain_p2_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6079,7 +6073,7 @@ void k_g1_plain_p2_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6093,7 +6087,7 @@ void k_g1_plain_p2_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6110,7 +6104,7 @@ void k_g1_plain_p2_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6123,7 +6117,7 @@ void k_g1_plain_p2_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
 void k_g1_bres_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -6133,7 +6127,7 @@ void k_g1_bres_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_bres_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -6143,7 +6137,7 @@ void k_g1_bres_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_bres_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6156,7 +6150,7 @@ void k_g1_bres_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_bres_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6171,7 +6165,7 @@ void k_g1_bres_p2_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6183,7 +6177,7 @@ void k_g1_bres_p2_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6197,7 +6191,7 @@ void k_g1_bres_p2_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6214,7 +6208,7 @@ void k_g1_bres_p2_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6227,7 +6221,7 @@ void k_g1_bres_p2_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 void k_g1_top_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -6237,7 +6231,7 @@ void k_g1_top_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_top_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -6247,7 +6241,7 @@ void k_g1_top_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_top_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6260,7 +6254,7 @@ void k_g1_top_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_top_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6273,7 +6267,7 @@ void k_g1_top_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_plain_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -6283,7 +6277,7 @@ void k_g1_plain_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_plain_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -6293,7 +6287,7 @@ void k_g1_plain_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_plain_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6306,7 +6300,7 @@ void k_g1_plain_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_plain_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6319,7 +6313,7 @@ void k_g1_plain_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
 void k_g1_pgrp_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -6329,7 +6323,7 @@ void k_g1_pgrp_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_pgrp_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -6339,7 +6333,7 @@ void k_g1_pgrp_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6352,7 +6346,7 @@ void k_g1_pgrp_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6365,7 +6359,7 @@ void k_g1_pgrp_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_pgrp4_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -6375,7 +6369,7 @@ void k_g1_pgrp4_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_pgrp4_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -6385,7 +6379,7 @@ void k_g1_pgrp4_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp4_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6398,7 +6392,7 @@ void k_g1_pgrp4_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp4_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6413,7 +6407,7 @@ void k_g1_plain_p2_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6425,7 +6419,7 @@ void k_g1_plain_p2_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6439,7 +6433,7 @@ void k_g1_plain_p2_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6456,7 +6450,7 @@ void k_g1_plain_p2_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6469,7 +6463,7 @@ void k_g1_plain_p2_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
 void k_g1_bres_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -6479,7 +6473,7 @@ void k_g1_bres_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_bres_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -6489,7 +6483,7 @@ void k_g1_bres_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_bres_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6502,7 +6496,7 @@ void k_g1_bres_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_bres_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL1
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6517,7 +6511,7 @@ void k_g1_bres_p2_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6529,7 +6523,7 @@ void k_g1_bres_p2_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6543,7 +6537,7 @@ void k_g1_bres_p2_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6560,7 +6554,7 @@ void k_g1_bres_p2_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6578,7 +6572,7 @@ void k_g1_plain_p4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
-    uniform RoBuf<uint> r1d, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1d, uniform RwBuf<int> pay)
 {
     plain_body<false, 4>(gid, gtid, a, s4, s1, REF_ARGS, pay);
 }
@@ -6589,7 +6583,7 @@ void k_g1_plain_p4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
-    uniform RoBuf<uint> r1d, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1d, uniform RwBuf<int> pay)
 {
     plain_body<true, 4>(gid, gtid, a, s4, s1, REF_ARGS, pay);
 }
@@ -6600,7 +6594,7 @@ void k_g1_bres_p4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
-    uniform RoBuf<uint> r1d, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1d, uniform RwBuf<int> pay)
 {
     bres_body<false, 4>(gid, gtid, a, s4, s1, REF_ARGS, pay);
 }
@@ -6611,7 +6605,7 @@ void k_g1_bres_p4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
-    uniform RoBuf<uint> r1d, uniform RWStructuredBuffer<int> pay)
+    uniform RoBuf<uint> r1d, uniform RwBuf<int> pay)
 {
     bres_body<true, 4>(gid, gtid, a, s4, s1, REF_ARGS, pay);
 }
@@ -6655,7 +6649,7 @@ void k_g1_plain_p4_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6667,7 +6661,7 @@ void k_g1_plain_p4_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6681,7 +6675,7 @@ void k_g1_plain_p4_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6698,7 +6692,7 @@ void k_g1_plain_p4_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6713,7 +6707,7 @@ void k_g1_bres_p4_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6725,7 +6719,7 @@ void k_g1_bres_p4_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6739,7 +6733,7 @@ void k_g1_bres_p4_c_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6756,7 +6750,7 @@ void k_g1_bres_p4_c_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6771,7 +6765,7 @@ void k_g1_plain_p4_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6783,7 +6777,7 @@ void k_g1_plain_p4_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6797,7 +6791,7 @@ void k_g1_plain_p4_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6814,7 +6808,7 @@ void k_g1_plain_p4_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6829,7 +6823,7 @@ void k_g1_bres_p4_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6841,7 +6835,7 @@ void k_g1_bres_p4_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6855,7 +6849,7 @@ void k_g1_bres_p4_b_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6872,7 +6866,7 @@ void k_g1_bres_p4_b_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6887,7 +6881,7 @@ void k_g1_plain_p4_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6899,7 +6893,7 @@ void k_g1_plain_p4_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6913,7 +6907,7 @@ void k_g1_plain_p4_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6930,7 +6924,7 @@ void k_g1_plain_p4_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6945,7 +6939,7 @@ void k_g1_bres_p4_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6957,7 +6951,7 @@ void k_g1_bres_p4_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -6971,7 +6965,7 @@ void k_g1_bres_p4_bc_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -6988,7 +6982,7 @@ void k_g1_bres_p4_bc_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -7003,7 +6997,7 @@ void k_g1_plain_p4_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7015,7 +7009,7 @@ void k_g1_plain_p4_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7029,7 +7023,7 @@ void k_g1_plain_p4_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -7046,7 +7040,7 @@ void k_g1_plain_p4_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -7061,7 +7055,7 @@ void k_g1_bres_p4_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7073,7 +7067,7 @@ void k_g1_bres_p4_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7087,7 +7081,7 @@ void k_g1_bres_p4_e_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -7104,7 +7098,7 @@ void k_g1_bres_p4_e_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -7119,7 +7113,7 @@ void k_g1_plain_p4_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7131,7 +7125,7 @@ void k_g1_plain_p4_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7145,7 +7139,7 @@ void k_g1_plain_p4_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -7162,7 +7156,7 @@ void k_g1_plain_p4_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -7177,7 +7171,7 @@ void k_g1_bres_p4_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7189,7 +7183,7 @@ void k_g1_bres_p4_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7203,7 +7197,7 @@ void k_g1_bres_p4_ec_x2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -7220,7 +7214,7 @@ void k_g1_bres_p4_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1d, uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h,
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d,
     uniform RoBuf<uint> q1d, uniform RoBuf<uint> ca, uniform RoBuf<uint> cb,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2)
+    uniform RwBuf<int> pay, uniform RwBuf<int> pay2)
 {
     PAIR_SEL2
     RoBuf<uint> xcs = z1 ? cb : ca;
@@ -7236,7 +7230,7 @@ void k_g1_bres_p4_ec_x2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
 void k_g1_top_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7246,7 +7240,7 @@ void k_g1_top_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
 void k_g1_top_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7256,7 +7250,7 @@ void k_g1_top_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_top_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7266,7 +7260,7 @@ void k_g1_top_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_top_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7276,7 +7270,7 @@ void k_g1_top_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_top_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7286,7 +7280,7 @@ void k_g1_top_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_top_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7296,7 +7290,7 @@ void k_g1_top_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_top_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7306,7 +7300,7 @@ void k_g1_top_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_top_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7316,7 +7310,7 @@ void k_g1_top_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_top_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7326,7 +7320,7 @@ void k_g1_top_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_top_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7336,7 +7330,7 @@ void k_g1_top_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_top_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7346,7 +7340,7 @@ void k_g1_top_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_top_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7356,7 +7350,7 @@ void k_g1_top_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_plain_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -7366,7 +7360,7 @@ void k_g1_plain_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_plain_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -7376,7 +7370,7 @@ void k_g1_plain_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_plain_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -7386,7 +7380,7 @@ void k_g1_plain_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_plain_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -7396,7 +7390,7 @@ void k_g1_plain_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_plain_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -7406,7 +7400,7 @@ void k_g1_plain_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_plain_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -7416,7 +7410,7 @@ void k_g1_plain_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_plain_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -7426,7 +7420,7 @@ void k_g1_plain_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_plain_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -7436,7 +7430,7 @@ void k_g1_plain_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_plain_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -7446,7 +7440,7 @@ void k_g1_plain_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_plain_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -7456,7 +7450,7 @@ void k_g1_plain_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_plain_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -7466,7 +7460,7 @@ void k_g1_plain_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_plain_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -7476,7 +7470,7 @@ void k_g1_plain_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_pgrp_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7486,7 +7480,7 @@ void k_g1_pgrp_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_pgrp_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7496,7 +7490,7 @@ void k_g1_pgrp_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7506,7 +7500,7 @@ void k_g1_pgrp_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_pgrp_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7516,7 +7510,7 @@ void k_g1_pgrp_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7526,7 +7520,7 @@ void k_g1_pgrp_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_pgrp_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7536,7 +7530,7 @@ void k_g1_pgrp_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7546,7 +7540,7 @@ void k_g1_pgrp_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7556,7 +7550,7 @@ void k_g1_pgrp_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_pgrp_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7566,7 +7560,7 @@ void k_g1_pgrp_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_pgrp_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7576,7 +7570,7 @@ void k_g1_pgrp_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7586,7 +7580,7 @@ void k_g1_pgrp_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7596,7 +7590,7 @@ void k_g1_pgrp_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_pgrp4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7606,7 +7600,7 @@ void k_g1_pgrp4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_pgrp4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7616,7 +7610,7 @@ void k_g1_pgrp4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp4_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7626,7 +7620,7 @@ void k_g1_pgrp4_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp4_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7636,7 +7630,7 @@ void k_g1_pgrp4_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_pgrp4_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7646,7 +7640,7 @@ void k_g1_pgrp4_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp4_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7656,7 +7650,7 @@ void k_g1_pgrp4_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_pgrp4_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7666,7 +7660,7 @@ void k_g1_pgrp4_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp4_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7676,7 +7670,7 @@ void k_g1_pgrp4_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_pgrp4_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7686,7 +7680,7 @@ void k_g1_pgrp4_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp4_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7696,7 +7690,7 @@ void k_g1_pgrp4_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_pgrp4_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7706,7 +7700,7 @@ void k_g1_pgrp4_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp4_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -7718,7 +7712,7 @@ void k_g1_plain_p2_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7730,7 +7724,7 @@ void k_g1_plain_p2_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7742,7 +7736,7 @@ void k_g1_plain_p2_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7754,7 +7748,7 @@ void k_g1_plain_p2_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7766,7 +7760,7 @@ void k_g1_plain_p2_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7778,7 +7772,7 @@ void k_g1_plain_p2_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7790,7 +7784,7 @@ void k_g1_plain_p2_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7802,7 +7796,7 @@ void k_g1_plain_p2_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7814,7 +7808,7 @@ void k_g1_plain_p2_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7826,7 +7820,7 @@ void k_g1_plain_p2_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7838,7 +7832,7 @@ void k_g1_plain_p2_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7850,7 +7844,7 @@ void k_g1_plain_p2_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7862,7 +7856,7 @@ void k_g1_plain_p4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7874,7 +7868,7 @@ void k_g1_plain_p4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7886,7 +7880,7 @@ void k_g1_plain_p4_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7898,7 +7892,7 @@ void k_g1_plain_p4_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7910,7 +7904,7 @@ void k_g1_plain_p4_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7922,7 +7916,7 @@ void k_g1_plain_p4_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7934,7 +7928,7 @@ void k_g1_plain_p4_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7946,7 +7940,7 @@ void k_g1_plain_p4_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7958,7 +7952,7 @@ void k_g1_plain_p4_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7970,7 +7964,7 @@ void k_g1_plain_p4_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7982,7 +7976,7 @@ void k_g1_plain_p4_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -7994,7 +7988,7 @@ void k_g1_plain_p4_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8004,7 +7998,7 @@ void k_g1_plain_p4_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
 void k_g1_bres_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8014,7 +8008,7 @@ void k_g1_bres_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_bres_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8024,7 +8018,7 @@ void k_g1_bres_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_bres_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8034,7 +8028,7 @@ void k_g1_bres_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_bres_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8044,7 +8038,7 @@ void k_g1_bres_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_bres_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8054,7 +8048,7 @@ void k_g1_bres_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_bres_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8064,7 +8058,7 @@ void k_g1_bres_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_bres_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8074,7 +8068,7 @@ void k_g1_bres_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_bres_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8084,7 +8078,7 @@ void k_g1_bres_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_bres_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8094,7 +8088,7 @@ void k_g1_bres_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_bres_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8104,7 +8098,7 @@ void k_g1_bres_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_bres_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8114,7 +8108,7 @@ void k_g1_bres_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_bres_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8126,7 +8120,7 @@ void k_g1_bres_p2_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8138,7 +8132,7 @@ void k_g1_bres_p2_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8150,7 +8144,7 @@ void k_g1_bres_p2_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8162,7 +8156,7 @@ void k_g1_bres_p2_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8174,7 +8168,7 @@ void k_g1_bres_p2_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8186,7 +8180,7 @@ void k_g1_bres_p2_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8198,7 +8192,7 @@ void k_g1_bres_p2_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8210,7 +8204,7 @@ void k_g1_bres_p2_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8222,7 +8216,7 @@ void k_g1_bres_p2_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8234,7 +8228,7 @@ void k_g1_bres_p2_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8246,7 +8240,7 @@ void k_g1_bres_p2_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8258,7 +8252,7 @@ void k_g1_bres_p2_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8270,7 +8264,7 @@ void k_g1_bres_p4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8282,7 +8276,7 @@ void k_g1_bres_p4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8294,7 +8288,7 @@ void k_g1_bres_p4_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8306,7 +8300,7 @@ void k_g1_bres_p4_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8318,7 +8312,7 @@ void k_g1_bres_p4_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8330,7 +8324,7 @@ void k_g1_bres_p4_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8342,7 +8336,7 @@ void k_g1_bres_p4_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8354,7 +8348,7 @@ void k_g1_bres_p4_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8366,7 +8360,7 @@ void k_g1_bres_p4_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8378,7 +8372,7 @@ void k_g1_bres_p4_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8390,7 +8384,7 @@ void k_g1_bres_p4_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8402,7 +8396,7 @@ void k_g1_bres_p4_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8415,7 +8409,7 @@ void k_g1_bres_p4_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 void k_g1_top_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8425,7 +8419,7 @@ void k_g1_top_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_top_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8435,7 +8429,7 @@ void k_g1_top_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_top_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8445,7 +8439,7 @@ void k_g1_top_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_top_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8455,7 +8449,7 @@ void k_g1_top_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_top_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8465,7 +8459,7 @@ void k_g1_top_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_top_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8475,7 +8469,7 @@ void k_g1_top_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_top_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8485,7 +8479,7 @@ void k_g1_top_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_top_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8495,7 +8489,7 @@ void k_g1_top_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_top_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8505,7 +8499,7 @@ void k_g1_top_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_top_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8515,7 +8509,7 @@ void k_g1_top_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_top_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8525,7 +8519,7 @@ void k_g1_top_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_top_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8535,7 +8529,7 @@ void k_g1_top_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_plain_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8545,7 +8539,7 @@ void k_g1_plain_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_plain_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8555,7 +8549,7 @@ void k_g1_plain_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_plain_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8565,7 +8559,7 @@ void k_g1_plain_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_plain_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8575,7 +8569,7 @@ void k_g1_plain_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_plain_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8585,7 +8579,7 @@ void k_g1_plain_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_plain_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8595,7 +8589,7 @@ void k_g1_plain_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_plain_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8605,7 +8599,7 @@ void k_g1_plain_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_plain_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8615,7 +8609,7 @@ void k_g1_plain_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
 void k_g1_plain_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8625,7 +8619,7 @@ void k_g1_plain_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_plain_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8635,7 +8629,7 @@ void k_g1_plain_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_plain_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8645,7 +8639,7 @@ void k_g1_plain_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_plain_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -8655,7 +8649,7 @@ void k_g1_plain_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
 void k_g1_pgrp_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8665,7 +8659,7 @@ void k_g1_pgrp_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_pgrp_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8675,7 +8669,7 @@ void k_g1_pgrp_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8685,7 +8679,7 @@ void k_g1_pgrp_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8695,7 +8689,7 @@ void k_g1_pgrp_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_pgrp_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8705,7 +8699,7 @@ void k_g1_pgrp_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_pgrp_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8715,7 +8709,7 @@ void k_g1_pgrp_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8725,7 +8719,7 @@ void k_g1_pgrp_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8735,7 +8729,7 @@ void k_g1_pgrp_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_pgrp_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8745,7 +8739,7 @@ void k_g1_pgrp_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_pgrp_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8755,7 +8749,7 @@ void k_g1_pgrp_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8765,7 +8759,7 @@ void k_g1_pgrp_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8775,7 +8769,7 @@ void k_g1_pgrp_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_pgrp4_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8785,7 +8779,7 @@ void k_g1_pgrp4_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_pgrp4_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8795,7 +8789,7 @@ void k_g1_pgrp4_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp4_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8805,7 +8799,7 @@ void k_g1_pgrp4_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp4_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8815,7 +8809,7 @@ void k_g1_pgrp4_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_pgrp4_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8825,7 +8819,7 @@ void k_g1_pgrp4_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp4_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8835,7 +8829,7 @@ void k_g1_pgrp4_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_pgrp4_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8845,7 +8839,7 @@ void k_g1_pgrp4_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp4_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8855,7 +8849,7 @@ void k_g1_pgrp4_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
 void k_g1_pgrp4_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8865,7 +8859,7 @@ void k_g1_pgrp4_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp4_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8875,7 +8869,7 @@ void k_g1_pgrp4_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_pgrp4_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8885,7 +8879,7 @@ void k_g1_pgrp4_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp4_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -8897,7 +8891,7 @@ void k_g1_plain_p2_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8909,7 +8903,7 @@ void k_g1_plain_p2_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8921,7 +8915,7 @@ void k_g1_plain_p2_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8933,7 +8927,7 @@ void k_g1_plain_p2_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8945,7 +8939,7 @@ void k_g1_plain_p2_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8957,7 +8951,7 @@ void k_g1_plain_p2_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8969,7 +8963,7 @@ void k_g1_plain_p2_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8981,7 +8975,7 @@ void k_g1_plain_p2_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -8993,7 +8987,7 @@ void k_g1_plain_p2_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9005,7 +8999,7 @@ void k_g1_plain_p2_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9017,7 +9011,7 @@ void k_g1_plain_p2_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9029,7 +9023,7 @@ void k_g1_plain_p2_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9041,7 +9035,7 @@ void k_g1_plain_p4_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9053,7 +9047,7 @@ void k_g1_plain_p4_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9065,7 +9059,7 @@ void k_g1_plain_p4_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9077,7 +9071,7 @@ void k_g1_plain_p4_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9089,7 +9083,7 @@ void k_g1_plain_p4_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9101,7 +9095,7 @@ void k_g1_plain_p4_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9113,7 +9107,7 @@ void k_g1_plain_p4_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9125,7 +9119,7 @@ void k_g1_plain_p4_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9137,7 +9131,7 @@ void k_g1_plain_p4_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9149,7 +9143,7 @@ void k_g1_plain_p4_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9161,7 +9155,7 @@ void k_g1_plain_p4_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9173,7 +9167,7 @@ void k_g1_plain_p4_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9183,7 +9177,7 @@ void k_g1_plain_p4_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
 void k_g1_bres_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -9193,7 +9187,7 @@ void k_g1_bres_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_bres_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -9203,7 +9197,7 @@ void k_g1_bres_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_bres_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -9213,7 +9207,7 @@ void k_g1_bres_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_bres_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -9223,7 +9217,7 @@ void k_g1_bres_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_bres_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -9233,7 +9227,7 @@ void k_g1_bres_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_bres_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -9243,7 +9237,7 @@ void k_g1_bres_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_bres_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -9253,7 +9247,7 @@ void k_g1_bres_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_bres_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -9263,7 +9257,7 @@ void k_g1_bres_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_bres_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -9273,7 +9267,7 @@ void k_g1_bres_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_bres_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -9283,7 +9277,7 @@ void k_g1_bres_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_bres_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -9293,7 +9287,7 @@ void k_g1_bres_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_bres_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -9305,7 +9299,7 @@ void k_g1_bres_p2_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9317,7 +9311,7 @@ void k_g1_bres_p2_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9329,7 +9323,7 @@ void k_g1_bres_p2_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9341,7 +9335,7 @@ void k_g1_bres_p2_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9353,7 +9347,7 @@ void k_g1_bres_p2_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9365,7 +9359,7 @@ void k_g1_bres_p2_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9377,7 +9371,7 @@ void k_g1_bres_p2_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9389,7 +9383,7 @@ void k_g1_bres_p2_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9401,7 +9395,7 @@ void k_g1_bres_p2_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9413,7 +9407,7 @@ void k_g1_bres_p2_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9425,7 +9419,7 @@ void k_g1_bres_p2_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9437,7 +9431,7 @@ void k_g1_bres_p2_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9449,7 +9443,7 @@ void k_g1_bres_p4_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9461,7 +9455,7 @@ void k_g1_bres_p4_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9473,7 +9467,7 @@ void k_g1_bres_p4_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9485,7 +9479,7 @@ void k_g1_bres_p4_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9497,7 +9491,7 @@ void k_g1_bres_p4_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9509,7 +9503,7 @@ void k_g1_bres_p4_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9521,7 +9515,7 @@ void k_g1_bres_p4_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9533,7 +9527,7 @@ void k_g1_bres_p4_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9545,7 +9539,7 @@ void k_g1_bres_p4_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9557,7 +9551,7 @@ void k_g1_bres_p4_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9569,7 +9563,7 @@ void k_g1_bres_p4_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9581,7 +9575,7 @@ void k_g1_bres_p4_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -9599,7 +9593,7 @@ void k_g1_bres_p4_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
 // each the zero vector with SAD 0 where missing), their median as the predictor (the first row: the side one), the
 // largest of their SADs fading the lambda (the first row: no lambda term); then the block's own vector, the other side's
 // and the lower neighbour's vectors (new vectors) and zero.
-int nbr_cands(G1Args a, RWStructuredBuffer<int> pay, Lim L, int bx, int by, inout int ox[8], inout int oy[8],
+int nbr_cands(G1Args a, RwBuf<int> pay, Lim L, int bx, int by, inout int ox[8], inout int oy[8],
     out BCtx bc)
 {
     const int dir = (a.meander != 0 && (by & 1) != 0) ? -1 : 1; // the row's scan direction
@@ -9684,7 +9678,7 @@ groupshared int n_code[8];
 [ForceInline]
 void nbr_body<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid, uint3 gtid, G1Args a,
     RoBuf<uint4> s4, RoBuf<uint> s1, RoBuf<uint4> r4, RoBuf<uint> r1,
-    RoBuf<uint> cs, RoBuf<uint> cr, RWStructuredBuffer<int> pay)
+    RoBuf<uint> cs, RoBuf<uint> cr, RwBuf<int> pay)
 {
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31;
     const int b = int(gid.x) * 8 + warp, nblk = a.nbx * a.nby;
@@ -9745,7 +9739,7 @@ void nbr_body<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let C4
 void k_g1_nbr(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, false, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9755,7 +9749,7 @@ void k_g1_nbr(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1A
 void k_g1_nbr_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, false, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9765,7 +9759,7 @@ void k_g1_nbr_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_nbr_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9775,7 +9769,7 @@ void k_g1_nbr_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
 void k_g1_nbr_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, false, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9785,7 +9779,7 @@ void k_g1_nbr_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_nbr_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9795,7 +9789,7 @@ void k_g1_nbr_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
 void k_g1_nbr_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 0, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9805,7 +9799,7 @@ void k_g1_nbr_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_nbr_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9815,7 +9809,7 @@ void k_g1_nbr_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_nbr_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 0, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9825,7 +9819,7 @@ void k_g1_nbr_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_nbr_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9835,7 +9829,7 @@ void k_g1_nbr_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
 void k_g1_nbr_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, false, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9845,7 +9839,7 @@ void k_g1_nbr_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_nbr_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9855,7 +9849,7 @@ void k_g1_nbr_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_nbr_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, false, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9865,7 +9859,7 @@ void k_g1_nbr_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_nbr_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9875,7 +9869,7 @@ void k_g1_nbr_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_nbr_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 1, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9885,7 +9879,7 @@ void k_g1_nbr_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_nbr_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9895,7 +9889,7 @@ void k_g1_nbr_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_nbr_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 1, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9905,7 +9899,7 @@ void k_g1_nbr_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_nbr_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9915,7 +9909,7 @@ void k_g1_nbr_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
 void k_g1_nbr_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, false, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9925,7 +9919,7 @@ void k_g1_nbr_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_nbr_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9935,7 +9929,7 @@ void k_g1_nbr_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_nbr_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, false, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9945,7 +9939,7 @@ void k_g1_nbr_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_nbr_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9955,7 +9949,7 @@ void k_g1_nbr_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_nbr_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 2, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9965,7 +9959,7 @@ void k_g1_nbr_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_nbr_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9975,7 +9969,7 @@ void k_g1_nbr_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_nbr_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 2, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9985,7 +9979,7 @@ void k_g1_nbr_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_nbr_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -9995,7 +9989,7 @@ void k_g1_nbr_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_nbr_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 0, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -10005,7 +9999,7 @@ void k_g1_nbr_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_nbr_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -10015,7 +10009,7 @@ void k_g1_nbr_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_nbr_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 0, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -10025,7 +10019,7 @@ void k_g1_nbr_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_nbr_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -10035,7 +10029,7 @@ void k_g1_nbr_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_nbr_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 1, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -10045,7 +10039,7 @@ void k_g1_nbr_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_nbr_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -10055,7 +10049,7 @@ void k_g1_nbr_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_nbr_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 1, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -10065,7 +10059,7 @@ void k_g1_nbr_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_nbr_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -10075,7 +10069,7 @@ void k_g1_nbr_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_nbr_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 2, 0, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -10085,7 +10079,7 @@ void k_g1_nbr_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_nbr_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -10095,7 +10089,7 @@ void k_g1_nbr_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_nbr_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 2, 1, true>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -10114,7 +10108,7 @@ void k_g1_nbr_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 // level's search around the best. A
 // vector travels one block per pass; all blocks of a pass are independent, so the result does not depend on the order
 // the blocks run in.
-int fnbr_cands(G1Args a, RWStructuredBuffer<int> pay, Lim L, int gx, int gy, int bx, int by, inout int ox[8],
+int fnbr_cands(G1Args a, RwBuf<int> pay, Lim L, int gx, int gy, int bx, int by, inout int ox[8],
     inout int oy[8], out BCtx bc)
 {
     const int dir = (a.meander != 0 && (by & 1) != 0) ? -1 : 1; // the row's scan direction
@@ -10201,7 +10195,7 @@ groupshared int f_code[8];
 [ForceInline]
 void fnbr_body<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid,
     uint3 gtid, G1Args a_in, RoBuf<uint4> s4, RoBuf<uint> s1, REF_PARAMS, RoBuf<uint> cs,
-    RoBuf<uint> cr, RWStructuredBuffer<int> pay)
+    RoBuf<uint> cr, RwBuf<int> pay)
 {
     const G1Args a = dw_of<DCT>(a_in, pay);
     const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31;
@@ -10271,7 +10265,7 @@ void k_g1_fnbr(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, false, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10283,7 +10277,7 @@ void k_g1_fnbr_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, false, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10295,7 +10289,7 @@ void k_g1_fnbr_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10307,7 +10301,7 @@ void k_g1_fnbr_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10319,7 +10313,7 @@ void k_g1_fnbr_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10331,7 +10325,7 @@ void k_g1_fnbr_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10343,7 +10337,7 @@ void k_g1_fnbr_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10355,7 +10349,7 @@ void k_g1_fnbr_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10367,7 +10361,7 @@ void k_g1_fnbr_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10379,7 +10373,7 @@ void k_g1_fnbr_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10391,7 +10385,7 @@ void k_g1_fnbr_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10403,7 +10397,7 @@ void k_g1_fnbr_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10415,7 +10409,7 @@ void k_g1_fnbr_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10427,7 +10421,7 @@ void k_g1_fnbr_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10439,7 +10433,7 @@ void k_g1_fnbr_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10451,7 +10445,7 @@ void k_g1_fnbr_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10463,7 +10457,7 @@ void k_g1_fnbr_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10475,7 +10469,7 @@ void k_g1_fnbr_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10487,7 +10481,7 @@ void k_g1_fnbr_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10499,7 +10493,7 @@ void k_g1_fnbr_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10511,7 +10505,7 @@ void k_g1_fnbr_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10523,7 +10517,7 @@ void k_g1_fnbr_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10535,7 +10529,7 @@ void k_g1_fnbr_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10547,7 +10541,7 @@ void k_g1_fnbr_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10559,7 +10553,7 @@ void k_g1_fnbr_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10571,7 +10565,7 @@ void k_g1_fnbr_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10583,7 +10577,7 @@ void k_g1_fnbr_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10595,7 +10589,7 @@ void k_g1_fnbr_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10607,7 +10601,7 @@ void k_g1_fnbr_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10619,7 +10613,7 @@ void k_g1_fnbr_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10631,7 +10625,7 @@ void k_g1_fnbr_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10643,7 +10637,7 @@ void k_g1_fnbr_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10655,7 +10649,7 @@ void k_g1_fnbr_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10667,7 +10661,7 @@ void k_g1_fnbr_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10679,7 +10673,7 @@ void k_g1_fnbr_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10691,7 +10685,7 @@ void k_g1_fnbr_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -10703,7 +10697,7 @@ void k_g1_fnbr_p2(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, false, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10715,7 +10709,7 @@ void k_g1_fnbr_p2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, false, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10727,7 +10721,7 @@ void k_g1_fnbr_p2_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10739,7 +10733,7 @@ void k_g1_fnbr_p2_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10751,7 +10745,7 @@ void k_g1_fnbr_p2_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10763,7 +10757,7 @@ void k_g1_fnbr_p2_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10775,7 +10769,7 @@ void k_g1_fnbr_p2_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10787,7 +10781,7 @@ void k_g1_fnbr_p2_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10799,7 +10793,7 @@ void k_g1_fnbr_p2_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10811,7 +10805,7 @@ void k_g1_fnbr_p2_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10823,7 +10817,7 @@ void k_g1_fnbr_p2_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10835,7 +10829,7 @@ void k_g1_fnbr_p2_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10847,7 +10841,7 @@ void k_g1_fnbr_p2_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10859,7 +10853,7 @@ void k_g1_fnbr_p2_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10871,7 +10865,7 @@ void k_g1_fnbr_p2_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10883,7 +10877,7 @@ void k_g1_fnbr_p2_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10895,7 +10889,7 @@ void k_g1_fnbr_p2_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10907,7 +10901,7 @@ void k_g1_fnbr_p2_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10919,7 +10913,7 @@ void k_g1_fnbr_p2_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10931,7 +10925,7 @@ void k_g1_fnbr_p2_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10943,7 +10937,7 @@ void k_g1_fnbr_p2_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10955,7 +10949,7 @@ void k_g1_fnbr_p2_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10967,7 +10961,7 @@ void k_g1_fnbr_p2_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10979,7 +10973,7 @@ void k_g1_fnbr_p2_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -10991,7 +10985,7 @@ void k_g1_fnbr_p2_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11003,7 +10997,7 @@ void k_g1_fnbr_p2_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11015,7 +11009,7 @@ void k_g1_fnbr_p2_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11027,7 +11021,7 @@ void k_g1_fnbr_p2_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11039,7 +11033,7 @@ void k_g1_fnbr_p2_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11051,7 +11045,7 @@ void k_g1_fnbr_p2_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11063,7 +11057,7 @@ void k_g1_fnbr_p2_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11075,7 +11069,7 @@ void k_g1_fnbr_p2_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11087,7 +11081,7 @@ void k_g1_fnbr_p2_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11099,7 +11093,7 @@ void k_g1_fnbr_p2_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11111,7 +11105,7 @@ void k_g1_fnbr_p2_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11123,7 +11117,7 @@ void k_g1_fnbr_p2_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11135,7 +11129,7 @@ void k_g1_fnbr_p4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, false, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11147,7 +11141,7 @@ void k_g1_fnbr_p4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, false, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11159,7 +11153,7 @@ void k_g1_fnbr_p4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11171,7 +11165,7 @@ void k_g1_fnbr_p4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, false, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11183,7 +11177,7 @@ void k_g1_fnbr_p4_c(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11195,7 +11189,7 @@ void k_g1_fnbr_p4_c_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 0, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11207,7 +11201,7 @@ void k_g1_fnbr_p4_c_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11219,7 +11213,7 @@ void k_g1_fnbr_p4_c_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 0, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11231,7 +11225,7 @@ void k_g1_fnbr_p4_b(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11243,7 +11237,7 @@ void k_g1_fnbr_p4_b_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, false, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11255,7 +11249,7 @@ void k_g1_fnbr_p4_b_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11267,7 +11261,7 @@ void k_g1_fnbr_p4_b_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, false, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11279,7 +11273,7 @@ void k_g1_fnbr_p4_bc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11291,7 +11285,7 @@ void k_g1_fnbr_p4_bc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 1, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11303,7 +11297,7 @@ void k_g1_fnbr_p4_bc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11315,7 +11309,7 @@ void k_g1_fnbr_p4_bc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 1, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11327,7 +11321,7 @@ void k_g1_fnbr_p4_e(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11339,7 +11333,7 @@ void k_g1_fnbr_p4_e_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, false, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11351,7 +11345,7 @@ void k_g1_fnbr_p4_e_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11363,7 +11357,7 @@ void k_g1_fnbr_p4_e_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, false, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11375,7 +11369,7 @@ void k_g1_fnbr_p4_ec(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11387,7 +11381,7 @@ void k_g1_fnbr_p4_ec_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 2, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11399,7 +11393,7 @@ void k_g1_fnbr_p4_ec_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11411,7 +11405,7 @@ void k_g1_fnbr_p4_ec_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 2, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11423,7 +11417,7 @@ void k_g1_fnbr_p4_c4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11435,7 +11429,7 @@ void k_g1_fnbr_p4_c4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 0, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11447,7 +11441,7 @@ void k_g1_fnbr_p4_c4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11459,7 +11453,7 @@ void k_g1_fnbr_p4_c4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 0, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11471,7 +11465,7 @@ void k_g1_fnbr_p4_bc4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11483,7 +11477,7 @@ void k_g1_fnbr_p4_bc4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 1, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11495,7 +11489,7 @@ void k_g1_fnbr_p4_bc4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11507,7 +11501,7 @@ void k_g1_fnbr_p4_bc4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 1, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11519,7 +11513,7 @@ void k_g1_fnbr_p4_ec4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11531,7 +11525,7 @@ void k_g1_fnbr_p4_ec4_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 2, 0, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11543,7 +11537,7 @@ void k_g1_fnbr_p4_ec4_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11555,7 +11549,7 @@ void k_g1_fnbr_p4_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 2, 1, true>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11569,7 +11563,7 @@ void k_g1_fnbr_p4_ec4_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
 void k_g1_top_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, false, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11579,7 +11573,7 @@ void k_g1_top_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
 void k_g1_top_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, false, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11589,7 +11583,7 @@ void k_g1_top_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_plain_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -11599,7 +11593,7 @@ void k_g1_plain_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_plain_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -11609,7 +11603,7 @@ void k_g1_plain_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, false, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11619,7 +11613,7 @@ void k_g1_pgrp_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_pgrp_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, false, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11629,7 +11623,7 @@ void k_g1_pgrp_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp4_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, false, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11639,7 +11633,7 @@ void k_g1_pgrp4_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_pgrp4_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, false, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11651,7 +11645,7 @@ void k_g1_plain_p2_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11663,7 +11657,7 @@ void k_g1_plain_p2_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11673,7 +11667,7 @@ void k_g1_plain_p2_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_bres_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -11683,7 +11677,7 @@ void k_g1_bres_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_bres_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -11695,7 +11689,7 @@ void k_g1_bres_p2_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11707,7 +11701,7 @@ void k_g1_bres_p2_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11717,7 +11711,7 @@ void k_g1_bres_p2_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_top_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11727,7 +11721,7 @@ void k_g1_top_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_top_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11737,7 +11731,7 @@ void k_g1_top_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_plain_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -11747,7 +11741,7 @@ void k_g1_plain_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_plain_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -11757,7 +11751,7 @@ void k_g1_plain_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11767,7 +11761,7 @@ void k_g1_pgrp_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_pgrp_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11777,7 +11771,7 @@ void k_g1_pgrp_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp4_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11787,7 +11781,7 @@ void k_g1_pgrp4_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_pgrp4_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11799,7 +11793,7 @@ void k_g1_plain_p2_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11811,7 +11805,7 @@ void k_g1_plain_p2_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11821,7 +11815,7 @@ void k_g1_plain_p2_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
 void k_g1_bres_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -11831,7 +11825,7 @@ void k_g1_bres_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_bres_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -11843,7 +11837,7 @@ void k_g1_bres_p2_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11855,7 +11849,7 @@ void k_g1_bres_p2_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11867,7 +11861,7 @@ void k_g1_plain_p4_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11879,7 +11873,7 @@ void k_g1_plain_p4_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11891,7 +11885,7 @@ void k_g1_bres_p4_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11903,7 +11897,7 @@ void k_g1_bres_p4_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11915,7 +11909,7 @@ void k_g1_plain_p4_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11927,7 +11921,7 @@ void k_g1_plain_p4_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11939,7 +11933,7 @@ void k_g1_bres_p4_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11951,7 +11945,7 @@ void k_g1_bres_p4_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -11961,7 +11955,7 @@ void k_g1_bres_p4_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_top_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, false, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11971,7 +11965,7 @@ void k_g1_top_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_top_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, false, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11981,7 +11975,7 @@ void k_g1_top_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_top_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<false, true, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -11991,7 +11985,7 @@ void k_g1_top_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_top_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     top_body_c<true, true, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12001,7 +11995,7 @@ void k_g1_top_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_plain_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12011,7 +12005,7 @@ void k_g1_plain_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_plain_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12021,7 +12015,7 @@ void k_g1_plain_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_plain_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 1, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12031,7 +12025,7 @@ void k_g1_plain_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_plain_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 1, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12041,7 +12035,7 @@ void k_g1_plain_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 void k_g1_pgrp_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, false, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12051,7 +12045,7 @@ void k_g1_pgrp_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_pgrp_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, false, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12061,7 +12055,7 @@ void k_g1_pgrp_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_pgrp_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 8, true, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12071,7 +12065,7 @@ void k_g1_pgrp_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 8, true, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12081,7 +12075,7 @@ void k_g1_pgrp_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_pgrp4_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, false, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12091,7 +12085,7 @@ void k_g1_pgrp4_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_pgrp4_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, false, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12101,7 +12095,7 @@ void k_g1_pgrp4_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
 void k_g1_pgrp4_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<false, 4, true, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12111,7 +12105,7 @@ void k_g1_pgrp4_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_pgrp4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     pgrp_body_c<true, 4, true, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12123,7 +12117,7 @@ void k_g1_plain_p2_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12135,7 +12129,7 @@ void k_g1_plain_p2_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12147,7 +12141,7 @@ void k_g1_plain_p2_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 2, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12159,7 +12153,7 @@ void k_g1_plain_p2_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 2, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12171,7 +12165,7 @@ void k_g1_plain_p4_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12183,7 +12177,7 @@ void k_g1_plain_p4_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12195,7 +12189,7 @@ void k_g1_plain_p4_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<false, 4, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12207,7 +12201,7 @@ void k_g1_plain_p4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     plain_body_c<true, 4, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12217,7 +12211,7 @@ void k_g1_plain_p4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
 void k_g1_bres_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12227,7 +12221,7 @@ void k_g1_bres_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_bres_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12237,7 +12231,7 @@ void k_g1_bres_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
 void k_g1_bres_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 1, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12247,7 +12241,7 @@ void k_g1_bres_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_bres_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 1, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12259,7 +12253,7 @@ void k_g1_bres_p2_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12271,7 +12265,7 @@ void k_g1_bres_p2_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12283,7 +12277,7 @@ void k_g1_bres_p2_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 2, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12295,7 +12289,7 @@ void k_g1_bres_p2_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 2, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12307,7 +12301,7 @@ void k_g1_bres_p4_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12319,7 +12313,7 @@ void k_g1_bres_p4_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12331,7 +12325,7 @@ void k_g1_bres_p4_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<false, 4, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12343,7 +12337,7 @@ void k_g1_bres_p4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     bres_body_c<true, 4, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12353,7 +12347,7 @@ void k_g1_bres_p4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 void k_g1_nbr_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, false, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12363,7 +12357,7 @@ void k_g1_nbr_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G
 void k_g1_nbr_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, false, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12373,7 +12367,7 @@ void k_g1_nbr_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_nbr_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, false, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12383,7 +12377,7 @@ void k_g1_nbr_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
 void k_g1_nbr_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, false, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12393,7 +12387,7 @@ void k_g1_nbr_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 void k_g1_nbr_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12403,7 +12397,7 @@ void k_g1_nbr_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
 void k_g1_nbr_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 3, 0, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12413,7 +12407,7 @@ void k_g1_nbr_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
 void k_g1_nbr_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<false, true, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12423,7 +12417,7 @@ void k_g1_nbr_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
 void k_g1_nbr_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
     uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4,
     uniform RoBuf<uint> r1, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     nbr_body<true, true, 3, 1, false>(gid, gtid, a, s4, s1, r4, r1, cs, cr, pay);
 }
@@ -12435,7 +12429,7 @@ void k_g1_fnbr_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12447,7 +12441,7 @@ void k_g1_fnbr_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12459,7 +12453,7 @@ void k_g1_fnbr_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifor
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12471,7 +12465,7 @@ void k_g1_fnbr_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12483,7 +12477,7 @@ void k_g1_fnbr_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12495,7 +12489,7 @@ void k_g1_fnbr_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12507,7 +12501,7 @@ void k_g1_fnbr_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 1, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12519,7 +12513,7 @@ void k_g1_fnbr_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 1, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ONE, cs, cr, pay);
 }
@@ -12531,7 +12525,7 @@ void k_g1_fnbr_p2_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12543,7 +12537,7 @@ void k_g1_fnbr_p2_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12555,7 +12549,7 @@ void k_g1_fnbr_p2_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12567,7 +12561,7 @@ void k_g1_fnbr_p2_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12579,7 +12573,7 @@ void k_g1_fnbr_p2_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12591,7 +12585,7 @@ void k_g1_fnbr_p2_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12603,7 +12597,7 @@ void k_g1_fnbr_p2_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 2, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12615,7 +12609,7 @@ void k_g1_fnbr_p2_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 2, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12627,7 +12621,7 @@ void k_g1_fnbr_p4_w(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unifo
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12639,7 +12633,7 @@ void k_g1_fnbr_p4_w_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, false, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12651,7 +12645,7 @@ void k_g1_fnbr_p4_w_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uni
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12663,7 +12657,7 @@ void k_g1_fnbr_p4_w_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, false, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12675,7 +12669,7 @@ void k_g1_fnbr_p4_wc(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12687,7 +12681,7 @@ void k_g1_fnbr_p4_wc_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 3, 0, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12699,7 +12693,7 @@ void k_g1_fnbr_p4_wc_d(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, un
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<false, 4, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12711,7 +12705,7 @@ void k_g1_fnbr_p4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
     uniform RoBuf<uint> r1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h,
     uniform RoBuf<uint4> r4v, uniform RoBuf<uint> r1v, uniform RoBuf<uint4> r4d,
     uniform RoBuf<uint> r1d, uniform RoBuf<uint> cs, uniform RoBuf<uint> cr,
-    uniform RWStructuredBuffer<int> pay)
+    uniform RwBuf<int> pay)
 {
     fnbr_body<true, 4, true, 3, 1, false>(gid, gtid, a, s4, s1, REF_ARGS, cs, cr, pay);
 }
@@ -12737,8 +12731,8 @@ void k_g1_fnbr_p4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 #define G1G_Q2 uniform RoBuf<uint4> q4h, uniform RoBuf<uint> q1h, \
     uniform RoBuf<uint4> q4v, uniform RoBuf<uint> q1v, uniform RoBuf<uint4> q4d, \
     uniform RoBuf<uint> q1d
-#define G1G_PAY uniform RWStructuredBuffer<int> pay
-#define G1G_PAY2 uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> pay2
+#define G1G_PAY uniform RwBuf<int> pay
+#define G1G_PAY2 uniform RwBuf<int> pay, uniform RwBuf<int> pay2
 #define G1G_CSR uniform RoBuf<uint> cs, uniform RoBuf<uint> cr
 #define G1G_CAB uniform RoBuf<uint> ca, uniform RoBuf<uint> cb
 #define G1G_PL1 G1G_L1, G1G_PAY
