@@ -37,6 +37,10 @@ package. The only built-in preset, `balanced`, covers integer factors 1..8.
 
 ## 3. Non-integer ratios, up and down, with the best low-pass against shimmer
 
+Status 2026-12-12: steps 1-4 done (results and decisions in docs/measurements_and_decisions.md); the design is part of
+`balanced`; GPU == CPU on CUDA; VapourSynth entry added. Open: step 5, the Vulkan run of the tests, GPU cases of
+tests/vs_compare.py, the 4060 / GT 1030 box.
+
 Today a non-integer ratio (e.g. 1080p -> 576i, 720p -> 1080i) stops with an error. Goal: any ratio up and down,
 progressive and interlaced, with the low-pass chosen at the best of our knowledge to prevent shimmer, aliasing and
 ringing.
@@ -44,11 +48,14 @@ ringing.
 1. Read the Doom9 threads properly (UHD 50p -> 1080i25 with SinPowerResize, SinPow / Gauss / UserDefined2 for
    downscaling, sinc / Lanczos for upscaling, vertical low-pass before interlacing): which kernels, which settings,
    which artefacts people saw. Write that up as a short design note, together with this project's own scaler history.
+   (done)
 2. Port the existing polyphase design work (worktree `wt_scaler`, branch `cudaconv-scaler`, uncommitted: Kaiser
    windowed sinc, exact rational phases, one vertical filter per field for scaling + interlace low-pass) onto the
    current base: the CPU engine stays the reference, the GPU kernels go into the shared GPU library in Slang (CUDA and
-   Vulkan).
+   Vulkan). (done: bf20442)
 3. Make the downscale kernel family selectable: windowed sinc vs a low-ringing kernel (SinPow-like), with the same
-   cut-off rule so both suppress aliasing equally.
+   cut-off rule so both suppress aliasing equally. (done as the horizontal aperture `soft`: a short, strongly windowed
+   sinc, half the overshoot of UserDefined2 at the same sharpness; downscales only)
 4. Judge on shimmer-prone material: UHD -> 1080i, 1080p -> 576i, 720p -> 1080i; compare with what Doom9 concluded.
+   (done: phase-spread check of all ratios, twitter / detail on CrowdRun 1080p -> 576i; no change to the defaults)
 5. Speed: polyphase kernels on par with the integer-factor path.
