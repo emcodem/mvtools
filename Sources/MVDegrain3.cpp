@@ -723,7 +723,9 @@ int MVDegrainX::gpu_make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h, P
   // per block: vectors and the normalised weights for luma and chroma, as use_block_y / use_block_uv + NORMWEIGHTS
   const int nb = nBlkX * nBlkY;
   const int stride = 4 * L + 2 * (1 + 2 * L);
-  std::vector<int> blocks((size_t)stride * nb);
+  // kept per filter (used under _gpu_mutex): a fresh multi-MB vector per call is mapped and page-faulted in again at UHD
+  _gpu_blocks.resize((size_t)stride * nb); // fully overwritten below
+  std::vector<int> &blocks = _gpu_blocks;
   for (int i = 0; i < nb; i++)
   {
     int *b = &blocks[(size_t)stride * i];
