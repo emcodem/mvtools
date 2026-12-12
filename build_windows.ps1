@@ -28,6 +28,9 @@
   .\build_windows.ps1 -CudaArch 61-virtual      # Pascal code only, JIT-compiled for the local GPU (tests those paths)
   .\build_windows.ps1 -NoCuda                    # CPU plugins + bridge + cudafilters only, about 1 minute
   .\build_windows.ps1 -Fresh                     # wipe the build folder first (-Clean is the old name of it)
+  .\build_windows.ps1 -CudaArchSet full -Target mvtools_cuda   # only these CMake targets (their DLLs are copied to
+                                                # -Out); split builds: one PC builds mvtools_cuda, another the rest
+                                                # with -NoCuda -VcvarsVer 14.44 (the toolset a CUDA build uses)
 
   The build folder is reused: only changed sources rebuild. It holds build_stamp.txt (source tree, arguments, versions
   of cl / MSVC toolset, nvcc, slangc, CMake, Ninja, NASM), written after a successful build. When the stamp is missing
@@ -49,6 +52,7 @@ param(
   [switch]$NoCuda,
   [switch]$NoVapourSynth,
   [Alias('Clean')][switch]$Fresh,
+  [string[]]$Target = @(),
   [string[]]$CMakeArgs = @()
 )
 $ErrorActionPreference = 'Stop'
@@ -239,8 +243,19 @@ Write-Host "cmake $($configure -join ' ')"
 & $cmake @configure
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
 $sw = [Diagnostics.Stopwatch]::StartNew()
-& $cmake --build $BuildDir --config $Config
+$targetArgs = @()
+if ($Target.Count) { $targetArgs = @('--target') + $Target }
+& $cmake --build $BuildDir --config $Config @targetArgs
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
+if ($Target.Count) {
+  # the dist target (collects into -Out) is not part of a target build: copy the built DLLs there here
+  New-Item -ItemType Directory -Force $Out | Out-Null
+  foreach ($t in $Target) {
+    $dll = Get-ChildItem -LiteralPath $BuildDir -Recurse -File -Filter "$t.dll" |
+      Where-Object { $_.DirectoryName -ne $Out } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($dll) { Copy-Item -LiteralPath $dll.FullName -Destination $Out -Force }
+  }
+}
 if ($reason) {
   $lines = @('# build_windows.ps1: the build this folder was last built with successfully; a differing one wipes it') +
     @($stamp.Keys | ForEach-Object { "$_=$($stamp[$_])" })
