@@ -5,7 +5,7 @@ the original CUDA kernel, engine 2 = portable Slang kernel) and CudaMDegrain3D (
 CUDA and Vulkan). Worktree C:\dev\wt_bm3d; test notes profile\bm3d (RESULTS.md files per step). The sections below
 this history keep the full request, design steps and measurements.
 
-## Priority order (proposed 2026-12-12, the user reorders)
+## Priority order (2026-12-12, accepted by the user; reorder as needed)
 
 1. `thSAD_group` for CudaBM3D (GitHub discussion #6): an admission threshold for same-frame group members in engine 2
    (the upstream engine 1 stays unchanged), engine 2 public with group 8 / 16; test on DTL's clip and script
