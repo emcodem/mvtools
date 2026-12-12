@@ -524,7 +524,8 @@ uint sadb(uint acc, uint s, uint r)
 // true where 8-bit samples are compared as bytes (a 4-byte SAD instruction: CUDA); elsewhere the tile kernels widen them to
 // 16-bit lanes. MVG_NO_F16 (the second SPIR-V build of the kernels that use 16-bit floats, for devices without them):
 // bytes on every target (scalar byte SADs, the same sums), and the packed-half code below is not compiled at all, so
-// the modules do not declare the Float16 capability
+// the modules do not declare the Float16 capability. The CUDA compile (MVG_SLANG_CUDA) leaves the packed-half code out
+// too: CUDA always takes the byte path, and its prelude has no half types
 bool bytes_sad()
 {
     __target_switch
@@ -2947,7 +2948,7 @@ uint hwh(uint v) { return ((v >> 8) & 0x00FF00FFu) | 0x64006400u; }
 // has packed half arithmetic): (1024 + s) - (1024 + r) = s - r exactly, |s - r| from the abs of the difference, and a
 // lane sums at most 8 differences of a row (8 x 255 = 2040 < 2048: every sum is an exact integer). Same sums as
 // refine_s; measured on one Vulkan driver: the box phase about 1.5x faster than refine_s.
-#ifndef MVG_NO_F16
+#if !defined(MVG_NO_F16) && !defined(MVG_SLANG_CUDA)
 void refine_h<let R : int, let NP : int>(RoBuf<uint> r1, int rb, int pitch, int ns, int sw, inout uint acc[NP])
 {
     const int D = 2 * R + 1;
@@ -3021,7 +3022,7 @@ void refine_h<let R : int, let NP : int>(RoBuf<uint> r1, int rb, int pitch, int 
 void refine_s<let W16 : bool, let R : int, let NP : int>(RoBuf<uint> r1, int rb, int pitch, int ns, int sw,
     inout uint acc[NP])
 {
-#ifndef MVG_NO_F16
+#if !defined(MVG_NO_F16) && !defined(MVG_SLANG_CUDA)
     if (!W16)
     {
         refine_h<R, NP>(r1, rb, pitch, ns, sw, acc);
@@ -3557,7 +3558,7 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
         if (xa >= 0 && xa + 8 <= a.pitch && ya >= 0 && ya + 8 <= a.eh)
         {
             acc = 0;
-#ifndef MVG_NO_F16
+#if !defined(MVG_NO_F16) && !defined(MVG_SLANG_CUDA)
             // !W16 spelled out: folded here, the half code (and the Float16 capability) stays out of the 16-bit kernels
             if (!W16 && src8<W16>())
             {
