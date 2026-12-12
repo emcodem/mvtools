@@ -4,8 +4,13 @@
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS  // std::getenv, as in the rest of the plugin
 #endif
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#else
+#include <link.h>
+#include <strings.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -34,6 +39,7 @@ F symbol(void* lib, const char* name) {
   return reinterpret_cast<F>(dynlib::symbol(lib, name));
 }
 
+#ifdef _WIN32
 // number of distinct loaded modules with this file name
 int library_instances(const char* lib_name) {
   HMODULE mods[1024];
@@ -46,6 +52,45 @@ int library_instances(const char* lib_name) {
     if (K32GetModuleBaseNameA(GetCurrentProcess(), mods[i], name, MAX_PATH) && _stricmp(name, lib_name) == 0) ++found;
   return found;
 }
+
+// changes whenever a module is loaded or unloaded
+unsigned long long module_generation() {
+  HMODULE probe[1];
+  DWORD bytes = 0;
+  K32EnumProcessModules(GetCurrentProcess(), probe, sizeof(probe), &bytes);
+  return bytes;
+}
+#else
+// number of distinct loaded shared objects with this file name
+int library_instances(const char* lib_name) {
+  struct Ctx {
+    const char* name;
+    int found;
+  } ctx{lib_name, 0};
+  dl_iterate_phdr(
+      [](dl_phdr_info* info, size_t, void* p) {
+        Ctx& c = *static_cast<Ctx*>(p);
+        const char* path = info->dlpi_name ? info->dlpi_name : "";
+        const char* slash = std::strrchr(path, '/');
+        if (strcasecmp(slash ? slash + 1 : path, c.name) == 0) ++c.found;
+        return 0;
+      },
+      &ctx);
+  return ctx.found;
+}
+
+// changes whenever a shared object is loaded or unloaded
+unsigned long long module_generation() {
+  unsigned long long g = 0;
+  dl_iterate_phdr(
+      [](dl_phdr_info* info, size_t, void* p) {
+        *static_cast<unsigned long long*>(p) = info->dlpi_adds + info->dlpi_subs;
+        return 1;  // the counters are the same in every entry
+      },
+      &g);
+  return g;
+}
+#endif
 
 }  // namespace
 
@@ -134,6 +179,7 @@ void Registry::init() {
   conv_free_ = symbol<decltype(conv_free_)>(lib, "mvcuda_conv_free");
   conv_run_ = symbol<decltype(conv_run_)>(lib, "mvcuda_conv_run");
   if (!conv_create_ || !conv_free_ || !conv_run_) conv_create_ = nullptr, conv_free_ = nullptr, conv_run_ = nullptr;
+  if (conv_create_) conv_poly_create_ = symbol<decltype(conv_poly_create_)>(lib, "mvcuda_conv_poly_create");
   if (count() <= 0) {
     why_ = vulkan_ ? ln + " found no usable GPU (a Vulkan 1.3 device with the needed features)"
                    : ln + " found no usable NVIDIA GPU (compute capability 6.0 or newer and a current driver)";
@@ -147,11 +193,9 @@ void Registry::init() {
 void Registry::require_single_instance(IScriptEnvironment* env) const {
   // re-checked only when the number of loaded modules changes (a plugin loaded later could bring a second copy)
   static std::mutex m;
-  static DWORD checked_modules = 0;
+  static unsigned long long checked_modules = 0;
   static int instances = 1;
-  HMODULE probe[1];
-  DWORD bytes = 0;
-  K32EnumProcessModules(GetCurrentProcess(), probe, sizeof(probe), &bytes);
+  const unsigned long long bytes = module_generation();
   {
     std::lock_guard<std::mutex> lock(m);
     if (bytes != checked_modules) {

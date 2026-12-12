@@ -57,8 +57,7 @@ nothing changes.
 - Slower than CUDA on the same NVIDIA card (RTX 5090, QTGMC SD Fast about 2.3 instead of 1.4 ms per frame).
 - Device: the first suitable discrete GPU, else any suitable one; `GpuDevice()` or `MVG_VK_DEVICE` picks another (see
   "Choosing the GPU"). `GpuDevice(log="stderr")` prints the choice on stderr.
-- CudaConvolution has its own Vulkan build, `CudaConvolution_vk.dll`: load it instead of `CudaConvolution.dll`, never
-  both (they register the same functions).
+- CudaConvolution: `CudaConvolution.dll` runs on Vulkan as well (same backend choice as the other GPU plugins).
 
 The GPU kernels are written in Slang and compiled to CUDA when `mvtools_cuda` is built, so the build needs `slangc`
 (CMake finds it or downloads the pinned release, README "Build Instructions"); nothing of Slang is needed at run time.

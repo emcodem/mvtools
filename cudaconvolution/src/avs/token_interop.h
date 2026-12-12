@@ -67,6 +67,9 @@ class Registry {
   std::string why_no_conv() const;  // only meaningful while !has_conv()
   unsigned long long conv_create(const MvCudaConvParams& p) const { return conv_create_(&p); }
   void conv_free(unsigned long long conv) const { conv_free_(conv); }
+  // the any-ratio engine (mvcuda_conv_poly_create): false when the library has none
+  bool has_conv_poly() const { return conv_poly_create_ != nullptr; }
+  unsigned long long conv_poly_create(const MvCudaConvPolyParams& p) const { return conv_poly_create_(&p); }
   int conv_run(unsigned long long conv, const unsigned long long src[2], const FrameFormat& out_fmt,
                unsigned long long producer, int frame, Header& out) const {
     return conv_run_(conv, src, &out_fmt, producer, frame, &out);
@@ -91,6 +94,7 @@ class Registry {
   decltype(&mvcuda_conv_create) conv_create_ = nullptr;
   decltype(&mvcuda_conv_free) conv_free_ = nullptr;
   decltype(&mvcuda_conv_run) conv_run_ = nullptr;
+  decltype(&mvcuda_conv_poly_create) conv_poly_create_ = nullptr;
   const char* lib_name_ = "mvtools_cuda.dll";
   bool vulkan_ = false;
 };

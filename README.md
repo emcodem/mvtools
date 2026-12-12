@@ -54,7 +54,7 @@ This is the only build this branch maintains and tests.
 | `cudafilters.dll` / `libcudafilters.so` | GPU filters (AviSynth+; VapourSynth `cuda`) | nothing extra (`-DMVTOOLS_GPU=OFF` skips it) |
 | `MovingPattern.dll` / `libmovingpattern.so` | synthetic moving test clips (AviSynth+ source filter; `-DMVTOOLS_MOVINGPATTERN=OFF` skips it) | C++17 compiler |
 | `mvtools_cuda.dll` / `libmvtools_cuda.so` | CUDA backend, loaded at run time | CUDA 12.8 .. 12.x, 12.9 recommended (`CMAKE_CUDA_COMPILER`); Windows: MSVC 14.4x (v143) as host compiler; slangc (see below); `-DMVTOOLS_CUDA=OFF` skips it |
-| `mvtools_gpu.dll` / `libmvtools_gpu.so`, `CudaConvolution_vk.dll` | experimental Vulkan GPU library (used when no NVIDIA GPU is found) and CudaConvolution on Vulkan (`-DMVTOOLS_VULKAN=ON`, default off) | slangc, Python 3; Vulkan headers and volk are fetched (`MVTOOLS_VULKAN_ROOT`), no Vulkan SDK |
+| `mvtools_gpu.dll` / `libmvtools_gpu.so` | experimental Vulkan GPU library (used when no NVIDIA GPU is found; CudaConvolution included) (`-DMVTOOLS_VULKAN=ON`, default off) | slangc, Python 3; Vulkan headers and volk are fetched (`MVTOOLS_VULKAN_ROOT`), no Vulkan SDK |
 | `CudaConvolution.dll` | GPU interlacing downscaler (AviSynth+, Windows) | with its CUDA engine: the same as mvtools_cuda |
 
 The GPU kernels are written in Slang (`Sources/slang`, `cudaconvolution/src/slang`) and compiled to CUDA C++ by

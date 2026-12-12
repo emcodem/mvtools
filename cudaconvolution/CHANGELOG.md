@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Any ratio, up and down: sizes without an integer table (e.g. 1080p -> 576i, 720p -> 1080i, UHD -> 1440x1080)
+  use Kaiser-windowed sinc filters designed for the two sizes (preset object `design`, now part of `balanced`); for
+  interlaced output one vertical filter per field scales and low-passes together. Options `aperture`
+  (sharp / normal / soft), `h_alias`, `v_alias`. CPU engine (reference, AVX2) and GPU engine (CUDA and Vulkan,
+  `mvcuda_conv_poly_create` in the GPU library) give identical output. Integer factors keep their tables.
+
+- Own presets without a file: `preset` also takes preset JSON text (starting with `{`; comments allowed, also in
+  preset files); `scan`, `kernel`, `kernel_h`, `kernel_v`, `kernel_chroma` and `divisor` set a filter kernel
+  directly; `CudaConvolution_PresetJson()` returns a preset (built-in or with these parameters applied) as JSON text.
+
+- `CudaConvolution_vk.dll` removed: it was the same plugin as `CudaConvolution.dll` under another name.
+  `CudaConvolution.dll` runs on CUDA and Vulkan; scripts that load `CudaConvolution_vk.dll` load `CudaConvolution.dll`.
+
 - `device` parameter removed (CudaConvolution and CudaConvolution_SelfTest); use `GpuDevice()`.
 - GPU choice: `GpuDevice(N)` (number, part of the name or PCI address) and `GpuDeviceList()` (clip, or a string with
   `text=true`) are registered by CudaConvolution as by the other mvtools GPU plugins; the GPU of the process is chosen

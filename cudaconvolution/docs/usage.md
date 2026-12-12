@@ -1,9 +1,9 @@
-# CudaConvolution - AviSynth+ plugin: progressive -> interlaced, with optional integer downscale
+# CudaConvolution - AviSynth+ plugin: progressive -> interlaced, with scaling at any ratio
 
 One self-contained 64-bit DLL. It converts progressive material of any size and any frame rate R into interlaced
 material at R/2 (50p -> 25i, 59.94p -> 29.97i, ...): field assembly plus a vertical interlace (anti-twitter) filter.
-Optionally it downscales by an integer factor 1..8 per axis in the same step. The built-in preset `balanced` holds the
-filters per factor:
+Optionally it scales in the same step, up or down, at any ratio. For the integer downscale factors 1..8 per axis the
+built-in preset `balanced` holds measured / fitted filters:
 
 | factor (input / output) | horizontal | vertical | origin |
 |---|---|---|---|
@@ -11,11 +11,16 @@ filters per factor:
 | 2 | measured filter | measured filter | matches the measured reference (UHD -> 1080i: luma bit-exact) |
 | 3..8 | designed | designed | same look as factor 2, transferred to the factor (`tools/design_taps.py`) |
 
-Runs on the GPU (NVIDIA CUDA) by default, or on the CPU with `cpu=true`; both give identical output.
+Any other ratio (e.g. 1080 -> 576 lines, 720p -> 1080i, 1920 -> 1440 columns) uses filters designed for the two sizes
+(windowed-sinc low-passes whose cut-off follows the ratio; for interlaced output one vertical filter per field does
+the scaling and the interlace low-pass together), see "Any ratio" below.
+
+Runs on the GPU (CUDA or Vulkan) by default, or on the CPU with `cpu=true`; both give identical output.
 
 ## Requirements
 
-- Windows x64, AviSynth+ 3.7 or newer.
+- x64: Windows (AviSynth+ 3.7 or newer, VapourSynth through mvtools_vsbridge) or Linux (libCudaConvolution.so; built and
+  unit-tested, not yet run inside AviSynth+ / VapourSynth there).
 - GPU engine: the shared GPU library of the mvtools GPU plugins next to `CudaConvolution.dll` (`mvtools_cuda.dll`
   for CUDA: NVIDIA GPU, compute capability 6.0+, driver R525 or newer; `mvtools_gpu.dll` for Vulkan). Without it only
   the CPU engine (`cpu=true`) is available.
@@ -52,18 +57,23 @@ instead of one after the other. Example: `QTGMC(...).Prefetch(8).CudaSplatFps(60
 (RTX 5050, 1080i25 -> 1080i29.97: 0.91x -> 1.16x real time).
 
 `CudaConvolution(clip c, int "width", int "height", string "preset", string "field_order", int "clip_min", int "clip_max",
-bool "cpu", int "threads", bool "convert", bool "token_out")`
+bool "cpu", int "threads", bool "convert", bool "token_out", string "scan", float[] "kernel", float[] "kernel_h",
+float[] "kernel_v", float[] "kernel_chroma", int "divisor")`
 
 | parameter | default | meaning |
 |---|---|---|
-| `width`, `height` | input size | output size; input / output must be an integer 1..8 per axis. If only one is given, the other axis uses the same factor |
-| `preset` | built-in `balanced` | path to your own preset file (JSON) to use instead |
+| `width`, `height` | input size | output size, any size up or down. If only one is given, the other axis uses the same integer factor when it fits, else keeps the aspect ratio (rounded to even) |
+| `preset` | built-in `balanced` | a built-in preset name, preset JSON text in the script, or the path of a preset JSON file (see "Own presets") |
 | `field_order` | `"tff"` | `"tff"` or `"bff"` |
 | `clip_min`, `clip_max` | none | output limits for all planes, in the input's bit depth (e.g. 10 bit: `clip_min=64, clip_max=940`). Without them only the storage range applies (0..1023 at 10 bit) |
 | `cpu` | false | true: CPU engine instead of the GPU |
 | `threads` | 0 = all | CPU engine worker threads per frame (results identical for any value); use 1 only with a `Prefetch(N)` after CudaConvolution |
 | `convert` | true | unsupported input formats are converted automatically (see below); false: stop with an error instead |
 | `token_out` | false | true: return GPU token frames (see "GPU token frames" below); needs the GPU engine (not `cpu=true`) |
+| `scan` | from the preset | `"interlaced"` or `"progressive"`: replaces the preset's `target.scan` |
+| `kernel`, `kernel_h`, `kernel_v`, `kernel_chroma`, `divisor` | none | own filter kernel without a preset file, see "Own presets" (integer ratios only) |
+| `aperture` | `"normal"` | any ratio: `"sharp"`, `"normal"` or `"soft"` (see "Any ratio"); giving it uses the designed filters for integer ratios too |
+| `h_alias`, `v_alias` | 0 | any ratio: -1..1, moves the cut-off of the horizontal / vertical filter down (+, less alias, softer) or up (-, sharper, more alias) by up to 25 % |
 
 The GPU is the one of the whole process: to use another than the automatic choice, put `GpuDevice(N)` (number,
 part of the name or PCI address, see `GpuDeviceList()`) before the first GPU filter of the script. Both functions come
@@ -97,9 +107,22 @@ Without it nothing changes, except that a token frame CudaConvolution cannot rea
 - `CudaConvolution_Version()` reports whether token frames are available and why not. Set `CUDACONVOLUTION_NO_TOKENS=1` to
   switch the interop off, `CUDACONVOLUTION_LOG=1` for a message when it is loaded.
 
-Non-integer ratios and upscaling are rejected with a message naming the valid alternatives, e.g.
-`width 4096 -> 1920 is not an integer ratio (2.133); use width=2048 (factor 2), or crop the input width to 3840 (factor 2)`.
-Crop, pad or resize before CudaConvolution with the usual AviSynth filters; the plugin never changes the aspect on its own.
+### Any ratio
+
+Sizes without an integer table in the preset (non-integer ratios, upscaling, factors above 8) use the preset's
+`design`: per axis a Kaiser-windowed sinc low-pass computed for the two sizes. Its cut-off follows the ratio (just
+below the Nyquist frequency of the coarser grid), its length follows the cut-off (8..30 taps); sample positions are
+exact rationals (e.g. 8 filter phases for 1080 -> 576 lines), frame centres stay aligned, 4:2:2 / 4:2:0 chroma is
+resampled on its own grid. Interlaced output: each field gets one vertical filter that scales and does the interlace
+low-pass together (`aperture`: -6 dB at about 0.70 / 0.60 / 0.45 of the frame Nyquist frequency for sharp / normal /
+soft). Progressive output: `aperture` sets the vertical sharpness. Horizontally `sharp` and `normal` keep the long
+sinc (all detail up to the output Nyquist frequency, about 7 % step overshoot); `soft` is a short, strongly windowed
+sinc with little ringing (2:1: -6 dB at 0.68 of the output Nyquist frequency, 3 % overshoot) for material where halos
+matter more than the finest detail (downscales only: upscales always use the long sinc, whose gain stays the same
+at every output position). The plugin never changes the aspect on its own:
+crop or pad first when the shape should change. A preset without `design` keeps the integer rules and names the valid
+sizes, e.g. `width 4096 -> 1920 is not an integer ratio (2.133); use width=2048 (factor 2), or crop the input width to
+3840 (factor 2)`.
 
 No colour or range conversion happens inside: YUV stays YUV, RGB stays RGB, frame properties (`_Matrix`, `_ColorRange`,
 ...) pass through, and nothing is clipped unless `clip_min` / `clip_max` are given. Per-plane legal ranges can be
@@ -139,13 +162,50 @@ CudaConvolution(width=1920, height=1080, clip_min=1, clip_max=1020)
   dropped), audio unchanged. Output frame k = top field from input frame 2k, bottom field from input frame 2k+1 (TFF; BFF swapped).
 - Frame properties: `_FieldBased` = 2 (TFF) / 1 (BFF); others passed through.
 - Errors are never silent: if the GPU engine cannot run, `CudaConvolution()` stops with the reason and suggests `cpu=true`.
-- `CudaConvolution_Version()` returns the version and the detected GPU / driver; `CudaConvolution_SelfTest()` runs the 40 built-in
-  test vectors (factors 1..8, all formats) on all engines.
+- `CudaConvolution_Version()` returns the version and the detected GPU / driver; `CudaConvolution_SelfTest()` runs the 51 built-in
+  test vectors (factors 1..8 and any-ratio sizes, all formats) on all engines.
 
-## Own preset files
+## Own presets
 
-`presets\balanced.json` in this package is the built-in preset; copy it and change what you need, then
-`CudaConvolution(preset="my_preset.json")`. A preset file contains:
+Three ways, from simple to complete:
+
+1. **A kernel as parameters.** `kernel` is a list of taps in source order, divided by `divisor` (an integer, default 1),
+   centred on the output sample (an even count has its extra tap on the right). It is used for horizontal luma,
+   horizontal chroma and vertical; `kernel_h` (horizontal luma and chroma), `kernel_chroma` (horizontal chroma) and
+   `kernel_v` (vertical) set the parts separately, and a part without a list keeps the preset's kernel. Parts with own
+   kernels round half up with the level offset 0 (a kernel whose sum is not 1 scales the levels from black), without
+   an intermediate clip. A sharpen / blur at the input size:
+
+   ```
+   h = Int(32768.0 * Pow(2.0, amount) + 0.5)
+   CudaConvolution(scan="progressive", kernel=[32768 - h, 2 * h, 32768 - h], divisor=65536)
+   ```
+
+2. **Preset JSON text in the script.** `preset` takes the JSON itself when it starts with `{` (after blanks and
+   comments). AviSynth's triple-quoted strings take the quotes of JSON as they are; `//` and `/* */` comments are
+   allowed:
+
+   ```
+   CudaConvolution(preset="""
+     // 1-2-1 both ways, progressive
+     { "target": { "scan": "progressive" },
+       "profiles": { "p": { "arith": "round_half_up", "offset_code": 0, "intermediate_clip": null, "border": "replicate" } },
+       "h": { "1": { "profile": "p", "luma": { "first": -1, "taps": [1, 2, 1], "divisor": 4 },
+                     "chroma": { "first": -1, "taps": [1, 2, 1], "divisor": 4 } } },
+       "v": { "1": { "profile": "p", "kernel": { "first": -1, "taps": [1, 2, 1], "divisor": 4 } } } }
+   """)
+   ```
+
+3. **A preset file:** `CudaConvolution(preset="my_preset.json")`, the same JSON in a file.
+
+`CudaConvolution_PresetJson(string "preset", string "scan", float[] "kernel", float[] "kernel_h", float[] "kernel_v",
+float[] "kernel_chroma", int "divisor", int "factor_h", int "factor_v")` returns a preset as JSON text, with the
+parameters applied for the factors `factor_h` / `factor_v` (default 1): `CudaConvolution_PresetJson("balanced")` is the
+built-in preset as a template for your own, and the same arguments as a CudaConvolution call show the preset that call
+uses. Write it to a file with e.g. `WriteFileStart(BlankClip(length=1), "my_preset.json", "CudaConvolution_PresetJson()")`,
+or pass it on directly: `CudaConvolution(preset=CudaConvolution_PresetJson(...))`.
+
+A preset contains:
 
 - `target`: `scan` (`interlaced` / `progressive`) and `field_order`;
 - `profiles`: arithmetic sets (`arith` = `f32_fma_trunc` or `round_half_up`, `offset_code`, `intermediate_clip`,
@@ -206,3 +266,16 @@ Without `-flags +ildct` prores_ks writes progressive pictures even though the co
   decoder, not the filter.
 - Factor 2 is the measured filter for any input size; factors 1 and 3..8 and the other formats use the same contract
   with designed filters (no reference measurement).
+
+## VapourSynth
+
+The same DLL is a VapourSynth plugin (namespace `cconv`) through `mvtools_vsbridge`, which must sit next to it (as for
+mvtools2 and cudafilters). Same arguments, Python syntax:
+
+```python
+core.std.LoadPlugin(r"C:\path\CudaConvolution.dll")
+out = core.cconv.CudaConvolution(src, width=720, height=576)
+out = core.cconv.CudaConvolution(src, width=960, height=540, kernel_h=[0.25, 0.5, 0.25])
+```
+
+`tests/vs_compare.py` checks that both hosts give the same frames.
