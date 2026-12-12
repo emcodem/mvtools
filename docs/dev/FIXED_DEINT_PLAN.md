@@ -151,6 +151,29 @@ whole chain somewhere between 600 and 1000 fps; to be checked with the avspull t
    4060 Ti at HD, and the user's eye test says >= QTGMC Fast.
 4. **Tune** to the bar: QTGMC Slow quality at 3x. Then GT 1030 / 5050, SD and UHD, 10-bit, 4:2:0.
 
+## 6b. Step 2 results (2026-12-13, first round)
+
+Harness profile\fdi\s2 (gen.py data, s2.py prototype on the GPU via CuPy in profile\fdi\venv, run.ps1 inside the
+GPU lock; whole 5-clip set ~1 min). SVT 1080p50 clips (crowd, park, ducks, tree, town), frames 100-147, luma 8-bit,
+interlaced TFF by us, NNEDI3 bob (nsize 1, nns 1 = QTGMC Slow EDI). Baseline = mvtools MAnalyse with QTGMC Slow search
+settings on that bob (not on QTGMC's blurred search clip). Both vector sets use the same compensation (OBMC 16/8,
+bilinear). Scores on the missing lines only, mean abs error vs truth; dg = (EDI + MC next + MC prev) / 3 (the
+degrain-like use); bad% = 8x4 blocks where dg is > 3 worse than NNEDI3 alone.
+
+| clip | NNEDI3 | dg base | dg rec 8x8 | dg rec 16s | bad% base / rec 8x8 | smooth base / rec 16s |
+|---|---|---|---|---|---|---|
+| crowd | 4.84 | 4.61 | 4.62 | 4.64 | 2.89 / 2.28 | 0.66 / 0.61 |
+| park | 7.76 | 6.71 | 6.82 | 6.79 | 1.21 / 1.01 | 0.32 / 0.35 |
+| ducks | 7.05 | 6.76 | 6.89 | 6.89 | 5.59 / 5.07 | 1.02 / 0.90 |
+| tree | 4.12 | 3.58 | 3.57 | 3.57 | 0.01 / 0.01 | 0.67 / 0.34 |
+| town | 4.35 | 3.74 | 3.74 | 3.73 | 0.00 / 0.00 | 0.72 / 0.35 |
+
+Reading: the recursive search (38 candidate SADs per block, untuned) is on par with the QTGMC-settings search:
+single-direction compensation is better on every clip (e.g. ducks 8.87 vs 9.29), dg equal on 3 clips and 1-2 %
+worse on park / ducks, fewer bad blocks (8x8 window), smoother fields (16s window). Crops look alike by my reading.
+Gate 2: passed with a caveat (park / ducks dg). Next: tune penalties / candidates and cut the candidate count
+toward ~10-15 per block, then step 3.
+
 ## 7. Decisions (user, 2026-12-13)
 
 - Original field lines: undecided by design. Step 3 builds both behaviours behind one internal switch (keep the
