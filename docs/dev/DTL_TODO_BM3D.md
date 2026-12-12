@@ -10,7 +10,7 @@ this history keep the full request, design steps and measurements.
 1. DONE 2026-12-12 (see history): `thSAD_group` for CudaBM3D (GitHub discussion #6): an admission threshold for same-frame group members in engine 2
    (the upstream engine 1 stays unchanged), engine 2 public with group 8 / 16; test on DTL's clip and script
    (radius 1 / ps_num 4 against radius 3 / ps_num 2).
-2. Tests with predictor-clip vectors as DTL uses them (zero + global predictor clips; slang-port DTL item 15): all
+2. DONE 2026-12-12 (see history): tests with predictor-clip vectors as DTL uses them (zero + global predictor clips; slang-port DTL item 15): all
    earlier CudaMDegrain3D / CudaBM3D results used plain two-frame vectors; fix the ps_range 0 doc text afterwards.
 3. Separate spatial (t = 0) and temporal (t > 0) sigma in CudaMDegrain3D, also in the Wiener pass (#59).
 4. Same-frame matches (`ps_num`-like) in CudaMDegrain3D (#59), with the threshold of 1.
@@ -69,6 +69,17 @@ this history keep the full request, design steps and measurements.
   results profile\bm3d\thsadgroup\RESULTS.md. Open: bm_range 32 on engine 2 (tile limit); eye-test verdict.
 - 2026-12-12 user: the crop differences are too small to judge here; branch pushed, DTL asked to judge thSAD_group
   on his own material (discussion #6).
+- 2026-12-12: priority 2 done (predictor-clip vectors, profile\bm3d\pred\RESULTS.md; tr 3, pel 2; Dancers 540p
+  sigma 5 / 10 + DTL grain clip 1080p): DTL's predictor chain with thSAD 200 = plain vectors at those noise levels
+  (all predictors rejected); with thresholds scaled by sigma / 2.5 every filter gains (sigma 10: MDegrainN +0.6 dB,
+  MD3D 1 pass +0.3, 2 passes +0.4, BM3D route +0.2). Ranking unchanged: MD3D 2 passes > BM3D route > MDegrainN;
+  BM3D route vs MD3D 1 pass swaps with the block size (8x8 vectors: BM3D ahead, 16x16: MD3D ahead). Grain: predictors
+  cut x264 crf 18 bitrate (MDegrainN 8557 -> 7047, MD3D 7543 -> 6772 kb/s) at about equal texture; BM3D keeps the
+  least texture at the highest bitrate. ps_range 0 vs ps_num 1 / ps_range 1: within 0.05 dB with 8x8 / predictor
+  vectors, -0.27 dB with 16x16 at sigma 10; no speed difference on the 5090 (DTL's +35 % is GTX 1060); docs text
+  fixed. Chain fps 1080p: CudaMAnalyseP + MD3D 74, DTL's CPU predictor chain 0.88.
+- 2026-12-12: pre-release bm3d-dtl-2026-12-12 (sm_61 + sm_120, all gates pass, thSAD_group example in README).
+  From the next build on: CUDA arch `61` (SASS + PTX: native on DTL's GTX 1060, JIT on newer cards for local tests).
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
   codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc

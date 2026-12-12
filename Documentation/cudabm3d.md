@@ -112,9 +112,12 @@ CudaDownload()                                # the frame count and rate of c
 ```
 
 - The clip length must be a whole number of windows (2 * radius + 1 frames); `ref` is not available in this mode.
-- `ps_range`: 1 is the better choice for ordinary block motion compensation (it corrects the sub-block errors of the
-  vectors); 0 (no search) was not measurably faster and lost 0.3 to 1 dB in tests with Gaussian noise (sigma 5 / 10,
-  pel 2, blksize 16). 0 suits neighbours that are aligned to the sample.
+- `ps_range`: 0 (no search, ps_num 2) and ps_num 1 / ps_range 1 depend on the vectors. With 8x8 vectors (overlap 4),
+  also with zero / global predictor clips, both were within 0.05 dB (Gaussian noise sigma 5 / 10, pel 2, radius 3);
+  with 16x16 vectors (overlap 8) ps_range 0 lost about 0.3 dB at sigma 10 (0 at sigma 5) and up to 1 dB with
+  ps_num 1. On film grain ps_range 0 kept slightly more grain (+5.6 % x264 bitrate at crf 18). Speed: no difference on
+  an RTX 5090, where CudaBM3D is a small part of the chain; on slower GPUs (a GTX 1060) ps_range 0 was reported about
+  35 % faster.
 - Measured on a clean clip with added Gaussian noise (sigma 5 and 10, radius 3, block_step 2, bm_range 16, ps_num 1,
   ps_range 1): +0.5 to 0.6 dB PSNR and +0.005 to 0.006 SSIM over plain V-BM3D (both at their best sigma), +0.3 dB over
   the 7-centre route `Interleave(...).CudaBM3D(radius=3).SelectEvery(7, 3)` at 0.4 times its time.
