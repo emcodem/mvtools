@@ -1,0 +1,109 @@
+# CudaConvolution: measurements and decisions
+
+Running record of what was measured, what was concluded and what was decided, newest section last per topic. Numbers
+are reproducible with the scripts named next to them. Open work: `../TODO.md`.
+
+## Plugin layout
+
+- 2026-12-05: the GPU engine moved into the shared GPU library (`mvtools_cuda` / `mvtools_gpu`, conv module, C API
+  `mvcuda_conv_*`, kernels `Sources/slang/conv.slang`). The plugin DLL keeps the AviSynth front end, the CPU engines
+  (reference + AVX2), the presets and the self-test.
+- 2026-12-12 decided: `CudaConvolution_vk.dll` removed (it was the same front end under another name). One DLL for
+  CUDA and Vulkan; backend chosen at run time like the other GPU plugins.
+- The front end stays its own DLL (like SplatFps, nvencmv, cudafilters): Windows/MSVC only today (Windows API in
+  `plugin.cpp`, `token_interop.cpp`, `engine_ref.cpp`), standalone build with its own tests and version. Folding it
+  into mvtools2 is possible but not planned.
+
+## Built-in preset `balanced` (integer factors 1..8 per axis)
+
+Factor = input size / output size per axis; non-integer ratios stop with an error naming the nearest valid sizes.
+
+| factor | horizontal | vertical | origin |
+|---|---|---|---|
+| 1 | none (1 tap) | 9-tap interlace filter | designed: least-squares fit of the factor-2 vertical response on the HD grid |
+| 2 | 31 taps luma, 29 float taps chroma + own edge kernels | 17 taps | measured filter (UHD -> 1080i: luma bit-exact on the probes, chroma exact on the probe interior) |
+| 3..8 | 47 -> 121 taps | 25 -> 65 taps | designed: least-squares fit to the measured 2:1 response on each factor's output grid (`tools/design_taps.py`) |
+
+Factor 2 uses the measured arithmetic (float32 FMA, truncation, intermediate clip 0..1020); the other factors
+round half up.
+
+## Low-pass comparison with the Doom9 recommendations (2026-12-12)
+
+Sources: Doom9 threads on UHD 50p -> 1080i25 (2025), "Good resizer from 2160p to 1080p", the sin-squared / SinPow
+thread; kernel formulas from the AviSynth+ resampler source. UserDefined2 (UD2) =
+`c'·sinc(x±2) + b'·sinc(x±1) + sinc(x)`, b' = (b - 16) / 219, c' = (c - 16) / 219, hard cut at support s, stretched by
+the scale factor: a brick-wall low-pass at the output Nyquist with a 5-term pass-band shaping, nothing content adaptive.
+
+### 2:1 downscale (UHD -> HD), response vs frequency as a share of the input Nyquist (output Nyquist = 0.50)
+
+| filter | gain @0.20 | @0.35 | @0.45 | @0.50 | -6 dB at | step overshoot |
+|---|---|---|---|---|---|---|
+| balanced H, factor 2 (measured) | 1.005 | 1.004 | 0.847 | 0.444 | 0.494 | 7.0 % |
+| balanced V, factor 2 (scaling + interlace) | 0.853 | 0.297 | 0.051 | 0.013 | 0.299 | 4.7 % |
+| UD2 b=121 c=19 s=2.3 (defaults) | 0.635 | 0.218 | 0.057 | 0.017 | 0.245 | 0 % |
+| UD2 b=102 c=2 s=3 (recommended for /2) | 0.815 | 0.349 | 0.091 | 0.026 | 0.305 | 3.1 % |
+| UD2 b=90 c=-7 s=3 ("no overshoot") | 0.945 | 0.457 | 0.128 | 0.039 | 0.340 | 5.7 % |
+| UD2 b=80 c=-20 s=3 ("sharper") | 1.165 | 0.605 | 0.153 | 0.035 | 0.370 | 12.9 % |
+| UD2 b=80 c=-20 s=2.3 | 1.038 | 0.611 | 0.186 | 0.033 | 0.376 | 9.2 % |
+| UD2 b=50 c=-42 s=3 ("rings") | 1.986 | 1.271 | 0.369 | 0.104 | 0.432 | 39.6 % |
+
+Overshoot = largest excursion of the step response above 1 (the undershoot below 0 is the same for these symmetric
+kernels).
+
+### Interlace low-pass alone (no scaling), frame Nyquist = 1
+
+| filter | -6 dB at | gain at 0.5 (field Nyquist) |
+|---|---|---|
+| 1-2-1 (named on Doom9 "crude, but does a reasonable job") | 0.50 | 0.50 |
+| balanced factor 1 (9 taps) | 0.60 | 0.70 |
+| ffmpeg tinterlace cvlpf (-1 2 6 2 -1)/8 ("still leaves some aliasing") | 0.71 | 1.00 |
+
+Doom9 positions: about 0.5 of the frame Nyquist ("1/4 of the UHD height per field") for an alias-free bob; broadcast
+practice around 0.7; the strength depends on the playback deinterlacer.
+
+### Conclusions
+
+- Vertical / interlace: our filters agree with Doom9. The measured factor-2 V (-6 dB at 0.30 of the UHD Nyquist)
+  is nearly the same as UD2 b=102 c=2 (0.31) and close to the "quarter height per field" recipe (0.25..0.27); the
+  factor-1 interlace filter (0.60) sits between the 1-2-1 (0.50) and cvlpf (0.71).
+- Horizontal: two philosophies. Ours is the brick wall at the output Nyquist (flat to 0.35, alias leak ~0.003 beyond
+  0.6, 7 % sinc ring), keeping the whole HD band. The UD2 settings cut earlier (0.6..0.86 of the output Nyquist); the
+  sharp ones compensate with mid-band peaking and ring more (b=80 c=-20: +17 % at 0.20, 12.9 % overshoot), the
+  low-overshoot ones are visibly softer (b=102 c=2: 0.35 vs 1.00 at 0.35).
+- UD2 is a tuned low-pass, not a better-engineered one: at equal sharpness it does not ring less.
+- Decision: no change of direction. The default stays on the engineered filters. Offer a softer horizontal option
+  (about the b=102 c=2 point: -6 dB near 0.6 of the output Nyquist, ~3 % overshoot) for users who prefer fewer halos.
+
+Script: `tools/compare_lowpass.py presets/balanced.json` (frequency response by direct cosine sum of the taps, step
+response by cumulative sum).
+
+## Any-ratio design (polyphase), state before the port
+
+Uncommitted design work (2026-11-20, worktree `wt_scaler`, branch `cudaconv-scaler`, on the pre-2026-12-05 base with
+its own CUDA code):
+
+- Kaiser-windowed sinc per axis, cut-off and length following the ratio r = output / input:
+  fc = min(k(r) · r, 0.99) · (1 - 0.25 · alias), k(r) = k - slope · (1 - min(r, 1)) (relative to the input Nyquist;
+  for field filters r is the frame ratio), taps = 2 · ceil(zeros / fc) within 8..30.
+- Defaults (k, slope, zeros, beta): horizontal 0.99, 0, 8, 4.5; progressive V sharp 1.0, 0, 9, 5 / normal 0.925,
+  0.11, 8, 5 / soft 0.74, 0, 8, 7.5; field V sharp 0.705, 0.04, 4, 7.5 / normal 0.605, 0.02, 2.5, 7 / soft 0.475,
+  0.085, 1.75, 9.
+- Field filters do scaling and interlace low-pass in one vertical pass per field: -6 dB at 0.60 (normal), 0.70
+  (sharp), 0.45 (soft) of the frame Nyquist.
+- Exact rational phases (1 for 2:1, 2 for 3:2, 8 for 1080 -> 576), otherwise a 64-phase grid; each phase normalised
+  to DC 1 and quantised to 2^-20 with the row sum exactly 1. Frame centres aligned; 4:2:2 chroma on its own grid.
+- Two separable float32 FMA passes, no clamp in between; CPU and GPU bit-identical (randomised tests).
+- 25 of 25 distinct filters within tolerance of the measured target responses (f50 +-2 %, h45 >= -0.02,
+  alias <= +0.002, overshoot <= +0.01, flicker <= +0.01). RTX 5090: 0.07..0.15 ms per frame.
+- Not yet checked: shimmer on non-integer ratios (no zone-plate / temporal test), the 64-phase rounding error, the
+  8-tap floor for upscales, linear light vs gamma.
+
+## Presets and inline presets (2026-12-12)
+
+- Release packages ship no preset JSON although `usage.md` refers to `presets\balanced.json`; built-in presets are
+  embedded in the DLL.
+- Script-built presets were hard to read and needed a file (CudaFocus: JSON glued with `Chr(34)`, written with
+  `WriteFileStart`).
+- Decided direction: `preset` also takes a JSON string; `CudaConvolution_PresetJson()` returns a built-in preset;
+  named parameters for a custom kernel and (with the any-ratio design) for the design knobs, all turned into the
+  same preset JSON internally; per-factor tables, edge kernels and arithmetic profiles stay JSON-only.

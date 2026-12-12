@@ -1,7 +1,8 @@
 # CudaConvolution TODO
 
 Work in this order. Each item: research first (Doom9 threads, this project's own history), then implement, then
-judge the results with metrics and by looking at them, and optimise speed (CPU and GPU, CUDA and Vulkan).
+judge the results with metrics and by looking at them, and optimise speed (CPU and GPU, CUDA and Vulkan). Record
+measurements and decisions in `docs/measurements_and_decisions.md`.
 
 ## 1. Remove CudaConvolution_vk.dll (done)
 
