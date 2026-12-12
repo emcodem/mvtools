@@ -21,6 +21,9 @@ Files in this folder:
   BM3D branch, and is kept up to date with slang-port (token frames compatible with the slang-port plugins); test
   set + numpy gate come before any kernel work; planning only until the user's go; DTL's clips are a fixed part of
   the validation set; filter name `CudaMDegrain4D`.
+- 2026-12-12: ideas from the doom9 thread t=187172 added (auto noise estimate, vectors from a pre-cleaned clip,
+  target hardware, group size reason; test method and damage types in VALIDATION.md). Some of those posts were
+  read only as a summary: check the exact text before quoting them.
 
 ## 1. What it is
 
@@ -67,6 +70,10 @@ and would help CudaMDegrain3D as well.
    A two-pass CudaMDegrain3D (baseline), B cascade (A and B run with the DLLs of the bm3d-dtl pre-release),
    C joint 4-D (numpy),
    each also with the per-frequency threshold table (numpy; A/B emulated in numpy for that).
+   Extra variant for A and C: the vectors from a pre-cleaned clip (DTL, doom9 #16, #17, #47: "denoise before the
+   motion search"; his dual-input search takes the current block from a pre-denoised clip). New vectors from the
+   basic pass did not help CudaMDegrain3D (bm3d-dtl2), but his variant and the predictor clips (slang-port) were
+   not tried with it.
    Starting point: the numpy BM3D model of the S2a study (profile\bm3d\s2a\bm3dmodel.py) and the CudaMDegrain3D
    runners (profile\bm3d\s4a).
    Go on only if C or B clearly beats A on the layer-3 curves. If only the frequency table helps: put it into
@@ -133,7 +140,7 @@ CudaMDegrain4D(clip, clip super, clip mvmulti, int tr, float[] "sigma", float "s
 | sigma | 3 | True noise sigma, 8-bit scale, per plane |
 | sigma_t, sigma_g | 1.0 | Factors on the threshold of the coefficients that vary along T / along M (DTL's separate strengths) |
 | thSAD, thSADw, thSCD1, thSCD2 | as CudaMDegrain3D | T axis guards |
-| Mlimit | 4 | 1, 2, 4, 8. 1 = CudaMDegrain3D |
+| Mlimit | 4 | 1, 2, 4, 8. 1 = CudaMDegrain3D. T * Mlimit is the number of blocks per group: DTL (doom9 #42) points out that the noise reduction is capped at about the square root of it, the reason for an M axis and for groups above 8 |
 | bm_range | 16 | Search radius for similar blocks in the centre frame |
 | thSAD_group | 0.6 * thSAD | Hard admission for M members; 0 = no M members |
 | max_overlap | 0 | DTL's spacing rule between accepted M members (only if the numpy test shows a gain) |
@@ -141,6 +148,15 @@ CudaMDegrain4D(clip, clip super, clip mvmulti, int tr, float[] "sigma", float "s
 
 Possible later, each by its own test: noise frequency table (section 1), `transform_t` / `transform_m` = "klt",
 `klt_reg`. Not planned: pel 4 (dropped 12-09), refine.
+
+Automatic noise estimate (possible later, own gate): DTL asks (doom9 #38, #59, #61) for thSAD set from a noise
+estimate in every filter, 4-D included; his proposal for it is the most frequent block SAD instead of the mean.
+The same measurement (grain on flat areas) is needed for the frequency table and for the grain transplant of the
+test set (VALIDATION.md), so it is one piece of code for three uses. It would set sigma and the thSAD defaults.
+
+Target hardware: DTL runs a GTX 1060 6 GB + i5-9600K. The 4-D filter has to fit in 6 GB VRAM at 1080p and UHD
+on Pascal (sm_61); the per-block spectrum buffer of the open kernel question (about 0.5 GB at 1080p, tr 6) is
+fine at HD, UHD needs checking.
 
 ## Decisions for the user
 

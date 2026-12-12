@@ -18,6 +18,10 @@ Real grain differs from it in three ways: it is clumped (2 to 4 samples, so its 
 frequencies), its strength depends on the brightness, and scans add their own steps (sharpening, compression of
 the delivery file).
 
+The same complaint comes from the users: gispos (doom9 #51) found DTL's chain "softer and less detailed", and DTL
+(#59) found one-pass CudaMDegrain3D loses detail. Detail loss is the main damage to measure, and Gaussian tests do
+not show it.
+
 Second problem: nobody here can judge the result by eye on small crops (user, 12-12). The judge for real material
 is DTL, on his material at his viewing scale. Everything before that has to be numbers we can trust.
 
@@ -46,6 +50,14 @@ Clean source + real grain = a clip whose clean version we know.
 - Transplant: grain frames are tiled / shifted so they do not repeat in time, scaled by the brightness of the
   clean sample (strength curve measured on the donor), and added.
 - Second way to make grain, as a cross-check: the AV1 film-grain model fitted to the donor clip.
+- Three strengths at least (low / medium / high) for every comparison. DTL (doom9 #17) saw that his changes gain
+  nothing at very weak noise (AddGrain var about 5) and at very strong noise (var 150 to 200), only at medium
+  noise (var 50): one strength alone can show "equal" where filters differ.
+
+DTL's own test method (doom9 #5, #17), kept as an extra set because he knows and trusts it: a clean UHD source
+downscaled to HD (or a texture made with Lanczos down / up), AddGrain at low / medium / high, scored against the
+clean clip (he uses PSNR / SSIM / VIF). AddGrain is close to Gaussian, so this set does not replace the transplant
+set; it gives results in DTL's terms.
 
 Calibration, before the set is used for any decision: on the set, CudaMDegrain3D against MDegrainN must come out as
 on the real donor clip (about equal, not clearly ahead). If the set still shows the Gaussian-noise ranking, it is too
@@ -62,9 +74,13 @@ No conclusion from one global number (PSNR, SSIM, mean error).
   above: more detail kept at the same noise left.
 - Worst blocks: 99th and 99.9th percentile of the 8x8 block error, and the error map as a picture (blotches,
   wrong blocks at occlusions are invisible in means).
-- Flicker: frame-to-frame change of the error on static areas.
+- Flicker: frame-to-frame change of the error on static areas. This also catches DTL's "dancing / floating
+  blocks" (doom9 #33): grain makes the vector search find false motion, and blocks then drift with the grain.
+  In 4-D that is a T-axis error.
 - Chroma separately.
-- Speed and VRAM at the same settings (1080p and UHD), as a second axis: a gain has to be worth its cost.
+- Speed and VRAM at the same settings (1080p and UHD), as a second axis: a gain has to be worth its cost. VRAM
+  limit: DTL's card (GTX 1060 6 GB, Pascal); his chains run at 0.1 to 0.3 fps today (doom9 #35, #40), so fitting
+  in 6 GB matters more to him than speed. Every gate run also on a Pascal card (sm_61).
 
 ### Layer 4: real material, no ground truth
 
@@ -122,3 +138,4 @@ A set of short sequences (2 to 5 s each), not one long clip.
 - Clean sources: which, and whether their own noise is low enough.
 - Tolerance values for layer 1.
 - Whether the grain strength curve can be measured well enough from the donors' flat areas.
+- Pascal test card: the GT 1030 (not installed yet) or the 4060 Ti box; DTL asked in #6 which cards we test on.
