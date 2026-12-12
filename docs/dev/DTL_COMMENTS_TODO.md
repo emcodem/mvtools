@@ -10,6 +10,28 @@ Posts read up to #63 (2026-12-11; #60-#63: #61 is DTL's, items 29-31 and G) and 
 emcodem/mvtools#6 (BM3D, see G). Single posts: `https://forum.doom9.org/showpost.php?p=<id>&postcount=<n>`
 (#54 2053242, #55 2053290, #56 2053327, #59 2053349).
 
+## Priority order (proposed 2026-12-12, the user reorders)
+
+Cheap items with a measured or certain gain first, then what DTL hits in every script, then research. Vulkan first:
+a GPU item is done in Slang / for both backends, no CUDA-only work.
+
+1. 31 header-only token writers (+8.4 % measured, small change in three places); the per-plane mode part later.
+2. 1 QTGMC_gpu parameters `RefineMotionSearch` / `RefineMotionRadius` / `TryMany` (a script error today).
+3. 25 `pelsearch=-1` = no finest-level search (small; his #56 wording removed our objection).
+4. 28 `multi=true` in CudaMAnalyseP with the deltas searched in parallel (his most repeated usability ask, also the
+   fast path for BM3D / MDegrainN tr 6..24).
+5. 15 quality test against a reference, with standard and predictor-clip vectors: needed before any quality claim
+   for 6, 16, 26, 27, 30 and the BM3D items.
+6. 2 MRecalculate `trymany`, then 3 hex / UMH radius above 24 on the GPU (3 needs 1 + 2).
+7. 30 auto noise level / thSAD, with 29 (`przero_radius` threshold) on top.
+8. 26 global predictor at pel precision, then 27 GlobalMVExtract.
+9. 6 + 7 parent predictors and dedup, then 8.
+10. 16 SuperCurrent / second super input.
+11. 9 runtime sub-pel (measure first), then 10 chroma sub-pel.
+12. 19 + 20 downscaler defaults (needs the user's eye).
+13. 12, 13, 14 (b, c) hardware motion estimation (NVIDIA-only paths).
+14. Not planned: 11 area mode, 21 broadcast downsizer (research only).
+
 ## A. Predictors and refinement in MAnalyse / MRecalculate
 
 1. QTGMC_gpu.avsi / make_qtgmc_gpu.py: add `RefineMotionSearch`, `RefineMotionRadius`, `TryMany` (his QTGMC settings
