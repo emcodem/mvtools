@@ -6,7 +6,8 @@ user = idea only. General open work: [TODO.md](TODO.md). BM3D items live on the 
 (`docs/dev/DTL_TODO_BM3D.md`). Cleaned up 2026-12-11; the full analyses written before (UMH batch limits, predictor
 order, NVENC research, his a.32 script) are in this file at fe4773d.
 
-Posts read up to #59 (2026-12-10). Single posts: `https://forum.doom9.org/showpost.php?p=<id>&postcount=<n>`
+Posts read up to #63 (2026-12-11; #60-#63: #61 is DTL's, items 29-31 and G) and GitHub discussion
+emcodem/mvtools#6 (BM3D, see G). Single posts: `https://forum.doom9.org/showpost.php?p=<id>&postcount=<n>`
 (#54 2053242, #55 2053290, #56 2053327, #59 2053349).
 
 ## A. Predictors and refinement in MAnalyse / MRecalculate
@@ -78,6 +79,9 @@ Posts read up to #59 (2026-12-10). Single posts: `https://forum.doom9.org/showpo
    ~12.5 token frames per output frame (9.5 cudafilters, 3.0 mvtools), stripes ~3.2 MB per output frame; the AviSynth
    frame cache reuses token buffers (no fresh-page faults in steady state). Header-only writers in all three places:
    1011 -> 1095 fps (+8.4 %, 5 of 5 rounds). Cheapest of the host copy cuts.
+   #61 also proposes a per-plane mode as in Asd-g's vsTTempSmooth (`y` / `u` / `v`: 1 = return garbage, 2 = copy,
+   3 = process; https://github.com/Asd-g/AviSynth-vsTTempSmooth), so planes nobody reads cost no work or copies.
+   Not looked at yet.
 
 ## C. Sub-pel, chroma, area mode (#2, #3)
 
@@ -123,17 +127,9 @@ Posts read up to #59 (2026-12-10). Single posts: `https://forum.doom9.org/showpo
 
 ## G. BM3D / MDegrain3D / MDegrain4D (side branch bm3d-dtl2)
 
-Owner file: `docs/dev/DTL_TODO_BM3D.md` on bm3d-dtl2. Topics from #54-#59, state 2026-12-11:
-- Done there: `ps_range=0` and `mc_interleaved=true` (#54; #59 confirms about +35 % on his GTX 1060, same output).
-- In work: two-pass CudaMDegrain3D crashes under x264 ("frame 2 failed on the GPU (code -2)", then Access Violation;
-  works in AvsPmod); not reproduced here; #60 asked him for script, x264 command line and an `MVTOOLS_GPU_LOG=1` log.
-- Not started, user to decide: our doc text on ps_range 0 ("not measurably faster", -0.3..-1 dB) holds only for
-  standard two-frame vectors (#59, see 15); separate sigma for the spatial (t = 0) and temporal (t > 0) slices in
-  CudaMDegrain3D, also in the Wiener pass (#59); extra matches from the same frame (`ps_num`) in CudaMDegrain3D
-  (#59); group size above 8 in CudaBM3D (#59: ps_num 2 at radius 3 changes nothing); MDegrain4D (#56, #59: block x
-  time x same-frame matches on separate axes, `sigma_temporal` / `sigma_group` / `sigma_spatial`, `Mlimit`, a
-  thSAD-like admission for same-frame matches, optional mirror / rotation search); separate error codes per failure
-  site (code -2 covers several).
+All BM3D items (DTL #40-#61 and GitHub discussion emcodem/mvtools#6: CudaBM3D, CudaMDegrain3D, MDegrain4D, the
+x264 crash) are kept only in `docs/dev/DTL_TODO_BM3D.md` on bm3d-dtl2, history list at its top. Shared with this
+file: item 30 (auto thSAD, also for CudaBM3D / MDegrain3D) and item 15 (tests with predictor-clip vectors).
 
 ## Done (for replies)
 
