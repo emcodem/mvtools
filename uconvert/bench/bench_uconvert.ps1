@@ -7,10 +7,14 @@ frames per second over 1 s windows, after its start-up. Results: results\uconver
 .txt (to read), next to this script. They contain no paths and no user or computer names.
 
   bench_uconvert.cmd [-FFmpeg <ffmpeg.exe>] [-Seconds 5] [-NoCpu] [-Stages deint,frc,...] [-Threads n]
+                     [-Backend both|cuda|vulkan]
 
 Needs: ffmpeg with AviSynth input (ffmpeg.exe next to this script, in the UConvert folder above it or on the PATH,
 else -FFmpeg <path>); AviSynth+ 3.7 or newer, x64, with AviSynth.dll in System32 or next to ffmpeg.exe; for the GPU
 stages an NVIDIA GPU with a current driver. Both ffmpeg checks run first, before anything else.
+
+-Backend: the GPU library the GPU stages run on: CUDA (mvtools_cuda.dll), Vulkan (mvtools_gpu.dll) or both, one
+after the other per stage (default). The stages that use NVIDIA hardware units (_nvof, _nvenc) run on CUDA only.
 #>
 param(
   [string]$FFmpeg = "",
@@ -18,10 +22,11 @@ param(
   [switch]$NoCpu,
   [string]$Stages = "",
   [int]$Threads = -1,
+  [ValidateSet("both", "cuda", "vulkan")][string]$Backend = "both",
   [switch]$KeepScripts
 )
 $ErrorActionPreference = "Stop"
-$BenchVersion = 5
+$BenchVersion = 6
 $here = $PSScriptRoot
 $ucDir = Split-Path $here -Parent
 $ucAvsi = Join-Path $ucDir "uconvert.avsi"
@@ -487,32 +492,73 @@ function Time-Stage([string]$avs) {
   return $res
 }
 
+# ---- GPU libraries: the backend and device each one uses on this machine (GpuDeviceList names both on stderr).
+# MVTOOLS_GPU_BACKEND is set in this process only; ffmpeg inherits it.
+$backends = if ($Backend -eq "both") { @("cuda", "vulkan") } else { @($Backend) }
+$beInfo = [ordered]@{}
+foreach ($be in $backends) {
+  $env:MVTOOLS_GPU_BACKEND = $be
+  $probe = Join-Path $work "probe_$be.avs"
+  Set-Content -Path $probe -Encoding ASCII -Value @("Import(""$ucAvsi"")", "GpuDeviceList()")
+  $r = Run-FFmpeg @('-hide_banner', '-nostdin', '-i', $probe, '-frames:v', '1', '-f', 'null', '-') 120
+  $lines = @($r.err -split "`r?`n")
+  $head = $lines | Where-Object { $_ -match '^mvtools GPU devices: ' } | Select-Object -First 1
+  $dev = $lines | Where-Object { $_ -match '^\*\s+\d+\s+\S' } | Select-Object -First 1
+  $info = [ordered]@{ ok = [bool]($head -and $dev) }
+  if ($head) { $info.library = Scrub ($head -replace '^mvtools GPU devices:\s*', '').Trim() }
+  if ($dev) { $info.device = (($dev -replace '^\*\s+\d+\s+', '') -split '\s{2,}')[0].Trim() }
+  if (-not $info.ok) { $info.error = if ($head) { "no usable GPU for this library" } else { Error-Text $r.err } }
+  $beInfo[$be] = $info
+  if ($info.ok) { Write-Host ("  {0,-6} {1}: {2}" -f $be, $info.library, $info.device) }
+  else { Write-Host ("  {0,-6} not usable: {1}" -f $be, $info.error) -ForegroundColor Yellow }
+}
+$host_.gpu_backends = $beInfo
+
 # ---- plans (one information run per stage: the chain UConvert chose, to check that each run measured its stage)
 $results = @()
 $t0 = Get-Date
 foreach ($s in $run) {
-  $r = Run-FFmpeg @('-hide_banner', '-nostdin', '-i', (Stage-Script $s $true)) 300
-  $plan = if ($r.err -match 'UCPLAN ([^\r\n]+)') { ($Matches[1] -replace '\s*\(.*\.avs, line \d+\)\s*$', '').Trim() } else { $null }
-  $res = [ordered]@{ stage = $s.name; what = $s.desc; plan = $plan }
-  if (-not $plan) {
-    $res.ok = $false
-    $res.error = Error-Text $r.err
-    Write-Host ("  {0,-14} FAILED: {1}" -f $s.name, $res.error) -ForegroundColor Red
-  } elseif (($s.nvof -and $plan -notmatch 'nvof') -or ($s.nvenc -and $plan -notmatch 'nvenc')) {
-    $res.ok = $false
-    $res.skipped = if ($s.nvof) { "no NVIDIA optical flow accelerator on this GPU (Turing or newer)" }
-                   else { "no NVENC motion estimation (nvencmv.dll missing, or a GPU older than Pascal)" }
-    Write-Host ("  {0,-14} skipped: {1}" -f $s.name, $res.skipped) -ForegroundColor Yellow
-  } else {
-    Write-Host ("  {0,-14} {1} ..." -f $s.name, $s.desc)
-    $m = Time-Stage (Stage-Script $s $false)
-    foreach ($k in $m.Keys) { $res[$k] = $m[$k] }
-    $res.rate = $s.rate
-    if ($res.ok) { $res.realtime = [math]::Round($res.fps / $s.rate, 2) }
-    if ($res.ok) { Write-Host ("  {0,-14} {1,7:N1} fps = {2,5:N2}x realtime   (start-up {3} s)" -f $s.name, $res.fps, $res.realtime, $res.startup_s) -ForegroundColor Green }
-    else { Write-Host ("  {0,-14} FAILED: {1}" -f $s.name, $res.error) -ForegroundColor Red }
+  $hwUnit = $s.nvof -or $s.nvenc
+  $stageBe = if ($s.name -eq "chain_cpu") { @("cpu") } else { $backends }
+  foreach ($be in $stageBe) {
+    $res = [ordered]@{ stage = $s.name; backend = $be; what = $s.desc }
+    if ($be -eq "cpu") { Remove-Item Env:MVTOOLS_GPU_BACKEND -ErrorAction SilentlyContinue }
+    else { $env:MVTOOLS_GPU_BACKEND = $be; $res.device = $beInfo[$be].device }
+    if ($be -ne "cpu" -and -not $beInfo[$be].ok) {
+      $res.ok = $false
+      $res.skipped = "$be not usable: $($beInfo[$be].error)"
+    } elseif ($hwUnit -and $be -ne "cuda") {
+      $res.ok = $false
+      $res.skipped = "NVIDIA hardware unit, CUDA only"
+    }
+    if ($res.skipped) {
+      Write-Host ("  {0,-14} {1,-6} skipped: {2}" -f $s.name, $be, $res.skipped) -ForegroundColor Yellow
+      $results += $res
+      continue
+    }
+    $r = Run-FFmpeg @('-hide_banner', '-nostdin', '-i', (Stage-Script $s $true)) 300
+    $plan = if ($r.err -match 'UCPLAN ([^\r\n]+)') { ($Matches[1] -replace '\s*\(.*\.avs, line \d+\)\s*$', '').Trim() } else { $null }
+    $res.plan = $plan
+    if (-not $plan) {
+      $res.ok = $false
+      $res.error = Error-Text $r.err
+      Write-Host ("  {0,-14} {1,-6} FAILED: {2}" -f $s.name, $be, $res.error) -ForegroundColor Red
+    } elseif (($s.nvof -and $plan -notmatch 'nvof') -or ($s.nvenc -and $plan -notmatch 'nvenc')) {
+      $res.ok = $false
+      $res.skipped = if ($s.nvof) { "no NVIDIA optical flow accelerator on this GPU (Turing or newer)" }
+                     else { "no NVENC motion estimation (nvencmv.dll missing, or a GPU older than Pascal)" }
+      Write-Host ("  {0,-14} {1,-6} skipped: {2}" -f $s.name, $be, $res.skipped) -ForegroundColor Yellow
+    } else {
+      Write-Host ("  {0,-14} {1,-6} {2} ..." -f $s.name, $be, $s.desc)
+      $m = Time-Stage (Stage-Script $s $false)
+      foreach ($k in $m.Keys) { $res[$k] = $m[$k] }
+      $res.rate = $s.rate
+      if ($res.ok) { $res.realtime = [math]::Round($res.fps / $s.rate, 2) }
+      if ($res.ok) { Write-Host ("  {0,-14} {1,-6} {2,7:N1} fps = {3,5:N2}x realtime   (start-up {4} s)" -f $s.name, $be, $res.fps, $res.realtime, $res.startup_s) -ForegroundColor Green }
+      else { Write-Host ("  {0,-14} {1,-6} FAILED: {2}" -f $s.name, $be, $res.error) -ForegroundColor Red }
+    }
+    $results += $res
   }
-  $results += $res
 }
 
 # ---- results
@@ -540,20 +586,24 @@ if ($host_.hw_gpu_scheduling -or $host_.hw_gpu_scheduling_setting) {
   $hs = if ($host_.hw_gpu_scheduling) { $host_.hw_gpu_scheduling -join '; ' } else { "unknown" }
   $txt += "Hardware-accelerated GPU scheduling: $hs; setting: $($host_.hw_gpu_scheduling_setting)"
 }
+foreach ($be in $beInfo.Keys) {
+  $i = $beInfo[$be]
+  $txt += if ($i.ok) { "Backend ${be}: $($i.library); device $($i.device)" } else { "Backend ${be}: not usable: $($i.error)" }
+}
 $txt += @("OS: $($host_.os); $($host_.avisynth); $($host_.ffmpeg)", "")
 foreach ($r in $results) {
   if ($r.ok) {
-    $txt += ("{0,-14} {1,8:N1} fps {2,6:N2}x realtime   {3}" -f $r.stage, $r.fps, $r.realtime, $r.what)
+    $txt += ("{0,-14} {1,-6} {2,8:N1} fps {3,6:N2}x realtime   {4}" -f $r.stage, $r.backend, $r.fps, $r.realtime, $r.what)
     $g = $r.gpu_under_load; $mm = $r.gpu_memory_mib
     $parts = @()
     if ($g) {
       $parts += "GPU $($g.gpu): $($g.pcie) $($g.pstate), sm $($g.sm_mhz) / mem $($g.mem_mhz) MHz, load $($g.util_pct) %, max $($g.power_w_max) W $($g.temp_c_max) C"
     }
     if ($mm) { $parts += "GPU memory $($mm.dedicated_peak) MiB, non-local (system RAM) $($mm.non_local_peak) MiB" }
-    if ($parts.Count) { $txt += ("{0,-14} {1}" -f "", ($parts -join '; ')) }
+    if ($parts.Count) { $txt += ("{0,-21} {1}" -f "", ($parts -join '; ')) }
   }
-  elseif ($r.skipped) { $txt += ("{0,-14}  skipped   {1}: {2}" -f $r.stage, $r.what, $r.skipped) }
-  else { $txt += ("{0,-14}   FAILED   {1}: {2}" -f $r.stage, $r.what, $r.error) }
+  elseif ($r.skipped) { $txt += ("{0,-14} {1,-6}  skipped   {2}: {3}" -f $r.stage, $r.backend, $r.what, $r.skipped) }
+  else { $txt += ("{0,-14} {1,-6}   FAILED   {2}: {3}" -f $r.stage, $r.backend, $r.what, $r.error) }
 }
 [System.IO.File]::WriteAllLines([System.IO.Path]::ChangeExtension($json, ".txt"), [string[]]$txt, $utf8)
 Write-Host ""

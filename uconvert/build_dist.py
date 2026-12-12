@@ -48,8 +48,9 @@ SOURCES = {
     "ffms2": "https://github.com/FFMS/ffms2 (release 5.0)",
 }
 # DLLs a plugin loads at run time from its own folder (not in its import table): copied next to it
+# (mvtools_gpu.dll: the Vulkan library, MVTOOLS_GPU_BACKEND=vulkan; the benchmark runs both backends)
 RUNTIME_DLLS = {
-    "mvtools2": ["mvtools_cuda.dll", "avstp.dll"],
+    "mvtools2": ["mvtools_cuda.dll", "mvtools_gpu.dll", "avstp.dll"],
     "nvencmv": ["mvtools_cuda.dll"],
 }
 # files uconvert.avsi reads from its own folder
