@@ -10,7 +10,7 @@ Posts read up to #63 (2026-12-11; #60-#63: #61 is DTL's, items 29-31 and G) and 
 emcodem/mvtools#6 (BM3D, see G). Single posts: `https://forum.doom9.org/showpost.php?p=<id>&postcount=<n>`
 (#54 2053242, #55 2053290, #56 2053327, #59 2053349).
 
-## Priority order (proposed 2026-12-12, the user reorders)
+## Priority order (2026-12-12, accepted by the user; reorder as needed)
 
 Cheap items with a measured or certain gain first, then what DTL hits in every script, then research. Vulkan first:
 a GPU item is done in Slang / for both backends, no CUDA-only work.
