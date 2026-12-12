@@ -3558,7 +3558,8 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
         {
             acc = 0;
 #ifndef MVG_NO_F16
-            if (src8<W16>())
+            // !W16 spelled out: folded here, the half code (and the Float16 capability) stays out of the 16-bit kernels
+            if (!W16 && src8<W16>())
             {
                 // 8-bit samples on packed half lanes (as refine_h): two sums of 8 differences per lane over 4 rows
                 [ForceUnroll] for (int k4 = 0; k4 < 8; k4 += 4)

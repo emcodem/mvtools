@@ -1386,7 +1386,8 @@ namespace
     e12.vulkanMemoryModel = f12.vulkanMemoryModel;
     e12.vulkanMemoryModelDeviceScope = f12.vulkanMemoryModelDeviceScope;
     // MVG_VK_F16=0 (tests): as if the device had no 16-bit floats (the kernels' builds without them run)
-    e12.shaderFloat16 = f12.shaderFloat16 && !(std::getenv("MVG_VK_F16") && std::atoi(std::getenv("MVG_VK_F16")) == 0);
+    const char *f16 = std::getenv("MVG_VK_F16");
+    e12.shaderFloat16 = f12.shaderFloat16 && !(f16 && std::strcmp(f16, "0") == 0);
     VkPhysicalDeviceVulkan11Features e11{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
     e11.pNext = &e12;
     e11.storageBuffer16BitAccess = VK_TRUE;
@@ -1938,9 +1939,23 @@ namespace
     }
   }
 
+  // names of the mvg::vk::Need bits, for messages
+  std::string need_names(uint32_t needs)
+  {
+    static const char *const names[] = { "shaderFloat16", "shaderInt64", "shaderFloat64", "subgroup vote",
+      "subgroup arithmetic", "subgroup ballot", "subgroup shuffle", "subgroup shuffle relative", "subgroup clustered",
+      "subgroup quad", "cooperative matrix", "vulkanMemoryModel", "vulkanMemoryModelDeviceScope", "shaderSubgroupClock" };
+    std::string s;
+    for (int i = 0; i < 32; i++)
+      if (needs >> i & 1)
+        s += (s.empty() ? "" : ", ") + std::string(i < int(sizeof(names) / sizeof(names[0])) ? names[i] : "?");
+    return s;
+  }
+
   // the kernel named name: of its entries (a kernel that uses 16-bit floats has a second one built without them) the
-  // first whose needs the features feats cover, else the first (which then does not run)
-  const mvg::vk::KernelInfo *find_kernel(const char *name, uint32_t feats)
+  // first whose needs the features feats cover; null if none does. missing (not null): when the name exists but no
+  // entry fits, set to the features the closest entry (fewest missing) lacks
+  const mvg::vk::KernelInfo *find_kernel(const char *name, uint32_t feats, uint32_t *missing = nullptr)
   {
     for (int t = 0; t < mvg_vk_ntables; t++)
     {
@@ -1954,10 +1969,22 @@ namespace
         {
           while (m > 0 && !std::strcmp(T->k[m - 1].name, name))
             m--;
+          uint32_t best = ~0u;
+          int nbest = 33;
           for (int j = m; j < T->n && !std::strcmp(T->k[j].name, name); j++)
-            if (!(T->k[j].needs & ~feats))
+          {
+            const uint32_t miss = T->k[j].needs & ~feats;
+            if (!miss)
               return &T->k[j];
-          return &T->k[m];
+            int n = 0;
+            for (uint32_t b = miss; b; b &= b - 1)
+              n++;
+            if (n < nbest)
+              best = miss, nbest = n;
+          }
+          if (missing)
+            *missing = best;
+          return nullptr;
         }
         if (c < 0)
           lo = m + 1;
@@ -2195,29 +2222,30 @@ namespace
     if (!P)
     {
       P = new Pipe;
+      uint32_t miss = 0; // features the device lacks for the closest entry of a kernel it cannot run
       // (tests) MVG_VK_G1_GENERAL=1: the general entry points also for the names that have a fixed kernel
       P->k = env_on("MVG_VK_G1_GENERAL") && std::strncmp(name, "k_g1_plain", 10) == 0 ? nullptr :
-        find_kernel(name, d.feats);
+        find_kernel(name, d.feats, &miss);
       std::string gen;
       if (!P->k && mvg::g1_general(name, gen, P->sc))
       {
-        P->k = find_kernel(gen.c_str(), d.feats);
+        P->k = find_kernel(gen.c_str(), d.feats, miss ? nullptr : &miss);
         P->gen = P->k != nullptr;
       }
       if (P->k && d.coop)
       {
         // the cooperative-matrix variant of the kernel, when it has one (same parameters, same results)
         const mvg::vk::KernelInfo *c = find_kernel((std::string(name) + "_cm").c_str(), d.feats);
-        if (c && !c->why && !(c->needs & ~d.feats))
+        if (c && !c->why)
           P->k = c;
       }
-      if (!P->k)
+      if (!P->k && miss)
+        std::fprintf(stderr, "mvtools_gpu: kernel %s needs device features this device does not have: %s\n", name,
+          need_names(miss).c_str());
+      else if (!P->k)
         std::fprintf(stderr, "mvtools_gpu: kernel %s is not part of this library\n", name);
       else if (P->k->why)
         std::fprintf(stderr, "mvtools_gpu: kernel %s is not available on Vulkan: %s\n", name, P->k->why);
-      else if (P->k->needs & ~d.feats)
-        std::fprintf(stderr, "mvtools_gpu: kernel %s needs device features this device does not have (0x%x of 0x%x)\n",
-          P->k->name, P->k->needs & ~d.feats, P->k->needs);
       else
       {
         if (env_on("MVG_VK_LOG") && P->k != find_kernel(P->k->name, ~0u))

@@ -88,10 +88,10 @@ CAP_NEEDS = {
     22: 0, 39: 0, 4433: 0, 4434: 0, 4448: 0, 4449: 0,  # Int16, Int8, 16 / 8-bit storage-buffer access
     5347: 0, 6033: 0,  # PhysicalStorageBufferAddresses, AtomicFloat32AddEXT
     6016: 0, 6017: 0, 6018: 0, 6019: 0,  # DotProduct* (shaderIntegerDotProduct, Vulkan 1.3)
-    CAP_FLOAT16: 1 << 0, 11: 1 << 1, 10: 1 << 2, 12: 1 << 3,  # Float16, Int64, Float64, Int64Atomics
-    62: 1 << 4, 63: 1 << 5, 64: 1 << 6, 65: 1 << 7, 66: 1 << 8, 67: 1 << 9, 68: 1 << 10,  # GroupNonUniform*
-    6022: 1 << 11, 5345: 1 << 12, 5346: 1 << 13,  # CooperativeMatrixKHR, VulkanMemoryModel(DeviceScope)
-    5055: 1 << 14,  # ShaderClockKHR
+    CAP_FLOAT16: 1 << 0, 11: 1 << 1, 10: 1 << 2,  # Float16, Int64, Float64
+    62: 1 << 3, 63: 1 << 4, 64: 1 << 5, 65: 1 << 6, 66: 1 << 7, 67: 1 << 8, 68: 1 << 9,  # GroupNonUniform*
+    6022: 1 << 10, 5345: 1 << 11, 5346: 1 << 12,  # CooperativeMatrixKHR, VulkanMemoryModel(DeviceScope)
+    5055: 1 << 13,  # ShaderClockKHR
 }
 
 

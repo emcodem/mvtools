@@ -27,18 +27,17 @@ namespace mvg
       NEED_FLOAT16 = 1u << 0,        // shaderFloat16
       NEED_INT64 = 1u << 1,          // shaderInt64
       NEED_FLOAT64 = 1u << 2,        // shaderFloat64
-      NEED_INT64_ATOMICS = 1u << 3,  // shaderBufferInt64Atomics
-      NEED_SG_VOTE = 1u << 4,        // subgroup operations (compute stage) ...
-      NEED_SG_ARITH = 1u << 5,
-      NEED_SG_BALLOT = 1u << 6,
-      NEED_SG_SHUFFLE = 1u << 7,
-      NEED_SG_SHUFFLE_REL = 1u << 8,
-      NEED_SG_CLUSTERED = 1u << 9,
-      NEED_SG_QUAD = 1u << 10,
-      NEED_COOP_MATRIX = 1u << 11,   // VK_KHR_cooperative_matrix (the shape the backend checks)
-      NEED_VMM = 1u << 12,           // vulkanMemoryModel
-      NEED_VMM_DEVICE = 1u << 13,    // vulkanMemoryModelDeviceScope
-      NEED_CLOCK = 1u << 14,         // shaderSubgroupClock (phase-timer builds)
+      NEED_SG_VOTE = 1u << 3,        // subgroup operations (compute stage) ...
+      NEED_SG_ARITH = 1u << 4,
+      NEED_SG_BALLOT = 1u << 5,
+      NEED_SG_SHUFFLE = 1u << 6,
+      NEED_SG_SHUFFLE_REL = 1u << 7,
+      NEED_SG_CLUSTERED = 1u << 8,
+      NEED_SG_QUAD = 1u << 9,
+      NEED_COOP_MATRIX = 1u << 10,   // VK_KHR_cooperative_matrix (the shape the backend checks)
+      NEED_VMM = 1u << 11,           // vulkanMemoryModel
+      NEED_VMM_DEVICE = 1u << 12,    // vulkanMemoryModelDeviceScope
+      NEED_CLOCK = 1u << 13,         // shaderSubgroupClock (phase-timer builds)
     };
 
     struct KernelInfo
