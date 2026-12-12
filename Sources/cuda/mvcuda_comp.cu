@@ -110,7 +110,9 @@ namespace
     mvc_slang_comp::DtabLaunch dl = {};
     if (blocks)
     {
-      std::vector<unsigned char> host(up_bytes);
+      // reused per thread: a fresh multi-MB vector is mapped and page-faulted in again every call at UHD
+      static thread_local std::vector<unsigned char> host;
+      host.assign(up_bytes, 0); // the padding must stay zero
       std::memcpy(host.data(), blocks, (size_t)nblocks * stride * sizeof(int)); // (the padding stays zero)
       if (ov)
       {

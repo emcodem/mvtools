@@ -6,6 +6,31 @@ done, `ARCHITECTURE.md` summarises the design; this file is the short
 list of choices that later work must respect or consciously revisit. Status: **decided**, **open** (needs a decision),
 **superseded** (with a pointer).
 
+## D17. Downloads go through the staging buffer; no import of AviSynth frame memory (2026-12-12, decided)
+
+Importing the destination AviSynth frame as GPU-visible host memory (VK_EXT_external_memory_host, one import and
+release per frame) saves one host copy per download: +12 % HD deint on an RTX 5090 PC, whose limit is host memory
+bandwidth. But each import / release makes vkQueueSubmit 2-4x slower on every thread, which costs about 6 % wherever
+the GPU or the submissions are the limit (RTX 4060 Ti: -6 %); keeping imports across calls is outside the spec
+(AviSynth frees pool buffers without telling plugins). Slower cards come first, so the download keeps the staging
+buffer and copies it into the frame with non-temporal stores (neutral on the 4060 Ti, +5 % on the 5090). The import
+stays a noted potential gain for host-bound systems (prototype: local branch direct-download). Rules out: per-frame
+host-memory import as the default path.
+
+## D16. Token frames keep their declared size; only the header is written (2026-12-12, decided)
+
+A token frame is allocated at the size the clip declares, and the writer fills only the token header; the rest of the
+frame is left untouched (no stripe pattern any more: +8 % HD deint on an RTX 5090, less memory traffic). Smaller token
+frames were measured (+2 % more on one chain) and rejected: a CPU filter that gets a token clip without CudaDownload
+would read past the buffer and can crash (seen with Levels), and crashes must be prevented in general. Declaring a
+small size on token clips was rejected too: Width() / Height() in user scripts must keep returning the real size.
+Full-size tokens need frame memory: UConvert raises SetMemoryMax to what its chains need (about 40 frames per thread of
+the largest frame, summed over all UConvertClip calls, never lowering a user's larger value; UHD deint at the 4096 MB
+default ran 7-8x slower). Our CPU filters do not check their input for token frames: no other AviSynth CPU filter
+does, a token clip in front of a CPU filter is a script error (CudaDownload missing) that gives a wrong picture, not a
+crash, and the check would cost every CPU filter for a case the user must fix anyway. Rules out: token frames smaller
+than the declared size; fake VideoInfo on token clips; token checks in CPU filters.
+
 ## D15. slang-port is the default branch; gpu_work stays at the 2026-11-27 release (2026-11-30, decided)
 
 Development continues on `slang-port` (the GitHub default branch from 2026-11-30). `gpu_work` is not moved any more: it

@@ -430,13 +430,19 @@ void kobs_body<T : IPix, S : IKoSm>(int tid, int bx, int by, int p, RoBuf<T> inp
     {
         int wd;
         const int r = div_rc(i, wpr, rw, wd), gy = gy0 + r;
+        // all loads of the word at once from clamped (valid) coordinates, the samples outside the plane set to 0 after
         int v[4] = { 0, 0, 0, 0 };
+        const int ro = base + clamp(gy, 0, h - 1) * pitch;
+        const bool row_in = gy >= 0 && gy < h;
         [ForceUnroll]
         for (int e = 0; e < 4; e++)
         {
-            const int gx = gx0 + wd * spw + e;
-            if (e < spw && gy >= 0 && gy < h && gx >= 0 && gx < w)
-                v[e] = clipv(T.get(rf[base + gy * pitch + gx]) - T.get(inp[base + gy * pitch + gx]) + half, maxv);
+            if (e < spw)
+            {
+                const int gx = gx0 + wd * spw + e, o = ro + clamp(gx, 0, w - 1);
+                const int dv = clipv(T.get(rf[o]) - T.get(inp[o]) + half, maxv);
+                v[e] = row_in && gx >= 0 && gx < w ? dv : 0;
+            }
         }
         S.st(0, r, wd, ko_pack<T>(v));
     }
@@ -493,19 +499,33 @@ void kobs_body<T : IPix, S : IKoSm>(int tid, int bx, int by, int p, RoBuf<T> inp
                                   : ko_rword<T, S>(s0, r, wd, true, ca, ca + KTX, gx0, gy0, w, h, wpr);
         const uint v1 = kind == 0 ? ko_vrun<T, S>(s1, r, wd, nv, false, gy0, h)
                                   : ko_rword<T, S>(s1, r, wd, false, ca, ca + KTX, gx0, gy0, w, h, wpr);
+        // the word's frame loads, then its first table loads, then its second ones, each group issued together (columns
+        // past the plane read the last one and are not stored)
+        const int ro = base + y * pitch, xw = gx0 + wd * spw;
+        int iv[4], t[4];
         [ForceUnroll]
         for (int q = 0; q < 4; q++)
         {
-            const int x = gx0 + wd * spw + q;
-            if (q < spw && x < w)
+            if (q < spw)
             {
-                const int o = base + y * pitch + x;
-                const int iv = T.get(inp[o]);
-                const int df = clipv(T.get(rf[o]) - iv + half, maxv);
-                const int t1 = lut_at<T>(lut1, l1, n, df, ko_ws<T>(v0, q));
-                const int t2 = lut_at<T>(lut2, l2, n, t1, ko_ws<T>(v1, q));
-                d[o] = T.make(clipv(iv + t2 - half, maxv));
+                const int o = ro + min(xw + q, w - 1);
+                iv[q] = T.get(inp[o]);
+                t[q] = clipv(T.get(rf[o]) - iv[q] + half, maxv);
             }
+        }
+        [ForceUnroll]
+        for (int q = 0; q < 4; q++)
+            if (q < spw)
+                t[q] = lut_at<T>(lut1, l1, n, t[q], ko_ws<T>(v0, q));
+        [ForceUnroll]
+        for (int q = 0; q < 4; q++)
+            if (q < spw)
+                t[q] = lut_at<T>(lut2, l2, n, t[q], ko_ws<T>(v1, q));
+        [ForceUnroll]
+        for (int q = 0; q < 4; q++)
+        {
+            if (q < spw && xw + q < w)
+                d[ro + xw + q] = T.make(clipv(iv[q] + t[q] - half, maxv));
         }
     }
 }
@@ -514,6 +534,8 @@ void kobs_body<T : IPix, S : IKoSm>(int tid, int bx, int by, int p, RoBuf<T> inp
 static const int SL_X = 64;
 static const int SL_Y = 16;
 static const int SL_NT = 256;
+static const int SL_N1 = (SL_Y + 4) * (SL_X + 2); // binomial samples
+static const int SL_NP = SL_X * SL_Y / SL_NT;     // output passes per thread
 groupshared int sl_bin[SL_Y + 4][SL_X + 2];
 groupshared int sl_vr[SL_Y + 2][SL_X + 2];
 
@@ -534,9 +556,36 @@ void sharp_body<T : IPix>(int tid, int bx, int by, int p, RoBuf<T> edi, RoBuf<T>
     const int x0 = bx * SL_X, y0 = by * SL_Y, n = k.maxv + 1;
     if (x0 >= w || y0 >= h)
         return;
-    // binomial on rows y0 - 2 .. y0 + SL_Y + 1, columns x0 - 1 .. x0 + SL_X, from the clamped coordinates
-    for (int i = tid; i < (SL_Y + 4) * (SL_X + 2); i += SL_NT)
+    // the references' limits of the output passes first (clamped coordinates): their loads are issued together and
+    // overlap the binomial below
+    int lup[SL_NP], ldn[SL_NP];
+    [ForceUnroll]
+    for (int u = 0; u < SL_NP; u++)
     {
+        const int i = tid + u * SL_NT;
+        const int x = min(x0 + umod(i, SL_X), w - 1), y = min(y0 + udiv(i, SL_X), h - 1);
+        const int o = base + y * pitch + x;
+        lup[u] = 0x7fffffff;
+        ldn[u] = 0;
+        if (k.nref != 0)
+        {
+            // all 5 references without a condition: the host repeats r0 for the references past nref, which leaves
+            // the maximum and the minimum unchanged
+            const int v0 = T.get(r0[o]), v1 = T.get(r1[o]), v2 = T.get(r2[o]), v3 = T.get(r3[o]), v4 = T.get(r4[o]);
+            const int up = max(max(v0, max(v1, v2)), max(v3, v4));
+            const int dn = min(min(min(k.maxv, v0), min(v1, v2)), min(v3, v4));
+            lup[u] = min(up + k.sovs, k.maxv);
+            ldn[u] = max(dn - k.sovs, 0);
+        }
+    }
+    // binomial on rows y0 - 2 .. y0 + SL_Y + 1, columns x0 - 1 .. x0 + SL_X, from the clamped coordinates; the loop
+    // unrolled so the loads of all its passes are issued together (only the last pass can be partial)
+    [ForceUnroll]
+    for (int u = 0; u < (SL_N1 + SL_NT - 1) / SL_NT; u++)
+    {
+        const int i = tid + u * SL_NT;
+        if ((u + 1) * SL_NT > SL_N1 && i >= SL_N1)
+            break;
         const int r = udiv(i, SL_X + 2), c = umod(i, SL_X + 2);
         const int gy = min(max(y0 - 2 + r, 0), h - 1), gx = min(max(x0 - 1 + c, 0), w - 1);
         const int o = base + gy * pitch + gx;
@@ -565,8 +614,10 @@ void sharp_body<T : IPix>(int tid, int bx, int by, int p, RoBuf<T> edi, RoBuf<T>
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    for (int i = tid; i < SL_X * SL_Y; i += SL_NT)
+    [ForceUnroll]
+    for (int u = 0; u < SL_NP; u++)
     {
+        const int i = tid + u * SL_NT;
         const int x = x0 + umod(i, SL_X), y = y0 + udiv(i, SL_X);
         if (x >= w || y >= h)
             continue;
@@ -593,20 +644,8 @@ void sharp_body<T : IPix>(int tid, int bx, int by, int p, RoBuf<T> edi, RoBuf<T>
             }
             res = lut_at<T>(lut, lo, n, res, rg);
         }
-        const int o = base + y * pitch + x;
-        if (k.nref != 0)
-        {
-            // all 5 references without a condition, so the 5 loads are issued together: the host repeats r0 for the
-            // references past nref, which leaves the maximum and the minimum unchanged
-            int up = 0, dn = k.maxv;
-            const int v0 = T.get(r0[o]), v1 = T.get(r1[o]), v2 = T.get(r2[o]), v3 = T.get(r3[o]), v4 = T.get(r4[o]);
-            up = max(max(max(up, v0), max(v1, v2)), max(v3, v4));
-            dn = min(min(min(dn, v0), min(v1, v2)), min(v3, v4));
-            up = min(up + k.sovs, k.maxv);
-            dn = max(dn - k.sovs, 0);
-            res = max(min(res, up), dn); // min with the bright limit, then max with the dark one
-        }
-        dst[o] = T.make(res);
+        // min with the bright limit, then max with the dark one (without references: no change)
+        dst[base + y * pitch + x] = T.make(max(min(res, lup[u]), ldn[u]));
     }
 }
 

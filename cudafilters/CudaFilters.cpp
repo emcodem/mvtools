@@ -3,8 +3,8 @@
 // and the plugin entry point.
 //
 // Token frames: a GPU filter keeps its result in device memory and returns an ordinary frame of the declared format
-// whose first bytes (row 0 of the Y plane) hold a MvCudaTokenHeader. Every 8th luma row of a token frame is black, so
-// a filter that does not understand tokens shows obvious stripes instead of a plausible picture. CudaDownload turns
+// whose first bytes (row 0 of the Y plane) hold a MvCudaTokenHeader. The rest of the frame is left untouched (its
+// pixels are meaningless), so a token frame must always go through CudaDownload before a CPU filter. CudaDownload turns
 // tokens back into normal frames; a normal frame passes through both filters unchanged.
 
 #include "CudaCommon.h"
@@ -247,10 +247,8 @@ namespace cf
   void write_token(PVideoFrame &dst, const MvCudaTokenHeader &h)
   {
     BYTE *y = dst->GetWritePtr(PLANAR_Y);
-    const int pitch = dst->GetPitch(PLANAR_Y), row = dst->GetRowSize(PLANAR_Y), height = dst->GetHeight(PLANAR_Y);
+    // only the header is written; the rest of the frame is left untouched (no memory traffic beyond the header)
     std::memcpy(y, &h, sizeof(h));
-    for (int r = 8; r < height; r += 8)
-      std::memset(y + (size_t)r * pitch, 0, row);
   }
 
   bool same_format(const MvCudaFrameFormat &a, const MvCudaFrameFormat &b)

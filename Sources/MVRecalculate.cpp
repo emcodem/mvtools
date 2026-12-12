@@ -731,7 +731,10 @@ bool MVRecalculate::gpu_recalc(SrcRefData &srd, const PVideoFrame &src, const PV
   // the old vectors: finest plane of the vector clip, (vx, vy, sad) per block
   const FakePlaneOfBlocks &old = srd._clip_sptr->GetPlane(0);
   const int n_old = old.GetReducedWidth() * old.GetReducedHeight();
-  std::vector<int> old_vec(size_t(n_old) * 3);
+  // reused per thread: a fresh multi-MB vector is mapped and page-faulted in again every call at UHD
+  static thread_local std::vector<int> old_vec_buf;
+  old_vec_buf.resize(size_t(n_old) * 3); // fully overwritten below
+  std::vector<int> &old_vec = old_vec_buf;
   for (int i = 0; i < n_old; i++)
   {
     const VECTOR v = old.GetBlock(i).GetMV();
@@ -778,7 +781,10 @@ bool MVRecalculate::gpu_recalc(SrcRefData &srd, const PVideoFrame &src, const PV
   rp.slice_threads = _gpu_slices;
 
   const int n_new = a.nBlkX * a.nBlkY;
-  std::vector<int> out_vec(size_t(n_new) * 3);
+  // reused per thread: a fresh multi-MB vector is mapped and page-faulted in again every call at UHD
+  static thread_local std::vector<int> out_vec_buf;
+  out_vec_buf.assign(size_t(n_new) * 3, 0);
+  std::vector<int> &out_vec = out_vec_buf;
   int rc = -1;
   try
   {

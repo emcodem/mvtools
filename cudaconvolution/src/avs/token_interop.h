@@ -105,7 +105,7 @@ enum class Kind {
   UnknownLayout,  // a token frame of another layout (newer library): must not be read as picture, cannot be read
 };
 Kind classify(const PVideoFrame& f, const VideoInfo& vi, Header& h);
-// writes the header into dst and blackens every 8th luma row, so a filter that does not understand tokens shows stripes
+// writes only the header into dst; the rest of the frame is left untouched
 void write_token(PVideoFrame& dst, const Header& h);
 
 // A normal frame with the pixels of token frame `f` (downloaded; made again by its producer when evicted); ordinary

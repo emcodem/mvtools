@@ -178,8 +178,10 @@ void ref4<let W16 : bool, let PEL : int>(CompArgs a, Refs R, int r, int p, Plane
 // (a branch the same for the whole dispatch), others divide
 void cover(int v, int step, int bsize, int nb, out int b0, out int b1)
 {
-    const uint us = uint(step);
-    int hi = (us & (us - 1u)) == 0u ? int(uint(v) >> firstbitlow(us)) : udiv(v, step);
+    // (the power-of-two test on the shifted step: with the test us & (us - 1) a compiler can see that both arms are
+    // equal and keep only the division)
+    const uint us = uint(step), sh = firstbitlow(us);
+    int hi = (us >> sh) == 1u ? int(uint(v) >> sh) : udiv(v, step);
     if (hi > nb - 1)
         hi = nb - 1;
     int lo = hi - 1;
@@ -281,9 +283,11 @@ int ov_out<let W16 : bool>(int acc, int maxv)
 }
 int ov_add<let W16 : bool>(int acc, int v, int wv)
 {
+    // 8 bit: the CPU sums in 16 bits (short buffer); ov_out keeps only the low 16 bits of the 32-bit sum, which equal
+    // that 16-bit sum, so no wrap per term (the terms are small: no 32-bit overflow)
     if (!W16)
-        return ((acc + ((v * wv + 32) >> 6)) << 16) >> 16; // 16-bit sum, as the CPU's short buffer
-    return acc + v * wv;                                 // 32-bit sum
+        return acc + ((v * wv + 32) >> 6);
+    return acc + v * wv; // 32-bit sum
 }
 
 static const int BLK_NT = 128;
@@ -340,20 +344,30 @@ void blocks_body<let W16 : bool, let MODE : int, let PEL : int, let L : int, T :
     cover(x0, pl.sx, pl.bw, a.nbx, bx0, bx1);
     cover(y, pl.sy, pl.bh, a.nby, by0, by1);
     int acc[4] = { 0, 0, 0, 0 }, single[4] = { 0, 0, 0, 0 }, sv[4];
-    sample4<W16>(src, pl.off + y * pl.w + x0, sv);
+    const int d = pl.off + y * pl.w + x0;
+    sample4<W16>(src, d, sv);
+    // the covering blocks: bx >= 0 and by >= 0 hold by construction (cover), the upper ends are kept as checks; the
+    // per-row values are set once per row
+    const int wsz = pl.bw * pl.bh;
     for (int by = by0; by <= by1; by++)
+    {
+        const int j = y - by * pl.sy;
+        if (j >= pl.bh)
+            continue;
+        const int brow = a.boff + stride * by * a.nbx;
+        const int wrow = pl.win + (by == 0 ? 0 : (by == a.nby - 1 ? 6 : 3)) * wsz + j * pl.bw + x0;
         for (int bx = bx0; bx <= bx1; bx++)
         {
-            const int i0 = x0 - bx * pl.sx, j = y - by * pl.sy;
-            if (i0 < 0 || i0 >= pl.bw || j < 0 || j >= pl.bh) // (i0 and bw are multiples of 4: the whole group or none)
+            const int i0 = x0 - bx * pl.sx;
+            if (i0 >= pl.bw) // (i0 and bw are multiples of 4: the whole group or none)
                 continue;
-            const int b = a.boff + stride * (by * a.nbx + bx);
+            const int b = brow + stride * bx;
             int v[4];
             block_value4<W16, MODE, PEL, L>(a, R, up, b, bx, by, p, pl, sv, i0, j, v);
             if (a.ov != 0)
             {
                 // the 4 window weights: 8 bytes, aligned (window offsets and j * bw + i0 are multiples of 4 samples)
-                const int wo = pl.win + window_index(bx, by, a.nbx, a.nby) * pl.bw * pl.bh + j * pl.bw + i0;
+                const int wo = wrow + (bx == 0 ? 0 : (bx == a.nbx - 1 ? 2 : 1)) * wsz - bx * pl.sx;
                 int wv[4];
                 if ((wo & 1) == 0)
                 {
@@ -380,10 +394,31 @@ void blocks_body<let W16 : bool, let MODE : int, let PEL : int, let L : int, T :
                     single[k] = v[k];
             }
         }
-    const int d = pl.off + y * pl.w + x0;
+    }
+    int r[4];
     [ForceUnroll]
     for (int k = 0; k < 4; k++)
-        dst[d + k] = __intCast<T>(a.ov != 0 ? ov_out<W16>(acc[k], a.maxv) : single[k]);
+        r[k] = a.ov != 0 ? ov_out<W16>(acc[k], a.maxv) : single[k];
+#if defined(MVG_BUF_ADDR)
+    // one 32-bit store per word when the plane offset and width keep the group word-aligned (the same for the whole
+    // dispatch); the values are in the sample range
+    if (((pl.off | pl.w) & (W16 ? 1 : 3)) == 0)
+    {
+        RwBuf<uint> dw;
+        dw.a = dst.a;
+        if (W16)
+        {
+            dw[d >> 1] = uint(r[0]) | (uint(r[1]) << 16);
+            dw[(d >> 1) + 1] = uint(r[2]) | (uint(r[3]) << 16);
+        }
+        else
+            dw[d >> 2] = uint(r[0]) | (uint(r[1]) << 8) | (uint(r[2]) << 16) | (uint(r[3]) << 24);
+        return;
+    }
+#endif
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+        dst[d + k] = __intCast<T>(r[k]);
 }
 
 // entry points: k_cb_<mode>_p<pel>_<type>, mode c (compensate) or d1 .. d6 (degrain radius)

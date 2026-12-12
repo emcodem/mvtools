@@ -216,9 +216,7 @@ Kind classify(const PVideoFrame& f, const VideoInfo& vi, Header& h) {
 
 void write_token(PVideoFrame& dst, const Header& h) {
   BYTE* y = dst->GetWritePtr(PLANAR_Y);
-  const int pitch = dst->GetPitch(PLANAR_Y), row = dst->GetRowSize(PLANAR_Y), height = dst->GetHeight(PLANAR_Y);
   std::memcpy(y, &h, sizeof(h));
-  for (int r = 8; r < height; r += 8) std::memset(y + static_cast<size_t>(r) * pitch, 0, row);
 }
 
 PVideoFrame materialize(const PVideoFrame& f, const VideoInfo& vi, int n, IScriptEnvironment* env) {
