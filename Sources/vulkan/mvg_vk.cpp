@@ -121,6 +121,7 @@ namespace
     bool fault = false;    // VK_EXT_device_fault enabled: what the device reports when it is lost
     bool host_import = false; // VK_EXT_external_memory_host (detected; uploads use staging copies)
     bool coop = false;        // VK_KHR_cooperative_matrix with int8 16 x 8 x 32 (subgroup): <kernel>_cm entry points
+    uint32_t feats = 0;       // the optional features enabled on the device (mvg::vk::Need bits): what kernels may need
     bool uma = false;      // integrated GPU
     bool pc_ubo = false;   // kernels that index push-constant arrays at run time read them from a uniform buffer
     uint32_t mt_dev = 0, mt_host = 0;
@@ -1384,7 +1385,8 @@ namespace
     e12.hostQueryReset = f12.hostQueryReset;
     e12.vulkanMemoryModel = f12.vulkanMemoryModel;
     e12.vulkanMemoryModelDeviceScope = f12.vulkanMemoryModelDeviceScope;
-    e12.shaderFloat16 = f12.shaderFloat16;
+    // MVG_VK_F16=0 (tests): as if the device had no 16-bit floats (the kernels' builds without them run)
+    e12.shaderFloat16 = f12.shaderFloat16 && !(std::getenv("MVG_VK_F16") && std::atoi(std::getenv("MVG_VK_F16")) == 0);
     VkPhysicalDeviceVulkan11Features e11{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
     e11.pNext = &e12;
     e11.storageBuffer16BitAccess = VK_TRUE;
@@ -1396,6 +1398,22 @@ namespace
     e2.features.shaderInt16 = VK_TRUE;
     e2.features.shaderInt64 = f2.features.shaderInt64;
     e2.features.shaderFloat64 = f2.features.shaderFloat64;
+    // what of the above kernels may use: a kernel whose module needs more runs its build without 16-bit floats where
+    // it has one, else it does not run (pipe_for); the backend never runs SPIR-V outside the device's features
+    {
+      using namespace mvg::vk;
+      const VkSubgroupFeatureFlags so = (sp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ? sp.supportedOperations : 0;
+      d.feats = (e12.shaderFloat16 ? NEED_FLOAT16 : 0) | (e2.features.shaderInt64 ? NEED_INT64 : 0) |
+        (e2.features.shaderFloat64 ? NEED_FLOAT64 : 0) | (d.coop ? NEED_COOP_MATRIX : 0) |
+        (e12.vulkanMemoryModel ? NEED_VMM : 0) | (e12.vulkanMemoryModelDeviceScope ? NEED_VMM_DEVICE : 0) |
+        (sclock ? NEED_CLOCK : 0) | ((so & VK_SUBGROUP_FEATURE_VOTE_BIT) ? NEED_SG_VOTE : 0) |
+        ((so & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) ? NEED_SG_ARITH : 0) |
+        ((so & VK_SUBGROUP_FEATURE_BALLOT_BIT) ? NEED_SG_BALLOT : 0) |
+        ((so & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) ? NEED_SG_SHUFFLE : 0) |
+        ((so & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) ? NEED_SG_SHUFFLE_REL : 0) |
+        ((so & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) ? NEED_SG_CLUSTERED : 0) |
+        ((so & VK_SUBGROUP_FEATURE_QUAD_BIT) ? NEED_SG_QUAD : 0);
+    }
 
     // queue: a compute-only family when there is one, else the first with compute; timestamps needed
     uint32_t qn = 0;
@@ -1560,10 +1578,10 @@ namespace
       std::fprintf(stderr,
         "mvtools_gpu: using Vulkan device %d: %s (%s, api %u.%u.%u, subgroup %u, size control %d, push constants %u B, "
         "push descriptors %u, shared %u B, external host memory %d, queue family %u x %d, cooperative matrix int8 %d, "
-        "run-time indexed push constants from uniform buffers %d)\n",
+        "run-time indexed push constants from uniform buffers %d, kernel features 0x%x)\n",
         pick, d.props.deviceName, d.uma ? "integrated" : "discrete", VK_API_VERSION_MAJOR(d.props.apiVersion),
         VK_API_VERSION_MINOR(d.props.apiVersion), VK_API_VERSION_PATCH(d.props.apiVersion), d.subgroup, d.sub_ctl,
-        d.max_push, d.max_push_desc, d.props.limits.maxComputeSharedMemorySize, d.host_import, d.qf, d.nq, d.coop, d.pc_ubo);
+        d.max_push, d.max_push_desc, d.props.limits.maxComputeSharedMemorySize, d.host_import, d.qf, d.nq, d.coop, d.pc_ubo, d.feats);
     d.why.clear();
     chooser().announce(devs, pick, by);
     return true;
@@ -1920,7 +1938,9 @@ namespace
     }
   }
 
-  const mvg::vk::KernelInfo *find_kernel(const char *name)
+  // the kernel named name: of its entries (a kernel that uses 16-bit floats has a second one built without them) the
+  // first whose needs the features feats cover, else the first (which then does not run)
+  const mvg::vk::KernelInfo *find_kernel(const char *name, uint32_t feats)
   {
     for (int t = 0; t < mvg_vk_ntables; t++)
     {
@@ -1928,10 +1948,17 @@ namespace
       int lo = 0, hi = T->n - 1;
       while (lo <= hi)
       {
-        const int m = (lo + hi) / 2;
+        int m = (lo + hi) / 2;
         const int c = std::strcmp(T->k[m].name, name);
         if (!c)
+        {
+          while (m > 0 && !std::strcmp(T->k[m - 1].name, name))
+            m--;
+          for (int j = m; j < T->n && !std::strcmp(T->k[j].name, name); j++)
+            if (!(T->k[j].needs & ~feats))
+              return &T->k[j];
           return &T->k[m];
+        }
         if (c < 0)
           lo = m + 1;
         else
@@ -2169,26 +2196,34 @@ namespace
     {
       P = new Pipe;
       // (tests) MVG_VK_G1_GENERAL=1: the general entry points also for the names that have a fixed kernel
-      P->k = env_on("MVG_VK_G1_GENERAL") && std::strncmp(name, "k_g1_plain", 10) == 0 ? nullptr : find_kernel(name);
+      P->k = env_on("MVG_VK_G1_GENERAL") && std::strncmp(name, "k_g1_plain", 10) == 0 ? nullptr :
+        find_kernel(name, d.feats);
       std::string gen;
       if (!P->k && mvg::g1_general(name, gen, P->sc))
       {
-        P->k = find_kernel(gen.c_str());
+        P->k = find_kernel(gen.c_str(), d.feats);
         P->gen = P->k != nullptr;
       }
       if (P->k && d.coop)
       {
         // the cooperative-matrix variant of the kernel, when it has one (same parameters, same results)
-        const mvg::vk::KernelInfo *c = find_kernel((std::string(name) + "_cm").c_str());
-        if (c && !c->why)
+        const mvg::vk::KernelInfo *c = find_kernel((std::string(name) + "_cm").c_str(), d.feats);
+        if (c && !c->why && !(c->needs & ~d.feats))
           P->k = c;
       }
       if (!P->k)
         std::fprintf(stderr, "mvtools_gpu: kernel %s is not part of this library\n", name);
       else if (P->k->why)
         std::fprintf(stderr, "mvtools_gpu: kernel %s is not available on Vulkan: %s\n", name, P->k->why);
+      else if (P->k->needs & ~d.feats)
+        std::fprintf(stderr, "mvtools_gpu: kernel %s needs device features this device does not have (0x%x of 0x%x)\n",
+          P->k->name, P->k->needs & ~d.feats, P->k->needs);
       else
+      {
+        if (env_on("MVG_VK_LOG") && P->k != find_kernel(P->k->name, ~0u))
+          std::fprintf(stderr, "mvtools_gpu: kernel %s: the build without 16-bit floats\n", P->k->name);
         P->ok = make_pipe(*P);
+      }
     }
     d.pipes_by_ptr[name] = P;
     return P;

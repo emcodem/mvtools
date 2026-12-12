@@ -3,6 +3,10 @@
 # own then), the entry point's parameter layout from slangc's reflection (buffers -> storage-buffer bindings 0..n-1,
 # plain values and buffer tables -> one push-constant block), its thread-group size and whether it uses wave
 # operations (it then runs with 32-lane subgroups; every other kernel lets the driver choose).
+# Each entry also gets the optional device features its module needs (Need bits of mvg_vk_kernels.h, from the module's
+# capabilities; an unknown capability fails the build). An entry point whose module declares Float16 is compiled a
+# second time with -DMVG_NO_F16 (the source hides its 16-bit float code then) into a second entry of the same name for
+# devices without shaderFloat16; that module must not declare Float16.
 #
 # usage: slang_spv.py <slangc> <file.slang> <include dir> <out.cpp> <work dir> [--precise]
 #   --precise: slangc -fp-mode precise (no a * b + c contraction: the exact variants)
@@ -61,6 +65,39 @@ def uses_waves(words):
     if builtins & {36, 37, 38, 39, 40, 41, 4416, 4417, 4418, 4419, 4420}:  # SubgroupSize .. SubgroupLocalInvocationId, masks
         return True
     return any(consts.get(s) == 3 for s in scopes)  # execution scope Subgroup
+
+
+def capabilities(words):
+    """the OpCapability operands of the module"""
+    caps = set()
+    i = 5
+    while i < len(words):
+        op, n = words[i] & 0xffff, words[i] >> 16
+        if n == 0:
+            break
+        if op == 17:
+            caps.add(words[i + 1])
+        i += n
+    return caps
+
+
+# SPIR-V capability -> Need bit of mvg_vk_kernels.h (0: every device the backend accepts has it)
+CAP_FLOAT16 = 9
+CAP_NEEDS = {
+    1: 0, 61: 0,  # Shader, GroupNonUniform (basic)
+    22: 0, 39: 0, 4433: 0, 4434: 0, 4448: 0, 4449: 0,  # Int16, Int8, 16 / 8-bit storage-buffer access
+    5347: 0, 6033: 0,  # PhysicalStorageBufferAddresses, AtomicFloat32AddEXT
+    6016: 0, 6017: 0, 6018: 0, 6019: 0,  # DotProduct* (shaderIntegerDotProduct, Vulkan 1.3)
+    CAP_FLOAT16: 1 << 0, 11: 1 << 1, 10: 1 << 2, 12: 1 << 3,  # Float16, Int64, Float64, Int64Atomics
+    62: 1 << 4, 63: 1 << 5, 64: 1 << 6, 65: 1 << 7, 66: 1 << 8, 67: 1 << 9, 68: 1 << 10,  # GroupNonUniform*
+    6022: 1 << 11, 5345: 1 << 12, 5346: 1 << 13,  # CooperativeMatrixKHR, VulkanMemoryModel(DeviceScope)
+    5055: 1 << 14,  # ShaderClockKHR
+}
+
+
+def needs(caps):
+    """(Need bits, capabilities without an entry in CAP_NEEDS)"""
+    return sum(CAP_NEEDS.get(c, 0) for c in caps), sorted(c for c in caps if c not in CAP_NEEDS)
 
 
 def entry_name(words):
@@ -199,20 +236,21 @@ def main():
         prev = json.load(open(times_path))
     except (OSError, ValueError):
         prev = {}
-    order = sorted(entries, key=lambda e: -prev.get(e, 1e9))
+    order = sorted(entries, key=lambda e: -(prev.get(e, 1e9) + prev.get(e + '.nf16', 0)))
     times = {}
 
-    def compile_one(e, fp_precise):
-        tag = e
+    def compile_one(e, fp_precise, nof16=False):
+        tag = e + '.nf16' if nof16 else e
         spv, js = os.path.join(work, tag + '.spv'), os.path.join(work, tag + '.json')
-        cmd = base + [opt, '-entry', e, '-fvk-use-entrypoint-name', '-o', spv, '-reflection-json', js]
+        cmd = base + (['-DMVG_NO_F16'] if nof16 else []) + [opt, '-entry', e, '-fvk-use-entrypoint-name', '-o', spv,
+                                                             '-reflection-json', js]
         if fp_precise:
             cmd += ['-fp-mode', 'precise']
         if depfile:
             cmd += ['-depfile', os.path.join(work, tag + '.d')]
         t0 = time.time()
         rc, msg = run(cmd)
-        times[e] = round(time.time() - t0, 3)
+        times[tag] = round(time.time() - t0, 3)
         if rc:
             return None, msg
         d = open(spv, 'rb').read()
@@ -221,14 +259,33 @@ def main():
             return None, 'the SPIR-V entry point is named %s' % entry_name(words)
         return (words, json.load(open(js))['entryPoints'][0]), msg
 
+    # [(name, variant 0 / 1 (built without 16-bit floats), result, message)]; errors: what fails the build
+    errors = []
+
     def one(e):
         r, msg = compile_one(e, precise)
-        return e, r, msg
+        out = [(e, 0, r, msg)]
+        if r is not None and CAP_FLOAT16 in capabilities(r[0]):
+            v, vmsg = compile_one(e, precise, True)
+            if v is None:
+                errors.append('%s with MVG_NO_F16: %s' % (e, vmsg.strip() or 'slangc failed'))
+            elif CAP_FLOAT16 in capabilities(v[0]):
+                errors.append('%s with MVG_NO_F16 still declares Float16' % e)
+            else:
+                out.append((e, 1, v, vmsg))
+        return out
 
     jobs = int(os.environ.get('MVG_VK_SPV_JOBS', '0') or 0) or os.cpu_count() or 4
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-        res = list(ex.map(one, order))
-    res.sort(key=lambda r: r[0])
+        res = [x for xs in ex.map(one, order) for x in xs]
+    res.sort(key=lambda r: (r[0], r[1]))
+    for e, _, r, _ in res:
+        if r is not None and needs(capabilities(r[0]))[1]:
+            errors.append('%s declares capabilities %s, which the backend does not check (CAP_NEEDS, Need)' %
+                          (e, needs(capabilities(r[0]))[1]))
+    if errors:
+        sys.stderr.write('slang_spv: %s: ' % name + (chr(10) + '  ').join(errors) + chr(10))
+        return 1
     try:
         json.dump(times, open(times_path, 'w'), indent=0, sort_keys=True)
     except OSError:
@@ -265,7 +322,7 @@ def main():
 
     # an entry point that does not compile to SPIR-V or has parameters the backend cannot bind stays in the table
     # with the reason, which a launch of it reports
-    for i, (e, r, msg) in enumerate(res):
+    for i, (e, _, r, msg) in enumerate(res):
         why = None
         if r is None:
             why = 'slangc: ' + msg.strip().splitlines()[-1] if msg.strip() else 'slangc failed'
@@ -293,9 +350,9 @@ def main():
             lines.append('    { mvg::vk::KParam::BUF, 0, 0 }, // (no parameters)')
         lines.append('  };')
         data = ('nullptr', 'spz_%d, %d' % (i, len(z))) if deflate else ('spv_%d' % i, 'nullptr, 0')
-        infos.append('    { "%s", %s, %d, { %d, %d, %d }, %d, %d, %d, par_%d, nullptr, %s },' %
+        infos.append('    { "%s", %s, %d, { %d, %d, %d }, %d, %d, %d, par_%d, nullptr, %s, 0x%x },' %
                      (e, data[0], len(words), tg[0], tg[1], tg[2], 1 if uses_waves(words) else 0, push, len(lay), i,
-                      data[1]))
+                      data[1], needs(capabilities(words))[0]))
     lines.append('  const mvg::vk::KernelInfo kernels[] = {')
     lines += infos
     lines.append('  };')

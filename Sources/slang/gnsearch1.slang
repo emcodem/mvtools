@@ -522,7 +522,9 @@ uint sadb(uint acc, uint s, uint r)
 }
 
 // true where 8-bit samples are compared as bytes (a 4-byte SAD instruction: CUDA); elsewhere the tile kernels widen them to
-// 16-bit lanes
+// 16-bit lanes. MVG_NO_F16 (the second SPIR-V build of the kernels that use 16-bit floats, for devices without them):
+// bytes on every target (scalar byte SADs, the same sums), and the packed-half code below is not compiled at all, so
+// the modules do not declare the Float16 capability
 bool bytes_sad()
 {
     __target_switch
@@ -530,7 +532,11 @@ bool bytes_sad()
     case cuda:
         return true;
     default:
+#ifdef MVG_NO_F16
+        return true;
+#else
         return false;
+#endif
     }
 }
 
@@ -2941,6 +2947,7 @@ uint hwh(uint v) { return ((v >> 8) & 0x00FF00FFu) | 0x64006400u; }
 // has packed half arithmetic): (1024 + s) - (1024 + r) = s - r exactly, |s - r| from the abs of the difference, and a
 // lane sums at most 8 differences of a row (8 x 255 = 2040 < 2048: every sum is an exact integer). Same sums as
 // refine_s; measured on one Vulkan driver: the box phase about 1.5x faster than refine_s.
+#ifndef MVG_NO_F16
 void refine_h<let R : int, let NP : int>(RoBuf<uint> r1, int rb, int pitch, int ns, int sw, inout uint acc[NP])
 {
     const int D = 2 * R + 1;
@@ -3001,6 +3008,7 @@ void refine_h<let R : int, let NP : int>(RoBuf<uint> r1, int rb, int pitch, int 
         acc[i] = v;
     }
 }
+#endif
 // +-1 box of one block around (wx, wy) (4 threads per block, 4 rows each): 6 reference rows of 20 samples, all 9
 // positions accumulated, partial SADs summed over the 4 threads. acc[(dy + 1) * 3 + dx + 1]. Every thread of the group
 // runs it (wave shuffles with all lanes). rb: sample index of the reference at (x0 + wx - 1, row - 1 + wy) of the
@@ -3013,11 +3021,13 @@ void refine_h<let R : int, let NP : int>(RoBuf<uint> r1, int rb, int pitch, int 
 void refine_s<let W16 : bool, let R : int, let NP : int>(RoBuf<uint> r1, int rb, int pitch, int ns, int sw,
     inout uint acc[NP])
 {
+#ifndef MVG_NO_F16
     if (!W16)
     {
         refine_h<R, NP>(r1, rb, pitch, ns, sw, acc);
         return;
     }
+#endif
     const int D = 2 * R + 1, NS = 16 + 2 * R; // positions per row, reference samples per row
     [ForceUnroll] for (int i = 0; i < NP; i++)
         acc[i] = 0;
@@ -3547,6 +3557,7 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
         if (xa >= 0 && xa + 8 <= a.pitch && ya >= 0 && ya + 8 <= a.eh)
         {
             acc = 0;
+#ifndef MVG_NO_F16
             if (src8<W16>())
             {
                 // 8-bit samples on packed half lanes (as refine_h): two sums of 8 differences per lane over 4 rows
@@ -3568,6 +3579,7 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
                 }
             }
             else
+#endif
             {
                 for (int k = 0; k < 8; k++)
                 {
