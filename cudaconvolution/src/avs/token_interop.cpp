@@ -134,6 +134,7 @@ void Registry::init() {
   conv_free_ = symbol<decltype(conv_free_)>(lib, "mvcuda_conv_free");
   conv_run_ = symbol<decltype(conv_run_)>(lib, "mvcuda_conv_run");
   if (!conv_create_ || !conv_free_ || !conv_run_) conv_create_ = nullptr, conv_free_ = nullptr, conv_run_ = nullptr;
+  if (conv_create_) conv_poly_create_ = symbol<decltype(conv_poly_create_)>(lib, "mvcuda_conv_poly_create");
   if (count() <= 0) {
     why_ = vulkan_ ? ln + " found no usable GPU (a Vulkan 1.3 device with the needed features)"
                    : ln + " found no usable NVIDIA GPU (compute capability 6.0 or newer and a current driver)";

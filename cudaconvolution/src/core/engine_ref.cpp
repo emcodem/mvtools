@@ -255,4 +255,8 @@ void process_frame(const ConstFrame& first, const ConstFrame& second, const Fram
   }
 }
 
+void parallel_rows(int n, int threads, const std::function<void(int, int)>& fn) {
+  parallel_for(n, threads, [&](int b, int e, int) { fn(b, e); });
+}
+
 }  // namespace cudaconvolution

@@ -18,6 +18,8 @@
 #include "core/format.h"
 #include "core/selftest.h"
 #include "core/preset.h"
+#include "core/design.h"
+#include "core/poly.h"
 #include "core/preset_source.h"
 #include "core/presets.h"
 #include "gpu_device_avs.h"
@@ -193,6 +195,38 @@ MvCudaConvParams conv_params(const Preset& p, bool eight, int lo8, int hi8) {
   return c;
 }
 
+// the library's view of one design program (pointers into the plan, valid while it lives)
+MvCudaConvPolyProgram poly_program(const cudaconvolution::design::Program& g) {
+  MvCudaConvPolyProgram o{};
+  o.n = static_cast<int>(g.first.size());
+  o.taps = g.taps;
+  o.phases = g.phases;
+  o.identity = g.identity;
+  o.first = g.first.data();
+  o.phase = g.phase.data();
+  o.c = g.c.data();
+  return o;
+}
+
+// an any-ratio plan as the GPU library's description; eight: 8-bit frames with output limits lo8..hi8
+MvCudaConvPolyParams poly_params(const cudaconvolution::PolyPlan& p, bool eight, int lo8, int hi8) {
+  MvCudaConvPolyParams c{};
+  c.interlaced = p.interlaced;
+  c.tff = p.tff;
+  c.h_first = p.h_first;
+  c.offset = static_cast<int>(p.offset);
+  c.output_lo = p.out_lo;
+  c.output_hi = p.out_hi;
+  c.eight_bit = eight;
+  c.lo8 = eight ? lo8 : 0;
+  c.hi8 = eight ? hi8 : 255;
+  for (int s = 0; s < 2; ++s) {
+    c.h[s] = poly_program(p.h[s]);
+    for (int par = 0; par < (p.interlaced ? 2 : 1); ++par) c.v[s][par] = poly_program(p.v[s][par]);
+  }
+  return c;
+}
+
 // device-frame format of three planes (sizes of plane 0 and 1), samples of bytes / bits; RGB goes as 4:4:4 (G, B, R)
 tk::FrameFormat engine_format(int w0, int h0, int w1, int h1, int bytes, int bits) {
   tk::FrameFormat f{};
@@ -247,16 +281,26 @@ void library_frame(const cudaconvolution::BasicFrame<const T>& a, const cudaconv
     throw std::runtime_error("download failed (code " + std::to_string(rc) + ")");
 }
 
+// any-ratio mode (preset with a "design" object, ratio without an integer table): filters computed for the sizes
+struct PolyRequest {
+  cudaconvolution::design::Params prm;
+  cudaconvolution::PolyOptions opt;
+  int out_w = 0, out_h = 0;
+};
+
 class CudaConvolution : public GenericVideoFilter {
  public:
   // device < 0: CPU engine; output size = input size / (p.factor_h, p.factor_v);
   // clip_min / clip_max: output limits in the input's bit depth, < 0 = not given (storage range)
   CudaConvolution(PClip clip, Preset p, int clip_min, int clip_max, int device, int threads, bool token_out,
-           IScriptEnvironment* env)
+           const std::optional<PolyRequest>& poly, IScriptEnvironment* env)
       : GenericVideoFilter(clip), token_out_(token_out), threads_(threads) {
     try {
       format_ = sample_format(vi);
       p_ = cudaconvolution::adapt_preset(std::move(p), {format_.layout, eight_bit() ? 10 : format_.bits});
+      if (poly)
+        poly_ = cudaconvolution::make_poly_plan(poly->prm, poly->opt, format_.layout, vi.width, vi.height, poly->out_w,
+                                                poly->out_h, p_.interlaced, p_.tff, eight_bit() ? 10 : format_.bits);
     } catch (const std::exception& e) {
       env->ThrowError("CudaConvolution: %s", e.what());
     }
@@ -270,12 +314,16 @@ class CudaConvolution : public GenericVideoFilter {
     if (clip_min >= 0) lo = clip_min;
     if (clip_max >= 0) hi = clip_max;
     if (lo > hi) env->ThrowError("CudaConvolution: clip_min (%d) is above clip_max (%d).", lo, hi);
+    if (poly_) {
+      poly_->out_lo = p_.output_lo;
+      poly_->out_hi = p_.output_hi;
+    }
     if (vi.IsFieldBased())
       env->ThrowError("CudaConvolution: input is field-based (after SeparateFields?); progressive frames are needed.");
     if (p_.interlaced && vi.num_frames < 2)
       env->ThrowError("CudaConvolution: interlaced output needs at least 2 input frames, got %d.", vi.num_frames);
-    const int out_w = vi.width / p_.factor_h, out_h = vi.height / p_.factor_v;
-    if (format_.layout == cudaconvolution::Layout::YUV422 && ((vi.width / 2) % p_.factor_h || out_w % 2))
+    const int out_w = poly_ ? poly_->out_w : vi.width / p_.factor_h, out_h = poly_ ? poly_->out_h : vi.height / p_.factor_v;
+    if (!poly_ && format_.layout == cudaconvolution::Layout::YUV422 && ((vi.width / 2) % p_.factor_h || out_w % 2))
       env->ThrowError("CudaConvolution: 4:2:2 needs an even output width whose chroma is an integer part of the input chroma: "
                       "%dx%d -> %dx%d (chroma %d -> %d) does not fit. Choose another width or crop the input.",
                       vi.width, vi.height, out_w, out_h, vi.width / 2, out_w / 2);
@@ -284,7 +332,7 @@ class CudaConvolution : public GenericVideoFilter {
         env->ThrowError("CudaConvolution: interlaced output from 4:2:0 input is not supported (4:2:0 interlaced chroma "
                         "siting). Convert first with ConvertToYUV422() (convert=true does it), or use a preset with progressive target "
                         "scan.");
-      if ((vi.width / 2) % p_.factor_h || (vi.height / 2) % p_.factor_v || out_w % 2 || out_h % 2)
+      if (!poly_ && ((vi.width / 2) % p_.factor_h || (vi.height / 2) % p_.factor_v || out_w % 2 || out_h % 2))
         env->ThrowError("CudaConvolution: 4:2:0 needs an even output width and height whose chroma is an integer part of the "
                         "input chroma: %dx%d -> %dx%d (chroma %dx%d -> %dx%d) does not fit. Choose another size or crop the "
                         "input.",
@@ -313,7 +361,14 @@ class CudaConvolution : public GenericVideoFilter {
                                  cvi.ComponentSize(), cvi.BitsPerComponent());
       gpu_format_ = engine_format(vi.width, vi.height, chroma_width(format_, vi.width), chroma_height(format_, vi.height),
                                   vi.ComponentSize(), vi.BitsPerComponent());
-      conv_ = reg.conv_create(conv_params(p_, eight_bit(), lo8_, hi8_));
+      if (poly_) {
+        if (!reg.has_conv_poly())
+          env->ThrowError("CudaConvolution: the GPU library (%s) has no any-ratio engine: use the DLLs of one release "
+                          "together, or cpu=true.", reg.lib_name());
+        conv_ = reg.conv_poly_create(poly_params(*poly_, eight_bit(), lo8_, hi8_));
+      } else {
+        conv_ = reg.conv_create(conv_params(p_, eight_bit(), lo8_, hi8_));
+      }
       if (!conv_) env->ThrowError("CudaConvolution: the GPU library (%s) refused the preset.", reg.lib_name());
     }
     if (token_out_) {
@@ -488,7 +543,9 @@ class CudaConvolution : public GenericVideoFilter {
       fd.plane[i] = {reinterpret_cast<uint16_t*>(dst->GetWritePtr(pl)), dst->GetPitch(pl) / 2,
                      dst->GetRowSize(pl) / 2, dst->GetHeight(pl)};
     }
-    {
+    if (poly_) {
+      cudaconvolution::poly_process_frame(fa, fb, fd, *poly_, threads_);
+    } else {
       thread_local std::vector<float> scratch;
       cudaconvolution::process_frame(fa, fb, fd, p_, scratch, cudaconvolution::CpuPath::Auto, threads_);
     }
@@ -515,6 +572,7 @@ class CudaConvolution : public GenericVideoFilter {
     return (format_.layout == cudaconvolution::Layout::RGB ? kRgb : kYuv)[i];
   }
 
+  std::optional<cudaconvolution::PolyPlan> poly_;  // any-ratio mode (else the integer-factor preset p_)
   bool token_out_;                          // result frames are GPU token frames (needs the GPU library)
   tk::FrameFormat out_format_{};            // token_out: the output's device-frame format
   tk::FrameFormat in_format_{}, gpu_format_{};  // GPU engine: device-frame formats of the input and the output
@@ -576,9 +634,52 @@ std::string gpu_info() {
   return name;
 }
 
+// even value nearest to v (at least 2)
+int even(double v) { return std::max(2, static_cast<int>(std::lround(v / 2.0)) * 2); }
+
+// integer factor of in -> out the preset has tables for on this axis (1..8, no upscale), else 0
+int table_factor(const nlohmann::json& pj, const char* axis, int n_in, int n_out) {
+  if (n_out <= 0 || n_out > n_in || n_in % n_out) return 0;
+  const std::vector<int> have = cudaconvolution::preset_factors(pj, axis);
+  return std::find(have.begin(), have.end(), n_in / n_out) != have.end() ? n_in / n_out : 0;
+}
+
+// For a preset with a "design" object: the any-ratio request when the sizes have no integer table (else nothing: the
+// tables are used). Output size: default the input size; if only one side is given, the other keeps the aspect ratio
+// when it cannot use the same integer factor.
+std::optional<PolyRequest> poly_request(const nlohmann::json& pj, const cudaconvolution::PresetOverrides& ov,
+                                        const AVSValue& args, const VideoInfo& in, int width, int height) {
+  int out_w = args[1].Defined() ? width : in.width, out_h = args[2].Defined() ? height : in.height;
+  if (out_w < 2 || out_h < 2) throw std::runtime_error("width and height must be >= 2");
+  if (args[1].Defined() && !args[2].Defined())
+    out_h = in.width % out_w == 0 && in.height % (in.width / out_w) == 0 ? in.height / (in.width / out_w)
+                                                                          : even(static_cast<double>(in.height) * out_w / in.width);
+  if (args[2].Defined() && !args[1].Defined())
+    out_w = in.height % out_h == 0 && in.width % (in.height / out_h) == 0 ? in.width / (in.height / out_h)
+                                                                           : even(static_cast<double>(in.width) * out_h / in.height);
+  const bool ratio_args = args[17].Defined() || args[18].Defined() || args[19].Defined();
+  if (!ratio_args && table_factor(pj, "h", in.width, out_w) && table_factor(pj, "v", in.height, out_h)) return std::nullopt;
+  if (ov.any_kernel())
+    throw std::runtime_error("kernel parameters need an integer ratio with a table of the preset (" + std::to_string(in.width) +
+                             "x" + std::to_string(in.height) + " -> " + std::to_string(out_w) + "x" + std::to_string(out_h) + ")");
+  PolyRequest r;
+  r.prm = cudaconvolution::design::parse_params(pj.at("design"));
+  const std::string ap = args[17].AsString("normal");
+  r.opt.aperture = ap == "sharp" ? 0 : ap == "normal" ? 1 : ap == "soft" ? 2 : -1;
+  if (r.opt.aperture < 0) throw std::runtime_error("aperture must be \"sharp\", \"normal\" or \"soft\", got \"" + ap + "\"");
+  r.opt.h_alias = args[18].AsFloat(0.0f);
+  r.opt.v_alias = args[19].AsFloat(0.0f);
+  for (double a : {r.opt.h_alias, r.opt.v_alias})
+    if (!(a >= -1.0 && a <= 1.0)) throw std::runtime_error("h_alias / v_alias must be within -1..1");
+  r.out_w = out_w;
+  r.out_h = out_h;
+  return r;
+}
+
 AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment* env) {
   // args: c, width, height, preset, field_order, clip_min, clip_max, cpu, threads, convert, token_out, then the preset
-  // shortcuts (overrides_from): scan, kernel, kernel_h, kernel_v, kernel_chroma, divisor
+  // shortcuts (overrides_from): scan, kernel, kernel_h, kernel_v, kernel_chroma, divisor; then the any-ratio
+  // options: aperture, h_alias, v_alias
   PClip clip = args[0].AsClip();
   const int width = args[1].AsInt(0), height = args[2].AsInt(0);  // 0: not given
   const char* preset = args[3].AsString(nullptr);
@@ -597,7 +698,31 @@ AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment
   // automatic conversion below keeps the frame size)
   const VideoInfo in = clip->GetVideoInfo();
   Preset p;
+  std::optional<PolyRequest> poly;
   try {
+    const nlohmann::json pj = load_preset_arg(preset);
+    const cudaconvolution::PresetOverrides ov = overrides_from(args, 11);
+    if (pj.contains("design")) poly = poly_request(pj, ov, args, in, width, height);
+  } catch (const std::exception& e) {
+    env->ThrowError("CudaConvolution: %s", e.what());
+  }
+  if (poly) {
+    // any-ratio mode: scan and field order from the preset and the arguments
+    try {
+      const nlohmann::json pj = cudaconvolution::apply_overrides(load_preset_arg(preset), overrides_from(args, 11), 1, 1);
+      p.name = pj.value("name", std::string("design"));
+      p.interlaced = true;
+      p.tff = true;
+      if (pj.contains("target")) {
+        const nlohmann::json& t = pj.at("target");
+        if (t.contains("scan")) p.interlaced = t.at("scan").get<std::string>() == "interlaced";
+        if (t.contains("field_order")) p.tff = t.at("field_order").get<std::string>() != "bff";
+      }
+      p.arith = cudaconvolution::Arith::RoundHalfUp;
+    } catch (const std::exception& e) {
+      env->ThrowError("CudaConvolution: %s", e.what());
+    }
+  } else try {
     int fh = 1, fv = 1;
     if (args[1].Defined()) fh = axis_factor(in.width, width, "width");
     if (args[2].Defined()) fv = axis_factor(in.height, height, "height");
@@ -627,7 +752,7 @@ AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment
     if (!why.empty()) env->ThrowError("CudaConvolution: GPU engine not available: %s", why.c_str());
   }
   // engine: 0 = the GPU library's device (GpuDevice()), -1 = CPU
-  return new CudaConvolution(clip, std::move(p), clip_min, clip_max, cpu ? -1 : 0, threads, args[10].AsBool(false), env);
+  return new CudaConvolution(clip, std::move(p), clip_min, clip_max, cpu ? -1 : 0, threads, args[10].AsBool(false), poly, env);
 }
 
 // The preset as JSON text (indented), with the shortcuts applied for factor_h / factor_v (default 1): a template for own
@@ -726,7 +851,8 @@ extern "C" __declspec(dllexport) const char* __stdcall AvisynthPluginInit3(IScri
     return "CudaConvolution: needs AviSynth+ 3.7 or newer";
   }
   env->AddFunction("CudaConvolution", "c[width]i[height]i[preset]s[field_order]s[clip_min]i[clip_max]i[cpu]b[threads]i[convert]b[token_out]b"
-                   "[scan]s[kernel]f*[kernel_h]f*[kernel_v]f*[kernel_chroma]f*[divisor]i", create_cudaconvolution, nullptr);
+                   "[scan]s[kernel]f*[kernel_h]f*[kernel_v]f*[kernel_chroma]f*[divisor]i[aperture]s[h_alias]f[v_alias]f",
+                   create_cudaconvolution, nullptr);
   env->AddFunction("CudaConvolution_PresetJson",
                    "[preset]s[scan]s[kernel]f*[kernel_h]f*[kernel_v]f*[kernel_chroma]f*[divisor]i[factor_h]i[factor_v]i",
                    cudaconvolution_preset_json, nullptr);

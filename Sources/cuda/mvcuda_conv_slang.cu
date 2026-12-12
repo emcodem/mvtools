@@ -60,4 +60,64 @@ namespace mvc_slang_conv
     mvg::dispatch(bps == 1 ? MVG_KERNEL(k_cc_v_u8) : MVG_KERNEL(k_cc_v_u16), dim3((dw + 127) / 128, (nrows + 1) / 2), dim3(128),
       st, a);
   }
+
+  namespace
+  {
+    void buf_ro(mvg::Args &a, const char *name, int kind, const void *b)
+    {
+      if (kind == 0)
+        a.ro(name, static_cast<const float *>(b));
+      else if (kind == 1)
+        a.ro(name, static_cast<const uint8_t *>(b));
+      else
+        a.ro(name, static_cast<const uint16_t *>(b));
+    }
+    void buf_rw(mvg::Args &a, const char *name, int kind, void *b)
+    {
+      if (kind == 0)
+        a.rw(name, static_cast<float *>(b));
+      else if (kind == 1)
+        a.rw(name, static_cast<uint8_t *>(b));
+      else
+        a.rw(name, static_cast<uint16_t *>(b));
+    }
+  }
+
+  void ph_pass(int sk, int dk, cudaStream_t st, const void *src, int src_off, int sw, int srow0, int sstep, void *dst,
+    int dst_off, int dw, int drow0, int dstep, int nrows, const int *pi, int i_first, int i_phase, const float *pc,
+    int c_off, int taps, const Params &p)
+  {
+    mvg::Args a;
+    buf_ro(a, "src", sk, src);
+    a.val("src_off", src_off).val("sw", sw).val("srow0", srow0).val("sstep", sstep);
+    buf_rw(a, "dst", dk, dst);
+    a.val("dst_off", dst_off).val("dw", dw).val("drow0", drow0).val("dstep", dstep).val("nrows", nrows).ro("pi", pi)
+      .val("i_first", i_first).val("i_phase", i_phase).ro("pc", pc).val("c_off", c_off).val("taps", taps).val("p", p);
+    const dim3 grid((dw + 127) / 128, nrows), block(128);
+    if (sk == 1)
+      mvg::dispatch(dk == 0 ? MVG_KERNEL(k_pph_u8_f) : MVG_KERNEL(k_pph_u8_u8), grid, block, st, a);
+    else if (sk == 2)
+      mvg::dispatch(dk == 0 ? MVG_KERNEL(k_pph_u16_f) : MVG_KERNEL(k_pph_u16_u16), grid, block, st, a);
+    else
+      mvg::dispatch(dk == 1 ? MVG_KERNEL(k_pph_f_u8) : MVG_KERNEL(k_pph_f_u16), grid, block, st, a);
+  }
+
+  void pv_pass(int sk, int dk, cudaStream_t st, const void *src, int src_off, int w, int sh, void *dst, int dst_off,
+    int drow0, int dstep, int nrows, const int *pi, int i_first, int i_phase, const float *pc, int c_off, int taps,
+    const Params &p)
+  {
+    mvg::Args a;
+    buf_ro(a, "src", sk, src);
+    a.val("src_off", src_off).val("w", w).val("sh", sh);
+    buf_rw(a, "dst", dk, dst);
+    a.val("dst_off", dst_off).val("drow0", drow0).val("dstep", dstep).val("nrows", nrows).ro("pi", pi)
+      .val("i_first", i_first).val("i_phase", i_phase).ro("pc", pc).val("c_off", c_off).val("taps", taps).val("p", p);
+    const dim3 grid((w + 127) / 128, nrows), block(128);
+    if (sk == 1)
+      mvg::dispatch(dk == 0 ? MVG_KERNEL(k_ppv_u8_f) : MVG_KERNEL(k_ppv_u8_u8), grid, block, st, a);
+    else if (sk == 2)
+      mvg::dispatch(dk == 0 ? MVG_KERNEL(k_ppv_u16_f) : MVG_KERNEL(k_ppv_u16_u16), grid, block, st, a);
+    else
+      mvg::dispatch(dk == 1 ? MVG_KERNEL(k_ppv_f_u8) : MVG_KERNEL(k_ppv_f_u16), grid, block, st, a);
+  }
 }

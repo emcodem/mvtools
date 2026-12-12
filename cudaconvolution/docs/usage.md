@@ -1,9 +1,9 @@
-# CudaConvolution - AviSynth+ plugin: progressive -> interlaced, with optional integer downscale
+# CudaConvolution - AviSynth+ plugin: progressive -> interlaced, with scaling at any ratio
 
 One self-contained 64-bit DLL. It converts progressive material of any size and any frame rate R into interlaced
 material at R/2 (50p -> 25i, 59.94p -> 29.97i, ...): field assembly plus a vertical interlace (anti-twitter) filter.
-Optionally it downscales by an integer factor 1..8 per axis in the same step. The built-in preset `balanced` holds the
-filters per factor:
+Optionally it scales in the same step, up or down, at any ratio. For the integer downscale factors 1..8 per axis the
+built-in preset `balanced` holds measured / fitted filters:
 
 | factor (input / output) | horizontal | vertical | origin |
 |---|---|---|---|
@@ -11,7 +11,11 @@ filters per factor:
 | 2 | measured filter | measured filter | matches the measured reference (UHD -> 1080i: luma bit-exact) |
 | 3..8 | designed | designed | same look as factor 2, transferred to the factor (`tools/design_taps.py`) |
 
-Runs on the GPU (NVIDIA CUDA) by default, or on the CPU with `cpu=true`; both give identical output.
+Any other ratio (e.g. 1080 -> 576 lines, 720p -> 1080i, 1920 -> 1440 columns) uses filters designed for the two sizes
+(windowed-sinc low-passes whose cut-off follows the ratio; for interlaced output one vertical filter per field does
+the scaling and the interlace low-pass together), see "Any ratio" below.
+
+Runs on the GPU (CUDA or Vulkan) by default, or on the CPU with `cpu=true`; both give identical output.
 
 ## Requirements
 
@@ -57,7 +61,7 @@ float[] "kernel_v", float[] "kernel_chroma", int "divisor")`
 
 | parameter | default | meaning |
 |---|---|---|
-| `width`, `height` | input size | output size; input / output must be an integer 1..8 per axis. If only one is given, the other axis uses the same factor |
+| `width`, `height` | input size | output size, any size up or down. If only one is given, the other axis uses the same integer factor when it fits, else keeps the aspect ratio (rounded to even) |
 | `preset` | built-in `balanced` | a built-in preset name, preset JSON text in the script, or the path of a preset JSON file (see "Own presets") |
 | `field_order` | `"tff"` | `"tff"` or `"bff"` |
 | `clip_min`, `clip_max` | none | output limits for all planes, in the input's bit depth (e.g. 10 bit: `clip_min=64, clip_max=940`). Without them only the storage range applies (0..1023 at 10 bit) |
@@ -66,7 +70,9 @@ float[] "kernel_v", float[] "kernel_chroma", int "divisor")`
 | `convert` | true | unsupported input formats are converted automatically (see below); false: stop with an error instead |
 | `token_out` | false | true: return GPU token frames (see "GPU token frames" below); needs the GPU engine (not `cpu=true`) |
 | `scan` | from the preset | `"interlaced"` or `"progressive"`: replaces the preset's `target.scan` |
-| `kernel`, `kernel_h`, `kernel_v`, `kernel_chroma`, `divisor` | none | own filter kernel without a preset file, see "Own presets" |
+| `kernel`, `kernel_h`, `kernel_v`, `kernel_chroma`, `divisor` | none | own filter kernel without a preset file, see "Own presets" (integer ratios only) |
+| `aperture` | `"normal"` | any ratio: `"sharp"`, `"normal"` or `"soft"` (see "Any ratio"); giving it uses the designed filters for integer ratios too |
+| `h_alias`, `v_alias` | 0 | any ratio: -1..1, moves the cut-off of the horizontal / vertical filter down (+, less alias, softer) or up (-, sharper, more alias) by up to 25 % |
 
 The GPU is the one of the whole process: to use another than the automatic choice, put `GpuDevice(N)` (number,
 part of the name or PCI address, see `GpuDeviceList()`) before the first GPU filter of the script. Both functions come
@@ -100,9 +106,21 @@ Without it nothing changes, except that a token frame CudaConvolution cannot rea
 - `CudaConvolution_Version()` reports whether token frames are available and why not. Set `CUDACONVOLUTION_NO_TOKENS=1` to
   switch the interop off, `CUDACONVOLUTION_LOG=1` for a message when it is loaded.
 
-Non-integer ratios and upscaling are rejected with a message naming the valid alternatives, e.g.
-`width 4096 -> 1920 is not an integer ratio (2.133); use width=2048 (factor 2), or crop the input width to 3840 (factor 2)`.
-Crop, pad or resize before CudaConvolution with the usual AviSynth filters; the plugin never changes the aspect on its own.
+### Any ratio
+
+Sizes without an integer table in the preset (non-integer ratios, upscaling, factors above 8) use the preset's
+`design`: per axis a Kaiser-windowed sinc low-pass computed for the two sizes. Its cut-off follows the ratio (just
+below the Nyquist frequency of the coarser grid), its length follows the cut-off (8..30 taps); sample positions are
+exact rationals (e.g. 8 filter phases for 1080 -> 576 lines), frame centres stay aligned, 4:2:2 / 4:2:0 chroma is
+resampled on its own grid. Interlaced output: each field gets one vertical filter that scales and does the interlace
+low-pass together (`aperture`: -6 dB at about 0.70 / 0.60 / 0.45 of the frame Nyquist frequency for sharp / normal /
+soft). Progressive output: `aperture` sets the vertical sharpness. Horizontally `sharp` and `normal` keep the long
+sinc (all detail up to the output Nyquist frequency, about 7 % step overshoot); `soft` is a short, strongly windowed
+sinc with little ringing (2:1: -6 dB at 0.68 of the output Nyquist frequency, 3 % overshoot) for material where halos
+matter more than the finest detail. The plugin never changes the aspect on its own:
+crop or pad first when the shape should change. A preset without `design` keeps the integer rules and names the valid
+sizes, e.g. `width 4096 -> 1920 is not an integer ratio (2.133); use width=2048 (factor 2), or crop the input width to
+3840 (factor 2)`.
 
 No colour or range conversion happens inside: YUV stays YUV, RGB stays RGB, frame properties (`_Matrix`, `_ColorRange`,
 ...) pass through, and nothing is clipped unless `clip_min` / `clip_max` are given. Per-plane legal ranges can be

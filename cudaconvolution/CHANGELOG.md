@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Any ratio, up and down: sizes without an integer table (e.g. 1080p -> 576i, 720p -> 1080i, UHD -> 1440x1080)
+  use Kaiser-windowed sinc filters designed for the two sizes (preset object `design`, now part of `balanced`); for
+  interlaced output one vertical filter per field scales and low-passes together. Options `aperture`
+  (sharp / normal / soft), `h_alias`, `v_alias`. CPU engine (reference, AVX2) and GPU engine (CUDA and Vulkan,
+  `mvcuda_conv_poly_create` in the GPU library) give identical output. Integer factors keep their tables.
+
 - Own presets without a file: `preset` also takes preset JSON text (starting with `{`; comments allowed, also in
   preset files); `scan`, `kernel`, `kernel_h`, `kernel_v`, `kernel_chroma` and `divisor` set a filter kernel
   directly; `CudaConvolution_PresetJson()` returns a preset (built-in or with these parameters applied) as JSON text.

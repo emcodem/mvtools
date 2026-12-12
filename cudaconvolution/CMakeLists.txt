@@ -50,6 +50,9 @@ add_library(cudaconvolution_core STATIC
   src/core/presets.cpp
   src/core/preset.cpp
   src/core/preset_source.cpp
+  src/core/design.cpp
+  src/core/poly.cpp
+  src/core/poly_avx2.cpp
   src/core/engine_ref.cpp
   src/core/engine_avx2.cpp
   src/core/md5.cpp
@@ -60,7 +63,7 @@ add_library(cudaconvolution_core STATIC
 target_include_directories(cudaconvolution_core PUBLIC src third_party)
 target_compile_options(cudaconvolution_core PRIVATE "${_cc_cxx_flags}")
 # only this file uses AVX2 (runtime dispatch in engine_ref.cpp); /fp:precise: no FMA contraction by the compiler
-set_source_files_properties(src/core/engine_avx2.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/arch:AVX2>")
+set_source_files_properties(src/core/engine_avx2.cpp src/core/poly_avx2.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/arch:AVX2>")
 target_compile_definitions(cudaconvolution_core PUBLIC CUDACONVOLUTION_VERSION="${PROJECT_VERSION}")
 
 # --- AviSynth+ plugin -----------------------------------------------------------------------------------------------
@@ -96,7 +99,7 @@ if(CUDACONVOLUTION_TESTS)
     URL_HASH SHA256=c991b247a1a0d7bb9c39aa35faf0fe9e19764213f28ffba3109388e62ee0269c
     DOWNLOAD_EXTRACT_TIMESTAMP ON)
   FetchContent_MakeAvailable(Catch2)
-  add_executable(cudaconvolution_tests tests/test_presets.cpp tests/test_engine.cpp tests/test_formats.cpp tests/test_selftest.cpp tests/test_probe.cpp)
+  add_executable(cudaconvolution_tests tests/test_presets.cpp tests/test_engine.cpp tests/test_formats.cpp tests/test_selftest.cpp tests/test_probe.cpp tests/test_design.cpp)
   target_compile_options(cudaconvolution_tests PRIVATE "${_cc_cxx_flags}")
   target_link_libraries(cudaconvolution_tests PRIVATE cudaconvolution_core Catch2::Catch2WithMain)
   target_compile_definitions(cudaconvolution_tests PRIVATE CUDACONVOLUTION_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}" _CRT_SECURE_NO_WARNINGS)
