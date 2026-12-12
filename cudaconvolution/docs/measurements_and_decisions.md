@@ -115,3 +115,67 @@ its own CUDA code):
   convolution). A part without its own list keeps the preset's kernel. `CudaConvolution_PresetJson()` returns the
   preset (indented) for a template or read-back. The CudaFocus JSON of the scripts is exactly
   `scan="progressive", kernel=[32768 - h, 2 * h, 32768 - h], divisor=65536`.
+
+## Any ratio on the current base (2026-12-12)
+
+- Ported onto the shared GPU library: CPU reference engine `src/core/poly.cpp` (scalar + AVX2), GPU kernels
+  `ph_pass` / `pv_pass` in `Sources/slang/conv.slang` (CUDA and Vulkan), C API `mvcuda_conv_poly_create`. 4:2:0
+  progressive added (chroma on its own grid, vertically centred). GPU == CPU bit-exact on 11 cases (8/10/16 bit,
+  4:2:2 / 4:4:4 / RGB / 4:2:0, interlaced TFF / BFF, progressive, up and down, identity axes).
+- Decided: the design is part of `balanced` (object `design`). Integer factors with a table keep the tables (measured
+  factor 2); every other size uses the design; `aperture` / `h_alias` / `v_alias` force the design.
+- Design filter response (`tools/design_response.py`), gains in units of the output Nyquist:
+
+| ratio | role | fc (in. Nyq.) | taps | @0.7 | @0.9 | @1.0 | -6 dB | alias > 1.2 | overshoot |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.5 | horizontal sharp / normal | 0.495 | 30 | 0.998 | 0.839 | 0.457 | 0.990 | 0.0037 | 6.8 % |
+| 0.5 | progressive V normal | 0.435 | 30 | 0.975 | 0.380 | 0.080 | 0.871 | 0.0017 | 8.7 % |
+| 0.5 | progressive V soft | 0.370 | 30 | 0.632 | 0.081 | 0.007 | 0.740 | 0.0001 | 8.2 % |
+| 0.533 (1080 -> 576) | horizontal sharp / normal | 0.528 | 30 | 0.999 | 0.858 | 0.455 | 0.991 | 0.0031 | 7.9 % |
+| 0.75 | horizontal sharp / normal | 0.742 | 22 | 0.999 | 0.867 | 0.453 | 0.990 | 0.0032 | 9.8 % |
+
+  The horizontal design at 2:1 equals the measured factor-2 filter in practice (-6 dB 0.99 vs 0.988, overshoot
+  6.8 vs 7.0 %).
+- Low-ringing sweep (`tools/lowring_sweep.py`, 2:1, alias leak above 1.2 of the output Nyquist <= 0.02): lowest
+  overshoot of a short Kaiser-windowed sinc at the sharpness of the UserDefined2 settings:
+
+| sharpness (gain @0.7 out. Nyq.) | UserDefined2 | overshoot UD2 | ours: zeros, beta, k, taps | overshoot ours |
+|---|---|---|---|---|
+| 0.35 | b=102 c=2 | 3.1 % | 1.0, 4, 0.57, 8 | 0.3 % |
+| 0.46 | b=90 c=-7 | 5.7 % | 1.75, 6, 0.68, 12 | 3.1 % |
+| 0.61 | b=80 c=-20 | 12.9 % | 2.5, 6, 0.77, 14 | 5.8 % |
+| 0.80 | - | - | 3.0, 4, 0.86, 14 | 7.5 % |
+
+- Decided: horizontal apertures. `sharp` and `normal` keep the long sinc (all detail to the output Nyquist, the
+  engineered default); `soft` = (k 0.68, zeros 1.75, beta 6): the 0.46-sharpness point, 3.1 % overshoot. Halos
+  matter more than the last detail for some material (Doom9's reason for UserDefined2); at the same sharpness our
+  soft filter rings about half as much.
+- Shimmer check (`tools/phase_ripple.py`): spread of the gain over the filter phases at 0.5 / 0.7 / 0.9 of the output
+  Nyquist. Downscales 1080 -> 576 (8 phases), 1920 -> 1280, 1920 -> 1440: <= 0.0008 for every role: the non-integer
+  phases add no measurable beating. Upscale 720 -> 1080 (3 phases), in units of the input Nyquist: H sharp
+  0.002 / 0.003 / 0.099, V normal 0.001 / 0.002 / 0.118 (inherent to interpolation near the input Nyquist); H soft
+  0.001 / 0.075 / 0.471. Decided: the horizontal soft aperture applies to downscales only; upscales always use the
+  long sinc (Doom9 agrees: sinc-type reconstruction for upscaling).
+- Real material, 1080p50 -> 576i25 (CrowdRun frame 100 as a still; `tools/eval/twitter_detail.py`,
+  `tools/eval/vertical_bands.py`; luma, 8-bit units). Twitter = mean |bob(field 0) - bob(field 1)|: on a still picture
+  every difference is interlace twitter.
+
+| chain | twitter | H detail | V detail (field) | V band 0.05-0.25 | 0.25-0.5 | 0.5-0.75 | 0.75-1 | share > 0.5 |
+|---|---|---|---|---|---|---|---|---|
+| Spline36Resize + plain field split | 8.17 | 14.58 | 17.86 | 830.3 | 393.9 | 232.3 | 120.7 | 0.089 |
+| design sharp | 6.06 | 14.56 | 17.21 | 834.9 | 391.8 | 175.1 | 30.9 | 0.043 |
+| design normal | 4.84 | 13.87 | 15.68 | 830.5 | 351.7 | 124.2 | 21.6 | 0.023 |
+| UD2 b=80 c=-20 s=3 + 1-2-1 | 4.11 | 12.97 | 15.44 | 867.8 | 343.3 | 83.1 | 10.0 | 0.010 |
+| Spline36Resize + 1-2-1 | 3.68 | 12.38 | 13.53 | 797.4 | 286.1 | 84.7 | 12.9 | 0.012 |
+| design soft | 2.87 | 9.44 | 11.80 | 744.2 | 236.0 | 55.7 | 9.8 | 0.006 |
+| UD2 b=102 c=2 s=3 + 1-2-1 | 2.58 | 8.97 | 11.34 | 736.2 | 219.2 | 43.1 | 8.4 | 0.004 |
+
+  Looked at (first field, 3x): Spline36 + plain split steps on the flag pole and speckles in the foliage; UD2 102/2 +
+  1-2-1 is clean but vertically soft; design normal keeps clearly more crowd / foliage detail with smooth edges;
+  design soft looks like the UD2 102/2 chain.
+- Conclusions: the design is flat in the pass band (lowest band = the unfiltered chain) and cuts the twitter-prone
+  share 4x (normal) against a plain field split. The UD2 80/-20 chain trades twitter for a 4.5 % lift of the lowest
+  band, i.e. built-in sharpening with 12.9 % horizontal overshoot; its vertical cut sits at the 1-2-1's 0.5. Sharp /
+  normal / soft (-6 dB at 0.70 / 0.60 / 0.45 of the frame Nyquist) span the Doom9 range (0.5 for an alias-free bob)
+  and broadcast practice (~0.7). Decided: no change; the filters stay flat (LTI, no peaking); sharpening stays a
+  separate, optional step.

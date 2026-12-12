@@ -169,7 +169,9 @@ Spec make_spec(const Params& prm, Kind kind, int aperture, double r, double alia
     s.identity = true;
     return s;
   }
-  const Role& ro = kind == Kind::Horizontal    ? prm.horizontal[aperture]
+  // horizontal upscales always use the sharp role: a short soft kernel would vary its gain from phase to phase near
+  // the input Nyquist frequency (moving fine detail shimmers), the long sinc keeps that small
+  const Role& ro = kind == Kind::Horizontal    ? prm.horizontal[r >= 1.0 ? 0 : aperture]
                    : kind == Kind::Progressive ? prm.progressive[aperture]
                                                : prm.field[aperture];
   const double kr = ro.k - ro.slope * (1.0 - std::min(r, 1.0));

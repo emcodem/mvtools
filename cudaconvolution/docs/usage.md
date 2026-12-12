@@ -117,7 +117,8 @@ low-pass together (`aperture`: -6 dB at about 0.70 / 0.60 / 0.45 of the frame Ny
 soft). Progressive output: `aperture` sets the vertical sharpness. Horizontally `sharp` and `normal` keep the long
 sinc (all detail up to the output Nyquist frequency, about 7 % step overshoot); `soft` is a short, strongly windowed
 sinc with little ringing (2:1: -6 dB at 0.68 of the output Nyquist frequency, 3 % overshoot) for material where halos
-matter more than the finest detail. The plugin never changes the aspect on its own:
+matter more than the finest detail (downscales only: upscales always use the long sinc, whose gain stays the same
+at every output position). The plugin never changes the aspect on its own:
 crop or pad first when the shape should change. A preset without `design` keeps the integer rules and names the valid
 sizes, e.g. `width 4096 -> 1920 is not an integer ratio (2.133); use width=2048 (factor 2), or crop the input width to
 3840 (factor 2)`.
