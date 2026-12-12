@@ -204,15 +204,17 @@ struct TsDivisor
 {
     int q;   // 8 bit: 32768 / (d + 1)
     float r; // 10..16 bit: 1 / (d + 1)
+    int lim; // 10..16 bit: the largest result, min(65535, 2^bits - 1)
 };
-TsDivisor ts_divisor<T : IPix>(int d)
+TsDivisor ts_divisor<T : IPix>(int d, int bits)
 {
     TsDivisor v;
     v.q = sizeof(T) == 1 ? 32768 / (d + 1) : 0;
     v.r = sizeof(T) == 1 ? 0.0f : 1.0f / float(d + 1);
+    v.lim = bits < 16 ? (1 << bits) - 1 : 65535;
     return v;
 }
-int ts_div<T : IPix>(int sum, TsDivisor dv, int bits)
+int ts_div<T : IPix>(int sum, TsDivisor dv)
 {
     if (sizeof(T) == 1)
     {
@@ -220,12 +222,9 @@ int ts_div<T : IPix>(int sum, TsDivisor dv, int bits)
         return (sum * dv.q + 16384) >> 15;
     }
     // 10..16 bit (accumulate_line_16_sse41): float multiply by 1 / (d + 1), round to nearest even, unsigned 16-bit
-    // saturation, then the bit-depth limit
+    // saturation, then the bit-depth limit (both in dv.lim)
     const float r = float(sum) * dv.r;
-    int v = clampi(f2i_rn(r), 0, 65535);
-    if (bits < 16)
-        v = min(v, (1 << bits) - 1);
-    return v;
+    return clampi(f2i_rn(r), 0, dv.lim);
 }
 
 int ts_add(int sum, int cur, int v, bool max_thr, int thr)
@@ -262,7 +261,7 @@ void ts_accumulate<T : IPix, let NN : int>(int x, int y, int p, BufTab<T, TS_NF>
                 sum = ts_add(sum, cur, T.get(f.ld(k, at)), max_thr, thr);
             }
         }
-        out = ts_div<T>(sum, ts_divisor<T>(d), bits);
+        out = ts_div<T>(sum, ts_divisor<T>(d, bits));
     }
     dst[at] = T.make(out);
 }
@@ -308,7 +307,7 @@ struct TbArgs
 void tb_binomial<T : IPix>(int x0, int y, int p, RoBuf<T> f0, RoBuf<uint> w0,
     RoBuf<T> f1, RoBuf<uint> w1, RoBuf<T> f2, RoBuf<uint> w2,
     RoBuf<T> f3, RoBuf<uint> w3, RoBuf<T> f4, RoBuf<uint> w4,
-    RwBuf<T> dst, RwBuf<T.Word4> dstw, RWStructuredBuffer<uint> scr, TsArgs a, TbArgs b)
+    RwBuf<T> dst, RwBuf<T.Word4> dstw, RoBuf<uint> scr, TsArgs a, TbArgs b)
 {
     const int threshold = p == 0 ? b.thr_y : b.thr_c;
     if (x0 >= a.width[p] || y >= a.height[p])
@@ -316,8 +315,24 @@ void tb_binomial<T : IPix>(int x0, int y, int p, RoBuf<T> f0, RoBuf<uint> w0,
     const int n = min(4, a.width[p] - x0);
     const int at = a.off[p] + y * a.pitch[p] + x0;
     const int slot = a.slot_of_plane[p];
-    const bool do1 = slot >= 0 && int(scr[TB_COUNT1 + slot]) >= 0, merge = p == 0 || b.merge_chroma != 0;
-    const bool do2 = merge && slot >= 0 && int(scr[TS_COUNT + slot]) >= 0;
+    const bool merge = p == 0 || b.merge_chroma != 0;
+    // the decisions of k_tb_decide, each read once: count < 0 = that radius is not averaged
+    bool do1 = false, do2 = false;
+    int m1 = 0, d1 = 0, m2 = 0, d2 = 0;
+    if (slot >= 0)
+    {
+        d1 = int(scr[TB_COUNT1 + slot]);
+        do1 = d1 >= 0;
+        m1 = do1 ? int(scr[TB_MASK1 + slot]) : 0;
+        d1 = do1 ? d1 : 0;
+        if (merge)
+        {
+            d2 = int(scr[TS_COUNT + slot]);
+            do2 = d2 >= 0;
+            m2 = do2 ? int(scr[TS_MASK + slot]) : 0;
+            d2 = do2 ? d2 : 0;
+        }
+    }
     int v0[4] = { 0, 0, 0, 0 }, v1[4] = { 0, 0, 0, 0 }, v2[4], v3[4] = { 0, 0, 0, 0 }, v4[4] = { 0, 0, 0, 0 };
     ld4n<T>(f2, w2, at, n, v2);
     if (do1 || do2)
@@ -332,9 +347,8 @@ void tb_binomial<T : IPix>(int x0, int y, int p, RoBuf<T> f0, RoBuf<uint> w0,
     }
     const bool max_thr = threshold == 255;
     const int thr = sizeof(T) == 2 ? threshold * (1 << (b.bits - 8)) : threshold;
-    const int m1 = do1 ? int(scr[TB_MASK1 + slot]) : 0, d1 = do1 ? int(scr[TB_COUNT1 + slot]) : 0;
-    const int m2 = do2 ? int(scr[TS_MASK + slot]) : 0, d2 = do2 ? int(scr[TS_COUNT + slot]) : 0;
-    const TsDivisor dv1 = ts_divisor<T>(d1), dv2 = ts_divisor<T>(d2);
+    const TsDivisor dv1 = ts_divisor<T>(d1, b.bits), dv2 = ts_divisor<T>(d2, b.bits);
+    const int tail = p == 0 ? b.tail_y : b.tail_c;
     int out[4];
     [ForceUnroll]
     for (int e = 0; e < 4; e++)
@@ -348,7 +362,7 @@ void tb_binomial<T : IPix>(int x0, int y, int p, RoBuf<T> f0, RoBuf<uint> w0,
                 sum = ts_add(sum, cur, v1[e], max_thr, thr);
             if ((m1 & 2) != 0)
                 sum = ts_add(sum, cur, v3[e], max_thr, thr);
-            ts1 = ts_div<T>(sum, dv1, b.bits);
+            ts1 = ts_div<T>(sum, dv1);
         }
         out[e] = ts1;
         if (merge)
@@ -364,9 +378,9 @@ void tb_binomial<T : IPix>(int x0, int y, int p, RoBuf<T> f0, RoBuf<uint> w0,
                     sum = ts_add(sum, cur, v3[e], max_thr, thr);
                 if ((m2 & 8) != 0)
                     sum = ts_add(sum, cur, v4[e], max_thr, thr);
-                ts2 = ts_div<T>(sum, dv2, b.bits);
+                ts2 = ts_div<T>(sum, dv2);
             }
-            const bool simd = x0 + e < (p == 0 ? b.tail_y : b.tail_c);
+            const bool simd = x0 + e < tail;
             const bool is16 = sizeof(T) == 2;
             const int mw = merge_w(merge_w(ts1, ts2, b.w1, b.inv1, b.bits, is16, simd), cur, b.w2, b.inv2, b.bits, is16, simd);
             out[e] = is16 ? (mw & 0xffff) : (mw & 0xff); // the sample type's truncation
@@ -382,7 +396,7 @@ void k_tb_binomial_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, \
     uniform RoBuf<uint> w1, uniform RoBuf<T> f2, uniform RoBuf<uint> w2, \
     uniform RoBuf<T> f3, uniform RoBuf<uint> w3, uniform RoBuf<T> f4, \
     uniform RoBuf<uint> w4, uniform RwBuf<T> dst, uniform RwBuf<T.Word4> dstw, \
-    uniform RWStructuredBuffer<uint> scr, uniform TsArgs a, uniform TbArgs b) \
+    uniform RoBuf<uint> scr, uniform TsArgs a, uniform TbArgs b) \
 { \
     tb_binomial<T>((int(gid.x) * 128 + int(tid.x)) * 4, int(gid.y), int(gid.z), f0, w0, f1, w1, f2, w2, f3, w3, f4, w4, \
         dst, dstw, scr, a, b); \

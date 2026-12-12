@@ -119,7 +119,7 @@ namespace mvc_slang_tm
     for (int k = 0; k < 5; k++) // each frame and its uint word view
       c.ro(FN[k], (const uint8_t *)prm.planes[k * 3]).ro(WN[k], (const unsigned *)prm.planes[k * 3]);
     const TbArgs tb = { thr_y, thr_c, bits, w1, inv1, w2, inv2, tail_y, merge_chroma, tail_c };
-    c.rw("dst", (uint8_t *)prm.dst[0]).rw("dstw", (unsigned *)prm.dst[0]).rw("scr", (unsigned *)scr).val("a", ta)
+    c.rw("dst", (uint8_t *)prm.dst[0]).rw("dstw", (unsigned *)prm.dst[0]).ro("scr", (const unsigned *)scr).val("a", ta)
       .val("b", tb);
     mvg::dispatch(bps == 1 ? MVG_KERNEL(k_tb_binomial_u8) : MVG_KERNEL(k_tb_binomial_u16), grid_a, dim3(128), st, c);
   }

@@ -218,6 +218,9 @@ public int f2i_rn(float x)
     {
     case cuda:
         __intrinsic_asm "__float2int_rn($0)";
+    case spirv:
+        // RoundEven is exact (a whole number), so the conversion only truncates it
+        return int(spirv_asm { result:$$float = OpExtInst glsl450 RoundEven $x });
     default:
         const float f = floor(x);
         const float d = x - f;
