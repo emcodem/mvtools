@@ -1,6 +1,6 @@
 # Fixed-function deinterlacer: design and cost budget
 
-Status: step 1 (design, no code). Branch `fixed-deint`, worktree `C:\dev\wt_fdi`, based on slang-port 6eacab7.
+Status: step 1 + 1b done (design, 8-bit baseline). Next: step 2. Branch `fixed-deint`, worktree `C:\dev\wt_fdi`, based on slang-port 6eacab7.
 Working name of the filter: **FixedDeint** (final name open).
 
 ## 1. Goal and rules
@@ -85,20 +85,50 @@ Per tile, in on-chip memory:
 - Random access / seek: start a short warm-up (2-3 fields back) or start without temporal predictors; must give
   the same output as linear playback after the warm-up (to check in step 3).
 
-## 4. Cost budget (estimates, to be replaced by measurements)
+## 4. Cost budget
 
-HD 1920x1080 at 50 output frames per second of material, 4060 Ti (34 SMs).
+### 4a. Measured baseline (step 1b, 2026-12-13)
+4060 Ti box, Vulkan, release package 12-12 (0e631d6), HD 1920x1080 25i -> 50p, 8-bit 4:2:2 (the bench422 HD clip
+converted to 4:2:2 without ConvertBits, 100 frames in memory, 64x32 crop sink), Prefetch 8, steady state
+(3000 - 600 frames), 2 runs. Data and scripts: profile\fdi (box\, d\vt8_slow_iso.txt).
 
-| Part | QTGMC Slow today | FixedDeint estimate | Basis |
+| Case | fps | ms per output frame |
+|---|---|---|
+| QTGMC Fast | 460 / 462 | 2.17 |
+| QTGMC Slow | 203 / 202 | 4.95 |
+| (QTGMC Slow, same clip 10-bit, same session) | 158 | 6.3 |
+
+3x Slow = ~600 fps = **1.65 ms per frame**, i.e. faster than QTGMC Fast today (2.17 ms).
+
+Slow per-kernel GPU time (GPU Trace, one compute queue so dispatches do not overlap; 104 frames; serialized span
+5.14 ms/frame, compute busy 4.60 ms, copies on the compute queue 0.89 ms). Grouped by stage:
+
+| Stage | Kernels | us/frame | share of kernel time |
 |---|---|---|---|
-| Whole frame, GPU time | ~5.7 ms (10-bit 422 source, 175 fps CUDA); 8-bit baseline still to measure | target <= 1.9 ms | 3x |
-| Motion search | largest single part (plain_p2 ~1.6 ms alone, 10-bit) | 0.1-0.3 ms | 32 k blocks x ~10 cand x 64 px = ~21 M abs-diffs; latency-bound in practice |
-| EDI (NNEDI3) | ~0.3 ms (Slow k3 nn_mma) | 0.2-0.3 ms | same kernels, once per field |
-| Per-pixel stages (degrain, sharpen, limit, repair, blur) | many small kernels, ~1.5-2 ms total (to measure at 8-bit) | 0.3-0.5 ms | one fused pass, ~5 fields x 3 planes read from L2/DRAM |
-| Launch / copies / host waits | ~10 % (S2 gate) | small | 3-5 dispatches |
+| Motion search | g1 plain_p2 pair 1793, cells_b2 115, pgrp4 46, pgrp 27, top/bres/clear/bsel 12 | ~1990 | 47 % |
+| Compensation + degrain (incl. pel-2 planes) | cb_d1_p2 366, cb_subpel 238, cb_c_p2 215, cb_dtab1 27 | ~850 | 20 % |
+| EDI (NNEDI3) | nn_mma k3 393, nn_pre 117 | ~510 | 12 % |
+| Sharpen / limit / repair | kobs 334, sharp 115, mt 52, rg 32, merge 20 | ~550 | 13 % |
+| Search clip + super (bob resample, blur, wiener, levels, scene SAD) | rs_h 80, rs_v4 67, binomial 51, wiener3 50, ts_sad 47, levels 31, decide 3 | ~330 | 8 % |
+| Sum | 40 dispatches + 9 copies per frame | ~4230 | |
 
-Reading: even if the search and the fused pass each cost 3x more than estimated, the frame stays under ~1.9 ms.
-The budget is only as good as the 8-bit baseline, which is step 1b.
+Notes: this release still runs plain_p2 as a pair kernel (~1.9 ms); the pair fix on vk-speed-c (c1577ba) makes it
+~1.65 ms, the search stays the largest block. Host up/download per output frame (4:2:2 8-bit, ~4 MB down,
+~2 MB up) is ~0.5 ms of bus time and must stay on the copy engines, overlapped.
+
+### 4b. Budget for FixedDeint (estimates)
+
+| Part | QTGMC Slow (measured) | FixedDeint target | Basis |
+|---|---|---|---|
+| Motion search | 1.99 ms | 0.2-0.3 ms | 32 k blocks x ~10 cand x 64 px = ~21 M abs-diffs, once per field pair; no super levels beyond 1-2 coarse |
+| EDI | 0.51 ms | 0.25-0.5 ms | same kernels first; nn_pre and the mma path have known headroom |
+| Compensation, temporal combine, sharpen, limit, fallback | 1.40 ms | 0.4-0.6 ms | one tile-fused pass, sub-pixel fetch on the fly (no pel-2 planes) |
+| Search clip / super / blur | 0.33 ms | ~0.05 ms | only a 2x downscale for the coarse predictor |
+| Sum | 4.23 ms (4.95 ms wall) | **0.9-1.45 ms** | 3.4x-5.5x on kernel time |
+
+Gate 1b: PASSED on paper. EDI is now the largest fixed cost of the new design (up to a third of the budget), so it
+gets its own measurement in step 3. Risk: on the 4060 box the host side (ffmpeg front end, copies) may cap the
+whole chain somewhere between 600 and 1000 fps; to be checked with the avspull tool in step 3.
 
 ## 5. Quality plan
 
@@ -111,7 +141,7 @@ The budget is only as good as the 8-bit baseline, which is step 1b.
 ## 6. Steps and gates
 
 1. **Design + budget** (this document).
-   1b. Baseline at 8-bit: QTGMC Fast and Slow, Vulkan, XDCAM HD 8-bit 4:2:2 on the 4060 Ti, steady state, plus a
+   1b. DONE (section 4a). Baseline at 8-bit: QTGMC Fast and Slow, Vulkan, XDCAM HD 8-bit 4:2:2 on the 4060 Ti, steady state, plus a
    per-stage split. Gate: the per-pixel stages + EDI must leave room for 3x (else rethink part C).
 2. **Motion search quality, offline**: recursive search on S(n) against our current QTGMC vectors, judged on
    ground truth by the compensated-frame error and by vector smoothness. Prototype may be a single Slang
