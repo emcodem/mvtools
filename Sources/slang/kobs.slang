@@ -13,7 +13,7 @@ int clipv(int v, int maxv) { return v < 0 ? 0 : (v > maxv ? maxv : v); }
 int avgr(int a, int b) { return (a + b + 1) >> 1; }
 
 // samples above the bit depth's max (possible in 16-bit containers) are read as the max: the table stays in bounds
-int lut_at<T : IPix>(StructuredBuffer<T> lut, int off, int n, int a, int b)
+int lut_at<T : IPix>(RoBuf<T> lut, int off, int n, int a, int b)
 {
     a = a < n ? a : n - 1;
     b = b < n ? b : n - 1;
@@ -55,7 +55,7 @@ struct RgArgs
     int pad[21];
 };
 
-int rg_px<T : IPix>(StructuredBuffer<T> s, int base, int pitch, int w, int h, int mode, int x, int y)
+int rg_px<T : IPix>(RoBuf<T> s, int base, int pitch, int w, int h, int mode, int x, int y)
 {
     const int o = base + y * pitch + x;
     if ((mode != 12 && mode != 20) || x == 0 || y == 0 || x == w - 1 || y == h - 1)
@@ -68,8 +68,8 @@ int rg_px<T : IPix>(StructuredBuffer<T> s, int base, int pitch, int w, int h, in
     return rg20<T>(uint(a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + c + 4));
 }
 
-void rg_body<T : IPix>(int x0, int y, int p, StructuredBuffer<T> s, StructuredBuffer<uint> sw, RWStructuredBuffer<T> d,
-    RWStructuredBuffer<T.Word4> dw, RgArgs g)
+void rg_body<T : IPix>(int x0, int y, int p, RoBuf<T> s, RoBuf<uint> sw, RwBuf<T> d,
+    RwBuf<T.Word4> dw, RgArgs g)
 {
     const int mode = g.mode[p] == 11 ? 12 : g.mode[p];
     const int w = g.g.w[p], h = g.g.h[p], pitch = g.g.pitch[p], base = g.g.off[p];
@@ -127,9 +127,9 @@ struct MtArgs
     int pad[17];
 };
 
-void mt_body<T : IPix>(int x0, int y, int p, StructuredBuffer<T> a, StructuredBuffer<uint> aw, StructuredBuffer<T> b,
-    StructuredBuffer<uint> bw, StructuredBuffer<T> c, StructuredBuffer<uint> cw, RWStructuredBuffer<T> d,
-    RWStructuredBuffer<T.Word4> dw, StructuredBuffer<T> lut, MtArgs m)
+void mt_body<T : IPix>(int x0, int y, int p, RoBuf<T> a, RoBuf<uint> aw, RoBuf<T> b,
+    RoBuf<uint> bw, RoBuf<T> c, RoBuf<uint> cw, RwBuf<T> d,
+    RwBuf<T.Word4> dw, RoBuf<T> lut, MtArgs m)
 {
     const int w = m.g.w[p], h = m.g.h[p], pitch = m.g.pitch[p], base = m.g.off[p];
     if (x0 >= w || y >= h)
@@ -293,6 +293,19 @@ void ko_op(KobsArgs k, int j, out int kind, out int nv, out bool second)
     nv = i == 0 ? k.n2 : 0;
 }
 
+// 8-bit RemoveGrain 20 of whole words in 16-bit lanes where no packed byte instructions exist (the CUDA build has them:
+// __vmaxu4 / __vminu4 and keeps the sample code)
+bool swar_rg()
+{
+    __target_switch
+    {
+    case cuda:
+        return false;
+    default:
+        return true;
+    }
+}
+
 // sample e of a buffer word
 int ko_ws<T : IPix>(uint v, int e)
 {
@@ -337,6 +350,27 @@ uint ko_rword<T : IPix, S : IKoSm>(int src, int r, int wd, bool is_max, int c0, 
         Q[i] = S.ld(src, r - 1 + i, wr);
     }
     const bool rows_in = gy > 0 && gy < h - 1;
+    const int cw = wd * spw, gw = gx0 + cw; // first column of the word (buffer, plane)
+    if (sizeof(T) == 1 && swar_rg() && rows_in && wd > 0 && wd < wpr - 1 && cw >= c0 && cw + 3 < c1 && gw > 0 &&
+        gw + 3 < w - 1)
+    {
+        // all 4 samples inside: the 3 x 3 sums in two 16-bit lanes per word (even samples 0, 2 / odd 1, 3; at most
+        // 9 x 255 + 4, no carry into the other lane): column sums of the 3 rows, then the left / right neighbours
+        uint ve = 0, vo = 0, vl = 0, vr = 0;
+        [ForceUnroll]
+        for (int i = 0; i < 3; i++)
+        {
+            ve += M[i] & 0x00ff00ffu;
+            vo += (M[i] >> 8) & 0x00ff00ffu;
+            vl += L[i] >> 24;           // sample 3 of the left word
+            vr += Q[i] & 0xffu;         // sample 0 of the right word
+        }
+        const uint se = ve + vo + ((vo << 16) | vl) + 0x00040004u;   // samples 0, 2: + samples -1, 1
+        const uint so = vo + ve + ((ve >> 16) | (vr << 16)) + 0x00040004u; // samples 1, 3: + samples 2, 4
+        const uint rw = rg20<T>(se & 0xffffu) | (rg20<T>(so & 0xffffu) << 8) | (rg20<T>(se >> 16) << 16)
+            | (rg20<T>(so >> 16) << 24);
+        return vmm<T>(M[1], rw, is_max);
+    }
     int out[4] = { 0, 0, 0, 0 };
     [ForceUnroll]
     for (int q = 0; q < 4; q++)
@@ -366,8 +400,8 @@ uint ko_rword<T : IPix, S : IKoSm>(int src, int r, int wd, bool is_max, int c0, 
     return ko_pack<T>(out);
 }
 
-void kobs_body<T : IPix, S : IKoSm>(int tid, int bx, int by, int p, StructuredBuffer<T> inp, StructuredBuffer<T> rf,
-    RWStructuredBuffer<T> d, StructuredBuffer<T> lut1, StructuredBuffer<T> lut2, KobsArgs k)
+void kobs_body<T : IPix, S : IKoSm>(int tid, int bx, int by, int p, RoBuf<T> inp, RoBuf<T> rf,
+    RwBuf<T> d, RoBuf<T> lut1, RoBuf<T> lut2, KobsArgs k)
 {
     const int w = k.g.w[p], h = k.g.h[p], pitch = k.g.pitch[p], base = k.g.off[p];
     const int KTX = sizeof(T) == 1 ? KT_X8 : KT_X16; // tile width
@@ -492,9 +526,9 @@ struct SlArgs
     int pad[12];
 };
 
-void sharp_body<T : IPix>(int tid, int bx, int by, int p, StructuredBuffer<T> edi, StructuredBuffer<T> d1,
-    StructuredBuffer<T> d2, StructuredBuffer<T> r0, StructuredBuffer<T> r1, StructuredBuffer<T> r2, StructuredBuffer<T> r3,
-    StructuredBuffer<T> r4, RWStructuredBuffer<T> dst, StructuredBuffer<T> lut, StructuredBuffer<T> lutp, SlArgs k)
+void sharp_body<T : IPix>(int tid, int bx, int by, int p, RoBuf<T> edi, RoBuf<T> d1,
+    RoBuf<T> d2, RoBuf<T> r0, RoBuf<T> r1, RoBuf<T> r2, RoBuf<T> r3,
+    RoBuf<T> r4, RwBuf<T> dst, RoBuf<T> lut, RoBuf<T> lutp, SlArgs k)
 {
     const int w = k.g.w[p], h = k.g.h[p], pitch = k.g.pitch[p], base = k.g.off[p];
     const int x0 = bx * SL_X, y0 = by * SL_Y, n = k.maxv + 1;
@@ -503,7 +537,7 @@ void sharp_body<T : IPix>(int tid, int bx, int by, int p, StructuredBuffer<T> ed
     // binomial on rows y0 - 2 .. y0 + SL_Y + 1, columns x0 - 1 .. x0 + SL_X, from the clamped coordinates
     for (int i = tid; i < (SL_Y + 4) * (SL_X + 2); i += SL_NT)
     {
-        const int r = i / (SL_X + 2), c = i % (SL_X + 2);
+        const int r = udiv(i, SL_X + 2), c = umod(i, SL_X + 2);
         const int gy = min(max(y0 - 2 + r, 0), h - 1), gx = min(max(x0 - 1 + c, 0), w - 1);
         const int o = base + gy * pitch + gx;
         int b = T.get(edi[o]);
@@ -522,7 +556,7 @@ void sharp_body<T : IPix>(int tid, int bx, int by, int p, StructuredBuffer<T> ed
     {
         for (int i = tid; i < (SL_Y + 2) * (SL_X + 2); i += SL_NT)
         {
-            const int r = i / (SL_X + 2), c = i % (SL_X + 2);
+            const int r = udiv(i, SL_X + 2), c = umod(i, SL_X + 2);
             const int u = sl_bin[r][c], m = sl_bin[r + 1][c], dn = sl_bin[r + 2][c];
             int v = avgr(max(m, max(u, dn)), min(m, min(u, dn)));
             if (k.has_lutp != 0)
@@ -533,10 +567,10 @@ void sharp_body<T : IPix>(int tid, int bx, int by, int p, StructuredBuffer<T> ed
     }
     for (int i = tid; i < SL_X * SL_Y; i += SL_NT)
     {
-        const int x = x0 + i % SL_X, y = y0 + i / SL_X;
+        const int x = x0 + umod(i, SL_X), y = y0 + udiv(i, SL_X);
         if (x >= w || y >= h)
             continue;
-        const int r = 1 + i / SL_X, c = 1 + i % SL_X; // (x, y) in sl_vr; sl_bin row r + 1
+        const int r = 1 + udiv(i, SL_X), c = 1 + umod(i, SL_X); // (x, y) in sl_vr; sl_bin row r + 1
         int res = sl_bin[r + 1][c];
         if (k.smode != 0)
         {
@@ -579,40 +613,40 @@ void sharp_body<T : IPix>(int tid, int bx, int by, int p, StructuredBuffer<T> ed
 // ---- entry points ----------------------------------------------------------------------------------------------------
 #define KOBS_ENTRIES(SUF, T, SM, SMS) \
 [shader("compute")] [numthreads(128, 1, 1)] \
-void k_ko_rg_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> s, \
-    uniform StructuredBuffer<uint> sw, uniform RWStructuredBuffer<T> d, uniform RWStructuredBuffer<T.Word4> dw, \
+void k_ko_rg_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> s, \
+    uniform RoBuf<uint> sw, uniform RwBuf<T> d, uniform RwBuf<T.Word4> dw, \
     uniform RgArgs g) \
 { \
     rg_body<T>((int(gid.x) * 128 + int(tid.x)) * 4, int(gid.y), int(gid.z), s, sw, d, dw, g); \
 } \
 [shader("compute")] [numthreads(128, 1, 1)] \
-void k_ko_mt_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> a, \
-    uniform StructuredBuffer<uint> aw, uniform StructuredBuffer<T> b, uniform StructuredBuffer<uint> bw, \
-    uniform StructuredBuffer<T> c, uniform StructuredBuffer<uint> cw, uniform RWStructuredBuffer<T> d, \
-    uniform RWStructuredBuffer<T.Word4> dw, uniform StructuredBuffer<T> lut, uniform MtArgs m) \
+void k_ko_mt_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> a, \
+    uniform RoBuf<uint> aw, uniform RoBuf<T> b, uniform RoBuf<uint> bw, \
+    uniform RoBuf<T> c, uniform RoBuf<uint> cw, uniform RwBuf<T> d, \
+    uniform RwBuf<T.Word4> dw, uniform RoBuf<T> lut, uniform MtArgs m) \
 { \
     mt_body<T>((int(gid.x) * 128 + int(tid.x)) * 4, int(gid.y), int(gid.z), a, aw, b, bw, c, cw, d, dw, lut, m); \
 } \
 [shader("compute")] [numthreads(KO_NT, 1, 1)] \
-void k_ko_kobs_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> inp, \
-    uniform StructuredBuffer<T> rf, uniform RWStructuredBuffer<T> d, uniform StructuredBuffer<T> lut1, \
-    uniform StructuredBuffer<T> lut2, uniform KobsArgs k) \
+void k_ko_kobs_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> inp, \
+    uniform RoBuf<T> rf, uniform RwBuf<T> d, uniform RoBuf<T> lut1, \
+    uniform RoBuf<T> lut2, uniform KobsArgs k) \
 { \
     kobs_body<T, SM>(int(tid.x), int(gid.x), int(gid.y), int(gid.z), inp, rf, d, lut1, lut2, k); \
 } \
 [shader("compute")] [numthreads(KO_NT, 1, 1)] \
-void k_ko_kobs_s_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> inp, \
-    uniform StructuredBuffer<T> rf, uniform RWStructuredBuffer<T> d, uniform StructuredBuffer<T> lut1, \
-    uniform StructuredBuffer<T> lut2, uniform KobsArgs k) \
+void k_ko_kobs_s_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> inp, \
+    uniform RoBuf<T> rf, uniform RwBuf<T> d, uniform RoBuf<T> lut1, \
+    uniform RoBuf<T> lut2, uniform KobsArgs k) \
 { \
     kobs_body<T, SMS>(int(tid.x), int(gid.x), int(gid.y), int(gid.z), inp, rf, d, lut1, lut2, k); \
 } \
 [shader("compute")] [numthreads(SL_NT, 1, 1)] \
-void k_ko_sharp_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> edi, \
-    uniform StructuredBuffer<T> d1, uniform StructuredBuffer<T> d2, uniform StructuredBuffer<T> r0, \
-    uniform StructuredBuffer<T> r1, uniform StructuredBuffer<T> r2, uniform StructuredBuffer<T> r3, \
-    uniform StructuredBuffer<T> r4, uniform RWStructuredBuffer<T> dst, uniform StructuredBuffer<T> lut, \
-    uniform StructuredBuffer<T> lutp, uniform SlArgs k) \
+void k_ko_sharp_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> edi, \
+    uniform RoBuf<T> d1, uniform RoBuf<T> d2, uniform RoBuf<T> r0, \
+    uniform RoBuf<T> r1, uniform RoBuf<T> r2, uniform RoBuf<T> r3, \
+    uniform RoBuf<T> r4, uniform RwBuf<T> dst, uniform RoBuf<T> lut, \
+    uniform RoBuf<T> lutp, uniform SlArgs k) \
 { \
     sharp_body<T>(int(tid.x), int(gid.x), int(gid.y), int(gid.z), edi, d1, d2, r0, r1, r2, r3, r4, dst, lut, lutp, k); \
 }

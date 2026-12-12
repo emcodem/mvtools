@@ -13,14 +13,14 @@ struct Dims
     int w, h, hpad, vpad, ew, eh;
 };
 
-int su_at<T : IPix>(StructuredBuffer<T> plane, Dims d, int x, int y)
+int su_at<T : IPix>(RoBuf<T> plane, Dims d, int x, int y)
 {
     return T.get(plane[(y + d.vpad) * d.ew + (x + d.hpad)]);
 }
 
 // ---- level 0 with its padding: every sample of the extended plane takes the source sample at the clamped inner
 // position (pitch in samples); block 32 x 8
-void su_level0<T : IPix>(int x, int y, RWStructuredBuffer<T> dst, Dims d, StructuredBuffer<T> src, int src_pitch)
+void su_level0<T : IPix>(int x, int y, RwBuf<T> dst, Dims d, RoBuf<T> src, int src_pitch)
 {
     if (x >= d.ew || y >= d.eh)
         return;
@@ -30,7 +30,7 @@ void su_level0<T : IPix>(int x, int y, RWStructuredBuffer<T> dst, Dims d, Struct
 
 // ---- edge padding (MSuper edgepad): a plane of the layout size from the finished plane of the real size (same
 // hpad / vpad); the columns / rows beyond the real plane's last padded column / row repeat it; block 32 x 8
-void su_extend<T : IPix>(int x, int y, RWStructuredBuffer<T> dst, Dims dd, StructuredBuffer<T> src, Dims sd)
+void su_extend<T : IPix>(int x, int y, RwBuf<T> dst, Dims dd, RoBuf<T> src, Dims sd)
 {
     if (x >= dd.ew || y >= dd.eh)
         return;
@@ -39,7 +39,7 @@ void su_extend<T : IPix>(int x, int y, RWStructuredBuffer<T> dst, Dims dd, Struc
 
 // the vertical pass of the reduction for one sample (RB2CubicVertical / RB2BilinearFilteredVertical, rounded to the
 // sample type as the CPU's temporary rows)
-int reduce_v_at<T : IPix>(StructuredBuffer<T> src, Dims sd, int x, int y, int nh, int cubic)
+int reduce_v_at<T : IPix>(RoBuf<T> src, Dims sd, int x, int y, int nh, int cubic)
 {
     if (y == 0 || y == nh - 1)
         return (su_at(src, sd, x, 2 * y) + su_at(src, sd, x, 2 * y + 1) + 1) >> 1;
@@ -54,7 +54,7 @@ int reduce_v_at<T : IPix>(StructuredBuffer<T> src, Dims sd, int x, int y, int nh
 // its clamped inner position from level l's inner area, plus the padding just beyond it when level l + 1 was rounded
 // up from an odd size (cubic: 6 taps 1 5 10 10 5 1 / 32, else 4 taps 1 3 3 1 / 8; the
 // first and last row / column are a plain average of two)
-void su_level<T : IPix>(int x, int y, RWStructuredBuffer<T> dst, Dims dd, StructuredBuffer<T> src, Dims sd, int cubic)
+void su_level<T : IPix>(int x, int y, RwBuf<T> dst, Dims dd, RoBuf<T> src, Dims sd, int cubic)
 {
     if (x >= dd.ew || y >= dd.eh)
         return;
@@ -80,7 +80,7 @@ int wiener6(int a, int b, int c, int d, int e, int f, int maxv)
 }
 
 // HorizontalWiener over the whole extended plane (W = ew, H = eh)
-void su_wiener_h<T : IPix>(int x, int y, RWStructuredBuffer<T> dst, StructuredBuffer<T> src, int W, int H, int maxv)
+void su_wiener_h<T : IPix>(int x, int y, RwBuf<T> dst, RoBuf<T> src, int W, int H, int maxv)
 {
     if (x >= W || y >= H)
         return;
@@ -99,7 +99,7 @@ void su_wiener_h<T : IPix>(int x, int y, RWStructuredBuffer<T> dst, StructuredBu
 }
 
 // VerticalWiener over the whole extended plane
-void su_wiener_v<T : IPix>(int x, int y, RWStructuredBuffer<T> dst, StructuredBuffer<T> src, int W, int H, int maxv)
+void su_wiener_v<T : IPix>(int x, int y, RwBuf<T> dst, RoBuf<T> src, int W, int H, int maxv)
 {
     if (x >= W || y >= H)
         return;
@@ -140,7 +140,7 @@ int wiener_row(int t, int n, int maxv, int x0, bool from_col)
 }
 int wn3_at(int k, int x0, bool from_col) { return from_col ? wn3_col[k - x0 + 2] : wn3_row[k - x0 + 2]; }
 
-void st4n<T : IPix>(RWStructuredBuffer<T> d, RWStructuredBuffer<T.Word4> dw, int o, int n, int v[4])
+void st4n<T : IPix>(RwBuf<T> d, RwBuf<T.Word4> dw, int o, int n, int v[4])
 {
     if (n == 4 && (o & 3) == 0)
     {
@@ -151,9 +151,9 @@ void st4n<T : IPix>(RWStructuredBuffer<T> d, RWStructuredBuffer<T.Word4> dw, int
         d[o + k] = T.make(v[k]);
 }
 
-void su_wiener3<T : IPix>(int tx, int bx, int y, RWStructuredBuffer<T> s1, RWStructuredBuffer<T.Word4> s1w,
-    RWStructuredBuffer<T> s2, RWStructuredBuffer<T.Word4> s2w, RWStructuredBuffer<T> s3, RWStructuredBuffer<T.Word4> s3w,
-    StructuredBuffer<T> s0, int W, int H, int maxv)
+void su_wiener3<T : IPix>(int tx, int bx, int y, RwBuf<T> s1, RwBuf<T.Word4> s1w,
+    RwBuf<T> s2, RwBuf<T.Word4> s2w, RwBuf<T> s3, RwBuf<T.Word4> s3w,
+    RoBuf<T> s0, int W, int H, int maxv)
 {
     const int x0 = bx * WN3_W;
     if (x0 >= W || y >= H)
@@ -195,11 +195,11 @@ void su_wiener3<T : IPix>(int tx, int bx, int y, RWStructuredBuffer<T> s1, RWStr
 
 // ---- the 12 quarter-pel planes of pel 4 (refine_pel4, average (a + b + 1) >> 1) from the half-pel planes p0 (full),
 // p2 (horizontal Wiener), p8 (vertical Wiener), p10 (horizontal Wiener of p8); the last column / row read clamped
-void su_quarter<T : IPix>(int x, int y, RWStructuredBuffer<T> q1, RWStructuredBuffer<T> q3, RWStructuredBuffer<T> q4,
-    RWStructuredBuffer<T> q5, RWStructuredBuffer<T> q6, RWStructuredBuffer<T> q7, RWStructuredBuffer<T> q9,
-    RWStructuredBuffer<T> q11, RWStructuredBuffer<T> q12, RWStructuredBuffer<T> q13, RWStructuredBuffer<T> q14,
-    RWStructuredBuffer<T> q15, StructuredBuffer<T> p0, StructuredBuffer<T> p2, StructuredBuffer<T> p8,
-    StructuredBuffer<T> p10, int W, int H)
+void su_quarter<T : IPix>(int x, int y, RwBuf<T> q1, RwBuf<T> q3, RwBuf<T> q4,
+    RwBuf<T> q5, RwBuf<T> q6, RwBuf<T> q7, RwBuf<T> q9,
+    RwBuf<T> q11, RwBuf<T> q12, RwBuf<T> q13, RwBuf<T> q14,
+    RwBuf<T> q15, RoBuf<T> p0, RoBuf<T> p2, RoBuf<T> p8,
+    RoBuf<T> p10, int W, int H)
 {
     if (x >= W || y >= H)
         return;
@@ -228,52 +228,52 @@ int avg2(int a, int b) { return (a + b + 1) >> 1; }
 // ---- entry points ----------------------------------------------------------------------------------------------------
 #define SU_ENTRIES(SUF, T) \
 [shader("compute")] [numthreads(32, 8, 1)] \
-void k_su_level0_##SUF(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<T> dst, uniform Dims d, \
-    uniform StructuredBuffer<T> src, uniform int src_pitch) \
+void k_su_level0_##SUF(uint3 t : SV_DispatchThreadID, uniform RwBuf<T> dst, uniform Dims d, \
+    uniform RoBuf<T> src, uniform int src_pitch) \
 { \
     su_level0<T>(int(t.x), int(t.y), dst, d, src, src_pitch); \
 } \
 [shader("compute")] [numthreads(32, 8, 1)] \
-void k_su_level_##SUF(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<T> dst, uniform Dims dd, \
-    uniform StructuredBuffer<T> src, uniform Dims sd, uniform int cubic) \
+void k_su_level_##SUF(uint3 t : SV_DispatchThreadID, uniform RwBuf<T> dst, uniform Dims dd, \
+    uniform RoBuf<T> src, uniform Dims sd, uniform int cubic) \
 { \
     su_level<T>(int(t.x), int(t.y), dst, dd, src, sd, cubic); \
 } \
 [shader("compute")] [numthreads(32, 8, 1)] \
-void k_su_extend_##SUF(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<T> dst, uniform Dims dd, \
-    uniform StructuredBuffer<T> src, uniform Dims sd) \
+void k_su_extend_##SUF(uint3 t : SV_DispatchThreadID, uniform RwBuf<T> dst, uniform Dims dd, \
+    uniform RoBuf<T> src, uniform Dims sd) \
 { \
     su_extend<T>(int(t.x), int(t.y), dst, dd, src, sd); \
 } \
 [shader("compute")] [numthreads(32, 8, 1)] \
-void k_su_wiener_h_##SUF(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<T> dst, uniform StructuredBuffer<T> src, \
+void k_su_wiener_h_##SUF(uint3 t : SV_DispatchThreadID, uniform RwBuf<T> dst, uniform RoBuf<T> src, \
     uniform int W, uniform int H, uniform int maxv) \
 { \
     su_wiener_h<T>(int(t.x), int(t.y), dst, src, W, H, maxv); \
 } \
 [shader("compute")] [numthreads(32, 8, 1)] \
-void k_su_wiener_v_##SUF(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<T> dst, uniform StructuredBuffer<T> src, \
+void k_su_wiener_v_##SUF(uint3 t : SV_DispatchThreadID, uniform RwBuf<T> dst, uniform RoBuf<T> src, \
     uniform int W, uniform int H, uniform int maxv) \
 { \
     su_wiener_v<T>(int(t.x), int(t.y), dst, src, W, H, maxv); \
 } \
 [shader("compute")] [numthreads(WN3_NT, 1, 1)] \
 void k_su_wiener3_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, \
-    uniform RWStructuredBuffer<T> s1, uniform RWStructuredBuffer<T.Word4> s1w, \
-    uniform RWStructuredBuffer<T> s2, uniform RWStructuredBuffer<T.Word4> s2w, \
-    uniform RWStructuredBuffer<T> s3, uniform RWStructuredBuffer<T.Word4> s3w, \
-    uniform StructuredBuffer<T> s0, uniform int W, uniform int H, uniform int maxv) \
+    uniform RwBuf<T> s1, uniform RwBuf<T.Word4> s1w, \
+    uniform RwBuf<T> s2, uniform RwBuf<T.Word4> s2w, \
+    uniform RwBuf<T> s3, uniform RwBuf<T.Word4> s3w, \
+    uniform RoBuf<T> s0, uniform int W, uniform int H, uniform int maxv) \
 { \
     su_wiener3<T>(int(tid.x), int(gid.x), int(gid.y), s1, s1w, s2, s2w, s3, s3w, s0, W, H, maxv); \
 } \
 [shader("compute")] [numthreads(32, 8, 1)] \
 void k_su_quarter_##SUF(uint3 t : SV_DispatchThreadID, \
-    uniform RWStructuredBuffer<T> q1, uniform RWStructuredBuffer<T> q3, uniform RWStructuredBuffer<T> q4, \
-    uniform RWStructuredBuffer<T> q5, uniform RWStructuredBuffer<T> q6, uniform RWStructuredBuffer<T> q7, \
-    uniform RWStructuredBuffer<T> q9, uniform RWStructuredBuffer<T> q11, uniform RWStructuredBuffer<T> q12, \
-    uniform RWStructuredBuffer<T> q13, uniform RWStructuredBuffer<T> q14, uniform RWStructuredBuffer<T> q15, \
-    uniform StructuredBuffer<T> p0, uniform StructuredBuffer<T> p2, uniform StructuredBuffer<T> p8, \
-    uniform StructuredBuffer<T> p10, uniform int W, uniform int H) \
+    uniform RwBuf<T> q1, uniform RwBuf<T> q3, uniform RwBuf<T> q4, \
+    uniform RwBuf<T> q5, uniform RwBuf<T> q6, uniform RwBuf<T> q7, \
+    uniform RwBuf<T> q9, uniform RwBuf<T> q11, uniform RwBuf<T> q12, \
+    uniform RwBuf<T> q13, uniform RwBuf<T> q14, uniform RwBuf<T> q15, \
+    uniform RoBuf<T> p0, uniform RoBuf<T> p2, uniform RoBuf<T> p8, \
+    uniform RoBuf<T> p10, uniform int W, uniform int H) \
 { \
     su_quarter<T>(int(t.x), int(t.y), q1, q3, q4, q5, q6, q7, q9, q11, q12, q13, q14, q15, p0, p2, p8, p10, W, H); \
 }

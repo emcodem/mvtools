@@ -19,8 +19,8 @@ struct MgPlane
 };
 
 // 4 neighbouring samples per thread, each with the formula of its own column; block 128
-void merge_body<T : IPix>(int x0, int y, int p, StructuredBuffer<T> a, StructuredBuffer<uint> aw, StructuredBuffer<T> b,
-    StructuredBuffer<uint> bw, RWStructuredBuffer<T> d, RWStructuredBuffer<T.Word4> dw, MgPlane q, int weight_i,
+void merge_body<T : IPix>(int x0, int y, int p, RoBuf<T> a, RoBuf<uint> aw, RoBuf<T> b,
+    RoBuf<uint> bw, RwBuf<T> d, RwBuf<T.Word4> dw, MgPlane q, int weight_i,
     int invweight_i, int bits)
 {
     if (x0 >= q.width || y >= q.height)
@@ -47,9 +47,9 @@ void merge_body<T : IPix>(int x0, int y, int p, StructuredBuffer<T> a, Structure
 
 #define MERGE_ENTRY(SUF, T) \
 [shader("compute")] [numthreads(128, 1, 1)] \
-void k_mg_merge_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> a, \
-    uniform StructuredBuffer<uint> aw, uniform StructuredBuffer<T> b, uniform StructuredBuffer<uint> bw, \
-    uniform RWStructuredBuffer<T> d, uniform RWStructuredBuffer<T.Word4> dw, uniform MgPlane pl[3], uniform int weight_i, \
+void k_mg_merge_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> a, \
+    uniform RoBuf<uint> aw, uniform RoBuf<T> b, uniform RoBuf<uint> bw, \
+    uniform RwBuf<T> d, uniform RwBuf<T.Word4> dw, uniform MgPlane pl[3], uniform int weight_i, \
     uniform int invweight_i, uniform int bits) \
 { \
     const int p = int(gid.z); \

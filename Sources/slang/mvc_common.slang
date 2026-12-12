@@ -34,6 +34,12 @@ public float fast_div(float a, float b)
 public static const float INF = asfloat(0x7f800000u);
 
 public int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+// a / b and a % b for a >= 0, b > 0, divided as unsigned: a signed division (also by a constant) can compile to a
+// much longer sequence on some GPUs
+public int udiv(int a, int b) { return int(uint(a) / uint(b)); }
+public int umod(int a, int b) { return int(uint(a) % uint(b)); }
+// a / 2^sh truncated toward zero (as a / b in C), 0 <= sh < 31
+public int sdiv_p2(int a, int sh) { return (a + ((a >> 31) & ((1 << sh) - 1))) >> sh; }
 
 // 2^-k for 0 <= k < 127
 public float pow2_recip(int k) { return asfloat(uint((127 - k) << 23)); }
@@ -456,4 +462,37 @@ public struct RWBufTab<T, let N : int>
 public typealias ValBlock<T> = ConstantBuffer<T, ScalarDataLayout>;
 #else
 public typealias ValBlock<T> = T;
+#endif
+
+// ---- buffers by device address (appended) --------------------------------------------------------------------------
+// RoBuf<T> / RwBuf<T>: an entry-point buffer parameter (`uniform RoBuf<uint> up`, b[i], b[i] = v for RwBuf), passed by
+// the host like a StructuredBuffer / RWStructuredBuffer (a device pointer).
+//   CUDA (default): StructuredBuffer<T> / RWStructuredBuffer<T> themselves.
+//   MVG_BUF_ADDR (defined by the SPIR-V build): the buffer's device address in the push constants. A storage-buffer
+//     descriptor costs a range check (compare + predicate) at every load and store on some GPUs; an address does not.
+//     Use it for buffers read or written in hot loops; without the range check an index past the buffer is not
+//     caught, as on CUDA.
+// (the address is held as uint2: Intel's Vulkan driver strides arrays of pointers wrongly, see BufTab)
+// Loads and stores state the element's natural alignment (as a bound buffer's array stride does), so a uint4 stays one
+// 16-byte access.
+#if defined(MVG_BUF_ADDR)
+public struct RoBuf<T>
+{
+    public uint2 a;
+    static const int AL = (sizeof(T) & (sizeof(T) - 1)) == 0 && sizeof(T) <= 16 ? sizeof(T) : 4;
+    public __subscript(int i) -> T { get { T *q = bit_cast<T *>(a); return loadAligned<AL>(q + i); } }
+};
+public struct RwBuf<T>
+{
+    public uint2 a;
+    static const int AL = (sizeof(T) & (sizeof(T) - 1)) == 0 && sizeof(T) <= 16 ? sizeof(T) : 4;
+    public __subscript(int i) -> T
+    {
+        get { T *q = bit_cast<T *>(a); return loadAligned<AL>(q + i); }
+        set { T *q = bit_cast<T *>(a); storeAligned<AL>(q + i, newValue); }
+    }
+};
+#else
+public typealias RoBuf<T> = StructuredBuffer<T>;
+public typealias RwBuf<T> = RWStructuredBuffer<T>;
 #endif

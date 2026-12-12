@@ -52,6 +52,38 @@ void ts_sad<T : IPix, let NN : int>(int tid, int y, int j, int slot, BufTab<T, T
     const int k = j < radius ? j : j + 1;
     const int base = a.off[p] + y * a.pitch[p], w = a.width[p];
     int s = 0;
+#if defined(MVG_TAB_INDIRECT)
+    // the two frames' addresses read once; 8-bit rows that start on a word: 4 samples per load. The row sum by wave sums
+    // and the 8 wave totals (integers: the same sum as the tree below)
+    T *pc = bit_cast<T *>(f.p[radius]), *pk = bit_cast<T *>(f.p[k]);
+    if (sizeof(T) == 1 && (base & 3) == 0)
+    {
+        uint *wc = bit_cast<uint *>(f.p[radius]), *wk = bit_cast<uint *>(f.p[k]);
+        const int wb = base >> 2, nw = w >> 2;
+        for (int x = tid; x < nw; x += TS_SAD_NT)
+        {
+            const uint u = wc[wb + x], v = wk[wb + x];
+            [ForceUnroll] for (int e = 0; e < 32; e += 8)
+                s += abs(int((u >> uint(e)) & 0xffu) - int((v >> uint(e)) & 0xffu));
+        }
+        for (int x = nw * 4 + tid; x < w; x += TS_SAD_NT)
+            s += abs(T.get(pc[base + x]) - T.get(pk[base + x]));
+    }
+    else
+        for (int x = tid; x < w; x += TS_SAD_NT)
+            s += abs(T.get(pc[base + x]) - T.get(pk[base + x]));
+    s = wave_sum(s);
+    if ((tid & 31) == 0)
+        ts_red[tid >> 5] = s;
+    GroupMemoryBarrierWithGroupSync();
+    if (tid == 0)
+    {
+        int r = 0;
+        [ForceUnroll] for (int i = 0; i < TS_SAD_NT / 32; i++)
+            r += ts_red[i];
+        add64(scr, slot * TS_MAX_NEIGH + j, uint(r));
+    }
+#else
     for (int x = tid; x < w; x += TS_SAD_NT)
         s += abs(T.get(f.ld(radius, base + x)) - T.get(f.ld(k, base + x)));
     ts_red[tid] = s;
@@ -65,6 +97,7 @@ void ts_sad<T : IPix, let NN : int>(int tid, int y, int j, int slot, BufTab<T, T
     }
     if (tid == 0)
         add64(scr, slot * TS_MAX_NEIGH + j, uint(ts_red[0]));
+#endif
 }
 
 // ---- the decisions of TemporalSoften::GetFrame: for each processed plane the bit mask of averaged neighbours and the
@@ -165,18 +198,30 @@ void k_tb_decide(uniform RWStructuredBuffer<uint> scr, uniform int n_slots, unif
     clear_sads(scr);
 }
 
-// ---- one sample of accumulate_line: the averaged neighbours' sum (sum includes cur), d of them
-int ts_div<T : IPix>(int sum, int d, int bits)
+// ---- one sample of accumulate_line: the averaged neighbours' sum (sum includes cur), d of them; the divisor of d once
+// per thread (ts_divisor), not per sample (a run-time division is a long sequence)
+struct TsDivisor
+{
+    int q;   // 8 bit: 32768 / (d + 1)
+    float r; // 10..16 bit: 1 / (d + 1)
+};
+TsDivisor ts_divisor<T : IPix>(int d)
+{
+    TsDivisor v;
+    v.q = sizeof(T) == 1 ? 32768 / (d + 1) : 0;
+    v.r = sizeof(T) == 1 ? 0.0f : 1.0f / float(d + 1);
+    return v;
+}
+int ts_div<T : IPix>(int sum, TsDivisor dv, int bits)
 {
     if (sizeof(T) == 1)
     {
         // fixed point divide (accumulate_line_c and the SSE2 / SSSE3 paths agree)
-        const int div = 32768 / (d + 1);
-        return (sum * div + 16384) >> 15;
+        return (sum * dv.q + 16384) >> 15;
     }
     // 10..16 bit (accumulate_line_16_sse41): float multiply by 1 / (d + 1), round to nearest even, unsigned 16-bit
     // saturation, then the bit-depth limit
-    const float r = float(sum) * (1.0f / float(d + 1));
+    const float r = float(sum) * dv.r;
     int v = clampi(f2i_rn(r), 0, 65535);
     if (bits < 16)
         v = min(v, (1 << bits) - 1);
@@ -190,7 +235,7 @@ int ts_add(int sum, int cur, int v, bool max_thr, int thr)
 
 // accumulate_line for one plane (group z; luma and chroma have their own threshold), or a copy of the centre when the
 // plane is not processed / the filter stopped; block 128
-void ts_accumulate<T : IPix, let NN : int>(int x, int y, int p, BufTab<T, TS_NF> f, RWStructuredBuffer<T> dst,
+void ts_accumulate<T : IPix, let NN : int>(int x, int y, int p, BufTab<T, TS_NF> f, RwBuf<T> dst,
     RWStructuredBuffer<uint> scr, TsArgs a, int thr_y, int thr_c, int bits)
 {
     const int threshold = p == 0 ? thr_y : thr_c;
@@ -217,7 +262,7 @@ void ts_accumulate<T : IPix, let NN : int>(int x, int y, int p, BufTab<T, TS_NF>
                 sum = ts_add(sum, cur, T.get(f.ld(k, at)), max_thr, thr);
             }
         }
-        out = ts_div<T>(sum, d, bits);
+        out = ts_div<T>(sum, ts_divisor<T>(d), bits);
     }
     dst[at] = T.make(out);
 }
@@ -231,7 +276,7 @@ void k_ts_sad_##SUF##_n##NN(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID
 } \
 [shader("compute")] [numthreads(128, 1, 1)] \
 void k_ts_acc_##SUF##_n##NN(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform BufTab<T, TS_NF> f, \
-    uniform RWStructuredBuffer<T> dst, uniform RWStructuredBuffer<uint> scr, uniform TsArgs a, uniform int thr_y, \
+    uniform RwBuf<T> dst, uniform RWStructuredBuffer<uint> scr, uniform TsArgs a, uniform int thr_y, \
     uniform int thr_c, uniform int bits) \
 { \
     ts_accumulate<T, NN>(int(gid.x) * 128 + int(tid.x), int(gid.y), int(gid.z), f, dst, scr, a, thr_y, thr_c, bits); \
@@ -260,10 +305,10 @@ struct TbArgs
     int thr_y, thr_c, bits, w1, inv1, w2, inv2, tail_y, merge_chroma, tail_c;
 };
 
-void tb_binomial<T : IPix>(int x0, int y, int p, StructuredBuffer<T> f0, StructuredBuffer<uint> w0,
-    StructuredBuffer<T> f1, StructuredBuffer<uint> w1, StructuredBuffer<T> f2, StructuredBuffer<uint> w2,
-    StructuredBuffer<T> f3, StructuredBuffer<uint> w3, StructuredBuffer<T> f4, StructuredBuffer<uint> w4,
-    RWStructuredBuffer<T> dst, RWStructuredBuffer<T.Word4> dstw, RWStructuredBuffer<uint> scr, TsArgs a, TbArgs b)
+void tb_binomial<T : IPix>(int x0, int y, int p, RoBuf<T> f0, RoBuf<uint> w0,
+    RoBuf<T> f1, RoBuf<uint> w1, RoBuf<T> f2, RoBuf<uint> w2,
+    RoBuf<T> f3, RoBuf<uint> w3, RoBuf<T> f4, RoBuf<uint> w4,
+    RwBuf<T> dst, RwBuf<T.Word4> dstw, RWStructuredBuffer<uint> scr, TsArgs a, TbArgs b)
 {
     const int threshold = p == 0 ? b.thr_y : b.thr_c;
     if (x0 >= a.width[p] || y >= a.height[p])
@@ -289,6 +334,7 @@ void tb_binomial<T : IPix>(int x0, int y, int p, StructuredBuffer<T> f0, Structu
     const int thr = sizeof(T) == 2 ? threshold * (1 << (b.bits - 8)) : threshold;
     const int m1 = do1 ? int(scr[TB_MASK1 + slot]) : 0, d1 = do1 ? int(scr[TB_COUNT1 + slot]) : 0;
     const int m2 = do2 ? int(scr[TS_MASK + slot]) : 0, d2 = do2 ? int(scr[TS_COUNT + slot]) : 0;
+    const TsDivisor dv1 = ts_divisor<T>(d1), dv2 = ts_divisor<T>(d2);
     int out[4];
     [ForceUnroll]
     for (int e = 0; e < 4; e++)
@@ -302,7 +348,7 @@ void tb_binomial<T : IPix>(int x0, int y, int p, StructuredBuffer<T> f0, Structu
                 sum = ts_add(sum, cur, v1[e], max_thr, thr);
             if ((m1 & 2) != 0)
                 sum = ts_add(sum, cur, v3[e], max_thr, thr);
-            ts1 = ts_div<T>(sum, d1, b.bits);
+            ts1 = ts_div<T>(sum, dv1, b.bits);
         }
         out[e] = ts1;
         if (merge)
@@ -318,7 +364,7 @@ void tb_binomial<T : IPix>(int x0, int y, int p, StructuredBuffer<T> f0, Structu
                     sum = ts_add(sum, cur, v3[e], max_thr, thr);
                 if ((m2 & 8) != 0)
                     sum = ts_add(sum, cur, v4[e], max_thr, thr);
-                ts2 = ts_div<T>(sum, d2, b.bits);
+                ts2 = ts_div<T>(sum, dv2, b.bits);
             }
             const bool simd = x0 + e < (p == 0 ? b.tail_y : b.tail_c);
             const bool is16 = sizeof(T) == 2;
@@ -332,10 +378,10 @@ void tb_binomial<T : IPix>(int x0, int y, int p, StructuredBuffer<T> f0, Structu
 #define TB_ENTRY(SUF, T) \
 [shader("compute")] [numthreads(128, 1, 1)] \
 void k_tb_binomial_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, \
-    uniform StructuredBuffer<T> f0, uniform StructuredBuffer<uint> w0, uniform StructuredBuffer<T> f1, \
-    uniform StructuredBuffer<uint> w1, uniform StructuredBuffer<T> f2, uniform StructuredBuffer<uint> w2, \
-    uniform StructuredBuffer<T> f3, uniform StructuredBuffer<uint> w3, uniform StructuredBuffer<T> f4, \
-    uniform StructuredBuffer<uint> w4, uniform RWStructuredBuffer<T> dst, uniform RWStructuredBuffer<T.Word4> dstw, \
+    uniform RoBuf<T> f0, uniform RoBuf<uint> w0, uniform RoBuf<T> f1, \
+    uniform RoBuf<uint> w1, uniform RoBuf<T> f2, uniform RoBuf<uint> w2, \
+    uniform RoBuf<T> f3, uniform RoBuf<uint> w3, uniform RoBuf<T> f4, \
+    uniform RoBuf<uint> w4, uniform RwBuf<T> dst, uniform RwBuf<T.Word4> dstw, \
     uniform RWStructuredBuffer<uint> scr, uniform TsArgs a, uniform TbArgs b) \
 { \
     tb_binomial<T>((int(gid.x) * 128 + int(tid.x)) * 4, int(gid.y), int(gid.z), f0, w0, f1, w1, f2, w2, f3, w3, f4, w4, \

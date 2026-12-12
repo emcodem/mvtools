@@ -60,7 +60,7 @@ Plane plane_of(CompArgs a, int p)
 }
 
 // sample e of a frame / plane buffer read as words
-int sample<let W16 : bool>(StructuredBuffer<uint> b, int e)
+int sample<let W16 : bool>(RoBuf<uint> b, int e)
 {
     if (W16)
         return int((b[e >> 1] >> uint((e & 1) * 16)) & 0xffffu);
@@ -68,7 +68,7 @@ int sample<let W16 : bool>(StructuredBuffer<uint> b, int e)
 }
 
 // samples e .. e + 3 (any alignment: only the words that hold them)
-void sample4<let W16 : bool>(StructuredBuffer<uint> b, int e, out int v[4])
+void sample4<let W16 : bool>(RoBuf<uint> b, int e, out int v[4])
 {
     if (W16)
     {
@@ -95,7 +95,7 @@ void sample4<let W16 : bool>(StructuredBuffer<uint> b, int e, out int v[4])
         v[k] = int((u >> uint(8 * k)) & 0xffu);
 }
 
-int int16_at(StructuredBuffer<uint> b, int e)
+int int16_at(RoBuf<uint> b, int e)
 {
     const int u = int(b[e >> 1] >> uint((e & 1) * 16));
     return (u << 16) >> 16;
@@ -107,14 +107,14 @@ int pos_to_chroma(int blockpos, int v, int lg) { return (blockpos >> lg) + mv_to
 // the reference frames and their sub-pel planes of one call (refs[r], subs[r]); r is a constant after unrolling
 struct Refs
 {
-    StructuredBuffer<uint> r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11;
-    StructuredBuffer<uint> s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;
-    StructuredBuffer<uint> ref(int r)
+    RoBuf<uint> r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11;
+    RoBuf<uint> s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;
+    RoBuf<uint> ref(int r)
     {
         return r == 0 ? r0 : r == 1 ? r1 : r == 2 ? r2 : r == 3 ? r3 : r == 4 ? r4 : r == 5 ? r5 : r == 6 ? r6 :
                r == 7 ? r7 : r == 8 ? r8 : r == 9 ? r9 : r == 10 ? r10 : r11;
     }
-    StructuredBuffer<uint> sub(int r)
+    RoBuf<uint> sub(int r)
     {
         return r == 0 ? s0 : r == 1 ? s1 : r == 2 ? s2 : r == 3 ? s3 : r == 4 ? s4 : r == 5 ? s5 : r == 6 ? s6 :
                r == 7 ? s7 : r == 8 ? s8 : r == 9 ? s9 : r == 10 ? s10 : s11;
@@ -122,7 +122,7 @@ struct Refs
 }
 
 // clamped sample (x, y) of a plane
-int px<let W16 : bool>(StructuredBuffer<uint> b, Plane pl, int x, int y)
+int px<let W16 : bool>(RoBuf<uint> b, Plane pl, int x, int y)
 {
     x = x < 0 ? 0 : x >= pl.w ? pl.w - 1 : x;
     y = y < 0 ? 0 : y >= pl.h ? pl.h - 1 : y;
@@ -174,10 +174,12 @@ void ref4<let W16 : bool, let PEL : int>(CompArgs a, Refs R, int r, int p, Plane
         v[k] = ref_at<W16, PEL>(a, R, r, p, pl, X, Y, i0 + k, j);
 }
 
-// the blocks along one axis covering coordinate v: [b0, b1]
+// the blocks along one axis covering coordinate v (>= 0): [b0, b1]; a power-of-two step (the usual case) shifts
+// (a branch the same for the whole dispatch), others divide
 void cover(int v, int step, int bsize, int nb, out int b0, out int b1)
 {
-    int hi = v / step;
+    const uint us = uint(step);
+    int hi = (us & (us - 1u)) == 0u ? int(uint(v) >> firstbitlow(us)) : udiv(v, step);
     if (hi > nb - 1)
         hi = nb - 1;
     int lo = hi - 1;
@@ -197,7 +199,7 @@ int window_index(int bx, int by, int nbx, int nby)
 // the value of block b (word offset in up) at block sample (i, j), plane sample (x, y): compensate (MODE 0) or degrain
 // of radius L
 int block_value<let W16 : bool, let MODE : int, let PEL : int, let L : int>(CompArgs a, Refs R,
-    StructuredBuffer<uint> src, StructuredBuffer<uint> up, int b, int bx, int by, int p, Plane pl, int x, int y, int i,
+    RoBuf<uint> src, RoBuf<uint> up, int b, int bx, int by, int p, Plane pl, int x, int y, int i,
     int j)
 {
     const int lx = bx * a.lstep_x * PEL, ly = by * a.lstep_y * PEL;
@@ -225,7 +227,7 @@ int block_value<let W16 : bool, let MODE : int, let PEL : int, let L : int>(Comp
 
 // block_value for the 4 samples of block row j from block sample i0 on, sv = their source samples
 void block_value4<let W16 : bool, let MODE : int, let PEL : int, let L : int>(CompArgs a, Refs R,
-    StructuredBuffer<uint> up, int b, int bx, int by, int p, Plane pl, int sv[4], int i0, int j, out int v[4])
+    RoBuf<uint> up, int b, int bx, int by, int p, Plane pl, int sv[4], int i0, int j, out int v[4])
 {
     const int lx = bx * a.lstep_x * PEL, ly = by * a.lstep_y * PEL;
     if (MODE == 0)
@@ -287,7 +289,7 @@ int ov_add<let W16 : bool>(int acc, int v, int wv)
 static const int BLK_NT = 128;
 
 void blocks_px<let W16 : bool, let MODE : int, let PEL : int, let L : int, T : __BuiltinIntegerType>(CompArgs a, Refs R,
-    StructuredBuffer<uint> src, StructuredBuffer<uint> fill, StructuredBuffer<uint> up, RWStructuredBuffer<T> dst, int p,
+    RoBuf<uint> src, RoBuf<uint> fill, RoBuf<uint> up, RwBuf<T> dst, int p,
     Plane pl, int x, int y)
 {
     const int di = pl.off + y * pl.w + x;
@@ -320,8 +322,8 @@ void blocks_px<let W16 : bool, let MODE : int, let PEL : int, let L : int, T : _
 // 4 neighbouring samples per thread (BLK_NT threads per block, block row y, plane z): with block steps and sizes that
 // are multiples of 4 the 4 are covered by the same blocks; other planes and the edges take blocks_px per sample
 void blocks_body<let W16 : bool, let MODE : int, let PEL : int, let L : int, T : __BuiltinIntegerType>(uint3 gt,
-    uint3 gid, CompArgs a, Refs R, StructuredBuffer<uint> src, StructuredBuffer<uint> fill, StructuredBuffer<uint> up,
-    RWStructuredBuffer<T> dst)
+    uint3 gid, CompArgs a, Refs R, RoBuf<uint> src, RoBuf<uint> fill, RoBuf<uint> up,
+    RwBuf<T> dst)
 {
     const int x0 = (int(gid.x) * BLK_NT + int(gt.x)) * 4, y = int(gid.y), p = int(gid.z);
     const Plane pl = plane_of(a, p);
@@ -389,19 +391,19 @@ void blocks_body<let W16 : bool, let MODE : int, let PEL : int, let L : int, T :
 [shader("compute")]                                                                                                   \
 [numthreads(BLK_NT, 1, 1)]                                                                                            \
 void k_cb_c_p##PEL##_##SFX(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform CompArgs a,                   \
-    uniform StructuredBuffer<uint> src, uniform StructuredBuffer<uint> fill, uniform StructuredBuffer<uint> up,       \
-    uniform RWStructuredBuffer<T> dst, uniform StructuredBuffer<uint> r0, uniform StructuredBuffer<uint> s0)          \
+    uniform RoBuf<uint> src, uniform RoBuf<uint> fill, uniform RoBuf<uint> up,       \
+    uniform RwBuf<T> dst, uniform RoBuf<uint> r0, uniform RoBuf<uint> s0)          \
 {                                                                                                                     \
     Refs R = { r0, r0, r0, r0, r0, r0, r0, r0, r0, r0, r0, r0, s0, s0, s0, s0, s0, s0, s0, s0, s0, s0, s0, s0 };      \
     blocks_body<W16, 0, PEL, 1>(gt, gid, a, R, src, fill, up, dst);                                                   \
 }
 
-#define CB_PARAMS_1 uniform StructuredBuffer<uint> r0, uniform StructuredBuffer<uint> r1, uniform StructuredBuffer<uint> s0, uniform StructuredBuffer<uint> s1
-#define CB_PARAMS_2 CB_PARAMS_1, uniform StructuredBuffer<uint> r2, uniform StructuredBuffer<uint> r3, uniform StructuredBuffer<uint> s2, uniform StructuredBuffer<uint> s3
-#define CB_PARAMS_3 CB_PARAMS_2, uniform StructuredBuffer<uint> r4, uniform StructuredBuffer<uint> r5, uniform StructuredBuffer<uint> s4, uniform StructuredBuffer<uint> s5
-#define CB_PARAMS_4 CB_PARAMS_3, uniform StructuredBuffer<uint> r6, uniform StructuredBuffer<uint> r7, uniform StructuredBuffer<uint> s6, uniform StructuredBuffer<uint> s7
-#define CB_PARAMS_5 CB_PARAMS_4, uniform StructuredBuffer<uint> r8, uniform StructuredBuffer<uint> r9, uniform StructuredBuffer<uint> s8, uniform StructuredBuffer<uint> s9
-#define CB_PARAMS_6 CB_PARAMS_5, uniform StructuredBuffer<uint> r10, uniform StructuredBuffer<uint> r11, uniform StructuredBuffer<uint> s10, uniform StructuredBuffer<uint> s11
+#define CB_PARAMS_1 uniform RoBuf<uint> r0, uniform RoBuf<uint> r1, uniform RoBuf<uint> s0, uniform RoBuf<uint> s1
+#define CB_PARAMS_2 CB_PARAMS_1, uniform RoBuf<uint> r2, uniform RoBuf<uint> r3, uniform RoBuf<uint> s2, uniform RoBuf<uint> s3
+#define CB_PARAMS_3 CB_PARAMS_2, uniform RoBuf<uint> r4, uniform RoBuf<uint> r5, uniform RoBuf<uint> s4, uniform RoBuf<uint> s5
+#define CB_PARAMS_4 CB_PARAMS_3, uniform RoBuf<uint> r6, uniform RoBuf<uint> r7, uniform RoBuf<uint> s6, uniform RoBuf<uint> s7
+#define CB_PARAMS_5 CB_PARAMS_4, uniform RoBuf<uint> r8, uniform RoBuf<uint> r9, uniform RoBuf<uint> s8, uniform RoBuf<uint> s9
+#define CB_PARAMS_6 CB_PARAMS_5, uniform RoBuf<uint> r10, uniform RoBuf<uint> r11, uniform RoBuf<uint> s10, uniform RoBuf<uint> s11
 #define CB_REFS_1 r0, r1, r1, r1, r1, r1, r1, r1, r1, r1, r1, r1, s0, s1, s1, s1, s1, s1, s1, s1, s1, s1, s1, s1
 #define CB_REFS_2 r0, r1, r2, r3, r3, r3, r3, r3, r3, r3, r3, r3, s0, s1, s2, s3, s3, s3, s3, s3, s3, s3, s3, s3
 #define CB_REFS_3 r0, r1, r2, r3, r4, r5, r5, r5, r5, r5, r5, r5, s0, s1, s2, s3, s4, s5, s5, s5, s5, s5, s5, s5
@@ -413,8 +415,8 @@ void k_cb_c_p##PEL##_##SFX(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, 
 [shader("compute")]                                                                                                   \
 [numthreads(BLK_NT, 1, 1)]                                                                                            \
 void k_cb_d##L##_p##PEL##_##SFX(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform CompArgs a,              \
-    uniform StructuredBuffer<uint> src, uniform StructuredBuffer<uint> fill, uniform StructuredBuffer<uint> up,       \
-    uniform RWStructuredBuffer<T> dst, CB_PARAMS_##L)                                                                 \
+    uniform RoBuf<uint> src, uniform RoBuf<uint> fill, uniform RoBuf<uint> up,       \
+    uniform RwBuf<T> dst, CB_PARAMS_##L)                                                                 \
 {                                                                                                                     \
     Refs R = { CB_REFS_##L };                                                                                         \
     blocks_body<W16, 1, PEL, L>(gt, gid, a, R, src, fill, up, dst);                                                   \
@@ -459,7 +461,7 @@ int degrain_weight(int th, int sad)
 
 static const int DTAB_NT = 128;
 
-void dtab_body<let L : int>(uint3 tid, DtabArgs a, RWStructuredBuffer<uint> up)
+void dtab_body<let L : int>(uint3 tid, DtabArgs a, RwBuf<uint> up)
 {
     const int i = int(tid.x);
     if (i >= a.nb)
@@ -511,7 +513,7 @@ void dtab_body<let L : int>(uint3 tid, DtabArgs a, RWStructuredBuffer<uint> up)
 #define DTAB_ENTRY(L)                                                                                                  \
 [shader("compute")]                                                                                                   \
 [numthreads(DTAB_NT, 1, 1)]                                                                                           \
-void k_cb_dtab##L(uint3 tid : SV_DispatchThreadID, uniform DtabArgs a, uniform RWStructuredBuffer<uint> up)          \
+void k_cb_dtab##L(uint3 tid : SV_DispatchThreadID, uniform DtabArgs a, uniform RwBuf<uint> up)          \
 {                                                                                                                     \
     dtab_body<L>(tid, a, up);                                                                                         \
 }
@@ -559,8 +561,8 @@ int sp_horz(bool col, int t, int n, int x0, int maxv)
 
 // the three sub-pel planes of one padded-plane row segment: 0 horizontal, 1 vertical, 2 horizontal of vertical;
 // z = plane, SUBPEL_NT threads per group
-void subpel_body<T : __BuiltinIntegerType>(uint3 gt, uint3 gid, SubArgs a, StructuredBuffer<T> src,
-    RWStructuredBuffer<T> dst)
+void subpel_body<T : __BuiltinIntegerType>(uint3 gt, uint3 gid, SubArgs a, RoBuf<T> src,
+    RwBuf<T> dst)
 {
     const int p = int(gid.z);
     const int lgx = p != 0 ? a.lx : 0, lgy = p != 0 ? a.ly : 0;
@@ -610,7 +612,7 @@ void subpel_body<T : __BuiltinIntegerType>(uint3 gt, uint3 gid, SubArgs a, Struc
 [shader("compute")]
 [numthreads(SUBPEL_NT, 1, 1)]
 void k_cb_subpel_u8(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform SubArgs a,
-    uniform StructuredBuffer<uint8_t> src, uniform RWStructuredBuffer<uint8_t> dst)
+    uniform RoBuf<uint8_t> src, uniform RwBuf<uint8_t> dst)
 {
     subpel_body(gt, gid, a, src, dst);
 }
@@ -618,7 +620,7 @@ void k_cb_subpel_u8(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
 [shader("compute")]
 [numthreads(SUBPEL_NT, 1, 1)]
 void k_cb_subpel_u16(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform SubArgs a,
-    uniform StructuredBuffer<uint16_t> src, uniform RWStructuredBuffer<uint16_t> dst)
+    uniform RoBuf<uint16_t> src, uniform RwBuf<uint16_t> dst)
 {
     subpel_body(gt, gid, a, src, dst);
 }
