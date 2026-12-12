@@ -63,16 +63,13 @@ set_source_files_properties(src/core/engine_avx2.cpp PROPERTIES COMPILE_OPTIONS 
 target_compile_definitions(cudaconvolution_core PUBLIC CUDACONVOLUTION_VERSION="${PROJECT_VERSION}")
 
 # --- AviSynth+ plugin -----------------------------------------------------------------------------------------------
-# CudaConvolution_vk.dll: the same front end under the name scripts of the former Vulkan build load (both DLLs register
-# the same functions; load one). The backend is chosen at run time (MVTOOLS_GPU_BACKEND, else CUDA when it has a
-# device, else Vulkan), the same choice as the other GPU plugins.
+# One DLL for both backends: the backend is chosen at run time (MVTOOLS_GPU_BACKEND, else CUDA when it has a device,
+# else Vulkan), the same choice as the other GPU plugins.
 set(_cc_gpu_api ${CMAKE_CURRENT_SOURCE_DIR}/../Sources/cuda)  # mvcuda.h, dyn_lib.h
-foreach(_t CudaConvolution CudaConvolution_vk)
-  add_library(${_t} SHARED src/avs/plugin.cpp src/avs/token_interop.cpp)
-  target_compile_options(${_t} PRIVATE "${_cc_cxx_flags}")
-  target_include_directories(${_t} PRIVATE ${_cc_gpu_api})
-  target_link_libraries(${_t} PRIVATE cudaconvolution_core)
-endforeach()
+add_library(CudaConvolution SHARED src/avs/plugin.cpp src/avs/token_interop.cpp)
+target_compile_options(CudaConvolution PRIVATE "${_cc_cxx_flags}")
+target_include_directories(CudaConvolution PRIVATE ${_cc_gpu_api})
+target_link_libraries(CudaConvolution PRIVATE cudaconvolution_core)
 
 # Inside the mvtools build: copy the GPU library (and cudafilters, the device-frame producer of the tests) next to the
 # plugin after each build, so this build folder can be loaded and tested in place. Only targets of this configuration

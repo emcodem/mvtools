@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `CudaConvolution_vk.dll` removed: it was the same plugin as `CudaConvolution.dll` under another name.
+  `CudaConvolution.dll` runs on CUDA and Vulkan; scripts that load `CudaConvolution_vk.dll` load `CudaConvolution.dll`.
+
 - `device` parameter removed (CudaConvolution and CudaConvolution_SelfTest); use `GpuDevice()`.
 - GPU choice: `GpuDevice(N)` (number, part of the name or PCI address) and `GpuDeviceList()` (clip, or a string with
   `text=true`) are registered by CudaConvolution as by the other mvtools GPU plugins; the GPU of the process is chosen

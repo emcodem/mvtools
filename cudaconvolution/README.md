@@ -6,7 +6,7 @@ luma bit-exact), factor 1 the interlace filter, 3..8 designed with the same look
 (static MSVC runtime, presets embedded); the GPU engine is the conv module of the shared GPU library of the mvtools
 plugins (`mvtools_cuda.dll` on CUDA, `mvtools_gpu.dll` on Vulkan, next to the DLL), opened at run time with the same
 backend choice as the other GPU plugins (`MVTOOLS_GPU_BACKEND`, else CUDA when it has a device, else Vulkan), so GPU
-token frames pass between all of them. `CudaConvolution_vk.dll` is the same plugin under its former name. User
+token frames pass between all of them. User
 documentation: `docs/usage.md`; validation on real material: `docs/validation.md`.
 
 Status: CPU and GPU engines done and bit-identical; factor 2 luma bit-exact to the reference on the probes, chroma

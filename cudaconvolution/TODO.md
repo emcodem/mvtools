@@ -3,7 +3,7 @@
 Work in this order. Each item: research first (Doom9 threads, this project's own history), then implement, then
 judge the results with metrics and by looking at them, and optimise speed (CPU and GPU, CUDA and Vulkan).
 
-## 1. Remove CudaConvolution_vk.dll
+## 1. Remove CudaConvolution_vk.dll (done)
 
 Since the GPU engine moved into the shared GPU library (`mvtools_cuda` / `mvtools_gpu`), `CudaConvolution_vk.dll` is
 the same front end as `CudaConvolution.dll` under another name, and `CudaConvolution.dll` picks the backend at run
@@ -22,6 +22,17 @@ package. The only built-in preset, `balanced`, covers integer factors 1..8.
 - make the preset files reachable: ship them, or write the built-in preset to a file from AviSynth
 - built-in presets selectable by name as well as by file path
 - the any-ratio design of item 3 as a preset
+- inline presets, so scripts need neither a JSON file on disk nor a JSON string glued together with `Chr(34)`
+  (CudaFocus today builds the JSON from pieces and writes it with `WriteFileStart` before CudaConvolution can read it):
+  - `preset` also takes a JSON string (starts with `{`; AviSynth's `"""..."""` strings need no quote escaping),
+    comments allowed
+  - `CudaConvolution_PresetJson(name)` returns a built-in preset as a string (template for own presets, no file to
+    ship)
+  - named parameters for the common cases, turned into the same preset JSON internally (one validation path):
+    a custom kernel (`kernel` array + `divisor`, centred by default, used for H luma / H chroma / V unless separate
+    `kernel_h` / `kernel_v` / `kernel_chroma` are given; scan from `scan` / `field_order`), and the design knobs of
+    item 3 (aperture, cut-off shift, kernel family)
+  - named parameters override the preset they are combined with; the effective preset can be read back
 
 ## 3. Non-integer ratios, up and down, with the best low-pass against shimmer
 
