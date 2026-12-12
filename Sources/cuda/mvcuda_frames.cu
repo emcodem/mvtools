@@ -119,6 +119,8 @@ namespace mvc
     // needs grow the budget as above).
     const unsigned BUDGET_WINDOW = 64, BUDGET_MISSES = 8, BUDGET_START_FRAMES = 128;
     const size_t BUDGET_START_MAX = (size_t)1024 << 20;
+    const unsigned BUDGET_CAP_FRAMES = 256; // budget_cap()
+    std::atomic<size_t> g_max_frame_bytes{ 0 }; // largest frame put so far (bytes, without sub-pel extras)
     unsigned long long g_put_bytes = 0;                       // bytes of all frames put so far
     unsigned g_window_puts = 0;
     std::vector<unsigned long long> *g_window_dist = new std::vector<unsigned long long>; // miss distances of the window
@@ -182,6 +184,8 @@ namespace mvc
 
     void budget_on_put(size_t frame_bytes)
     {
+      if (frame_bytes > g_max_frame_bytes.load(std::memory_order_relaxed))
+        g_max_frame_bytes.store(frame_bytes, std::memory_order_relaxed);
       if (budget_fixed_mb())
         return;
       if (g_put_bytes == frame_bytes) // the first frame
@@ -221,17 +225,24 @@ namespace mvc
         // 100 us per launch instead of 13 us in QTGMC Fast). Frames evicted too early are made again by their producers.
         // The budget grows only as far as a chain needs it (budget_count_put), so the cap is the limit for the largest
         // chains: QTGMC Placebo HD 4:2:2 needs a little more than 2 GB (35 regenerations at 2 GB, sometimes a lasting
-        // regeneration storm; none at 3 GB). A third of the free memory at first use, at most 4 GB.
+        // regeneration storm; none at 3 GB). A third of the free memory at first use is the hard limit.
         size_t free_b = 0, total_b = 0;
         if (use_device() && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
-        {
-          const size_t q = free_b / 3;
-          const size_t cap = (size_t)4096 << 20;
-          return q < cap ? q : cap;
-        }
+          return free_b / 3;
         return (size_t)256 << 20;
       }();
-      return b;
+      if (budget_fixed_mb())
+        return b;
+      // Below that limit the cap is 4 GB, or BUDGET_CAP_FRAMES times the largest frame put so far if that is more: the
+      // working set grows with the frame size, and a flat 4 GB made UHD QTGMC Slow (TR2 1, SubPel 2: pel-2 sub-pel planes
+      // of two super clips, 5-6 GB of device frames) evict and make frames again all the time (105 instead of 200 fps).
+      // Largest frames: UHD 10 bit 4:2:2 picture 33 MB, its super frame about 45 MB -> 8.4-11.5 GB; HD super frames about
+      // 12 MB -> 3 GB, so HD keeps 4 GB. Evaluated on every use, so the cap follows the first large frame.
+      const size_t floor_cap = (size_t)4096 << 20;
+      size_t cap = (size_t)BUDGET_CAP_FRAMES * g_max_frame_bytes.load(std::memory_order_relaxed);
+      if (cap < floor_cap)
+        cap = floor_cap;
+      return b < cap ? b : cap;
     }
 
     int current_device()
