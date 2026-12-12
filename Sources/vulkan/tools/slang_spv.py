@@ -100,6 +100,50 @@ def needs(caps):
     return sum(CAP_NEEDS.get(c, 0) for c in caps), sorted(c for c in caps if c not in CAP_NEEDS)
 
 
+CAP_COOP_MATRIX = 6022
+OP_TYPE_COOP_MATRIX = 4456  # OpTypeCooperativeMatrixKHR: every cooperative-matrix instruction works on such a type
+
+
+def spv_string(words, i):
+    """the null-terminated literal string starting at word i"""
+    b = struct.pack('<%dI' % (len(words) - i), *words[i:])
+    return b[:b.index(0)].decode('utf-8', 'replace')
+
+
+def drop_unused_coop_matrix(words):
+    """slangc declares CooperativeMatrixKHR (and its extension) for every entry point of a file whose shared code has
+    cooperative-matrix types, also for entries that use none (the plain NNEDI3 kernels next to their _cm variants).
+    Such a module then needs a device feature it does not use, and devices without the extension refuse it. Without
+    an OpTypeCooperativeMatrixKHR no instruction of the module can use the capability: drop the declaration there. The
+    code is unchanged."""
+    caps, has_type = set(), False
+    i = 5
+    while i < len(words):
+        op, n = words[i] & 0xffff, words[i] >> 16
+        if n == 0:
+            break
+        if op == 17:
+            caps.add(words[i + 1])
+        elif op == OP_TYPE_COOP_MATRIX:
+            has_type = True
+        i += n
+    if CAP_COOP_MATRIX not in caps or has_type:
+        return words
+    out = list(words[:5])
+    i = 5
+    while i < len(words):
+        op, n = words[i] & 0xffff, words[i] >> 16
+        if n == 0:
+            out.extend(words[i:])
+            break
+        drop = (op == 17 and words[i + 1] == CAP_COOP_MATRIX) or \
+            (op == 10 and spv_string(words, i + 1) == 'SPV_KHR_cooperative_matrix')  # OpExtension
+        if not drop:
+            out.extend(words[i:i + n])
+        i += n
+    return tuple(out)
+
+
 def entry_name(words):
     """name of the (first) OpEntryPoint"""
     i = 5
@@ -254,7 +298,7 @@ def main():
         if rc:
             return None, msg
         d = open(spv, 'rb').read()
-        words = struct.unpack('<%dI' % (len(d) // 4), d)
+        words = drop_unused_coop_matrix(struct.unpack('<%dI' % (len(d) // 4), d))
         if entry_name(words) != e:
             return None, 'the SPIR-V entry point is named %s' % entry_name(words)
         return (words, json.load(open(js))['entryPoints'][0]), msg
