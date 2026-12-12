@@ -30,6 +30,11 @@ void selftest_fill(uint16_t* data, int width, int height, int frame, int plane, 
 }
 
 std::string SelftestCase::label() const {
+  if (any_ratio()) {
+    static const char* kAp[3] = {"sharp", "normal", "soft"};
+    return preset + "/any " + std::to_string(out_w) + "x" + std::to_string(out_h) + " " + kAp[aperture] + " " +
+           format_name(format) + (progressive ? " progressive" : "");
+  }
   return preset + "/h" + std::to_string(factor_h) + "v" + std::to_string(factor_v) + " " + format_name(format) +
          (progressive ? " progressive" : "");
 }
@@ -59,20 +64,55 @@ std::vector<SelftestCase> selftest_cases() {
     for (int f : {1, 2})
       for (int bits : {8, 10, 12, 16}) add(name, f, f, {Layout::YUV420, bits});
     for (auto [fh, fv] : {std::pair{3, 2}, {2, 1}}) add(name, fh, fv, {Layout::YUV420, 10});
+    if (!load_preset(name).contains("design")) continue;
+    // any ratio: source 128 x 48 (as the factor-1 cases)
+    auto any = [&](int ow, int oh, int ap, SampleFormat f, bool prog) {
+      SelftestCase c;
+      c.preset = name;
+      c.format = f;
+      c.width = 128;
+      c.height = 48;
+      c.out_w = ow;
+      c.out_h = oh;
+      c.aperture = ap;
+      c.progressive = prog || f.layout == Layout::YUV420;
+      c.md5 = md5_of(vectors, c.label());
+      cases.push_back(c);
+    };
+    for (int bits : {8, 10, 16}) any(96, 36, 1, {Layout::YUV422, bits}, false);  // down 4:3, interlaced
+    any(200, 72, 1, {Layout::YUV422, 10}, false);                               // up, interlaced
+    any(96, 36, 1, {Layout::YUV444, 10}, false);
+    any(96, 36, 1, {Layout::RGB, 10}, false);
+    any(100, 30, 1, {Layout::YUV420, 10}, true);                                // 4:2:0, progressive
+    any(100, 30, 1, {Layout::YUV420, 8}, true);
+    any(96, 36, 2, {Layout::YUV422, 10}, false);                                // soft
+    any(80, 40, 0, {Layout::YUV422, 10}, true);                                 // sharp, progressive
+    any(128, 30, 1, {Layout::YUV422, 10}, true);                                // vertical only
   }
   return cases;
 }
 
-std::string selftest_md5(const SelftestCase& c, const EngineFn& run, const EngineFn8& run8) {
+std::string selftest_md5(const SelftestCase& c, const EngineFn& run, const EngineFn8& run8, const PolyFn& poly,
+                         const PolyFn8& poly8) {
   const bool eight = c.format.bits == 8;  // as the plugin: 10-bit arithmetic, from_8bit in, to_8bit out
-  Preset p = adapt_preset(parse_preset(load_preset(c.preset), c.factor_h, c.factor_v),
-                          {c.format.layout, eight ? 10 : c.format.bits});
-  if (c.progressive) p.interlaced = false;
+  Preset p;
+  PolyPlan plan;
+  if (c.any_ratio()) {
+    if (!poly) throw std::runtime_error("no engine for the any-ratio cases");
+    PolyOptions o;
+    o.aperture = c.aperture;
+    plan = make_poly_plan(design::parse_params(load_preset(c.preset).at("design")), o, c.format.layout, c.width, c.height,
+                          c.out_w, c.out_h, !c.progressive, true, eight ? 10 : c.format.bits);
+  } else {
+    p = adapt_preset(parse_preset(load_preset(c.preset), c.factor_h, c.factor_v),
+                     {c.format.layout, eight ? 10 : c.format.bits});
+    if (c.progressive) p.interlaced = false;
+  }
   const int cw = chroma_width(c.format, c.width), ch = chroma_height(c.format, c.height);
   std::vector<uint16_t> src[2][3], dst[3];
   ConstFrame in[2];
   Frame out;
-  const bool native8 = eight && run8;
+  const bool native8 = eight && (c.any_ratio() ? static_cast<bool>(poly8) : static_cast<bool>(run8));
   std::vector<uint8_t> src8[2][3], dst8[3];
   ConstFrame8 in8[2];
   Frame8 out8;
@@ -89,17 +129,20 @@ std::string selftest_md5(const SelftestCase& c, const EngineFn& run, const Engin
       in[f].plane[i] = {src[f][i].data(), w, w, h};
     }
   for (int i = 0; i < 3; ++i) {
-    const int w = (i ? cw : c.width) / p.factor_h, h = (i ? ch : c.height) / p.factor_v;
+    const int w = c.any_ratio() ? (i ? chroma_width(c.format, c.out_w) : c.out_w) : (i ? cw : c.width) / p.factor_h;
+    const int h = c.any_ratio() ? (i ? chroma_height(c.format, c.out_h) : c.out_h) : (i ? ch : c.height) / p.factor_v;
     dst[i].assign(static_cast<std::size_t>(w) * h, 0);
     out.plane[i] = {dst[i].data(), w, w, h};
     dst8[i].assign(dst[i].size(), 0);
     out8.plane[i] = {dst8[i].data(), w, w, h};
   }
   if (native8) {
-    run8(in8[0], in8[1], out8, p);
+    if (c.any_ratio()) poly8(in8[0], in8[1], out8, plan);
+    else run8(in8[0], in8[1], out8, p);
     for (int i = 0; i < 3; ++i) dst[i].assign(dst8[i].begin(), dst8[i].end());  // MD5 over uint16 as below
   } else {
-    run(in[0], in[1], out, p);
+    if (c.any_ratio()) poly(in[0], in[1], out, plan);
+    else run(in[0], in[1], out, p);
     if (eight)
       for (auto& d : dst)
         for (uint16_t& v : d) v = to_8bit(v);

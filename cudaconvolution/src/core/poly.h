@@ -47,7 +47,8 @@ PolyPlan make_poly_plan(const design::Params& prm, const PolyOptions& o, Layout 
                         int out_h, bool interlaced, bool tff, int bits);
 
 // CPU reference: one output frame (interlaced: the temporally first field from `first`, the other from `second`).
+// path: Scalar (std::fma per tap) or Avx2 (8 samples per step, bit-identical); Auto picks AVX2 when the CPU has it.
 void poly_process_frame(const ConstFrame& first, const ConstFrame& second, const Frame& out, const PolyPlan& p,
-                        int threads = 1);
+                        int threads = 1, CpuPath path = CpuPath::Auto);
 
 }  // namespace cudaconvolution

@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "avisynth/avisynth.h"
@@ -241,14 +242,21 @@ tk::FrameFormat engine_format(int w0, int h0, int w1, int h1, int bytes, int bit
 }
 
 // Runs one frame through the GPU library from host planes (the self-test): upload, run, download. Throws on failure.
-template <class T>
+// p: an integer-factor Preset or an any-ratio PolyPlan.
+template <class T, class P>
 void library_frame(const cudaconvolution::BasicFrame<const T>& a, const cudaconvolution::BasicFrame<const T>& b,
-                   const cudaconvolution::BasicFrame<T>& o, const Preset& p) {
+                   const cudaconvolution::BasicFrame<T>& o, const P& p) {
   const tk::Registry& reg = tk::Registry::get();
   const int bytes = static_cast<int>(sizeof(T)), bits = sizeof(T) == 1 ? 8 : 16;
   const tk::FrameFormat in = engine_format(a.plane[0].width, a.plane[0].height, a.plane[1].width, a.plane[1].height, bytes, bits);
   const tk::FrameFormat out = engine_format(o.plane[0].width, o.plane[0].height, o.plane[1].width, o.plane[1].height, bytes, bits);
-  const unsigned long long conv = reg.conv_create(conv_params(p, sizeof(T) == 1, 0, 255));
+  unsigned long long conv = 0;
+  if constexpr (std::is_same_v<P, cudaconvolution::PolyPlan>) {
+    if (!reg.has_conv_poly()) throw std::runtime_error("the GPU library has no any-ratio engine");
+    conv = reg.conv_poly_create(poly_params(p, sizeof(T) == 1, 0, 255));
+  } else {
+    conv = reg.conv_create(conv_params(p, sizeof(T) == 1, 0, 255));
+  }
   if (!conv) throw std::runtime_error("the GPU library refused the preset");
   struct Free {
     unsigned long long c;
@@ -787,14 +795,15 @@ AVSValue __cdecl cudaconvolution_version(AVSValue, void*, IScriptEnvironment* en
 AVSValue __cdecl cudaconvolution_selftest(AVSValue, void*, IScriptEnvironment* env) {
   std::string report = "CudaConvolution " CUDACONVOLUTION_VERSION " self-test";
   bool all_ok = true;
-  auto run = [&](const char* label, const cudaconvolution::EngineFn& fn, const cudaconvolution::EngineFn8& fn8 = {}) {
+  auto run = [&](const char* label, const cudaconvolution::EngineFn& fn, const cudaconvolution::EngineFn8& fn8,
+                 const cudaconvolution::PolyFn& pfn, const cudaconvolution::PolyFn8& pfn8) {
     int ok = 0, total = 0;
     std::string failed;
     for (const cudaconvolution::SelftestCase& c : cudaconvolution::selftest_cases()) {
       ++total;
       std::string md5;
       try {
-        md5 = cudaconvolution::selftest_md5(c, fn, fn8);
+        md5 = cudaconvolution::selftest_md5(c, fn, fn8, pfn, pfn8);
       } catch (const std::exception& e) {
         md5 = std::string("error: ") + e.what();
       }
@@ -812,15 +821,24 @@ AVSValue __cdecl cudaconvolution_selftest(AVSValue, void*, IScriptEnvironment* e
       cudaconvolution::process_frame(a, b, o, p, scratch, path);
     };
   };
-  run("CPU scalar", cpu(cudaconvolution::CpuPath::Scalar));
-  if (cudaconvolution::cpu_has_avx2_fma()) run("CPU AVX2", cpu(cudaconvolution::CpuPath::Avx2));
+  auto cpu_poly = [](cudaconvolution::CpuPath path) {
+    return [path](const cudaconvolution::ConstFrame& a, const cudaconvolution::ConstFrame& b, const cudaconvolution::Frame& o,
+                  const cudaconvolution::PolyPlan& p) { cudaconvolution::poly_process_frame(a, b, o, p, 1, path); };
+  };
+  run("CPU scalar", cpu(cudaconvolution::CpuPath::Scalar), {}, cpu_poly(cudaconvolution::CpuPath::Scalar), {});
+  if (cudaconvolution::cpu_has_avx2_fma())
+    run("CPU AVX2", cpu(cudaconvolution::CpuPath::Avx2), {}, cpu_poly(cudaconvolution::CpuPath::Avx2), {});
   else report += "\nCPU AVX2: not available on this CPU (scalar path is used)";
   if (const std::string why = gpu_unavailable(); why.empty()) {
     run(("GPU " + gpu_info()).c_str(),
         [](const cudaconvolution::ConstFrame& a, const cudaconvolution::ConstFrame& b, const cudaconvolution::Frame& o,
            const Preset& p) { library_frame<uint16_t>(a, b, o, p); },
         [](const cudaconvolution::ConstFrame8& a, const cudaconvolution::ConstFrame8& b, const cudaconvolution::Frame8& o,
-           const Preset& p) { library_frame<uint8_t>(a, b, o, p); });
+           const Preset& p) { library_frame<uint8_t>(a, b, o, p); },
+        [](const cudaconvolution::ConstFrame& a, const cudaconvolution::ConstFrame& b, const cudaconvolution::Frame& o,
+           const cudaconvolution::PolyPlan& p) { library_frame<uint16_t>(a, b, o, p); },
+        [](const cudaconvolution::ConstFrame8& a, const cudaconvolution::ConstFrame8& b, const cudaconvolution::Frame8& o,
+           const cudaconvolution::PolyPlan& p) { library_frame<uint8_t>(a, b, o, p); });
   } else {
     all_ok = false;
     report += "\nGPU: not available: " + why;

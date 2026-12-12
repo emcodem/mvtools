@@ -161,8 +161,8 @@ CudaConvolution(width=1920, height=1080, clip_min=1, clip_max=1020)
   dropped), audio unchanged. Output frame k = top field from input frame 2k, bottom field from input frame 2k+1 (TFF; BFF swapped).
 - Frame properties: `_FieldBased` = 2 (TFF) / 1 (BFF); others passed through.
 - Errors are never silent: if the GPU engine cannot run, `CudaConvolution()` stops with the reason and suggests `cpu=true`.
-- `CudaConvolution_Version()` returns the version and the detected GPU / driver; `CudaConvolution_SelfTest()` runs the 40 built-in
-  test vectors (factors 1..8, all formats) on all engines.
+- `CudaConvolution_Version()` returns the version and the detected GPU / driver; `CudaConvolution_SelfTest()` runs the 51 built-in
+  test vectors (factors 1..8 and any-ratio sizes, all formats) on all engines.
 
 ## Own presets
 
@@ -265,3 +265,16 @@ Without `-flags +ildct` prores_ks writes progressive pictures even though the co
   decoder, not the filter.
 - Factor 2 is the measured filter for any input size; factors 1 and 3..8 and the other formats use the same contract
   with designed filters (no reference measurement).
+
+## VapourSynth
+
+The same DLL is a VapourSynth plugin (namespace `cconv`) through `mvtools_vsbridge`, which must sit next to it (as for
+mvtools2 and cudafilters). Same arguments, Python syntax:
+
+```python
+core.std.LoadPlugin(r"C:\path\CudaConvolution.dll")
+out = core.cconv.CudaConvolution(src, width=720, height=576)
+out = core.cconv.CudaConvolution(src, width=960, height=540, kernel_h=[0.25, 0.5, 0.25])
+```
+
+`tests/vs_compare.py` checks that both hosts give the same frames.

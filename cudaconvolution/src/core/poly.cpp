@@ -18,7 +18,7 @@ namespace {
 
 constexpr float kInf = std::numeric_limits<float>::infinity();
 
-bool use_avx2() {
+bool have_avx2() {
   static const bool v = cpu_has_avx2_fma();
   return v;
 }
@@ -48,7 +48,7 @@ void load_plane(const ConstPlane& s, Buf& b, float offset, int threads) {
   });
 }
 
-void h_pass(const Buf& src, Buf& dst, const design::Program& pr, int threads) {
+void h_pass(const Buf& src, Buf& dst, const design::Program& pr, int threads, bool avx2) {
   const int n_out = static_cast<int>(pr.first.size());
   dst.resize(n_out, src.h);
   const int taps = pr.taps, w = src.w;
@@ -56,7 +56,7 @@ void h_pass(const Buf& src, Buf& dst, const design::Program& pr, int threads) {
     for (int y = y0; y < y1; ++y) {
       const float* r = src.row(y);
       float* o = dst.row(y);
-      if (use_avx2()) {
+      if (avx2) {
         poly_rows::h_avx2(r, w, pr.first.data(), pr.phase.data(), pr.c.data(), taps, 0, 1, n_out, o, -kInf, kInf);
         continue;
       }
@@ -71,7 +71,7 @@ void h_pass(const Buf& src, Buf& dst, const design::Program& pr, int threads) {
   });
 }
 
-void v_pass(const Buf& src, Buf& dst, const design::Program& pr, int threads) {
+void v_pass(const Buf& src, Buf& dst, const design::Program& pr, int threads, bool avx2) {
   const int n_out = static_cast<int>(pr.first.size());
   dst.resize(src.w, n_out);
   const int taps = pr.taps, h = src.h, w = src.w;
@@ -80,7 +80,7 @@ void v_pass(const Buf& src, Buf& dst, const design::Program& pr, int threads) {
       const int f = pr.first[j];
       const float* c = &pr.c[static_cast<size_t>(pr.phase[j]) * taps];
       float* o = dst.row(j);
-      if (use_avx2()) {
+      if (avx2) {
         const float* rows[64];
         for (int t = 0; t < taps; ++t) rows[t] = src.row(std::clamp(f + t, 0, h - 1));
         poly_rows::v_avx2(rows, taps, c, o, w, -kInf, kInf);
@@ -161,7 +161,8 @@ PolyPlan make_poly_plan(const design::Params& prm, const PolyOptions& o, Layout 
 }
 
 void poly_process_frame(const ConstFrame& first, const ConstFrame& second, const Frame& out, const PolyPlan& p,
-                        int threads) {
+                        int threads, CpuPath path) {
+  const bool avx2 = path == CpuPath::Avx2 || (path == CpuPath::Auto && have_avx2());
   const int fields = p.interlaced ? 2 : 1;
   thread_local Buf in, mid, res;
   for (int f = 0; f < fields; ++f) {
@@ -175,12 +176,12 @@ void poly_process_frame(const ConstFrame& first, const ConstFrame& second, const
       const Buf* cur = &in;
       auto h = [&](Buf& dst) {
         if (hp.identity) return;
-        h_pass(*cur, dst, hp, threads);
+        h_pass(*cur, dst, hp, threads, avx2);
         cur = &dst;
       };
       auto v = [&](Buf& dst) {
         if (vp.identity) return;
-        v_pass(*cur, dst, vp, threads);
+        v_pass(*cur, dst, vp, threads, avx2);
         cur = &dst;
       };
       if (p.h_first) {

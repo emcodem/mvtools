@@ -70,16 +70,19 @@ target_compile_definitions(cudaconvolution_core PUBLIC CUDACONVOLUTION_VERSION="
 # One DLL for both backends: the backend is chosen at run time (MVTOOLS_GPU_BACKEND, else CUDA when it has a device,
 # else Vulkan), the same choice as the other GPU plugins.
 set(_cc_gpu_api ${CMAKE_CURRENT_SOURCE_DIR}/../Sources/cuda)  # mvcuda.h, dyn_lib.h
-add_library(CudaConvolution SHARED src/avs/plugin.cpp src/avs/token_interop.cpp)
+# src/avs/VapourSynthEntry.cpp: the VapourSynth entry (namespace cconv, through mvtools_vsbridge next to the DLL)
+add_library(CudaConvolution SHARED src/avs/plugin.cpp src/avs/token_interop.cpp src/avs/VapourSynthEntry.cpp)
+set_property(SOURCE src/avs/VapourSynthEntry.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
+  ${CMAKE_CURRENT_SOURCE_DIR}/../Sources/include)  # VapourSynth4.h
 target_compile_options(CudaConvolution PRIVATE "${_cc_cxx_flags}")
 target_include_directories(CudaConvolution PRIVATE ${_cc_gpu_api})
 target_link_libraries(CudaConvolution PRIVATE cudaconvolution_core)
 
-# Inside the mvtools build: copy the GPU library (and cudafilters, the device-frame producer of the tests) next to the
-# plugin after each build, so this build folder can be loaded and tested in place. Only targets of this configuration
-# (none in the standalone build).
+# Inside the mvtools build: copy the GPU library (and cudafilters, the device-frame producer of the tests, and the
+# VapourSynth bridge) next to the plugin after each build, so this build folder can be loaded and tested in place. Only
+# targets of this configuration (none in the standalone build).
 set(_cc_runtime_cmds "")
-foreach(_t mvtools_cuda mvtools_gpu cudafilters)
+foreach(_t mvtools_cuda mvtools_gpu cudafilters mvtools_vsbridge)
   if(TARGET ${_t})
     add_dependencies(CudaConvolution ${_t})
     list(APPEND _cc_runtime_cmds COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${_t}>"
