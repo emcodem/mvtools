@@ -24,6 +24,33 @@ this history keep the full request, design steps and measurements.
   motion search slices differently and the luma gates fail. Bundle release\mvtools_bm3d_dtl_2026-12-09.zip (12-08
   AviSynth+ bundle minus Vulkan, DLLs of this build, BM3D docs, README); smoke QTGMC Fast / CudaMDegrain3D two-pass /
   CudaBM3D from the bundle OK. Scripts profile\bm3d\rel.
+- 2026-12-10: PUBLISHED pre-release bm3d-dtl-2026-12-09 (tag on 13d35c4, "for DTL2020 only"); branch pushed.
+- 2026-12-10 DTL doom9 #59: CudaMDegrain3D one pass "looks like failed globally" (detail loss, low-contrast areas
+  smoothed; the smallest sigma stops denoising), two passes about 50/50 against CudaBM3D by region; "BM3D is not a
+  replacement of MDegrainN" (a non-linear addition after it at best). ps_range=0 + mc_interleaved: about +35 % on his
+  GTX 1060 (0.82 fps). His vectors use zero + global predictor clips (our tests: plain two-frame search only).
+  Crash report: two-pass CudaMDegrain3D under x264 "frame 2 failed on the GPU (code -2)", then Access Violation;
+  works in AvsPmod. His settings: tr 3, sigma [1.8, 1.8, 1.8], thSAD 200, thSCD1 700, block_step 2, refine 0.
+- 2026-12-11: crash not reproduced on the 5090 (his settings on a 1 s FFV1 1080p 16-bit clip, tr 3 / 6 / 12, multi
+  and CudaMAnalyseP Interleave input, ffmpeg, x264-style threaded / overlapped reads, real x264 r3222 8 / 10-bit,
+  down to 1.3 GB free device memory). Tools profile\bm3d\crash. Code -2 covers several failure sites (regeneration
+  exception, sub-pel / table / output allocation). The user asked DTL for script, x264 command line and an
+  MVTOOLS_GPU_LOG=1 log (#60).
+- 2026-12-11 DTL #61: after cleaning up his script and restarting AvsPmod the test encodes ran without a crash; he
+  suspects GPU load / Windows 11 / driver and posts script and log if it comes back. Crash parked until then.
+- 2026-12-10/11 DTL GitHub discussion emcodem/mvtools#6 "CudaBM3D non-local members issue": CPU MAnalyse with zero +
+  global predictor clips -> MCompensate -> Interleave -> CudaBM3D(mc_interleaved, ps_range 0, bm_range 32);
+  radius 1 / ps_num 4 blurs medium and high contrast textures against radius 3 / ps_num 2 (the group fills with
+  same-frame matches). Ask: an admission threshold for same-frame members (hard like thSAD or soft like
+  DegrainWeight, or a new `thSAD_group`). Engine 1 (upstream) keeps the best 8 by L2 with no threshold; the
+  threshold can go only into engine 2 (Slang, group 8 / 16, basic step only). Second part (comment, extended
+  12-11): two-stage MDegrain4D, stage 1 = 8x8xT along the vectors in the 2-D DCT domain (hard threshold on t > 0 with
+  sigma_temporal, optionally growing with spatial frequency u + v), stage 2 = same-frame grouping of the stage-1
+  blocks (thSAD_group, max_overlap spacing, sigma_spatial / sigma_group, Mlimit).
+- Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
+  (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
+  codes per failure site; tests with predictor-clip vectors as DTL uses them. Auto thSAD (#61) and token frame
+  traffic (#61) are items 30 / 31 of slang-port's DTL_COMMENTS_TODO.md.
 
 # DTL post #40: BM3D_CUDA on token frames (doom9 t=187172, 2026-11-30)
 
