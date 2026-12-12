@@ -88,7 +88,7 @@ reference .md files (links to online resources are fine).
 ## Token frames and the device frame registry (`mvcuda_frames.cu`)
 
 - A GPU filter with token output returns an ordinary frame whose luma row 0 holds `MvCudaTokenHeader` (magic `MVCUDATK`,
-  version, token, producer, frame number, format) and every 8th luma row black (a CPU filter shows stripes). Consumers
+  version, token, producer, frame number, format); the rest of the frame is left untouched. Consumers
   detect the magic; there is no `cuda_in` parameter.
 - **Usage rule (D8):** every Cuda* filter takes token or normal frames (normal ones uploaded inside) and returns token
   frames; the last GPU stage before a CPU filter is `CudaDownload` (passes normal frames through). Vector clips stay

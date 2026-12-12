@@ -146,8 +146,8 @@ GpuDevice(log="stderr")     # keep the automatic / environment choice, only prin
 
 A GPU filter keeps its result in device memory. What it returns to AviSynth is a *token frame*: an ordinary frame of the
 declared format whose first luma bytes hold a `MvCudaTokenHeader` (magic `MVCUDATK`, the device frame's registry key, the
-filter and frame number that produced it, the format). Every 8th luma row of a token frame is black, so a filter that
-does not understand tokens shows obvious stripes, not a plausible picture.
+filter and frame number that produced it, the format). Only the header is written; the rest of the frame is left
+untouched, so its pixels are meaningless until `CudaDownload` turns the token into a normal frame.
 
 - **Readers.** Every `Cuda*` function reads token frames and uses the device frame directly. Of the CPU filters, `MSuper`,
   `MCompensate`, `MDegrain1..6`, `MAnalyse`, `MRecalculate` and `MFlowFps` accept token frames too and download the
