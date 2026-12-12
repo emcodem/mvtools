@@ -604,7 +604,9 @@ read. In the patched script, `global QTGMC_gpu = true` after the `Import` runs t
 search clip, the motion analysis, NNEDI3 and the output side. The sub-switches `QTGMC_gpu_search`, `QTGMC_gpu_edi` and
 `QTGMC_gpu_out` are only for putting one part back on the CPU (tests, comparisons): a switch the script never sets follows
 `QTGMC_gpu`, an explicit `global QTGMC_gpu_edi = false` (etc.) keeps that part on the CPU. The GPU search clip and the GPU NNEDI3
-need cudafilters.dll; without it the script stops with an error that names the switch to set to false. The motion
+need cudafilters.dll; without it the script stops with an error that names the switch to set to false. With
+`QTGMC_gpu` each QTGMC call raises `SetMemoryMax` by 80 frames of its frame size per thread (`QTGMC_gpu_mem_threads`,
+default 10; a larger value set by the script stays), as AviSynth's frame cache must hold the GPU chain's frames. The motion
 analysis goes through the wrappers `QTGMC_MSuper` / `QTGMC_MAnalyse` / `QTGMC_MRecalculate` (the `Cuda*` function with
 `QTGMC_gpu`, the CPU filter otherwise); the GPU output side calls CudaMSuper / CudaMCompensate / CudaMDegrain directly.
 CudaMAnalyse always runs the wavefront search (`meander=false`): its result equals the CPU QTGMC with
