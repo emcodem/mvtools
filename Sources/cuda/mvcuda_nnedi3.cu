@@ -173,7 +173,10 @@ extern "C" void *mvcuda_nnedi3_create(const MvCudaNnediParams *p)
     for (int q = 0; q < p->qual && n->mma; q++)
     {
       const int16_t *w = (const int16_t *)p->pred_w[q]; // [2 * nns][asize]
-      std::vector<uint4> fr((size_t)(nns / 8) * 2 * ks * 32);
+      // the fragments, then the same bytes as cooperative-matrix B tiles, then the tiles' constant terms (the
+      // cooperative-matrix products of Sources/slang/nnedi3.slang; the tensor core kernels read the fragments only)
+      const size_t nfr = (size_t)(nns / 8) * 2 * ks * 32;
+      std::vector<uint4> fr(2 * nfr + (size_t)(nns / 8) * 2 * 2);
       // 4 taps from k on as bytes (tap k in the lowest), high or low byte of the weights, 0 beyond asize
       auto pack = [&](int neuron, int k, bool hi) {
         unsigned u = 0;
@@ -194,6 +197,37 @@ extern "C" void *mvcuda_nnedi3_create(const MvCudaNnediParams *p)
               fr[(((size_t)jt * 2 + part) * ks + s) * 32 + lane] =
                 make_uint4(pack(neuron, k0, true), pack(neuron, k0 + 16, true), pack(neuron, k0, false), pack(neuron, k0 + 16, false));
             }
+      // B tiles (32 taps x 8 neurons, column-major: 32 bytes per neuron), per [jt][part][k step] 32 uint4: high bytes,
+      // then low bytes - 128 (signed int8: the products are signed x signed). Constant terms per [jt][part][neuron]
+      // (8 int32, 2 uint4): 128 x the weight sum - 16384 x the taps (int32 wrapping): with these, the dot product of
+      // samples v = 256 h + l (h signed, l unsigned byte) and weights w = 256 wh + wl is 65536 h.wh + 256 (l'.wh +
+      // h.wl') + l'.wl' + 128 x the sample sum + that term, where l' = l - 128, wl' = wl - 128.
+      for (int jt = 0; jt < nns / 8; jt++)
+        for (int part = 0; part < 2; part++)
+        {
+          unsigned cw[8];
+          for (int g = 0; g < 8; g++)
+          {
+            const int neuron = part * nns + jt * 8 + g;
+            unsigned sw = 0;
+            for (int k = 0; k < asize; k++)
+              sw += (unsigned)(int)w[(size_t)neuron * asize + k];
+            cw[g] = sw * 128u - 16384u * (unsigned)(32 * ks);
+            for (int s = 0; s < ks; s++)
+            {
+              uint4 *tile = &fr[nfr + (((size_t)jt * 2 + part) * ks + s) * 32];
+              for (int wd = 0; wd < 8; wd++)
+              {
+                unsigned *hi = (unsigned *)&tile[(g * 8 + wd) >> 2], *lo = (unsigned *)&tile[16 + ((g * 8 + wd) >> 2)];
+                hi[wd & 3] = pack(neuron, s * 32 + 4 * wd, true);
+                lo[wd & 3] = pack(neuron, s * 32 + 4 * wd, false) ^ 0x80808080u;
+              }
+            }
+          }
+          uint4 *c = &fr[2 * nfr + ((size_t)jt * 2 + part) * 2];
+          c[0] = make_uint4(cw[0], cw[1], cw[2], cw[3]);
+          c[1] = make_uint4(cw[4], cw[5], cw[6], cw[7]);
+        }
       ok = (n->pred_mma[q] = upload(fr.data(), fr.size())) != nullptr;
     }
   }
