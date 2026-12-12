@@ -15,6 +15,9 @@
 #include <algorithm>
 #include <map>
 #include <mutex>
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <unordered_map>
 #include <vector>
 
@@ -1106,6 +1109,32 @@ namespace mvc
 
 namespace
 {
+  // one row from the staging buffer into the caller's frame with non-temporal stores: the frame's lines are not read
+  // into the cache before they are overwritten, which saves a third of the memory traffic of the copy (the frame is
+  // larger than the caches, so its consumer reads it from memory either way). Same bytes as memcpy.
+  inline void copy_row_stream(unsigned char *d, const unsigned char *s, size_t n)
+  {
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+    size_t head = (16 - ((uintptr_t)d & 15)) & 15;
+    if (head > n)
+      head = n;
+    std::memcpy(d, s, head);
+    d += head;
+    s += head;
+    n -= head;
+    for (; n >= 64; n -= 64, d += 64, s += 64)
+    {
+      const __m128i a0 = _mm_loadu_si128((const __m128i *)s), a1 = _mm_loadu_si128((const __m128i *)(s + 16));
+      const __m128i a2 = _mm_loadu_si128((const __m128i *)(s + 32)), a3 = _mm_loadu_si128((const __m128i *)(s + 48));
+      _mm_stream_si128((__m128i *)d, a0);
+      _mm_stream_si128((__m128i *)(d + 16), a1);
+      _mm_stream_si128((__m128i *)(d + 32), a2);
+      _mm_stream_si128((__m128i *)(d + 48), a3);
+    }
+#endif
+    std::memcpy(d, s, n);
+  }
+
   // host <-> device copy of all planes through one pinned staging buffer, issued by the pipeline submitter. Upload: the
   // copy is queued in submission order (after the queued work that may still use the frame's buffer, before the work
   // queued later), no host wait; the staging buffer returns to its pool once the copy has run. Download: queued, then the
@@ -1177,8 +1206,11 @@ namespace
       {
         unsigned char *d = (unsigned char *)host_dst[p];
         for (size_t y = 0; y < pl.h[p]; y++)
-          std::memcpy(d + y * pitch_bytes[p], pin + pl.off[p] + y * pl.pitch[p], pl.pitch[p]);
+          copy_row_stream(d + y * pitch_bytes[p], pin + pl.off[p] + y * pl.pitch[p], pl.pitch[p]);
       }
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+      _mm_sfence(); // the streamed stores are globally visible before the frame is handed on
+#endif
     }
     else
       cudaGetLastError();
