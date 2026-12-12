@@ -5,6 +5,18 @@ the original CUDA kernel, engine 2 = portable Slang kernel) and CudaMDegrain3D (
 CUDA and Vulkan). Worktree C:\dev\wt_bm3d; test notes profile\bm3d (RESULTS.md files per step). The sections below
 this history keep the full request, design steps and measurements.
 
+## Priority order (proposed 2026-12-12, the user reorders)
+
+1. `thSAD_group` for CudaBM3D (GitHub discussion #6): an admission threshold for same-frame group members in engine 2
+   (the upstream engine 1 stays unchanged), engine 2 public with group 8 / 16; test on DTL's clip and script
+   (radius 1 / ps_num 4 against radius 3 / ps_num 2).
+2. Tests with predictor-clip vectors as DTL uses them (zero + global predictor clips; slang-port DTL item 15): all
+   earlier CudaMDegrain3D / CudaBM3D results used plain two-frame vectors; fix the ps_range 0 doc text afterwards.
+3. Separate spatial (t = 0) and temporal (t > 0) sigma in CudaMDegrain3D, also in the Wiener pass (#59).
+4. Same-frame matches (`ps_num`-like) in CudaMDegrain3D (#59), with the threshold of 1.
+5. x264 crash: only when DTL posts a script / log (parked since #61); then separate error codes per failure site.
+6. Parked (proposed): MDegrain4D (#56, discussion #6) and its mirror / rotated matches; pel 4 (dropped 2026-12-09).
+
 ## History (doings and decisions, newest last; append with every step)
 
 - 2026-11-30 user: CudaBM3D for DTL (doom9 #40), CUDA version first; branch bm3d-cuda, test zip on gofile.
