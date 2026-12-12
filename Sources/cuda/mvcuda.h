@@ -763,6 +763,7 @@ typedef struct
   int engine;         // 0 / 1: the upstream kernel; 2: the portable kernel (basic step, no chroma group)
   int group;          // engine 2: members per group, 8 or 16
   int remap;          // engine 2: every member into the centre frame at the reference position
+  float thsad_group;  // engine 2: group admission, SAD of an 8x8 member against the reference (8-bit scale, any depth); 0: off
 } MvCudaBm3dParams;
 // a new context for frames of format f (device memory allocated here); nullptr on failure. bytes (or null): its size
 MVCUDA_API void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);

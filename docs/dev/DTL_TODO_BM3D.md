@@ -7,7 +7,7 @@ this history keep the full request, design steps and measurements.
 
 ## Priority order (2026-12-12, accepted by the user; reorder as needed)
 
-1. `thSAD_group` for CudaBM3D (GitHub discussion #6): an admission threshold for same-frame group members in engine 2
+1. DONE 2026-12-12 (see history): `thSAD_group` for CudaBM3D (GitHub discussion #6): an admission threshold for same-frame group members in engine 2
    (the upstream engine 1 stays unchanged), engine 2 public with group 8 / 16; test on DTL's clip and script
    (radius 1 / ps_num 4 against radius 3 / ps_num 2).
 2. Tests with predictor-clip vectors as DTL uses them (zero + global predictor clips; slang-port DTL item 15): all
@@ -59,6 +59,14 @@ this history keep the full request, design steps and measurements.
   12-11): two-stage MDegrain4D, stage 1 = 8x8xT along the vectors in the 2-D DCT domain (hard threshold on t > 0 with
   sigma_temporal, optionally growing with spatial frequency u + v), stage 2 = same-frame grouping of the stage-1
   blocks (thSAD_group, max_overlap spacing, sigma_spatial / sigma_group, Mlimit).
+- 2026-12-12: priority 1 done: `thSAD_group` in CudaBM3D engine 2 (8x8 SAD against the reference, 8-bit scale,
+  reference first, list order kept, group cut to a power of two; separate compile-time kernels, so off = old md5),
+  engine 2 documented (engine, group, kremap, thSAD_group, bm_range limit 24 at block_step 2, no ref / chroma=true).
+  CUDA + Vulkan deterministic, engine-2 det / p1 / s1 gates unchanged. DTL's clip (discussion #6) and MC chain with
+  predictor clips: r1 / ps_num 4 texture (hf per 8x8, medium / high contrast) vs r3 / ps_num 2: 0.91 / 0.96 off,
+  0.95 / 1.00 at 75, 0.98 / 1.005 at 50; flat areas still denoised down to 50, 25 over-filters; 200+ no effect on his
+  (already MDegrainN-denoised) clip. Group 16 blurrier than 8. Eye-test crops profile\bm3d\thsadgroup\crops\v2,
+  results profile\bm3d\thsadgroup\RESULTS.md. Open: bm_range 32 on engine 2 (tile limit); eye-test verdict.
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
   codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc

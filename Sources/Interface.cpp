@@ -844,7 +844,7 @@ AvisynthPluginInit3(IScriptEnvironment* env, const AVS_Linkage* const vectors) {
   env->AddFunction("MRestoreVect", "c[index]i", Create_MRestoreVect, 0);
   env->AddFunction("MScaleVect", "c[scale]f[scaleV]f[mode]i[flip]b[adjustSubPel]b[bits]i", Create_MScaleVect, 0);
   env->AddFunction("MTempDir", "", Create_MTempDir, 0);
-  env->AddFunction("CudaBM3D", "c[ref]c[sigma]f*[block_step]i*[bm_range]i*[radius]i[ps_num]i*[ps_range]i*[chroma]b[extractor_exp]i[mc_interleaved]b[mc_centre_only]b[engine]i[group]i[kremap]i",
+  env->AddFunction("CudaBM3D", "c[ref]c[sigma]f*[block_step]i*[bm_range]i*[radius]i[ps_num]i*[ps_range]i*[chroma]b[extractor_exp]i[mc_interleaved]b[mc_centre_only]b[engine]i[group]i[kremap]i[thSAD_group]i",
     Create_CudaBM3D, 0);
   env->AddFunction("CudaMDegrain3D", "ccci[sigma]f*[thSAD]i[thSADw]i[thSCD1]i[thSCD2]i[block_step]i[refine]i[plane]i[ref]c[thSADC]i",
     Create_CudaMDegrain3D, 0);

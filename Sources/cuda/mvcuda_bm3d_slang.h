@@ -21,11 +21,13 @@ namespace mvc_slang_bm3d
   // into a coarse and a fine pre-rounded part (deterministic sums); the weights are stored once per patch at its
   // top-left sample: bm3d2_acc adds a frame slice into an accumulator. remap: every
   // member into the centre frame at its reference block's position. thr: hard threshold on the orthonormal 3-D
-  // coefficients in float sample units. The search tile must fit: bm3d2_tile_floats() <= bm3d2_tile_cap.
+  // coefficients in float sample units. thsad > 0: group admission (variants _a), SAD of a member's 8x8 block against the
+  // reference below thsad (float sample units, list order kept, group cut to a power of two). The search tile must fit: bm3d2_tile_floats() <= bm3d2_tile_cap.
   constexpr int bm3d2_tile_cap = 128 * 65 - 128 * 16 * 2;
   int bm3d2_tile_floats(int block_step, int bm_range);
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
-    float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap);
+    float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap,
+    float thsad = 0.0f);
   // acc ([2][height][stride]) += the frame slice at element offset off of res_hi / res_lo (estimates hi + lo; the
   // weights spread from the patch positions over their 8x8 samples)
   int bm3d2_acc(cudaStream_t st, float *acc, const float *res_hi, const float *res_lo, int off, int width, int height,

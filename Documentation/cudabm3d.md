@@ -6,22 +6,22 @@ mvtools2 GPU plugins (see [gpu.md](gpu.md), "Token frames"). It can sit between 
 
 The denoising kernel is the one of VapourSynth-BM3DCUDA by WolframRhodium
 (https://github.com/WolframRhodium/VapourSynth-BM3DCUDA, GPL-2.0-or-later), ported to Slang (Sources/slang/bm3d.slang,
-the same operations in the same order) and compiled for CUDA as its release builds (fast math): the output is
-bit-identical to the original CUDA kernel. What CudaBM3D adds: token frames in and out, 8 to 16 bit integer input, and
+the same operations in the same order) and compiled for CUDA as its release builds (fast math): with `engine=1` the
+output is bit-identical to the original CUDA kernel. What CudaBM3D adds: token frames in and out, 8 to 16 bit integer input, and
 the temporal aggregation built in (no separate `VAggregate`).
 
 ## Installation
 
 Part of `mvtools2.dll`; the GPU work runs in `mvtools_cuda.dll` (next to it, as for every `Cuda*` function). NVIDIA
-GPU, AviSynth+ x64 3.6 or newer. The Vulkan library (`mvtools_gpu.dll`) has no CudaBM3D yet: with it, CudaBM3D stops
-with an error. Earlier test builds had a separate `CudaBM3D.dll`: delete it (two functions of the same name).
+GPU, AviSynth+ x64 3.6 or newer. Engine 1 (the default) runs with the CUDA library only. With the Vulkan library
+(`mvtools_gpu.dll`) use `engine=2` (see below); engine 1 stops with an error there. Earlier test builds had a separate `CudaBM3D.dll`: delete it (two functions of the same name).
 
 ## Syntax
 
 ```
 CudaBM3D(clip, clip "ref", float[] "sigma", int[] "block_step", int[] "bm_range", int "radius",
          int[] "ps_num", int[] "ps_range", bool "chroma", int "extractor_exp", bool "mc_interleaved",
-         bool "mc_centre_only")
+         bool "mc_centre_only", int "engine", int "group", int "kremap", int "thSAD_group")
 ```
 
 | Parameter | Default | Meaning |
@@ -37,8 +37,16 @@ CudaBM3D(clip, clip "ref", float[] "sigma", int[] "block_step", int[] "bm_range"
 | extractor_exp | 0 | 0: fastest, the float sums depend on the GPU's order (output may vary in the last bit from run to run). 3 or more (e.g. 6): deterministic output |
 | mc_interleaved | false | The clip is motion-compensated windows interleaved frame by frame: every 2 * radius + 1 frames are the centre frame (in the middle) and its radius backward and radius forward compensated neighbours. Output: one frame per window (the centres, frame rate / (2 * radius + 1)). See "Motion-compensated neighbours" |
 | mc_centre_only | false | With mc_interleaved: false adds the estimates of every frame of the window into the output (the members found in the aligned neighbours too), true only those of the centre frame's own blocks (weaker, for comparison) |
+| engine | 1 | 1: the original CUDA kernel (CUDA build only; basic and final step, chroma=true). 2: the portable kernel, runs on CUDA and Vulkan; basic step only: no `ref` (final / Wiener step) and no `chroma=true` yet (the planes are filtered separately). Its 3rd-dimension transform is Haar, the 2-D transform DCT-8; sigma keeps the strength of engine 1. The output is deterministic on both backends (Vulkan and CUDA results are close but not bit-identical) |
+| group | 8 | 8 or 16, engine 2 only: members per group |
+| kremap | 0 | 0 or 1, engine 2 only. 1: every member's estimate goes into the centre frame at the reference block's position (instead of the member's own position) |
+| thSAD_group | 0 | Engine 2 only, 0 = off. Admission threshold for group members. Each member found by block matching (same frame and neighbour frames) is compared with the reference block by SAD over the 8x8 block, on the 8-bit scale like thSAD in MDegrainN (the same value for every bit depth). Members with SAD >= thSAD_group leave the group; the reference block always stays; the remaining members keep their order and the group is cut to the largest power of two (1, 2, 4, 8, 16). With few similar blocks the group gets smaller and filters less, instead of averaging in blocks that differ (texture blur). The SAD includes the noise of both blocks, so the useful value depends on the noise level: on a clip that is already denoised by MDegrainN (film, 16 bit) 50 .. 100 lifted the texture of radius 1 / ps_num 4 close to radius 3 / ps_num 2 and still denoised flat areas; 200 and above changed nothing there, 25 over-filtered. On a noisier source start near the MDegrainN thSAD and lower it until textures stop blurring. |
 
-Missing per-plane values repeat the previous one. The output is token frames: end the GPU part with `CudaDownload()`.
+Missing per-plane values repeat the previous one. `group`, `kremap` and `thSAD_group` with `engine=1` stop with an error.
+Engine 2 searches from a tile in group-shared memory, which limits bm_range by block_step: up to 26 / 24 / 22 / 21 /
+19 / 17 / 16 / 14 for block_step 1 .. 8 (a larger value stops with an error).
+
+Engine 2 lacks (for now): the `ref` clip (final / Wiener step) and `chroma=true`. The output is token frames: end the GPU part with `CudaDownload()`.
 
 ## What it computes
 
@@ -67,6 +75,12 @@ d = CudaMDegrainN(c, sup, vec, tr, thSAD=300)
 b = d.CudaBM3D(sigma=2, radius=1)       # basic estimate
 d.CudaBM3D(ref=b, sigma=2, radius=1)    # final estimate (optional)
 CudaDownload()
+```
+
+With engine 2 and thSAD_group (motion-compensated input):
+
+```
+CudaBM3D(mc, sigma=2.5, radius=1, ps_num=4, ps_range=0, bm_range=24, block_step=2, mc_interleaved=true, engine=2, thSAD_group=75)
 ```
 
 ## Motion-compensated neighbours (mc_interleaved)

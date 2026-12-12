@@ -16,9 +16,11 @@
 // input: no search in the neighbour frames, each takes the blocks at the ps_num seed positions (the best matches of
 // the previous frame; with ps_num = 1 the reference block's own position).
 //
-// Hidden engine switch (engine = 2, not documented yet): the portable kernel (basic step, no chroma group) with
+// Engine switch (engine = 2, CUDA and Vulkan): the portable kernel (basic step, no chroma group) with
 // group = 8 / 16 members and kremap = 1 (every member's estimate into the centre frame at its reference block's
-// position) instead of the upstream kernel; sigma keeps the upstream kernel's strength.
+// position) instead of the upstream kernel; sigma keeps the upstream kernel's strength. thSAD_group > 0 (engine 2
+// only) admits a block into the group only when its 8x8 SAD against the reference is below it (8-bit scale, any
+// bit depth; list order kept, group cut to a power of two), 0 = off.
 
 #include "Bm3dFilter.h"
 
@@ -586,6 +588,12 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   p.engine = args[12].AsInt(1);
   p.group = args[13].AsInt(8);
   p.remap = args[14].AsInt(0);
+  const int thsad_group = args[15].AsInt(0);
+  if (thsad_group < 0)
+    env->ThrowError("CudaBM3D: \"thSAD_group\" must be >= 0.");
+  if (thsad_group > 0 && p.engine != 2)
+    env->ThrowError("CudaBM3D: \"thSAD_group\" needs engine=2.");
+  p.thsad_group = static_cast<float>(thsad_group);
   if (p.engine != 1 && p.engine != 2)
     env->ThrowError("CudaBM3D: \"engine\" must be 1 or 2.");
   if (p.engine == 2)

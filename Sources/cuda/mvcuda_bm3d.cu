@@ -243,7 +243,8 @@ namespace
         if (cudaMemsetAsync(lo, 0, static_cast<size_t>(n2) * sizeof(float), st) != cudaSuccess)
           return -2;
         if (const int rc = mvc_slang_bm3d::bm3d2(st, res, lo, win_, plane_w(q), plane_h(q), stride_, thr_[q],
-              p_.block_step[q], p_.bm_range[q], p_.radius, p_.ps_num[q], p_.ps_range[q], p_.group, p_.remap != 0))
+              p_.block_step[q], p_.bm_range[q], p_.radius, p_.ps_num[q], p_.ps_range[q], p_.group, p_.remap != 0,
+              p_.thsad_group / 255.0f)) // one 8-bit step is 1/255 in the float units of the converted planes
           return rc;
         continue;
       }

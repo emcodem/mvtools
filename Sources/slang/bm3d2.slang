@@ -57,6 +57,7 @@ struct Bm3d2Args
     int remap;                 // 1: all members into the centre frame at the reference position
     int nx, ny;                // references per row / column
     int tw, th;                // tile size: 7 * block_step + 8 + 2 * bm_range, block_step + 8 + 2 * bm_range
+    float thsad;               // group admission: SAD of an 8x8 member against the reference (float sample units), ADMIT only
 };
 
 groupshared float b2_u[B2_UNION];             // phase 1-2: tile, 2-3: team lists, 5: group data
@@ -67,6 +68,7 @@ groupshared uint b2_fp[B2_REFS * B2_KMAX];
 groupshared uint b2_seed[B2_REFS * 8];          // seeds of the current temporal frame
 groupshared uint b2_sseed[B2_REFS * 8];         // seeds from the spatial list (start of each direction)
 groupshared int b2_cnt[B2_REFS];                // kept coefficients per reference of a batch
+groupshared int b2_gn[B2_REFS];                 // group size per reference (ADMIT)
 
 uint b2_pos(int z, int y, int x) { return (uint(z) << 26) | (uint(y) << 13) | uint(x); }
 int b2_pz(uint p) { return int(p >> 26); }
@@ -161,6 +163,30 @@ void b2_haar_inv<let K : int, let LOGK : int>(inout float v[K])
                 v[i] = t[i];
         }
     }
+}
+
+// 3rd dimension of reference rl of a batch at coefficient position pos for a group of N = 2^LOGN members stored with
+// stride KS: Haar-N, hard threshold, inverse; kept count
+int b2_haar_thr<let N : int, let LOGN : int, let KS : int>(int rl, int pos, float thr)
+{
+    float v[N];
+    [ForceUnroll]
+    for (int m = 0; m < N; ++m)
+        v[m] = b2_u[(rl * KS + m) * B2_GSTR + pos];
+    b2_haar_fwd<N, LOGN>(v);
+    int kept = 0;
+    [ForceUnroll]
+    for (int m = 0; m < N; ++m)
+    {
+        const bool keep = abs(v[m]) >= thr || (m == 0 && pos == 0);
+        v[m] = keep ? v[m] : 0.0f;
+        kept += keep ? 1 : 0;
+    }
+    b2_haar_inv<N, LOGN>(v);
+    [ForceUnroll]
+    for (int m = 0; m < N; ++m)
+        b2_u[(rl * KS + m) * B2_GSTR + pos] = v[m];
+    return kept;
 }
 
 // ---- sorted top-K lists ---------------------------------------------------------------------------------------------
@@ -299,7 +325,7 @@ void b2_acc(RWStructuredBuffer<float> hi, RWStructuredBuffer<float> lo, int i, f
     atomic_addf(lo, uint(i), l);
 }
 
-void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int bx, int by,
+void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bool>(int tid, int bx, int by,
     RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo, StructuredBuffer<float> src, Bm3d2Args a)
 {
     const int width = a.width, height = a.height, stride = a.stride, s = a.block_step, bm = a.bm_range;
@@ -526,6 +552,58 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
     }
     GroupMemoryBarrierWithGroupSync(); // also: the tile and the team lists are dead from here
 
+    // 4b. group admission (ADMIT): members with SAD >= thsad against the reference leave the group (list order kept,
+    // the reference first), the group is cut to the largest power of two; empty list entries are never admitted
+    if (ADMIT)
+    {
+        for (int j = lane; j < K; j += 8)
+        {
+            float adm = 0.0f;
+            if (b2_gd[gl + j] < B2_INF)
+            {
+                const uint p = b2_gp[gl + j];
+                const int sp = b2_pz(p) * plane + b2_py(p) * stride + b2_px(p);
+                float sad = 0.0f;
+                for (int i = 0; i < 8; ++i)
+                {
+                    [ForceUnroll]
+                    for (int k = 0; k < 8; ++k)
+                        sad += abs(rp[i * 8 + k] - src[sp + i * stride + k]);
+                }
+                adm = sad < a.thsad ? 1.0f : 0.0f;
+            }
+            b2_u[team * K + j] = adm;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane == 0)
+        {
+            const uint rpos = b2_pos(radius, ry, rx);
+            int jr = 0;
+            for (int j = K - 1; j >= 0; --j)
+            {
+                if (b2_gp[gl + j] == rpos)
+                    jr = j;
+            }
+            b2_fp[gb] = b2_gp[gl + jr];
+            int c = 1;
+            for (int j = 0; j < K; ++j)
+            {
+                if (j != jr && b2_u[team * K + j] != 0.0f)
+                {
+                    b2_fp[gb + c] = b2_gp[gl + j];
+                    ++c;
+                }
+            }
+            int n = 1;
+            while (n * 2 <= c)
+                n *= 2;
+            for (int j = 0; j < n; ++j)
+                b2_gp[gl + j] = b2_fp[gb + j];
+            b2_gn[team] = n;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
     // 5. group filtering, R references per batch
     const int R = B2_PATCHES / K;
     const float thr = a.thr;
@@ -540,16 +618,19 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
         {
             const int task = tid + B2_WG * i;
             const int slot = task >> 3, row = task & 7;
-            const uint p = b2_gp[lbase + b0 * K + slot];
-            const int sp = b2_pz(p) * plane + (b2_py(p) + row) * stride + b2_px(p);
-            float v[8];
-            [ForceUnroll]
-            for (int k = 0; k < 8; ++k)
-                v[k] = src[sp + k];
-            b2_dct_fwd(v);
-            [ForceUnroll]
-            for (int k = 0; k < 8; ++k)
-                b2_u[slot * B2_GSTR + row * 8 + k] = v[k];
+            if (!ADMIT || (slot & (K - 1)) < b2_gn[b0 + slot / K])
+            {
+                const uint p = b2_gp[lbase + b0 * K + slot];
+                const int sp = b2_pz(p) * plane + (b2_py(p) + row) * stride + b2_px(p);
+                float v[8];
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    v[k] = src[sp + k];
+                b2_dct_fwd(v);
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    b2_u[slot * B2_GSTR + row * 8 + k] = v[k];
+            }
         }
         GroupMemoryBarrierWithGroupSync();
         // b. columns
@@ -558,14 +639,17 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
         {
             const int task = tid + B2_WG * i;
             const int slot = task >> 3, col = task & 7;
-            float v[8];
-            [ForceUnroll]
-            for (int k = 0; k < 8; ++k)
-                v[k] = b2_u[slot * B2_GSTR + k * 8 + col];
-            b2_dct_fwd(v);
-            [ForceUnroll]
-            for (int k = 0; k < 8; ++k)
-                b2_u[slot * B2_GSTR + k * 8 + col] = v[k];
+            if (!ADMIT || (slot & (K - 1)) < b2_gn[b0 + slot / K])
+            {
+                float v[8];
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    v[k] = b2_u[slot * B2_GSTR + k * 8 + col];
+                b2_dct_fwd(v);
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    b2_u[slot * B2_GSTR + k * 8 + col] = v[k];
+            }
         }
         GroupMemoryBarrierWithGroupSync();
         // c. 3rd dimension: task = (reference of the batch, coefficient position)
@@ -574,6 +658,24 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
         {
             const int task = tid + B2_WG * i;
             const int r = task >> 6, pos = task & 63;
+            if (ADMIT)
+            {
+                const int n = b2_gn[b0 + r];
+                int kept = 1;
+                if (K > 8 && n == 16)
+                    kept = b2_haar_thr<16, 4, K>(r, pos, thr);
+                else if (n == 8)
+                    kept = b2_haar_thr<8, 3, K>(r, pos, thr);
+                else if (n == 4)
+                    kept = b2_haar_thr<4, 2, K>(r, pos, thr);
+                else if (n == 2)
+                    kept = b2_haar_thr<2, 1, K>(r, pos, thr);
+                else
+                    kept = b2_haar_thr<1, 0, K>(r, pos, thr);
+                InterlockedAdd(b2_cnt[r], kept);
+            }
+            else
+            {
             float v[K];
             [ForceUnroll]
             for (int m = 0; m < K; ++m)
@@ -592,6 +694,7 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
             for (int m = 0; m < K; ++m)
                 b2_u[(r * K + m) * B2_GSTR + pos] = v[m];
             InterlockedAdd(b2_cnt[r], kept);
+            }
         }
         GroupMemoryBarrierWithGroupSync();
         // d. inverse columns
@@ -600,14 +703,17 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
         {
             const int task = tid + B2_WG * i;
             const int slot = task >> 3, col = task & 7;
-            float v[8];
-            [ForceUnroll]
-            for (int k = 0; k < 8; ++k)
-                v[k] = b2_u[slot * B2_GSTR + k * 8 + col];
-            b2_dct_inv(v);
-            [ForceUnroll]
-            for (int k = 0; k < 8; ++k)
-                b2_u[slot * B2_GSTR + k * 8 + col] = v[k];
+            if (!ADMIT || (slot & (K - 1)) < b2_gn[b0 + slot / K])
+            {
+                float v[8];
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    v[k] = b2_u[slot * B2_GSTR + k * 8 + col];
+                b2_dct_inv(v);
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    b2_u[slot * B2_GSTR + k * 8 + col] = v[k];
+            }
         }
         GroupMemoryBarrierWithGroupSync();
         // e. inverse rows, weighting (the weighted rows go back to group-shared memory); the weight once per patch, at
@@ -617,24 +723,27 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
         {
             const int task = tid + B2_WG * i;
             const int slot = task >> 3, row = task & 7;
-            float v[8];
-            [ForceUnroll]
-            for (int k = 0; k < 8; ++k)
-                v[k] = b2_u[slot * B2_GSTR + row * 8 + k];
-            b2_dct_inv(v);
-            const float w = 1.0f / float(b2_cnt[slot / K]);
-            [ForceUnroll]
-            for (int k = 0; k < 8; ++k)
-                b2_u[slot * B2_GSTR + row * 8 + k] = w * v[k];
-            const int rteam = b0 + slot / K;
-            const int tkx = bx * 8 + (rteam & 7), tky = by * 2 + (rteam >> 3);
-            if ((row == 0) & (tkx < a.nx) & (tky < a.ny))
+            if (!ADMIT || (slot & (K - 1)) < b2_gn[b0 + slot / K])
             {
-                const uint p = b2_gp[lbase + b0 * K + slot];
-                const int o = a.remap != 0
-                    ? radius * 2 * plane + min(tky * s, height - 8) * stride + min(tkx * s, width - 8)
-                    : b2_pz(p) * 2 * plane + b2_py(p) * stride + b2_px(p);
-                b2_acc(res_hi, res_lo, o + plane, w);
+                float v[8];
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    v[k] = b2_u[slot * B2_GSTR + row * 8 + k];
+                b2_dct_inv(v);
+                const float w = 1.0f / float(b2_cnt[slot / K]);
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    b2_u[slot * B2_GSTR + row * 8 + k] = w * v[k];
+                const int rteam = b0 + slot / K;
+                const int tkx = bx * 8 + (rteam & 7), tky = by * 2 + (rteam >> 3);
+                if ((row == 0) & (tkx < a.nx) & (tky < a.ny))
+                {
+                    const uint p = b2_gp[lbase + b0 * K + slot];
+                    const int o = a.remap != 0
+                        ? radius * 2 * plane + min(tky * s, height - 8) * stride + min(tkx * s, width - 8)
+                        : b2_pz(p) * 2 * plane + b2_py(p) * stride + b2_px(p);
+                    b2_acc(res_hi, res_lo, o + plane, w);
+                }
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -645,6 +754,8 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool>(int tid, int b
         {
             const int task = tid + B2_WG * i;
             const int slot = task >> 6, row = (task >> 3) & 7, k = task & 7;
+            if (ADMIT && (slot & (K - 1)) >= b2_gn[b0 + slot / K])
+                continue;
             const int rteam = b0 + slot / K;
             const int tkx = bx * 8 + (rteam & 7), tky = by * 2 + (rteam >> 3);
             if ((tkx < a.nx) & (tky < a.ny))
@@ -726,25 +837,49 @@ void k_bm3d2_acc(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RW
 void k_bm3d2_basic_k8(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
 {
-    bm3d2_body<8, 3, false>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a);
+    bm3d2_body<8, 3, false, false>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_a(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body<8, 3, false, true>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
 void k_bm3d2_basic_k8_t(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
 {
-    bm3d2_body<8, 3, true>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a);
+    bm3d2_body<8, 3, true, false>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_t_a(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body<8, 3, true, true>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
 void k_bm3d2_basic_k16(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
 {
-    bm3d2_body<16, 4, false>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a);
+    bm3d2_body<16, 4, false, false>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_a(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body<16, 4, false, true>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
 void k_bm3d2_basic_k16_t(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
 {
-    bm3d2_body<16, 4, true>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a);
+    bm3d2_body<16, 4, true, false>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_t_a(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body<16, 4, true, true>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a);
 }
 
 // ---- CudaMDegrain3D: groups from motion vectors, every member aggregated into the centre frame --------------------

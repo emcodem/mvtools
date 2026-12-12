@@ -19,6 +19,7 @@ namespace mvc_slang_bm3d
       int remap;
       int nx, ny;
       int tw, th;
+      float thsad;
     };
   }
 
@@ -28,17 +29,20 @@ namespace mvc_slang_bm3d
   }
 
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
-    float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap)
+    float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap, float thsad)
   {
     const int s = block_step;
     const int nx = (width - 8 + 2 * s - 1) / s, ny = (height - 8 + 2 * s - 1) / s;
     const Bm3d2Args ba = { width, height, stride, thr, s, bm_range, radius, ps_num, ps_range, remap ? 1 : 0, nx, ny,
-      7 * s + 8 + 2 * bm_range, s + 8 + 2 * bm_range };
+      7 * s + 8 + 2 * bm_range, s + 8 + 2 * bm_range, thsad };
     mvg::Kernel k;
+    const bool adm = thsad > 0.0f; // the variants with group admission
     if (group == 8)
-      k = radius ? MVG_KERNEL(k_bm3d2_basic_k8_t) : MVG_KERNEL(k_bm3d2_basic_k8);
+      k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_a) : MVG_KERNEL(k_bm3d2_basic_k8_a))
+              : (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t) : MVG_KERNEL(k_bm3d2_basic_k8));
     else if (group == 16)
-      k = radius ? MVG_KERNEL(k_bm3d2_basic_k16_t) : MVG_KERNEL(k_bm3d2_basic_k16);
+      k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_a) : MVG_KERNEL(k_bm3d2_basic_k16_a))
+              : (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t) : MVG_KERNEL(k_bm3d2_basic_k16));
     else
       return -4;
     const dim3 grid((nx + 7) / 8, (ny + 1) / 2);

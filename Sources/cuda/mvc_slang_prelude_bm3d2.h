@@ -8,3 +8,7 @@
 #define k_bm3d2_basic_k8_t(...) BM3D2_BOUNDS k_bm3d2_basic_k8_t(__VA_ARGS__)
 #define k_bm3d2_basic_k16(...) BM3D2_BOUNDS k_bm3d2_basic_k16(__VA_ARGS__)
 #define k_bm3d2_basic_k16_t(...) BM3D2_BOUNDS k_bm3d2_basic_k16_t(__VA_ARGS__)
+#define k_bm3d2_basic_k8_a(...) BM3D2_BOUNDS k_bm3d2_basic_k8_a(__VA_ARGS__)
+#define k_bm3d2_basic_k8_t_a(...) BM3D2_BOUNDS k_bm3d2_basic_k8_t_a(__VA_ARGS__)
+#define k_bm3d2_basic_k16_a(...) BM3D2_BOUNDS k_bm3d2_basic_k16_a(__VA_ARGS__)
+#define k_bm3d2_basic_k16_t_a(...) BM3D2_BOUNDS k_bm3d2_basic_k16_t_a(__VA_ARGS__)
