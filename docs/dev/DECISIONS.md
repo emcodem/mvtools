@@ -15,7 +15,10 @@ would read past the buffer and can crash (seen with Levels), and crashes must be
 small size on token clips was rejected too: Width() / Height() in user scripts must keep returning the real size.
 Full-size tokens need frame memory: UConvert raises SetMemoryMax to what its chains need (about 40 frames per thread of
 the largest frame, summed over all UConvertClip calls, never lowering a user's larger value; UHD deint at the 4096 MB
-default ran 7-8x slower). Rules out: token frames smaller than the declared size; fake VideoInfo on token clips.
+default ran 7-8x slower). Our CPU filters do not check their input for token frames: no other AviSynth CPU filter
+does, a token clip in front of a CPU filter is a script error (CudaDownload missing) that gives a wrong picture, not a
+crash, and the check would cost every CPU filter for a case the user must fix anyway. Rules out: token frames smaller
+than the declared size; fake VideoInfo on token clips; token checks in CPU filters.
 
 ## D15. slang-port is the default branch; gpu_work stays at the 2026-11-27 release (2026-11-30, decided)
 
