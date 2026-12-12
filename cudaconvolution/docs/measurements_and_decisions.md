@@ -179,3 +179,28 @@ its own CUDA code):
   normal / soft (-6 dB at 0.70 / 0.60 / 0.45 of the frame Nyquist) span the Doom9 range (0.5 for an alias-free bob)
   and broadcast practice (~0.7). Decided: no change; the filters stay flat (LTI, no peaking); sharpening stays a
   separate, optional step.
+
+## Speed (2026-12-12, RTX 5090, AviSynth+, ffmpeg -f null, static synthetic source)
+
+- GPU kernel time per output frame (Vulkan timestamps, MVG_VK_PROFILE=1), 4:2:2 10-bit:
+
+| job | table path (factor 2) | any ratio (design) |
+|---|---|---|
+| 1080p -> 540i | 95 us (H 12.8 + V 3.0 us per field and plane) | 55 us |
+| 1080p -> 576i | - | 52 us |
+| 1080p -> 720p | - | 136 us |
+| UHD -> 1080i | 221 us | 138 us |
+| 576p -> 1080i (up) | - | 56 us |
+
+  The any-ratio engine picks the cheaper pass order (V first when it shrinks the rows: H then runs on 270 instead of
+  1080 rows per field). The table path always runs H first (its arithmetic, measured bit-exact against the
+  reference, depends on that order), so it is not changed.
+- Whole chain (2 uploads + kernels + download per output frame), Prefetch 4: kernels are < 2 % of the time; the
+  copies decide. Short runs mislead: Vulkan needs ~0.55 s more start-up per process than CUDA (instance + device
+  ~0.33 s, allocations and pipelines ~0.2 s; implicit layers not the cause). 1080p -> 576i, 2 / 3000 / 12000 input
+  frames: Vulkan 0.70 / 2.32 / 7.13 s, CUDA 0.16 / 1.81 / 6.55 s: steady state 936 vs 949 output fps (-1.4 %).
+  Direct uploads (tools/bench/upload_direct.py, no AviSynth): Vulkan == CUDA (4 threads, HD 10-bit: 2248 vs 2181
+  uploads/s, 1088 vs 1084 upload + download round trips/s).
+- Decided: no kernel work needed for speed on fast GPUs; any-ratio kernels already beat the table path. Benchmarks
+  must run long (>= 10 s) or subtract a 2-frame run. Start-up and queue count are in the shared GPU library (reported
+  to its owners).
