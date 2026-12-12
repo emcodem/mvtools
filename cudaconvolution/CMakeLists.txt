@@ -49,6 +49,7 @@ add_custom_command(
 add_library(cudaconvolution_core STATIC
   src/core/presets.cpp
   src/core/preset.cpp
+  src/core/preset_source.cpp
   src/core/engine_ref.cpp
   src/core/engine_avx2.cpp
   src/core/md5.cpp

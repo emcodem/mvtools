@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Own presets without a file: `preset` also takes preset JSON text (starting with `{`; comments allowed, also in
+  preset files); `scan`, `kernel`, `kernel_h`, `kernel_v`, `kernel_chroma` and `divisor` set a filter kernel
+  directly; `CudaConvolution_PresetJson()` returns a preset (built-in or with these parameters applied) as JSON text.
+
 - `CudaConvolution_vk.dll` removed: it was the same plugin as `CudaConvolution.dll` under another name.
   `CudaConvolution.dll` runs on CUDA and Vulkan; scripts that load `CudaConvolution_vk.dll` load `CudaConvolution.dll`.
 

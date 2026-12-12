@@ -107,3 +107,11 @@ its own CUDA code):
 - Decided direction: `preset` also takes a JSON string; `CudaConvolution_PresetJson()` returns a built-in preset;
   named parameters for a custom kernel and (with the any-ratio design) for the design knobs, all turned into the
   same preset JSON internally; per-factor tables, edge kernels and arithmetic profiles stay JSON-only.
+- 2026-12-12 implemented: `preset` = built-in name, JSON text (first character after blanks / comments is `{`) or
+  file; comments allowed in text and files. Shortcuts `scan`, `kernel`, `kernel_h`, `kernel_v`, `kernel_chroma`,
+  `divisor` (integer, as in the JSON format) are applied to the preset JSON of the requested factors, then validated
+  by the same parser. Own kernels: centred (first tap -(n - 1) / 2), profile `custom` = round half up, offset 0, no
+  intermediate clip, edge samples repeated (offset 0: a kernel whose sum is not 1 scales from black, like a plain
+  convolution). A part without its own list keeps the preset's kernel. `CudaConvolution_PresetJson()` returns the
+  preset (indented) for a template or read-back. The CudaFocus JSON of the scripts is exactly
+  `scan="progressive", kernel=[32768 - h, 2 * h, 32768 - h], divisor=65536`.

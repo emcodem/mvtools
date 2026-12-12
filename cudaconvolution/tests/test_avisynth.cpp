@@ -270,6 +270,42 @@ TEST_CASE("parameter errors are reported with the reason", "[avs]") {
   CHECK(avs.error_of(in + "cpu=true, token_out=true)").find("token_out=true needs the GPU engine") != std::string::npos);
 }
 
+// Inline presets: JSON text in the script (AviSynth's """ strings, comments allowed), the named kernel shortcuts and
+// CudaConvolution_PresetJson give the same filter as the equivalent preset.
+TEST_CASE("inline presets: JSON text, named kernels, CudaConvolution_PresetJson", "[avs]") {
+  Avs& avs = Avs::get();
+  const std::string e = avs.engine();
+  const std::string text = R"("""
+    // 1-2-1 both ways, progressive
+    { "target": { "scan": "progressive" },
+      "profiles": { "p": { "arith": "round_half_up", "offset_code": 0, "intermediate_clip": null, "border": "replicate" } },
+      "h": { "1": { "profile": "p", "luma": { "first": -1, "taps": [8192, 16384, 8192], "divisor": 32768 },
+                    "chroma": { "first": -1, "taps": [8192, 16384, 8192], "divisor": 32768 } } },
+      "v": { "1": { "profile": "p", "kernel": { "first": -1, "taps": [8192, 16384, 8192], "divisor": 32768 } } } }
+    """)";
+  const std::string named = "scan=\"progressive\", kernel=[8192, 16384, 8192], divisor=32768";
+  for (const char* in : {"src8.ConvertToYUV422()", "src16.ConvertToYUV422()", "src8.ConvertToYUV420()"}) {
+    INFO(in);
+    const std::string s = in;
+    CHECK(compare(avs.clip(s + ".CudaConvolution(preset=" + text + e + ")"), avs.clip(s + ".CudaConvolution(" + named + e + ")")) == "");
+    // read back: the effective preset as text gives the same output
+    CHECK(compare(avs.clip(s + ".CudaConvolution(preset=CudaConvolution_PresetJson(" + named + ")" + e + ")"),
+                  avs.clip(s + ".CudaConvolution(" + named + e + ")")) == "");
+  }
+  // the built-in preset written out and read back as text: identical output (factor 2, interlaced)
+  const std::string in = "src16.ConvertToYUV422().CudaConvolution(width=256, height=144";
+  CHECK(compare(avs.clip(in + ", preset=CudaConvolution_PresetJson(\"balanced\", factor_h=2, factor_v=2)" + e + ")"),
+                avs.clip(in + e + ")")) == "");
+  // a named kernel changes only its part: kernel_v alone keeps the preset's H kernels
+  CHECK(compare(avs.clip(in + ", kernel_v=[1], scan=\"progressive\"" + e + ")"),
+                avs.clip(in + ", preset=CudaConvolution_PresetJson(\"balanced\", kernel_v=[1], scan=\"progressive\", factor_h=2, factor_v=2)" + e + ")")) == "");
+  const std::string c = "src8.ConvertToYUV422().CudaConvolution(";
+  CHECK(avs.error_of(c + "divisor=4" + e + ")").find("divisor needs kernel") != std::string::npos);
+  CHECK(avs.error_of(c + "scan=\"top\"" + e + ")").find("scan must be") != std::string::npos);
+  CHECK(avs.error_of(c + R"(preset="""{ "h": """)" + e + ")").find("preset text") != std::string::npos);
+  CHECK(avs.error_of(c + "kernel=[1, 2, 1], divisor=0" + e + ")").find("divisor must be > 0") != std::string::npos);
+}
+
 // GPU token frames of the companion GPU plugins. Needs CUDACONVOLUTION_TOKEN_TEST_DIR = a folder with cudafilters.dll and
 // the GPU library (mvtools_cuda.dll / mvtools_gpu.dll; skipped otherwise). CudaConvolution.dll opens the library from its
 // own folder, so for a GPU run that folder is the build folder of the DLL with the libraries copied next to it.

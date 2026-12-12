@@ -20,9 +20,9 @@ time. The 2026-12-09 and 2026-12-11 releases already ship without it.
 The release packages ship no preset JSON, while `docs/usage.md` tells users to copy `presets\balanced.json` from the
 package. The only built-in preset, `balanced`, covers integer factors 1..8.
 
-- make the preset files reachable: ship them, or write the built-in preset to a file from AviSynth
-- built-in presets selectable by name as well as by file path
-- the any-ratio design of item 3 as a preset
+- done (2026-12-12): preset JSON text, named kernel parameters, `CudaConvolution_PresetJson()` (writes the built-in
+  preset as a template, so nothing has to be shipped); built-in presets were already selectable by name
+- open: the any-ratio design of item 3 as a preset, with its design knobs as named parameters
 - inline presets, so scripts need neither a JSON file on disk nor a JSON string glued together with `Chr(34)`
   (CudaFocus today builds the JSON from pieces and writes it with `WriteFileStart` before CudaConvolution can read it):
   - `preset` also takes a JSON string (starts with `{`; AviSynth's `"""..."""` strings need no quote escaping),

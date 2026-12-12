@@ -18,6 +18,7 @@
 #include "core/format.h"
 #include "core/selftest.h"
 #include "core/preset.h"
+#include "core/preset_source.h"
 #include "core/presets.h"
 #include "gpu_device_avs.h"
 
@@ -29,25 +30,29 @@ using cudaconvolution::Preset;
 
 constexpr const char* kDefaultPreset = "balanced";
 
-// preset: nullptr -> built-in default; a built-in name; otherwise a path to a preset JSON file
+// preset: nullptr -> built-in default; a built-in name, preset JSON text or the path of a preset JSON file
 nlohmann::json load_preset_arg(const char* preset) {
-  if (!preset) return cudaconvolution::load_preset(kDefaultPreset);
-  const std::string arg = preset;
-  for (const std::string& name : cudaconvolution::preset_names())
-    if (name == arg) return cudaconvolution::load_preset(name);
-  std::ifstream f(arg);
-  if (!f) {
-    std::string known;
-    for (const std::string& n : cudaconvolution::preset_names()) known += (known.empty() ? "" : ", ") + n;
-    throw std::runtime_error("preset '" + arg + "' is neither a readable preset file nor a built-in preset (" + known + ")");
-  }
-  try {
-    nlohmann::json j = nlohmann::json::parse(f);
-    if (!j.contains("name")) j["name"] = arg;
-    return j;
-  } catch (const nlohmann::json::exception& e) {
-    throw std::runtime_error("preset file '" + arg + "': " + e.what());
-  }
+  return cudaconvolution::load_preset_source(preset ? preset : kDefaultPreset);
+}
+
+// The preset shortcuts from args[first ..]: scan, kernel, kernel_h, kernel_v, kernel_chroma, divisor (the order of
+// both function signatures). An empty array counts as not given.
+cudaconvolution::PresetOverrides overrides_from(const AVSValue& args, int first) {
+  cudaconvolution::PresetOverrides o;
+  if (args[first].Defined()) o.scan = args[first].AsString();
+  auto list = [&](int i) -> std::optional<std::vector<double>> {
+    const AVSValue& a = args[first + i];
+    if (!a.Defined() || !a.IsArray() || a.ArraySize() == 0) return std::nullopt;
+    std::vector<double> v;
+    for (int k = 0; k < a.ArraySize(); ++k) v.push_back(a[k].AsFloat());
+    return v;
+  };
+  o.kernel = list(1);
+  o.kernel_h = list(2);
+  o.kernel_v = list(3);
+  o.kernel_chroma = list(4);
+  if (args[first + 5].Defined()) o.divisor = args[first + 5].AsInt();
+  return o;
 }
 
 // AviSynth name of the clip's pixel type, for messages
@@ -572,7 +577,8 @@ std::string gpu_info() {
 }
 
 AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment* env) {
-  // args: c, width, height, preset, field_order, clip_min, clip_max, cpu, threads, convert, token_out
+  // args: c, width, height, preset, field_order, clip_min, clip_max, cpu, threads, convert, token_out, then the preset
+  // shortcuts (overrides_from): scan, kernel, kernel_h, kernel_v, kernel_chroma, divisor
   PClip clip = args[0].AsClip();
   const int width = args[1].AsInt(0), height = args[2].AsInt(0);  // 0: not given
   const char* preset = args[3].AsString(nullptr);
@@ -604,7 +610,8 @@ AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment
                                                   "factor " + std::to_string(fv) + "; give width= explicitly");
       fh = fv;
     }
-    p = cudaconvolution::parse_preset(load_preset_arg(preset), fh, fv);
+    p = cudaconvolution::parse_preset(cudaconvolution::apply_overrides(load_preset_arg(preset), overrides_from(args, 11), fh, fv),
+                                      fh, fv);
   } catch (const std::exception& e) {
     env->ThrowError("CudaConvolution: %s", e.what());
   }
@@ -621,6 +628,23 @@ AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment
   }
   // engine: 0 = the GPU library's device (GpuDevice()), -1 = CPU
   return new CudaConvolution(clip, std::move(p), clip_min, clip_max, cpu ? -1 : 0, threads, args[10].AsBool(false), env);
+}
+
+// The preset as JSON text (indented), with the shortcuts applied for factor_h / factor_v (default 1): a template for own
+// presets and a way to read back what a CudaConvolution call with the same arguments uses.
+// args: preset, scan, kernel, kernel_h, kernel_v, kernel_chroma, divisor, factor_h, factor_v
+AVSValue __cdecl cudaconvolution_preset_json(AVSValue args, void*, IScriptEnvironment* env) {
+  std::string text;
+  try {
+    const int fh = args[7].AsInt(1), fv = args[8].AsInt(1);
+    nlohmann::json j = cudaconvolution::apply_overrides(load_preset_arg(args[0].AsString(nullptr)), overrides_from(args, 1),
+                                                        fh, fv);
+    cudaconvolution::parse_preset(j, fh, fv);  // the same checks as CudaConvolution
+    text = j.dump(2);
+  } catch (const std::exception& e) {
+    env->ThrowError("CudaConvolution_PresetJson: %s", e.what());
+  }
+  return AVSValue(env->SaveString(text.c_str()));
 }
 
 AVSValue __cdecl cudaconvolution_version(AVSValue, void*, IScriptEnvironment* env) {
@@ -698,9 +722,14 @@ extern "C" __declspec(dllexport) const char* __stdcall AvisynthPluginInit3(IScri
     env->AddFunction("CudaConvolution", ".*", too_old_avisynth, nullptr);
     env->AddFunction("CudaConvolution_Version", ".*", too_old_avisynth, nullptr);
     env->AddFunction("CudaConvolution_SelfTest", ".*", too_old_avisynth, nullptr);
+    env->AddFunction("CudaConvolution_PresetJson", ".*", too_old_avisynth, nullptr);
     return "CudaConvolution: needs AviSynth+ 3.7 or newer";
   }
-  env->AddFunction("CudaConvolution", "c[width]i[height]i[preset]s[field_order]s[clip_min]i[clip_max]i[cpu]b[threads]i[convert]b[token_out]b", create_cudaconvolution, nullptr);
+  env->AddFunction("CudaConvolution", "c[width]i[height]i[preset]s[field_order]s[clip_min]i[clip_max]i[cpu]b[threads]i[convert]b[token_out]b"
+                   "[scan]s[kernel]f*[kernel_h]f*[kernel_v]f*[kernel_chroma]f*[divisor]i", create_cudaconvolution, nullptr);
+  env->AddFunction("CudaConvolution_PresetJson",
+                   "[preset]s[scan]s[kernel]f*[kernel_h]f*[kernel_v]f*[kernel_chroma]f*[divisor]i[factor_h]i[factor_v]i",
+                   cudaconvolution_preset_json, nullptr);
   env->AddFunction("CudaConvolution_Version", "", cudaconvolution_version, nullptr);
   env->AddFunction("CudaConvolution_SelfTest", "", cudaconvolution_selftest, nullptr);
   gpudev::register_functions(env);  // GpuDevice, GpuDeviceList (as the other mvtools GPU plugins: the GPU of the process)
