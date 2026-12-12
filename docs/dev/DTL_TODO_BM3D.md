@@ -49,7 +49,9 @@ this history keep the full request, design steps and measurements.
   blocks (thSAD_group, max_overlap spacing, sigma_spatial / sigma_group, Mlimit).
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
-  codes per failure site; tests with predictor-clip vectors as DTL uses them. Auto thSAD (#61) and token frame
+  codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc
+  text on ps_range 0 ("not measurably faster", -0.3..-1 dB) holds only for plain two-frame vectors (#59);
+  MDegrain4D option of #56: mirror / 90-degree rotated block matches. Auto thSAD (#61) and token frame
   traffic (#61) are items 30 / 31 of slang-port's DTL_COMMENTS_TODO.md.
 
 # DTL post #40: BM3D_CUDA on token frames (doom9 t=187172, 2026-11-30)
