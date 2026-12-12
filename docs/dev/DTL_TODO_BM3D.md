@@ -67,6 +67,8 @@ this history keep the full request, design steps and measurements.
   0.95 / 1.00 at 75, 0.98 / 1.005 at 50; flat areas still denoised down to 50, 25 over-filters; 200+ no effect on his
   (already MDegrainN-denoised) clip. Group 16 blurrier than 8. Eye-test crops profile\bm3d\thsadgroup\crops\v2,
   results profile\bm3d\thsadgroup\RESULTS.md. Open: bm_range 32 on engine 2 (tile limit); eye-test verdict.
+- 2026-12-12 user: the crop differences are too small to judge here; branch pushed, DTL asked to judge thSAD_group
+  on his own material (discussion #6).
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
   codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc
