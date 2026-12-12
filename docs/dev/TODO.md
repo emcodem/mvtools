@@ -44,7 +44,48 @@ NVOFA / NVENC); no new CUDA-only work. Cleaned up 2026-12-11 (the version before
     the same ~100 fps every run); with frames from RAM no drop in 24 runs (Vulkan 478-496, CUDA 340-446 fps). So:
     benchmark from RAM. Fix for users: `.Prefetch(1)` right after the source (one thread reads ahead in order): no
     drop in 24 runs (CUDA 378-436, Vulkan 396-485 fps, ~1-2 s more CPU); put it into the docs / script examples.
-  - Not measured on this build: Pascal / Ada (GT 1030, RTX 4060 Ti in the Linux test PC), Turing.
+  - Gap 2 on the RTX 4060 Ti (2026-12-11, HD deint, same session): Vulkan 409 vs CUDA 537 fps (76 %), chain_gpu 96 %.
+    Shader profiles (profile\vk4060\nsg): stalls per instruction are equal or lower on Vulkan, the kernels execute
+    more instructions (search cells +85 %, b2 +130 %, NNEDI3 nn_pre +55 %, ko_sharp +25 %, kobs +16 %). Gains so far
+    (branch vk-copy-engine, local): bus copies on the copy engines (424 -> 457 fps, desktop session); NNEDI3
+    cooperative-matrix path 14 -> 8 products per step; 03d6b95 8-bit search SADs on packed half lanes; ef104cf NNEDI3
+    prescreener on packed byte dot products (weights split into bytes), TemporalSoften SAD rows with word loads and wave
+    sums; 43d8bc4 / 3aee9b9 bob shimmer fix: byte min / max in 9-bit lanes, RemoveGrain 20 of interior words in 16-bit
+    lanes. All exact; together deint 409 -> 444 fps (83 % of CUDA 537, same session), chain_gpu 36.7 -> 37.6 (98 %).
+    (03d6b95 on devices without shaderFloat16: done 2026-12-12, see "Device features" below.) Remaining gaps per frame (us): kobs
+    ~+50 (59 registers vs 32), search cells ~+40
+    (block select = 64-bit cost math, ~50 us of 154), ko_sharp +40, cb_d1 / cb_c +31 / +26, NNEDI3 mma / pre ~+19 each.
+    MVG_VK_PIPESTATS=k_ prints the driver's register counts. Measured and dropped: packed-vector byte min / max, per-wave
+    queue atomics, hoisting the block context (the driver does these already).
+    Later on 2026-12-11 (same branch, local; CUDA same session 599-600 fps): f654a2b hot kernels read / write their
+    buffers by device address (RoBuf / RwBuf in mvc_common; a storage-buffer descriptor costs a range check at every
+    load and store in the driver's code, an address none; also cut registers: kobs 59 -> 30, cb_c 40 -> 30): 494 -> 507;
+    2ebe56b + 8620b39 unsigned division for non-negative indices (udiv / umod; a signed division compiles to a long
+    float sequence) and the TemporalSoften divisor once per thread: 507 -> 511 fps (85 % of CUDA). All exact.
+    The driver's machine code: profile\vk4060\nsg\pcsass.py disassembles the pipeline cache file (nvdisasm);
+    the CUDA side with cuobjdump -sass. Per-kernel gap now (us per frame, trace t_b1 vs CUDA nsys): search cells
+    +44 (79 registers vs 56: 3 blocks per SM vs 4) and cells_b2 +25 (96 bytes of spills), cb_c +27..52, cb_d1 +38
+    (the block loops recompute their bounds each row), kobs +39 (now 30 registers), ko_sharp +16, nn_mma +15
+    (87 registers vs 72). Tried and not usable: SPIR-V through Slang's GLSL route (no device pointers).
+    Then 5f84eda / aea1356: shifts instead of divisions for power-of-two block steps (cover in comp, the interpolated
+    predictor in gnsearch1; a division runs on the slow conversion / reciprocal unit): +1.6 %. Measured and dropped:
+    half-lane SAD sums taken out by a mask instead of a conversion (-0.5 .. -0.7 %), box positions by 3 selects
+    instead of a chain (0 %). On the 4060 Ti, same run after a
+    reboot: morning package 494, now 519, CUDA 595.5 fps (87 %).
+    2026-12-12 (search cells, all exact): registers / occupancy are not the limit (cells 79 -> 64 registers by a
+    smaller shared footprint: 0 %; b2 spills removed: 0 %); the kernels are issue-bound. be61810 byte pairs 0,2 / 1,3
+    for the half lanes (+0.6 %); f3c1bf0 the two-clip kernels run one body copy (-886 lines, same speed). No SPIR-V route
+    to a native 4-byte SAD (no absdiff op; byte-vector min / max is split by the driver; only the packed dot product
+    maps), so the half-lane form stays. The 5090 HD deint stage is host-bound (~34 % GPU load, 407-456 fps run to
+    run): kernel gains show on the 4060 Ti only.
+  - Device features (fee108d, 15a577e): the build records the SPIR-V capabilities of every kernel (an unknown one fails
+    the build), the host runs a kernel only with the features it enabled. The 8-bit search cells have a second build
+    without 16-bit floats (byte SADs), picked on devices without shaderFloat16 (GT 1030: 38.8 -> 40.4 fps, same
+    vectors). Test switch MVG_VK_F16=0; the search gate runs it (profile\vk4060\gate_ab.ps1 -NoF16).
+  - The generated CUDA changed with the 2026-12-11 / 12-12 commits (unsigned division, shifts, one body copy, 16-bit
+    cells branch) and was not built: the next release check must build CUDA and compare md5s.
+  - Pipeline cache: the file is written only >= 2 s after a pipeline is created; very short runs may never save it.
+  - Not measured on this build: Turing.
   Next: (1) re-run the vkcu1209 set on today's slang-port on the 5090 and a mid-range card (5060 Ti tester, A4000,
   RTX 5050, 4060 Ti); (2) find the deinterlace / search kernels behind gap 2 (per-kernel time, `MVG_VK_PROFILE=1`
   drains the queue per dispatch, so short kernels need unprofiled checks); (3) gap 1: proposal to the user: move the
@@ -205,6 +246,8 @@ Speed steps: todo_performance.md.
 - `MVBRIDGE_FALLBACK=nearest` measured per mapping against AviSynth+ (postponed by the user 2026-10-31).
 - Optional: nearest mappings to VS plugins when loaded (zsmooth, znedi3); QTGMC_gpu.avsi as a whole under VS.
 - Later: MRestoreVect of a stored file under VS (Gray8 clip).
+- Test scripts: GPU filters return token frames (CudaMCompensate) or a lite super with unwritten padding (CudaMSuper);
+  hash frames only after CudaDownload (or hash the vectors), else the md5 changes run to run (not a bug).
 
 ## Tests and release
 
@@ -212,7 +255,7 @@ Speed steps: todo_performance.md.
 - Golden dumps (`profile\golden`) predate upstream #59: 11 failures per 4:2:0 / 4:2:2 tag (f444 passes). Regenerate
   with the merged CPU build.
 - Old hardware: cooperative launch on Pascal (sm_61) and older drivers untested (GT 1030 in the Linux test PC);
-  Turing not run.
+  Turing not run. Vulkan on the GT 1030 (Linux, VapourSynth) runs the search with identical vectors (2026-12-12).
 - Not done from the first plan: R2-R8 test matrix for the GPU variant, R10 side-by-side by the user, R12 soak test
   (VRAM soak, teardown with frames in flight, TDR / watchdog on a busy desktop GPU).
 - Release timing 2026-12-01 vs 2026-11-27: Placebo PAL 11.4 -> 11.6 s, HD 8.5 -> 9.0 s (dominated by the CPU noise

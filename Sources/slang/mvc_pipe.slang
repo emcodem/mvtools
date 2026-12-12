@@ -42,7 +42,7 @@ public extension uint16_t : IPix
 // One output sample of a resampling program (AviSynth's C resampler): taps samples s[b + i * step] with the coefficients
 // c[cb + i]. 8-bit: 14-bit coefficients, rounder 1 << 13; 10..15-bit: 13-bit coefficients, rounder 1 << 12; 16-bit:
 // samples shifted to signed first and back after the sum.
-public int rs_sum8(StructuredBuffer<uint8_t> s, int b, int step, StructuredBuffer<int16_t> c, int cb, int taps)
+public int rs_sum8(RoBuf<uint8_t> s, int b, int step, RoBuf<int16_t> c, int cb, int taps)
 {
     int result = 1 << 13;
     for (int i = 0; i < taps; i++)
@@ -50,7 +50,7 @@ public int rs_sum8(StructuredBuffer<uint8_t> s, int b, int step, StructuredBuffe
     return clampi(result >> 14, 0, 255);
 }
 
-public int rs_sum16(StructuredBuffer<uint16_t> s, int b, int step, StructuredBuffer<int16_t> c, int cb, int taps, int bits)
+public int rs_sum16(RoBuf<uint16_t> s, int b, int step, RoBuf<int16_t> c, int cb, int taps, int bits)
 {
     const int limit = (1 << bits) - 1;
     const int bias = bits == 16 ? 32768 : 0;
@@ -62,7 +62,7 @@ public int rs_sum16(StructuredBuffer<uint16_t> s, int b, int step, StructuredBuf
     return clampi(result >> 13, 0, limit);
 }
 
-public int rs_sum<T : IPix>(StructuredBuffer<T> s, int b, int step, StructuredBuffer<int16_t> c, int cb, int taps, int bits)
+public int rs_sum<T : IPix>(RoBuf<T> s, int b, int step, RoBuf<int16_t> c, int cb, int taps, int bits)
 {
     if (sizeof(T) == 1)
     {
@@ -84,7 +84,7 @@ public int rs_sum<T : IPix>(StructuredBuffer<T> s, int b, int step, StructuredBu
 // ---- 4 neighbouring samples per thread -------------------------------------------------------------------------------
 // ld4: samples at..at + 3 of a plane from its uint word view w (the same buffer), reading only the words that hold
 // them (any sample alignment; the buffer start is word aligned)
-public void ld4<T : IPix>(StructuredBuffer<uint> w, int at, out int v[4])
+public void ld4<T : IPix>(RoBuf<uint> w, int at, out int v[4])
 {
     if (sizeof(T) == 1)
     {
@@ -114,7 +114,7 @@ public void ld4<T : IPix>(StructuredBuffer<uint> w, int at, out int v[4])
 }
 
 // the first n (1..4) samples: ld4 for n == 4, else per sample (the words past a row end may lie past the buffer)
-public void ld4n<T : IPix>(StructuredBuffer<T> s, StructuredBuffer<uint> w, int at, int n, out int v[4])
+public void ld4n<T : IPix>(RoBuf<T> s, RoBuf<uint> w, int at, int n, out int v[4])
 {
     if (n == 4)
     {
@@ -127,7 +127,7 @@ public void ld4n<T : IPix>(StructuredBuffer<T> s, StructuredBuffer<uint> w, int 
 
 // the first n (1..4) of v (values in range) to d at sample `at`: one word store where the position allows, else per
 // sample (dw: the Word4 view of d)
-public void st4n<T : IPix>(RWStructuredBuffer<T> d, RWStructuredBuffer<T.Word4> dw, int at, int n, int v[4])
+public void st4n<T : IPix>(RwBuf<T> d, RwBuf<T.Word4> dw, int at, int n, int v[4])
 {
     if (n == 4 && (at & 3) == 0)
     {
@@ -149,6 +149,15 @@ public int merge_w(int a, int b, int w, int inv, int bits, bool is16, bool simd)
     return (a * inv + b * w + 16384) >> 15;
 }
 
+// per-byte unsigned a >= b of two words as byte masks (0xff / 0): the low 7 bits compared in 8-bit lanes with a guard
+// bit (128 + a_lo - b_lo, no borrow into the next byte), then the top bits decide where they differ
+uint ge_u8x4(uint a, uint b)
+{
+    const uint t = (a | 0x80808080u) - (b & 0x7f7f7f7fu);
+    const uint ge = ((a & ~b) | (~(a ^ b) & t)) & 0x80808080u;
+    return (ge >> 7) * 0xffu;
+}
+
 // per-byte / per-halfword unsigned max and min of two words (CUDA __vmaxu4 / __vminu4 / __vmaxu2 / __vminu2)
 public uint vmax_u8x4(uint a, uint b)
 {
@@ -157,11 +166,8 @@ public uint vmax_u8x4(uint a, uint b)
     case cuda:
         __intrinsic_asm "__vmaxu4($0, $1)";
     default:
-        uint r = 0;
-        [ForceUnroll]
-        for (int k = 0; k < 32; k += 8)
-            r |= max((a >> k) & 0xffu, (b >> k) & 0xffu) << k;
-        return r;
+        const uint m = ge_u8x4(a, b);
+        return (a & m) | (b & ~m);
     }
 }
 public uint vmin_u8x4(uint a, uint b)
@@ -171,11 +177,8 @@ public uint vmin_u8x4(uint a, uint b)
     case cuda:
         __intrinsic_asm "__vminu4($0, $1)";
     default:
-        uint r = 0;
-        [ForceUnroll]
-        for (int k = 0; k < 32; k += 8)
-            r |= min((a >> k) & 0xffu, (b >> k) & 0xffu) << k;
-        return r;
+        const uint m = ge_u8x4(a, b);
+        return (b & m) | (a & ~m);
     }
 }
 public uint vmax_u16x2(uint a, uint b)

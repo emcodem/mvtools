@@ -57,8 +57,7 @@ nothing changes.
 - Slower than CUDA on the same NVIDIA card (RTX 5090, QTGMC SD Fast about 2.3 instead of 1.4 ms per frame).
 - Device: the first suitable discrete GPU, else any suitable one; `GpuDevice()` or `MVG_VK_DEVICE` picks another (see
   "Choosing the GPU"). `GpuDevice(log="stderr")` prints the choice on stderr.
-- CudaConvolution has its own Vulkan build, `CudaConvolution_vk.dll`: load it instead of `CudaConvolution.dll`, never
-  both (they register the same functions).
+- CudaConvolution: `CudaConvolution.dll` runs on Vulkan as well (same backend choice as the other GPU plugins).
 
 The GPU kernels are written in Slang and compiled to CUDA when `mvtools_cuda` is built, so the build needs `slangc`
 (CMake finds it or downloads the pinned release, README "Build Instructions"); nothing of Slang is needed at run time.
@@ -146,8 +145,8 @@ GpuDevice(log="stderr")     # keep the automatic / environment choice, only prin
 
 A GPU filter keeps its result in device memory. What it returns to AviSynth is a *token frame*: an ordinary frame of the
 declared format whose first luma bytes hold a `MvCudaTokenHeader` (magic `MVCUDATK`, the device frame's registry key, the
-filter and frame number that produced it, the format). Every 8th luma row of a token frame is black, so a filter that
-does not understand tokens shows obvious stripes, not a plausible picture.
+filter and frame number that produced it, the format). Only the header is written; the rest of the frame is left
+untouched, so its pixels are meaningless until `CudaDownload` turns the token into a normal frame.
 
 - **Readers.** Every `Cuda*` function reads token frames and uses the device frame directly. Of the CPU filters, `MSuper`,
   `MCompensate`, `MDegrain1..6`, `MAnalyse`, `MRecalculate` and `MFlowFps` accept token frames too and download the
@@ -604,7 +603,9 @@ read. In the patched script, `global QTGMC_gpu = true` after the `Import` runs t
 search clip, the motion analysis, NNEDI3 and the output side. The sub-switches `QTGMC_gpu_search`, `QTGMC_gpu_edi` and
 `QTGMC_gpu_out` are only for putting one part back on the CPU (tests, comparisons): a switch the script never sets follows
 `QTGMC_gpu`, an explicit `global QTGMC_gpu_edi = false` (etc.) keeps that part on the CPU. The GPU search clip and the GPU NNEDI3
-need cudafilters.dll; without it the script stops with an error that names the switch to set to false. The motion
+need cudafilters.dll; without it the script stops with an error that names the switch to set to false. With
+`QTGMC_gpu` each QTGMC call raises `SetMemoryMax` by 80 frames of its frame size per thread (`QTGMC_gpu_mem_threads`,
+default 10; a larger value set by the script stays), as AviSynth's frame cache must hold the GPU chain's frames. The motion
 analysis goes through the wrappers `QTGMC_MSuper` / `QTGMC_MAnalyse` / `QTGMC_MRecalculate` (the `Cuda*` function with
 `QTGMC_gpu`, the CPU filter otherwise); the GPU output side calls CudaMSuper / CudaMCompensate / CudaMDegrain directly.
 CudaMAnalyse always runs the wavefront search (`meander=false`): its result equals the CPU QTGMC with

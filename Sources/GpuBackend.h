@@ -94,8 +94,8 @@ public:
   // f itself, or when it is a token frame its picture downloaded into a new frame (for CPU code); throws when the device
   // frame cannot be made again
   PVideoFrame resolve_frame(const PVideoFrame &f, const VideoInfo &vi, IScriptEnvironment *env);
-  // writes a token header into the start of the luma plane of a new frame, and black rows every 8 rows below it (as
-  // cudafilters does: a filter that does not understand tokens shows obvious stripes, not a plausible picture)
+  // writes a token header into the start of the luma plane of a new frame; the rest of the frame is left untouched
+  // (not even cleared: a token frame costs no memory traffic beyond the header)
   static void write_token(PVideoFrame &dst, const MvCudaTokenHeader &h);
 
   // One input picture of a GPU call (usage rule: token frames in -> token frames out,

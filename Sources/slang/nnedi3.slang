@@ -20,10 +20,6 @@ import mvc_pipe;
 typealias NnMA = linalg::CoopMat<int8_t, MemoryScope.Subgroup, 16, 32, linalg::CoopMatMatrixUse.MatrixA>;
 typealias NnMB = linalg::CoopMat<int8_t, MemoryScope.Subgroup, 32, 8, linalg::CoopMatMatrixUse.MatrixB>;
 typealias NnMC = linalg::CoopMat<int32_t, MemoryScope.Subgroup, 16, 8, linalg::CoopMatMatrixUse.MatrixAccumulator>;
-// per wave (at most 4 per group): the B bytes of a k step (high, then low; column-major, 64 words each) and one stored
-// accumulator (16 x 8)
-groupshared uint nn_cm_b[4 * 128];
-groupshared int nn_cm_c[4 * 128];
 #endif
 
 // ---- helpers -------------------------------------------------------------------------------------------------------
@@ -63,6 +59,19 @@ int dp2a_hi(uint w, uint v, int c)
 int dot_i16(uint w, uint v, int c)
 {
     return c + ((int(w) << 16) >> 16) * ((int(v) << 16) >> 16) + (int(w) >> 16) * (int(v) >> 16);
+}
+
+// packed 2-way int16 x byte products in one instruction (dp2a); elsewhere the 8-bit prescreener splits each weight into
+// bytes for the packed 4-way byte dot product
+bool has_dp2a()
+{
+    __target_switch
+    {
+    case cuda:
+        return true;
+    default:
+        return false;
+    }
 }
 
 int sx8(uint v, int k) { return (int(v << (24 - k))) >> 24; }
@@ -140,7 +149,7 @@ int4 mma_s8u8(int4 c, uint4 a, uint b0, uint b1)
 }
 
 // the CPU's rcpps for x >= tiny normal positive: the mantissa from the table, the exponent mirrored
-float rcp_hw(StructuredBuffer<uint> tab, float x)
+float rcp_hw(RoBuf<uint> tab, float x)
 {
     const uint u = asuint(x);
     const int e = int(u >> 23) - 127;
@@ -148,7 +157,7 @@ float rcp_hw(StructuredBuffer<uint> tab, float x)
     return asfloat(r - (uint(e) << 23));
 }
 // rsqrtps for positive normal x: x = y * 4^k with y in [1, 4), result = rsqrt(y) * 2^-k
-float rsq_hw(StructuredBuffer<uint> tab, float x)
+float rsq_hw(RoBuf<uint> tab, float x)
 {
     const uint u = asuint(x);
     const int e = int(u >> 23) - 127;
@@ -185,7 +194,7 @@ struct NnNet
 };
 
 // sample of field line L (frame row 2 * L + off), column c, both reflected as the plugin's padding
-int fld<T : IPix>(StructuredBuffer<T> src, NnPlanes pl, int p, int off, int L, int c)
+int fld<T : IPix>(RoBuf<T> src, NnPlanes pl, int p, int off, int L, int c)
 {
     const int nl = pl.height[p] >> 1;
     L = reflect(L, nl);
@@ -210,7 +219,7 @@ int cast_scale(float acc, int qual, int vmin, int vmax)
 }
 
 // e0 (exp approximation) and elliott of one softmax / elliott neuron pair, accumulated into one ymm lane
-void neuron_pair(StructuredBuffer<uint> rcp_tab, float t0, float t1, inout float lw, inout float lv)
+void neuron_pair(RoBuf<uint> rcp_tab, float t0, float t1, inout float lw, inout float lv)
 {
     float xe = t0 < 80.0f ? t0 : 80.0f;
     xe = xe > -80.0f ? xe : -80.0f;
@@ -221,7 +230,7 @@ void neuron_pair(StructuredBuffer<uint> rcp_tab, float t0, float t1, inout float
 }
 
 // the end of one quality: horizontal sums (l0 + l4) + (l2 + l6) + ((l1 + l5) + (l3 + l7)), weighted average
-float quality_end(StructuredBuffer<uint> rcp_tab, float lw[8], float lv[8], float sd, float mean, float acc)
+float quality_end(RoBuf<uint> rcp_tab, float lw[8], float lv[8], float sd, float mean, float acc)
 {
     const float aw0 = lw[0] + lw[4], aw1 = lw[1] + lw[5], aw2 = lw[2] + lw[6], aw3 = lw[3] + lw[7];
     const float av0 = lv[0] + lv[4], av1 = lv[1] + lv[5], av2 = lv[2] + lv[6], av3 = lv[3] + lv[7];
@@ -248,9 +257,9 @@ int tile_at<T : IPix>(int y, int x)
     return int((nn_tile[y][x >> 1] >> (16 * (x & 1))) & 0xffffu);
 }
 
-void nn_pre<T : IPix>(int tid, int bx, int r, int p, StructuredBuffer<T> src, RWStructuredBuffer<T> dst,
-    StructuredBuffer<uint> pre_w, StructuredBuffer<float> pre_f, StructuredBuffer<uint> rcp_tab, NnPlanes pl, int off,
-    RWStructuredBuffer<uint> queue, RWStructuredBuffer<uint> counts, int cidx, int cnext)
+void nn_pre<T : IPix>(int tid, int bx, int r, int p, RoBuf<T> src, RwBuf<T> dst,
+    RoBuf<uint> pre_w, RoBuf<float> pre_f, RoBuf<uint> rcp_tab, NnPlanes pl, int off,
+    RwBuf<uint> queue, RWStructuredBuffer<uint> counts, int cidx, int cnext)
 {
     const int base = bx * PRE_NT, c = base + tid;
     if ((c | r | p) == 0)
@@ -269,7 +278,7 @@ void nn_pre<T : IPix>(int tid, int bx, int r, int p, StructuredBuffer<T> src, RW
     const int spw = 4 / int(sizeof(T)), wr = PRE_TW / spw;
     for (int i = tid; i < 4 * wr; i += PRE_NT)
     {
-        const int y = i / wr, xw = i - y * wr;
+        const int y = udiv(i, wr), xw = i - y * wr;
         uint word = 0;
         [ForceUnroll]
         for (int e = 0; e < 4; e++)
@@ -279,8 +288,24 @@ void nn_pre<T : IPix>(int tid, int bx, int r, int p, StructuredBuffer<T> src, RW
         }
         nn_tile[y][xw] = word;
     }
-    for (int i = tid; i < 4 * 32; i += PRE_NT)
-        nn_sw[i >> 5][i & 31] = pre_w[i]; // words 32 .. 35 of a row unused
+    const bool split = sizeof(T) == 1 && !has_dp2a();
+    if (split)
+    {
+        // neuron j's 64 int16 weights w = 256 hi + lo as bytes: row j words 0 .. 15 the bytes hi + 128, words 16 .. 31
+        // the bytes lo, 4 columns per word as the tile
+        for (int i = tid; i < 4 * 32; i += PRE_NT)
+        {
+            const int j = i >> 5, hl = (i >> 4) & 1, k = i & 15;
+            const uint w0 = pre_w[j * 32 + 2 * k], w1 = pre_w[j * 32 + 2 * k + 1];
+            const uint s = hl == 0 ? 8u : 0u;
+            const uint v = ((w0 >> s) & 0xffu) | (((w0 >> (16u + s)) & 0xffu) << 8) | (((w1 >> s) & 0xffu) << 16)
+                | (((w1 >> (16u + s)) & 0xffu) << 24);
+            nn_sw[j][hl * 16 + k] = hl == 0 ? v ^ 0x80808080u : v;
+        }
+    }
+    else
+        for (int i = tid; i < 4 * 32; i += PRE_NT)
+            nn_sw[i >> 5][i & 31] = pre_w[i]; // words 32 .. 35 of a row unused
     GroupMemoryBarrierWithGroupSync();
     const int tc = c - base + 6; // tile column of c
 
@@ -303,24 +328,45 @@ void nn_pre<T : IPix>(int tid, int bx, int r, int p, StructuredBuffer<T> src, RW
     const int gx = c & ~3, lane = c & 3;
     const int wb = (gx - base) / spw; // first word of the 16 columns in a tile row
     int sj = 0;
-    [ForceUnroll]
-    for (int y = 0; y < 4; y++)
+    if (split)
     {
-        if (sizeof(T) == 1)
+        // sum w v = 256 (sum (hi + 128) v - 128 sum v) + sum lo v, every term exact
+        uint sh = 0, sl = 0, sv = 0;
+        [ForceUnroll]
+        for (int y = 0; y < 4; y++)
         {
             [ForceUnroll]
             for (int q = 0; q < 4; q++)
             {
                 const uint v = nn_tile[y][wb + q];
-                sj = dp2a_lo(nn_sw[lane][y * 8 + 2 * q], v, sj);
-                sj = dp2a_hi(nn_sw[lane][y * 8 + 2 * q + 1], v, sj);
+                sh = dot4add_u8packed(nn_sw[lane][y * 4 + q], v, sh);
+                sl = dot4add_u8packed(nn_sw[lane][16 + y * 4 + q], v, sl);
+                sv = dot4add_u8packed(v, 0x01010101u, sv);
             }
         }
-        else
+        sj = int(256u * sh - 32768u * sv + sl);
+    }
+    else
+    {
+        [ForceUnroll]
+        for (int y = 0; y < 4; y++)
         {
-            [ForceUnroll]
-            for (int q = 0; q < 8; q++)
-                sj = dot_i16(nn_sw[lane][y * 8 + q], nn_tile[y][wb + q], sj);
+            if (sizeof(T) == 1)
+            {
+                [ForceUnroll]
+                for (int q = 0; q < 4; q++)
+                {
+                    const uint v = nn_tile[y][wb + q];
+                    sj = dp2a_lo(nn_sw[lane][y * 8 + 2 * q], v, sj);
+                    sj = dp2a_hi(nn_sw[lane][y * 8 + 2 * q + 1], v, sj);
+                }
+            }
+            else
+            {
+                [ForceUnroll]
+                for (int q = 0; q < 8; q++)
+                    sj = dot_i16(nn_sw[lane][y * 8 + q], nn_tile[y][wb + q], sj);
+            }
         }
     }
     const float t = float(sj) * pre_f[lane] + pre_f[4 + lane];
@@ -376,8 +422,8 @@ struct NnSh144 : INnSh
 }
 
 // the dot products, float steps and weighted average of one quality (softmax neuron j and elliott neuron nns + j)
-float pred_quality<T : IPix, S : INnSh>(int tid, StructuredBuffer<uint4> w, StructuredBuffer<float> sc,
-    StructuredBuffer<float> bi, StructuredBuffer<uint> rcp_tab, NnNet net, float istd, float sd, float mean, float acc)
+float pred_quality<T : IPix, S : INnSh>(int tid, RoBuf<uint4> w, RoBuf<float> sc,
+    RoBuf<float> bi, RoBuf<uint> rcp_tab, NnNet net, float istd, float sd, float mean, float acc)
 {
     const int nns = net.nns, asize = net.asize;
     float lw[8], lv[8];
@@ -421,9 +467,9 @@ float pred_quality<T : IPix, S : INnSh>(int tid, StructuredBuffer<uint4> w, Stru
 
 // the qualities in turn. CUDA: one copy of the quality code, the quality's buffers selected per round. Other targets
 // cannot select buffers at run time (SPIR-V): the two calls written out
-float pred_qualities<T : IPix, S : INnSh>(int tid, StructuredBuffer<uint4> w_q0, StructuredBuffer<float> sc_q0,
-    StructuredBuffer<float> bi_q0, StructuredBuffer<uint4> w_q1, StructuredBuffer<float> sc_q1, StructuredBuffer<float> bi_q1,
-    StructuredBuffer<uint> rcp_tab, NnNet net, float istd, float sd, float mean)
+float pred_qualities<T : IPix, S : INnSh>(int tid, RoBuf<uint4> w_q0, RoBuf<float> sc_q0,
+    RoBuf<float> bi_q0, RoBuf<uint4> w_q1, RoBuf<float> sc_q1, RoBuf<float> bi_q1,
+    RoBuf<uint> rcp_tab, NnNet net, float istd, float sd, float mean)
 {
     __target_switch
     {
@@ -431,9 +477,9 @@ float pred_qualities<T : IPix, S : INnSh>(int tid, StructuredBuffer<uint4> w_q0,
         float acc = 0.0f;
         for (int q = 0; q < net.qual; q++)
         {
-            const StructuredBuffer<uint4> wq = q != 0 ? w_q1 : w_q0;
-            const StructuredBuffer<float> scq = q != 0 ? sc_q1 : sc_q0;
-            const StructuredBuffer<float> biq = q != 0 ? bi_q1 : bi_q0;
+            const RoBuf<uint4> wq = q != 0 ? w_q1 : w_q0;
+            const RoBuf<float> scq = q != 0 ? sc_q1 : sc_q0;
+            const RoBuf<float> biq = q != 0 ? bi_q1 : bi_q0;
             acc = pred_quality<T, S>(tid, wq, scq, biq, rcp_tab, net, istd, sd, mean, acc);
         }
         return acc;
@@ -445,10 +491,10 @@ float pred_qualities<T : IPix, S : INnSh>(int tid, StructuredBuffer<uint4> w_q0,
     }
 }
 
-void nn_pred<T : IPix, S : INnSh>(int tid, int bx, int nblocks, StructuredBuffer<T> src, RWStructuredBuffer<T> dst,
-    StructuredBuffer<uint4> w_q0, StructuredBuffer<float> sc_q0, StructuredBuffer<float> bi_q0, StructuredBuffer<uint4> w_q1,
-    StructuredBuffer<float> sc_q1, StructuredBuffer<float> bi_q1, StructuredBuffer<uint> rcp_tab,
-    StructuredBuffer<uint> rsq_tab, NnNet net, NnPlanes pl, int off, StructuredBuffer<uint> queue,
+void nn_pred<T : IPix, S : INnSh>(int tid, int bx, int nblocks, RoBuf<T> src, RwBuf<T> dst,
+    RoBuf<uint4> w_q0, RoBuf<float> sc_q0, RoBuf<float> bi_q0, RoBuf<uint4> w_q1,
+    RoBuf<float> sc_q1, RoBuf<float> bi_q1, RoBuf<uint> rcp_tab,
+    RoBuf<uint> rsq_tab, NnNet net, NnPlanes pl, int off, RoBuf<uint> queue,
     RWStructuredBuffer<uint> counts, int cidx)
 {
     const int spw = 4 / int(sizeof(T));
@@ -522,9 +568,17 @@ interface IShw
     static uint ld(int i);
     static void st(int i, uint v);
     static NnMA lda(int i, int stride); // 16 window rows of 32 bytes from word i, rows stride words apart
+    // the _cm products' scratch, 128 words per wave: the B bytes of a k step (high, then low; column-major, 64 words
+    // each), later one stored accumulator (16 x 8). Its own array (CM words, sized with the group's waves), so only the
+    // _cm entry points hold it
+    static void stb(int i, uint v);
+    static uint ldc(int i);
+    static NnMB ldb(int i);         // 8 columns of 32 bytes (column-major) from scratch word i
+    static void stc(int i, NnMC m); // an accumulator row-major from scratch word i (rows 8 words apart)
 }
-#define NN_SHW(NAME, WORDS) \
+#define NN_SHW(NAME, WORDS, CM) \
 groupshared uint NAME##_a[WORDS]; \
+groupshared uint NAME##_c[CM]; \
 struct NAME : IShw \
 { \
     static uint ld(int i) { return NAME##_a[i]; } \
@@ -533,6 +587,10 @@ struct NAME : IShw \
     { \
         return NnMA.Load<linalg::CoopMatMatrixLayout.RowMajor>(NAME##_a, i, stride); \
     } \
+    static void stb(int i, uint v) { NAME##_c[i] = v; } \
+    static uint ldc(int i) { return NAME##_c[i]; } \
+    static NnMB ldb(int i) { return NnMB.Load<linalg::CoopMatMatrixLayout.ColumnMajor>(NAME##_c, i, 8); } \
+    static void stc(int i, NnMC m) { m.Store<linalg::CoopMatMatrixLayout.RowMajor>(NAME##_c, i, 8); } \
 }
 #else
 interface IShw
@@ -540,7 +598,7 @@ interface IShw
     static uint ld(int i);
     static void st(int i, uint v);
 }
-#define NN_SHW(NAME, WORDS) \
+#define NN_SHW(NAME, WORDS, CM) \
 groupshared uint NAME##_a[WORDS]; \
 struct NAME : IShw \
 { \
@@ -549,25 +607,25 @@ struct NAME : IShw \
 }
 #endif
 // 16 rows of (KS * 32 + 16) / 4 words per sample part (16-bit: 4 waves)
-NN_SHW(Shw1_1, 16 * 12)
-NN_SHW(Shw1_2, 16 * 20)
-NN_SHW(Shw1_3, 16 * 28)
-NN_SHW(Shw1_4, 16 * 36)
-NN_SHW(Shw1_6, 16 * 52)
-NN_SHW(Shw1_9, 16 * 76)
-NN_SHW(Shw2_1, 4 * 32 * 12)
-NN_SHW(Shw2_2, 4 * 32 * 20)
-NN_SHW(Shw2_3, 4 * 32 * 28)
-NN_SHW(Shw2_4, 4 * 32 * 36)
-NN_SHW(Shw2_6, 4 * 32 * 52)
-NN_SHW(Shw2_9, 4 * 32 * 76)
+NN_SHW(Shw1_1, 16 * 12, 128)
+NN_SHW(Shw1_2, 16 * 20, 128)
+NN_SHW(Shw1_3, 16 * 28, 128)
+NN_SHW(Shw1_4, 16 * 36, 128)
+NN_SHW(Shw1_6, 16 * 52, 128)
+NN_SHW(Shw1_9, 16 * 76, 128)
+NN_SHW(Shw2_1, 4 * 32 * 12, 4 * 128)
+NN_SHW(Shw2_2, 4 * 32 * 20, 4 * 128)
+NN_SHW(Shw2_3, 4 * 32 * 28, 4 * 128)
+NN_SHW(Shw2_4, 4 * 32 * 36, 4 * 128)
+NN_SHW(Shw2_6, 4 * 32 * 52, 4 * 128)
+NN_SHW(Shw2_9, 4 * 32 * 76, 4 * 128)
 
 // the byte-part dot products of lane (g, t) for neuron group jt, in the tensor core accumulator layout: ds / de[part][x]
 // for the softmax / elliott neuron of column 2t + (x & 1) and pixel g + 8 (x >> 1); parts: sample low bytes x weight
 // high bytes, low x low, then (16 bit) high x high, high x low. CUDA: m16n8k32 tensor core products of the A fragments
 // a. Other targets: plain byte dot products of the pixel's window rows (wave window at wo) with the weight words of
 // that column; the same int32 sums (wrapping integer adds do not depend on the order)
-void mma_sums<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS], int wo, StructuredBuffer<uint4> wmma,
+void mma_sums<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS], int wo, RoBuf<uint4> wmma,
     int jt, out int4 ds[2 * NP], out int4 de[2 * NP])
 {
     [ForceUnroll]
@@ -642,56 +700,69 @@ void mma_sums<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS], in
 #if defined(MVG_TAB_INDIRECT)
 // mma_sums as cooperative-matrix products (the _cm entry points). Only signed x signed int8 products: an unsigned byte
 // x is (x - 128) + 128, so low-byte products get the corrections 128 x (column sums of B) / 128 x (row sums of A), each
-// as two products with a matrix of 64s; u8 x u8 also the constant 32 x 128 x 128 per k step. The same int32 sums as
+// as one product with a matrix of -128s, subtracted; u8 x u8 also the constant 32 x 128 x 128 per k step. The row sum
+// corrections depend on the window only: mma_rows_cm makes them once for all neuron groups. The same int32 sums as
 // mma_sums (wrapping adds). Results go through the wave's scratch into the tensor core accumulator layout.
-void mma_sums_cm<let KS : int, let NP : int, S : IShw>(int lane, int wo, StructuredBuffer<uint4> wmma, int jt,
-    out int4 ds[2 * NP], out int4 de[2 * NP])
+// rl, rh: -128 x the row sums of the low bytes (as x - 128) / of the high bytes, over all k steps
+void mma_rows_cm<let KS : int, let NP : int, S : IShw>(int wo, out NnMC rl, out NnMC rh)
 {
-    const int SW = (KS * 32 + 16) / 4, wv = wo / (NP * 16 * SW), g = lane >> 2, t = lane & 3;
+    const int SW = (KS * 32 + 16) / 4;
+    const NnMA m128a = NnMA(int8_t(-128));
+    const NnMB m128b = NnMB(int8_t(-128));
+    rl = NnMC(int32_t(0));
+    rh = NnMC(int32_t(0));
+    for (int ks = 0; ks < KS; ks++)
+    {
+        rl = linalg::coopMatMulAdd<int32_t, false>(S.lda(wo + ks * 8, SW) + m128a, m128b, rl);
+        if (NP == 2)
+            rh = linalg::coopMatMulAdd<int32_t, false>(S.lda(wo + 16 * SW + ks * 8, SW), m128b, rh);
+    }
+}
+void mma_sums_cm<let KS : int, let NP : int, S : IShw>(int lane, int wo, RoBuf<uint4> wmma, int jt,
+    NnMC rl, NnMC rh, out int4 ds[2 * NP], out int4 de[2 * NP])
+{
+    const int SW = (KS * 32 + 16) / 4, wv = udiv(wo, NP * 16 * SW), g = lane >> 2, t = lane & 3;
     const int bo = wv * 128, co = wv * 128;
-    const NnMA c64a = NnMA(int8_t(64)), m128a = NnMA(int8_t(-128));
-    const NnMB c64b = NnMB(int8_t(64)), m128b = NnMB(int8_t(-128));
+    const NnMA m128a = NnMA(int8_t(-128));
+    const NnMB m128b = NnMB(int8_t(-128));
+    const NnMC zero = NnMC(int32_t(0));
     NnMC acc[2][4];
     [ForceUnroll]
     for (int e = 0; e < 2; e++)
     {
-        acc[e][0] = NnMC(int32_t(0));
-        acc[e][1] = NnMC(int32_t(KS * 32 * 128 * 128));
-        acc[e][2] = NnMC(int32_t(0));
-        acc[e][3] = NnMC(int32_t(0));
+        acc[e][0] = zero;
+        acc[e][1] = NnMC(int32_t(KS * 32 * 128 * 128)) - rl;
+        acc[e][2] = zero;
+        acc[e][3] = zero - rh;
     }
     for (int ks = 0; ks < KS; ks++)
     {
         const NnMA alo = S.lda(wo + ks * 8, SW) + m128a; // low bytes x as x - 128
-        const NnMC rlo = linalg::coopMatMulAdd<int32_t, false>(alo, c64b, linalg::coopMatMulAdd<int32_t, false>(alo, c64b, NnMC(int32_t(0))));
-        NnMA ahi = c64a;
-        NnMC rhi = NnMC(int32_t(0));
+        NnMA ahi = m128a;
         if (NP == 2)
-        {
             ahi = S.lda(wo + 16 * SW + ks * 8, SW);
-            rhi = linalg::coopMatMulAdd<int32_t, false>(ahi, c64b, linalg::coopMatMulAdd<int32_t, false>(ahi, c64b, rhi));
-        }
         [ForceUnroll]
         for (int e = 0; e < 2; e++)
         {
             // the lane's B fragment (column g: high bytes of taps 4t.. / 16 + 4t.., low bytes the same) column-major
             const uint4 b = wmma[((jt * 2 + e) * KS + ks) * 32 + lane];
             wave_sync();
-            nn_cm_b[bo + g * 8 + t] = b.x;
-            nn_cm_b[bo + g * 8 + 4 + t] = b.y;
-            nn_cm_b[bo + 64 + g * 8 + t] = b.z;
-            nn_cm_b[bo + 64 + g * 8 + 4 + t] = b.w;
+            S.stb(bo + g * 8 + t, b.x);
+            S.stb(bo + g * 8 + 4 + t, b.y);
+            S.stb(bo + 64 + g * 8 + t, b.z);
+            S.stb(bo + 64 + g * 8 + 4 + t, b.w);
             wave_sync();
-            const NnMB bh = NnMB.Load<linalg::CoopMatMatrixLayout.ColumnMajor>(nn_cm_b, bo, 8);
-            const NnMB bl = NnMB.Load<linalg::CoopMatMatrixLayout.ColumnMajor>(nn_cm_b, bo + 64, 8) + m128b;
-            acc[e][0] = linalg::coopMatMulAdd<int32_t, false>(alo, bh, linalg::coopMatMulAdd<int32_t, false>(c64a, bh,
-                linalg::coopMatMulAdd<int32_t, false>(c64a, bh, acc[e][0])));
-            acc[e][1] = linalg::coopMatMulAdd<int32_t, false>(alo, bl, linalg::coopMatMulAdd<int32_t, false>(c64a, bl,
-                linalg::coopMatMulAdd<int32_t, false>(c64a, bl, acc[e][1]))) + rlo;
+            const NnMB bh = S.ldb(bo);
+            const NnMB bl = S.ldb(bo + 64) + m128b;
+            // + 128 x the column sums of B: - (-128 x them)
+            acc[e][0] = linalg::coopMatMulAdd<int32_t, false>(alo, bh, acc[e][0])
+                - linalg::coopMatMulAdd<int32_t, false>(m128a, bh, zero);
+            acc[e][1] = linalg::coopMatMulAdd<int32_t, false>(alo, bl, acc[e][1])
+                - linalg::coopMatMulAdd<int32_t, false>(m128a, bl, zero);
             if (NP == 2)
             {
                 acc[e][2] = linalg::coopMatMulAdd<int32_t, false>(ahi, bh, acc[e][2]);
-                acc[e][3] = linalg::coopMatMulAdd<int32_t, false>(ahi, bl, acc[e][3]) + rhi;
+                acc[e][3] = linalg::coopMatMulAdd<int32_t, false>(ahi, bl, acc[e][3]);
             }
         }
     }
@@ -702,12 +773,12 @@ void mma_sums_cm<let KS : int, let NP : int, S : IShw>(int lane, int wo, Structu
         for (int u = 0; u < 2 * NP; u++)
         {
             wave_sync();
-            acc[e][u].Store<linalg::CoopMatMatrixLayout.RowMajor>(nn_cm_c, co, 8);
+            S.stc(co, acc[e][u]);
             wave_sync();
             int4 v;
             [ForceUnroll]
             for (int x = 0; x < 4; x++)
-                v[x] = nn_cm_c[co + (g + 8 * (x >> 1)) * 8 + 2 * t + (x & 1)];
+                v[x] = int(S.ldc(co + (g + 8 * (x >> 1)) * 8 + 2 * t + (x & 1)));
             if (e == 0)
                 ds[u] = v;
             else
@@ -718,19 +789,24 @@ void mma_sums_cm<let KS : int, let NP : int, S : IShw>(int lane, int wo, Structu
 #endif
 
 float mma_quality<let KS : int, let NP : int, S : IShw, let COOP : bool>(int lane, uint4 a[2][KS], int wo,
-    StructuredBuffer<uint4> wmma,
-    StructuredBuffer<float2> sc2, StructuredBuffer<float2> bi2, StructuredBuffer<uint> rcp_tab, int nns, float istd0,
+    RoBuf<uint4> wmma,
+    RoBuf<float2> sc2, RoBuf<float2> bi2, RoBuf<uint> rcp_tab, int nns, float istd0,
     float istd1, float sd_f, float mean_f, float acc)
 {
     const int g = lane >> 2, t = lane & 3;
     float lw00 = 0.0f, lw01 = 0.0f, lw10 = 0.0f, lw11 = 0.0f; // [pixel][column]
     float lv00 = 0.0f, lv01 = 0.0f, lv10 = 0.0f, lv11 = 0.0f;
+#if defined(MVG_TAB_INDIRECT)
+    NnMC rl = NnMC(int32_t(0)), rh = NnMC(int32_t(0));
+    if (COOP)
+        mma_rows_cm<KS, NP, S>(wo, rl, rh);
+#endif
     for (int jt = 0; jt < nns / 8; jt++)
     {
         int4 ds[2 * NP], de[2 * NP];
 #if defined(MVG_TAB_INDIRECT)
         if (COOP)
-            mma_sums_cm<KS, NP, S>(lane, wo, wmma, jt, ds, de);
+            mma_sums_cm<KS, NP, S>(lane, wo, wmma, jt, rl, rh, ds, de);
         else
 #endif
             mma_sums<KS, NP, S>(lane, a, wo, wmma, jt, ds, de);
@@ -779,11 +855,11 @@ float mma_quality<let KS : int, let NP : int, S : IShw, let COOP : bool>(int lan
     return quality_end(rcp_tab, W, V, sd_f, mean_f, acc);
 }
 
-void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int, let COOP : bool>(int tid, int bx, int nblocks, StructuredBuffer<T> src,
-    RWStructuredBuffer<T> dst, StructuredBuffer<uint4> m_q0, StructuredBuffer<float2> sc_q0, StructuredBuffer<float2> bi_q0,
-    StructuredBuffer<uint4> m_q1, StructuredBuffer<float2> sc_q1, StructuredBuffer<float2> bi_q1,
-    StructuredBuffer<uint> rcp_tab, StructuredBuffer<uint> rsq_tab, NnNet net, NnPlanes pl, int off,
-    StructuredBuffer<uint> queue, RWStructuredBuffer<uint> counts, int cidx)
+void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int, let COOP : bool>(int tid, int bx, int nblocks, RoBuf<T> src,
+    RwBuf<T> dst, RoBuf<uint4> m_q0, RoBuf<float2> sc_q0, RoBuf<float2> bi_q0,
+    RoBuf<uint4> m_q1, RoBuf<float2> sc_q1, RoBuf<float2> bi_q1,
+    RoBuf<uint> rcp_tab, RoBuf<uint> rsq_tab, NnNet net, NnPlanes pl, int off,
+    RoBuf<uint> queue, RWStructuredBuffer<uint> counts, int cidx)
 {
     const int NP = sizeof(T) == 1 ? 1 : 2; // sample parts: low bytes, high bytes (16-bit samples)
     const int SW = (KS * 32 + 16) / 4;     // window row stride in words: the 8 rows of a fragment load on other banks
@@ -805,7 +881,7 @@ void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int, let COOP : bool>
             const int x0 = c - ((xdia >> 1) - 1);
             for (int m = h; m < asize / 4; m += 2)
             {
-                const int k0 = 4 * m, y = k0 / xdia, x = k0 - y * xdia;
+                const int k0 = 4 * m, y = udiv(k0, xdia), x = k0 - y * xdia;
                 uint lo = 0, hi = 0;
                 [ForceUnroll]
                 for (int b = 0; b < 4; b++)
@@ -861,9 +937,9 @@ void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int, let COOP : bool>
             acc = 0.0f;
             for (int q = 0; q < net.qual; q++)
             {
-                const StructuredBuffer<uint4> mq = q != 0 ? m_q1 : m_q0;
-                const StructuredBuffer<float2> scq = q != 0 ? sc_q1 : sc_q0;
-                const StructuredBuffer<float2> biq = q != 0 ? bi_q1 : bi_q0;
+                const RoBuf<uint4> mq = q != 0 ? m_q1 : m_q0;
+                const RoBuf<float2> scq = q != 0 ? sc_q1 : sc_q0;
+                const RoBuf<float2> biq = q != 0 ? bi_q1 : bi_q0;
                 acc = mma_quality<KS, NP, S, COOP>(lane, a, wo, mq, scq, biq, rcp_tab, nns, istd0, istd1, sd_f, mean_f, acc);
             }
         default:
@@ -885,9 +961,9 @@ void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int, let COOP : bool>
 // ---- entry points ----------------------------------------------------------------------------------------------------
 #define NN_PRE_ENTRY(SUF, T) \
 [shader("compute")] [numthreads(PRE_NT, 1, 1)] \
-void k_nn_pre_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> src, \
-    uniform RWStructuredBuffer<T> dst, uniform StructuredBuffer<uint> pre_w, uniform StructuredBuffer<float> pre_f, \
-    uniform StructuredBuffer<uint> rcp_tab, uniform NnPlanes pl, uniform int off, uniform RWStructuredBuffer<uint> queue, \
+void k_nn_pre_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> src, \
+    uniform RwBuf<T> dst, uniform RoBuf<uint> pre_w, uniform RoBuf<float> pre_f, \
+    uniform RoBuf<uint> rcp_tab, uniform NnPlanes pl, uniform int off, uniform RwBuf<uint> queue, \
     uniform RWStructuredBuffer<uint> counts, uniform int cidx, uniform int cnext) \
 { \
     nn_pre<T>(int(tid.x), int(gid.x), int(gid.y), int(gid.z), src, dst, pre_w, pre_f, rcp_tab, pl, off, queue, counts, \
@@ -896,11 +972,11 @@ void k_nn_pre_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, unifor
 
 #define NN_PRED_ENTRY(SUF, T, CAP) \
 [shader("compute")] [numthreads(PRED_NT, 1, 1)] \
-void k_nn_pred_##SUF##_c##CAP(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> src, \
-    uniform RWStructuredBuffer<T> dst, uniform StructuredBuffer<uint4> w_q0, uniform StructuredBuffer<float> sc_q0, \
-    uniform StructuredBuffer<float> bi_q0, uniform StructuredBuffer<uint4> w_q1, uniform StructuredBuffer<float> sc_q1, \
-    uniform StructuredBuffer<float> bi_q1, uniform StructuredBuffer<uint> rcp_tab, uniform StructuredBuffer<uint> rsq_tab, \
-    uniform NnNet net, uniform NnPlanes pl, uniform int off, uniform StructuredBuffer<uint> queue, \
+void k_nn_pred_##SUF##_c##CAP(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> src, \
+    uniform RwBuf<T> dst, uniform RoBuf<uint4> w_q0, uniform RoBuf<float> sc_q0, \
+    uniform RoBuf<float> bi_q0, uniform RoBuf<uint4> w_q1, uniform RoBuf<float> sc_q1, \
+    uniform RoBuf<float> bi_q1, uniform RoBuf<uint> rcp_tab, uniform RoBuf<uint> rsq_tab, \
+    uniform NnNet net, uniform NnPlanes pl, uniform int off, uniform RoBuf<uint> queue, \
     uniform RWStructuredBuffer<uint> counts, uniform int cidx, uniform int nblocks) \
 { \
     nn_pred<T, NnSh##CAP>(int(tid.x), int(gid.x), nblocks, src, dst, w_q0, sc_q0, bi_q0, w_q1, sc_q1, bi_q1, rcp_tab, \
@@ -909,11 +985,11 @@ void k_nn_pred_##SUF##_c##CAP(uint3 tid : SV_GroupThreadID, uint3 gid : SV_Group
 
 #define NN_MMA_ENTRY_V(SUF, T, KS, NP, W, NAME, COOP) \
 [shader("compute")] [numthreads(32 * W, 1, 1)] \
-void NAME(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> src, \
-    uniform RWStructuredBuffer<T> dst, uniform StructuredBuffer<uint4> m_q0, uniform StructuredBuffer<float2> sc_q0, \
-    uniform StructuredBuffer<float2> bi_q0, uniform StructuredBuffer<uint4> m_q1, uniform StructuredBuffer<float2> sc_q1, \
-    uniform StructuredBuffer<float2> bi_q1, uniform StructuredBuffer<uint> rcp_tab, uniform StructuredBuffer<uint> rsq_tab, \
-    uniform NnNet net, uniform NnPlanes pl, uniform int off, uniform StructuredBuffer<uint> queue, \
+void NAME(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> src, \
+    uniform RwBuf<T> dst, uniform RoBuf<uint4> m_q0, uniform RoBuf<float2> sc_q0, \
+    uniform RoBuf<float2> bi_q0, uniform RoBuf<uint4> m_q1, uniform RoBuf<float2> sc_q1, \
+    uniform RoBuf<float2> bi_q1, uniform RoBuf<uint> rcp_tab, uniform RoBuf<uint> rsq_tab, \
+    uniform NnNet net, uniform NnPlanes pl, uniform int off, uniform RoBuf<uint> queue, \
     uniform RWStructuredBuffer<uint> counts, uniform int cidx, uniform int nblocks) \
 { \
     nn_pred_mma<T, KS, Shw##NP##_##KS, W, COOP>(int(tid.x), int(gid.x), nblocks, src, dst, m_q0, sc_q0, bi_q0, m_q1, sc_q1, bi_q1, rcp_tab, rsq_tab, \

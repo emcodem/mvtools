@@ -802,7 +802,10 @@ PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
       // temporal=true: the vectors of frame n - 1 (searched again here, without a temporal candidate; a frame n - 1
       // without a reference gives its zero vectors) are one more candidate per block. The result depends only on the
       // frames, not on the order they are asked for (Prefetch, seeking, several threads).
-      std::vector<int> prev(_out_words);
+      // reused per thread: a fresh multi-MB vector is mapped and page-faulted in again every call at UHD
+      static thread_local std::vector<int> prev_buf;
+      prev_buf.assign(_out_words, 0);
+      std::vector<int> &prev = prev_buf;
       done = search_plain(n - 1, prev.data(), env) && gpu_search(src, ref, n, nref, payload, env, prev.data());
     }
     else

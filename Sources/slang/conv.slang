@@ -289,3 +289,124 @@ void k_cc_v_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
 
 CC_ENTRIES(u8, uint8_t)
 CC_ENTRIES(u16, uint16_t)
+
+// ---- any-ratio (polyphase) resampler -------------------------------------------------------------------------------
+// A program maps output sample i of an axis to source samples first[i] .. first[i] + taps - 1 (clamped to the plane)
+// with coefficient row phase[i]: ints pi[i_first + i], pi[i_phase + i]; floats pc[c_off + phase * taps + t]. Every
+// output is a float32 FMA per tap in ascending tap order over levels (sample - offset), as the plugin's CPU engine
+// (cudaconvolution/src/core/poly.cpp). Passes read samples (S = uint8_t / uint16_t) or the float intermediate (S =
+// float) and write the intermediate (D = float) or samples (D = uint8_t / uint16_t: offset + floor(o + 0.5), limits).
+
+interface IPolySrc
+{
+    static float level(This v, Params p);
+}
+extension uint8_t : IPolySrc
+{
+    static float level(uint8_t v, Params p) { return uint8_t.load(v) - p.offset_f; }
+}
+extension uint16_t : IPolySrc
+{
+    static float level(uint16_t v, Params p) { return uint16_t.load(v) - p.offset_f; }
+}
+extension float : IPolySrc
+{
+    static float level(float v, Params p) { return v; }
+}
+
+interface IPolyDst
+{
+    static This put(float o, Params p);
+}
+extension float : IPolyDst
+{
+    static float put(float o, Params p) { return o; }
+}
+extension uint8_t : IPolyDst
+{
+    static uint8_t put(float o, Params p) { return uint8_t.store(min(max(p.offset + int(floor(o + 0.5f)), p.olo), p.ohi), p); }
+}
+extension uint16_t : IPolyDst
+{
+    static uint16_t put(float o, Params p) { return uint16_t.store(min(max(p.offset + int(floor(o + 0.5f)), p.olo), p.ohi), p); }
+}
+
+// horizontal: one thread per output sample x of output row r; the row reads source row srow0 + r * sstep and writes
+// destination row drow0 + r * dstep (rows of sw / dw samples at element offsets src_off / dst_off)
+void ph_pass<S : IPolySrc, D : IPolyDst>(int x, int r, StructuredBuffer<S> src, int src_off, int sw, int srow0, int sstep,
+    RWStructuredBuffer<D> dst, int dst_off, int dw, int drow0, int dstep, int nrows, StructuredBuffer<int> pi, int i_first,
+    int i_phase, StructuredBuffer<float> pc, int c_off, int taps, Params p)
+{
+    if (x >= dw || r >= nrows)
+        return;
+    const int row = src_off + (srow0 + r * sstep) * sw;
+    const int f = pi[i_first + x];
+    const int cb = c_off + pi[i_phase + x] * taps;
+    float acc = 0.0f;
+    if (f >= 0 && f + taps <= sw)
+    {
+        for (int t = 0; t < taps; ++t)
+            acc = fma_rn(pc[cb + t], S.level(src[row + f + t], p), acc);
+    }
+    else
+    {
+        for (int t = 0; t < taps; ++t)
+            acc = fma_rn(pc[cb + t], S.level(src[row + min(max(f + t, 0), sw - 1)], p), acc);
+    }
+    dst[dst_off + (drow0 + r * dstep) * dw + x] = D.put(acc, p);
+}
+
+// vertical: one thread per column x of output row r (first / phase of the row: the same in every lane); source rows
+// 0..sh-1 of width w, destination row drow0 + r * dstep
+void pv_pass<S : IPolySrc, D : IPolyDst>(int x, int r, StructuredBuffer<S> src, int src_off, int w, int sh,
+    RWStructuredBuffer<D> dst, int dst_off, int drow0, int dstep, int nrows, StructuredBuffer<int> pi, int i_first,
+    int i_phase, StructuredBuffer<float> pc, int c_off, int taps, Params p)
+{
+    if (x >= w || r >= nrows)
+        return;
+    const int f = pi[i_first + r];
+    const int cb = c_off + pi[i_phase + r] * taps;
+    float acc = 0.0f;
+    if (f >= 0 && f + taps <= sh)
+    {
+        int i = src_off + f * w + x;
+        for (int t = 0; t < taps; ++t)
+        {
+            acc = fma_rn(pc[cb + t], S.level(src[i], p), acc);
+            i += w;
+        }
+    }
+    else
+    {
+        for (int t = 0; t < taps; ++t)
+            acc = fma_rn(pc[cb + t], S.level(src[src_off + min(max(f + t, 0), sh - 1) * w + x], p), acc);
+    }
+    dst[dst_off + (drow0 + r * dstep) * w + x] = D.put(acc, p);
+}
+
+#define PP_ENTRIES(SUF, S, D) \
+[shader("compute")] [numthreads(128, 1, 1)] \
+void k_pph_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<S> src, uniform int src_off, \
+    uniform int sw, uniform int srow0, uniform int sstep, uniform RWStructuredBuffer<D> dst, uniform int dst_off, uniform int dw, \
+    uniform int drow0, uniform int dstep, uniform int nrows, uniform StructuredBuffer<int> pi, uniform int i_first, \
+    uniform int i_phase, uniform StructuredBuffer<float> pc, uniform int c_off, uniform int taps, uniform Params p) \
+{ \
+    ph_pass<S, D>(int(gid.x) * 128 + int(tid.x), int(gid.y), src, src_off, sw, srow0, sstep, dst, dst_off, dw, drow0, dstep, \
+        nrows, pi, i_first, i_phase, pc, c_off, taps, p); \
+} \
+[shader("compute")] [numthreads(128, 1, 1)] \
+void k_ppv_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<S> src, uniform int src_off, \
+    uniform int w, uniform int sh, uniform RWStructuredBuffer<D> dst, uniform int dst_off, uniform int drow0, \
+    uniform int dstep, uniform int nrows, uniform StructuredBuffer<int> pi, uniform int i_first, uniform int i_phase, \
+    uniform StructuredBuffer<float> pc, uniform int c_off, uniform int taps, uniform Params p) \
+{ \
+    pv_pass<S, D>(int(gid.x) * 128 + int(tid.x), int(gid.y), src, src_off, w, sh, dst, dst_off, drow0, dstep, nrows, pi, \
+        i_first, i_phase, pc, c_off, taps, p); \
+}
+
+PP_ENTRIES(u8_f, uint8_t, float)
+PP_ENTRIES(u8_u8, uint8_t, uint8_t)
+PP_ENTRIES(f_u8, float, uint8_t)
+PP_ENTRIES(u16_f, uint16_t, float)
+PP_ENTRIES(u16_u16, uint16_t, uint16_t)
+PP_ENTRIES(f_u16, float, uint16_t)

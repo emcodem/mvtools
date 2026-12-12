@@ -811,6 +811,37 @@ MVCUDA_API void mvcuda_conv_free(unsigned long long conv);
 MVCUDA_API int mvcuda_conv_run(unsigned long long conv, const unsigned long long src[2], const MvCudaFrameFormat *out_fmt,
   unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
+// Any-ratio (polyphase) variant of the resampler: per axis and plane set a program maps output sample i to the source
+// samples first[i] .. first[i] + taps - 1 (clamped to the plane) with coefficient row phase[i] (c: phases x taps
+// floats). Levels are samples - offset; each output is a float32 FMA per tap in ascending tap order; outputs
+// offset + floor(o + 0.5) within output_lo..output_hi (8-bit frames: the 10-bit arithmetic, rounded to 8 bit within
+// lo8..hi8, as the integer resampler). Passes: horizontal first if h_first, a program with identity = 1 may be
+// skipped (its table is a valid one-to-one copy too). Interlaced: source frame f gives the rows of parity
+// (first field parity) xor f with the vertical program v[set][parity]. Plane set 0: luma (and all planes of 4:4:4 /
+// RGB), 1: the chroma planes of 4:2:2 / 4:2:0. The handle is run and freed with mvcuda_conv_run / mvcuda_conv_free;
+// out_fmt there gives the output size. The arrays are copied by create.
+#define MVCUDA_CONV_POLY_MAX_TAPS 64
+typedef struct
+{
+  int n;          // output samples
+  int taps;       // 1..MVCUDA_CONV_POLY_MAX_TAPS
+  int phases;     // >= 1
+  int identity;   // 1: output i = source i (the pass may be skipped)
+  const int *first, *phase;  // n entries each (phase < phases)
+  const float *c;            // phases * taps
+} MvCudaConvPolyProgram;
+
+typedef struct
+{
+  int interlaced, tff, h_first;
+  int offset, output_lo, output_hi;
+  int eight_bit, lo8, hi8;
+  MvCudaConvPolyProgram h[2];     // [plane set]
+  MvCudaConvPolyProgram v[2][2];  // [plane set][parity]; progressive: parity 0
+} MvCudaConvPolyParams;
+
+MVCUDA_API unsigned long long mvcuda_conv_poly_create(const MvCudaConvPolyParams *p);
+
 // ---- MDegrain with the per-block table made on the device ------------------------------------------------------------
 // The vector data of one MDegrain call: vec_b[k] / vec_f[k] = the finest level of the backward / forward vector clip of
 // radius k + 1 as the vector stream holds it (n_blk_x * n_blk_y blocks of 3 ints: x, y, SAD), NULL when that direction is

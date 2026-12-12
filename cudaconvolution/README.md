@@ -6,7 +6,7 @@ luma bit-exact), factor 1 the interlace filter, 3..8 designed with the same look
 (static MSVC runtime, presets embedded); the GPU engine is the conv module of the shared GPU library of the mvtools
 plugins (`mvtools_cuda.dll` on CUDA, `mvtools_gpu.dll` on Vulkan, next to the DLL), opened at run time with the same
 backend choice as the other GPU plugins (`MVTOOLS_GPU_BACKEND`, else CUDA when it has a device, else Vulkan), so GPU
-token frames pass between all of them. `CudaConvolution_vk.dll` is the same plugin under its former name. User
+token frames pass between all of them. User
 documentation: `docs/usage.md`; validation on real material: `docs/validation.md`.
 
 Status: CPU and GPU engines done and bit-identical; factor 2 luma bit-exact to the reference on the probes, chroma
@@ -15,7 +15,7 @@ Status: CPU and GPU engines done and bit-identical; factor 2 luma bit-exact to t
 ## Build
 
 Part of the mvtools build: the root `CMakeLists.txt` / `build_windows.ps1` build `CudaConvolution.dll` with the
-other plugins (option `MVTOOLS_CUDACONVOLUTION`, MSVC only, tests off: `-DCUDACONVOLUTION_TESTS=ON`); the GPU engine
+other plugins (option `MVTOOLS_CUDACONVOLUTION`, x64: MSVC on Windows, GCC / Clang on Linux; tests off: `-DCUDACONVOLUTION_TESTS=ON`); the GPU engine
 is built into `mvtools_cuda` / `mvtools_gpu` (`Sources/cuda/mvcuda_conv.cu`, kernels `Sources/slang/conv.slang`). The
 standalone build of this folder below is the one with the tests and the release package; it builds the plugin only (the
 GPU library comes from the mvtools build).
