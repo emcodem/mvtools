@@ -151,9 +151,10 @@ whole chain somewhere between 600 and 1000 fps; to be checked with the avspull t
    4060 Ti at HD, and the user's eye test says >= QTGMC Fast.
 4. **Tune** to the bar: QTGMC Slow quality at 3x. Then GT 1030 / 5050, SD and UHD, 10-bit, 4:2:0.
 
-## 7. Open points (visible behaviour, for the user)
+## 7. Decisions (user, 2026-12-13)
 
-- Original field lines: keep them untouched (pure deinterlace, most faithful) or allow the temporal pass to
-  change them slightly (QTGMC default behaviour, cleaner but alters the source lines)?
-- Output rate: bob rate only (50p from 25i), or also same-rate (25p) output?
-- Scene changes: hard switch to spatial at a cut (safe) — assumed yes.
+- Original field lines: undecided by design. Step 3 builds both behaviours behind one internal switch (keep the
+  source lines untouched / let the temporal pass adjust them slightly); measured against ground truth (detail,
+  line-to-line flicker), the user picks by eye. The final filter has one fixed behaviour, no option.
+- Output rate: bob rate only (50p from 25i).
+- Scene changes: hard switch to spatial at a cut (assumed, safe).
