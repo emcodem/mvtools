@@ -564,6 +564,15 @@ struct MvgVkStream
   std::vector<VkCommandBuffer> spare;
   VkCommandPool xpool = VK_NULL_HANDLE; // copy-engine command buffers (made on first use)
   std::vector<VkCommandBuffer> xspare;
+  // copies queued for a copy engine (xfer_copy): consecutive ones go out as one submission (xfer_flush), before the
+  // next command is recorded or when the stream submits
+  struct XCopy
+  {
+    VkBuffer src, dst;
+    std::vector<VkBufferCopy> rg;
+    bool host_read;
+  };
+  std::vector<XCopy> xpend;
   Staging *cur = nullptr;
   std::vector<Staging *> rec_stage;
 
@@ -619,6 +628,8 @@ struct MvgVkStream
   {
     if (cb)
       return cb;
+    if (!xpend.empty() && !xfer_flush()) // queued copies go first
+      return VK_NULL_HANDLE;
     Dev &d = D();
     recycle();
     if (!spare.empty())
@@ -762,6 +773,9 @@ struct MvgVkStream
   bool submit()
   {
     Dev &d = D();
+    // copies queued for a copy engine are the submission (nothing is recorded behind them: rec flushes them first)
+    if (!xpend.empty())
+      return xfer_flush();
     // nothing recorded: no submission, unless waits are pending (cudaStreamWaitEvent): an event recorded or a host wait
     // now must include them (the stream's next value then completes only after what it waits for, as on CUDA)
     if (!cb && (waits.empty() || !rec()))
@@ -851,14 +865,23 @@ struct MvgVkStream
     if (++ncmd >= FLUSH_CMDS || env_on("MVG_VK_SYNC"))
       submit();
   }
-  // (lock held) a copy over the bus on a copy engine (Dev::xq, Dev::nxq > 0), as a submission of its own: after what
-  // this stream submitted and waits for, before what follows (the next value of the stream's timeline, whichever queue
-  // runs it). host_read: the host reads dst once the value is reached. false on failure
+  // (lock held) a copy over the bus on a copy engine (Dev::xq, Dev::nxq > 0): queued, then submitted with the copies
+  // that follow it directly as one copy-engine submission (xfer_flush) after what this stream submitted and waits for,
+  // before what follows (the next value of the stream's timeline, whichever queue runs it). host_read: the host reads
+  // dst once that value is reached. false on failure
   bool xfer_copy(VkBuffer src, VkBuffer dst, const VkBufferCopy *rg, uint32_t n, bool host_read)
   {
-    Dev &d = D();
-    if (!submit()) // what is recorded (and the pending waits) goes first
+    if (cb && !submit()) // what is recorded goes first
       return false;
+    xpend.push_back({ src, dst, std::vector<VkBufferCopy>(rg, rg + n), host_read });
+    return true;
+  }
+  // (lock held, nothing recorded) submits the queued copies (xpend) to a copy engine, in order, with the pending waits
+  bool xfer_flush()
+  {
+    Dev &d = D();
+    std::vector<XCopy> xs;
+    xs.swap(xpend);
     recycle();
     if (!xpool)
     {
@@ -888,26 +911,49 @@ struct MvgVkStream
     VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(x, &bi);
-    vkCmdCopyBuffer(x, src, dst, n, rg);
+    bool host_read = false;
+    for (size_t c = 0; c < xs.size(); c++)
+    {
+      // in stream order: each copy after the one before (a flag copied after a payload reaches the host after it)
+      if (c)
+        barrier(x, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+      vkCmdCopyBuffer(x, xs[c].src, xs[c].dst, (uint32_t)xs[c].rg.size(), xs[c].rg.data());
+      host_read = host_read || xs[c].host_read;
+    }
     if (host_read)
       barrier(x, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
         VK_ACCESS_HOST_READ_BIT);
     vkEndCommandBuffer(x);
     const uint64_t value = submitted + 1;
-    uint64_t done = 0;
-    vkGetSemaphoreCounterValue(d.dev, tl, &done);
-    const bool wait = submitted && done < submitted;
-    const VkPipelineStageFlags wst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    std::vector<VkSemaphore> ws;
+    std::vector<uint64_t> wv;
+    if (submitted)
+    {
+      uint64_t done = 0;
+      vkGetSemaphoreCounterValue(d.dev, tl, &done);
+      if (done < submitted)
+      {
+        ws.push_back(tl);
+        wv.push_back(submitted);
+      }
+    }
+    for (auto &w : waits)
+    {
+      ws.push_back(w.first);
+      wv.push_back(w.second);
+    }
+    const std::vector<VkPipelineStageFlags> wst(ws.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     VkTimelineSemaphoreSubmitInfo ti{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
-    ti.waitSemaphoreValueCount = wait ? 1 : 0;
-    ti.pWaitSemaphoreValues = &submitted;
+    ti.waitSemaphoreValueCount = (uint32_t)wv.size();
+    ti.pWaitSemaphoreValues = wv.data();
     ti.signalSemaphoreValueCount = 1;
     ti.pSignalSemaphoreValues = &value;
     VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.pNext = &ti;
-    si.waitSemaphoreCount = wait ? 1 : 0;
-    si.pWaitSemaphores = &tl;
-    si.pWaitDstStageMask = &wst;
+    si.waitSemaphoreCount = (uint32_t)ws.size();
+    si.pWaitSemaphores = ws.data();
+    si.pWaitDstStageMask = wst.data();
     si.commandBufferCount = 1;
     si.pCommandBuffers = &x;
     si.signalSemaphoreCount = 1;
@@ -925,6 +971,7 @@ struct MvgVkStream
       vkfail(r);
       return false;
     }
+    waits.clear();
     submitted = value;
     inflight.push_back({ x, value, {}, {}, true });
     return true;
@@ -2327,10 +2374,15 @@ namespace
     }
     MvgVkStream *s = S(st);
     // copies over the bus (one side in system memory) run on a copy engine when there is one (not on stream 0, which
-    // is ordered with every other stream by barriers on its queue). Only large copies: a copy-engine submission costs a
-    // second submission and a hop between queues, more than the overlap gains for small ones (planes are copied one by
-    // one; RTX 4060 Ti, PCIe 4 x8, 4:2:2 10-bit: HD planes of 2 and 4 MB +3.5 %, SD planes of 0.4 and 0.8 MB -10 %)
-    const bool xfer = D().nxq > 0 && !s->legacy && width * height >= XFER_MIN;
+    // is ordered with every other stream by barriers on its queue), where they leave the compute queues to the kernels
+    // while the bus limits them. Large copies always. A smaller one only when it needs no submission of its own between
+    // the stream's kernels: when nothing is recorded on the stream (the copy starts a submission, e.g. on an upload
+    // stream, or joins the copies queued for the copy engine just before it). Splitting the work around a small copy
+    // costs more than the overlap gains (RTX 4060 Ti, PCIe 4 x8, 4:2:2 10-bit QTGMC, against all copies below 1 MiB on
+    // the compute queues: the vector table uploads on a copy engine +4 % HD, +3 % SD; the vector payload copies behind
+    // the search kernels there as well -2 % HD, -12 % SD). (lock held)
+    const bool big = width * height >= XFER_MIN;
+    auto on_xfer = [&]() { return D().nxq > 0 && !s->legacy && (big || !s->cb); };
     if (ld.host)
     {
       // device -> pageable host: through a staging buffer of our own, then the host copy after the wait
@@ -2344,8 +2396,8 @@ namespace
         for (size_t y = 0; y < height; y++)
           rg[y] = { ls.off + y * spitch, y * width, width };
         bool ok;
-        if (xfer && tmp->sys)
-          ok = s->xfer_copy(ls.buf, tmp->buf, rg.data(), (uint32_t)height, true);
+        if (tmp->sys && on_xfer())
+          ok = s->xfer_copy(ls.buf, tmp->buf, rg.data(), (uint32_t)height, true) && s->submit();
         else
         {
           ok = s->rec() != VK_NULL_HANDLE;
@@ -2370,10 +2422,10 @@ namespace
       stage_put(tmp);
       return ok ? cudaSuccess : cudaErrorLaunchFailure;
     }
-    if (xfer && !ls.host && (ls.sys || ld.sys))
+    std::unique_lock<std::mutex> lk(s->m);
+    if (!ls.host && (ls.sys || ld.sys) && on_xfer())
     {
       // page-locked host memory <-> device on a copy engine
-      std::lock_guard<std::mutex> lk(s->m);
       std::vector<VkBufferCopy> rg(height);
       for (size_t y = 0; y < height; y++)
         rg[y] = { ls.off + y * spitch, ld.off + y * dpitch, width };
@@ -2382,7 +2434,6 @@ namespace
     }
     else
     {
-      std::lock_guard<std::mutex> lk(s->m);
       if (!s->rec())
         return fail(cudaErrorLaunchFailure);
       if (ls.host)
@@ -2415,6 +2466,7 @@ namespace
           VK_ACCESS_HOST_READ_BIT);
       s->counted();
     }
+    lk.unlock();
     return sync && stream_sync(s) ? fail(cudaErrorLaunchFailure) : cudaSuccess;
   }
 
@@ -3478,6 +3530,9 @@ cudaError_t cudaStreamWaitEvent(cudaStream_t st, cudaEvent_t e, unsigned)
     return cudaSuccess;
   // e's value is submitted already (recording an event submits); the wait applies to s's next submission
   std::lock_guard<std::mutex> lk(s->m);
+  // copies queued for a copy engine come before the wait: they go out now
+  if (!s->xpend.empty() && !s->submit())
+    return fail(cudaErrorLaunchFailure);
   for (auto &w : s->waits)
     if (w.first == e->s->tl)
     {

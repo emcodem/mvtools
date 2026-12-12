@@ -127,18 +127,16 @@ static const int WN3_TW = WN3_W + 5;
 groupshared int wn3_row[WN3_TW];
 groupshared int wn3_col[WN3_TW];
 
-// one sample of a horizontal Wiener pass at position t of a row of n samples read from group-shared memory (entry k of
-// the row at k - x0 + 2)
-int wiener_row(int t, int n, int maxv, int x0, bool from_col)
+// one sample of a horizontal Wiener pass at row position t of a row of n samples; w holds the row entries t - e - 2 ..
+// t - e + 6 (the window of the thread's 4 samples, e = 0..3 the sample's place in it)
+int wiener_row(int w[9], int e, int t, int n, int maxv)
 {
     if (t < 2 || (t >= n - 4 && t < n - 1))
-        return (wn3_at(t, x0, from_col) + wn3_at(t + 1, x0, from_col) + 1) >> 1;
+        return (w[e + 2] + w[e + 3] + 1) >> 1;
     if (t >= n - 1)
-        return wn3_at(t, x0, from_col);
-    return wiener6(wn3_at(t - 2, x0, from_col), wn3_at(t - 1, x0, from_col), wn3_at(t, x0, from_col),
-        wn3_at(t + 1, x0, from_col), wn3_at(t + 2, x0, from_col), wn3_at(t + 3, x0, from_col), maxv);
+        return w[e + 2];
+    return wiener6(w[e], w[e + 1], w[e + 2], w[e + 3], w[e + 4], w[e + 5], maxv);
 }
-int wn3_at(int k, int x0, bool from_col) { return from_col ? wn3_col[k - x0 + 2] : wn3_row[k - x0 + 2]; }
 
 void st4n<T : IPix>(RwBuf<T> d, RwBuf<T.Word4> dw, int o, int n, int v[4])
 {
@@ -178,14 +176,21 @@ void su_wiener3<T : IPix>(int tx, int bx, int y, RwBuf<T> s1, RwBuf<T.Word4> s1w
     if (xs >= W)
         return;
     const int n = min(4, W - xs);
+    // the 9 entries around the thread's 4 samples (columns xs - 2 .. xs + 6; all inside the shared rows) read once
+    int r[9], c[9];
+    [ForceUnroll]
+    for (int j = 0; j < 9; j++)
+    {
+        r[j] = wn3_row[4 * tx + j];
+        c[j] = wn3_col[4 * tx + j];
+    }
     int v1[4], v2[4], v3[4];
     [ForceUnroll]
     for (int e = 0; e < 4; e++)
     {
-        const int x = xs + e;
-        v1[e] = wiener_row(x, W, maxv, x0, false);
-        v2[e] = wn3_col[x - x0 + 2];
-        v3[e] = wiener_row(x, W, maxv, x0, true);
+        v1[e] = wiener_row(r, e, xs + e, W, maxv);
+        v2[e] = c[e + 2];
+        v3[e] = wiener_row(c, e, xs + e, W, maxv);
     }
     const int o = y * W + xs;
     st4n<T>(s1, s1w, o, n, v1);

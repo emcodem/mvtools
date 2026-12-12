@@ -496,3 +496,27 @@ public struct RwBuf<T>
 public typealias RoBuf<T> = StructuredBuffer<T>;
 public typealias RwBuf<T> = RWStructuredBuffer<T>;
 #endif
+
+// Atomic read-modify-write of one int element of an RwBuf (relaxed, device scope, as InterlockedAdd etc. on a bound
+// buffer): slangc takes a pointer target for an atomic but not an element reached through the struct's subscript.
+// buf_atomic_add returns the value before the add.
+#if defined(MVG_BUF_ADDR)
+public int buf_atomic_add(RwBuf<int> b, int i, int v)
+{
+    int *q = bit_cast<int *>(b.a);
+    int o;
+    InterlockedAdd(*(q + i), v, o);
+    return o;
+}
+public void buf_atomic_max(RwBuf<int> b, int i, int v) { int *q = bit_cast<int *>(b.a); InterlockedMax(*(q + i), v); }
+public void buf_atomic_or(RwBuf<int> b, int i, int v) { int *q = bit_cast<int *>(b.a); InterlockedOr(*(q + i), v); }
+#else
+public int buf_atomic_add(RwBuf<int> b, int i, int v)
+{
+    int o;
+    InterlockedAdd(b[i], v, o);
+    return o;
+}
+public void buf_atomic_max(RwBuf<int> b, int i, int v) { InterlockedMax(b[i], v); }
+public void buf_atomic_or(RwBuf<int> b, int i, int v) { InterlockedOr(b[i], v); }
+#endif

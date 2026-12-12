@@ -568,10 +568,10 @@ interface IShw
     static uint ld(int i);
     static void st(int i, uint v);
     static NnMA lda(int i, int stride); // 16 window rows of 32 bytes from word i, rows stride words apart
-    // the _cm products' scratch, 128 words per wave: the B bytes of a k step (high, then low; column-major, 64 words
-    // each), later one stored accumulator (16 x 8). Its own array (CM words, sized with the group's waves), so only the
-    // _cm entry points hold it
-    static void stb(int i, uint v);
+    // the _cm products' scratch, 256 words per wave: the B tiles of a k step (softmax high, low, elliott high, low;
+    // column-major, 64 words each), later the two stored accumulators (16 x 8 each) of a neuron group. Its own array
+    // (CM words, sized with the group's waves), so only the _cm entry points hold it
+    static void stb(int i, uint4 v);
     static uint ldc(int i);
     static NnMB ldb(int i);         // 8 columns of 32 bytes (column-major) from scratch word i
     static void stc(int i, NnMC m); // an accumulator row-major from scratch word i (rows 8 words apart)
@@ -587,7 +587,13 @@ struct NAME : IShw \
     { \
         return NnMA.Load<linalg::CoopMatMatrixLayout.RowMajor>(NAME##_a, i, stride); \
     } \
-    static void stb(int i, uint v) { NAME##_c[i] = v; } \
+    static void stb(int i, uint4 v) \
+    { \
+        NAME##_c[i] = v.x; \
+        NAME##_c[i + 1] = v.y; \
+        NAME##_c[i + 2] = v.z; \
+        NAME##_c[i + 3] = v.w; \
+    } \
     static uint ldc(int i) { return NAME##_c[i]; } \
     static NnMB ldb(int i) { return NnMB.Load<linalg::CoopMatMatrixLayout.ColumnMajor>(NAME##_c, i, 8); } \
     static void stc(int i, NnMC m) { m.Store<linalg::CoopMatMatrixLayout.RowMajor>(NAME##_c, i, 8); } \
@@ -607,18 +613,18 @@ struct NAME : IShw \
 }
 #endif
 // 16 rows of (KS * 32 + 16) / 4 words per sample part (16-bit: 4 waves)
-NN_SHW(Shw1_1, 16 * 12, 128)
-NN_SHW(Shw1_2, 16 * 20, 128)
-NN_SHW(Shw1_3, 16 * 28, 128)
-NN_SHW(Shw1_4, 16 * 36, 128)
-NN_SHW(Shw1_6, 16 * 52, 128)
-NN_SHW(Shw1_9, 16 * 76, 128)
-NN_SHW(Shw2_1, 4 * 32 * 12, 4 * 128)
-NN_SHW(Shw2_2, 4 * 32 * 20, 4 * 128)
-NN_SHW(Shw2_3, 4 * 32 * 28, 4 * 128)
-NN_SHW(Shw2_4, 4 * 32 * 36, 4 * 128)
-NN_SHW(Shw2_6, 4 * 32 * 52, 4 * 128)
-NN_SHW(Shw2_9, 4 * 32 * 76, 4 * 128)
+NN_SHW(Shw1_1, 16 * 12, 256)
+NN_SHW(Shw1_2, 16 * 20, 256)
+NN_SHW(Shw1_3, 16 * 28, 256)
+NN_SHW(Shw1_4, 16 * 36, 256)
+NN_SHW(Shw1_6, 16 * 52, 256)
+NN_SHW(Shw1_9, 16 * 76, 256)
+NN_SHW(Shw2_1, 4 * 32 * 12, 4 * 256)
+NN_SHW(Shw2_2, 4 * 32 * 20, 4 * 256)
+NN_SHW(Shw2_3, 4 * 32 * 28, 4 * 256)
+NN_SHW(Shw2_4, 4 * 32 * 36, 4 * 256)
+NN_SHW(Shw2_6, 4 * 32 * 52, 4 * 256)
+NN_SHW(Shw2_9, 4 * 32 * 76, 4 * 256)
 
 // the byte-part dot products of lane (g, t) for neuron group jt, in the tensor core accumulator layout: ds / de[part][x]
 // for the softmax / elliott neuron of column 2t + (x & 1) and pixel g + 8 (x >> 1); parts: sample low bytes x weight
@@ -698,92 +704,89 @@ void mma_sums<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS], in
 }
 
 #if defined(MVG_TAB_INDIRECT)
-// mma_sums as cooperative-matrix products (the _cm entry points). Only signed x signed int8 products: an unsigned byte
-// x is (x - 128) + 128, so low-byte products get the corrections 128 x (column sums of B) / 128 x (row sums of A), each
-// as one product with a matrix of -128s, subtracted; u8 x u8 also the constant 32 x 128 x 128 per k step. The row sum
-// corrections depend on the window only: mma_rows_cm makes them once for all neuron groups. The same int32 sums as
-// mma_sums (wrapping adds). Results go through the wave's scratch into the tensor core accumulator layout.
-// rl, rh: -128 x the row sums of the low bytes (as x - 128) / of the high bytes, over all k steps
-void mma_rows_cm<let KS : int, let NP : int, S : IShw>(int wo, out NnMC rl, out NnMC rh)
+// mma_sums as cooperative-matrix products (the _cm entry points): the full int32 dot products of neuron group jt
+// (softmax / elliott neuron of column 2t + (x & 1), pixel g + 8 (x >> 1)), the same values as mma_sums put together
+// (wrapping adds). Only signed x signed int8 products: the window holds the low sample bytes l as l' = l - 128 and the
+// weight tiles the low weight bytes wl as wl' = wl - 128 (tiles prepared at load, after the fragments in wmma), so
+//   v.w = 65536 h.wh + 256 (l'.wh + h.wl') + l'.wl' + 128 x (sum of v) + cw
+// with cw = 128 x (sum of w) - 16384 x (taps) per neuron, also prepared at load. The products are put together
+// element-wise and go through the wave's scratch (one store per neuron kind) into the tensor core accumulator layout.
+// cp0 / cp1: 128 x the sample sums of pixels g / g + 8. pf: the lane's words of the next tiles (softmax, elliott),
+// loaded one k step ahead (also across neuron groups) so the global loads overlap the products.
+int cm_tile(int nfr, int KS, int jt, int e, int ks, int lane) // a lane's uint4 of a tile in wmma
 {
-    const int SW = (KS * 32 + 16) / 4;
-    const NnMA m128a = NnMA(int8_t(-128));
-    const NnMB m128b = NnMB(int8_t(-128));
-    rl = NnMC(int32_t(0));
-    rh = NnMC(int32_t(0));
-    for (int ks = 0; ks < KS; ks++)
-    {
-        rl = linalg::coopMatMulAdd<int32_t, false>(S.lda(wo + ks * 8, SW) + m128a, m128b, rl);
-        if (NP == 2)
-            rh = linalg::coopMatMulAdd<int32_t, false>(S.lda(wo + 16 * SW + ks * 8, SW), m128b, rh);
-    }
+    return nfr + ((jt * 2 + e) * KS + ks) * 32 + lane;
 }
-void mma_sums_cm<let KS : int, let NP : int, S : IShw>(int lane, int wo, RoBuf<uint4> wmma, int jt,
-    NnMC rl, NnMC rh, out int4 ds[2 * NP], out int4 de[2 * NP])
+void mma_sums_cm<let KS : int, let NP : int, S : IShw>(int lane, int wo, RoBuf<uint4> wmma, int nns, int jt, int cp0,
+    int cp1, inout uint4 pf[2], out int4 cs, out int4 ce)
 {
     const int SW = (KS * 32 + 16) / 4, wv = udiv(wo, NP * 16 * SW), g = lane >> 2, t = lane & 3;
-    const int bo = wv * 128, co = wv * 128;
-    const NnMA m128a = NnMA(int8_t(-128));
-    const NnMB m128b = NnMB(int8_t(-128));
+    const int co = wv * 256;
+    const int nfr = nns * 8 * KS; // uint4 of the fragments: the tiles follow, then the constant terms
+    const int jn = min(jt + 1, nns / 8 - 1);
+    const uint4 c4[2] = { wmma[2 * nfr + jt * 4 + (t >> 1)], wmma[2 * nfr + jt * 4 + 2 + (t >> 1)] };
     const NnMC zero = NnMC(int32_t(0));
-    NnMC acc[2][4];
+    NnMC hh[2], mid[2], ll[2]; // h.wh, l'.wh + h.wl', l'.wl'
     [ForceUnroll]
     for (int e = 0; e < 2; e++)
     {
-        acc[e][0] = zero;
-        acc[e][1] = NnMC(int32_t(KS * 32 * 128 * 128)) - rl;
-        acc[e][2] = zero;
-        acc[e][3] = zero - rh;
+        hh[e] = zero;
+        mid[e] = zero;
+        ll[e] = zero;
     }
     for (int ks = 0; ks < KS; ks++)
     {
-        const NnMA alo = S.lda(wo + ks * 8, SW) + m128a; // low bytes x as x - 128
-        NnMA ahi = m128a;
+        // the k step's tiles (8 neuron columns of 32 bytes, high bytes then low bytes - 128; one uint4 per lane and
+        // tile) through the scratch
+        wave_sync(); // the previous reads of the scratch are done
+        [ForceUnroll]
+        for (int e = 0; e < 2; e++)
+        {
+            S.stb(co + e * 128 + lane * 4, pf[e]);
+            pf[e] = wmma[ks + 1 < KS ? cm_tile(nfr, KS, jt, e, ks + 1, lane) : cm_tile(nfr, KS, jn, e, 0, lane)];
+        }
+        wave_sync();
+        const NnMA alo = S.lda(wo + ks * 8, SW);
+        NnMA ahi = alo;
         if (NP == 2)
             ahi = S.lda(wo + 16 * SW + ks * 8, SW);
         [ForceUnroll]
         for (int e = 0; e < 2; e++)
         {
-            // the lane's B fragment (column g: high bytes of taps 4t.. / 16 + 4t.., low bytes the same) column-major
-            const uint4 b = wmma[((jt * 2 + e) * KS + ks) * 32 + lane];
-            wave_sync();
-            S.stb(bo + g * 8 + t, b.x);
-            S.stb(bo + g * 8 + 4 + t, b.y);
-            S.stb(bo + 64 + g * 8 + t, b.z);
-            S.stb(bo + 64 + g * 8 + 4 + t, b.w);
-            wave_sync();
-            const NnMB bh = S.ldb(bo);
-            const NnMB bl = S.ldb(bo + 64) + m128b;
-            // + 128 x the column sums of B: - (-128 x them)
-            acc[e][0] = linalg::coopMatMulAdd<int32_t, false>(alo, bh, acc[e][0])
-                - linalg::coopMatMulAdd<int32_t, false>(m128a, bh, zero);
-            acc[e][1] = linalg::coopMatMulAdd<int32_t, false>(alo, bl, acc[e][1])
-                - linalg::coopMatMulAdd<int32_t, false>(m128a, bl, zero);
+            const NnMB bh = S.ldb(co + e * 128);
+            const NnMB bl = S.ldb(co + e * 128 + 64);
+            mid[e] = linalg::coopMatMulAdd<int32_t, false>(alo, bh, mid[e]);
+            ll[e] = linalg::coopMatMulAdd<int32_t, false>(alo, bl, ll[e]);
             if (NP == 2)
             {
-                acc[e][2] = linalg::coopMatMulAdd<int32_t, false>(ahi, bh, acc[e][2]);
-                acc[e][3] = linalg::coopMatMulAdd<int32_t, false>(ahi, bl, acc[e][3]);
+                hh[e] = linalg::coopMatMulAdd<int32_t, false>(ahi, bh, hh[e]);
+                mid[e] = linalg::coopMatMulAdd<int32_t, false>(ahi, bl, mid[e]);
             }
         }
     }
+    wave_sync(); // the last k step's tile reads are done
     [ForceUnroll]
     for (int e = 0; e < 2; e++)
     {
+        NnMC r = mid[e] * int32_t(256) + ll[e];
+        if (NP == 2)
+            r = r + hh[e] * int32_t(65536);
+        S.stc(co + e * 128, r);
+    }
+    wave_sync();
+    [ForceUnroll]
+    for (int e = 0; e < 2; e++)
+    {
+        const uint2 cw = (t & 1) != 0 ? c4[e].zw : c4[e].xy;
+        int4 v;
         [ForceUnroll]
-        for (int u = 0; u < 2 * NP; u++)
-        {
-            wave_sync();
-            S.stc(co, acc[e][u]);
-            wave_sync();
-            int4 v;
-            [ForceUnroll]
-            for (int x = 0; x < 4; x++)
-                v[x] = int(S.ldc(co + (g + 8 * (x >> 1)) * 8 + 2 * t + (x & 1)));
-            if (e == 0)
-                ds[u] = v;
-            else
-                de[u] = v;
-        }
+        for (int x = 0; x < 4; x++)
+            v[x] = int(S.ldc(co + e * 128 + (g + 8 * (x >> 1)) * 8 + 2 * t + (x & 1)) + ((x & 1) != 0 ? cw.y : cw.x))
+                + ((x >> 1) != 0 ? cp1 : cp0);
+        if (e == 0)
+            cs = v;
+        else
+            ce = v;
     }
 }
 #endif
@@ -791,25 +794,45 @@ void mma_sums_cm<let KS : int, let NP : int, S : IShw>(int lane, int wo, RoBuf<u
 float mma_quality<let KS : int, let NP : int, S : IShw, let COOP : bool>(int lane, uint4 a[2][KS], int wo,
     RoBuf<uint4> wmma,
     RoBuf<float2> sc2, RoBuf<float2> bi2, RoBuf<uint> rcp_tab, int nns, float istd0,
-    float istd1, float sd_f, float mean_f, float acc)
+    float istd1, float sd_f, float mean_f, int cp0, int cp1, float acc)
 {
     const int g = lane >> 2, t = lane & 3;
     float lw00 = 0.0f, lw01 = 0.0f, lw10 = 0.0f, lw11 = 0.0f; // [pixel][column]
     float lv00 = 0.0f, lv01 = 0.0f, lv10 = 0.0f, lv11 = 0.0f;
+    uint4 pf[2] = { uint4(0), uint4(0) }; // _cm: the first tiles
 #if defined(MVG_TAB_INDIRECT)
-    NnMC rl = NnMC(int32_t(0)), rh = NnMC(int32_t(0));
     if (COOP)
-        mma_rows_cm<KS, NP, S>(wo, rl, rh);
+    {
+        pf[0] = wmma[cm_tile(nns * 8 * KS, KS, 0, 0, 0, lane)];
+        pf[1] = wmma[cm_tile(nns * 8 * KS, KS, 0, 1, 0, lane)];
+    }
 #endif
     for (int jt = 0; jt < nns / 8; jt++)
     {
-        int4 ds[2 * NP], de[2 * NP];
+        // the full int32 sums (wrapping) of the softmax / elliott neurons, lane layout as ds / de
+        int4 cs, ce;
 #if defined(MVG_TAB_INDIRECT)
         if (COOP)
-            mma_sums_cm<KS, NP, S>(lane, wo, wmma, jt, rl, rh, ds, de);
+            mma_sums_cm<KS, NP, S>(lane, wo, wmma, nns, jt, cp0, cp1, pf, cs, ce);
         else
 #endif
+        {
+            int4 ds[2 * NP], de[2 * NP];
             mma_sums<KS, NP, S>(lane, a, wo, wmma, jt, ds, de);
+            [ForceUnroll]
+            for (int x = 0; x < 4; x++)
+            {
+                uint s0 = uint(ds[0][x]) * 256u + uint(ds[1][x]);
+                uint s1 = uint(de[0][x]) * 256u + uint(de[1][x]);
+                if (NP == 2)
+                {
+                    s0 += (uint(ds[NP][x]) * 256u + uint(ds[NP + 1][x])) * 256u;
+                    s1 += (uint(de[NP][x]) * 256u + uint(de[NP + 1][x])) * 256u;
+                }
+                cs[x] = int(s0);
+                ce[x] = int(s1);
+            }
+        }
         const int j = jt * 8 + 2 * t;
         const float2 scS = sc2[j >> 1], scE = sc2[(nns + j) >> 1];
         const float2 biS = bi2[j >> 1], biE = bi2[(nns + j) >> 1];
@@ -817,16 +840,9 @@ float mma_quality<let KS : int, let NP : int, S : IShw, let COOP : bool>(int lan
         for (int x = 0; x < 4; x++)
         {
             const int col = x & 1, pi = x >> 1;
-            uint s0 = uint(ds[0][x]) * 256u + uint(ds[1][x]);
-            uint s1 = uint(de[0][x]) * 256u + uint(de[1][x]);
-            if (NP == 2)
-            {
-                s0 += (uint(ds[NP][x]) * 256u + uint(ds[NP + 1][x])) * 256u;
-                s1 += (uint(de[NP][x]) * 256u + uint(de[NP + 1][x])) * 256u;
-            }
             const float is = pi != 0 ? istd1 : istd0;
-            const float t0 = ((float(int(s0)) * (col != 0 ? scS.y : scS.x)) * is) + (col != 0 ? biS.y : biS.x);
-            const float t1 = ((float(int(s1)) * (col != 0 ? scE.y : scE.x)) * is) + (col != 0 ? biE.y : biE.x);
+            const float t0 = ((float(cs[x]) * (col != 0 ? scS.y : scS.x)) * is) + (col != 0 ? biS.y : biS.x);
+            const float t1 = ((float(ce[x]) * (col != 0 ? scE.y : scE.x)) * is) + (col != 0 ? biE.y : biE.x);
             if (x == 0)
                 neuron_pair(rcp_tab, t0, t1, lw00, lv00);
             else if (x == 1)
@@ -892,9 +908,20 @@ void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int, let COOP : bool>
                     sum += v;
                     sumsq += v * v;
                 }
-                S.st(wo + i * SW + m, lo);
+                S.st(wo + i * SW + m, COOP ? lo ^ 0x80808080u : lo);
                 if (NP == 2)
                     S.st(wo + (16 + i) * SW + m, hi);
+            }
+            // _cm: the window's low bytes as l - 128 (above) and its taps from asize to KS x 32 as samples 0 (the
+            // cooperative-matrix products take every tap of the k steps)
+            if (COOP)
+            {
+                for (int m = asize / 4 + h; m < KS * 8; m += 2)
+                {
+                    S.st(wo + i * SW + m, 0x80808080u);
+                    if (NP == 2)
+                        S.st(wo + (16 + i) * SW + m, 0u);
+                }
             }
         }
         sum += wave_xor(sum, 16);
@@ -923,6 +950,13 @@ void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int, let COOP : bool>
             }
         }
         const float istd0 = wave_read(istd, g), istd1 = wave_read(istd, g + 8);
+        // _cm: 128 x the sample sums of pixels g and g + 8
+        int cp0 = 0, cp1 = 0;
+        if (COOP)
+        {
+            cp0 = wave_read(sum, g) * 128;
+            cp1 = wave_read(sum, g + 8) * 128;
+        }
         // lanes t = 0 / 1 finish pixel g / g + 8
         const int fp = g + 8 * (t & 1);
         const float mean_f = wave_read(mean, fp), sd_f = wave_read(sd, fp);
@@ -940,14 +974,16 @@ void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int, let COOP : bool>
                 const RoBuf<uint4> mq = q != 0 ? m_q1 : m_q0;
                 const RoBuf<float2> scq = q != 0 ? sc_q1 : sc_q0;
                 const RoBuf<float2> biq = q != 0 ? bi_q1 : bi_q0;
-                acc = mma_quality<KS, NP, S, COOP>(lane, a, wo, mq, scq, biq, rcp_tab, nns, istd0, istd1, sd_f, mean_f, acc);
+                acc = mma_quality<KS, NP, S, COOP>(lane, a, wo, mq, scq, biq, rcp_tab, nns, istd0, istd1, sd_f, mean_f, cp0,
+                    cp1, acc);
             }
         default:
             // no run-time buffer selection on the other targets (SPIR-V): the two calls written out
-            acc = mma_quality<KS, NP, S, COOP>(lane, a, wo, m_q0, sc_q0, bi_q0, rcp_tab, nns, istd0, istd1, sd_f, mean_f, 0.0f);
+            acc = mma_quality<KS, NP, S, COOP>(lane, a, wo, m_q0, sc_q0, bi_q0, rcp_tab, nns, istd0, istd1, sd_f, mean_f, cp0,
+                cp1, 0.0f);
             if (net.qual > 1)
                 acc = mma_quality<KS, NP, S, COOP>(lane, a, wo, m_q1, sc_q1, bi_q1, rcp_tab, nns, istd0, istd1, sd_f, mean_f,
-                    acc);
+                    cp0, cp1, acc);
         }
         if (act_f)
         {

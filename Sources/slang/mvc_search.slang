@@ -899,6 +899,13 @@ public int ld_cg(RWStructuredBuffer<int> b, int i)
         return b[i];
     }
 }
+#if defined(MVG_BUF_ADDR)
+// the same for a buffer by device address (on CUDA RwBuf is RWStructuredBuffer itself)
+public int ld_cg(RwBuf<int> b, int i)
+{
+    return b[i];
+}
+#endif
 
 // orders this thread's earlier global writes before its later ones for every other thread of the device
 public void device_fence()

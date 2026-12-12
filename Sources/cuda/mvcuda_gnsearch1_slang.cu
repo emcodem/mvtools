@@ -189,6 +189,23 @@ namespace
     }();
     return r;
   }
+
+  // pair kernels that run slower than their two single dispatches on this backend: a pair step whose kernel is listed
+  // runs as the single kernel twice (the second search with the frames swapped), the payloads the same. Vulkan
+  // k_g1_plain_p2: the buffers picked by the group's z are held in registers through the body, which takes the kernel
+  // past the register count of 3 groups per SM (121 registers against 80 of the single kernel).
+  bool pair_split(const mvg::Kernel &k)
+  {
+#ifdef MVG_VULKAN
+    static const char *const names[] = { "k_g1_plain_p2_x2", "k_g1_plain_p2_x2_16" };
+    for (const char *n : names)
+      if (std::strcmp(k.name, n) == 0)
+        return true;
+#else
+    (void)k;
+#endif
+    return false;
+  }
 }
 
 #ifndef MVG_VULKAN
@@ -746,10 +763,21 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     a.dln = nbx[nl - 1] * nby[nl - 1];
     return a;
   };
+  // the last dispatch of a step (issue_step1): a pair dispatch (grid z 2) of a pair_split kernel is not issued but marks
+  // the step, which issue_step then runs as two single steps
+  bool step_split = false;
+  auto pdispatch = [&](const mvg::Kernel &kn, dim3 g, dim3 b, cudaStream_t st, mvg::Args &k) -> cudaError_t {
+    if (g.z == 2 && pair_split(kn))
+    {
+      step_split = true;
+      return cudaSuccess;
+    }
+    return mvg::dispatch(kn, g, b, st, k);
+  };
   // step s of one search (sa against sb into p1), or with x2 of both (the pair kernels, grid z 2: sa against sb into
   // p1, sb against sa into p2)
-  auto issue_step = [&](cudaStream_t st, bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2,
-                      int s) -> cudaError_t {
+  auto issue_step1 = [&](cudaStream_t st, bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2,
+                       int s) -> cudaError_t {
     const unsigned gz = x2 ? 2u : 1u;
     // the neighbour passes (steps 2 .. npass + 1): pass 1 .. npass; the later steps as without them
     int pass = 0;
@@ -785,7 +813,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       g.val("p", ca).rw("pay", p1);
       if (x2)
         g.rw("pay2", p2);
-      return mvg::dispatch(G1K8(k_g1_clear), dim3((ca.nzero + 255) / 256, 1, gz), dim3(256), st, g);
+      return pdispatch(G1K8(k_g1_clear), dim3((ca.nzero + 255) / 256, 1, gz), dim3(256), st, g);
     }
     // level l of both supers, read in place; after level 0 the rescue steps
     const int l = pass > 0 ? nl - 1 : s <= nl ? nl - s : 0;
@@ -1009,7 +1037,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       mvg::Args ks;
       ks.val("a", a);
       binp1(ks);
-      return mvg::dispatch(G1K8(k_g1_bsel), dim3(1, 1, gz), dim3(1024), st, ks);
+      return pdispatch(G1K8(k_g1_bsel), dim3(1, 1, gz), dim3(1024), st, ks);
     }
     // the one-wave-per-block kernel of the step (the k_g1_plain dispatches below). One without a fixed-parameter kernel
     // runs a general entry point, with 16-bit / chroma / 4:4:4 / SATD in fopt bits 4..7 (no other kernel reads them)
@@ -1041,13 +1069,13 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     }
     binp1(k);
     if (s == nl + 2)
-      return pel == 4 ? mvg::dispatch(G1KX(k_g1_bres_p4), dim3(BGRID, 1, gz), dim3(64), st, k)
-           : pel == 2 ? mvg::dispatch(G1KX(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, k)
-                      : mvg::dispatch(G1KX(k_g1_bres), dim3(BGRID, 1, gz), dim3(64), st, k);
+      return pel == 4 ? pdispatch(G1KX(k_g1_bres_p4), dim3(BGRID, 1, gz), dim3(64), st, k)
+           : pel == 2 ? pdispatch(G1KX(k_g1_bres_p2), dim3(BGRID, 1, gz), dim3(64), st, k)
+                      : pdispatch(G1KX(k_g1_bres), dim3(BGRID, 1, gz), dim3(64), st, k);
     if (pel == 4)
-      return mvg::dispatch(kplain, dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
+      return pdispatch(kplain, dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     if (pel == 2)
-      return mvg::dispatch(kplain, dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
+      return pdispatch(kplain, dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     if (top)
     {
       if (lchg)
@@ -1062,25 +1090,42 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         if (e != cudaSuccess)
           return e;
       }
-      return mvg::dispatch(G1KX(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
+      return pdispatch(G1KX(k_g1_top), dim3(nblk, 1, gz), dim3(256), st, k);
     }
     const bool many_l = (a.fopt & 2) != 0;
     if (l > 0 && !many_l && nblk <= pgrp_max() && nblk > pgrp4_min())
-      return mvg::dispatch(G1KX(k_g1_pgrp4), dim3(nblk, 1, gz), dim3(128), st, k);
+      return pdispatch(G1KX(k_g1_pgrp4), dim3(nblk, 1, gz), dim3(128), st, k);
     if (l > 0 && !many_l && nblk <= pgrp_max())
-      return mvg::dispatch(G1KX(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
+      return pdispatch(G1KX(k_g1_pgrp), dim3(nblk, 1, gz), dim3(256), st, k);
     // no tile kernels (32x32 blocks, a step other than 8): one wave per block on the larger levels and level 0 too
     // (trymany: on the levels above level 0)
     // (the temporal candidate: these kernels on every level, the tile kernels have no slot for it; SATD and 4:4:4 chroma:
     // no tile kernels)
     if (!tiles || tp || dct || c4 || many_l || (l > 0 && nblk < cells_min()))
-      return mvg::dispatch(kplain, dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
+      return pdispatch(kplain, dim3((nblk + 7) / 8, 1, gz), dim3(256), st, k);
     const dim3 grid((nbx[l] + 7) / 8, (nby[l] + 7) / 8, gz);
     if (box1)
-      return mvg::dispatch(G1KC(k_g1_cells), grid, dim3(256), st, k);
+      return pdispatch(G1KC(k_g1_cells), grid, dim3(256), st, k);
     if (box2)
-      return mvg::dispatch(G1KC(k_g1_cells_b2), grid, dim3(256), st, k);
-    return mvg::dispatch(G1KC(k_g1_cells_g), grid, dim3(256), st, k);
+      return pdispatch(G1KC(k_g1_cells_b2), grid, dim3(256), st, k);
+    return pdispatch(G1KC(k_g1_cells_g), grid, dim3(256), st, k);
+  };
+  auto issue_step = [&](cudaStream_t st, bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2,
+                      int s) -> cudaError_t {
+    step_split = false;
+    cudaError_t e = issue_step1(st, x2, sa, sb, p1, p2, s);
+    if (e != cudaSuccess || !step_split)
+      return e;
+    // the pair as two single steps (as two single searches: the second with the frames swapped and the opposite
+    // field shift)
+    e = issue_step1(st, false, sa, sb, p1, nullptr, s);
+    if (e == cudaSuccess)
+    {
+      fsh_sign = -1;
+      e = issue_step1(st, false, sb, sa, p2, nullptr, s);
+      fsh_sign = 1;
+    }
+    return e;
   };
   // all steps of one search
   auto issue_seq = [&](cudaStream_t st, bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1,
