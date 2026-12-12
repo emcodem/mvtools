@@ -209,6 +209,9 @@ threads), whole GPU chain 75 -> 131 fps; the deinterlaced output is identical fo
 - GPU MC frame-rate conversion: `CudaSplatFps` takes one frame at a time and wants its frames in order, so the pool
   sits in front of it, with `Prefetch(1)` after it and at the end.
 
+`UConvertClip` raises `SetMemoryMax` to about 40 frames per thread of the largest frame size, summed over all calls
+in the script (never lowered; UHD deinterlacing at the 4096 MB default: 38 instead of 256 fps).
+
 Callers must not add a large `Prefetch` after UConvert. Index files belong on a local disk (`cachedir` /
 `uc_index_dir`), not on network shares. Two jobs that open the same never-indexed file at the same moment both
 write its index file.

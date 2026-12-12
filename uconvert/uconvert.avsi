@@ -203,6 +203,7 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
     \             float(out_rate_nom) / out_rate_den) && scan == (i_out ? oi : "p")
     threads = threads_auto ? (gpu ? (i_in ? uc_gpu_threads : frc == "mc" ? 1 : 0) : 3) : threads
     wbits = frc_8bit ? 8 : bits == 32 ? 16 : bits   # bit depth for deinterlacing and MC frame-rate conversion
+    uc_MemNeed(c, out_w, out_h, threads)
 
     # ---- execute
     gpu = gpu && !passthrough && (i_in || frc == "mc" || (i_out && uc_interlace_kernel != ""))
@@ -668,6 +669,20 @@ function uc_Repeat(clip c, int n)
 # ---------------------------------------------------------------------------------------------------------------
 # Lossless format detour. Work format: planar; RGB relabelled as YUV 4:4:4 (G in Y, B in U, R in V) so QTGMC
 # and MVTools take it. Values are never converted.
+
+# AviSynth's frame cache (SetMemoryMax; default a quarter of the RAM, at most 4096 MB) must hold the frames in flight,
+# else frames are freed and allocated again all the time (page faults; UHD deinterlacing 38 instead of 256 fps at 4096 MB).
+# 40 frames of the largest frame size per in-flight thread: measured 28-37 at SD, HD and UHD.
+# Each UConvertClip call adds its need (two chains in one script need both); a larger value set by the user stays.
+# AviSynth+ itself caps the value at the physical RAM minus 1 GB.
+global uc_mem_need_mb = 0
+function uc_MemNeed(clip c, int w, int h, int threads)
+{
+    planes = (c.IsY ? 1.0 : c.Is420 ? 1.5 : c.Is422 ? 2.0 : 3.0) + (c.HasAlpha ? 1 : 0)
+    global uc_mem_need_mb = uc_mem_need_mb + Ceil(40.0 * Max(threads, 1) * Max(c.Width * c.Height, w * h) *
+    \                                             c.ComponentSize * planes / 1048576)
+    return SetMemoryMax(Max(SetMemoryMax(0), uc_mem_need_mb))
+}
 
 function uc_ToWork(clip c)
 {
