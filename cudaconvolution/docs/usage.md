@@ -19,7 +19,8 @@ Runs on the GPU (CUDA or Vulkan) by default, or on the CPU with `cpu=true`; both
 
 ## Requirements
 
-- Windows x64, AviSynth+ 3.7 or newer.
+- x64: Windows (AviSynth+ 3.7 or newer, VapourSynth through mvtools_vsbridge) or Linux (libCudaConvolution.so; built and
+  unit-tested, not yet run inside AviSynth+ / VapourSynth there).
 - GPU engine: the shared GPU library of the mvtools GPU plugins next to `CudaConvolution.dll` (`mvtools_cuda.dll`
   for CUDA: NVIDIA GPU, compute capability 6.0+, driver R525 or newer; `mvtools_gpu.dll` for Vulkan). Without it only
   the CPU engine (`cpu=true`) is available.
