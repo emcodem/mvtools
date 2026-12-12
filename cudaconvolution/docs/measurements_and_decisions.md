@@ -204,3 +204,7 @@ its own CUDA code):
 - Decided: no kernel work needed for speed on fast GPUs; any-ratio kernels already beat the table path. Benchmarks
   must run long (>= 10 s) or subtract a 2-frame run. Start-up and queue count are in the shared GPU library (reported
   to its owners).
+- RTX 4060 Ti (Windows, Vulkan; tools/bench/box_check.ps1): all AviSynth tests pass (GPU == CPU, any ratio, 51
+  self-test vectors). Start-up 0.28 s; steady state, Prefetch 4, 4:2:2 10-bit: 1080p -> 576i 583, 1080p -> 540i
+  (table) 539, UHD -> 1080i 143 output fps. The GT 1030 in that box is not offered by the Windows Vulkan driver (to be
+  checked on Linux once CudaConvolution builds there).

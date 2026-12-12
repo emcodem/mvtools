@@ -56,7 +56,12 @@ class Avs {
     env_ = create(AVISYNTH_INTERFACE_VERSION);
     if (!env_) FAIL("AviSynth.dll is too old: interface version " << AVISYNTH_INTERFACE_VERSION << " needed");
     AVS_linkage = env_->GetAVSLinkage();
-    eval(std::string("LoadPlugin(\"") + CUDACONVOLUTION_DLL + "\")");
+    // CUDACONVOLUTION_DLL (environment): the DLL to test when the build folder is not on this machine
+    const char* dll = std::getenv("CUDACONVOLUTION_DLL");
+    std::string path = dll && *dll ? dll : CUDACONVOLUTION_DLL;
+    for (char& ch : path)
+      if (ch == '\\') ch = '/';
+    eval("LoadPlugin(\"" + path + "\")");
     // Test material: colour bars plus a texture (8 bit) or fine detail (16 bit), 4 different frames, all limited
     // range YUV 4:4:4. 512x288: factor-2 output 256x144.
     eval(R"(
