@@ -1,4 +1,5 @@
-# CudaConvolution: AviSynth+ plugin, progressive -> interlaced with integer downscale (README.md). Windows x64 + MSVC.
+# CudaConvolution: AviSynth+ / VapourSynth plugin, progressive -> interlaced with scaling (README.md). Windows x64
+# (MSVC) and Linux x64 (GCC / Clang).
 #
 # Two ways to build it:
 #   - as part of mvtools (root CMakeLists.txt, option MVTOOLS_CUDACONVOLUTION)
@@ -25,7 +26,12 @@ option(CUDACONVOLUTION_TESTS "Build the internal test executables (downloads Cat
 
 # /fp:precise keeps float semantics IEEE (no reassociation); FMA only where written explicitly (std::fma / intrinsics).
 # Quoted wherever used: the list separators belong inside the generator expression.
-set(_cc_cxx_flags "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/fp:precise;/utf-8;/Zc:__cplusplus>")
+# GCC / Clang: -ffp-contract=off (no FMA contraction), no -ffast-math.
+if(MSVC)
+  set(_cc_cxx_flags "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/fp:precise;/utf-8;/Zc:__cplusplus>")
+else()
+  set(_cc_cxx_flags "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-ffp-contract=off;-fno-fast-math;-fPIC>")
+endif()
 
 # --- embedded presets ------------------------------------------------------------------------------------------------
 set(_cc_gen ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -63,7 +69,8 @@ add_library(cudaconvolution_core STATIC
 target_include_directories(cudaconvolution_core PUBLIC src third_party)
 target_compile_options(cudaconvolution_core PRIVATE "${_cc_cxx_flags}")
 # only this file uses AVX2 (runtime dispatch in engine_ref.cpp); /fp:precise: no FMA contraction by the compiler
-set_source_files_properties(src/core/engine_avx2.cpp src/core/poly_avx2.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/arch:AVX2>")
+set_source_files_properties(src/core/engine_avx2.cpp src/core/poly_avx2.cpp PROPERTIES COMPILE_OPTIONS
+  "$<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2;-mfma>")
 target_compile_definitions(cudaconvolution_core PUBLIC CUDACONVOLUTION_VERSION="${PROJECT_VERSION}")
 
 # --- AviSynth+ plugin -----------------------------------------------------------------------------------------------
@@ -77,6 +84,14 @@ set_property(SOURCE src/avs/VapourSynthEntry.cpp APPEND PROPERTY INCLUDE_DIRECTO
 target_compile_options(CudaConvolution PRIVATE "${_cc_cxx_flags}")
 target_include_directories(CudaConvolution PRIVATE ${_cc_gpu_api})
 target_link_libraries(CudaConvolution PRIVATE cudaconvolution_core)
+if(NOT WIN32)
+  target_link_libraries(CudaConvolution PRIVATE ${CMAKE_DL_LIBS})
+  # only the plugin entry points are exported (as the other plugins of this package)
+  target_link_options(CudaConvolution PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/../cmake/plugin_exports.map")
+  # libCudaConvolution.so in the AviSynth+ plugin folder layout of the other plugins
+  include(GNUInstallDirs)
+  install(TARGETS CudaConvolution LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/avisynth")
+endif()
 
 # Inside the mvtools build: copy the GPU library (and cudafilters, the device-frame producer of the tests, and the
 # VapourSynth bridge) next to the plugin after each build, so this build folder can be loaded and tested in place. Only
@@ -111,7 +126,9 @@ if(CUDACONVOLUTION_TESTS)
   # needs CUDACONVOLUTION_DATA (decoded probe, see tools/pio.py); skipped otherwise
   add_test(NAME probe COMMAND cudaconvolution_tests "[probe]")
   set_tests_properties(probe PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED")
-  # the built DLL inside AviSynth+ (format conversion, 8 bit, limits, errors); needs AviSynth+ installed
+  # the built DLL inside AviSynth+ (format conversion, 8 bit, limits, errors); needs AviSynth+ installed. Windows only
+  # (loads AviSynth.dll); on Linux tests/vs_compare.py and the unit tests cover the plugin.
+  if(WIN32)
   add_executable(cudaconvolution_avs_tests tests/test_avisynth.cpp)
   target_compile_options(cudaconvolution_avs_tests PRIVATE "${_cc_cxx_flags}")
   target_include_directories(cudaconvolution_avs_tests PRIVATE third_party)
@@ -122,4 +139,5 @@ if(CUDACONVOLUTION_TESTS)
   add_test(NAME avisynth COMMAND cudaconvolution_avs_tests)
   add_test(NAME dll_dependencies
            COMMAND pwsh -NoProfile -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_deps.ps1 $<TARGET_FILE:CudaConvolution>)
+  endif()
 endif()

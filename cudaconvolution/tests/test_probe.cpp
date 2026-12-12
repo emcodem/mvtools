@@ -24,7 +24,11 @@ std::vector<uint16_t> read_frame(const std::string& path, std::size_t samples, i
   std::vector<uint16_t> buf(samples);
   FILE* f = std::fopen(path.c_str(), "rb");
   REQUIRE(f);
+#ifdef _WIN32
   _fseeki64(f, static_cast<long long>(samples) * 2 * index, SEEK_SET);
+#else
+  fseeko(f, static_cast<off_t>(samples) * 2 * index, SEEK_SET);
+#endif
   const std::size_t n = std::fread(buf.data(), 2, samples, f);
   std::fclose(f);
   REQUIRE(n == samples);

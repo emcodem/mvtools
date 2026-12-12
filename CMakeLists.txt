@@ -16,7 +16,7 @@
 #   mvtools_cuda, cudafilters   GPU part (MVTOOLS_GPU; mvtools_cuda needs CUDA 12, on Windows with MSVC 14.4x)
 #   splatfps        splatfps.dll (MVTOOLS_SPLATFPS)
 #   nvencmv         nvencmv.dll (MVTOOLS_NVENCMV; needs mvtools_cuda at run time)
-#   CudaConvolution CudaConvolution.dll (MVTOOLS_CUDACONVOLUTION, MSVC only; cudaconvolution/README.md)
+#   CudaConvolution CudaConvolution.dll / libCudaConvolution.so (MVTOOLS_CUDACONVOLUTION, x64; cudaconvolution/README.md)
 #   movingpattern   MovingPattern.dll / libmovingpattern.so (MVTOOLS_MOVINGPATTERN; synthetic test clips)
 # This CMake build is the one we maintain and test. The Visual Studio solution (mvtools.sln / .slnx) is upstream's,
 # unchanged: it builds upstream's CPU plugins only (without the GPU and VapourSynth parts).
@@ -246,13 +246,13 @@ if(MVTOOLS_MOVINGPATTERN)
 endif()
 
 # CudaConvolution (progressive -> interlaced with integer downscale), its own plugin; plain C++ with its CPU engines,
-# the GPU engine is the conv module of mvtools_cuda / mvtools_gpu. Windows x64 + MSVC only.
-option(MVTOOLS_CUDACONVOLUTION "Build CudaConvolution (MSVC only)" ON)
+# the GPU engine is the conv module of mvtools_cuda / mvtools_gpu. x64: Windows (MSVC) and Linux (GCC / Clang).
+option(MVTOOLS_CUDACONVOLUTION "Build CudaConvolution (x64)" ON)
 if(MVTOOLS_CUDACONVOLUTION)
-  if(MSVC)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64|amd64)$")
     add_subdirectory("cudaconvolution")
   else()
-    message(STATUS "MVTOOLS_CUDACONVOLUTION: CudaConvolution is built with MSVC only (Windows API), skipped")
+    message(STATUS "MVTOOLS_CUDACONVOLUTION: CudaConvolution is built for x64 only, skipped")
   endif()
 endif()
 
