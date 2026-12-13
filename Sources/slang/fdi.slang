@@ -474,7 +474,7 @@ void fdi_p1_deg_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint>
 groupshared uint sh_proc[FDI_PR * FDI_PC];
 groupshared uint sh_fa[FDI_FR * FDI_PC];
 groupshared uint sh_fb[FDI_FR * FDI_PC];
-groupshared uint sh_l1[1428];   // pass 2 reuses it as a 42 x 34 array
+groupshared uint sh_l1[1680];   // pass 2 reuses it as a 42 x 40 array
 
 // region-relative reads with the folded clamp bounds (bd = row lo, row hi, column lo, column hi)
 int fdi_rp(int ry, int rx, int4 bd)
@@ -809,24 +809,28 @@ void k_fdi_p1_u8(uint3 tid : SV_GroupThreadID, uint3 gl : SV_GroupID, uniform Ro
 }
 
 // ---- pass 2: stabilise (degrain of the pass 1 frame), then keep only the shimmer fixes of the difference to the source --------
-// Region 42 rows (y0 - 5 ..) x 34 columns (x0 - 1 ..). Arrays (packed 8-bit values):
+// Region 42 rows (y0 - 5 ..) x 40 columns (x0 - 4 .., word aligned). Arrays (packed 8-bit values):
 //   sh_proc: stb | diff << 8,   sh_reg and sh_l1: chain 1 (bits 0..7) | chain 2 (bits 8..15) of the min / max filter chain.
-// Every neighbour read clamps its plane coordinate first (edge replication), then maps into the region.
+// Every neighbour read clamps its plane coordinate first (edge replication), then maps into the region. When the whole
+// region lies inside the plane (fast), no clamp changes a read: the steps then work on words of 4 samples with reads of
+// 4 consecutive samples from 16-byte aligned indices.
 
 #define FDI_QR 42
-#define FDI_QC 34
-#define FDI_QN (FDI_QR * FDI_QC)
+#define FDI_QC 40
 
 #define FDI_P2_READ(NAME, ARR) \
 int NAME(int ph, int pw, int y0, int x0, int gy, int gx) \
 { \
     const int ry = clamp(clamp(gy, 0, ph - 1) - (y0 - 5), 0, FDI_QR - 1); \
-    const int rx = clamp(clamp(gx, 0, pw - 1) - (x0 - 1), 0, FDI_QC - 1); \
+    const int rx = clamp(clamp(gx, 0, pw - 1) - (x0 - 4), 0, FDI_QC - 1); \
     return int(ARR[ry * FDI_QC + rx]); \
 }
 FDI_P2_READ(fdi_qsd, sh_proc)
 FDI_P2_READ(fdi_qx, sh_reg)
 FDI_P2_READ(fdi_qy, sh_l1)
+
+// 4 consecutive samples from index b (a multiple of 4)
+#define FDI_RD4(ARR, b) uint4(ARR[(b)], ARR[(b) + 1], ARR[(b) + 2], ARR[(b) + 3])
 
 int2 fdi_unp(int v)
 {
@@ -838,6 +842,12 @@ int fdi_pk(int lo, int hi)
     return lo | (hi << 8);
 }
 
+// chain 1 | chain 2 << 8 -> chain 1 | chain 2 << 16 (two 16-bit lanes for sums)
+uint4 fdi_l16(uint4 v)
+{
+    return (v & 255u) | ((v & 0xff00u) << 8u);
+}
+
 void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1, RoBuf<uint> f2, RoBuf<uint> f3,
     RoBuf<int> vb, RoBuf<int> vf, RoBuf<float> win, RoBuf<uint> hpb, RoBuf<uint> hpf, RwBuf<uint> outw)
 {
@@ -846,10 +856,10 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
     fdi_plane(a, p, off, pw, ph);
     const int x0 = int(gid.x) * FDI_TILE, y0 = int(gid.y) * FDI_TILE;
     const bool live = x0 < pw && y0 < ph;
+    const bool fast = y0 >= 5 && y0 + 37 <= ph && x0 >= 4 && x0 + 36 <= pw;
     const int t = int(tid);
 
-    // 1. stb = degrain of the frame, diff = makediff(source, stb)
-    //    work items: words of 4 samples, 10 per region row (columns x0 - 4 .. x0 + 35, the 34 region columns stored)
+    // 1. stb = degrain of the frame, diff = makediff(source, stb); work items: words of 4 samples, 10 per region row
     if (live)
     {
         for (int i = t; i < FDI_QR * 10; i += 256)
@@ -868,17 +878,13 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
             [ForceUnroll]
             for (int k = 0; k < 4; k++)
             {
-                const int rx = 4 * j + k - 3;
-                if (rx >= 0 && rx < FDI_QC)
+                int v = 0;
+                if (in)
                 {
-                    int v = 0;
-                    if (in)
-                    {
-                        const int stb = int((degw >> uint(8 * k)) & 255u);
-                        v = fdi_pk(stb, clamp(int((srcw >> uint(8 * k)) & 255u) - stb + 128, 0, 255));
-                    }
-                    sh_proc[ry * FDI_QC + rx] = uint(v);
+                    const int stb = int((degw >> uint(8 * k)) & 255u);
+                    v = fdi_pk(stb, clamp(int((srcw >> uint(8 * k)) & 255u) - stb + 128, 0, 255));
                 }
+                sh_proc[ry * FDI_QC + 4 * j + k] = uint(v);
             }
         }
     }
@@ -886,12 +892,33 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
 
     // 2. chain 1: inpand_v twice, chain 2: expand_v twice = the min / max of diff over 5 rows (plane rows replicated: the
     //    two clamped 3-row steps reach the same rows), at region rows y0 - 3 .. y0 + 34 (the rows step 3 reads)
-    if (live)
+    if (live && fast)
     {
-        for (int i = t; i < 38 * FDI_QC; i += 256)
+        for (int i = t; i < 38 * 10; i += 256)
         {
-            const int r = i / FDI_QC, rx = i - r * FDI_QC;
-            const int y = y0 - 3 + r, x = x0 - 1 + rx;
+            const int r = i / 10, j = i - 10 * r;
+            uint4 mn = 255u, mx = 0u;
+            [ForceUnroll]
+            for (int m = 0; m < 5; m++)
+            {
+                const uint4 d = (FDI_RD4(sh_proc, (r + m) * FDI_QC + 4 * j) >> 8u) & 255u;
+                mn = min(mn, d);
+                mx = max(mx, d);
+            }
+            const uint4 o = mn | (mx << 8u);
+            const int b = (r + 2) * FDI_QC + 4 * j;
+            sh_l1[b] = o.x;
+            sh_l1[b + 1] = o.y;
+            sh_l1[b + 2] = o.z;
+            sh_l1[b + 3] = o.w;
+        }
+    }
+    else if (live)
+    {
+        for (int i = t; i < 38 * 34; i += 256)
+        {
+            const int r = i / 34, rx = i - r * 34 + 3;
+            const int y = y0 - 3 + r, x = x0 - 4 + rx;
             int mn = 255, mx = 0;
             [ForceUnroll]
             for (int k = -2; k <= 2; k++)
@@ -907,7 +934,34 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
 
     // 3. c1m = min(c1a, rg20(c1a)), c2m = max(c2a, rg20(c2a)); rg20 = mean of the 3 x 3 (the plane border keeps the value),
     //    at region rows y0 - 2 .. y0 + 33, the 32 tile columns (the rows and columns the output reads)
-    if (live)
+    if (live && fast)
+    {
+        for (int i = t; i < 36 * 8; i += 256)
+        {
+            const int r = i >> 3, j = i & 7;
+            // column sums of 3 rows (two 16-bit lanes) for the columns x - 1 .. x + 4 of the word
+            uint4 sc = 0u;
+            uint sl = 0u, sr = 0u;
+            [ForceUnroll]
+            for (int m = 0; m < 3; m++)
+            {
+                const int b = (r + 2 + m) * FDI_QC + 4 + 4 * j;
+                sc += fdi_l16(FDI_RD4(sh_l1, b));
+                sl += fdi_l16(uint4(sh_l1[b - 1])).x;
+                sr += fdi_l16(uint4(sh_l1[b + 4])).x;
+            }
+            const uint4 s9 = uint4(sl + sc.x + sc.y, sc.x + sc.y + sc.z, sc.y + sc.z + sc.w, sc.z + sc.w + sr);
+            const uint4 c = FDI_RD4(sh_l1, (r + 3) * FDI_QC + 4 + 4 * j);
+            const uint4 m1 = ((s9 & 0xffffu) + 4u) / 9u, m2 = ((s9 >> 16u) + 4u) / 9u;
+            const uint4 o = min(c & 255u, m1) | (max((c >> 8u) & 255u, m2) << 8u);
+            const int b = (r + 3) * FDI_QC + 4 + 4 * j;
+            sh_reg[b] = o.x;
+            sh_reg[b + 1] = o.y;
+            sh_reg[b + 2] = o.z;
+            sh_reg[b + 3] = o.w;
+        }
+    }
+    else if (live)
     {
         for (int i = t; i < 36 * FDI_TILE; i += 256)
         {
@@ -927,7 +981,7 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
                 }
                 rr = int2((s1 + 4) / 9, (s2 + 4) / 9);
             }
-            sh_reg[(r + 3) * FDI_QC + cx + 1] = uint(fdi_pk(min(c.x, rr.x), max(c.y, rr.y)));
+            sh_reg[(r + 3) * FDI_QC + cx + 4] = uint(fdi_pk(min(c.x, rr.x), max(c.y, rr.y)));
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -939,25 +993,43 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
         const int y = y0 + ty, x = x0 + tx;
         if (y < ph && x < pw)
         {
-            uint word = 0u;
-            [ForceUnroll]
-            for (int k = 0; k < 4; k++)
+            uint4 c1 = 0u, c2 = 255u;
+            if (fast)
             {
-                const int b = (ty + 5) * FDI_QC + tx + k + 1;
-                const int2 sd = fdi_unp(int(sh_proc[b]));
-                int o = sd.x;
-                if (a.dbg != 5)
+                [ForceUnroll]
+                for (int m = 0; m < 5; m++)
                 {
-                    int c1 = 0, c2 = 255;
+                    const uint4 n = FDI_RD4(sh_reg, (ty + 3 + m) * FDI_QC + tx + 4);
+                    c1 = max(c1, n & 255u);
+                    c2 = min(c2, (n >> 8u) & 255u);
+                }
+            }
+            else
+            {
+                [ForceUnroll]
+                for (int k = 0; k < 4; k++)
+                {
                     [ForceUnroll]
                     for (int m = -2; m <= 2; m++)
                     {
                         const int2 n = fdi_unp(fdi_qx(ph, pw, y0, x0, y + m, x + k));
-                        c1 = max(c1, n.x);
-                        c2 = min(c2, n.y);
+                        c1[k] = max(c1[k], uint(n.x));
+                        c2[k] = min(c2[k], uint(n.y));
                     }
-                    int r = sd.y < 129 ? sd.y : (c1 < 128 ? 128 : c1);
-                    r = r > 127 ? r : (c2 > 128 ? 128 : c2);
+                }
+            }
+            const uint4 sdw = FDI_RD4(sh_proc, (ty + 5) * FDI_QC + tx + 4);
+            uint word = 0u;
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+            {
+                const int2 sd = fdi_unp(int(sdw[k]));
+                int o = sd.x;
+                if (a.dbg != 5)
+                {
+                    const int a1 = int(c1[k]), a2 = int(c2[k]);
+                    int r = sd.y < 129 ? sd.y : (a1 < 128 ? 128 : a1);
+                    r = r > 127 ? r : (a2 > 128 ? 128 : a2);
                     o = clamp(sd.x + r - 128, 0, 255);
                 }
                 word |= uint(o) << uint(8 * k);
