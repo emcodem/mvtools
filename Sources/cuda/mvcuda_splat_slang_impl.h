@@ -347,11 +347,13 @@ void lf_d(dim3 g, dim3 b, cudaStream_t st, const float *v, const float *sm, int 
   mvg::dispatch(SPLK(k_lf_d), g, b, st, a);
 }
 
-void dfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h, const float *vecs, int n,
-  float s, float *d)
+void dfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h, mvc_slang::Cands vecs,
+  int n, float s, float *d, float *vout)
 {
   mvg::Args a;
-  a.ro("cur", cur).ro("other", other).val("w", w).val("h", h).ro("vecs", vecs).val("n", n).val("s", s).rw("d", d);
+  a.ro("cur", cur).ro("other", other).val("w", w).val("h", h).ro("vecs", vecs.v)
+    .ro("gtab", vecs.tab ? vecs.tab : (const int *)vecs.v).val("nbc", vecs.tab ? vecs.nbc : -1).val("n", n).val("s", s)
+    .rw("d", d).rw("vout", vecs.tab ? vout : d);
   mvg::dispatch(SPLK(k_dfd), g, b, st, a);
 }
 

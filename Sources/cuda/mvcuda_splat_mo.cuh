@@ -35,6 +35,9 @@ namespace splat_exact
   // the splat::pcorr_ncand candidate fields (2 planes each, device) of the pair (slot a, slot b); glob: 5 floats
   // (device)
   void pcorr_pair(PcorrState *s, cudaStream_t st, int a, int b, float *cands, float *glob);
+  // the same candidates for look-up by the refinement kernels (no per-pixel planes), kept in the state's buffer of side
+  // (0, 1) until its next pair
+  mvc_slang::Cands pcorr_pair_lk(PcorrState *s, cudaStream_t st, int a, int b, int side, float *glob);
   // the prefiltered picture of a slot (device, w x h)
   const float *pcorr_hp(const PcorrState *s, int slot);
   // the whole-picture correlation of the pair (slot a, slot b) alone (a state made with global_candidate 2 or 3):
@@ -148,6 +151,7 @@ namespace SPLAT_NS
   {
     fftp::cpx<float> *X;
     float *surf, *s0, *s1, *bv, *mean, *h0;
+    size_t nbv; // floats of bv
     PeakEnt *part;
     long long *vkey, *vw, *vsum;
     bool alloc(Bufs &B, const splat::Config &c, int w, int h)
@@ -167,6 +171,7 @@ namespace SPLAT_NS
       s0 = B.get((size_t)w * h);
       s1 = B.get((size_t)w * h);
       bv = B.get(std::max(nv, (size_t)1));
+      nbv = nv;
       part = (PeakEnt *)B.get(2 * np);
       mean = B.get(nbm);
       h0 = B.get(nbt);
@@ -352,9 +357,13 @@ namespace SPLAT_NS
     }
   }
 
-  // Z: the whole-picture scratch (global_candidate 2 / 3 on a picture within the FFT sizes), else null
-  static void pcorr_pair_dev(cudaStream_t st, const splat::Config &cfg, const PcorrConst &K, PcorrTmp &T, WholeTmp *Z,
-    const PcorrPic &a, const PcorrPic &b, int w, int h, float *cands, float *glob)
+  // global vectors ahead of the block vectors in a look-up buffer (2 floats each; mvc_splat_cands.slang)
+  constexpr int CAND_BV0 = 4;
+
+  // Z: the whole-picture scratch (global_candidate 2 / 3 on a picture within the FFT sizes), else null. cands: the
+  // per-pixel candidate planes; or (cands null) lk: the look-up buffer (CAND_BV0 + T.nbv floats), returned as a Cands
+  static mvc_slang::Cands pcorr_pair_dev(cudaStream_t st, const splat::Config &cfg, const PcorrConst &K, PcorrTmp &T,
+    WholeTmp *Z, const PcorrPic &a, const PcorrPic &b, int w, int h, float *cands, float *glob, float *lk)
   {
     const dim3 blk(32, 8);
     const float k2 = cfg.noise_weight * cfg.noise_weight;
@@ -407,8 +416,21 @@ namespace SPLAT_NS
     g.nc = c + splat::pcorr_has_global(cfg);
     // the global fields: the vote (or the whole-picture vector for 2), then for 3 the whole-picture vector (the vote
     // again when the picture is too large)
-    SPL_MUST(mvc_slang_pc::cands(grid(w, h, 1, blk), blk, st, T.bv, &g, sizeof g, c, glob, whole ? Z->wp : glob,
-      whole ? 0 : 3, w, h, cands));
+    const float *glob2 = whole ? Z->wp : glob;
+    const int g2o = whole ? 0 : 3;
+    if (cands)
+    {
+      SPL_MUST(mvc_slang_pc::cands(grid(w, h, 1, blk), blk, st, T.bv, &g, sizeof g, c, glob, glob2, g2o, w, h, cands));
+      return { cands, nullptr, 0 };
+    }
+    // the vectors k_pc_cands would gather: the first global vector, the second, the block vectors
+    const int *tab = mvc_slang_pc::cand_table(&g, sizeof g, c);
+    if (!tab)
+      mvc_slang::refused("mvc_slang_pc::cand_table");
+    cudaMemcpyAsync(lk, glob + 3, sizeof(float) * 2, cudaMemcpyDeviceToDevice, st);
+    cudaMemcpyAsync(lk + 2, glob2 + g2o, sizeof(float) * 2, cudaMemcpyDeviceToDevice, st);
+    cudaMemcpyAsync(lk + CAND_BV0, T.bv, sizeof(float) * T.nbv, cudaMemcpyDeviceToDevice, st);
+    return { lk, tab, c };
   }
 
   struct PcorrState
@@ -421,6 +443,7 @@ namespace SPLAT_NS
     WholeTmp Z;
     bool whole = false;
     PcorrPic pic[3];
+    float *lk[2]; // the look-up buffers of the two sides
     int w, h;
   };
 
@@ -436,6 +459,11 @@ namespace SPLAT_NS
       ok = s->Z.init(s->B, st, s->keep, cfg, w, h);
     for (int i = 0; i < 3 && ok; i++)
       ok = pcorr_alloc(s->B, cfg, w, h, s->pic[i]);
+    for (int i = 0; i < 2 && ok; i++)
+    {
+      s->lk[i] = s->B.get(CAND_BV0 + s->T.nbv);
+      ok = !s->B.failed;
+    }
     if (!ok)
     {
       delete s;
@@ -453,7 +481,14 @@ namespace SPLAT_NS
 
   void pcorr_pair(PcorrState *s, cudaStream_t st, int a, int b, float *cands, float *glob)
   {
-    pcorr_pair_dev(st, s->cfg, s->K, s->T, s->whole ? &s->Z : nullptr, s->pic[a], s->pic[b], s->w, s->h, cands, glob);
+    pcorr_pair_dev(st, s->cfg, s->K, s->T, s->whole ? &s->Z : nullptr, s->pic[a], s->pic[b], s->w, s->h, cands, glob,
+      nullptr);
+  }
+
+  mvc_slang::Cands pcorr_pair_lk(PcorrState *s, cudaStream_t st, int a, int b, int side, float *glob)
+  {
+    return pcorr_pair_dev(st, s->cfg, s->K, s->T, s->whole ? &s->Z : nullptr, s->pic[a], s->pic[b], s->w, s->h, nullptr,
+      glob, s->lk[side]);
   }
 
   int pcorr_whole(PcorrState *s, cudaStream_t st, int a, int b, const float **surface, const float **wp)
@@ -493,11 +528,17 @@ namespace SPLAT_NS
     }
   };
 
+  // candidates as per-pixel planes (2 per candidate)
+  static mvc_slang::Cands planes(const float *v) { return { v, nullptr, 0 }; }
+
   static void refine_dev(cudaStream_t st, const splat::Config &cfg, RefTmp &R, const float *cur, const float *other, int w,
-    int h, const float *vecs, int n, bool neg, float *out)
+    int h, mvc_slang::Cands cands, int n, bool neg, float *out)
   {
     const dim3 blk(32, 8);
-    mvc_sl::dfd(grid(w, h, 1, blk), blk, st, cur, other, w, h, vecs, n, neg ? -1.0f : 1.0f, R.d);
+    // looked-up candidates: k_dfd writes them as planes into T2 (2 np n of its 5 np n floats; T2 is scratch only from
+    // the box sums after the last read of the planes on)
+    mvc_sl::dfd(grid(w, h, 1, blk), blk, st, cur, other, w, h, cands, n, neg ? -1.0f : 1.0f, R.d, R.T2);
+    const float *vecs = cands.tab ? R.T2 : cands.v;
     box_sum(st, R.d, R.t1, R.t0, w, h, n, cfg.error_box, 1, -1.0f, true);
 #ifndef SPLAT_EXACT
     const int r = (cfg.refine_box - 1) / 2;
@@ -572,26 +613,26 @@ namespace SPLAT_NS
 
   // forward side: refine against nxt, errors; backward side (when prv): refine against prv (turning the candidates
   // around unless toward_b), errors; assignment; local fallback.
-  // prv null: single side; cf / cb as delivered by the source; fwd / bwd: 4 planes each
+  // prv null: single side; cf / cb as delivered by the source (planes unless refine); fwd / bwd: 4 planes each
   static void fields_dev(cudaStream_t st, const splat::Config &cfg, FieldsTmp &F, const float *prv, const float *cur,
-    const float *nxt, int w, int h, const float *cf, const float *cb, int n, bool toward_b, bool refine, const Bias &bias,
-    float *fwd, float *bwd)
+    const float *nxt, int w, int h, mvc_slang::Cands cf, mvc_slang::Cands cb, int n, bool toward_b, bool refine,
+    const Bias &bias, float *fwd, float *bwd)
   {
     const dim3 blk(32, 8);
     const size_t np = (size_t)w * h;
     if (refine)
       refine_dev(st, cfg, F.R, cur, nxt, w, h, cf, n, false, F.rf);
     else
-      cudaMemcpyAsync(F.rf, cf, sizeof(float) * 2 * np * n, cudaMemcpyDeviceToDevice, st);
+      cudaMemcpyAsync(F.rf, cf.v, sizeof(float) * 2 * np * n, cudaMemcpyDeviceToDevice, st);
     errors_dev(st, cfg, F.R, cur, nxt, w, h, F.rf, n, F.ef);
     if (prv)
     {
       if (refine)
         refine_dev(st, cfg, F.R, cur, prv, w, h, cb, n, !toward_b, F.rb);
       else if (toward_b)
-        cudaMemcpyAsync(F.rb, cb, sizeof(float) * 2 * np * n, cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(F.rb, cb.v, sizeof(float) * 2 * np * n, cudaMemcpyDeviceToDevice, st);
       else
-        mvc_sl::neg(nblk(2 * np * n), 256, st, cb, 2 * np * n, F.rb);
+        mvc_sl::neg(nblk(2 * np * n), 256, st, cb.v, 2 * np * n, F.rb);
       errors_dev(st, cfg, F.R, cur, prv, w, h, F.rb, n, F.eb);
     }
 #ifdef SPLAT_EXACT
@@ -708,7 +749,7 @@ namespace SPLAT_NS
     cudaMemcpyAsync(dc, cur, sizeof(float) * np, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(dn, other, sizeof(float) * np, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(dv, cands, sizeof(float) * 2 * np * n, cudaMemcpyHostToDevice, st);
-    refine_dev(st, cfg, R, dc, dn, w, h, dv, n, neg != 0, dout);
+    refine_dev(st, cfg, R, dc, dn, w, h, planes(dv), n, neg != 0, dout);
     cudaMemcpyAsync(out, dout, sizeof(float) * 2 * np * n, cudaMemcpyDeviceToHost, st);
     return finish(st);
   }
@@ -775,8 +816,8 @@ namespace SPLAT_NS
     cudaMemcpyAsync(dc, Ac, sizeof(float) * np, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(dn, An, sizeof(float) * np, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(vf, cand_f, sizeof(float) * 2 * np * n, cudaMemcpyHostToDevice, st);
-    fields_dev(st, cfg, F, Ap ? dp : nullptr, dc, dn, w, h, vf, vb, n, toward_b != 0, refine != 0, bias_of(bias, n + 1), df,
-      db);
+    fields_dev(st, cfg, F, Ap ? dp : nullptr, dc, dn, w, h, planes(vf), planes(vb), n, toward_b != 0, refine != 0,
+      bias_of(bias, n + 1), df, db);
     cudaMemcpyAsync(fwd, df, sizeof(float) * 4 * np, cudaMemcpyDeviceToHost, st);
     cudaMemcpyAsync(bwd, db, sizeof(float) * 4 * np, cudaMemcpyDeviceToHost, st);
     return finish(st);
@@ -820,8 +861,7 @@ namespace SPLAT_NS
       A[i] = B.get(np);
       Bm[i] = B.get(np);
     }
-    float *tmp = B.get((size_t)w * H), *vf = B.get(2 * np * NC), *vb = B.get(2 * np * NC), *dg = B.get(8),
-      *df = B.get(4 * np), *db = B.get(4 * np);
+    float *tmp = B.get((size_t)w * H), *dg = B.get(8), *df = B.get(4 * np), *db = B.get(4 * np);
     if (B.failed || !F.alloc(B, w, h, NC))
       return -2;
     splat_exact::PcorrState *S = splat_exact::pcorr_state_new(st, w, h, cfg);
@@ -848,10 +888,9 @@ namespace SPLAT_NS
     }
     cudaEventRecord(ev[2], st);
     // one pair's candidates (timed), then the other
-    splat_exact::pcorr_pair(S, st, 1, 2, vf, dg);
+    const mvc_slang::Cands vf = splat_exact::pcorr_pair_lk(S, st, 1, 2, 0, dg);
     cudaEventRecord(ev[3], st);
-    if (yp)
-      splat_exact::pcorr_pair(S, st, 0, 1, vb, dg);
+    const mvc_slang::Cands vb = yp ? splat_exact::pcorr_pair_lk(S, st, 0, 1, 1, dg) : vf;
     cudaEventRecord(ev[4], st);
     cudaEvent_t e5, e6;
     cudaEventCreate(&e5);

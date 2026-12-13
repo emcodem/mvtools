@@ -696,30 +696,9 @@ PEAKS_MERGE(2)
 PEAKS_MERGE(4)
 
 // ---- per-pixel candidate fields ------------------------------------------------------------------------------------
-// the block-to-pixel map (a device table of ints): S, fx, fy, nx, ny, off per group (12 each), then the candidates'
-// group and field as bytes (32 each, 4 per int), then the candidate count
-static const int B2P_G = 12, B2P_C = 32;
+// the block-to-pixel map and the covering blocks (shared with the kernels that look the candidates up)
+#include "mvc_splat_cands.slang"
 
-// the two blocks of a half-overlapping grid that contain ME pixel x, clamped: nr = the one whose centre is nearer
-// (ties: the lower index), fr = the other (splat::block_cover)
-void block_cover(int x, int first, int n, int hs, out int nr, out int fr)
-{
-    const int d = x - first, j = d >= 0 ? d / hs : -((-d + hs - 1) / hs);
-    int a = j < 0 ? 0 : (j > n - 1 ? n - 1 : j), b = j - 1 < 0 ? 0 : (j - 1 > n - 1 ? n - 1 : j - 1);
-    int da = 2 * x + 1 - 2 * (first + a * hs + hs), db = 2 * x + 1 - 2 * (first + b * hs + hs);
-    da = da < 0 ? -da : da;
-    db = db < 0 ? -db : db;
-    if (db < da || (db == da && b < a))
-    {
-        const int t = a;
-        a = b;
-        b = t;
-    }
-    nr = a;
-    fr = b;
-}
-
-static const int B2P_INTS = 6 * B2P_G + 2 * (B2P_C / 4) + 2;
 groupshared int b2p_s[B2P_INTS];
 int b2p_byte(int base, int c)
 {
@@ -762,9 +741,12 @@ void k_pc_cands(uint3 t : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, unif
             // first): the covering blocks are worked out again
             if (((b2p_s[B2P_INTS - 1] >> c) & 1) != 0)
             {
-                const int hs = gS / 2;
-                block_cover(x, gfx, gnx, hs, nxb, fxb);
-                block_cover(y, gfy, gny, hs, nyb, fyb);
+                const int sh = int(firstbithigh(uint(gS))) - 1; // block sizes are powers of two
+                const int2 cx = cand_cover(x, gfx, gnx, sh), cy = cand_cover(y, gfy, gny, sh);
+                nxb = cx.x;
+                fxb = cx.y;
+                nyb = cy.x;
+                fyb = cy.y;
             }
             const int bx = (combo & 1) != 0 ? fxb : nxb, by = combo >= 2 ? fyb : nyb;
             const int v = goff + 2 * (by * gnx + bx);

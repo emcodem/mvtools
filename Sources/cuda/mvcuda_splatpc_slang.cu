@@ -143,15 +143,14 @@ namespace mvc_slang_pc
     return pc_dispatch(k, g, b, st, a) == cudaSuccess;
   }
 
-  bool cands(dim3 g, dim3 b, cudaStream_t st, const float *bv, const void *b2p, size_t b2p_bytes, int nbc,
-    const float *glob, const float *glob2, int g2o, int w, int h, float *cands)
+  const int *cand_table(const void *b2p, size_t b2p_bytes, int nbc)
   {
     // the block-to-pixel map (89 ints: S, fx, fy, nx, ny, off per group, group / field bytes per candidate, the count)
-    // plus a word of flags: bit c set where block candidate c's grid differs from the previous one's (the kernel works
+    // plus a word of flags: bit c set where block candidate c's grid differs from the previous one's (the kernels work
     // out the covering blocks again there; the same for every pixel)
     constexpr int G = 12, NI = 6 * G + 16 + 1;
     if (b2p_bytes != sizeof(int) * NI)
-      return false;
+      return nullptr;
     int m[NI + 1];
     std::memcpy(m, b2p, sizeof(int) * NI);
     unsigned flags = 0;
@@ -165,7 +164,13 @@ namespace mvc_slang_pc
       last = gi;
     }
     m[NI] = (int)flags;
-    const int *t = (const int *)mvc_slang::dev_table(m, sizeof m);
+    return (const int *)mvc_slang::dev_table(m, sizeof m);
+  }
+
+  bool cands(dim3 g, dim3 b, cudaStream_t st, const float *bv, const void *b2p, size_t b2p_bytes, int nbc,
+    const float *glob, const float *glob2, int g2o, int w, int h, float *cands)
+  {
+    const int *t = cand_table(b2p, b2p_bytes, nbc);
     if (!t)
       return false;
     mvg::Args a;
