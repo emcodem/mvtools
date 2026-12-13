@@ -298,10 +298,10 @@ void absdfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *othe
 }
 
 #if SPLAT_SL_EXACT
-void box_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, float *out)
+void box_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out)
 {
   mvg::Args a;
-  a.ro("in", in).val("w", w).val("h", h).val("size", size).rw("out", out);
+  a.ro("in", in).val("w", w).val("h", h).val("size", size).val("take_abs", take_abs).rw("out", out);
   mvg::dispatch(SPLK(k_box_v), g, b, st, a);
 }
 
@@ -314,10 +314,10 @@ void box_h(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int s
   mvg::dispatch(SPLK(k_box_h), g, b, st, a);
 }
 #else
-void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, float *out)
+void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out)
 {
   mvg::Args a;
-  a.ro("in", in).val("w", w).val("h", h).val("size", size).rw("out", out);
+  a.ro("in", in).val("w", w).val("h", h).val("size", size).val("take_abs", take_abs).rw("out", out);
   mvg::dispatch(SPLK(k_boxs_v), g, b, st, a);
 }
 #endif
@@ -348,11 +348,10 @@ void lf_d(dim3 g, dim3 b, cudaStream_t st, const float *v, const float *sm, int 
 }
 
 void dfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h, const float *vecs, int n,
-  float s, float *d, float *ad)
+  float s, float *d)
 {
   mvg::Args a;
-  a.ro("cur", cur).ro("other", other).val("w", w).val("h", h).ro("vecs", vecs).val("n", n).val("s", s).rw("d", d)
-    .rw("ad", ad);
+  a.ro("cur", cur).ro("other", other).val("w", w).val("h", h).ro("vecs", vecs).val("n", n).val("s", s).rw("d", d);
   mvg::dispatch(SPLK(k_dfd), g, b, st, a);
 }
 

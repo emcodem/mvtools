@@ -1255,12 +1255,19 @@ void KN(k_absdfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float>
     outp[n * np + i] = abs(cv - tex_bilinear(other, w, h, fx + 0.0f, fy + 0.0f));
 }
 
+// vertical box load: take_abs != 0 sums |in| (the box of the absolute differences reads the signed ones)
+float box_ld(StructuredBuffer<float> inp, int i, int take_abs)
+{
+    const float v = inp[i];
+    return take_abs != 0 ? abs(v) : v;
+}
+
 #if SPLAT_EXACT
 // zero-padded box: vertical sums (rows y - r .. y + r in order), then horizontal sums; planes along z
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_box_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp, uniform int w, uniform int h,
-    uniform int size, uniform RWStructuredBuffer<float> outp)
+    uniform int size, uniform int take_abs, uniform RWStructuredBuffer<float> outp)
 {
     const int x = int(t.x), y = int(t.y);
     if (x >= w || y >= h)
@@ -1268,11 +1275,11 @@ void KN(k_box_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform S
     const int off = int(gz.z) * w * h;
     const int r = (size - 1) / 2;
     const int y0 = y - r;
-    float s = (y0 < 0 || y0 >= h) ? 0.0f : inp[off + y0 * w + x];
+    float s = (y0 < 0 || y0 >= h) ? 0.0f : box_ld(inp, off + y0 * w + x, take_abs);
     for (int i = 1; i < size; i++)
     {
         const int yy = y0 + i;
-        s = s + ((yy < 0 || yy >= h) ? 0.0f : inp[off + yy * w + x]);
+        s = s + ((yy < 0 || yy >= h) ? 0.0f : box_ld(inp, off + yy * w + x, take_abs));
     }
     outp[off + y * w + x] = s;
 }
@@ -1307,7 +1314,7 @@ static const int BOX_SEG_V = 4;
 [shader("compute")]
 [numthreads(32, 4, 1)]
 void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp, uniform int w, uniform int h,
-    uniform int size, uniform RWStructuredBuffer<float> outp)
+    uniform int size, uniform int take_abs, uniform RWStructuredBuffer<float> outp)
 {
     const int x = int(t.x), y0 = int(t.y) * BOX_SEG_V;
     if (x >= w || y0 >= h)
@@ -1321,7 +1328,7 @@ void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform 
         int p = off + (y0 - r) * w;
         float s = 0.0f;
         for (int i = 0; i <= 2 * r; i++, p += w)
-            s += inp[p];
+            s += box_ld(inp, p, take_abs);
         outp[o] = s;
         int q = off + (y0 - r) * w; // the row that leaves
         [ForceUnroll]
@@ -1330,7 +1337,7 @@ void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform 
             if (y0 + k < y1)
             {
                 o += w;
-                s += inp[p] - inp[q];
+                s += box_ld(inp, p, take_abs) - box_ld(inp, q, take_abs);
                 outp[o] = s;
                 p += w;
                 q += w;
@@ -1342,14 +1349,15 @@ void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform 
     for (int i = -r; i <= r; i++)
     {
         const int yy = y0 + i;
-        s += (yy < 0 || yy >= h) ? 0.0f : inp[off + yy * w];
+        s += (yy < 0 || yy >= h) ? 0.0f : box_ld(inp, off + yy * w, take_abs);
     }
     outp[o] = s;
     for (int y = y0 + 1; y < y1; y++)
     {
         o += w;
         const int ya = y + r, yb = y - r - 1;
-        s += ((ya < 0 || ya >= h) ? 0.0f : inp[off + ya * w]) - ((yb < 0 || yb >= h) ? 0.0f : inp[off + yb * w]);
+        s += ((ya < 0 || ya >= h) ? 0.0f : box_ld(inp, off + ya * w, take_abs)) -
+            ((yb < 0 || yb >= h) ? 0.0f : box_ld(inp, off + yb * w, take_abs));
         outp[o] = s;
     }
 }
@@ -1422,12 +1430,12 @@ void KN(k_lf_d)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform St
 }
 
 // ---- refinement ----------------------------------------------------------------------------------------------------
-// signed difference d = cur - other(x + s v) of every candidate; ad = |d|
+// signed difference d = cur - other(x + s v) of every candidate (the box of |d| takes abs() on load)
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_dfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> other,
     uniform int w, uniform int h, uniform StructuredBuffer<float> vecs, uniform int n, uniform float s,
-    uniform RWStructuredBuffer<float> d, uniform RWStructuredBuffer<float> ad)
+    uniform RWStructuredBuffer<float> d)
 {
     const int x = int(t.x), y = int(t.y);
     if (x >= w || y >= h)
@@ -1436,9 +1444,7 @@ void KN(k_dfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cu
     const float cv = cur[i], fx = float(x), fy = float(y);
     for (int c = 0; c < n; c++)
     {
-        const float r = cv - tex_bilinear(other, w, h, fx + s * vecs[2 * c * np + i], fy + s * vecs[(2 * c + 1) * np + i]);
-        d[c * np + i] = r;
-        ad[c * np + i] = abs(r);
+        d[c * np + i] = cv - tex_bilinear(other, w, h, fx + s * vecs[2 * c * np + i], fy + s * vecs[(2 * c + 1) * np + i]);
     }
 }
 

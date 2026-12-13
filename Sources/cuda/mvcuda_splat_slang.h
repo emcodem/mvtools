@@ -86,10 +86,10 @@ namespace mvc_slang
     int mh, int py, int sc);                                                                                           \
   void absdfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h,                  \
     const float *vecs, int n, float *out);                                                                             \
-  void box_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, float *out);                \
+  void box_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out);  \
   void box_h(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int average, float max_val,  \
     float *out);                                                                                                       \
-  void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, float *out);               \
+  void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out); \
   void oppmin(dim3 g, dim3 b, cudaStream_t st, const float *e, int w, int h, int nplanes, float wq, int D, int mode, \
     float *out);                                                                                                       \
   void g3(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int horizontal, float h0, float h1,       \
@@ -97,7 +97,7 @@ namespace mvc_slang
   void lf_d(dim3 g, dim3 b, cudaStream_t st, const float *v, const float *sm, int w, int h, mvc_slang::LfArgs a,   \
     const float *e0, const float *e1, float *out);                                                                     \
   void dfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h, const float *vecs,  \
-    int n, float s, float *d, float *ad);                                                                              \
+    int n, float s, float *d);                                                                                         \
   void terms(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d, const float *err, \
     int w, int h, int neg, float eps, float wscale, float *T);                                                         \
   void solve(dim3 g, dim3 b, cudaStream_t st, const float *Bs, int w, int h, float *out);                          \

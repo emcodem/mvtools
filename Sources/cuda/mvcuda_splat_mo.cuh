@@ -497,8 +497,8 @@ namespace SPLAT_NS
     int h, const float *vecs, int n, bool neg, float *out)
   {
     const dim3 blk(32, 8);
-    mvc_sl::dfd(grid(w, h, 1, blk), blk, st, cur, other, w, h, vecs, n, neg ? -1.0f : 1.0f, R.d, R.t0);
-    box_sum(st, R.t0, R.t1, R.t0, w, h, n, cfg.error_box, 1, -1.0f);
+    mvc_sl::dfd(grid(w, h, 1, blk), blk, st, cur, other, w, h, vecs, n, neg ? -1.0f : 1.0f, R.d);
+    box_sum(st, R.d, R.t1, R.t0, w, h, n, cfg.error_box, 1, -1.0f, true);
 #ifndef SPLAT_EXACT
     const int r = (cfg.refine_box - 1) / 2;
     if (r == REFINE_R_FIXED)
