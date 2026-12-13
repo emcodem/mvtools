@@ -21,7 +21,7 @@ namespace mvc_fdi
 
   size_t halfpel_bytes(const FdiArgs &a)
   {
-    return 4 * ((size_t)(a.w + 8) * (a.h + 8) + 2 * (size_t)(a.w / 2 + 8) * (a.h / a.cy + 8));
+    return 4 * ((size_t)(a.w + 8) * (a.h + 8) + 2 * (size_t)(a.w / 2 + 8) * (a.h / a.cy + 8)) + 16;   // + the spare bytes of the funnel-shift fetch
   }
 
   void halfpel(const unsigned char *frame, unsigned char *hp, const FdiArgs &args, cudaStream_t st)

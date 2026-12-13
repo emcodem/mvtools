@@ -127,11 +127,24 @@ void fdi_hp_geom(FdiArgs a, int p, out int poff, out int tot)
     tot = ly + 2 * cw * ch;
 }
 
-int fdi_hps(RoBuf<uint> hp, int poff, int tot, int pw, int ph, int hy, int hx)
+// 4 consecutive samples (one word, sample k in bits 8 k) of one padded phase plane (base = its first byte) at row r, columns
+// c .. c + 3 (plane coordinates, clamped to the padding). Inside: two word loads and a funnel shift (the buffer holds 16
+// spare bytes at the end for the second load of the last word).
+uint fdi_hps4(RoBuf<uint> hp, int base, int pw, int ph, int r, int c)
 {
-    const int q = ((hy & 1) << 1) | (hx & 1);
-    const int r = clamp(hy >> 1, -4, ph + 3), c = clamp(hx >> 1, -4, pw + 3);
-    return int(fdi_byte(hp, q * tot + poff + (r + 4) * (pw + 8) + c + 4));
+    const int rb = base + (clamp(r, -4, ph + 3) + 4) * (pw + 8) + 4;
+    if (c >= -4 && c <= pw)
+    {
+        const int i = rb + c;
+        const uint lo = hp[i >> 2], hi = hp[(i >> 2) + 1];
+        const uint sh = uint(i & 3) * 8u;
+        return (lo >> sh) | ((hi << 1u) << (31u - sh));
+    }
+    uint w = 0u;
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+        w |= fdi_byte(hp, rb + clamp(c + k, -4, pw + 3)) << uint(8 * k);
+    return w;
 }
 
 // prepass: 256 threads = 4 padded rows x 64 words; gid.z = 3 * q + plane
@@ -203,6 +216,7 @@ int2 fdi_vec(FdiArgs a, int p, RoBuf<int> v, int blk)
 #define FDI_BTR 16
 #define FDI_BTC 12
 groupshared uint sh_bt[FDI_BTR * FDI_BTC * 3];
+groupshared float sh_win[56];   // the window weights (luma x, y, chroma x, y at 0, 16, 32, 40)
 
 int2 fdi_bt_base(FdiArgs a, int p, uint3 gid)
 {
@@ -221,9 +235,11 @@ int2 fdi_unv16(uint w)
 }
 
 // all threads call it, then a barrier
-void fdi_bt_fill(uint tid, uint3 gid, FdiArgs a, RoBuf<int> vb, RoBuf<int> vf)
+void fdi_bt_fill(uint tid, uint3 gid, FdiArgs a, RoBuf<int> vb, RoBuf<int> vf, RoBuf<float> win)
 {
     const int t = int(tid);
+    if (t >= 200 && t < 256)
+        sh_win[t - 200] = win[t - 200];
     if (t < FDI_BTR * FDI_BTC)
     {
         const int p = int(gid.z);
@@ -248,59 +264,104 @@ void fdi_bt_fill(uint tid, uint3 gid, FdiArgs a, RoBuf<int> vb, RoBuf<int> vf)
     }
 }
 
-// Overlapped block compensation at plane sample (Y, X): the weighted sum over the 4 neighbouring blocks (cos^2 windows,
-// float, the order of the 4 parts and the plain multiply-add rounding matter) of
+// Overlapped block compensation of the 4 samples (Y, X .. X + 3) of one word (X a multiple of 4, the word inside the plane):
+// the weighted sum over the 4 neighbouring blocks (cos^2 windows, float, the order of the 4 parts and the plain multiply-add
+// rounding matter) of
 //   deg: the cur / backward / forward blend of the vector weights,
 //   bc, fc (only when wantc): the backward / forward compensated value, or cur where that vector is not usable.
-// fcur = the frame itself, hb / hf = the half-sample planes of the backward (next frame) / forward (previous frame)
-// reference; the block weights and vectors come from the block table (b0 = its base).
-void fdi_obmc(FdiArgs a, int p, int pw, int ph, int off, int Y, int X, RoBuf<uint> fcur, RoBuf<uint> hb, RoBuf<uint> hf,
-    int2 b0, RoBuf<float> win, bool wantc, out int deg, out int bcv, out int fcv)
+// The 4 samples share their blocks (block steps 4 or 8), so the block table entry, the vectors, the y window weight and the
+// reference fetches (one word of a phase plane per vector) are per word. curw = the frame's word, hb / hf = the half-sample
+// planes of the backward (next frame) / forward (previous frame) reference; b0 = the block table base. Results packed
+// (sample k in bits 8 k); normalisation by one reciprocal per sample.
+void fdi_obmc4(FdiArgs a, int p, int pw, int ph, int Y, int X, uint curw, RoBuf<uint> hb, RoBuf<uint> hf, int2 b0,
+    bool wantc, out uint degw, out uint bcw, out uint fcw)
 {
     const int lsx = p != 0 ? 2 : 3, lsy = p != 0 && a.cy == 2 ? 2 : 3;
-    const int sx = 1 << lsx, sy = 1 << lsy;
     const int wxo = p != 0 ? 32 : 0, wyo = p != 0 ? 40 : 16;
     int poff, tot;
     fdi_hp_geom(a, p, poff, tot);
-    const int cur = fdi_pix(fcur, off, pw, ph, Y, X);
-    float acc_d = 0.0, acc_b = 0.0, acc_f = 0.0, sw = 0.0;
+    float acc_d[4], acc_b[4], acc_f[4], sw[4];
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+    {
+        acc_d[k] = 0.0;
+        acc_b[k] = 0.0;
+        acc_f[k] = 0.0;
+        sw[k] = 0.0;
+    }
     [ForceUnroll]
     for (int part = 0; part < 4; part++)
     {
         const int dy = part >> 1, dx = part & 1;
         const int by = (Y >> lsy) - dy, bx = (X >> lsx) - dx;   // Y, X >= 0: the block steps are powers of 2
-        const bool ok = by >= 0 && by < a.by && bx >= 0 && bx < a.bx;
-        const int byc = clamp(by, 0, a.by - 1), bxc = clamp(bx, 0, a.bx - 1);
-        const float gy = win[wyo + clamp(Y - byc * sy, 0, 2 * sy - 1)] * (by >= 0 && by < a.by ? 1.0 : 0.0);
-        const float gx = win[wxo + clamp(X - bxc * sx, 0, 2 * sx - 1)] * (bx >= 0 && bx < a.bx ? 1.0 : 0.0);
-        const float w = gy * gx;
-        if (ok)
+        if (by >= 0 && by < a.by && bx >= 0 && bx < a.bx)
         {
+            const float gy = sh_win[wyo + (Y & ((1 << lsy) - 1)) + (dy << lsy)];
+            const int gxo = wxo + (X & ((1 << lsx) - 1)) + (dx << lsx);
             const int e = ((by - b0.x) * FDI_BTC + (bx - b0.y)) * 3;
             const uint w0 = sh_bt[e];
             const int nb = int(w0 & 511u), nf = int((w0 >> 9) & 511u), ns = 256 - nb - nf;
             const bool ucb = wantc && (w0 & (1u << 18)) != 0u, ucf = wantc && (w0 & (1u << 19)) != 0u;
-            int rb = 0, rf = 0;
+            uint rbw = 0u, rfw = 0u;
             if (nb != 0 || ucb)
             {
                 const int2 v = fdi_unv16(sh_bt[e + 1]);
-                rb = fdi_hps(hb, poff, tot, pw, ph, 2 * Y + v.y, 2 * X + v.x);
+                rbw = fdi_hps4(hb, (((v.y & 1) << 1) | (v.x & 1)) * tot + poff, pw, ph, Y + (v.y >> 1), X + (v.x >> 1));
             }
             if (nf != 0 || ucf)
             {
                 const int2 v = fdi_unv16(sh_bt[e + 2]);
-                rf = fdi_hps(hf, poff, tot, pw, ph, 2 * Y + v.y, 2 * X + v.x);
+                rfw = fdi_hps4(hf, (((v.y & 1) << 1) | (v.x & 1)) * tot + poff, pw, ph, Y + (v.y >> 1), X + (v.x >> 1));
             }
-            const int d = (cur * ns + rb * nb + rf * nf + 128) >> 8;
-            acc_d += w * float(d);
-            acc_b += w * float(ucb ? rb : cur);
-            acc_f += w * float(ucf ? rf : cur);
-            sw += w;
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+            {
+                const float w = gy * sh_win[gxo + k];
+                const int cur = int((curw >> uint(8 * k)) & 255u);
+                const int rb = int((rbw >> uint(8 * k)) & 255u), rf = int((rfw >> uint(8 * k)) & 255u);
+                const int d = (cur * ns + rb * nb + rf * nf + 128) >> 8;
+                acc_d[k] += w * float(d);
+                if (wantc)
+                {
+                    acc_b[k] += w * float(ucb ? rb : cur);
+                    acc_f[k] += w * float(ucf ? rf : cur);
+                }
+                sw[k] += w;
+            }
         }
     }
-    deg = int(floor(acc_d / sw + 0.5));
-    bcv = wantc ? int(floor(acc_b / sw + 0.5)) : cur;
-    fcv = wantc ? int(floor(acc_f / sw + 0.5)) : cur;
+    degw = 0u;
+    bcw = curw;
+    fcw = curw;
+    if (wantc)
+    {
+        bcw = 0u;
+        fcw = 0u;
+    }
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+    {
+        const float inv = 1.0 / sw[k];
+        degw |= uint(int(floor(acc_d[k] * inv + 0.5))) << uint(8 * k);
+        if (wantc)
+        {
+            bcw |= uint(int(floor(acc_b[k] * inv + 0.5))) << uint(8 * k);
+            fcw |= uint(int(floor(acc_f[k] * inv + 0.5))) << uint(8 * k);
+        }
+    }
+}
+
+// blend of deg with the frame, 4 samples per word: (3 deg + cur) / 4 in the reference's rounding
+uint fdi_merge4(uint degw, uint curw)
+{
+    uint o = 0u;
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+    {
+        const int d = int((degw >> uint(8 * k)) & 255u), c = int((curw >> uint(8 * k)) & 255u);
+        o |= uint(clamp((d * 24576 + c * 8192 + 16384) >> 15, 0, 255)) << uint(8 * k);
+    }
+    return o;
 }
 
 // pass 1, stages deg (dbg 1) and blend of deg with the frame (dbg 2): 4 samples per thread, no shared memory
@@ -313,18 +374,10 @@ void fdi_p1_deg_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint>
     const int y = int(gid.y) * FDI_TILE + (int(tid) >> 3), x = int(gid.x) * FDI_TILE + (int(tid) & 7) * 4;
     if (y < ph && x < pw)
     {
-        uint word = 0u;
-        [ForceUnroll]
-        for (int k = 0; k < 4; k++)
-        {
-            int deg, bc, fc;
-            fdi_obmc(a, p, pw, ph, off, y, x + k, f1, hpb, hpf, fdi_bt_base(a, p, gid), win, false, deg, bc, fc);
-            int o = deg;
-            if (a.dbg == 2)
-                o = (deg * 24576 + fdi_pix(f1, off, pw, ph, y, x + k) * 8192 + 16384) >> 15;
-            word |= uint(clamp(o, 0, 255)) << uint(8 * k);
-        }
-        outw[(off + y * pw + x) >> 2] = word;
+        const uint curw = f1[(off + y * pw + x) >> 2];
+        uint degw, bcw, fcw;
+        fdi_obmc4(a, p, pw, ph, y, x, curw, hpb, hpf, fdi_bt_base(a, p, gid), false, degw, bcw, fcw);
+        outw[(off + y * pw + x) >> 2] = a.dbg == 2 ? fdi_merge4(degw, curw) : degw;
     }
 }
 
@@ -383,29 +436,74 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
 
     // 1. proc: real lines = the frame, new lines = merge(deg, frame); for dbg 0 the same compensation also gives the
     //    clamp neighbours bc, fc of the output tile (all its lines), kept in sh_reg (bc | fc << 8, 32 x 32)
+    //    Work items are words of 4 samples: 10 words per region row (columns x0 - 4 .. x0 + 35, the 38 region columns stored);
+    //    items 0 .. 249: the 25 new-line rows, 250 .. 377: the real-line words of the output tile (bc / fc only),
+    //    378 .. 499: the other real-line words (plain copies), so the compensation runs in as few warps as possible.
     if (live)
     {
-        for (int i = t; i < FDI_PR * FDI_PC; i += 256)
+        const int ryn = ((y0 - 9) & 1) != par ? 0 : 1;   // first new line of the region
+        const int m0 = 4 + ryn;                           // first real row (index m: ry = 1 - ryn + 2 m) of the tile
+        for (int i = t; i < 500; i += 256)
         {
-            const int ry = i / FDI_PC, rx = i - ry * FDI_PC;
-            const int y = y0 - 9 + ry, x = x0 - 3 + rx;
-            int v = 0;
-            if (y >= 0 && y < ph && x >= 0 && x < pw)
+            int ry, j;
+            if (i < 250)
             {
-                v = fdi_pix(f1, off, pw, ph, y, x);
-                const bool nl = (y & 1) != par;
-                const bool wc = a.dbg == 0 && ry >= 9 && ry < 9 + FDI_TILE && rx >= 3 && rx < 3 + FDI_TILE;
+                const int fr = i / 10;
+                ry = ryn + 2 * fr;
+                j = i - 10 * fr;
+            }
+            else
+            {
+                const int k = i - 250;
+                int m;
+                if (k < 128)
+                {
+                    m = m0 + (k >> 3);
+                    j = (k & 7) + 1;
+                }
+                else if (k < 160)
+                {
+                    m = m0 + ((k - 128) >> 1);
+                    j = ((k - 128) & 1) * 9;
+                }
+                else
+                {
+                    const int r = (k - 160) / 10;
+                    j = k - 160 - 10 * r;
+                    m = r < m0 ? r : r + 16;
+                }
+                ry = 1 - ryn + 2 * m;
+            }
+            const int y = y0 - 9 + ry, xw = x0 - 4 + 4 * j;
+            uint vw = 0u;
+            if (y >= 0 && y < ph && xw >= 0 && xw < pw)
+            {
+                const uint curw = f1[(off + y * pw + xw) >> 2];
+                vw = curw;
+                const bool nl = i < 250;
+                const bool wc = a.dbg == 0 && ry >= 9 && ry < 9 + FDI_TILE && j >= 1 && j <= 8;
                 if (nl || wc)
                 {
-                    int deg, bc, fc;
-                    fdi_obmc(a, p, pw, ph, off, y, x, f1, hpb, hpf, fdi_bt_base(a, p, gid), win, wc, deg, bc, fc);
+                    uint degw, bcw, fcw;
+                    fdi_obmc4(a, p, pw, ph, y, xw, curw, hpb, hpf, fdi_bt_base(a, p, gid), wc, degw, bcw, fcw);
                     if (nl)
-                        v = (deg * 24576 + v * 8192 + 16384) >> 15;
+                        vw = fdi_merge4(degw, curw);
                     if (wc)
-                        sh_reg[(ry - 9) * FDI_TILE + rx - 3] = uint(bc) | (uint(fc) << 8);
+                    {
+                        [ForceUnroll]
+                        for (int k = 0; k < 4; k++)
+                            sh_reg[(ry - 9) * FDI_TILE + 4 * (j - 1) + k] =
+                                ((bcw >> uint(8 * k)) & 255u) | (((fcw >> uint(8 * k)) & 255u) << 8);
+                    }
                 }
             }
-            sh_proc[i] = uint(clamp(v, 0, 255));
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+            {
+                const int rx = 4 * j + k - 1;
+                if (rx >= 0 && rx < FDI_PC)
+                    sh_proc[ry * FDI_PC + rx] = (vw >> uint(8 * k)) & 255u;
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -613,7 +711,7 @@ void k_fdi_p1_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform R
     uniform RoBuf<uint> f2, uniform RoBuf<uint> f3, uniform RoBuf<int> vb, uniform RoBuf<int> vf, uniform RoBuf<float> win,
     uniform RoBuf<uint> hb, uniform RoBuf<uint> hf, uniform RwBuf<uint> outw, uniform FdiArgs a)
 {
-    fdi_bt_fill(tid.x, gid, a, vb, vf);
+    fdi_bt_fill(tid.x, gid, a, vb, vf, win);
     GroupMemoryBarrierWithGroupSync();
     if (a.dbg == 1 || a.dbg == 2)
         fdi_p1_deg_body(tid.x, gid, a, f0, f1, f2, vb, vf, win, hb, hf, outw);
@@ -665,22 +763,37 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
     const int t = int(tid);
 
     // 1. stb = degrain of the frame, diff = makediff(source, stb)
+    //    work items: words of 4 samples, 10 per region row (columns x0 - 4 .. x0 + 35, the 34 region columns stored)
     if (live)
     {
-        for (int i = t; i < FDI_QN; i += 256)
+        for (int i = t; i < FDI_QR * 10; i += 256)
         {
-            const int ry = i / FDI_QC, rx = i - ry * FDI_QC;
-            const int y = y0 - 5 + ry, x = x0 - 1 + rx;
-            int v = 0;
-            if (y >= 0 && y < ph && x >= 0 && x < pw)
+            const int ry = i / 10, j = i - 10 * ry;
+            const int y = y0 - 5 + ry, xw = x0 - 4 + 4 * j;
+            uint degw = 0u, srcw = 0u;
+            const bool in = y >= 0 && y < ph && xw >= 0 && xw < pw;
+            if (in)
             {
-                int deg, bc, fc;
-                fdi_obmc(a, p, pw, ph, off, y, x, f1, hpb, hpf, fdi_bt_base(a, p, gid), win, false, deg, bc, fc);
-                const int stb = clamp(deg, 0, 255);
-                const int diff = clamp(fdi_pix(f3, off, pw, ph, y, x) - stb + 128, 0, 255);
-                v = fdi_pk(stb, diff);
+                const int wi = (off + y * pw + xw) >> 2;
+                uint bcw, fcw;
+                fdi_obmc4(a, p, pw, ph, y, xw, f1[wi], hpb, hpf, fdi_bt_base(a, p, gid), false, degw, bcw, fcw);
+                srcw = f3[wi];
             }
-            sh_proc[i] = uint(v);
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+            {
+                const int rx = 4 * j + k - 3;
+                if (rx >= 0 && rx < FDI_QC)
+                {
+                    int v = 0;
+                    if (in)
+                    {
+                        const int stb = int((degw >> uint(8 * k)) & 255u);
+                        v = fdi_pk(stb, clamp(int((srcw >> uint(8 * k)) & 255u) - stb + 128, 0, 255));
+                    }
+                    sh_proc[ry * FDI_QC + rx] = uint(v);
+                }
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -800,7 +913,7 @@ void k_fdi_p2_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform R
     uniform RoBuf<uint> f2, uniform RoBuf<uint> f3, uniform RoBuf<int> vb, uniform RoBuf<int> vf, uniform RoBuf<float> win,
     uniform RoBuf<uint> hb, uniform RoBuf<uint> hf, uniform RwBuf<uint> outw, uniform FdiArgs a)
 {
-    fdi_bt_fill(tid.x, gid, a, vb, vf);
+    fdi_bt_fill(tid.x, gid, a, vb, vf, win);
     GroupMemoryBarrierWithGroupSync();
     if (a.dbg == 5 || a.dbg == 0)
         fdi_p2_body(tid.x, gid, a, f0, f1, f2, f3, vb, vf, win, hb, hf, outw);
