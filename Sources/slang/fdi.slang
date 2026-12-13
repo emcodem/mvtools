@@ -229,7 +229,7 @@ void fdi_p1_deg_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint>
 groupshared uint sh_proc[FDI_PR * FDI_PC];
 groupshared uint sh_fa[FDI_FR * FDI_PC];
 groupshared uint sh_fb[FDI_FR * FDI_PC];
-groupshared uint sh_l1[FDI_LR * FDI_LC];
+groupshared uint sh_l1[1428];   // pass 2 reuses it as a 42 x 34 array
 
 int fdi_sp(int ph, int pw, int y0, int x0, int gy, int gx)
 {
@@ -501,11 +501,185 @@ void k_fdi_p1_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform R
     fdi_touch(a, f0, f2, f3, vb, vf, win, outw);
 }
 
+// ---- pass 2: stabilise (degrain of the pass 1 frame), then keep only the shimmer fixes of the difference to the source --------
+// Region 42 rows (y0 - 5 ..) x 34 columns (x0 - 1 ..). Arrays (packed 8-bit values):
+//   sh_proc: stb | diff << 8,   sh_reg and sh_l1: chain 1 (bits 0..7) | chain 2 (bits 8..15) of the min / max filter chain.
+// Every neighbour read clamps its plane coordinate first (edge replication), then maps into the region.
+
+#define FDI_QR 42
+#define FDI_QC 34
+#define FDI_QN (FDI_QR * FDI_QC)
+
+#define FDI_P2_READ(NAME, ARR) \
+int NAME(int ph, int pw, int y0, int x0, int gy, int gx) \
+{ \
+    const int ry = clamp(clamp(gy, 0, ph - 1) - (y0 - 5), 0, FDI_QR - 1); \
+    const int rx = clamp(clamp(gx, 0, pw - 1) - (x0 - 1), 0, FDI_QC - 1); \
+    return int(ARR[ry * FDI_QC + rx]); \
+}
+FDI_P2_READ(fdi_qsd, sh_proc)
+FDI_P2_READ(fdi_qx, sh_reg)
+FDI_P2_READ(fdi_qy, sh_l1)
+
+int2 fdi_unp(int v)
+{
+    return int2(v & 255, (v >> 8) & 255);
+}
+
+int fdi_pk(int lo, int hi)
+{
+    return lo | (hi << 8);
+}
+
+void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1, RoBuf<uint> f2, RoBuf<uint> f3,
+    RoBuf<int> vb, RoBuf<int> vf, RoBuf<float> win, RwBuf<uint> outw)
+{
+    const int p = int(gid.z);
+    int off, pw, ph;
+    fdi_plane(a, p, off, pw, ph);
+    const int x0 = int(gid.x) * FDI_TILE, y0 = int(gid.y) * FDI_TILE;
+    const bool live = x0 < pw && y0 < ph;
+    const int t = int(tid);
+
+    // 1. stb = degrain of the frame, diff = makediff(source, stb)
+    if (live)
+    {
+        for (int i = t; i < FDI_QN; i += 256)
+        {
+            const int ry = i / FDI_QC, rx = i - ry * FDI_QC;
+            const int y = y0 - 5 + ry, x = x0 - 1 + rx;
+            int v = 0;
+            if (y >= 0 && y < ph && x >= 0 && x < pw)
+            {
+                int deg, bc, fc;
+                fdi_obmc(a, p, pw, ph, off, y, x, f1, f2, f0, vb, vf, win, false, deg, bc, fc);
+                const int stb = clamp(deg, 0, 255);
+                const int diff = clamp(fdi_pix(f3, off, pw, ph, y, x) - stb + 128, 0, 255);
+                v = fdi_pk(stb, diff);
+            }
+            sh_proc[i] = uint(v);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 2. inpand_v / expand_v of diff (rows +-1, plane rows replicated)
+    if (live)
+    {
+        for (int i = t; i < FDI_QN; i += 256)
+        {
+            const int ry = i / FDI_QC, rx = i - ry * FDI_QC;
+            const int y = y0 - 5 + ry, x = x0 - 1 + rx;
+            const int u = fdi_unp(fdi_qsd(ph, pw, y0, x0, y - 1, x)).y, c = fdi_unp(fdi_qsd(ph, pw, y0, x0, y, x)).y,
+                      d = fdi_unp(fdi_qsd(ph, pw, y0, x0, y + 1, x)).y;
+            sh_reg[i] = uint(fdi_pk(min(min(u, c), d), max(max(u, c), d)));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 3. second inpand_v (chain 1) / expand_v (chain 2)
+    if (live)
+    {
+        for (int i = t; i < FDI_QN; i += 256)
+        {
+            const int ry = i / FDI_QC, rx = i - ry * FDI_QC;
+            const int y = y0 - 5 + ry, x = x0 - 1 + rx;
+            const int2 u = fdi_unp(fdi_qx(ph, pw, y0, x0, y - 1, x)), c = fdi_unp(fdi_qx(ph, pw, y0, x0, y, x)),
+                       d = fdi_unp(fdi_qx(ph, pw, y0, x0, y + 1, x));
+            sh_l1[i] = uint(fdi_pk(min(min(u.x, c.x), d.x), max(max(u.y, c.y), d.y)));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 4. c1m = min(c1a, rg20(c1a)), c2m = max(c2a, rg20(c2a)); rg20 = mean of the 3 x 3 (the plane border keeps the value)
+    if (live)
+    {
+        for (int i = t; i < FDI_QN; i += 256)
+        {
+            const int ry = i / FDI_QC, rx = i - ry * FDI_QC;
+            const int y = y0 - 5 + ry, x = x0 - 1 + rx;
+            const int2 c = fdi_unp(fdi_qy(ph, pw, y0, x0, y, x));
+            int2 r = c;
+            if (y > 0 && y < ph - 1 && x > 0 && x < pw - 1)
+            {
+                int s1 = 0, s2 = 0;
+                [ForceUnroll]
+                for (int k = 0; k < 9; k++)
+                {
+                    const int2 n = fdi_unp(fdi_qy(ph, pw, y0, x0, y + k / 3 - 1, x + k % 3 - 1));
+                    s1 += n.x;
+                    s2 += n.y;
+                }
+                r = int2((s1 + 4) / 9, (s2 + 4) / 9);
+            }
+            sh_reg[i] = uint(fdi_pk(min(c.x, r.x), max(c.y, r.y)));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 5. first expand_v (chain 1) / inpand_v (chain 2)
+    if (live)
+    {
+        for (int i = t; i < FDI_QN; i += 256)
+        {
+            const int ry = i / FDI_QC, rx = i - ry * FDI_QC;
+            const int y = y0 - 5 + ry, x = x0 - 1 + rx;
+            const int2 u = fdi_unp(fdi_qx(ph, pw, y0, x0, y - 1, x)), c = fdi_unp(fdi_qx(ph, pw, y0, x0, y, x)),
+                       d = fdi_unp(fdi_qx(ph, pw, y0, x0, y + 1, x));
+            sh_l1[i] = uint(fdi_pk(max(max(u.x, c.x), d.x), min(min(u.y, c.y), d.y)));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 6. second expand_v (chain 1) / inpand_v (chain 2): c1, c2
+    if (live)
+    {
+        for (int i = t; i < FDI_QN; i += 256)
+        {
+            const int ry = i / FDI_QC, rx = i - ry * FDI_QC;
+            const int y = y0 - 5 + ry, x = x0 - 1 + rx;
+            const int2 u = fdi_unp(fdi_qy(ph, pw, y0, x0, y - 1, x)), c = fdi_unp(fdi_qy(ph, pw, y0, x0, y, x)),
+                       d = fdi_unp(fdi_qy(ph, pw, y0, x0, y + 1, x));
+            sh_reg[i] = uint(fdi_pk(max(max(u.x, c.x), d.x), min(min(u.y, c.y), d.y)));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // output: dbg 5 = stb, dbg 0 = adddiff(stb, r)
+    if (live)
+    {
+        const int ty = t >> 3, tx = (t & 7) * 4;
+        const int y = y0 + ty, x = x0 + tx;
+        if (y < ph && x < pw)
+        {
+            uint word = 0u;
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+            {
+                const int b = (ty + 5) * FDI_QC + tx + k + 1;
+                const int2 sd = fdi_unp(int(sh_proc[b]));
+                const int2 cc = fdi_unp(int(sh_reg[b]));
+                int o = sd.x;
+                if (a.dbg != 5)
+                {
+                    int r = sd.y < 129 ? sd.y : (cc.x < 128 ? 128 : cc.x);
+                    r = r > 127 ? r : (cc.y > 128 ? 128 : cc.y);
+                    o = clamp(sd.x + r - 128, 0, 255);
+                }
+                word |= uint(o) << uint(8 * k);
+            }
+            outw[(off + y * pw + x) >> 2] = word;
+        }
+    }
+}
+
 [shader("compute")] [numthreads(256, 1, 1)]
 void k_fdi_p2_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<uint> f0, uniform RoBuf<uint> f1,
     uniform RoBuf<uint> f2, uniform RoBuf<uint> f3, uniform RoBuf<int> vb, uniform RoBuf<int> vf, uniform RoBuf<float> win,
     uniform RwBuf<uint> outw, uniform FdiArgs a)
 {
-    fdi_copy_body(tid.x, gid, a, f1, outw);
+    if (a.dbg == 5 || a.dbg == 0)
+        fdi_p2_body(tid.x, gid, a, f0, f1, f2, f3, vb, vf, win, outw);
+    else
+        fdi_copy_body(tid.x, gid, a, f1, outw);
     fdi_touch(a, f0, f2, f3, vb, vf, win, outw);
 }
