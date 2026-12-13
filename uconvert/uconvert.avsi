@@ -122,7 +122,7 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
     aspect_mode = LCase(Default(aspect_mode, "pillar"))
     Assert(aspect_mode == "pillar" || aspect_mode == "crop" || aspect_mode == "stretch",
     \      "UConvert: aspect_mode must be 'pillar', 'crop' or 'stretch'")
-    frc_8bit = Default(frc_8bit, true)
+    frc_8bit = Default(frc_8bit, false)
 
     # ---- display window (MxfSource: MxfDisplayLeft/Top/Width/Height, set only when the MXF picture descriptor's
     # display rectangle is smaller than the frame, e.g. the 32 VBI lines of D-10 720x608): cropped to it, so the
