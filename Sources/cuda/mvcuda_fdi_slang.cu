@@ -48,11 +48,11 @@ namespace mvc_fdi
     return 3 * ((size_t)(a.w + 8) * (a.h + 8) + 2 * (size_t)(a.w / 2 + 8) * (a.h / a.cy + 8)) + 16;
   }
 
-  void halfpel(const unsigned char *frame, unsigned char *hp, const FdiArgs &args, cudaStream_t st)
+  void halfpel(const unsigned char *frame, unsigned char *hp, const FdiArgs &args, cudaStream_t st, int planes)
   {
     mvg::Args a;
     a.ro("f1", (const unsigned *)frame).rw("outw", (unsigned *)hp).val("a", args);
-    const dim3 grid((args.w + 8 + 255) / 256, (args.h + 8 + 7) / 8, 3);
+    const dim3 grid((args.w + 8 + 255) / 256, (args.h + 8 + 7) / 8, (unsigned)planes);
     mvg::dispatch(MVG_KERNEL(k_fdi_hp_u8), grid, dim3(256), st, a);
   }
 }

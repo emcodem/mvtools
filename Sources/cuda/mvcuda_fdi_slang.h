@@ -21,7 +21,7 @@ namespace mvc_fdi
   size_t scratch_bytes(const FdiArgs &a);
 
   // the 3 half-sample phase sets of one frame (the full-sample positions are the frame itself), each its 3 planes padded
-  // by 4 samples on every side (halfpel_bytes)
+  // by 4 samples on every side (halfpel_bytes); planes = 1: the luma plane only
   size_t halfpel_bytes(const FdiArgs &a);
-  void halfpel(const unsigned char *frame, unsigned char *hp, const FdiArgs &a, cudaStream_t st);
+  void halfpel(const unsigned char *frame, unsigned char *hp, const FdiArgs &a, cudaStream_t st, int planes = 3);
 }

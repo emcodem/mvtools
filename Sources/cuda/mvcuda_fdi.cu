@@ -47,7 +47,7 @@ namespace
     }
   };
   Dev g_frame[4], g_vb, g_vf, g_win, g_out, g_hp[2], g_sc;
-  Dev g_sy[7], g_spyr[3], g_ssr[3]; // search side: luma of n-3 .. n+3, pyramid and Sr of n-1, n, n+1
+  Dev g_sy[7], g_spyr[3], g_ssr[3], g_shp[3]; // search side: luma of n-3 .. n+3, pyramid, Sr and its phase planes of n-1, n, n+1
   Dev g_stb, g_stgt, g_sfs4, g_sglob, g_sl4; // temporal input, projection winners, level 4 results
   Dev g_svv, g_scnt; // vectors with SAD (both directions), counts
   double g_stage_ms[13] = { 0 };  // stages, then the 7 level iterations alone
@@ -170,7 +170,7 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
   if (n4 < 1 || n4 > 512)
     return -4;
   const size_t lbytes = (size_t)w * h, pbytes = mvc_fdis::pyr_bytes(w, h);
-  unsigned char *dy[7], *dp[3], *ds[3];
+  unsigned char *dy[7], *dp[3], *ds[3], *dh[3];
   for (int i = 0; i < 7; i++)
   {
     dy[i] = (unsigned char *)g_sy[i].get(lbytes);
@@ -181,7 +181,8 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
   {
     dp[i] = (unsigned char *)g_spyr[i].get(pbytes);
     ds[i] = (unsigned char *)g_ssr[i].get(lbytes);
-    if (!dp[i] || !ds[i])
+    dh[i] = (unsigned char *)g_shp[i].get(mvc_fdis::hp_bytes(w, h));
+    if (!dp[i] || !ds[i] || !dh[i])
       return -2;
   }
   const size_t nb = (size_t)bx * by;
@@ -244,13 +245,13 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
   auto sad = [&](cudaStream_t st) {
     mvc_fdis::FdisItArgs b = {};
     b.off_in = offl[0][0];
-    mvc_fdis::sad(ds[0], ds[1], ds[2], dl4, dvv, dcnt, a, b, st);
+    mvc_fdis::sad(ds[0], ds[1], ds[2], dh[0], dh[2], dl4, dvv, dcnt, a, b, st);
   };
   int rc = mvc::leased_call(nullptr, 0, [&](cudaStream_t st) {
     for (int i = 0; i < 3; i++)
     {
       const unsigned char *const ys[5] = { dy[i], dy[i + 1], dy[i + 2], dy[i + 3], dy[i + 4] };
-      mvc_fdis::sc(ys, dp[i], ds[i], a, st);
+      mvc_fdis::sc(ys, dp[i], ds[i], dh[i], a, st);
     }
     search(st);
     sad(st);
@@ -266,11 +267,11 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
       };
       ms = wall([&] {
-        mvc_fdis::sc(ys, dp[2], ds[2], a, st);
+        mvc_fdis::sc(ys, dp[2], ds[2], dh[2], a, st);
         search(st);
         sad(st);
       });
-      g_stage_ms[0] = wall([&] { mvc_fdis::sc(ys, dp[2], ds[2], a, st); });
+      g_stage_ms[0] = wall([&] { mvc_fdis::sc(ys, dp[2], ds[2], dh[2], a, st); });
       g_stage_ms[1] = wall([&] { mvc_fdis::proj(dtb, dtgt, a, st); });
       g_stage_ms[2] = wall([&] { mvc_fdis::fs(dtb, dtgt, dp[0], dp[1], dp[2], dfs4, a, st); });
       g_stage_ms[3] = wall([&] { mvc_fdis::l4(dtb, dtgt, dp[0], dp[1], dp[2], dfs4, dglob, dl4, a, st); });

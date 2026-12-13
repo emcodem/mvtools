@@ -1051,67 +1051,85 @@ void k_fdis_it(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoB
 // ---------------------------------------------------------------------------------------------------------------------
 // vectors with SAD for the output passes
 
-int fdis_pxc(RoBuf<uint> f, int w, int h, int y, int x)
+// byte i of a buffer
+uint fdis_byte(RoBuf<uint> f, int i)
 {
-    return fdis_ldb(f, w, clamp(y, 0, h - 1), clamp(x, 0, w - 1));
+    return (f[i >> 2] >> uint((i & 3) * 8)) & 255u;
 }
 
-int fdis_w6(int a, int b, int c, int d, int e, int f)
+// samples (r, c .. c + 3) of the measuring clip at the half-sample phase ph (bit 0: half column, bit 1: half row) as one
+// word (sample k in bits 8 k). Phase 0 reads the clip (positions clamped to the frame); the others read the padded phase
+// planes hp of the clip (sharp 6-tap half-sample planes, the diagonal one by the vertical filter first, rows and columns
+// padded by 4 edge-replicated samples; set k at byte k * tot). A position beyond the padding equals the padding sample (every
+// filter tap clamps to the same frame sample), so the plane coordinates clamp to the padding.
+uint fdis_hs4(RoBuf<uint> f, RoBuf<uint> hp, int w, int h, int tot, int ph, int r, int c)
 {
-    return clamp((a - 5 * b + 20 * c + 20 * d - 5 * e + f + 16) >> 5, 0, 255);
-}
-
-// value of the measuring clip at the half-sample position (hy, hx) (units of half samples, edge replicated): sharp 6-tap
-// half-sample planes, the diagonal one by the vertical filter first and the horizontal filter over its results
-int fdis_wsample(RoBuf<uint> f, int w, int h, int hy, int hx)
-{
-    const int r = hy >> 1, c = hx >> 1;
-    const bool oy = (hy & 1) != 0, ox = (hx & 1) != 0;
-    if (!oy && !ox)
-        return fdis_pxc(f, w, h, r, c);
-    if (!oy)
-        return fdis_w6(fdis_pxc(f, w, h, r, c - 2), fdis_pxc(f, w, h, r, c - 1), fdis_pxc(f, w, h, r, c),
-            fdis_pxc(f, w, h, r, c + 1), fdis_pxc(f, w, h, r, c + 2), fdis_pxc(f, w, h, r, c + 3));
-    if (!ox)
-        return fdis_w6(fdis_pxc(f, w, h, r - 2, c), fdis_pxc(f, w, h, r - 1, c), fdis_pxc(f, w, h, r, c),
-            fdis_pxc(f, w, h, r + 1, c), fdis_pxc(f, w, h, r + 2, c), fdis_pxc(f, w, h, r + 3, c));
-    int v[6];
-    [ForceUnroll]
-    for (int k = 0; k < 6; k++)
+    if (ph == 0)
     {
-        const int cc = c - 2 + k;
-        v[k] = fdis_w6(fdis_pxc(f, w, h, r - 2, cc), fdis_pxc(f, w, h, r - 1, cc), fdis_pxc(f, w, h, r, cc),
-            fdis_pxc(f, w, h, r + 1, cc), fdis_pxc(f, w, h, r + 2, cc), fdis_pxc(f, w, h, r + 3, cc));
-    }
-    return fdis_w6(v[0], v[1], v[2], v[3], v[4], v[5]);
-}
-
-// fdis_wsample at (hy, hx0 + 2 k), k = 0 .. 3 (no column clamp of the positions): one phase, the filter taps shared
-void fdis_wsample4(RoBuf<uint> f, int w, int h, int hy, int hx0, out int u[4])
-{
-    const int r = hy >> 1, c = hx0 >> 1;
-    const bool oy = (hy & 1) != 0, ox = (hx0 & 1) != 0;
-    int v[9];
-    if (oy)
-    {
-        [ForceUnroll]
-        for (int j = 0; j < 9; j++)
+        const int rb = clamp(r, 0, h - 1) * w;
+        if (c >= 0 && c + 3 <= w - 1)
         {
-            const int cc = c - 2 + j;
-            v[j] = (ox || (j >= 2 && j < 6)) ? fdis_w6(fdis_pxc(f, w, h, r - 2, cc), fdis_pxc(f, w, h, r - 1, cc),
-                fdis_pxc(f, w, h, r, cc), fdis_pxc(f, w, h, r + 1, cc), fdis_pxc(f, w, h, r + 2, cc),
-                fdis_pxc(f, w, h, r + 3, cc)) : 0;
+            const int i = rb + c;
+            const uint lo = f[i >> 2];
+            const uint sh = uint(i & 3) * 8u;
+            return sh == 0u ? lo : ((lo >> sh) | (f[(i >> 2) + 1] << (32u - sh)));
         }
+        uint v = 0u;
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            v |= fdis_byte(f, rb + clamp(c + k, 0, w - 1)) << uint(8 * k);
+        return v;
+    }
+    const int rb = (ph - 1) * tot + (clamp(r, -4, h + 3) + 4) * (w + 8) + 4;
+    if (c >= -4 && c <= w)
+    {
+        const int i = rb + c;
+        const uint lo = hp[i >> 2], hi = hp[(i >> 2) + 1];
+        const uint sh = uint(i & 3) * 8u;
+        return (lo >> sh) | ((hi << 1u) << (31u - sh));
+    }
+    uint v = 0u;
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+        v |= fdis_byte(hp, rb + clamp(c + k, -4, w + 3)) << uint(8 * k);
+    return v;
+}
+
+// one sample of the measuring clip at the half-sample position (hy, hx)
+uint fdis_hs1(RoBuf<uint> f, RoBuf<uint> hp, int w, int h, int tot, int hy, int hx)
+{
+    const int r = hy >> 1, c = hx >> 1, ph = ((hy & 1) << 1) | (hx & 1);
+    if (ph == 0)
+        return fdis_byte(f, clamp(r, 0, h - 1) * w + clamp(c, 0, w - 1));
+    return fdis_byte(hp, (ph - 1) * tot + (clamp(r, -4, h + 3) + 4) * (w + 8) + 4 + clamp(c, -4, w + 3));
+}
+
+// SAD of the 4 samples of row gy, columns gx0 .. gx0 + 3 of the current clip cw (one word) against the other clip at the
+// half-pel vector (vx, vy); positions clamped to the frame padded by 8 samples
+int fdis_hsad4(RoBuf<uint> f, RoBuf<uint> hp, int w, int h, int gy, int gx0, int vx, int vy, uint cw)
+{
+    const int tot = (w + 8) * (h + 8) + 2 * (w / 2 + 8) * (h + 8);
+    const int hy = clamp(2 * gy + vy, -16, 2 * h + 15);
+    const int hx0 = 2 * gx0 + vx;
+    int sad = 0;
+    if (hx0 >= -16 && hx0 + 6 <= 2 * w + 15)
+    {
+        // no column clamp: the 4 samples share the phase and lie next to each other in its plane
+        const uint u = fdis_hs4(f, hp, w, h, tot, ((hy & 1) << 1) | (hx0 & 1), hy >> 1, hx0 >> 1);
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            sad += abs(int(fdis_b(u, k)) - int(fdis_b(cw, k)));
     }
     else
     {
         [ForceUnroll]
-        for (int j = 0; j < 9; j++)
-            v[j] = (ox || (j >= 2 && j < 6)) ? fdis_pxc(f, w, h, r, c - 2 + j) : 0;
+        for (int k = 0; k < 4; k++)
+        {
+            const int hx = clamp(2 * (gx0 + k) + vx, -16, 2 * w + 15);
+            sad += abs(int(fdis_hs1(f, hp, w, h, tot, hy, hx)) - int(fdis_b(cw, k)));
+        }
     }
-    [ForceUnroll]
-    for (int k = 0; k < 4; k++)
-        u[k] = ox ? fdis_w6(v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 4], v[k + 5]) : v[k + 2];
+    return sad;
 }
 
 // n / 2 rounded half to even
@@ -1123,68 +1141,51 @@ int fdis_rhe1(int n)
 
 groupshared int sd_sum[256];
 
-// One workgroup = 4 blocks of 64 threads (4 samples each of the 16 x 16 window). vv = (direction, block, 3) ints (vx, vy in
+// One workgroup = 16 blocks of 16 threads (one row of the 16 x 16 window each, 4 words). vv = (direction, block, 3) ints (vx, vy in
 // half samples, SAD of the window against the other frame's half-sample image at the vector); cnt = blocks with SAD > 720 per
-// direction (zeroed by the host). Direction 0 measures against the next frame (srp), direction 1 against the previous (srm).
+// direction (zeroed by the host). Direction 0 measures against the next frame (srp, its phase planes hpl), direction 1
+// against the previous (srm, hm); phase planes as in fdis_hs4.
 // The vector is the final level 0 field (at offset b.off_in inside a direction's part of lv), quarter-pel, rounded to half-pel.
 [shader("compute")] [numthreads(256, 1, 1)]
 void k_fdis_sad(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<uint> srm, uniform RoBuf<uint> src,
-    uniform RoBuf<uint> srp, uniform RoBuf<int> lv, uniform RwBuf<int> vv, uniform RWStructuredBuffer<int> cnt, uniform FdisArgs a,
+    uniform RoBuf<uint> srp, uniform RoBuf<uint> hm, uniform RoBuf<uint> hpl, uniform RoBuf<int> lv, uniform RwBuf<int> vv, uniform RWStructuredBuffer<int> cnt, uniform FdisArgs a,
     uniform FdisItArgs b)
 {
     const int t = int(tid.x), dir = int(gid.y);
     const int nb = a.bx * a.by;
-    const int blk = int(gid.x) * 4 + (t >> 6), tl = t & 63;
+    const int blk = int(gid.x) * 16 + (t >> 4), tl = t & 15;
     const bool ok = blk < nb;
     const int by = ok ? blk / a.bx : 0, bx = ok ? blk - by * a.bx : 0;
     const int qx = lv[dir * a.dstride + b.off_in + 2 * (ok ? blk : 0)];
     const int qy = lv[dir * a.dstride + b.off_in + 2 * (ok ? blk : 0) + 1];
     const int vx = fdis_rhe1(qx), vy = fdis_rhe1(qy);
-    const int row = tl >> 2, col0 = (tl & 3) * 4;
     int sad = 0;
     if (ok)
     {
-        const int gy = 8 * by + row;
-        // position in half samples, clamped to the frame padded by 8 samples
-        const int hy = clamp(2 * gy + vy, -16, 2 * a.h + 15);
-        const int hx0 = 2 * (8 * bx + col0) + vx;
-        if (hx0 >= -16 && hx0 + 6 <= 2 * a.w + 15)
+        const int gy = 8 * by + tl, gx = 8 * bx;
+        const int ci = (gy * a.w + gx) >> 2;
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
         {
-            // no column clamp: the 4 samples share the phase and their filter taps
-            int u[4];
+            const uint cw = src[ci + k];
             if (dir == 0)
-                fdis_wsample4(srp, a.w, a.h, hy, hx0, u);
+                sad += fdis_hsad4(srp, hpl, a.w, a.h, gy, gx + 4 * k, vx, vy, cw);
             else
-                fdis_wsample4(srm, a.w, a.h, hy, hx0, u);
-            const uint cw = src[(gy * a.w + 8 * bx + col0) >> 2];
-            [ForceUnroll]
-            for (int k = 0; k < 4; k++)
-                sad += abs(u[k] - int(fdis_b(cw, k)));
-        }
-        else
-        {
-            [ForceUnroll]
-            for (int k = 0; k < 4; k++)
-            {
-                const int gx = 8 * bx + col0 + k;
-                const int hx = clamp(2 * gx + vx, -16, 2 * a.w + 15);
-                const int u = dir == 0 ? fdis_wsample(srp, a.w, a.h, hy, hx) : fdis_wsample(srm, a.w, a.h, hy, hx);
-                sad += abs(u - fdis_ldb(src, a.w, gy, gx));
-            }
+                sad += fdis_hsad4(srm, hm, a.w, a.h, gy, gx + 4 * k, vx, vy, cw);
         }
     }
     sd_sum[t] = sad;
     GroupMemoryBarrierWithGroupSync();
-    for (int s = 32; s > 0; s >>= 1)
+    if (tl == 0)
     {
-        if (tl < s)
-            sd_sum[t] += sd_sum[t + s];
-        GroupMemoryBarrierWithGroupSync();
+        [ForceUnroll]
+        for (int j = 1; j < 16; j++)
+            sad += sd_sum[t + j];
     }
     if (tl == 0 && ok)
     {
         const int o = (dir * nb + blk) * 3;
-        const int total = sd_sum[t];
+        const int total = sad;
         vv[o] = vx;
         vv[o + 1] = vy;
         vv[o + 2] = total;

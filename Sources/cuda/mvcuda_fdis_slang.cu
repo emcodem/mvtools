@@ -1,5 +1,6 @@
 // Host launcher of the Slang FixedDeint search kernels (see mvcuda_fdis_slang.h), written against the mvg launch layer
 #include "mvcuda_fdis_slang.h"
+#include "mvcuda_fdi_slang.h"
 
 #include <cstdint>
 
@@ -29,7 +30,23 @@ namespace mvc_fdis
     return off * 2;
   }
 
-  void sc(const unsigned char *const y[5], unsigned char *pyr, unsigned char *sr, const FdisArgs &args, cudaStream_t st)
+  // the luma-only argument set of the half-sample plane kernel of the output passes
+  static mvc_fdi::FdiArgs hp_args(int w, int h)
+  {
+    mvc_fdi::FdiArgs f = {};
+    f.w = w;
+    f.h = h;
+    f.cy = 1;
+    return f;
+  }
+
+  size_t hp_bytes(int w, int h)
+  {
+    return mvc_fdi::halfpel_bytes(hp_args(w, h));
+  }
+
+  void sc(const unsigned char *const y[5], unsigned char *pyr, unsigned char *sr, unsigned char *hp, const FdisArgs &args,
+    cudaStream_t st)
   {
     const unsigned tiles = (unsigned)(((args.w + 31) / 32) * ((args.h + 31) / 32));
     mvg::Args c;
@@ -37,6 +54,7 @@ namespace mvc_fdis
       .ro("f3", (const unsigned *)y[3]).ro("f4", (const unsigned *)y[4]).rw("pyr", (unsigned *)pyr)
       .rw("sr", (unsigned *)sr).val("a", args);
     mvg::dispatch(MVG_KERNEL(k_fdis_sc_u8), dim3(tiles, 1, 1), dim3(256), st, c);
+    mvc_fdi::halfpel(sr, hp, hp_args(args.w, args.h), st, 1);
   }
 
   void proj(const int *tb, int *tgt, const FdisArgs &args, cudaStream_t st)
@@ -77,13 +95,14 @@ namespace mvc_fdis
     mvg::dispatch(MVG_KERNEL(k_fdis_it), dim3((unsigned)((nn + npg - 1) / npg), 2, 1), dim3(256), st, c);
   }
 
-  void sad(const unsigned char *srm, const unsigned char *src, const unsigned char *srp, const int *lv, int *vv, int *cnt,
-    const FdisArgs &args, const FdisItArgs &b, cudaStream_t st)
+  void sad(const unsigned char *srm, const unsigned char *src, const unsigned char *srp, const unsigned char *hm,
+    const unsigned char *hpl, const int *lv, int *vv, int *cnt, const FdisArgs &args, const FdisItArgs &b, cudaStream_t st)
   {
     cudaMemsetAsync(cnt, 0, 2 * sizeof(int), st);
     mvg::Args c;
-    c.ro("srm", (const unsigned *)srm).ro("src", (const unsigned *)src).ro("srp", (const unsigned *)srp).ro("lv", lv)
+    c.ro("srm", (const unsigned *)srm).ro("src", (const unsigned *)src).ro("srp", (const unsigned *)srp)
+      .ro("hm", (const unsigned *)hm).ro("hpl", (const unsigned *)hpl).ro("lv", lv)
       .rw("vv", vv).rw("cnt", cnt).val("a", args).val("b", b);
-    mvg::dispatch(MVG_KERNEL(k_fdis_sad), dim3((unsigned)((args.bx * args.by + 3) / 4), 2, 1), dim3(256), st, c);
+    mvg::dispatch(MVG_KERNEL(k_fdis_sad), dim3((unsigned)((args.bx * args.by + 15) / 16), 2, 1), dim3(256), st, c);
   }
 }

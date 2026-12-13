@@ -24,8 +24,11 @@ namespace mvc_fdis
   size_t pyr_bytes(int w, int h);
 
   // search clip + pyramid + measuring-clip placeholder of one frame from the luma planes of the frames n-2 .. n+2
-  // (device buffers, 8-bit, w * h bytes padded to words); pyr: pyr_bytes, sr: w * h bytes
-  void sc(const unsigned char *const y[5], unsigned char *pyr, unsigned char *sr, const FdisArgs &a, cudaStream_t st);
+  // (device buffers, 8-bit, w * h bytes padded to words); pyr: pyr_bytes, sr: w * h bytes, hp: hp_bytes (the half-sample
+  // phase planes of sr that sad reads)
+  void sc(const unsigned char *const y[5], unsigned char *pyr, unsigned char *sr, unsigned char *hp, const FdisArgs &a,
+    cudaStream_t st);
+  size_t hp_bytes(int w, int h);
 
   // pyramids of frames n - 1, n, n + 1 (pn, pc, pp); tb = backward field of frame n - 1 (int2 per block, quarter-pel);
   // tgt = projection winners (one int per block); fs4 = exhaustive level 4 vectors, [direction][node] int2; glob = global
@@ -55,8 +58,9 @@ namespace mvc_fdis
     const int *glob, int *lv, const FdisArgs &a, const FdisItArgs &b, cudaStream_t st);
 
   // vectors with SAD for the output passes: vv = (direction, block, 3) ints (vx, vy in half samples, SAD), cnt[2] = blocks
-  // with SAD > 720 per direction (zeroed here); srm / src / srp = measuring clips of frames n - 1, n, n + 1; the level 0
+  // with SAD > 720 per direction (zeroed here); srm / src / srp = measuring clips of frames n - 1, n, n + 1, hm / hpl = the
+  // phase planes of srm / srp (sc); the level 0
   // field is at b.off_in inside a direction's part of lv
-  void sad(const unsigned char *srm, const unsigned char *src, const unsigned char *srp, const int *lv, int *vv, int *cnt,
-    const FdisArgs &a, const FdisItArgs &b, cudaStream_t st);
+  void sad(const unsigned char *srm, const unsigned char *src, const unsigned char *srp, const unsigned char *hm,
+    const unsigned char *hpl, const int *lv, int *vv, int *cnt, const FdisArgs &a, const FdisItArgs &b, cudaStream_t st);
 }
