@@ -1,7 +1,7 @@
 # SplatFps
 
 `splatfps.dll` converts progressive video from any frame rate to any other by motion compensation. It is its own
-plugin, built with this mvtools fork; its GPU code lives in `mvtools_cuda.dll`, which must sit in the same folder.
+plugin, built with this mvtools fork; its GPU code lives in `mvtools_gpu.dll`, which must sit in the same folder.
 Under VapourSynth the functions are in the namespace `splat` (through `mvtools_vsbridge`, as for mvtools2).
 
 | Function | Plugin | What it does |

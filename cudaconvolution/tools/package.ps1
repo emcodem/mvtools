@@ -1,7 +1,7 @@
 # Release build + tests + package: dist\CudaConvolution-<version>\ and dist\CudaConvolution-<version>-win64.zip
 # usage: pwsh -File tools\package.ps1
-# The package holds the plugin only: its GPU engine is the shared GPU library of an mvtools build (mvtools_cuda.dll /
-# mvtools_gpu.dll), shipped with the GPU plugins; without it only cpu=true works.
+# The package holds the plugin only: its GPU engine is the shared GPU library of an mvtools build (mvtools_gpu.dll, or
+# the local mvtools_cuda.dll reference build), shipped with the GPU plugins; without it only cpu=true works.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $version = (Select-String -Path "$root\CMakeLists.txt" -Pattern 'project\(CudaConvolution VERSION ([0-9.]+)').Matches[0].Groups[1].Value

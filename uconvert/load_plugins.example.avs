@@ -1,13 +1,13 @@
 # Example plugin set for UConvert (FFAStrans 1.4.2 bundle + tools + MxfSource + GPU plugins). Copy it to
 # load_plugins.avs (not tracked: one machine's paths), which the tests and build_dist.py read, and set the paths.
 # FFAStrans jobs load the same plugins from their own bundle; adjust the paths there.
-# GPU set (G): mvtools2 / mvtools_cuda / cudafilters / splatfps from the mvtools fork, branch gpu_work, commit df02cdd
+# GPU set (G): mvtools2 / mvtools_gpu / mvtools_nvhw / cudafilters / splatfps from the mvtools fork, branch gpu_work, commit df02cdd
 # (API 31), as in the A4000 bench package; they must come from one build and sit in one folder. mvtools2 loads
-# mvtools_cuda.dll and avstp.dll from its own folder at run time (build_dist.py copies them along).
+# mvtools_gpu.dll, mvtools_nvhw.dll and avstp.dll from its own folder at run time (build_dist.py copies them along).
 # QTGMC_gpu.avsi = QTGMC 3.393s patched by make_qtgmc_gpu.py; with its GPU switches off it is the stock CPU QTGMC.
 FF = "C:/path/to/ffastrans/Processors/avs_plugins"
 T  = "C:/path/to/tools"   # folder with lsmash/x64/LSMASHSource.dll (+ lsmash/AviSynth/LICENSE)
-G  = "C:/path/to/gpu_package"   # plugins/ (mvtools2, mvtools_cuda, cudafilters, splatfps), scripts/ (QTGMC_gpu, Zs_RF_Shared)
+G  = "C:/path/to/gpu_package"   # plugins/ (mvtools2, mvtools_gpu, mvtools_nvhw, cudafilters, splatfps), scripts/ (QTGMC_gpu, Zs_RF_Shared)
 CC = "C:/path/to/CudaConvolution"
 LoadPlugin("C:/path/to/mxfsource.dll")
 LoadPlugin(T + "/lsmash/x64/LSMASHSource.dll")
@@ -15,7 +15,7 @@ LoadPlugin(FF + "/ffms2/x64/ffms2.dll")
 LoadPlugin(G + "/plugins/mvtools2.dll")
 LoadPlugin(G + "/plugins/cudafilters.dll")
 LoadPlugin(G + "/plugins/splatfps.dll")
-# optional: NVENC motion vectors (uc_qtgmc_nvenc / uc_frc_nvenc); needs mvtools_cuda.dll in the same folder
+# optional: NVENC motion vectors (uc_qtgmc_nvenc / uc_frc_nvenc); needs mvtools_gpu.dll and mvtools_nvhw.dll in the same folder
 LoadPlugin(G + "/plugins/nvencmv.dll")
 LoadPlugin(CC + "/CudaConvolution.dll")
 LoadPlugin(FF + "/MaskTools/x64/masktools2.dll")

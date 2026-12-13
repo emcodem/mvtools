@@ -21,8 +21,8 @@ Runs on the GPU (CUDA or Vulkan) by default, or on the CPU with `cpu=true`; both
 
 - x64: Windows (AviSynth+ 3.7 or newer, VapourSynth through mvtools_vsbridge) or Linux (libCudaConvolution.so; built and
   unit-tested, not yet run inside AviSynth+ / VapourSynth there).
-- GPU engine: the shared GPU library of the mvtools GPU plugins next to `CudaConvolution.dll` (`mvtools_cuda.dll`
-  for CUDA: NVIDIA GPU, compute capability 6.0+, driver R525 or newer; `mvtools_gpu.dll` for Vulkan). Without it only
+- GPU engine: the shared GPU library of the mvtools GPU plugins next to `CudaConvolution.dll` (`mvtools_gpu.dll`:
+  Vulkan 1.3 driver, any vendor; the local `mvtools_cuda.dll` reference build is used only with `MVTOOLS_GPU_BACKEND=cuda`). Without it only
   the CPU engine (`cpu=true`) is available.
 - CPU engine: any x64 CPU (AVX2/FMA3 used when available).
 
@@ -82,7 +82,7 @@ with CudaConvolution and the other mvtools GPU plugins (mvtools2 `Documentation/
 ### GPU token frames (optional)
 
 The companion GPU filter plugins pass *token frames* between their filters: ordinary frames whose first row holds a
-reference to a picture in GPU memory, kept by their shared GPU library (`mvtools_cuda.dll` or `mvtools_gpu.dll`), which
+reference to a picture in GPU memory, kept by their shared GPU library (`mvtools_gpu.dll`, or the local `mvtools_cuda.dll` reference build), which
 is also CudaConvolution's GPU engine: it takes the instance the GPU plugins have already loaded, or the copy in
 CudaConvolution's own folder.
 Without it nothing changes, except that a token frame CudaConvolution cannot read is an error, never picture data.
