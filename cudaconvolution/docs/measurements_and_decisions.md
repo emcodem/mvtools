@@ -208,3 +208,42 @@ its own CUDA code):
   self-test vectors). Start-up 0.28 s; steady state, Prefetch 4, 4:2:2 10-bit: 1080p -> 576i 583, 1080p -> 540i
   (table) 539, UHD -> 1080i 143 output fps. The GT 1030 in that box is not offered by the Windows Vulkan driver (to be
   checked on Linux once CudaConvolution builds there).
+
+## 2026-12-13: P->i bench, RTX 4060 Ti box (Vulkan)
+
+Box package of 2026-12-12 (any-ratio build), ColorBars source looped (one cached frame), `Prefetch(4)`,
+ffmpeg -f null over SSH, best of 2, start-up removed (2-frame run subtracted), 50p in -> 25i out. Output fixed at
+1920x1080i25, only the input size changes (a first try with UHD vs SD input compared input sizes, not ratios).
+
+| input | ratio | 10 bit out fps | 10 bit in Mpix/s | 8 bit out fps | 8 bit in Mpix/s |
+|---|---|---|---|---|---|
+| 3840x2160 | 2 (integer) | 142 | 2355 | 253 | 4193 |
+| 3200x1800 | 1.667 | 198 | 2277 | 372 | 4289 |
+| 2560x1440 | 1.333 | 283 | 2090 | 530 | 3907 |
+| 1920x1080 | 1 (integer) | 396 | 1641 | 678 | 2811 |
+| 1280x720 | 0.667 (up) | 435 | 801 | 770 | 1420 |
+| 960x540 | 0.5 (up, integer) | 386 | 400 | 645 | 669 |
+| 720x576 | SD up | 380 | 315 | 624 | 517 |
+
+Downscales: input Mpix/s about the same for integer and non-integer ratios (~8-9 GB/s of 4:2:2 samples = host
+upload bound), so non-integer costs nothing extra. Upscales: capped near the factor-1 frame rate (output side).
+Run-to-run noise ~10 % (SD up 338 in an earlier run). Start-up 0.26-0.32 s per process. CUDA not measured (package
+has sm_120 kernels only).
+
+### Where the P->i time goes (same box, same day)
+
+Output fps, Vulkan. ff = ffmpeg -f null; pull = avspull (GetFrame only, no frame copy); PF = Prefetch threads.
+
+| input -> 1080i25 | bits | ffmpeg, no filter (SelectEven) | CC ff PF4 | CC pull PF4 | CC pull no PF | CC pull PF8 |
+|---|---|---|---|---|---|---|
+| 3840x2160 | 10 | 124 | 143 | 144 | 85 | 144 |
+| 1920x1080 | 10 | 626 | 399 | 454 | 271 | 461 |
+| 720x576 | 10 | 2003 | 332 | 873 | 562 | 910 |
+| 3840x2160 | 8 | 279 | 253 | 256 | 165 | 256 |
+| 1920x1080 | 8 | 1102 | 684 | 859 | 565 | 862 |
+| 720x576 | 8 | 5726 | 622 | 1501 | 1006 | 1549 |
+
+- SD up: ffmpeg costs 62 % (873 -> 332); the filter alone does 873 / 1501 fps. GPU utilization 94 % at 873 fps.
+- UHD: upload bound, 66 MB input per output frame at 144 fps = 9.5 GB/s on PCIe 4.0 x8; ffmpeg not involved.
+- No Prefetch: about 35-40 % slower; the filter does not overlap upload / kernels / download by itself.
+- PCIe limit (about 12 GB/s per direction assumed): SD up 10 bit about 1400, 8 bit about 2900 fps; measured 60 % / 52 %.
