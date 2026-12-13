@@ -1,4 +1,4 @@
-# CudaConvolution - AviSynth+ plugin: progressive -> interlaced, with scaling at any ratio
+# CudaConvolution - AviSynth+ / VapourSynth plugin: progressive -> interlaced, with scaling at any ratio
 
 One self-contained 64-bit DLL. It converts progressive material of any size and any frame rate R into interlaced
 material at R/2 (50p -> 25i, 59.94p -> 29.97i, ...): field assembly plus a vertical interlace (anti-twitter) filter.
@@ -175,12 +175,7 @@ Three ways, from simple to complete:
    horizontal chroma and vertical; `kernel_h` (horizontal luma and chroma), `kernel_chroma` (horizontal chroma) and
    `kernel_v` (vertical) set the parts separately, and a part without a list keeps the preset's kernel. Parts with own
    kernels round half up with the level offset 0 (a kernel whose sum is not 1 scales the levels from black), without
-   an intermediate clip. A sharpen / blur at the input size:
-
-   ```
-   h = Int(32768.0 * Pow(2.0, amount) + 0.5)
-   CudaConvolution(scan="progressive", kernel=[32768 - h, 2 * h, 32768 - h], divisor=65536)
-   ```
+   an intermediate clip. Examples (sharpen / blur at the input size): see "Sharpen and blur".
 
 2. **Preset JSON text in the script.** `preset` takes the JSON itself when it starts with `{` (after blanks and
    comments). AviSynth's triple-quoted strings take the quotes of JSON as they are; `//` and `/* */` comments are
