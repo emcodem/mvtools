@@ -1,7 +1,7 @@
-# mvtools_nvhw: NVIDIA's hardware engines (encoder motion estimation; later the optical flow accelerator) for mvtools_gpu
+# mvtools_nvhw: NVIDIA's hardware engines (encoder motion estimation and the optical flow accelerator) for mvtools_gpu
 # (Vulkan). Plain C++ on the CUDA driver API, which is loaded at run time (nvcuda.dll / libcuda.so.1): no nvcc, no
 # cudart, no CUDA toolkit at build time. Only mvtools_gpu loads it, next to itself.
-add_library(mvtools_nvhw SHARED nvhw.cpp nvhw_cu.cpp nvhw_enc.cpp)
+add_library(mvtools_nvhw SHARED nvhw.cpp nvhw_cu.cpp nvhw_enc.cpp nvhw_ofa.cpp)
 # the shim cuda.h (the vendored SDK headers include <cuda.h>) comes first
 target_include_directories(mvtools_nvhw PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/shim" "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/../cuda/third_party" "${CMAKE_CURRENT_SOURCE_DIR}/../cuda")

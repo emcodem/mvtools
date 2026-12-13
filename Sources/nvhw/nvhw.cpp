@@ -16,6 +16,7 @@
 #include "nvhw.h"
 #include "nvhw_cu.hpp"
 #include "nvhw_enc.h"
+#include "nvhw_ofa.h"
 
 #include <cstdio>
 #include <cstring>
@@ -161,13 +162,12 @@ namespace nvhw
       }
       int r = 0;
       std::string err;
-      if (kind == NVHW_KIND_NVOF)
-        err = "the optical flow accelerator is not part of this version of the helper library";
-      else
       {
         CtxGuard g;
         if (!g.ok)
           err = "cannot make the CUDA context current";
+        else if (kind == NVHW_KIND_NVOF)
+          r = nvhw_ofa::available(err);
         else
           r = nvhw_enc::available(kind == NVHW_KIND_NVENC_HEVC ? 1 : 0, err);
       }
@@ -250,12 +250,6 @@ namespace nvhw
 
     int api_import_sem(uint64_t, const NvhwSemDesc *) { return NVHW_UNAVAILABLE; }
     int api_release_sem(uint64_t) { return NVHW_UNAVAILABLE; }
-    int api_nvof_run(const NvhwNvofCall *, char *err, int err_len)
-    {
-      put(err, err_len, "the optical flow accelerator is not part of this version of the helper library");
-      return NVHW_UNAVAILABLE;
-    }
-
     // base device pointer of a plane (imported memory + offset), false for an unknown id / out of range
     bool plane_ptr(const NvhwPlane &pl, int w, int h, CUdeviceptr &out)
     {
@@ -267,6 +261,82 @@ namespace nvhw
         return false;
       out = it->second.p + pl.offset;
       return true;
+    }
+
+    int api_nvof_run(const NvhwNvofCall *c, char *err, int err_len)
+    {
+      if (!c || c->width < 16 || c->height < 16 || c->preset < 1 || c->preset > 3)
+        return NVHW_BAD_ARGS;
+      const int gw = (c->width + 3) / 4, gh = (c->height + 3) / 4;
+      CUdeviceptr src[2] = {}, flow = 0;
+      for (int i = 0; i < 2; i++)
+        if (!plane_ptr(c->in[i], c->width, c->height, src[i]))
+          return NVHW_UNKNOWN_ID;
+      if (!plane_ptr(c->flow, gw * 4, gh, flow))
+        return NVHW_UNKNOWN_ID;
+      CtxGuard g;
+      if (!g.ok)
+      {
+        put(err, err_len, "cannot make the CUDA context current");
+        return NVHW_FAILED;
+      }
+      std::string e;
+      nvhw_ofa::Session *ses = nvhw_ofa::acquire(c->width, c->height, c->preset, e);
+      if (!ses)
+      {
+        put(err, err_len, e);
+        return NVHW_UNAVAILABLE;
+      }
+      struct Rel
+      {
+        nvhw_ofa::Session *s;
+        ~Rel() { nvhw_ofa::release(s); }
+      } rel{ ses };
+      CUstream st = ses->stream;
+      // the grey pictures into the session's input buffers
+      for (int i = 0; i < 2; i++)
+      {
+        CUDA_MEMCPY2D m = {};
+        m.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+        m.srcDevice = src[i];
+        m.srcPitch = c->in[i].pitch;
+        m.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+        m.dstDevice = ses->in[i];
+        m.dstPitch = ses->in_pitch;
+        m.WidthInBytes = (size_t)c->width;
+        m.Height = (size_t)c->height;
+        CUresult r = g_cu.Memcpy2DAsync(&m, st);
+        if (r != CUDA_SUCCESS)
+        {
+          put(err, err_len, "cuMemcpy2DAsync failed: " + cu_err(r));
+          return NVHW_FAILED;
+        }
+      }
+      if (nvhw_ofa::execute(ses, e))
+      {
+        put(err, err_len, e);
+        g_cu.StreamSynchronize(st);
+        return NVHW_FAILED;
+      }
+      // the flow into the caller's buffer
+      CUDA_MEMCPY2D m = {};
+      m.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+      m.srcDevice = ses->flow;
+      m.srcPitch = ses->flow_pitch;
+      m.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+      m.dstDevice = flow;
+      m.dstPitch = c->flow.pitch;
+      m.WidthInBytes = (size_t)gw * 4;
+      m.Height = (size_t)gh;
+      CUresult r = g_cu.Memcpy2DAsync(&m, st);
+      if (r == CUDA_SUCCESS)
+        r = g_cu.StreamSynchronize(st);
+      if (r != CUDA_SUCCESS)
+      {
+        put(err, err_len, "the optical flow run failed: " + cu_err(r));
+        return NVHW_FAILED;
+      }
+      return NVHW_OK;
     }
 
     int api_nvenc_run(const NvhwNvencCall *c, int *grid_w, int *grid_h, char *err, int err_len)

@@ -14,7 +14,7 @@ else -FFmpeg <path>); AviSynth+ 3.7 or newer, x64, with AviSynth.dll in System32
 stages an NVIDIA GPU with a current driver. Both ffmpeg checks run first, before anything else.
 
 -Backend: the GPU library the GPU stages run on: CUDA (mvtools_cuda.dll), Vulkan (mvtools_gpu.dll) or both, one
-after the other per stage (default). The stages that use NVIDIA hardware units (_nvof, _nvenc) run on CUDA only.
+after the other per stage (default). The stages that use NVIDIA hardware units (_nvof, _nvenc) need an NVIDIA GPU on both.
 #>
 param(
   [string]$FFmpeg = "",
@@ -518,7 +518,6 @@ $host_.gpu_backends = $beInfo
 $results = @()
 $t0 = Get-Date
 foreach ($s in $run) {
-  $hwUnit = $s.nvof -or $s.nvenc
   $stageBe = if ($s.name -eq "chain_cpu") { @("cpu") } else { $backends }
   foreach ($be in $stageBe) {
     $res = [ordered]@{ stage = $s.name; backend = $be; what = $s.desc }
@@ -527,9 +526,6 @@ foreach ($s in $run) {
     if ($be -ne "cpu" -and -not $beInfo[$be].ok) {
       $res.ok = $false
       $res.skipped = "$be not usable: $($beInfo[$be].error)"
-    } elseif ($hwUnit -and $be -ne "cuda") {
-      $res.ok = $false
-      $res.skipped = "NVIDIA hardware unit, CUDA only"
     }
     if ($res.skipped) {
       Write-Host ("  {0,-14} {1,-6} skipped: {2}" -f $s.name, $be, $res.skipped) -ForegroundColor Yellow

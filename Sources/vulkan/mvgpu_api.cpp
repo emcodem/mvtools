@@ -140,12 +140,28 @@ extern "C" int mvcuda_selftest()
 }
 
 // ---- the NVIDIA hardware engines ------------------------------------------------------------------------------------------
-// Encoder motion estimation (CudaNVENCAnalyse): the grey pictures are made by Slang kernels into an exportable buffer and
-// run through mvtools_nvhw (mvg_nvhw.cpp), which needs the device to be a CUDA device of the NVIDIA driver and the helper
-// library next to this one. The optical flow accelerator is not wired yet.
-extern "C" int mvcuda_nvof_token(const MvCudaSuperParams *, const MvCudaNvofParams *, unsigned long long,
-  unsigned long long, int *, int) { return -1; }
-extern "C" int mvcuda_nvof_available(void) { return 0; }
+// Encoder motion estimation (CudaNVENCAnalyse) and the optical flow accelerator (CudaNVOFAnalyse): the grey pictures are
+// made by Slang kernels into an exportable buffer and run through mvtools_nvhw (mvg_nvhw.cpp), which needs the device to
+// be a CUDA device of the NVIDIA driver and the helper library next to this one.
+extern "C" int mvcuda_nvof_token_8(const MvCudaSuperParams *, const MvCudaNvofParams *, unsigned long long,
+  unsigned long long, int *, int);
+extern "C" int mvcuda_nvof_token_16(const MvCudaSuperParams *, const MvCudaNvofParams *, unsigned long long,
+  unsigned long long, int *, int);
+
+extern "C" int mvcuda_nvof_token(const MvCudaSuperParams *sp, const MvCudaNvofParams *np, unsigned long long src_token,
+  unsigned long long ref_token, int *payload, int payload_words)
+{
+  if (!sp || !np || !payload)
+    return -4;
+  return sp->bits_per_pixel <= 8 ? mvcuda_nvof_token_8(sp, np, src_token, ref_token, payload, payload_words)
+                                 : mvcuda_nvof_token_16(sp, np, src_token, ref_token, payload, payload_words);
+}
+
+extern "C" int mvcuda_nvof_available(void)
+{
+  std::string why;
+  return mvc_hw::nvof_available(why);
+}
 
 extern "C" int mvcuda_nvenc_token_8(const MvCudaSuperParams *, const MvCudaNvencParams *, unsigned long long, unsigned long long,
   const short *, int *, int, short *, int, long long *);

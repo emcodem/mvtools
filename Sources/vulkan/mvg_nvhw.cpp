@@ -208,3 +208,82 @@ namespace mvc_hw
     return r;
   }
 }
+
+namespace mvc_hw
+{
+  namespace
+  {
+    size_t align256(size_t v) { return (v + 255) & ~(size_t)255; }
+  }
+
+  int nvof_begin(int W, int H, OfLease &l, std::string &why)
+  {
+    l = OfLease();
+    const int gw = (W + 3) / 4, gh = (H + 3) / 4;
+    const size_t gp = align256((size_t)W), fp = align256((size_t)gw * 4);
+    const size_t off_flow = align256(2 * gp * (size_t)H);
+    Slot *s = lease(off_flow + fp * (size_t)gh, why);
+    if (!s)
+      return NVHW_UNAVAILABLE;
+    l.gray[0] = (uint8_t *)s->dev;
+    l.gray[1] = (uint8_t *)s->dev + gp * (size_t)H;
+    l.gray_pitch = gp;
+    l.flow = (uint8_t *)s->dev + off_flow;
+    l.flow_pitch = fp;
+    l.width = W;
+    l.height = H;
+    l.gw = gw;
+    l.gh = gh;
+    l.priv = s;
+    return NVHW_OK;
+  }
+
+  int nvof_run(OfLease &l, int preset, std::string &err)
+  {
+    Slot *s = (Slot *)l.priv;
+    if (!s)
+      return NVHW_BAD_ARGS;
+    NvhwNvofCall c = {};
+    c.width = l.width;
+    c.height = l.height;
+    c.preset = preset;
+    for (int i = 0; i < 2; i++)
+    {
+      c.in[i].mem_id = s->mem_id;
+      c.in[i].offset = (uint64_t)((const uint8_t *)l.gray[i] - (const uint8_t *)s->dev);
+      c.in[i].pitch = (uint32_t)l.gray_pitch;
+    }
+    c.flow.mem_id = s->mem_id;
+    c.flow.offset = (uint64_t)((const uint8_t *)l.flow - (const uint8_t *)s->dev);
+    c.flow.pitch = (uint32_t)l.flow_pitch;
+    char b[384] = {};
+    int r = g_api->nvof_run(&c, b, (int)sizeof b);
+    if (r == NVHW_UNKNOWN_ID && export_to_nvhw(*s))
+      r = g_api->nvof_run(&c, b, (int)sizeof b);
+    if (r != NVHW_OK)
+      err = b[0] ? std::string(b) : "the helper library failed";
+    return r;
+  }
+
+  void nvof_end(OfLease &l)
+  {
+    if (!l.priv)
+      return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    ((Slot *)l.priv)->busy = false;
+    l.priv = nullptr;
+  }
+
+  int nvof_available(std::string &why)
+  {
+    {
+      std::lock_guard<std::mutex> lk(g_mu);
+      if (!ready_locked(why))
+        return 0;
+    }
+    char b[384] = {};
+    const int r = g_api->available(NVHW_KIND_NVOF, b, (int)sizeof b);
+    why = b;
+    return r;
+  }
+}
