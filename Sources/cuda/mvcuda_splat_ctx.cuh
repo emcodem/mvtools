@@ -467,7 +467,7 @@ namespace SPLAT_NS
         mvc_sl::pad_border(dim3(nblk(pad_border_count(po, H)), 3), 256, st_, po.pad, po.GW, po.GH, po.px, po.py, W,
           H);
       me_pics_dev(st_, cfg_, s.pic, W, H, w, h, tmp_, s.A, s.B);
-      bool v2_done = false;        // the second pyramid's level-0 vertical pass is in BS2_.tmp (level-0 bands: k_band2)
+      bool v2_done = false;        // the second pyramid's level 1 is made (with the main pyramid's)
       const float *low1_main = nullptr; // level 1 of the main pyramid
       bool band2 = false;               // both level-0 bands by k_band2
       {
@@ -476,8 +476,7 @@ namespace SPLAT_NS
         for (int i = 0; i < BS_.L; i++)
           low[i] = BS_.low[0][i];
         low[BS_.L] = s.band[BS_.L];
-        // two-build blend: the level-0 vertical pass of both pyramids from one read of the padded picture (doing both
-        // horizontal passes right after it measured slower at UHD: the two intermediates do not fit in L2 together)
+        // two-build blend: level 1 of both pyramids from one read of the padded picture
         const bool v2 = blend_ && BS_.L >= 1 && BS2_.L >= 1 && BS_.GW == BS2_.GW && BS_.GH == BS2_.GH;
         if (v2)
         {
@@ -485,12 +484,14 @@ namespace SPLAT_NS
           const RTaps r1 = { c1.pyr_reduce[0], c1.pyr_reduce[1], c1.pyr_reduce[2], c1.pyr_reduce[3] };
           const RTaps r2 = { c2.pyr_reduce[0], c2.pyr_reduce[1], c2.pyr_reduce[2], c2.pyr_reduce[3] };
           const int *lw = BS_.lw, *lh = BS_.lh;
-          mvc_sl::reduce_v2(grid(lw[0], lh[1], 3, blk), blk, st_, BS_.low[0][0], lw[0], lh[0], BS_.tmp, BS2_.tmp, lh[1], r1, r2);
+          BS2_.pyr_ptrs(s.pyr2, s.band2);
+          float *low1b = BS2_.L == 1 ? s.band2[1] : BS2_.low[0][1];
+          mvc_sl::reduce(3, st_, BS_.low[0][0], lw[0], lh[0], low[1], lw[1], lh[1], r1, low1b, r2);
         }
         // the level-0 bands together (k_band2) only where the padded picture does not stay in L2 between the two
         // pyramids (UHD); smaller pictures measured faster with two k_band passes
         band2 = v2 && (size_t)3 * BS_.GW * BS_.GH * sizeof(float) > l2_bytes();
-        pyramid_run(st_, BS_, s.pic, low, s.band, BS_.L >= 1, v2 ? BS_.tmp : nullptr, !band2);
+        pyramid_run(st_, BS_, s.pic, low, s.band, BS_.L >= 1, v2, !band2);
         v2_done = v2;
         low1_main = low[1];
       }
@@ -506,7 +507,7 @@ namespace SPLAT_NS
         const bool share = BS_.L >= 1 && BS2_.L >= 1 && BS_.GW == BS2_.GW && BS_.GH == BS2_.GH;
         if (share)
           low[0] = BS_.low[0][0];
-        pyramid_run(st_, BS2_, s.pic, low, s.band2, share, v2_done ? BS2_.tmp : nullptr, !band2);
+        pyramid_run(st_, BS2_, s.pic, low, s.band2, share, v2_done, !band2);
         if (band2)
         {
           // both level-0 bands from one read of the padded picture

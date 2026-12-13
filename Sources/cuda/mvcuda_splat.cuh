@@ -177,7 +177,7 @@ namespace SPLAT_NS
     splat::Config cfg;
     int W = 0, H = 0, L = 0, GW = 0, GH = 0, MW = 0, MH = 0;
     int lw[MAXL + 1], lh[MAXL + 1];
-    float *proj[2], *low[2][MAXL + 1], *band[2][MAXL + 1], *tmp, *acc, *rec[2];
+    float *proj[2], *low[2][MAXL + 1], *band[2][MAXL + 1], *acc, *rec[2];
     std::vector<float *> red[2]; // coarse fields made by repeated reduction, in the order build_run uses them
 #ifdef SPLAT_EXACT
     unsigned *keys[2], *idxs[2];
@@ -213,7 +213,6 @@ namespace SPLAT_NS
           band[s][i] = i < L ? B.get((size_t)3 * lw[i] * lh[i]) : low[s][i];
         }
       }
-      tmp = B.get((size_t)3 * GW * ((GH + 1) / 2));
       acc = B.get((size_t)4 * (GW + 1) * (GH + 1));
       // reconstruction of the levels above 0 (level 0 goes straight to the output): rec[i & 1], largest i = 2 / 1
       rec[0] = B.get((size_t)3 * (L >= 2 ? lw[2] * lh[2] : 1));
@@ -283,12 +282,12 @@ namespace SPLAT_NS
   }
 
   // pad P (3 planes W x H) and decompose it into a Laplacian pyramid: low[0 .. L] the low-pass levels (low[L] is
-  // band[L], the coarsest level), band[0 .. L - 1] the bands; S.tmp is the reduce scratch. padded: low[0] already
-  // holds P padded with S's border (another pyramid of the same picture made it), so P is not read. v0: the vertical
-  // pass of level 0 is already there (k_reduce_v2, made together with another pyramid of the picture).
+  // band[L], the coarsest level), band[0 .. L - 1] the bands. padded: low[0] already holds P padded with S's border
+  // (another pyramid of the same picture made it), so P is not read. low1: low[1] is already there (k_reduce with two
+  // tap sets, made together with another pyramid of the picture).
   // band0 false: the level-0 band is left out (k_band2 makes it together with another pyramid's).
   static void pyramid_run(cudaStream_t st, const BuildScratch &S, const float *P, float *const *low, float *const *band,
-    bool padded = false, const float *v0 = nullptr, bool band0 = true)
+    bool padded = false, bool low1 = false, bool band0 = true)
   {
     const splat::Config &cfg = S.cfg;
     const int L = S.L;
@@ -297,14 +296,8 @@ namespace SPLAT_NS
     const dim3 blk(32, 8), blk_up = up_cover();
     if (!padded)
       mvc_sl::pad(grid(S.GW, S.GH, 3, blk), blk, st, P, S.W, S.H, low[0], S.GW, S.GH, cfg.pad_x, cfg.pad_y);
-    for (int i = 0; i < L; i++)
-    {
-      const bool have = i == 0 && v0;
-      const float *v = have ? v0 : S.tmp;
-      if (!have)
-        mvc_sl::reduce_v(grid(lw[i], lh[i + 1], 3, blk), blk, st, low[i], lw[i], lh[i], S.tmp, lh[i + 1], rt);
-      mvc_sl::reduce_h(grid(lw[i + 1], lh[i + 1], 3, blk), blk, st, v, lw[i], lh[i + 1], low[i + 1], lw[i + 1], rt);
-    }
+    for (int i = low1 ? 1 : 0; i < L; i++)
+      mvc_sl::reduce(3, st, low[i], lw[i], lh[i], low[i + 1], lw[i + 1], lh[i + 1], rt, nullptr, rt);
     for (int i = band0 ? 0 : 1; i < L; i++)
       mvc_sl::band(grid(lw[i], lh[i], 3, blk_up), blk, st, low[i], lw[i], lh[i], low[i + 1], lw[i + 1], lh[i + 1], band[i]);
   }
@@ -640,12 +633,10 @@ namespace SPLAT_NS
     const RTaps rt = { t[0], t[1], t[2], t[3] };
     const int oh = (h + 1) / 2, ow = (w + 1) / 2;
     HostRun R;
-    float *s = R.up(src, (size_t)w * h), *tmp = R.B.get((size_t)w * oh), *o = R.B.get((size_t)ow * oh);
+    float *s = R.up(src, (size_t)w * h), *o = R.B.get((size_t)ow * oh);
     if (R.B.failed)
       return -2;
-    const dim3 blk(32, 8);
-    mvc_sl::reduce_v(grid(w, oh, 1, blk), blk, R.lease.s, s, w, h, tmp, oh, rt);
-    mvc_sl::reduce_h(grid(ow, oh, 1, blk), blk, R.lease.s, tmp, w, oh, o, ow, rt);
+    mvc_sl::reduce(1, R.lease.s, s, w, h, o, ow, oh, rt, nullptr, rt);
     return R.down(dst, o, (size_t)ow * oh);
   }
 

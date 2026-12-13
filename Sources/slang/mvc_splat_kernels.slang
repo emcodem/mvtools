@@ -62,72 +62,68 @@ float dn_tap(RTaps D, float g0, float gm1, float gp1, float gm2, float gp2, floa
     return r;
 }
 
-// vertical pass: src w x h -> dst w x oh (even rows)
-[shader("compute")]
-[numthreads(32, 8, 1)]
-void KN(k_reduce_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> src, uniform int w, uniform int h,
-    uniform RWStructuredBuffer<float> dst, uniform int oh, uniform RTaps D)
-{
-    const int x = int(t.x), j = int(t.y), c = int(gz.z);
-    if (x >= w || j >= oh)
-        return;
-    const int s = c * w * h, y = 2 * j, o = c * w * oh + j * w + x;
-    if (y >= 3 && y + 3 <= h - 1)
-    {
-        const int p = s + y * w + x; // all taps inside: no clamps
-        dst[o] = dn_tap(D, src[p], src[p - w], src[p + w], src[p - 2 * w], src[p + 2 * w], src[p - 3 * w], src[p + 3 * w]);
-        return;
-    }
-    dst[o] = dn_tap(D, ldc(src, s, w, h, x, y), ldc(src, s, w, h, x, y - 1), ldc(src, s, w, h, x, y + 1),
-        ldc(src, s, w, h, x, y - 2), ldc(src, s, w, h, x, y + 2), ldc(src, s, w, h, x, y - 3), ldc(src, s, w, h, x, y + 3));
-}
+// one reduce step, src w x h -> dst ow x oh (even columns and rows), in one pass: block = tile of RD_TW x RD_TH outputs
+// of one plane (group z). The vertical pass (dn_tap over rows y - 3 .. y + 3, edge clamp) of the tile's source columns
+// goes to group-shared memory, then the horizontal pass (columns x - 3 .. x + 3 of those sums, edge clamp) reads it:
+// every output is the same arithmetic as a vertical pass over the whole plane followed by a horizontal one. two: also
+// dst2 with the taps D2 from the same source reads (two pyramids of the same picture).
+static const int RD_TW = 32, RD_TH = 16, RD_THREADS = 256;
+static const int RD_SW = 2 * RD_TW + 5; // source columns of a tile: 2 i - 3 .. 2 i + 3 for its RD_TW outputs i
+groupshared float rd_v[2 * RD_TH * RD_SW];
 
-// the vertical pass of two pyramids with different taps from the same level: each source sample read once
 [shader("compute")]
-[numthreads(32, 8, 1)]
-void KN(k_reduce_v2)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> src, uniform int w, uniform int h,
-    uniform RWStructuredBuffer<float> dst, uniform RWStructuredBuffer<float> dst2, uniform int oh, uniform RTaps D,
-    uniform RTaps D2)
+[numthreads(RD_THREADS, 1, 1)]
+void KN(k_reduce)(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> src, uniform int w,
+    uniform int h, uniform RWStructuredBuffer<float> dst, uniform RWStructuredBuffer<float> dst2, uniform int ow,
+    uniform int oh, uniform RTaps D, uniform RTaps D2, uniform int two)
 {
-    const int x = int(t.x), j = int(t.y), c = int(gz.z);
-    if (x >= w || j >= oh)
-        return;
-    const int s = c * w * h, y = 2 * j, oi = c * w * oh + j * w + x;
-    float g0, gm1, gp1, gm2, gp2, gm3, gp3;
-    if (y >= 3 && y + 3 <= h - 1)
+    const int tid = int(gtid.x), c = int(gid.z);
+    const int i0 = int(gid.x) * RD_TW, j0 = int(gid.y) * RD_TH, xs = 2 * i0 - 3;
+    const int s = c * w * h;
+    // vertical: shared column k is source column xs + k (edge clamp), row t is output row j0 + t
+    for (int it = tid; it < RD_TH * RD_SW; it += RD_THREADS)
     {
-        const int p = s + y * w + x;
-        g0 = src[p]; gm1 = src[p - w]; gp1 = src[p + w]; gm2 = src[p - 2 * w]; gp2 = src[p + 2 * w];
-        gm3 = src[p - 3 * w]; gp3 = src[p + 3 * w];
+        const int t = it / RD_SW, k = it - t * RD_SW, j = j0 + t;
+        if (j >= oh)
+            continue;
+        const int x = clampi(xs + k, 0, w - 1), y = 2 * j;
+        float g0, gm1, gp1, gm2, gp2, gm3, gp3;
+        if (y >= 3 && y + 3 <= h - 1)
+        {
+            const int p = s + y * w + x; // all taps inside: no clamps
+            g0 = src[p]; gm1 = src[p - w]; gp1 = src[p + w]; gm2 = src[p - 2 * w]; gp2 = src[p + 2 * w];
+            gm3 = src[p - 3 * w]; gp3 = src[p + 3 * w];
+        }
+        else
+        {
+            g0 = ldc(src, s, w, h, x, y); gm1 = ldc(src, s, w, h, x, y - 1); gp1 = ldc(src, s, w, h, x, y + 1);
+            gm2 = ldc(src, s, w, h, x, y - 2); gp2 = ldc(src, s, w, h, x, y + 2); gm3 = ldc(src, s, w, h, x, y - 3);
+            gp3 = ldc(src, s, w, h, x, y + 3);
+        }
+        rd_v[it] = dn_tap(D, g0, gm1, gp1, gm2, gp2, gm3, gp3);
+        if (two != 0)
+            rd_v[RD_TH * RD_SW + it] = dn_tap(D2, g0, gm1, gp1, gm2, gp2, gm3, gp3);
     }
-    else
+    GroupMemoryBarrierWithGroupSync();
+    // horizontal: output i reads shared columns 2 (i - i0) .. 2 (i - i0) + 6 (centre + 3); columns past the source's
+    // last one hold its clamped copy, so they are the horizontal pass's edge clamp
+    for (int it = tid; it < RD_TH * RD_TW; it += RD_THREADS)
     {
-        g0 = ldc(src, s, w, h, x, y); gm1 = ldc(src, s, w, h, x, y - 1); gp1 = ldc(src, s, w, h, x, y + 1);
-        gm2 = ldc(src, s, w, h, x, y - 2); gp2 = ldc(src, s, w, h, x, y + 2); gm3 = ldc(src, s, w, h, x, y - 3);
-        gp3 = ldc(src, s, w, h, x, y + 3);
+        const int t = it / RD_TW, u = it - t * RD_TW, i = i0 + u, j = j0 + t;
+        if (i >= ow || j >= oh)
+            continue;
+        const int o = c * ow * oh + j * ow + i;
+        for (int q = 0; q < 1 + two; q++)
+        {
+            const int b = q * RD_TH * RD_SW + t * RD_SW + 2 * u + 3;
+            const RTaps T = q == 0 ? D : D2;
+            const float v = dn_tap(T, rd_v[b], rd_v[b - 1], rd_v[b + 1], rd_v[b - 2], rd_v[b + 2], rd_v[b - 3], rd_v[b + 3]);
+            if (q == 0)
+                dst[o] = v;
+            else
+                dst2[o] = v;
+        }
     }
-    dst[oi] = dn_tap(D, g0, gm1, gp1, gm2, gp2, gm3, gp3);
-    dst2[oi] = dn_tap(D2, g0, gm1, gp1, gm2, gp2, gm3, gp3);
-}
-
-// horizontal pass: src w x oh -> dst ow x oh (even columns)
-[shader("compute")]
-[numthreads(32, 8, 1)]
-void KN(k_reduce_h)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> src, uniform int w, uniform int oh,
-    uniform RWStructuredBuffer<float> dst, uniform int ow, uniform RTaps D)
-{
-    const int i = int(t.x), y = int(t.y), c = int(gz.z);
-    if (i >= ow || y >= oh)
-        return;
-    const int s = c * w * oh, x = 2 * i, o = c * ow * oh + y * ow + i;
-    if (x >= 3 && x + 3 <= w - 1)
-    {
-        const int p = s + y * w + x;
-        dst[o] = dn_tap(D, src[p], src[p - 1], src[p + 1], src[p - 2], src[p + 2], src[p - 3], src[p + 3]);
-        return;
-    }
-    dst[o] = dn_tap(D, ldc(src, s, w, oh, x, y), ldc(src, s, w, oh, x - 1, y), ldc(src, s, w, oh, x + 1, y),
-        ldc(src, s, w, oh, x - 2, y), ldc(src, s, w, oh, x + 2, y), ldc(src, s, w, oh, x - 3, y), ldc(src, s, w, oh, x + 3, y));
 }
 
 // sample (X, Y) of the 2x up-sampling of the lw x lh plane at offset o (edge clamp): pyramid expand, one 2-D kernel per

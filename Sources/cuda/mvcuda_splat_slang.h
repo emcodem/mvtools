@@ -45,12 +45,8 @@ namespace mvc_slang
 #define MVC_SLANG_SPLAT_DECLS                                                                                          \
   void pad(dim3 g, dim3 b, cudaStream_t st, const float *src, int W, int H, float *dst, int GW, int GH, int px,      \
     int py);                                                                                                           \
-  void reduce_v(dim3 g, dim3 b, cudaStream_t st, const float *src, int w, int h, float *dst, int oh,                 \
-    mvc_slang::RTaps D);                                                                                               \
-  void reduce_v2(dim3 g, dim3 b, cudaStream_t st, const float *src, int w, int h, float *dst, float *dst2, int oh,   \
-    mvc_slang::RTaps D, mvc_slang::RTaps D2);                                                                          \
-  void reduce_h(dim3 g, dim3 b, cudaStream_t st, const float *src, int w, int oh, float *dst, int ow,                \
-    mvc_slang::RTaps D);                                                                                               \
+  void reduce(int planes, cudaStream_t st, const float *src, int w, int h, float *dst, int ow, int oh,              \
+    mvc_slang::RTaps D, float *dst2, mvc_slang::RTaps D2);                                                             \
   void band(dim3 g, dim3 b, cudaStream_t st, const float *low, int w, int h, const float *low1, int lw, int lh,     \
     float *band);                                                                                                      \
   void band2(dim3 g, dim3 b, cudaStream_t st, const float *low, int w, int h, const float *low1, const float *low1b, \

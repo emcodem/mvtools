@@ -15,26 +15,14 @@ void pad(dim3 g, dim3 b, cudaStream_t st, const float *src, int W, int H, float 
   mvg::dispatch(SPLK(k_pad), g, b, st, a);
 }
 
-void reduce_v(dim3 g, dim3 b, cudaStream_t st, const float *src, int w, int h, float *dst, int oh, mvc_slang::RTaps D)
+// tiles of 32 x 16 outputs (RD_TW x RD_TH in mvc_splat_kernels.slang), 256 threads; dst2 null: one pyramid
+void reduce(int planes, cudaStream_t st, const float *src, int w, int h, float *dst, int ow, int oh, mvc_slang::RTaps D,
+  float *dst2, mvc_slang::RTaps D2)
 {
   mvg::Args a;
-  a.ro("src", src).val("w", w).val("h", h).rw("dst", dst).val("oh", oh).val("D", D);
-  mvg::dispatch(SPLK(k_reduce_v), g, b, st, a);
-}
-
-void reduce_v2(dim3 g, dim3 b, cudaStream_t st, const float *src, int w, int h, float *dst, float *dst2, int oh,
-  mvc_slang::RTaps D, mvc_slang::RTaps D2)
-{
-  mvg::Args a;
-  a.ro("src", src).val("w", w).val("h", h).rw("dst", dst).rw("dst2", dst2).val("oh", oh).val("D", D).val("D2", D2);
-  mvg::dispatch(SPLK(k_reduce_v2), g, b, st, a);
-}
-
-void reduce_h(dim3 g, dim3 b, cudaStream_t st, const float *src, int w, int oh, float *dst, int ow, mvc_slang::RTaps D)
-{
-  mvg::Args a;
-  a.ro("src", src).val("w", w).val("oh", oh).rw("dst", dst).val("ow", ow).val("D", D);
-  mvg::dispatch(SPLK(k_reduce_h), g, b, st, a);
+  a.ro("src", src).val("w", w).val("h", h).rw("dst", dst).rw("dst2", dst2 ? dst2 : dst).val("ow", ow).val("oh", oh)
+    .val("D", D).val("D2", D2).val("two", dst2 ? 1 : 0);
+  mvg::dispatch(SPLK(k_reduce), dim3((ow + 31) / 32, (oh + 15) / 16, planes), dim3(256), st, a);
 }
 
 void band(dim3 g, dim3 b, cudaStream_t st, const float *low, int w, int h, const float *low1, int lw, int lh, float *band)
