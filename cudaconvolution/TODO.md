@@ -15,33 +15,24 @@ time. The 2026-12-09 and 2026-12-11 releases already ship without it.
 - changelog line: scripts that load `CudaConvolution_vk.dll` load `CudaConvolution.dll` instead
 - build and run the AviSynth test on both backends
 
-## 2. Presets
+## 2. Presets (done)
 
 The release packages ship no preset JSON, while `docs/usage.md` tells users to copy `presets\balanced.json` from the
 package. The only built-in preset, `balanced`, covers integer factors 1..8.
 
 - done (2026-12-12): preset JSON text, named kernel parameters, `CudaConvolution_PresetJson()` (writes the built-in
   preset as a template, so nothing has to be shipped); built-in presets were already selectable by name
-- open: the any-ratio design of item 3 as a preset, with its design knobs as named parameters
-- inline presets, so scripts need neither a JSON file on disk nor a JSON string glued together with `Chr(34)`
-  (CudaFocus today builds the JSON from pieces and writes it with `WriteFileStart` before CudaConvolution can read it):
-  - `preset` also takes a JSON string (starts with `{`; AviSynth's `"""..."""` strings need no quote escaping),
-    comments allowed
-  - `CudaConvolution_PresetJson(name)` returns a built-in preset as a string (template for own presets, no file to
-    ship)
-  - named parameters for the common cases, turned into the same preset JSON internally (one validation path):
-    a custom kernel (`kernel` array + `divisor`, centred by default, used for H luma / H chroma / V unless separate
-    `kernel_h` / `kernel_v` / `kernel_chroma` are given; scan from `scan` / `field_order`), and the design knobs of
-    item 3 (aperture, cut-off shift, kernel family)
-  - named parameters override the preset they are combined with; the effective preset can be read back
+- done: the any-ratio design of item 3 is the `design` object of the preset (`balanced` has it); its knobs as named
+  parameters `aperture`, `h_alias`, `v_alias`
 
 ## 3. Non-integer ratios, up and down, with the best low-pass against shimmer
 
-Status 2026-12-12: steps 1-4 done (results and decisions in docs/measurements_and_decisions.md); the design is part of
-`balanced`; GPU == CPU on CUDA; VapourSynth entry added. Open: step 5, the Vulkan run of the tests, GPU cases of
-tests/vs_compare.py, the 4060 / GT 1030 box.
+Status 2026-12-12: steps 1-5 done (results and decisions in docs/measurements_and_decisions.md); the design is part of
+`balanced`; GPU == CPU on CUDA and Vulkan; VapourSynth entry added; RTX 4060 Ti (Windows, Vulkan) passes all
+AviSynth tests. Open: Linux runtime test inside AviSynth+ / VapourSynth, the GT 1030 (not offered by the Windows
+Vulkan driver), GPU cases of tests/vs_compare.py.
 
-Today a non-integer ratio (e.g. 1080p -> 576i, 720p -> 1080i) stops with an error. Goal: any ratio up and down,
+Before: a non-integer ratio (e.g. 1080p -> 576i, 720p -> 1080i) stopped with an error. Goal: any ratio up and down,
 progressive and interlaced, with the low-pass chosen at the best of our knowledge to prevent shimmer, aliasing and
 ringing.
 
@@ -58,4 +49,5 @@ ringing.
    sinc, half the overshoot of UserDefined2 at the same sharpness; downscales only)
 4. Judge on shimmer-prone material: UHD -> 1080i, 1080p -> 576i, 720p -> 1080i; compare with what Doom9 concluded.
    (done: phase-spread check of all ratios, twitter / detail on CrowdRun 1080p -> 576i; no change to the defaults)
-5. Speed: polyphase kernels on par with the integer-factor path.
+5. Speed: polyphase kernels on par with the integer-factor path. (done: faster than the table path, 1080p -> 540i
+   55 vs 95 us, UHD -> 1080i 138 vs 221 us on the RTX 5090; no kernel work needed)

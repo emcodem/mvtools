@@ -55,9 +55,9 @@ This is the only build this branch maintains and tests.
 | `MovingPattern.dll` / `libmovingpattern.so` | synthetic moving test clips (AviSynth+ source filter; `-DMVTOOLS_MOVINGPATTERN=OFF` skips it) | C++17 compiler |
 | `mvtools_cuda.dll` / `libmvtools_cuda.so` | CUDA backend, loaded at run time | CUDA 12.8 .. 12.x, 12.9 recommended (`CMAKE_CUDA_COMPILER`); Windows: MSVC 14.4x (v143) as host compiler; slangc (see below); `-DMVTOOLS_CUDA=OFF` skips it |
 | `mvtools_gpu.dll` / `libmvtools_gpu.so` | experimental Vulkan GPU library (used when no NVIDIA GPU is found; CudaConvolution included) (`-DMVTOOLS_VULKAN=ON`, default off) | slangc, Python 3; Vulkan headers and volk are fetched (`MVTOOLS_VULKAN_ROOT`), no Vulkan SDK |
-| `CudaConvolution.dll` | GPU interlacing downscaler (AviSynth+, Windows) | with its CUDA engine: the same as mvtools_cuda |
+| `CudaConvolution.dll` | interlacing scaler, any ratio, CPU or GPU (AviSynth+, VapourSynth via mvtools_vsbridge) | none of its own: its GPU engine is in mvtools_cuda / mvtools_gpu |
 
-The GPU kernels are written in Slang (`Sources/slang`, `cudaconvolution/src/slang`) and compiled to CUDA C++ by
+The GPU kernels are written in Slang (`Sources/slang`, CudaConvolution's in `Sources/slang/conv.slang`) and compiled to CUDA C++ by
 `slangc` at build time; nothing of Slang is needed at run time (no extra DLL). CMake takes slangc from
 `-DSLANGC_EXECUTABLE=...`, `SLANG_DIR` (CMake variable or environment variable: the release folder with `bin/slangc`) or
 the PATH; when none has it, it downloads the pinned release (`MVTOOLS_SLANG_VERSION`, 2026.23, Windows x64 / Linux x64,
@@ -289,11 +289,13 @@ progressive, SD to UHD (per-size default settings).
 * Reference: `Documentation/splatfps.md`. Sources: `splatfps/` (CPU stages in `splatfps/core/`, GPU stages in
   `Sources/cuda/mvcuda_splat*`).
 
-## CudaConvolution (this branch; Windows x64)
+## CudaConvolution (this branch; x64)
 
-`CudaConvolution.dll`: progressive -> interlaced (R p -> R/2 i) for any size, with optional integer downscale 1..8 per
-axis (e.g. UHD 50p -> 1080i25), CPU and GPU engines with bit-identical output. Its own CUDA engine (GPUs from Pascal,
-compute capability 6.0); reads and writes the GPU token frames of `mvtools_cuda.dll` when that is loaded.
+`CudaConvolution.dll`: progressive -> interlaced (R p -> R/2 i) for any size, with optional scaling at any ratio, up or
+down (e.g. UHD 50p -> 1080i25, 1080p50 -> 576i25, 720p50 -> 1080i25), own kernels (sharpen / blur), CPU and GPU engines
+with bit-identical output. The GPU engine is the conv module of `mvtools_cuda.dll` / `mvtools_gpu.dll` (CUDA or
+Vulkan, same backend choice as the other GPU plugins), so GPU token frames pass in and out without copies.
+AviSynth+ and VapourSynth (namespace `cconv`); Linux builds, not yet run inside a host there.
 
     CudaConvolution(width=1920, height=1080)
 

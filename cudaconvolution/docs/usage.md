@@ -58,7 +58,7 @@ instead of one after the other. Example: `QTGMC(...).Prefetch(8).CudaSplatFps(60
 
 `CudaConvolution(clip c, int "width", int "height", string "preset", string "field_order", int "clip_min", int "clip_max",
 bool "cpu", int "threads", bool "convert", bool "token_out", string "scan", float[] "kernel", float[] "kernel_h",
-float[] "kernel_v", float[] "kernel_chroma", int "divisor")`
+float[] "kernel_v", float[] "kernel_chroma", int "divisor", string "aperture", float "h_alias", float "v_alias")`
 
 | parameter | default | meaning |
 |---|---|---|
@@ -71,8 +71,8 @@ float[] "kernel_v", float[] "kernel_chroma", int "divisor")`
 | `convert` | true | unsupported input formats are converted automatically (see below); false: stop with an error instead |
 | `token_out` | false | true: return GPU token frames (see "GPU token frames" below); needs the GPU engine (not `cpu=true`) |
 | `scan` | from the preset | `"interlaced"` or `"progressive"`: replaces the preset's `target.scan` |
-| `kernel`, `kernel_h`, `kernel_v`, `kernel_chroma`, `divisor` | none | own filter kernel without a preset file, see "Own presets" (integer ratios only) |
-| `aperture` | `"normal"` | any ratio: `"sharp"`, `"normal"` or `"soft"` (see "Any ratio"); giving it uses the designed filters for integer ratios too |
+| `kernel`, `kernel_h`, `kernel_v`, `kernel_chroma`, `divisor` | none | own filter kernel without a preset file, see "Own presets" and "Sharpen and blur" (integer ratios only) |
+| `aperture` | `"normal"` | any ratio: `"sharp"`, `"normal"` or `"soft"` (see "Any ratio"); giving `aperture`, `h_alias` or `v_alias` uses the designed filters for integer ratios too |
 | `h_alias`, `v_alias` | 0 | any ratio: -1..1, moves the cut-off of the horizontal / vertical filter down (+, less alias, softer) or up (-, sharper, more alias) by up to 25 % |
 
 The GPU is the one of the whole process: to use another than the automatic choice, put `GpuDevice(N)` (number,
@@ -154,8 +154,9 @@ CudaConvolution(width=1920, height=1080, clip_min=1, clip_max=1020)
   8-bit codes. If the source is 10-bit, feed it to CudaConvolution before any reduction to 8 bit (e.g. a `ConvertBits(8)`
   added by a workflow tool): reducing UHD with error-diffusion dither is slow, and the dither noise then goes
   through the filter.
-- Input sizes: any. 4:2:2 needs an even output width whose chroma width divides the input chroma width; 4:2:0 also
-  an even output height whose chroma height divides the input chroma height; interlaced output needs an even height.
+- Input sizes: any. Interlaced output needs an even height; 4:2:2 and 4:2:0 need even widths, 4:2:0 also even
+  heights. With the integer tables (and with own kernels) the output chroma width / height must also divide the input
+  chroma width / height; the any-ratio filters have no such rule.
   4:2:0 with interlaced output is converted to 4:2:2 (`convert=false`: an error; 4:2:0 interlaced chroma siting is not
   handled).
 - Output: same format, size from `width` / `height`, frame rate halved, frame count halved (a trailing odd frame is
@@ -211,12 +212,65 @@ A preset contains:
 - `profiles`: arithmetic sets (`arith` = `f32_fma_trunc` or `round_half_up`, `offset_code`, `intermediate_clip`,
   `output_clip`, `border`), e.g. `measured` and `designed`;
 - `h`: per factor (`"1"`..`"8"`) a `profile` and the kernels `luma` and `chroma`;
-- `v`: per factor a `profile` and the `kernel`.
+- `v`: per factor a `profile` and the `kernel`;
+- `design` (optional): enables any ratio for sizes without an `h` / `v` entry. `{}` uses the defaults; every key is
+  optional: `phases` (most filter phases per table, 64), `min_taps` / `max_taps` (even, 8 / 30), `k_full` (cut-off for
+  upscales and the same size, 0.99), `alias_shift` (cut-off shift of `h_alias` / `v_alias` = +-1, 0.25), `cap_beta`
+  (window increase when `max_taps` cuts a filter, 0), and per filter role `horizontal`, `progressive` (vertical,
+  progressive output) and `field` (vertical, per field of interlaced output) the apertures `sharp` / `normal` / `soft`,
+  each with `k` (cut-off relative to the coarser grid's Nyquist frequency), `slope` (change of `k` per unit of
+  downscale), `zeros` (sinc zero crossings per side) and `beta` (Kaiser window). `CudaConvolution_PresetJson("balanced")`
+  does not list them (its `design` is `{}`); unknown keys are errors.
 
 A kernel has `first` (offset of the first tap), `taps` and `divisor` (integers / divisor, or real values with divisor 1,
 stored as float32); H kernels may have `edges` (`left` / `right` lists of `{src_first, taps}`) replacing the kernel at
 the outermost output columns. The H and V entries of the requested factors are combined; their profile is used if both
 name the same one, otherwise `designed`. A file only needs the factors you use; errors name the offending key.
+
+## Sharpen and blur
+
+CudaConvolution's own filters are flat: they neither sharpen nor soften the pass band. Sharpening or blurring is an
+own kernel (see "Own presets") at the input size with `scan="progressive"`: no scaling, no field assembly, frame rate
+and frame count unchanged. Taps that sum to `divisor` keep the levels; the result is rounded half up and clipped only
+to the storage range (or to `clip_min` / `clip_max`).
+
+A 3-tap kernel with one strength parameter, both axes:
+
+```
+amount = 0.5                                   # -1 = 1-2-1 blur, 0 = unchanged, > 0 sharper
+h = Int(32768.0 * Pow(2.0, amount) + 0.5)
+CudaConvolution(scan="progressive", kernel=[32768 - h, 2 * h, 32768 - h], divisor=65536)
+```
+
+The gain at the Nyquist frequency (finest detail) is `2 * 2^amount - 1`: 0 at `amount=-1` (full 1-2-1 blur), 1 at 0,
+2 at 0.585, 3 at 1. Below -1 the finest detail comes back inverted, so stay within -1..1; strong values give halos
+(overshoot at edges) and lift noise. Lower frequencies change less, so a 3-tap kernel acts mostly on the finest
+detail. For a broader effect use more taps, e.g. a 5-tap blur `kernel=[1, 4, 6, 4, 1], divisor=16`.
+
+One axis only: give the other axis an identity kernel. The list for it is one tap equal to `divisor` (all lists
+share the one `divisor`). Leaving it out keeps the preset's kernel; for `balanced` at factor 1 that is the vertical
+interlace low-pass, not "unchanged":
+
+```
+CudaConvolution(scan="progressive", kernel_h=[32768 - h, 2 * h, 32768 - h], kernel_v=[65536], divisor=65536)
+```
+
+For interlaced output, sharpen horizontally only: vertical sharpening brings back the line twitter that the interlace
+low-pass removes. Own kernels need an integer ratio, and at a downscale factor they replace that factor's scaling
+filter. To scale and sharpen, run separate calls and sharpen at the output size. With `token_out=true` the
+intermediate frames stay on the GPU:
+
+```
+CudaConvolution(width=1920, height=1080, scan="progressive", aperture="normal", token_out=true)  # UHD 50p -> HD 50p
+CudaConvolution(scan="progressive", kernel_h=[32768 - h, 2 * h, 32768 - h], kernel_v=[65536],
+                divisor=65536, token_out=true)                                                    # sharpen
+CudaConvolution()                                                                                 # -> 1080i25
+```
+
+`aperture="normal"` makes the scaling step use the designed progressive filters. Without it, the factor-2 table is
+used, and its vertical kernel is made for interlaced output, so the last step would low-pass a second time. The
+output differs from the one-step `CudaConvolution(width=1920, height=1080)`: that call scales and interlaces with one
+vertical filter, and its factor-2 tables are the measured reference.
 
 ## Speed
 
