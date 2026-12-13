@@ -2362,9 +2362,9 @@ namespace
       P = new Pipe;
       uint32_t miss = 0; // features the device lacks for the closest entry of a kernel it cannot run
       // (tests) MVG_VK_G1_GENERAL=1: the general entry points also for the names that have a fixed kernel
-      P->k = env_on("MVG_VK_G1_GENERAL") && std::strncmp(name, "k_g1_plain", 10) == 0 ? nullptr :
-        find_kernel(name, d.feats, &miss);
       std::string gen;
+      P->k = env_on("MVG_VK_G1_GENERAL") && mvg::g1_general(name, gen, P->sc) ? nullptr :
+        find_kernel(name, d.feats, &miss);
       if (!P->k && mvg::g1_general(name, gen, P->sc))
       {
         P->k = find_kernel(gen.c_str(), d.feats, miss ? nullptr : &miss);

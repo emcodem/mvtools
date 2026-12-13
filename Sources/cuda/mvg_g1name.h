@@ -9,19 +9,33 @@
 
 namespace mvg
 {
-  // The one-wave-per-block search kernels of CudaMAnalyseP, k_g1_plain[_p2|_p4][_<layout>][_d][_x2][_16] (the names
-  // the host code launches), except a frequently used set that stays fixed kernels, are one general entry point per
-  // parameter list, pel and block layout, k_g1_plain_g_<l|c|b|e|w>_p<pel>[_x2], with the run-time values (fl) 16-bit,
-  // chroma, 4:4:4 and SATD (Vulkan: specialization constants 2..5; CUDA: G1Args fopt bits 4..7).
+  // The one-wave-per-block search kernels of CudaMAnalyseP, k_g1_<family>[_p2|_p4][_<layout>][_d][_x2][_16] (the names
+  // the host code launches; families plain, bres, fnbr, nbr, top, pgrp, pgrp4), except a frequently used set that stays
+  // fixed kernels, are one general entry point per family, parameter list, pel and block layout,
+  // k_g1_<family>_g_<l|c|b|e|w>_p<pel>[_x2], with the run-time values (fl) 16-bit, chroma, 4:4:4 and SATD (Vulkan:
+  // specialization constants 2..5; CUDA: G1Args fopt bits 4..7).
   // Layouts: none = 16x16 (l without chroma parameters, c with them: chroma or SATD), c / c4 16x16 with chroma 4:2:x /
   // 4:4:4, b / bc / bc4 32x32, e / ec / ec4 8x8, w / wc any geometry. False: not such a name.
   inline bool g1_general(const char *name, std::string &gen, uint32_t fl[4])
   {
-    static const char pre[] = "k_g1_plain";
-    if (std::strncmp(name, pre, sizeof pre - 1) != 0 || (name[sizeof pre - 1] && name[sizeof pre - 1] != '_'))
+    static const char *const fams[] = { "plain", "bres", "fnbr", "nbr", "top", "pgrp", "pgrp4" };
+    if (std::strncmp(name, "k_g1_", 5) != 0)
+      return false;
+    const char *fam = nullptr;
+    size_t fn = 0;
+    for (const char *f : fams)
+    {
+      const size_t n = std::strlen(f);
+      if (std::strncmp(name + 5, f, n) == 0 && (!name[5 + n] || name[5 + n] == '_'))
+      {
+        fam = f;
+        fn = n;
+      }
+    }
+    if (!fam)
       return false;
     std::vector<std::string> t;
-    for (const char *p = name + sizeof pre - 1; *p == '_';)
+    for (const char *p = name + 5 + fn; *p == '_';)
     {
       const char *e = std::strchr(p + 1, '_');
       t.emplace_back(p + 1, e ? (size_t)(e - p - 1) : std::strlen(p + 1));
@@ -47,7 +61,7 @@ namespace mvg
     const bool ch = !lay.empty() && lay.back() != 'b' && lay.back() != 'e' && lay.back() != 'w';
     const bool c4 = !lay.empty() && lay.back() == '4';
     char grp = lay.empty() ? (dct ? 'c' : 'l') : lay[0];
-    gen = std::string("k_g1_plain_g_") + grp + "_p" + char('0' + pel) + (x2 ? "_x2" : "");
+    gen = std::string("k_g1_") + fam + "_g_" + grp + "_p" + char('0' + pel) + (x2 ? "_x2" : "");
     fl[0] = w16;
     fl[1] = ch;
     fl[2] = c4;

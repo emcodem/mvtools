@@ -111,10 +111,11 @@ foreach(_name IN LISTS MVTOOLS_VULKAN_SLANG)
   endif()
   set(_f)
   if(_name STREQUAL "gnsearch1")
-    # the one-wave-per-block kernels (k_g1_plain*) come from the general entry points of the table gnsearch1g below,
-    # except the set the QTGMC presets and McDegrainSharp-type calls reach (pel 1 / 2, 16x16 / 32x32 / 8x8 layouts,
-    # luma or 4:2:x chroma, no SATD; single and pair, 8 / 16 bit): fixed kernels as before
-    set(_f FLAGS "--exclude=k_g1_plain(?!(_p2)?(_[cbe])?(_x2)?(_16)?$)")
+    # the one-wave-per-block kernels k_g1_<family>[_p2|_p4][_<layout>][_d][_x2][_16] (families plain, bres, fnbr, nbr,
+    # top, pgrp, pgrp4) come from the general entry points of the table gnsearch1g below, except a fixed set by one
+    # rule for every family: pel 1 / 2, layouts none / c / b / bc / e / ec (16x16 / 32x32 / 8x8, luma or 4:2:x chroma),
+    # no SATD (_d), single and pair, 8 / 16 bit. 4:4:4, pel 4, SATD and other geometries (w / wc) run the general entries.
+    set(_f FLAGS "--exclude=k_g1_(plain|bres|fnbr|nbr|top|pgrp4?)(?![0-9a-z])(?!(_p2)?(_(c|b|bc|e|ec))?(_x2)?(_16)?$)")
   endif()
   # DEPENDS: for generators without depfile support only (Ninja / Makefiles track the files slangc reads)
   mvg_vk_kernels(mvtools_gpu ${_name} "${_slang_dir}/${_name}.slang" "${_slang_dir}" ${_p} DEPENDS ${_slang_all} ${_f})
@@ -124,7 +125,7 @@ foreach(_name IN LISTS MVTOOLS_VULKAN_SLANG)
     # them when the table above does not have the name; the CUDA build has the same set). -O3; -O0 would be smaller
     # still, but the NVIDIA driver then takes 8..20x longer to make the pipeline (minutes).
     mvg_vk_kernels(mvtools_gpu gnsearch1g "${_slang_dir}/gnsearch1.slang" "${_slang_dir}" DEPENDS ${_slang_all}
-      FLAGS "--define=MVG_G1_SPEC" "--entries=k_g1_plain_g_")
+      FLAGS "--define=MVG_G1_SPEC" "--entries=k_g1_(plain|bres|fnbr|nbr|top|pgrp4?)_g_")
     list(APPEND _tables gnsearch1g)
   endif()
 endforeach()
