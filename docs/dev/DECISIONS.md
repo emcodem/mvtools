@@ -6,6 +6,25 @@ done, `ARCHITECTURE.md` summarises the design; this file is the short
 list of choices that later work must respect or consciously revisit. Status: **decided**, **open** (needs a decision),
 **superseded** (with a pointer).
 
+## D20. Vulkan is the default backend; mvtools_cuda is a local reference build; mvtools_nvhw for NVOFA / NVENC (2026-12-13, decided)
+
+- Vulkan (mvtools_gpu) is the default GPU backend for every GPU, NVIDIA included. The full CUDA library (643 MB, long
+  build, needs the CUDA toolkit) is no longer shipped; `MVTOOLS_CUDA=ON` (`-CudaReference`, `CUDA_REFERENCE=1`) builds it
+  locally for comparisons, `MVTOOLS_GPU_BACKEND=cuda` forces it. A default configure needs no nvcc.
+- The NVIDIA-only hardware paths (CudaNVOFAnalyse, nvencmv's CudaNVENCAnalyse) moved into the small `mvtools_nvhw`,
+  which talks to the NVIDIA driver through the driver API (loaded at run time, driver R525+, no toolkit, no CUDA
+  runtime). Frames stay on the GPU: the Vulkan device exports its buffers and a timeline semaphore (`mvg_vk_ext`), the
+  helper imports them. Function names stay `Cuda*`; without the helper, or on other vendors, the Available functions
+  return false and the scripts use their built-in searches.
+- The five helper kernels (gray conversion, block statistics, NVENC picture / selection / block output) are ported to
+  Slang (md5 identical to the old kernels), so no CUDA source is left in the default build.
+- The exchange layer is written for the later VapourSynth R82 GPU frames too (issue #4): sub-range exports, import
+  cache by memory id, timelines with values.
+- Accepted cost: classic CudaMAnalyse with `meander=false` is about half the former CUDA speed (McDegrainSharp 1080p
+  8-bit, RTX 5090: 160 vs 310 fps). Rejected: keeping CUDA as the default on NVIDIA for this. Users are advised to use
+  CudaMAnalyseP (726 vs 703 fps); QTGMC (default search) and UConvert already do.
+- Rules out: new CUDA-only features; a second default backend on NVIDIA.
+
 ## D19. SplatFps keeps its planes in 32-bit float: fp16 storage tried and dropped (2026-12-13, decided)
 
 SplatFps is bound by video memory bandwidth on mid-range GPUs (RTX 4060 Ti: 71-95 % of the bandwidth in every kernel,

@@ -1,4 +1,16 @@
 Change log
+- Unreleased (GPU, 2026-12-13)
+  - Mod: Vulkan (mvtools_gpu) is now the default GPU backend for every GPU, NVIDIA included. mvtools_cuda (the full CUDA
+    library) is no longer shipped in releases; a local reference build is made with MVTOOLS_CUDA=ON (build_windows.ps1
+    -CudaReference, CUDA_REFERENCE=1 ./build_linux.sh) and forced with MVTOOLS_GPU_BACKEND=cuda.
+  - New: mvtools_nvhw (.dll / .so), needed only for CudaNVOFAnalyse (NVIDIA optical flow, Turing or newer, not TU117) and
+    nvencmv's CudaNVENCAnalyse (Pascal or newer). It talks to the NVIDIA driver directly (driver R525 or newer), the
+    frames stay on the GPU. Without it, or on a non-NVIDIA GPU, CudaNVOFAvailable / CudaNVENCAvailable return false and
+    the scripts use their built-in searches. The function names stay Cuda*.
+  - Known: classic CudaMAnalyse with meander=false is about half the former CUDA speed on Vulkan (McDegrainSharp 1080p
+    8-bit, RTX 5090: 160 against 310 fps); CudaMAnalyseP runs at the CUDA speed or better (726 against 703 fps).
+    QTGMC with QTGMC_gpu=true and UConvert use CudaMAnalyseP. See Documentation/known_issues.md.
+  - Note: Vulkan may number the GPUs differently from CUDA; GpuDeviceList() shows the numbers to use with GpuDevice().
 - 2.7.49 (20261114)
   - Fix: MScaleVect crashed (access violation) on vector clips made with divide>0 (MAnalyse, MRecalculate), modes 0 and 1.
     The length word 0xFFFFFFFF of the divided sub-block level (since 2.7.14.22) made the level walk step backwards

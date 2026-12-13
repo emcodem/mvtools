@@ -10,8 +10,10 @@ reference .md files (links to online resources are fine).
 
 - `mvtools2.dll` / `libmvtools2.so`: the mvtools filters; the GPU versions are separate names (CudaMSuper, CudaMAnalyse,
   CudaMRecalculate, CudaMCompensate, CudaMDegrain1..6 / N, CudaMFlowFps; same parameters, D8); M* are pure CPU.
-- `mvtools_cuda.dll` / `libmvtools_cuda.so`: every GPU kernel (written in Slang, compiled to CUDA at build time; see
-  "Kernels in Slang"), the device frame registry, NVOFA. C API in
+- `mvtools_gpu.dll` / `libmvtools_gpu.so`: the default GPU library (Vulkan 1.3): every GPU kernel (written in Slang,
+  compiled to SPIR-V at build time; see "Kernels in Slang"), the device frame registry. `mvtools_cuda.dll` is the same
+  kernels compiled to CUDA, a local reference build (`MVTOOLS_CUDA=ON`), not shipped. The text below says "mvtools_cuda"
+  where it describes the shared C API and the CUDA build; `mvtools_nvhw` carries NVOFA / NVENC (section below). C API in
   `Sources/cuda/mvcuda.h` (no CUDA types in the plugins), static CUDA runtime (only the driver is needed). Loaded at run
   time; missing library, no device (cc < 6) or an API mismatch = the Cuda* filters cannot run (creation error, or the
   CPU path with `cuda_cpu_fallback`).
@@ -178,6 +180,22 @@ slice search with trymany = `k_stm_*`, with exhaustive radius > 3 = `k_sgx_*`; k
 - `SuperParams64Bits::param`: bit 0 upstream's YUY2 flag, bits 1-4 rfilter * 3 + sharp, bit 5 pelclip, bit 6 lite, bit 7
   our marker (valid only with bit 7 set); use the `super_*` helpers.
 - CPU quirks the GPU reproduces: rfilter only for the first reduction (bilinear below); level 0 reduced before padding.
+
+## Exchange layer and mvtools_nvhw (`Sources/vulkan/mvg_vk_ext.*`, `Sources/nvhw`)
+
+- `mvg_vk_ext` (inside mvtools_gpu): buffers allocated exportable, sub-range exports (handle + memory id + offset + size),
+  imports cached by memory id with a byte budget, and timeline semaphores (create, export, import, host wait / signal,
+  stream wait / signal). Handles are Win32 opaque handles or file descriptors; every export makes a new handle and the
+  receiver owns it. The device and driver UUID let a foreign driver pick the same physical GPU.
+- `mvtools_nvhw` (NVIDIA driver API loaded at run time through `cuGetProcAddress`, driver R525+, no toolkit): imports the
+  frame buffers and the timeline, copies the pictures into the optical flow accelerator / NVENC sessions' own buffers
+  (the SDK owns them), runs the hardware, and hands the result back in an exported buffer. Data flow of one frame: the
+  Vulkan side converts the picture with the Slang helper kernels (`nvhw.slang`) and signals the timeline; nvhw waits on
+  it, copies, runs NVOFA or NVENC, signals; the Vulkan side continues with the vectors (block statistics kernels). No
+  picture goes through the host. v1 orders the steps from the host (the call is split in three so the submitting thread
+  never host-waits); timeline semaphores per pooled slot are the open v2 (TODO.md).
+- Without the DLL, on another vendor or on a card without the unit, `CudaNVOFAvailable()` / `CudaNVENCAvailable()` return
+  false (the reason is logged) and the scripts take their built-in searches.
 
 ## CudaNVOFAnalyse (`cudafilters/CudaNvof.cpp`, `mvcuda_nvof_vec.cu`, `mvcuda_nvofa.*`)
 

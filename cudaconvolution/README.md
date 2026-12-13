@@ -7,8 +7,8 @@ factor 1 the interlace filter; 3..8 designed with the same look) and a `design` 
 (Kaiser-windowed sinc filters computed for the two sizes, one vertical filter per field for scaling + interlace
 low-pass; `aperture`, `h_alias`, `v_alias`). One x64 DLL with the CPU engines
 (static MSVC runtime, presets embedded); the GPU engine is the conv module of the shared GPU library of the mvtools
-plugins (`mvtools_cuda.dll` on CUDA, `mvtools_gpu.dll` on Vulkan, next to the DLL), opened at run time with the same
-backend choice as the other GPU plugins (`MVTOOLS_GPU_BACKEND`, else CUDA when it has a device, else Vulkan), so GPU
+plugins (`mvtools_gpu.dll` on Vulkan, the default; the local `mvtools_cuda.dll` reference build on CUDA; next to the DLL),
+opened at run time with the same backend choice as the other GPU plugins (`MVTOOLS_GPU_BACKEND`, else Vulkan), so GPU
 token frames pass between all of them. User
 documentation: `docs/usage.md`; validation on real material: `docs/validation.md`.
 
@@ -32,8 +32,8 @@ pwsh -File tools\build.ps1 -BuildDir build      # -> build\CudaConvolution.dll +
 pwsh -File tools\package.ps1                    # release build + tests + dist\*.zip (the plugin only)
 ```
 
-The GPU tests and the GPU engine need the GPU library of an mvtools build (`mvtools_cuda.dll` / `mvtools_gpu.dll`)
-next to the DLL; the package holds the plugin only, ship it together with that library. Inside the mvtools build the
+The GPU tests and the GPU engine need the GPU library of an mvtools build (`mvtools_gpu.dll`, or the local `mvtools_cuda.dll`
+reference build) next to the DLL; the package holds the plugin only, ship it together with that library. Inside the mvtools build the
 GPU libraries of that build (and `cudafilters.dll`) are copied next to `CudaConvolution.dll` after each build, so its
 build folder (`<build>\cudaconvolution`) can be loaded and tested in place.
 

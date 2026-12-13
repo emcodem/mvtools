@@ -23,7 +23,7 @@ New-Item -ItemType Directory -Force $work | Out-Null
 $log = Join-Path $dir ("bench_results_{0}_{1}.txt" -f $env:COMPUTERNAME, (Get-Date -Format 'yyyy-MM-dd_HHmm'))
 function Out-Log([string]$s) { Write-Host $s; Add-Content -Path $log -Value $s }
 
-foreach ($f in 'CudaConvolution.dll', 'cudafilters.dll', 'mvtools_cuda.dll') {
+foreach ($f in 'CudaConvolution.dll', 'cudafilters.dll', 'mvtools_gpu.dll') {
   if (-not (Test-Path (Join-Path $plugins $f))) { throw "plugins\$f missing" }
 }
 if (-not (Get-Command $FFmpeg -ErrorAction SilentlyContinue)) { throw "ffmpeg not found: pass -FFmpeg <path to ffmpeg.exe>" }
