@@ -408,7 +408,30 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // output (dbg 3: l1)
+    // 6. vres = (expand_v(l1) + inpand_v(l1) + 1) >> 1 on rows y0 - 1 .. y0 + 32, columns x0 - 1 .. x0 + 32 (34 x 34, kept in
+    //    the proc array, which is no longer read); rows are clamped to the plane first, as the edge replication of the filter
+    if (live && a.dbg != 3)
+    {
+        for (int i = t; i < 34 * 34; i += 256)
+        {
+            const int vy = i / 34, vx = i - vy * 34;
+            const int y = y0 - 1 + vy, x = x0 - 1 + vx;
+            uint v = 0u;
+            if (y >= 0 && y < ph && x >= 0 && x < pw)
+            {
+                const int cx = (x - (x0 - 1));
+                const int ru = (max(y - 1, 0) - (y0 - 2)) * FDI_LC + cx;
+                const int rc = (y - (y0 - 2)) * FDI_LC + cx;
+                const int rd = (min(y + 1, ph - 1) - (y0 - 2)) * FDI_LC + cx;
+                const int u = int(sh_l1[ru]), c = int(sh_l1[rc]), d = int(sh_l1[rd]);
+                v = uint((max(max(u, c), d) + min(min(u, c), d) + 1) >> 1);
+            }
+            sh_proc[i] = v;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // output: dbg 3 = l1, dbg 4 = rs (sharpened), dbg 0 = rs clipped to the range of the frame and its two compensations
     if (live)
     {
         const int ty = t >> 3, tx = (t & 7) * 4;
@@ -416,7 +439,42 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
         if (y < ph && x < pw)
         {
             const int b = (ty + 2) * FDI_LC + tx + 1;
-            outw[(off + y * pw + x) >> 2] = sh_l1[b] | (sh_l1[b + 1] << 8) | (sh_l1[b + 2] << 16) | (sh_l1[b + 3] << 24);
+            uint word = 0u;
+            if (a.dbg == 3)
+            {
+                word = sh_l1[b] | (sh_l1[b + 1] << 8) | (sh_l1[b + 2] << 16) | (sh_l1[b + 3] << 24);
+            }
+            else
+            {
+                [ForceUnroll]
+                for (int k = 0; k < 4; k++)
+                {
+                    const int gx = x + k;
+                    const int l1 = int(sh_l1[b + k]);
+                    const int vi = (ty + 1) * 34 + tx + k + 1;   // vres at (y, gx)
+                    int rg;
+                    if (y == 0 || y == ph - 1 || gx == 0 || gx == pw - 1)
+                    {
+                        rg = int(sh_proc[vi]);
+                    }
+                    else
+                    {
+                        const int s = int(sh_proc[vi - 35]) + int(sh_proc[vi - 33]) + int(sh_proc[vi + 33]) + int(sh_proc[vi + 35]);
+                        const int e = int(sh_proc[vi - 34]) + int(sh_proc[vi + 34]) + int(sh_proc[vi - 1]) + int(sh_proc[vi + 1]);
+                        rg = (4 * int(sh_proc[vi]) + 2 * e + s + 8) >> 4;
+                    }
+                    int o = clamp(int(floor(float(l1) + float(l1 - rg) * 1.2 + 0.5)), 0, 255);
+                    if (a.dbg == 0)
+                    {
+                        int deg, bc, fc;
+                        const int cur = fdi_pix(f1, off, pw, ph, y, gx);
+                        fdi_obmc(a, p, pw, ph, off, y, gx, f1, f2, f0, vb, vf, win, true, deg, bc, fc);
+                        o = clamp(o, min(min(cur, bc), fc), max(max(cur, bc), fc));
+                    }
+                    word |= uint(o) << uint(8 * k);
+                }
+            }
+            outw[(off + y * pw + x) >> 2] = word;
         }
     }
 }
@@ -436,7 +494,7 @@ void k_fdi_p1_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform R
 {
     if (a.dbg == 1 || a.dbg == 2)
         fdi_p1_deg_body(tid.x, gid, a, f0, f1, f2, vb, vf, win, outw);
-    else if (a.dbg == 3)
+    else if (a.dbg == 3 || a.dbg == 4 || a.dbg == 0)
         fdi_p1_l1_body(tid.x, gid, a, f0, f1, f2, vb, vf, win, outw);
     else
         fdi_copy_body(tid.x, gid, a, f1, outw);
