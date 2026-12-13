@@ -66,25 +66,33 @@ float dn_tap(RTaps D, float g0, float gm1, float gp1, float gm2, float gp2, floa
 // of one plane (group z). The vertical pass (dn_tap over rows y - 3 .. y + 3, edge clamp) of the tile's source columns
 // goes to group-shared memory, then the horizontal pass (columns x - 3 .. x + 3 of those sums, edge clamp) reads it:
 // every output is the same arithmetic as a vertical pass over the whole plane followed by a horizontal one. two: also
-// dst2 with the taps D2 from the same source reads (two pyramids of the same picture).
+// dst2 with the taps D2 from the same source reads (two pyramids of the same picture). bands (fast variant): the tile
+// also makes the Laplacian band src - up(dst) of its 2 RD_TW x 2 RD_TH source samples (and src - up(dst2) with two),
+// the arithmetic of k_band: the outputs get a one-sample ring (edge clamp: the clamped output's value), the up-sampling
+// reads them from group-shared memory and src is read again while the cache still holds it.
 static const int RD_TW = 32, RD_TH = 16, RD_THREADS = 256;
-static const int RD_SW = 2 * RD_TW + 5; // source columns of a tile: 2 i - 3 .. 2 i + 3 for its RD_TW outputs i
-groupshared float rd_v[2 * RD_TH * RD_SW];
+static const int RD_OW = RD_TW + 2, RD_OH = RD_TH + 2; // outputs of a tile with the ring
+static const int RD_SW = 2 * RD_OW + 5;                 // source columns: 2 i - 3 .. 2 i + 3 for its outputs i
+groupshared float rd_v[2 * RD_OH * RD_SW];
+groupshared float rd_l[2 * RD_OW * RD_OH];
 
 [shader("compute")]
 [numthreads(RD_THREADS, 1, 1)]
 void KN(k_reduce)(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> src, uniform int w,
     uniform int h, uniform RWStructuredBuffer<float> dst, uniform RWStructuredBuffer<float> dst2, uniform int ow,
-    uniform int oh, uniform RTaps D, uniform RTaps D2, uniform int two)
+    uniform int oh, uniform RTaps D, uniform RTaps D2, uniform int two, uniform RWStructuredBuffer<float> band,
+    uniform RWStructuredBuffer<float> band2, uniform int bands)
 {
     const int tid = int(gtid.x), c = int(gid.z);
-    const int i0 = int(gid.x) * RD_TW, j0 = int(gid.y) * RD_TH, xs = 2 * i0 - 3;
+    const int r = bands != 0 && !EX ? 1 : 0; // ring width
+    const int tw = RD_TW + 2 * r, th = RD_TH + 2 * r, sw = 2 * tw + 5;
+    const int i0 = int(gid.x) * RD_TW, j0 = int(gid.y) * RD_TH, xs = 2 * (i0 - r) - 3;
     const int s = c * w * h;
-    // vertical: shared column k is source column xs + k (edge clamp), row t is output row j0 + t
-    for (int it = tid; it < RD_TH * RD_SW; it += RD_THREADS)
+    // vertical: shared column k is source column xs + k (edge clamp), row t is output row j0 - r + t (edge clamp)
+    for (int it = tid; it < th * sw; it += RD_THREADS)
     {
-        const int t = it / RD_SW, k = it - t * RD_SW, j = j0 + t;
-        if (j >= oh)
+        const int t = it / sw, k = it - t * sw, j = min(max(j0 - r + t, 0), oh - 1);
+        if (j0 - r + t >= oh + r)
             continue;
         const int x = clampi(xs + k, 0, w - 1), y = 2 * j;
         float g0, gm1, gp1, gm2, gp2, gm3, gp3;
@@ -102,27 +110,48 @@ void KN(k_reduce)(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
         }
         rd_v[it] = dn_tap(D, g0, gm1, gp1, gm2, gp2, gm3, gp3);
         if (two != 0)
-            rd_v[RD_TH * RD_SW + it] = dn_tap(D2, g0, gm1, gp1, gm2, gp2, gm3, gp3);
+            rd_v[RD_OH * RD_SW + it] = dn_tap(D2, g0, gm1, gp1, gm2, gp2, gm3, gp3);
     }
     GroupMemoryBarrierWithGroupSync();
-    // horizontal: output i reads shared columns 2 (i - i0) .. 2 (i - i0) + 6 (centre + 3); columns past the source's
-    // last one hold its clamped copy, so they are the horizontal pass's edge clamp
-    for (int it = tid; it < RD_TH * RD_TW; it += RD_THREADS)
+    // horizontal: output i reads shared columns 2 (i - i0 + r) .. 2 (i - i0 + r) + 6 (centre + 3); columns past the
+    // source's last one hold its clamped copy, so they are the horizontal pass's edge clamp
+    for (int it = tid; it < th * tw; it += RD_THREADS)
     {
-        const int t = it / RD_TW, u = it - t * RD_TW, i = i0 + u, j = j0 + t;
-        if (i >= ow || j >= oh)
+        const int t = it / tw, u = it - t * tw, i = i0 - r + u, j = j0 - r + t;
+        if (i >= ow + r || j >= oh + r)
             continue;
-        const int o = c * ow * oh + j * ow + i;
+        const int ic = min(max(i, 0), ow - 1), o = c * ow * oh + j * ow + i;
+        const bool own = i >= i0 && i < i0 + RD_TW && i < ow && j >= j0 && j < j0 + RD_TH && j < oh;
         for (int q = 0; q < 1 + two; q++)
         {
-            const int b = q * RD_TH * RD_SW + t * RD_SW + 2 * u + 3;
+            const int b = q * RD_OH * RD_SW + t * sw + 2 * (ic - i0 + r) + 3;
             const RTaps T = q == 0 ? D : D2;
             const float v = dn_tap(T, rd_v[b], rd_v[b - 1], rd_v[b + 1], rd_v[b - 2], rd_v[b + 2], rd_v[b - 3], rd_v[b + 3]);
-            if (q == 0)
-                dst[o] = v;
-            else
-                dst2[o] = v;
+            if (r != 0)
+                rd_l[q * RD_OW * RD_OH + it] = v;
+            if (own)
+            {
+                if (q == 0)
+                    dst[o] = v;
+                else
+                    dst2[o] = v;
+            }
         }
+    }
+    if (r == 0)
+        return;
+    GroupMemoryBarrierWithGroupSync();
+    // the bands of the tile's source samples; ring column / row 0 is output i0 - 1 / j0 - 1
+    for (int it = tid; it < 4 * RD_TW * RD_TH; it += RD_THREADS)
+    {
+        const int ty = it / (2 * RD_TW), tx = it - ty * (2 * RD_TW), X = 2 * i0 + tx, Y = 2 * j0 + ty;
+        if (X >= w || Y >= h)
+            continue;
+        const int p = s + Y * w + X;
+        const float v = src[p];
+        band[p] = v - up_tile_at_s(rd_l, 0, RD_OW, tx, ty, 0);
+        if (two != 0)
+            band2[p] = v - up_tile_at_s(rd_l, RD_OW * RD_OH, RD_OW, tx, ty, 0);
     }
 }
 
@@ -188,88 +217,51 @@ void up_tile_load<let N : int>(__ref groupshared float tl[N], int tb, Structured
 
 float up_tile_at<let N : int>(__ref groupshared float tl[N], int tb, int tx, int ty, int u)
 {
+    return up_tile_at_s(tl, tb, UPT_W, tx, ty, u);
+}
+
+// up_tile_at for a tile of row stride tw
+float up_tile_at_s<let N : int>(__ref groupshared float tl[N], int tb, int tw, int tx, int ty, int u)
+{
     const int cx = (tx >> 1) + 1, cy = (ty >> 1) + 1 + u * (UP_TH / 2);
     const bool ox = (tx & 1) != 0, oy = (ty & 1) != 0;
     const float x0 = ox ? 0.0f : UP_E1, x1 = ox ? UP_O : UP_E0, x2 = ox ? UP_O : UP_E1;
     const float y0 = oy ? 0.0f : UP_E1, y1 = oy ? UP_O : UP_E0, y2 = oy ? UP_O : UP_E1;
-    const int r0 = tb + (cy - 1) * UPT_W + cx, r1 = r0 + UPT_W, r2 = r1 + UPT_W;
+    const int r0 = tb + (cy - 1) * tw + cx, r1 = r0 + tw, r2 = r1 + tw;
     const float a = x0 * tl[r0 - 1] + x1 * tl[r0] + x2 * tl[r0 + 1];
     const float b = x0 * tl[r1 - 1] + x1 * tl[r1] + x2 * tl[r1 + 1];
     const float cc = x0 * tl[r2 - 1] + x1 * tl[r2] + x2 * tl[r2 + 1];
     return y0 * a + y1 * b + y2 * cc;
 }
 
-// Laplacian band = low - up(low1), low1 the next coarser low-pass level; fast: block 32 x 8 over 32 x 16 samples
-groupshared float bd_t[UPT_N];
+// Laplacian band = low - up(low1), low1 the next coarser low-pass level (exact variant; the fast variant makes the
+// bands in k_reduce)
 [shader("compute")]
 [numthreads(32, 8, 1)]
-void KN(k_band)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> low, uniform int w,
+void KN(k_band)(uint3 t : SV_DispatchThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> low, uniform int w,
     uniform int h, uniform StructuredBuffer<float> low1, uniform int lw, uniform int lh, uniform RWStructuredBuffer<float> band)
 {
-    const int c = int(gid.z), x = int(gid.x) * 32 + int(gt.x);
-    if (EX)
-    {
-        const int y = int(gid.y) * 8 + int(gt.y);
-        if (x >= w || y >= h)
-            return;
-        const int i = c * w * h + y * w + x;
-        band[i] = low[i] - up_at(low1, c * lw * lh, lw, lh, x, y);
+    const int c = int(gid.z), x = int(t.x), y = int(t.y);
+    if (x >= w || y >= h)
         return;
-    }
-    up_tile_load(bd_t, 0, low1, c * lw * lh, lw, lh, int(gid.x), int(gid.y), int(gt.y) * 32 + int(gt.x));
-    GroupMemoryBarrierWithGroupSync();
-    if (x >= w)
-        return;
-    [ForceUnroll]
-    for (int u = 0; u < 2; u++)
-    {
-        const int yy = int(gid.y) * UP_BH + int(gt.y) + u * UP_TH;
-        if (yy < h)
-        {
-            const int i = c * w * h + yy * w + x;
-            band[i] = low[i] - up_tile_at(bd_t, 0, int(gt.x), int(gt.y), u);
-        }
-    }
+    const int i = c * w * h + y * w + x;
+    band[i] = low[i] - up_at(low1, c * lw * lh, lw, lh, x, y);
 }
 
-// the bands of two pyramids of the same picture at the same level: each sample of low read once
-groupshared float bd2_t[2 * UPT_N];
+// the bands of two pyramids of the same picture at the same level: each sample of low read once (exact variant)
 [shader("compute")]
 [numthreads(32, 8, 1)]
-void KN(k_band2)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> low, uniform int w,
+void KN(k_band2)(uint3 t : SV_DispatchThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> low, uniform int w,
     uniform int h, uniform StructuredBuffer<float> low1, uniform StructuredBuffer<float> low1b, uniform int lw,
     uniform int lh, uniform RWStructuredBuffer<float> band, uniform RWStructuredBuffer<float> bandb)
 {
-    const int c = int(gid.z), x = int(gid.x) * 32 + int(gt.x), cl = c * lw * lh;
-    if (EX)
-    {
-        const int y = int(gid.y) * 8 + int(gt.y);
-        if (x >= w || y >= h)
-            return;
-        const int i = c * w * h + y * w + x;
-        const float v = low[i];
-        band[i] = v - up_at(low1, cl, lw, lh, x, y);
-        bandb[i] = v - up_at(low1b, cl, lw, lh, x, y);
+    const int c = int(gid.z), x = int(t.x), y = int(t.y), cl = c * lw * lh;
+    if (x >= w || y >= h)
         return;
-    }
-    const int tid = int(gt.y) * 32 + int(gt.x);
-    up_tile_load(bd2_t, 0, low1, cl, lw, lh, int(gid.x), int(gid.y), tid);
-    up_tile_load(bd2_t, UPT_N, low1b, cl, lw, lh, int(gid.x), int(gid.y), tid);
-    GroupMemoryBarrierWithGroupSync();
-    if (x >= w)
-        return;
-    [ForceUnroll]
-    for (int u = 0; u < 2; u++)
-    {
-        const int yy = int(gid.y) * UP_BH + int(gt.y) + u * UP_TH;
-        if (yy < h)
-        {
-            const int i = c * w * h + yy * w + x;
-            const float v = low[i];
-            band[i] = v - up_tile_at(bd2_t, 0, int(gt.x), int(gt.y), u);
-            bandb[i] = v - up_tile_at(bd2_t, UPT_N, int(gt.x), int(gt.y), u);
-        }
-    }
+    const int i = c * w * h + y * w + x;
+    const float v = low[i];
+    band[i] = v - up_at(low1, cl, lw, lh, x, y);
+    bandb[i] = v - up_at(low1b, cl, lw, lh, x, y);
 }
 
 // ---- fields --------------------------------------------------------------------------------------------------------

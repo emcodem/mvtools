@@ -57,7 +57,7 @@ namespace SPLAT_NS
   }
 
 #ifndef SPLAT_EXACT
-  // The fast variant's up-sampling (k_band / k_norm, a 32 x 8 thread block covering 32 x 16 outputs) relies on a
+  // The fast variant's up-sampling (k_reduce's bands, k_norm: 32 x 16 outputs per 32 x 8 thread block) relies on a
   // separable expand kernel: taps (1/8, 3/4, 1/8) around an even output sample and (1/2, 1/2) at an odd one. The exact
   // variant keeps the full evaluation order.
   constexpr int UP_BW = 32, UP_BH = 16;
@@ -159,7 +159,7 @@ namespace SPLAT_NS
   };
 
   static dim3 grid(int w, int h, int z, dim3 b) { return dim3((w + b.x - 1) / b.x, (h + b.y - 1) / b.y, z); }
-  // the samples one 32 x 8 block of k_band / k_norm covers (for grid())
+  // the samples one 32 x 8 block of k_band (exact) / k_norm covers (for grid())
   static dim3 up_cover()
   {
 #ifdef SPLAT_EXACT
@@ -285,7 +285,8 @@ namespace SPLAT_NS
   // band[L], the coarsest level), band[0 .. L - 1] the bands. padded: low[0] already holds P padded with S's border
   // (another pyramid of the same picture made it), so P is not read. low1: low[1] is already there (k_reduce with two
   // tap sets, made together with another pyramid of the picture).
-  // band0 false: the level-0 band is left out (k_band2 makes it together with another pyramid's).
+  // band0 false: the level-0 band is left out (made together with another pyramid's: k_reduce with two tap sets in
+  // the fast variant, k_band2 in the exact one).
   static void pyramid_run(cudaStream_t st, const BuildScratch &S, const float *P, float *const *low, float *const *band,
     bool padded = false, bool low1 = false, bool band0 = true)
   {
@@ -293,13 +294,20 @@ namespace SPLAT_NS
     const int L = S.L;
     const int *lw = S.lw, *lh = S.lh;
     const RTaps rt = { cfg.pyr_reduce[0], cfg.pyr_reduce[1], cfg.pyr_reduce[2], cfg.pyr_reduce[3] };
-    const dim3 blk(32, 8), blk_up = up_cover();
+    const dim3 blk(32, 8);
     if (!padded)
       mvc_sl::pad(grid(S.GW, S.GH, 3, blk), blk, st, P, S.W, S.H, low[0], S.GW, S.GH, cfg.pad_x, cfg.pad_y);
+#ifndef SPLAT_EXACT
+    // the fast variant makes each band in the reduce of its level (low1 always comes with band0 false there)
+    for (int i = low1 ? 1 : 0; i < L; i++)
+      mvc_sl::reduce(3, st, low[i], lw[i], lh[i], low[i + 1], lw[i + 1], lh[i + 1], rt, nullptr, rt, band[i]);
+#else
+    const dim3 blk_up = up_cover();
     for (int i = low1 ? 1 : 0; i < L; i++)
       mvc_sl::reduce(3, st, low[i], lw[i], lh[i], low[i + 1], lw[i + 1], lh[i + 1], rt, nullptr, rt);
     for (int i = band0 ? 0 : 1; i < L; i++)
       mvc_sl::band(grid(lw[i], lh[i], 3, blk_up), blk, st, low[i], lw[i], lh[i], low[i + 1], lw[i + 1], lh[i + 1], band[i]);
+#endif
   }
 
 #ifndef SPLAT_EXACT

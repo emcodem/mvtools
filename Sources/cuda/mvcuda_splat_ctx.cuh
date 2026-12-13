@@ -480,6 +480,7 @@ namespace SPLAT_NS
       bool v2_done = false;        // the second pyramid's level 1 is made (with the main pyramid's)
       const float *low1_main = nullptr; // level 1 of the main pyramid
       bool band2 = false;               // both level-0 bands by k_band2
+      bool band0 = false;               // both level-0 bands made with level 1
       {
         BS_.pyr_ptrs(s.pyr, s.band);
         float *low[MAXL + 1];
@@ -496,13 +497,19 @@ namespace SPLAT_NS
           const int *lw = BS_.lw, *lh = BS_.lh;
           BS2_.pyr_ptrs(s.pyr2, s.band2);
           float *low1b = BS2_.L == 1 ? s.band2[1] : BS2_.low[0][1];
+#ifndef SPLAT_EXACT
+          // the fast variant makes both level-0 bands in the same pass
+          mvc_sl::reduce(3, st_, BS_.low[0][0], lw[0], lh[0], low[1], lw[1], lh[1], r1, low1b, r2, s.band[0], s.band2[0]);
+          band0 = true;
+#else
           mvc_sl::reduce(3, st_, BS_.low[0][0], lw[0], lh[0], low[1], lw[1], lh[1], r1, low1b, r2);
+#endif
         }
         // the level-0 bands together (k_band2) only where the padded picture does not stay in L2 between the two
         // pyramids (UHD); smaller pictures measured faster with two k_band passes
-        band2 = v2 && (size_t)3 * BS_.GW * BS_.GH * sizeof(float) > l2_bytes();
+        band2 = v2 && !band0 && (size_t)3 * BS_.GW * BS_.GH * sizeof(float) > l2_bytes();
         // levels >= 1 (config_check): the padded grid is level 0, so the picture is not read
-        pyramid_run(st_, BS_, nullptr, low, s.band, true, v2, !band2);
+        pyramid_run(st_, BS_, nullptr, low, s.band, true, v2, !band2 && !band0);
         v2_done = v2;
         low1_main = low[1];
       }
@@ -517,7 +524,7 @@ namespace SPLAT_NS
         low[BS2_.L] = s.band2[BS2_.L];
         // both builds have levels >= 1 (config_check) and the same border
         low[0] = BS_.low[0][0];
-        pyramid_run(st_, BS2_, nullptr, low, s.band2, true, v2_done, !band2);
+        pyramid_run(st_, BS2_, nullptr, low, s.band2, true, v2_done, !band2 && !band0);
         if (band2)
         {
           // both level-0 bands from one read of the padded picture

@@ -46,7 +46,7 @@ namespace mvc_slang
   void pad(dim3 g, dim3 b, cudaStream_t st, const float *src, int W, int H, float *dst, int GW, int GH, int px,      \
     int py);                                                                                                           \
   void reduce(int planes, cudaStream_t st, const float *src, int w, int h, float *dst, int ow, int oh,              \
-    mvc_slang::RTaps D, float *dst2, mvc_slang::RTaps D2);                                                             \
+    mvc_slang::RTaps D, float *dst2, mvc_slang::RTaps D2, float *band = nullptr, float *band2 = nullptr);            \
   void band(dim3 g, dim3 b, cudaStream_t st, const float *low, int w, int h, const float *low1, int lw, int lh,     \
     float *band);                                                                                                      \
   void band2(dim3 g, dim3 b, cudaStream_t st, const float *low, int w, int h, const float *low1, const float *low1b, \
