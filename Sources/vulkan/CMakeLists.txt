@@ -48,9 +48,9 @@ set(_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/spv")
 file(MAKE_DIRECTORY "${_host_dir}" "${_stub_dir}" "${_spv_dir}")
 
 # ---- kernels: SPIR-V per entry point ------------------------------------------------------------------------------------
-set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_band;search_aux;search_recalc;search_wave;comp;flow;gnsearch1;conv" CACHE STRING
+set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_band;search_aux;search_recalc;search_wave;comp;flow;gnsearch1;conv;nvhw" CACHE STRING
   "Slang kernel files (Sources/slang/<name>.slang) compiled into mvtools_gpu")
-set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample" CACHE STRING
+set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample;nvhw" CACHE STRING
   "kernel files compiled with -fp-mode precise (exact variants)")
 file(GLOB _slang_modules CONFIGURE_DEPENDS "${_slang_dir}/mvc_*.slang")
 
@@ -214,4 +214,16 @@ if(MVG_EXT_TEST_CUDA_INCLUDE)
 endif()
 if(WIN32)
   set_target_properties(vk_ext_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+
+# vk_nvhw_test <library>: the hardware-engine helper kernels (nvhw.slang) through mvcuda_nvhw_test_host against a CPU
+# transcription of the kernels, on random inputs (8 / 16 bit, odd sizes, every parameter branch)
+add_executable(vk_nvhw_test tests/vk_nvhw_test.cpp)
+target_include_directories(vk_nvhw_test PRIVATE "${_cuda_dir}")
+set_target_properties(vk_nvhw_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+if(WIN32)
+  target_compile_definitions(vk_nvhw_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  set_target_properties(vk_nvhw_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+else()
+  target_link_libraries(vk_nvhw_test PRIVATE ${CMAKE_DL_LIBS})
 endif()
