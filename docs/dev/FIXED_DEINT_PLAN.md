@@ -1,6 +1,6 @@
 # Fixed-function deinterlacer: design and cost budget
 
-Status: step 1 + 1b done (design, 8-bit baseline). Next: step 2. Branch `fixed-deint`, worktree `C:\dev\wt_fdi`, based on slang-port 6eacab7.
+Status: steps 1, 1b and 2 done (2b output stage investigated); design decided 2026-12-13 (section 3). Next: step 3. Branch `fixed-deint`, worktree `C:\dev\wt_fdi`, based on slang-port 6eacab7.
 Working name of the filter: **FixedDeint** (final name open).
 
 ## 1. Goal and rules
@@ -47,43 +47,62 @@ Repeated or avoidable work in that chain:
   SAD, not necessarily the true motion, and pays for that with many candidates.
 - Super clips (sub-pixel planes) are built for whole frames although only a fraction of positions is fetched.
 
-## 3. Design
+## 3. Design (decided 2026-12-13)
 
 Unit of work: one **field**. Every field enters once, every per-field result is computed once and kept in a ring
-of the last K fields (K = 5 as a start: n-2 .. n+2).
+of the last K fields (K = 5: n-2 .. n+2). Output: bob rate only. The output stage is QTGMC Slow's own output chain
+(section 6d explains why), fed by a much cheaper motion search.
 
 ### A. Field ingest + spatial interpolation (once per field)
-- Interpolate the missing lines of field n once (EDI). First version: our existing NNEDI3 predictor kernels
-  (tensor-core path), nsize/neurons fixed. Kept in the ring as the field's "spatial frame" S(n).
-- Later option: a cheaper fixed EDI if step 2 shows NNEDI3 is the dominant cost.
+- Interpolate the missing lines of field n once with our NNEDI3 kernels (nsize 1, 32 neurons, qual 1 = QTGMC Slow
+  EDI). Kept in the ring as the field's "edi frame" E(n). The real lines of E(n) are the source lines.
 
-### B. Motion: recursive block search (once per field pair)
-- Technique: 3-D recursive search (block-recursive motion estimation with spatial and temporal predictors,
-  de Haan et al., early 1990s; patents expired).
-- Per 8x8 block (frame grid of S(n)), ~8-10 candidates: 2-3 spatial predictors from already-estimated neighbours,
-  1-2 temporal predictors from the previous field pair, the zero vector, a global-motion candidate, and 2-3
-  small update vectors. Quarter-pel at the end on the best candidate only.
-- Search once between S(n) and S(n+1). The backward field (n+1 -> n) is derived from it (projection +
-  small refine), delta 2 from the composition of two delta-1 fields + small refine.
-- Output per block: vector + a confidence (SAD, smoothness against neighbours). Confidence drives the fallback.
-- Parallel order: waves over the block grid (diagonal or checkerboard) so that spatial predictors exist; one
-  field fills a 4060 Ti at HD (32 k blocks).
+### B. Search clip and motion search (once per field pair)
+Search clip (as QTGMC Slow builds it; it feeds the vectors and the SADs stored with them, never output pixels):
+TR0 = 2 temporal blur of the bob, binomial [1,4,6,4,1]/16 over n-2..n+2; repair against the bob (Rep0 4: keep only
+thin vertical shimmer fixes); SrchClipPP 3 (RemoveGrain 12 + Gauss resize p=2 + tweak). The block SAD is measured on
+this clip. It sets the degrain weights, so it matters as much as the vectors (see 6d).
 
-### C. Fused output (one pass per output frame, tile-based)
-Per tile, in on-chip memory:
-1. Fetch motion-compensated neighbours n-2..n+2 (sub-pixel bilinear or bicubic on the fly; no super planes).
-2. Temporal combine with confidence weights (degrain-like, but only as much as needed to rebuild the missing
-   lines, not to denoise).
-3. Sharpening + limit against the compensated neighbours (keeps detail without overshoot).
-4. Fallback: where confidence is low, blend to the spatial frame S(n).
-5. Write the output frame once.
+Search (variant a7 of step 2, 14.5 candidate SADs per block, full-res equivalent):
+- Technique: 3-D recursive search (block-recursive motion estimation with spatial and temporal predictors, de Haan
+  et al., early 1990s; patents expired), run on a 5-level pyramid 1/16 .. full.
+- Coarsest level (1/16): exhaustive +-8, centred on the temporal candidate (vector of the previous pair), small bias
+  towards it.
+- Parallel iterations per level (coarsest first) ITS 2,2,2,2,1. Candidates per iteration: 2 alternating spatial
+  neighbours (NSP 2), the temporal candidate, the global candidate (median of the coarsest-level vectors), updates.
+  No zero candidate at the 3 finest levels (stripes/alias matches).
+- Smoothness penalty per level (scaled by the level, not per full-res quarter-pel).
+- Vectors per field pair; the forward field is derived or searched as in s2.py (see profile\fdi\s2). Only delta 1 is
+  needed by the output chain. Output per block: vector + SAD on the search clip.
+
+### C. Fused output = QTGMC Slow output chain, per output frame
+Sub-pel everywhere is the pel-2 Wiener (6-tap half-sample) result computed on the fly from E, no pel-2 planes.
+Chain (all luma + chroma):
+1. TR1 degrain: E(n) with the compensated E(n-1), E(n+1); weights from the stored search-clip SAD, thSAD 640,
+   OBMC windows.
+2. Mix 0.75 * degrained + 0.25 * E(n).
+3. Lossless 2: real lines <- source lines; new lines minus a vertical median clean-up.
+4. Sharpen SMode 2: x + (x - RemoveGrain12(vertical expand/inpand mix)) * 1.2.
+5. SLMode 2 clamp: to min / max of {E(n), compensated E(n-1), compensated E(n+1)} (reuses the compensated frames of
+   step 1).
+6. TR2 degrain of the clamped frame with its compensated neighbours (the clamped frames of n-1, n+1), thSAD 256.
+7. Rep2: keep only thin vertical differences of (E(n) - result) and add them back.
+
+Fusing into two passes:
+- Pass 1 (per tile with halo): compensation of E(n-1), E(n+1), steps 1-5. Output: the clamped frame C(n), written
+  once into the ring.
+- Pass 2 (needs C(n-1), C(n), C(n+1), so it runs one frame behind pass 1): compensation of C(n-1), C(n+1), step 6,
+  step 7 with E(n), final write.
+Nothing else is written to memory between the steps.
 
 ### D. Pipeline shape
-- Per output frame ~3-5 dispatches (EDI, motion waves, fused output) instead of ~46 kernels + ~5 copies per frame today (measured for Fast on the 4060 Ti; Slow has more).
-- Frames in flight: the recursive search has a dependency on the previous field pair. Several output frames can
-  still be in flight because the output pass is independent; the motion pass runs ahead in order.
-- Random access / seek: start a short warm-up (2-3 fields back) or start without temporal predictors; must give
-  the same output as linear playback after the warm-up (to check in step 3).
+- Per output frame ~5-7 dispatches (NNEDI3 pre + predictor, search clip, search levels, pass 1, pass 2) instead of
+  ~40 kernels + ~9 copies per frame for QTGMC Slow today.
+- Frames in flight: the search has a dependency on the previous field pair; passes 1 and 2 of different frames are
+  independent and can overlap.
+- Random access / seek: short warm-up (2-3 fields back) or start without temporal candidates; must give the same
+  output as linear playback after the warm-up (to check in step 3).
+- Scene changes: hard switch to spatial at a cut (ThSCD-like decision on the search clip).
 
 ## 4. Cost budget
 
@@ -116,19 +135,35 @@ Notes: this release still runs plain_p2 as a pair kernel (~1.9 ms); the pair fix
 ~1.65 ms, the search stays the largest block. Host up/download per output frame (4:2:2 8-bit, ~4 MB down,
 ~2 MB up) is ~0.5 ms of bus time and must stay on the copy engines, overlapped.
 
-### 4b. Budget for FixedDeint (estimates)
+### 4b. Budget for FixedDeint (estimate, redone 2026-12-13 for the decided design)
 
-| Part | QTGMC Slow (measured) | FixedDeint target | Basis |
+**This is an estimate from operation counts, not a measurement.** Baseline: 4060 Ti, 8-bit 4:2:2 HD, QTGMC Slow
+4.95 ms per frame wall, 4.23 ms summed kernel time (4a).
+
+Output chain, 4:2:2 8-bit HD = ~4 MB per plane set, ~2 M luma + 2 M chroma samples per frame:
+- Pass 1: reads E(n-1), E(n), E(n+1) (3 x 4 MB, halo and overlap served from cache), source lines (2 MB), vectors
+  and SAD (small); writes C(n) (4 MB). ~18 MB traffic. Arithmetic per sample: two Wiener compensations on the fly
+  (~40 ops each at the worst sub-pel phase), degrain + mix ~15, vertical median ~30, sharpen ~40, clamp ~10: ~170.
+- Pass 2: reads C(n-1), C(n), C(n+1), E(n) (16 MB), writes 4 MB. ~20 MB traffic. Per sample: two compensations ~80,
+  degrain ~10, Rep2 ~60: ~150.
+- Total ~38 MB (0.13 ms at the card's DRAM peak) and ~320 ops x 4 M samples = ~1.3 G ops (~0.15 ms at peak ALU).
+  Both are far below the cost; the real cost is halo recompute, divergent vector fetches and occupancy. At 20-30 %
+  of peak plus halos: 0.5-0.9 ms. QTGMC measures 0.85 + 0.55 = 1.40 ms for the same work in ~15 kernels with
+  pel-2 planes and full-frame round trips.
+
+| Part | QTGMC Slow (measured) | FixedDeint (estimate) | Basis |
 |---|---|---|---|
-| Motion search | 1.99 ms | 0.2-0.3 ms | 32 k blocks x ~10 cand x 64 px = ~21 M abs-diffs, once per field pair; no super levels beyond 1-2 coarse |
-| EDI | 0.51 ms | 0.25-0.5 ms | same kernels first; nn_pre and the mma path have known headroom |
-| Compensation, temporal combine, sharpen, limit, fallback | 1.40 ms | 0.4-0.6 ms | one tile-fused pass, sub-pixel fetch on the fly (no pel-2 planes) |
-| Search clip / super / blur | 0.33 ms | ~0.05 ms | only a 2x downscale for the coarse predictor |
-| Sum | 4.23 ms (4.95 ms wall) | **0.9-1.45 ms** | 3.4x-5.5x on kernel time |
+| Motion search (a7) | 1.99 ms | 0.2-0.3 ms | 32 k blocks x 14.5 cand x 64 px = ~30 M abs-diffs, once per field pair |
+| Search clip (TR0 blur, repair, PP, SAD source) | 0.33 ms | ~0.1 ms | 5-tap temporal blur + 3x3 filters, no super planes |
+| EDI (NNEDI3) | 0.51 ms | 0.5 ms | same kernels (nn_pre / mma headroom not counted) |
+| Output chain, 2 fused passes | 1.40 ms | 0.5-0.9 ms | count above |
+| Sum | 4.23 ms (4.95 ms wall) | **1.3-1.8 ms** | 2.4x-3.3x on kernel time |
 
-Gate 1b: PASSED on paper. EDI is now the largest fixed cost of the new design (up to a third of the budget), so it
-gets its own measurement in step 3. Risk: on the 4060 box the host side (ffmpeg front end, copies) may cap the
-whole chain somewhere between 600 and 1000 fps; to be checked with the avspull tool in step 3.
+Target 1.65 ms (3x wall). The low half of the range fits, the high end (1.8 ms) misses it by ~10 % (about 2.7x on
+wall time). It fits only if the output passes stay near 0.5-0.7 ms; step 3 measures that first. Levers if it misses:
+NNEDI3 pre-pass headroom (0.1-0.25 ms), luma-only Rep2 / median clean-up variants judged by eye, chroma at half the
+effort (chroma motion is off in QTGMC Slow anyway), skipping pass 2 sharpen halo recompute with a wider tile.
+Risk as before: the host side (ffmpeg front end, copies) may cap the whole chain at 600-1000 fps on the 4060 box.
 
 ## 5. Quality plan
 
@@ -143,11 +178,12 @@ whole chain somewhere between 600 and 1000 fps; to be checked with the avspull t
 1. **Design + budget** (this document).
    1b. DONE (section 4a). Baseline at 8-bit: QTGMC Fast and Slow, Vulkan, XDCAM HD 8-bit 4:2:2 on the 4060 Ti, steady state, plus a
    per-stage split. Gate: the per-pixel stages + EDI must leave room for 3x (else rethink part C).
-2. **Motion search quality, offline**: recursive search on S(n) against our current QTGMC vectors, judged on
-   ground truth by the compensated-frame error and by vector smoothness. Prototype may be a single Slang
-   compute kernel run from a test harness; no filter yet. Gate: compensation error not worse than QTGMC Slow
-   vectors on the test set, visibly smoother fields.
-3. **Minimal filter**: A + B + C as a Vulkan AviSynth filter (VS entry later). Gate: >= 2x QTGMC Slow on the
+2. DONE (6b, 6c, 6d). **Motion search quality, offline**: recursive search a7 (14.5 candidates per block) is on par
+   with the QTGMC-settings search on the test set (whole set -0.8 % on average; fast pan and one sport clip 2-4 %
+   worse, tuning left for step 4).
+   2b. DONE (6d). **Output stage**: cheap output stage failed on the striped shirt; QTGMC Slow's output chain with
+   our vectors is accepted by eye. Design decided.
+3. **Minimal filter**: A + B + C (section 3) as a Vulkan AviSynth filter (VS entry later). Gate: >= 2x QTGMC Slow on the
    4060 Ti at HD, and the user's eye test says >= QTGMC Fast.
 4. **Tune** to the bar: QTGMC Slow quality at 3x. Then GT 1030 / 5050, SD and UHD, 10-bit, 4:2:0.
 
@@ -202,10 +238,34 @@ only real original with clear motion (DV) it is 2.5 % worse with more bad blocks
 plain average with the compensated fields can be worse than NNEDI3 alone: the step-3 combiner needs confidence
 weights. Weakness of the set: only one real interlaced original with strong motion.
 
+## 6d. Step 2b: output stage (2026-12-13, eye tests by the user)
+
+Question: can a cheap own output stage (NNEDI3 + a7 vectors + confidence-weighted mix) match QTGMC Slow? Eye test
+files: 1-second 2x2 clips in profile\fdi\eye (QTGMC Slow, prototype, variants).
+
+- palB (PAL, man with glasses), sport, fussball: the first prototype (NNEDI3 + a7 vectors + match-weighted mix, real
+  lines untouched) looked the same as / as good as QTGMC Slow.
+- shirt (striped shirt): the prototype shimmers more on the right shoulder. Variants P1..P10 (real lines adjusted,
+  safer vectors, alias-proof match, smoothed fallback, temporal pass over all lines, blurred search clip,
+  search-clip SAD weights) did not fix it by eye. Shimmer numbers (ratio, mcHP, flicker) disagreed with the eye
+  several times: for this artefact the eye decides.
+- QTGMC ablation on the shirt: TR0 = 0 shimmers like the prototype; Lossless 2 looks OK (source lines kept is
+  acceptable); SMode 0 is too soft (sharpening stays); removing TR1, TR2, SLMode or Rep alone keeps it calm.
+- Bisection: QTGMC's own vectors and Wiener sub-pel in our output stage did NOT fix it: the cause was the output stage.
+  The TR0 blurred clip is not output; it sets the vectors and the stored SADs, and the SADs set the degrain weights.
+  Measured on the shirt shoulder: QTGMC SAD ~527, weights near a 3-way average; without TR0 the SAD is measured on
+  a shimmering bob and the weights collapse.
+- Port of the QTGMC Slow output chain in Python (profile\fdi\eye\fdq.py, chain in QTGMC_SLOW_CHAIN.md) matches
+  QTGMC Slow within 0.1-0.2 grey levels (Q1). With our a7 vectors, SAD measured on a port of QTGMC's search clip (Q2),
+  the user: "our vectors looks ok".
+
+Verdicts: cheap output stage rejected for the shirt case; QTGMC's output chain with our cheap vectors accepted.
+Design decided (section 3). Search tuning details (a1-a9, whole-set numbers): profile\fdi\s2\STATE.md; a7 chosen
+(14.5 cand/blk; vs mvtools whole set -0.8 %, Sport_linien +3.6 %, t03_fussball +1.9 %).
+
 ## 7. Decisions (user, 2026-12-13)
 
-- Original field lines: undecided by design. Step 3 builds both behaviours behind one internal switch (keep the
-  source lines untouched / let the temporal pass adjust them slightly); measured against ground truth (detail,
-  line-to-line flicker), the user picks by eye. The final filter has one fixed behaviour, no option.
+- Original field lines: source lines kept (Lossless 2 style). User OK on the QTGMC ablation (Lossless 2 looks OK)
+  and on Q2 (our vectors in QTGMC's output chain). No switch, no option.
 - Output rate: bob rate only (50p from 25i).
 - Scene changes: hard switch to spatial at a cut (assumed, safe).
