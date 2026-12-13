@@ -6,6 +6,28 @@ done, `ARCHITECTURE.md` summarises the design; this file is the short
 list of choices that later work must respect or consciously revisit. Status: **decided**, **open** (needs a decision),
 **superseded** (with a pointer).
 
+## D19. SplatFps keeps its planes in 32-bit float: fp16 storage tried and dropped (2026-12-13, decided)
+
+SplatFps is bound by video memory bandwidth on mid-range GPUs (RTX 4060 Ti: 71-95 % of the bandwidth in every kernel,
+1.6 GB per HD output frame). Two fp16 storage prototypes were measured against the fp32 output on six real clips
+(HD and UHD, 8 and 10 bit, 100 output frames each). Both were dropped:
+- Pyramid band planes as fp16 (the coarsest level fp32, fast mode only; branch frc-fp16-bands, e940d58): at most
+  1 code of difference, 0.1-0.7 % of the luma samples, no bias, about 100-5000x the run-to-run flips of the fast mode.
+  The frame-rate conversion got 3 % faster and the whole HD chain 2 %.
+- Motion-side planes as fp16 (difference, box sums, refined vectors; branch frc-fp16-me, 096b8b7): 0.001-0.025 % of the
+  vector decisions flip, so blobs of 20-40 pixels change by up to 336 codes. About the same speed gain.
+A small speed gain does not pay for a changed output. The traffic is cut instead by changes that keep the output: fewer
+passes, fewer planes, a better order for the cache. Three such tries were slower on the RTX 4060 Ti and were also
+dropped: refine with its difference and error box fused in, splat sums in shared memory per tile, and the box sum in
+one pass. Recomputing the borders, the extra barriers and the lower occupancy cost more than the saved bytes.
+Measurements: profile\frcspeed (a1-a8).
+
+## D18. UConvert: deinterlacing and frame-rate conversion keep the source bit depth (2026-12-13, decided)
+
+`frc_8bit` defaults to false: 10 to 16-bit sources are deinterlaced and converted at their own bit depth (32-bit float
+at 16 bit), and 8-bit stays 8-bit. `frc_8bit=true` remains as the faster, coarser option. On an RTX 4060 Ti, a 10-bit
+HD chain 29.97i -> 25i costs about 19 % more GPU time than with 8 bit.
+
 ## D17. Downloads go through the staging buffer; no import of AviSynth frame memory (2026-12-12, decided)
 
 Importing the destination AviSynth frame as GPU-visible host memory (VK_EXT_external_memory_host, one import and
