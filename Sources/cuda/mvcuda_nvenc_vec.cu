@@ -13,7 +13,13 @@
 //    MAnalyse's search can reach, and its SAD against the sub-pel planes of the reference's super frame.
 
 #include "mvcuda_internal.h"
+#ifdef MVG_VULKAN
+// Vulkan build: the helper kernels are Slang (mvcuda_nvhw_slang), the pictures go to the encoder through mvtools_nvhw
+#include "mvcuda_nvhw_slang.h"
+#include "mvg_nvhw.h"
+#else
 #include "mvcuda_nvenc.h"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -23,6 +29,19 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#ifdef MVG_VULKAN
+// the host copy of the kernel structs below needs the vector type (the kernels themselves are not compiled)
+struct short2
+{
+  short x, y;
+};
+static inline short2 make_short2(short x, short y)
+{
+  short2 v = { x, y };
+  return v;
+}
+#endif
 
 namespace
 {
@@ -346,7 +365,8 @@ namespace
     return l;
   }
 
-  void planes_of(const mvc::DevSuper &s, int np, NvPlanes &o)
+  template <class P>
+  void planes_of(const mvc::DevSuper &s, int np, P &o)
   {
     std::memset(&o, 0, sizeof o);
     for (int p = 0; p < np; p++)
@@ -407,7 +427,14 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
     return -4;
   const int s = ep->half ? 2 : 1, cs = 8 * s;
   const int W0 = (sp->width + s - 1) / s, H0 = (sp->height + s - 1) / s;
+#ifdef MVG_VULKAN
+  struct
+  {
+    int width, height, hevc, preset, qp, no_intra, p16, hints, slots;
+  } cfg;
+#else
   mvc_nvenc::Config cfg;
+#endif
   cfg.width = (W0 + 1) & ~1;
   cfg.height = (H0 + 1) & ~1;
   cfg.hevc = ep->codec ? 1 : 0;
@@ -424,9 +451,31 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
     return -4;
   const int nfields = nch + (ep->swap ? 1 : 0);
   const size_t gcells = (size_t)gw * gh, gbytes = gcells * sizeof(short2);
+#ifdef MVG_VULKAN
+  const size_t gstride = (gcells + 63) / 64 * 64; // the fields start 256-byte aligned (the Slang buffer binding rule)
+#else
+  const size_t gstride = gcells;
+#endif
 
-  cudaFree(nullptr); // the primary context current on this thread (NVENC takes it)
   std::string err;
+#ifdef MVG_VULKAN
+  // the grey pictures go through an exchange buffer (exportable device memory) to mvtools_nvhw
+  mvc_hw::EncLease lease;
+  if (mvc_hw::nvenc_begin(cfg.width, cfg.height, nch, lease, err))
+  {
+    static bool told = false;
+    if (!told)
+      fprintf(stderr, "mvcuda nvenc: %s\n", err.c_str());
+    told = true;
+    return MVCUDA_NEEDS_CPU;
+  }
+  struct Rel
+  {
+    mvc_hw::EncLease &l;
+    ~Rel() { mvc_hw::nvenc_end(l); }
+  } rel{ lease };
+#else
+  cudaFree(nullptr); // the primary context current on this thread (NVENC takes it)
   mvc_nvenc::Session *ses = mvc_nvenc::acquire(cfg, err);
   if (!ses)
   {
@@ -441,10 +490,11 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
     mvc_nvenc::Session *s;
     ~Rel() { mvc_nvenc::release(s); }
   } rel{ ses };
+#endif
 
   Bufs b;
-  short2 *h_grid = (short2 *)b.pin(gbytes * (nfields + 1)); // the fields, then the swapped one as it came
-  short2 *d_grid = (short2 *)b.dev(gbytes * (nfields + 1));
+  short2 *h_grid = (short2 *)b.pin(gstride * sizeof(short2) * (nfields + 1)); // the fields, then the swapped one as it came
+  short2 *d_grid = (short2 *)b.dev(gstride * sizeof(short2) * (nfields + 1));
   short2 *d_sel = (short2 *)b.dev(gbytes);
   const size_t vec_bytes = (size_t)nblk * 3 * sizeof(int);
   int *d_vec = (int *)b.dev(vec_bytes);
@@ -483,6 +533,27 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
     a.has_chroma = has_chroma;
     a.log_x_uv = has_chroma ? ilog2(sp->x_ratio_uv) : 0;
     a.log_y_uv = has_chroma ? ilog2(sp->y_ratio_uv) : 0;
+#ifdef MVG_VULKAN
+    mvc_nvhw::PicParams pp = {};
+    pp.w = a.w;
+    pp.h = a.h;
+    pp.W = a.W;
+    pp.H = a.H;
+    pp.half = a.half;
+    pp.channels = a.channels;
+    pp.shift = a.shift;
+    pp.log_x_uv = a.log_x_uv;
+    pp.log_y_uv = a.log_y_uv;
+    pp.has_chroma = a.has_chroma;
+    pp.pitch = lease.pitch;
+    for (int f = 0; f < 2; f++)
+    {
+      planes_of(f ? *s_ref : *s_src, has_chroma ? 3 : 1, pp.s);
+      for (int k = 0; k < nch; k++)
+        pp.dst[k] = lease.pic[f * nch + k];
+      NV_CHECK(mvc_slang_nvhw::nv_pic(pp, (int)sizeof(pix), st));
+    }
+#else
     a.pitch = ses->pitch;
     const dim3 bl(32, 8), gr((cfg.width + 31) / 32, (cfg.height + 7) / 8);
     for (int f = 0; f < 2; f++)
@@ -493,16 +564,56 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
       k_nv_pic<<<gr, bl, 0, st>>>(a);
       NV_CHECK(cudaGetLastError());
     }
+#endif
     return 0;
   });
   if (rc)
     return rc;
 
+#ifdef MVG_VULKAN
+  // 2. the ME runs (this thread): mvtools_nvhw copies the pictures into the encoder's own and runs the encoder
+  {
+    std::vector<int16_t> fields((size_t)gcells * 2 * (nch + (ep->swap ? 1 : 0)));
+    NvhwNvencCall nc = {};
+    nc.width = cfg.width;
+    nc.height = cfg.height;
+    nc.preset = cfg.preset;
+    nc.hevc = cfg.hevc;
+    nc.qp = cfg.qp;
+    nc.no_intra = cfg.no_intra;
+    nc.p16 = cfg.p16;
+    nc.hints = cfg.hints;
+    nc.channels = nch;
+    nc.fresh = ep->fresh;
+    nc.swap = ep->swap ? 1 : 0;
+    nc.hint_xy = (hints && cfg.hints > 0) ? (const int16_t *)hints : nullptr;
+    nc.fields = fields.data();
+    nc.fields_words = (int)fields.size();
+    int rgw = 0, rgh = 0;
+    const int r = mvc_hw::nvenc_run(lease, nc, rgw, rgh, err);
+    if (r)
+    {
+      fprintf(stderr, "mvcuda nvenc: %s\n", err.c_str());
+      return r == NVHW_BAD_ARGS ? -4 : MVCUDA_NEEDS_CPU;
+    }
+    // the fields (the swapped run, reference -> source, negated; also as it came) into the host grid
+    for (int k = 0; k < nch; k++)
+      for (size_t i = 0; i < gcells; i++)
+        h_grid[(size_t)k * gstride + i] = make_short2(fields[((size_t)k * gcells + i) * 2], fields[((size_t)k * gcells + i) * 2 + 1]);
+    if (ep->swap)
+      for (size_t i = 0; i < gcells; i++)
+      {
+        const short x = fields[((size_t)nch * gcells + i) * 2], y = fields[((size_t)nch * gcells + i) * 2 + 1];
+        h_grid[(size_t)nch * gstride + i] = make_short2((short)-x, (short)-y);
+        h_grid[(size_t)nfields * gstride + i] = make_short2(x, y);
+      }
+  }
+#else
   // 2. the ME runs (this thread)
   std::vector<mvc_nvenc::Mv> tmp(gcells);
   auto put = [&](int f, bool negate) {
     for (size_t i = 0; i < gcells; i++)
-      h_grid[(size_t)f * gcells + i] = negate ? make_short2((short)-tmp[i].x, (short)-tmp[i].y) : make_short2(tmp[i].x, tmp[i].y);
+      h_grid[(size_t)f * gstride + i] = negate ? make_short2((short)-tmp[i].x, (short)-tmp[i].y) : make_short2(tmp[i].x, tmp[i].y);
   };
   const mvc_nvenc::Mv *hp = (hints && cfg.hints > 0) ? reinterpret_cast<const mvc_nvenc::Mv *>(hints) : nullptr;
   for (int k = 0; k < nch; k++)
@@ -525,12 +636,19 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
     put(nfields, false);
   }
 
+#endif
+
   // 3. selection, blocks, read back
   rc = mvc::leased_call(in, 2, [&](cudaStream_t st) -> int {
-    NV_CHECK(cudaMemcpyAsync(d_grid, h_grid, gbytes * (nfields + (ep->swap ? 1 : 0)), cudaMemcpyHostToDevice, st));
+    NV_CHECK(cudaMemcpyAsync(d_grid, h_grid, gstride * sizeof(short2) * (nfields + (ep->swap ? 1 : 0)), cudaMemcpyHostToDevice, st));
     if (d_stats)
       NV_CHECK(cudaMemsetAsync(d_stats, 0, 64 * sizeof(int), st));
-    SelArgs a = {};
+#ifdef MVG_VULKAN
+    typedef mvc_nvhw::SelParams SelT;
+#else
+    typedef SelArgs SelT;
+#endif
+    SelT a = {};
     planes_of(*s_src, has_chroma ? 3 : 1, a.src);
     planes_of(*s_ref, has_chroma ? 3 : 1, a.ref);
     a.w = sp->width;
@@ -548,14 +666,23 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
     a.log_y_uv = has_chroma ? ilog2(sp->y_ratio_uv) : 0;
     a.chroma_scale = ep->chroma_sad_scale;
     for (int f = 0; f < nfields; f++)
-      a.field[f] = d_grid + (size_t)f * gcells;
-    a.rev = ep->swap ? d_grid + (size_t)nfields * gcells : nullptr;
+      a.field[f] = d_grid + (size_t)f * gstride;
+    a.rev = ep->swap ? d_grid + (size_t)nfields * gstride : nullptr;
     a.sel = d_sel;
     a.stats = d_stats;
     const int eh0 = s_ref->pl[0].d.eh, eh1 = has_chroma ? s_ref->pl[1].d.eh : 0;
+#ifdef MVG_VULKAN
+    a.eh0 = eh0;
+    a.eh1 = eh1;
+    NV_CHECK(mvc_slang_nvhw::nv_select(a, (int)sizeof(pix), st));
+    mvc_nvhw::BlkGeo k = {};
+    mvc_nvhw::BlkPlanes kpl = {};
+    mvc_nvhw::NvCellParams kc = {};
+#else
     k_nv_select<<<(unsigned)((gcells + 3) / 4), 128, 0, st>>>(a, eh0, eh1);
     NV_CHECK(cudaGetLastError());
     BlkArgs k = {};
+#endif
     k.n_blk_x = ep->n_blk_x;
     k.n_blk_y = ep->n_blk_y;
     k.bs_x = ep->blk_x;
@@ -573,15 +700,29 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
     for (int p = 0; p < (has_chroma ? 3 : 1); p++)
     {
       const mvc::DevPlane &dr = s_ref->pl[p];
+#ifdef MVG_VULKAN
+      kpl.src[p] = (const pix *)s_src->pl[p].sub[0];
+      for (int i = 0; i < 4; i++)
+        kpl.ref[p][i] = (const pix *)dr.sub[i < dr.nsub ? i : 0];
+#else
       k.src[p] = (const pix *)s_src->pl[p].sub[0];
       for (int i = 0; i < 4; i++)
         k.ref[p][i] = (const pix *)dr.sub[i < dr.nsub ? i : 0];
+#endif
       k.ew[p] = dr.d.ew;
       k.hpad[p] = dr.d.hpad;
       k.vpad[p] = dr.d.vpad;
     }
     k.ext_w = s_ref->pl[0].d.ew;
     k.ext_h = s_ref->pl[0].d.eh;
+#ifdef MVG_VULKAN
+    kc.cs = cs;
+    kc.s = s;
+    kc.gw = gw;
+    kc.gh = gh;
+    kc.sel = d_sel;
+    NV_CHECK(mvc_slang_nvhw::nv_blocks(k, kpl, kc, (int)sizeof(pix), d_vec, st));
+#else
     k.cs = cs;
     k.s = s;
     k.gw = gw;
@@ -590,6 +731,7 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
     k.vec = d_vec;
     k_nv_blocks<<<(nblk + 3) / 4, 128, 0, st>>>(k);
     NV_CHECK(cudaGetLastError());
+#endif
     NV_CHECK(cudaMemcpyAsync(h_vec, d_vec, vec_bytes, cudaMemcpyDeviceToHost, st));
     if (h_stats)
       NV_CHECK(cudaMemcpyAsync(h_stats, d_stats, 64 * sizeof(int), cudaMemcpyDeviceToHost, st));

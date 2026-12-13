@@ -87,11 +87,15 @@ namespace dynlib
   constexpr const char *nvofa_lib_name = "nvofapi64.dll";
   constexpr const char *nvenc_lib_name = "nvEncodeAPI64.dll";
   constexpr const char *vsbridge_lib_name = "mvtools_vsbridge.dll";
+  constexpr const char *cuda_driver_name = "nvcuda.dll";
+  constexpr const char *nvhw_lib_name = "mvtools_nvhw.dll";
 #else
   constexpr const char *cuda_lib_name = "libmvtools_cuda.so";
   constexpr const char *nvofa_lib_name = "libnvidia-opticalflow.so.1";
   constexpr const char *nvenc_lib_name = "libnvidia-encode.so.1";
   constexpr const char *vsbridge_lib_name = "libmvtools_vsbridge.so";
+  constexpr const char *cuda_driver_name = "libcuda.so.1";
+  constexpr const char *nvhw_lib_name = "libmvtools_nvhw.so";
 #endif
 
   // nullptr when the library cannot be loaded. A bare file name searches the system's library path. Libraries are never

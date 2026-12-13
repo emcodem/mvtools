@@ -1,5 +1,5 @@
 // The C API of mvtools_gpu (Vulkan) that is not compiled from the shared host sources of Sources/cuda: the library
-// information, the self-test and the NVIDIA hardware-engine entries (not available here).
+// information, the self-test and the NVIDIA hardware-engine entries (encoder motion estimation through mvtools_nvhw).
 //
 // What runs on Vulkan: SplatFps (mvcuda_splat_*, compiled from mvcuda_splat*.cu / .cuh) and the device frames behind
 // tokens (mvcuda_frame_*, mvcuda_token_*, mvcuda_producer_*: mvcuda_frames.cu). mvcuda_features() tells the plugins
@@ -9,10 +9,12 @@
 #include "mvcuda.h"
 #include "mvcuda_internal.h"
 #include "mvg.h"
+#include "mvg_nvhw.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace mvg
@@ -137,16 +139,49 @@ extern "C" int mvcuda_selftest()
   return rc;
 }
 
-// ---- the NVIDIA hardware engines (optical flow, encoder motion estimation) stay with mvtools_cuda ---------------------
+// ---- the NVIDIA hardware engines ------------------------------------------------------------------------------------------
+// Encoder motion estimation (CudaNVENCAnalyse): the grey pictures are made by Slang kernels into an exportable buffer and
+// run through mvtools_nvhw (mvg_nvhw.cpp), which needs the device to be a CUDA device of the NVIDIA driver and the helper
+// library next to this one. The optical flow accelerator is not wired yet.
 extern "C" int mvcuda_nvof_token(const MvCudaSuperParams *, const MvCudaNvofParams *, unsigned long long,
   unsigned long long, int *, int) { return -1; }
 extern "C" int mvcuda_nvof_available(void) { return 0; }
-extern "C" int mvcuda_nvenc_grid(int, int, int, int, int *, int *) { return -1; }
-extern "C" int mvcuda_nvenc_token(const MvCudaSuperParams *, const MvCudaNvencParams *, unsigned long long,
-  unsigned long long, const short *, int *, int, short *, int, long long *) { return -1; }
-extern "C" int mvcuda_nvenc_available(int, char *why, int why_len)
+
+extern "C" int mvcuda_nvenc_token_8(const MvCudaSuperParams *, const MvCudaNvencParams *, unsigned long long, unsigned long long,
+  const short *, int *, int, short *, int, long long *);
+extern "C" int mvcuda_nvenc_token_16(const MvCudaSuperParams *, const MvCudaNvencParams *, unsigned long long, unsigned long long,
+  const short *, int *, int, short *, int, long long *);
+
+extern "C" int mvcuda_nvenc_token(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, unsigned long long src_token,
+  unsigned long long ref_token, const short *hints, int *payload, int payload_words, short *grid_out, int grid_words,
+  long long *stats)
 {
-  if (why && why_len > 0)
-    std::snprintf(why, (size_t)why_len, "NVENC needs the CUDA library (mvtools_cuda); this is the Vulkan library");
+  if (!sp)
+    return -4;
+  return sp->bits_per_pixel <= 8
+    ? mvcuda_nvenc_token_8(sp, ep, src_token, ref_token, hints, payload, payload_words, grid_out, grid_words, stats)
+    : mvcuda_nvenc_token_16(sp, ep, src_token, ref_token, hints, payload, payload_words, grid_out, grid_words, stats);
+}
+
+extern "C" int mvcuda_nvenc_grid(int width, int height, int codec, int half, int *grid_w, int *grid_h)
+{
+  if (width < 1 || height < 1 || !grid_w || !grid_h)
+    return -4;
+  const int s = half ? 2 : 1;
+  const int w = (((width + s - 1) / s) + 1) & ~1, h = (((height + s - 1) / s) + 1) & ~1;
+  *grid_w = codec ? (w + 7) / 8 : (w + 15) / 16 * 2;
+  *grid_h = codec ? (h + 7) / 8 : (h + 15) / 16 * 2;
   return 0;
+}
+
+extern "C" int mvcuda_nvenc_available(int codec, char *why, int why_len)
+{
+  std::string err;
+  const int r = mvc_hw::nvenc_available(codec, err);
+  if (why && why_len > 0)
+  {
+    std::strncpy(why, err.c_str(), (size_t)why_len - 1);
+    why[why_len - 1] = 0;
+  }
+  return r;
 }

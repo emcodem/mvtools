@@ -1,0 +1,210 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#endif
+// See mvg_nvhw.h. The helper library (mvtools_nvhw) is plain C++ on the CUDA driver API: this library gives it the
+// exportable device buffers (mvg_vk_ext) that the Slang kernels write the pictures into, and it copies them on into the
+// encoder's own pictures.
+#define NVHW_NO_GET_API 1
+#include "mvg_nvhw.h"
+
+#include "dyn_lib.h"
+#include "mvg_vk_ext.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <vector>
+
+namespace mvc_hw
+{
+  namespace
+  {
+    typedef const NvhwApi *(*PFN_get_api)(int);
+
+    struct Slot
+    {
+      void *dev = nullptr;
+      size_t bytes = 0; // size class
+      uint64_t mem_id = 0;
+      bool busy = false;
+      uint64_t used = 0; // LRU stamp
+    };
+
+    std::mutex g_mu;
+    int g_state = 0; // 0 not tried, 1 ready, -1 not usable
+    std::string g_why;
+    const NvhwApi *g_api = nullptr;
+    std::vector<Slot *> g_slots;
+    uint64_t g_stamp = 0;
+    const size_t kClass = (size_t)1 << 20;
+    const size_t kMaxIdle = 16;
+
+    int ready_locked(std::string &why)
+    {
+      if (g_state == 0)
+      {
+        g_state = -1;
+        std::string w;
+        if (std::getenv("MVTOOLS_NVHW_DISABLE"))
+          g_why = "disabled by the environment variable MVTOOLS_NVHW_DISABLE";
+        else if (!mvg::vk::ext::available(&w))
+          g_why = "the Vulkan driver cannot export device memory to CUDA (" + w + ")";
+        else
+        {
+          const std::filesystem::path dir = dynlib::module_dir(reinterpret_cast<const void *>(&ready_locked));
+          void *lib = dir.empty() ? nullptr : dynlib::open(dir / dynlib::nvhw_lib_name);
+          auto get = reinterpret_cast<PFN_get_api>(lib ? dynlib::symbol(lib, "nvhw_get_api") : nullptr);
+          g_api = get ? get(NVHW_API_VERSION) : nullptr;
+          uint8_t uuid[16];
+          char b[256] = {};
+          if (!g_api)
+            g_why = std::string(dynlib::nvhw_lib_name) + " not found next to this library (or from another build)";
+          else if (!mvg::vk::ext::device_uuid(uuid))
+            g_why = "the Vulkan device has no UUID";
+          else if (g_api->open(uuid, b, (int)sizeof b) != NVHW_OK)
+            g_why = b;
+          else
+            g_state = 1;
+        }
+      }
+      why = g_why;
+      return g_state > 0 ? 1 : 0;
+    }
+
+    bool export_to_nvhw(const Slot &s)
+    {
+      MvgExtBuf b;
+      if (!mvg::vk::ext::export_buffer(s.dev, s.bytes, b))
+        return false;
+      NvhwMemDesc d = {};
+      d.handle_type = b.handle_type == MVG_EXT_HANDLE_OPAQUE_FD ? NVHW_HANDLE_OPAQUE_FD : NVHW_HANDLE_OPAQUE_WIN32;
+      d.win32 = (void *)(uintptr_t)b.handle;
+      d.fd = (int)b.handle;
+      d.alloc_size = b.alloc_size;
+      d.size = s.bytes;
+      d.dedicated = 0;
+      return g_api->import_mem(s.mem_id, &d) == NVHW_OK;
+    }
+
+    void free_slot(Slot *s)
+    {
+      g_api->release_mem(s->mem_id);
+      mvg::vk::ext::free_exportable(s->dev);
+      delete s;
+    }
+
+    Slot *lease(size_t bytes, std::string &why)
+    {
+      bytes = (bytes + kClass - 1) / kClass * kClass;
+      std::lock_guard<std::mutex> lk(g_mu);
+      if (!ready_locked(why))
+        return nullptr;
+      for (Slot *s : g_slots)
+        if (!s->busy && s->bytes == bytes)
+        {
+          s->busy = true;
+          s->used = ++g_stamp;
+          return s;
+        }
+      size_t idle = 0;
+      for (Slot *s : g_slots)
+        idle += s->busy ? 0 : 1;
+      while (idle >= kMaxIdle)
+      {
+        auto oldest = g_slots.end();
+        for (auto it = g_slots.begin(); it != g_slots.end(); ++it)
+          if (!(*it)->busy && (oldest == g_slots.end() || (*it)->used < (*oldest)->used))
+            oldest = it;
+        if (oldest == g_slots.end())
+          break;
+        free_slot(*oldest);
+        g_slots.erase(oldest);
+        idle--;
+      }
+      Slot *s = new Slot();
+      s->bytes = bytes;
+      s->dev = mvg::vk::ext::alloc_exportable(bytes);
+      if (!s->dev)
+      {
+        why = "no device memory for the exchange buffer";
+        delete s;
+        return nullptr;
+      }
+      s->mem_id = mvg::vk::ext::mem_id(s->dev);
+      if (!export_to_nvhw(*s))
+      {
+        why = "the CUDA driver cannot import the exchange buffer of the Vulkan device";
+        mvg::vk::ext::free_exportable(s->dev);
+        delete s;
+        return nullptr;
+      }
+      s->busy = true;
+      s->used = ++g_stamp;
+      g_slots.push_back(s);
+      return s;
+    }
+  }
+
+  int nvenc_begin(int W, int H, int nch, EncLease &l, std::string &why)
+  {
+    l = EncLease();
+    const size_t pitch = ((size_t)W + 255) & ~(size_t)255, region = pitch * (size_t)H;
+    Slot *s = lease(region * 2 * (size_t)nch, why);
+    if (!s)
+      return NVHW_UNAVAILABLE;
+    for (int i = 0; i < 2 * nch; i++)
+      l.pic[i] = (uint8_t *)s->dev + (size_t)i * region;
+    l.pitch = pitch;
+    l.priv = s;
+    return NVHW_OK;
+  }
+
+  int nvenc_run(EncLease &l, NvhwNvencCall &c, int &gw, int &gh, std::string &err)
+  {
+    Slot *s = (Slot *)l.priv;
+    if (!s)
+      return NVHW_BAD_ARGS;
+    const size_t region = l.pitch * (size_t)c.height;
+    for (int i = 0; i < 2 * c.channels; i++)
+    {
+      c.pic[i].mem_id = s->mem_id;
+      c.pic[i].offset = (uint64_t)i * region;
+      c.pic[i].pitch = (uint32_t)l.pitch;
+    }
+    char b[384] = {};
+    int r = g_api->nvenc_run(&c, &gw, &gh, b, (int)sizeof b);
+    if (r == NVHW_UNKNOWN_ID && export_to_nvhw(*s))
+      r = g_api->nvenc_run(&c, &gw, &gh, b, (int)sizeof b);
+    if (r != NVHW_OK)
+      err = b[0] ? std::string(b) : "the helper library failed";
+    return r;
+  }
+
+  void nvenc_end(EncLease &l)
+  {
+    if (!l.priv)
+      return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    ((Slot *)l.priv)->busy = false;
+    l.priv = nullptr;
+  }
+
+  int nvenc_available(int hevc, std::string &why)
+  {
+    {
+      std::lock_guard<std::mutex> lk(g_mu);
+      if (!ready_locked(why))
+        return 0;
+    }
+    char b[384] = {};
+    const int r = g_api->available(hevc ? NVHW_KIND_NVENC_HEVC : NVHW_KIND_NVENC_H264, b, (int)sizeof b);
+    why = b;
+    return r;
+  }
+}

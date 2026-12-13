@@ -67,14 +67,16 @@ endforeach()
 # headers with hand-written kernels (host-only copies next to the units that include them)
 set(_host_headers mvcuda_splat.cuh mvcuda_splat_me.cuh mvcuda_splat_mo.cuh mvcuda_splat_ctx.cuh
   mvcuda_analyse.cu mvcuda_super.cu mvcuda_recalc.cu mvcuda_flow.cu mvcuda_refine.cuh mvcuda_vec4.cuh
-  mvc_slang_prelude_search.h mvc_slang_prelude_nnedi3.h)
+  mvc_slang_prelude_search.h mvc_slang_prelude_nnedi3.h mvcuda_nvenc_vec.cu)
 # units: device frames and pools, SplatFps (both variants) and the Slang launchers of SplatFps
-# + the frame pipeline and the search (QTGMC chain); NVIDIA hardware-engine units (nvofa, nvenc) stay CUDA-only
+# + the frame pipeline and the search (QTGMC chain) + the encoder motion estimation (the pictures reach the encoder through
+# mvtools_nvhw, mvg_nvhw.cpp); the optical flow accelerator unit (nvof) stays CUDA-only for now
 file(GLOB _launchers RELATIVE "${_cuda_dir}" CONFIGURE_DEPENDS "${_cuda_dir}/mvcuda_*_slang.cu")
 set(_host_units mvcuda.cu mvcuda_core.cu mvcuda_frames.cu mvcuda_splat.cu mvcuda_splat_fast.cu mvcuda_splat_exact.cu
   mvcuda_resample.cu mvcuda_conv.cu mvcuda_temporal.cu mvcuda_merge.cu mvcuda_kobs.cu mvcuda_nnedi3.cu mvcuda_comp.cu
   mvcuda_analyse_16.cu mvcuda_analyse_8.cu mvcuda_super_8.cu mvcuda_super_16.cu
-  mvcuda_recalc_8.cu mvcuda_recalc_16.cu mvcuda_flow_8.cu mvcuda_flow_16.cu ${_launchers})
+  mvcuda_recalc_8.cu mvcuda_recalc_16.cu mvcuda_flow_8.cu mvcuda_flow_16.cu mvcuda_nvenc_vec_8.cu mvcuda_nvenc_vec_16.cu
+  ${_launchers})
 set(_host_srcs)
 set(_host_deps)
 foreach(_f IN LISTS _host_headers)
@@ -98,7 +100,7 @@ foreach(_f IN LISTS _host_units)
 endforeach()
 set_source_files_properties(${_host_srcs} PROPERTIES OBJECT_DEPENDS "${_host_deps}")
 
-add_library(mvtools_gpu SHARED mvgpu_api.cpp ${_host_srcs})
+add_library(mvtools_gpu SHARED mvgpu_api.cpp mvg_nvhw.cpp ${_host_srcs})
 # the kernels, then the backend (compat first in the include path: <cuda_runtime.h> and <cub/...> resolve to the Vulkan
 # backend's versions)
 set(_tables)
@@ -130,7 +132,7 @@ endforeach()
 # the self-test kernel of the library (mvcuda_selftest)
 mvg_vk_kernels(mvtools_gpu vk_selftest "${CMAKE_CURRENT_SOURCE_DIR}/vk_selftest.slang" "${_slang_dir}" DEPENDS ${_slang_all})
 mvg_vk_backend(mvtools_gpu ${_tables} vk_selftest)
-target_include_directories(mvtools_gpu PRIVATE "${_stub_dir}")
+target_include_directories(mvtools_gpu PRIVATE "${_stub_dir}" "${CMAKE_CURRENT_SOURCE_DIR}/../nvhw")
 target_compile_definitions(mvtools_gpu PRIVATE MVC_SLANG MVCUDA_EXPORTS)
 set_target_properties(mvtools_gpu PROPERTIES
   CXX_STANDARD 17

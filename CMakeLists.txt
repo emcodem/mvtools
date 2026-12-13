@@ -15,7 +15,7 @@
 #   mvtools_vsbridge  VapourSynth host for the plugins above (MVTOOLS_VAPOURSYNTH)
 #   mvtools_cuda, cudafilters   GPU part (MVTOOLS_GPU; mvtools_cuda needs CUDA 12, on Windows with MSVC 14.4x)
 #   splatfps        splatfps.dll (MVTOOLS_SPLATFPS)
-#   nvencmv         nvencmv.dll (MVTOOLS_NVENCMV; needs mvtools_cuda at run time)
+#   nvencmv         nvencmv.dll (MVTOOLS_NVENCMV; needs mvtools_cuda, or mvtools_gpu + mvtools_nvhw, at run time)
 #   CudaConvolution CudaConvolution.dll / libCudaConvolution.so (MVTOOLS_CUDACONVOLUTION, x64; cudaconvolution/README.md)
 #   movingpattern   MovingPattern.dll / libmovingpattern.so (MVTOOLS_MOVINGPATTERN; synthetic test clips)
 # This CMake build is the one we maintain and test. The Visual Studio solution (mvtools.sln / .slnx) is upstream's,
@@ -224,6 +224,13 @@ if(MVTOOLS_VULKAN)
   add_subdirectory("Sources/vulkan")
 endif()
 
+# mvtools_nvhw: the NVIDIA hardware engines (encoder motion estimation) for mvtools_gpu; plain C++ on the CUDA driver API
+# loaded at run time, so it needs no CUDA toolkit. mvtools_gpu loads it next to itself when it is there.
+option(MVTOOLS_NVHW "Build mvtools_nvhw (NVENC motion estimation for mvtools_gpu; no CUDA toolkit needed)" ON)
+if(MVTOOLS_NVHW AND MVTOOLS_VULKAN)
+  add_subdirectory("Sources/nvhw")
+endif()
+
 # SplatFps (motion-compensated frame-rate conversion), its own plugin; plain C++, device code in mvtools_cuda.
 option(MVTOOLS_SPLATFPS "Build splatfps (SplatFps / CudaSplatFps) and its stage tests" ON)
 if(MVTOOLS_SPLATFPS)
@@ -259,7 +266,7 @@ endif()
 # Everything the plugins load from their own folder, in one place: <build>/bin (copied after each build).
 set(MVTOOLS_DIST_DIR "${CMAKE_BINARY_DIR}/bin" CACHE PATH "Folder that receives all plugin libraries after the build")
 set(_mv_dist_targets mvtools2 depan depanestimate mvtools_vsbridge cudafilters mvtools_cuda splatfps nvencmv CudaConvolution
-  movingpattern mvtools_gpu)
+  movingpattern mvtools_gpu mvtools_nvhw)
 set(_mv_dist_cmds "")
 set(_mv_dist_deps "")
 foreach(t ${_mv_dist_targets})
