@@ -141,7 +141,7 @@ extern "C" double mvcuda_fdi_halfpel_ms()
 
 // Search-side test entry. y = frames n-3 .. n+3 (frame layout of the output passes, only the luma plane is read; the caller
 // clamps the indices into the clip). dbg 1: S16 of frame n (uint16, w x h); dbg 2: P1 .. P4 of S(n), one after the other
-// (uint16, sizes h / 2^L x w / 2^L, no row padding); dbg 6: the measuring clip of frame n (uint8, w x h). The vector outputs
+// (uint16, sizes h / 2^L x w / 2^L, no row padding); dbg 3, 4, 5: b0 / r0 / g of the measuring clip chain of frame n; dbg 6: the measuring clip of frame n (all uint8, w x h). The vector outputs
 // (tb, bq, fq, vb, vf, cnt) are not produced yet. iters > 0: that many search-clip dispatches (frame n + 1, as in
 // production one new frame per field) after one warm-up are timed.
 extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *const y[7], const int *tb, int *bq, int *fq,
@@ -150,7 +150,7 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
   (void)tb; (void)bq; (void)fq; (void)vb; (void)vf; (void)cnt;
   if (!p || !y || p->w < 8 || p->h < 8 || (p->w & 7) || (p->h & 7))
     return -4;
-  if (p->dbg != 0 && p->dbg != 1 && p->dbg != 2 && p->dbg != 6)
+  if (p->dbg != 0 && p->dbg != 1 && p->dbg != 2 && !(p->dbg >= 3 && p->dbg <= 6))
     return -4;
   if (!mvc::use_device())
     return -1;
@@ -199,7 +199,7 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
     *ms_per_iter = ms;
   if (!dbg_out || p->dbg == 0)
     return 0;
-  if (p->dbg == 6)
+  if (p->dbg >= 3)
     return cudaMemcpy(dbg_out, ds[1], lbytes, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -2;
   std::vector<uint16_t> pyr(pbytes / 2);
   if (cudaMemcpy(pyr.data(), dp[1], pbytes, cudaMemcpyDeviceToHost) != cudaSuccess)
