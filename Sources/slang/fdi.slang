@@ -189,7 +189,7 @@ void k_fdi_hp_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform R
     {
         for (int i = t; i < FDI_HPR * (FDI_HPC / 4); i += 256)
         {
-            const int s = i / (FDI_HPC / 4), w = i - s * (FDI_HPC / 4);
+            const int s = int(uint(i) / uint(FDI_HPC / 4)), w = i - s * (FDI_HPC / 4);
             const int y = clamp(r0 - 2 + s, 0, ph - 1), x = c0 - 4 + 4 * w;
             uint v;
             if (x >= 0 && x + 3 < pw)
@@ -212,7 +212,7 @@ void k_fdi_hp_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform R
     {
         for (int i = t; i < 8 * FDI_HPC; i += 256)
         {
-            const int s = i / FDI_HPC, x = i - s * FDI_HPC;
+            const int s = int(uint(i) / uint(FDI_HPC)), x = i - s * FDI_HPC;
             const int b = s * FDI_HPC + x;
             sh_hv[i] = uint(fdi_wiener6(int(sh_hs[b]), int(sh_hs[b + FDI_HPC]), int(sh_hs[b + 2 * FDI_HPC]),
                 int(sh_hs[b + 3 * FDI_HPC]), int(sh_hs[b + 4 * FDI_HPC]), int(sh_hs[b + 5 * FDI_HPC])));
@@ -253,13 +253,19 @@ void k_fdi_hp_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform R
     }
 }
 
+// n / d (truncating); the unsigned division (a much shorter instruction sequence) whenever both are non-negative
+int fdi_div(int n, int d)
+{
+    return n >= 0 && d > 0 ? int(uint(n) / uint(d)) : n / d;
+}
+
 // weight of a vector by its block difference (th <= 2560: 256 * th^2 stays inside 32 bits)
 int fdi_dw(int th, int sad)
 {
     if (sad >= th)
         return 0;
     const int t2 = th * th, s2 = sad * sad;
-    return (256 * (t2 - s2)) / (t2 + s2);
+    return fdi_div(256 * (t2 - s2), t2 + s2);
 }
 
 // the vector of one block in sample units of plane p (the chroma planes halve x, and y for 4:2:0), in half-sample units
@@ -286,8 +292,8 @@ groupshared float sh_win[56];   // the window weights (luma x, y, chroma x, y at
 
 int2 fdi_bt_base(FdiArgs a, int p, uint3 gid)
 {
-    const int sx = p != 0 ? 4 : 8, sy = p != 0 ? 8 / a.cy : 8;
-    return int2(max(int(gid.y) * FDI_TILE - 9, 0) / sy - 1, max(int(gid.x) * FDI_TILE - 3, 0) / sx - 1);
+    const int lsx = p != 0 ? 2 : 3, lsy = p != 0 && a.cy == 2 ? 2 : 3;   // the block steps are powers of 2
+    return int2((max(int(gid.y) * FDI_TILE - 9, 0) >> lsy) - 1, (max(int(gid.x) * FDI_TILE - 3, 0) >> lsx) - 1);
 }
 
 uint fdi_v16(int2 v)
@@ -310,7 +316,7 @@ void fdi_bt_fill(uint tid, uint3 gid, FdiArgs a, RoBuf<int> vb, RoBuf<int> vf, R
     {
         const int p = int(gid.z);
         const int2 b0 = fdi_bt_base(a, p, gid);
-        const int by = b0.x + t / FDI_BTC, bx = b0.y + t % FDI_BTC;
+        const int by = b0.x + int(uint(t) / uint(FDI_BTC)), bx = b0.y + int(uint(t) % uint(FDI_BTC));
         uint w0 = 0u, w1 = 0u, w2 = 0u;
         if (by >= 0 && by < a.by && bx >= 0 && bx < a.bx)
         {
@@ -318,7 +324,7 @@ void fdi_bt_fill(uint tid, uint3 gid, FdiArgs a, RoBuf<int> vb, RoBuf<int> vf, R
             const int sadb = vb[blk * 3 + 2], sadf = vf[blk * 3 + 2];
             const int wb = a.use_b != 0 ? fdi_dw(a.th, sadb) : 0, wf = a.use_f != 0 ? fdi_dw(a.th, sadf) : 0;
             const int ws = wb + wf + 257;
-            const int nb = wb * 256 / ws, nf = wf * 256 / ws;
+            const int nb = fdi_div(wb * 256, ws), nf = fdi_div(wf * 256, ws);
             const bool ucb = a.use_b != 0 && sadb <= 40000, ucf = a.use_f != 0 && sadf <= 40000;
             w0 = uint(nb) | (uint(nf) << 9) | (ucb ? 1u << 18 : 0u) | (ucf ? 1u << 19 : 0u);
             w1 = fdi_v16(fdi_vec(a, p, vb, blk));
@@ -529,7 +535,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
             int ry, j;
             if (i < 250)
             {
-                const int fr = i / 10;
+                const int fr = int(uint(i) / uint(10));
                 ry = ryn + 2 * fr;
                 j = i - 10 * fr;
             }
@@ -549,7 +555,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
                 }
                 else
                 {
-                    const int r = (k - 160) / 10;
+                    const int r = int(uint(k - 160) / 10u);
                     j = k - 160 - 10 * r;
                     m = r < m0 ? r : r + 16;
                 }
@@ -597,7 +603,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
     {
         for (int i = t; i < FDI_FR * 10; i += 256)
         {
-            const int fl = i / 10, j = i - 10 * fl;
+            const int fl = int(uint(i) / uint(10)), j = i - 10 * fl;
             const int ry = (1 - par) + 2 * (flo + fl) - (y0 - 9);
             const uint4 c = FDI_RD4(sh_proc, ry * FDI_PC + 4 * j);
             const uint4 u = FDI_RD4(sh_proc, max(ry - 1, 0) * FDI_PC + 4 * j);
@@ -611,7 +617,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
     {
         for (int i = t; i < FDI_FR * FDI_PC; i += 256)
         {
-            const int fl = i / FDI_PC, rx = i - fl * FDI_PC;
+            const int fl = int(uint(i) / uint(FDI_PC)), rx = i - fl * FDI_PC;
             const int f = flo + fl, x = x0 - 4 + rx;
             const int y = (1 - par) + 2 * f;
             int v = 0;
@@ -636,7 +642,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
     {
         for (int i = t; i < FDI_FR * 10; i += 256)
         {
-            const int fl = i / 10, j = i - 10 * fl;
+            const int fl = int(uint(i) / uint(10)), j = i - 10 * fl;
             const int4 n1 = int4(FDI_RD4(sh_fa, fl * FDI_PC + 4 * j));
             const int4 u = int4(FDI_RD4(sh_fa, max(fl - 1, 0) * FDI_PC + 4 * j));
             const int4 d = int4(FDI_RD4(sh_fa, min(fl + 1, FDI_FR - 1) * FDI_PC + 4 * j));
@@ -659,7 +665,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
     {
         for (int i = t; i < FDI_FR * FDI_PC; i += 256)
         {
-            const int fl = i / FDI_PC, rx = i - fl * FDI_PC;
+            const int fl = int(uint(i) / uint(FDI_PC)), rx = i - fl * FDI_PC;
             const int f = flo + fl, x = x0 - 4 + rx;
             int v = 0;
             if (f >= 0 && f < hf && x >= 0 && x < pw)
@@ -684,7 +690,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
     {
         for (int i = t; i < FDI_FR * 10; i += 256)
         {
-            const int fl = i / 10, j = i - 10 * fl;
+            const int fl = int(uint(i) / uint(10)), j = i - 10 * fl;
             int e[3][6];
             [ForceUnroll]
             for (int m = 0; m < 3; m++)
@@ -724,7 +730,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
     {
         for (int i = t; i < FDI_FR * FDI_PC; i += 256)
         {
-            const int fl = i / FDI_PC, rx = i - fl * FDI_PC;
+            const int fl = int(uint(i) / uint(FDI_PC)), rx = i - fl * FDI_PC;
             const int f = flo + fl, x = x0 - 4 + rx;
             int v = 0;
             if (f >= 0 && f < hf && x >= 0 && x < pw)
@@ -760,7 +766,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
     {
         for (int i = t; i < FDI_LR * 10; i += 256)
         {
-            const int ly = i / 10, j = i - 10 * ly;
+            const int ly = int(uint(i) / uint(10)), j = i - 10 * ly;
             const int y = y0 - 2 + ly;
             uint4 v = FDI_RD4(sh_proc, (ly + 7) * FDI_PC + 4 * j);
             if ((y & 1) != par)
@@ -788,7 +794,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
     {
         for (int i = t; i < FDI_LR * 34; i += 256)
         {
-            const int ly = i / 34, c = i - ly * 34;
+            const int ly = int(uint(i) / uint(34)), c = i - ly * 34;
             const int y = y0 - 2 + ly, x = x0 - 1 + c, rx = c + 3;
             int v = 0;
             if (y >= 0 && y < ph && x >= 0 && x < pw)
@@ -825,7 +831,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
     {
         for (int i = t; i < 34 * 10; i += 256)
         {
-            const int vy = i / 10, j = i - 10 * vy;
+            const int vy = int(uint(i) / uint(10)), j = i - 10 * vy;
             const uint4 u = FDI_RD4(sh_l1, vy * FDI_LC + 4 * j), c = FDI_RD4(sh_l1, (vy + 1) * FDI_LC + 4 * j),
                         d = FDI_RD4(sh_l1, (vy + 2) * FDI_LC + 4 * j);
             FDI_WR4(sh_proc, vy * FDI_PC + 4 * j, (max(max(u, c), d) + min(min(u, c), d) + 1u) >> 1u);
@@ -835,7 +841,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
     {
         for (int i = t; i < 34 * 34; i += 256)
         {
-            const int vy = i / 34, vx = i - vy * 34;
+            const int vy = int(uint(i) / uint(34)), vx = i - vy * 34;
             const int y = y0 - 1 + vy, x = x0 - 1 + vx;
             const int cx = vx + 3;
             uint v = 0u;
@@ -1015,7 +1021,7 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
     {
         for (int i = t; i < FDI_QR * 10; i += 256)
         {
-            const int ry = i / 10, j = i - 10 * ry;
+            const int ry = int(uint(i) / uint(10)), j = i - 10 * ry;
             const int y = y0 - 5 + ry, xw = x0 - 4 + 4 * j;
             uint degw = 0u, srcw = 0u;
             const bool in = y >= 0 && y < ph && xw >= 0 && xw < pw;
@@ -1047,7 +1053,7 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
     {
         for (int i = t; i < 38 * 10; i += 256)
         {
-            const int r = i / 10, j = i - 10 * r;
+            const int r = int(uint(i) / uint(10)), j = i - 10 * r;
             uint4 mn = 255u, mx = 0u;
             [ForceUnroll]
             for (int m = 0; m < 5; m++)
@@ -1068,7 +1074,7 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
     {
         for (int i = t; i < 38 * 34; i += 256)
         {
-            const int r = i / 34, rx = i - r * 34 + 3;
+            const int r = int(uint(i) / uint(34)), rx = i - r * 34 + 3;
             const int y = y0 - 3 + r, x = x0 - 4 + rx;
             int mn = 255, mx = 0;
             [ForceUnroll]
