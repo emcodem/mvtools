@@ -62,7 +62,8 @@ extern const mvg::vk::KernelTable *const mvg_vk_tables[] = {
 ${list}};
 extern const int mvg_vk_ntables = (int)(sizeof(mvg_vk_tables) / sizeof(mvg_vk_tables[0]));
 ")
-  target_sources(${target} PRIVATE "${MVG_VK_DIR}/mvg_vk.cpp" "${MVG_VK_DIR}/mvg_vk_inflate.cpp" "${MVG_VK_VOLK_DIR}/volk.c"
+  target_sources(${target} PRIVATE "${MVG_VK_DIR}/mvg_vk.cpp" "${MVG_VK_DIR}/mvg_vk_ext.cpp" "${MVG_VK_DIR}/mvg_vk_inflate.cpp"
+    "${MVG_VK_VOLK_DIR}/volk.c"
     "${tables}")
   target_include_directories(${target} BEFORE PRIVATE "${MVG_VK_DIR}/compat" "${MVG_VK_DIR}" "${MVG_VK_DIR}/../cuda"
     "${MVG_VK_HEADERS}" "${MVG_VK_VOLK_DIR}")

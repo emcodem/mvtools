@@ -198,3 +198,20 @@ if(WIN32)
 else()
   target_link_libraries(vk_super_test PRIVATE ${CMAKE_DL_LIBS})
 endif()
+
+# vk_ext_test: the exchange layer (mvg_vk_ext.h) against a second Vulkan device of the same GPU in the role of a foreign
+# host (pooled block, sub-range exports, shared timeline): imports, import cache, copies both ways, exports round trip.
+# Built with the backend itself (only the self-test kernel table)
+add_executable(vk_ext_test tests/vk_ext_test.cpp)
+mvg_vk_kernels(vk_ext_test vk_ext_selftest "${CMAKE_CURRENT_SOURCE_DIR}/vk_selftest.slang" "${_slang_dir}" DEPENDS ${_slang_all})
+mvg_vk_backend(vk_ext_test vk_ext_selftest)
+set_target_properties(vk_ext_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+# with cuda.h (types only; no toolkit library is linked): the CUDA driver API import part of the test
+find_path(MVG_EXT_TEST_CUDA_INCLUDE cuda.h HINTS "$ENV{CUDA_PATH}/include" /usr/local/cuda/include)
+if(MVG_EXT_TEST_CUDA_INCLUDE)
+  target_include_directories(vk_ext_test PRIVATE "${MVG_EXT_TEST_CUDA_INCLUDE}")
+  target_compile_definitions(vk_ext_test PRIVATE MVG_EXT_TEST_CUDA)
+endif()
+if(WIN32)
+  set_target_properties(vk_ext_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
