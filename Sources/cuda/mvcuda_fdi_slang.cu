@@ -28,7 +28,7 @@ namespace mvc_fdi
   {
     mvg::Args a;
     a.ro("f1", (const unsigned *)frame).rw("outw", (unsigned *)hp).val("a", args);
-    const dim3 grid(((args.w + 8) / 4 + 63) / 64, (args.h + 8 + 3) / 4, 12);
+    const dim3 grid((args.w + 8 + 255) / 256, (args.h + 8 + 7) / 8, 3);
     mvg::dispatch(MVG_KERNEL(k_fdi_hp_u8), grid, dim3(256), st, a);
   }
 }

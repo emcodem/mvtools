@@ -147,43 +147,91 @@ uint fdi_hps4(RoBuf<uint> hp, int base, int pw, int ph, int r, int c)
     return w;
 }
 
-// prepass: 256 threads = 4 padded rows x 64 words; gid.z = 3 * q + plane
+// prepass: one workgroup = 8 padded rows x 256 padded columns of one plane (gid.z), all 4 phase sets. The source rows and
+// columns the 6-tap filters need (edge replicated) are staged in groupshared, then the vertical filter of every staged
+// column (phase sets 2, 3), then each thread writes 2 words of each phase set.
+#define FDI_HPR 13    // staged rows: plane rows r0 - 2 .. r0 + 10 (r0 = first plane row of the tile)
+#define FDI_HPC 264   // staged columns: plane columns c0 - 4 .. c0 + 259 (c0 = first plane column of the tile)
+groupshared uint sh_hs[FDI_HPR * FDI_HPC];
+groupshared uint sh_hv[8 * FDI_HPC];
+
 [shader("compute")] [numthreads(256, 1, 1)]
 void k_fdi_hp_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<uint> f1, uniform RwBuf<uint> outw,
     uniform FdiArgs a)
 {
-    const int q = int(gid.z) / 3, p = int(gid.z) - 3 * q;
+    const int p = int(gid.z), t = int(tid.x);
     int off, pw, ph, poff, tot;
     fdi_plane(a, p, off, pw, ph);
     fdi_hp_geom(a, p, poff, tot);
-    const int rr = int(gid.y) * 4 + (int(tid.x) >> 6), j = (int(gid.x) * 64 + (int(tid.x) & 63)) * 4;
-    if (rr < ph + 8 && j < pw + 8)
+    const int j0 = int(gid.x) * 256, rr0 = int(gid.y) * 8;   // first padded column / row of the tile
+    const int c0 = j0 - 4, r0 = rr0 - 4;                      // the same in plane coordinates
+    const bool live = j0 < pw + 8 && rr0 < ph + 8;
+    // 1. stage the source: words of 4 columns (one load inside the plane, clamped bytes at its edges)
+    if (live)
     {
-        // the 4 samples of the word share their taps: the sharp filter of every column / row is done once (same values as
-        // fdi_wsample at each position)
-        const int r = rr - 4, c = j - 4;
-        int v[9];
-        [ForceUnroll]
-        for (int m = 0; m < 9; m++)
+        for (int i = t; i < FDI_HPR * (FDI_HPC / 4); i += 256)
         {
-            const int cc = c - 2 + m;
-            if (q == 0 || q == 1)
-                v[m] = fdi_pix(f1, off, pw, ph, r, cc);
-            else if (q == 3 || (m >= 2 && m < 6))
-                v[m] = fdi_wiener6(fdi_pix(f1, off, pw, ph, r - 2, cc), fdi_pix(f1, off, pw, ph, r - 1, cc),
-                    fdi_pix(f1, off, pw, ph, r, cc), fdi_pix(f1, off, pw, ph, r + 1, cc), fdi_pix(f1, off, pw, ph, r + 2, cc),
-                    fdi_pix(f1, off, pw, ph, r + 3, cc));
+            const int s = i / (FDI_HPC / 4), w = i - s * (FDI_HPC / 4);
+            const int y = clamp(r0 - 2 + s, 0, ph - 1), x = c0 - 4 + 4 * w;
+            uint v;
+            if (x >= 0 && x + 3 < pw)
+                v = f1[(off + y * pw + x) >> 2];
             else
-                v[m] = 0;
+            {
+                v = 0u;
+                [ForceUnroll]
+                for (int k = 0; k < 4; k++)
+                    v |= fdi_byte(f1, off + y * pw + clamp(x + k, 0, pw - 1)) << uint(8 * k);
+            }
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+                sh_hs[s * FDI_HPC + 4 * w + k] = (v >> uint(8 * k)) & 255u;
         }
-        uint word = 0u;
-        [ForceUnroll]
-        for (int k = 0; k < 4; k++)
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // 2. vertical half-sample filter of every staged column for the 8 tile rows
+    if (live)
+    {
+        for (int i = t; i < 8 * FDI_HPC; i += 256)
         {
-            const int s = (q & 1) != 0 ? fdi_wiener6(v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 4], v[k + 5]) : v[k + 2];
-            word |= uint(s) << uint(8 * k);
+            const int s = i / FDI_HPC, x = i - s * FDI_HPC;
+            const int b = s * FDI_HPC + x;
+            sh_hv[i] = uint(fdi_wiener6(int(sh_hs[b]), int(sh_hs[b + FDI_HPC]), int(sh_hs[b + 2 * FDI_HPC]),
+                int(sh_hs[b + 3 * FDI_HPC]), int(sh_hs[b + 4 * FDI_HPC]), int(sh_hs[b + 5 * FDI_HPC])));
         }
-        outw[(q * tot + poff + rr * (pw + 8) + j) >> 2] = word;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // 3. the 4 phase sets: full (the source), horizontal, vertical, diagonal (horizontal filter of the vertical one)
+    if (live)
+    {
+        [ForceUnroll]
+        for (int h = 0; h < 2; h++)
+        {
+            const int i = t + 256 * h;
+            const int s = i >> 6, w = i & 63;
+            const int rr = rr0 + s, j = j0 + 4 * w;
+            if (rr < ph + 8 && j < pw + 8)
+            {
+                const int bs = (s + 2) * FDI_HPC + 4 * w + 4, bv = s * FDI_HPC + 4 * w + 4;   // staged column of plane column j - 4
+                uint w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+                [ForceUnroll]
+                for (int k = 0; k < 4; k++)
+                {
+                    const int a0 = bs + k, v0 = bv + k;
+                    w0 |= sh_hs[a0] << uint(8 * k);
+                    w1 |= uint(fdi_wiener6(int(sh_hs[a0 - 2]), int(sh_hs[a0 - 1]), int(sh_hs[a0]), int(sh_hs[a0 + 1]),
+                        int(sh_hs[a0 + 2]), int(sh_hs[a0 + 3]))) << uint(8 * k);
+                    w2 |= sh_hv[v0] << uint(8 * k);
+                    w3 |= uint(fdi_wiener6(int(sh_hv[v0 - 2]), int(sh_hv[v0 - 1]), int(sh_hv[v0]), int(sh_hv[v0 + 1]),
+                        int(sh_hv[v0 + 2]), int(sh_hv[v0 + 3]))) << uint(8 * k);
+                }
+                const int o = (poff + rr * (pw + 8) + j) >> 2;
+                outw[o] = w0;
+                outw[o + (tot >> 2)] = w1;
+                outw[o + 2 * (tot >> 2)] = w2;
+                outw[o + 3 * (tot >> 2)] = w3;
+            }
+        }
     }
 }
 
