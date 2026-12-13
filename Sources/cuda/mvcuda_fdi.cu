@@ -44,7 +44,8 @@ namespace
       return p;
     }
   };
-  Dev g_frame[4], g_vb, g_vf, g_win, g_out;
+  Dev g_frame[4], g_vb, g_vf, g_win, g_out, g_hp[2];
+  double g_hp_ms = 0;
 }
 
 extern "C" int mvcuda_fdi_pass_host(const MvCudaFdiParams *p, int pass, const void *const frames[4], const int *vb,
@@ -95,17 +96,29 @@ extern "C" int mvcuda_fdi_pass_host(const MvCudaFdiParams *p, int pass, const vo
   a.bx = bx;
   a.by = by;
   const unsigned char *cf[4] = { df[0], df[1], df[2], df[3] };
+  // the half-sample planes of the two references (in a filter: once per frame, reused by the neighbouring output frames)
+  unsigned char *dh[2];
+  for (int i = 0; i < 2; i++)
+    if (!(dh[i] = (unsigned char *)g_hp[i].get(mvc_fdi::halfpel_bytes(a))))
+      return -2;
   double ms = 0;
   int rc = mvc::leased_call(nullptr, 0, [&](cudaStream_t st) {
-    mvc_fdi::pass(pass, cf, dvb, dvf, dwin, dout, a, st);
+    mvc_fdi::halfpel(cf[0], dh[0], a, st);
+    mvc_fdi::halfpel(cf[2], dh[1], a, st);
+    mvc_fdi::pass(pass, cf, dh[1], dh[0], dvb, dvf, dwin, dout, a, st);
     if (iters > 0)
     {
       cudaStreamSynchronize(st); // warm-up done
-      const auto t0 = std::chrono::steady_clock::now();
+      auto t0 = std::chrono::steady_clock::now();
       for (int i = 0; i < iters; i++)
-        mvc_fdi::pass(pass, cf, dvb, dvf, dwin, dout, a, st);
+        mvc_fdi::pass(pass, cf, dh[1], dh[0], dvb, dvf, dwin, dout, a, st);
       cudaStreamSynchronize(st);
       ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+      t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < iters; i++)
+        mvc_fdi::halfpel(cf[i & 1 ? 2 : 0], dh[i & 1], a, st);
+      cudaStreamSynchronize(st);
+      g_hp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
     }
     return 0;
   }, true);
@@ -114,4 +127,9 @@ extern "C" int mvcuda_fdi_pass_host(const MvCudaFdiParams *p, int pass, const vo
   if (ms_per_iter)
     *ms_per_iter = ms;
   return cudaMemcpy(out, dout, fbytes, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -2;
+}
+
+extern "C" double mvcuda_fdi_halfpel_ms()
+{
+  return g_hp_ms;
 }

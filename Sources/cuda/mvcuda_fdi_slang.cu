@@ -8,14 +8,27 @@
 
 namespace mvc_fdi
 {
-  void pass(int which, const unsigned char *const frames[4], const int *vb, const int *vf, const float *win,
-    unsigned char *out, const FdiArgs &args, cudaStream_t st)
+  void pass(int which, const unsigned char *const frames[4], const unsigned char *hb, const unsigned char *hf,
+    const int *vb, const int *vf, const float *win, unsigned char *out, const FdiArgs &args, cudaStream_t st)
   {
     mvg::Args a;
     a.ro("f0", (const unsigned *)frames[0]).ro("f1", (const unsigned *)frames[1]).ro("f2", (const unsigned *)frames[2])
-      .ro("f3", (const unsigned *)frames[3]).ro("vb", vb).ro("vf", vf).ro("win", win).rw("outw", (unsigned *)out)
-      .val("a", args);
+      .ro("f3", (const unsigned *)frames[3]).ro("vb", vb).ro("vf", vf).ro("win", win).ro("hb", (const unsigned *)hb)
+      .ro("hf", (const unsigned *)hf).rw("outw", (unsigned *)out).val("a", args);
     const dim3 grid((args.w + 31) / 32, (args.h + 31) / 32, 3);
     mvg::dispatch(which == 1 ? MVG_KERNEL(k_fdi_p1_u8) : MVG_KERNEL(k_fdi_p2_u8), grid, dim3(256), st, a);
+  }
+
+  size_t halfpel_bytes(const FdiArgs &a)
+  {
+    return 4 * ((size_t)(a.w + 8) * (a.h + 8) + 2 * (size_t)(a.w / 2 + 8) * (a.h / a.cy + 8));
+  }
+
+  void halfpel(const unsigned char *frame, unsigned char *hp, const FdiArgs &args, cudaStream_t st)
+  {
+    mvg::Args a;
+    a.ro("f1", (const unsigned *)frame).rw("outw", (unsigned *)hp).val("a", args);
+    const dim3 grid(((args.w + 8) / 4 + 63) / 64, (args.h + 8 + 3) / 4, 12);
+    mvg::dispatch(MVG_KERNEL(k_fdi_hp_u8), grid, dim3(256), st, a);
   }
 }

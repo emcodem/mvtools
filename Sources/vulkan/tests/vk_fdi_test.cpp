@@ -26,6 +26,7 @@ namespace
   struct Ctx
   {
     decltype(&mvcuda_fdi_pass_host) pass = nullptr;
+    decltype(&mvcuda_fdi_halfpel_ms) hp_ms = nullptr;
     std::string dir, tag;
     int W = 0, H = 0, cy = 1, BX = 0, BY = 0;
     size_t fbytes = 0;
@@ -209,6 +210,7 @@ namespace
     const std::vector<uint8_t> *f1[4] = { &e[0], &e[1], &e[2], nullptr };
     const std::vector<uint8_t> *f2[4] = { &e[0], &e[1], &e[2], &e[1] };
     double med[2] = {};
+    std::vector<double> hv;
     for (int pass = 1; pass <= 2; pass++)
     {
       std::vector<double> v;
@@ -220,12 +222,23 @@ namespace
           return 3;
         v.push_back(ms);
         std::printf("pass %d repeat %d: %.4f ms per dispatch\n", pass, r, ms);
+        if (c.hp_ms)
+        {
+          hv.push_back(c.hp_ms());
+          std::printf("prepass (half-sample planes, per frame) repeat %d: %.4f ms\n", r, hv.back());
+        }
       }
       std::sort(v.begin(), v.end());
       med[pass - 1] = v[v.size() / 2];
       std::printf("pass %d median %.4f ms\n", pass, med[pass - 1]);
     }
     std::printf("sum of the medians %.4f ms\n", med[0] + med[1]);
+    if (!hv.empty())
+    {
+      std::sort(hv.begin(), hv.end());
+      const double h = hv[hv.size() / 2];
+      std::printf("prepass median %.4f ms per frame; sum with 2 prepasses (one per pass) %.4f ms\n", h, med[0] + med[1] + 2 * h);
+    }
     return 0;
   }
 }
@@ -243,6 +256,7 @@ int main(int argc, char **argv)
   Ctx c;
   void *lib = dynlib::open(argv[1]);
   c.pass = lib ? reinterpret_cast<decltype(c.pass)>(dynlib::symbol(lib, "mvcuda_fdi_pass_host")) : nullptr;
+  c.hp_ms = lib ? reinterpret_cast<decltype(c.hp_ms)>(dynlib::symbol(lib, "mvcuda_fdi_halfpel_ms")) : nullptr;
   if (!c.pass)
   {
     std::printf("cannot load the library\n");

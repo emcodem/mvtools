@@ -929,6 +929,8 @@ typedef struct
 // 0 done, -1 no device, -2 error, -4 bad arguments. Test entry point.
 MVCUDA_API int mvcuda_fdi_pass_host(const MvCudaFdiParams *p, int pass, const void *const frames[4], const int *vb,
   const int *vf, void *out, int iters, double *ms_per_iter);
+// ms per frame of the half-sample plane prepass (one reference frame), measured by the last timed mvcuda_fdi_pass_host
+MVCUDA_API double mvcuda_fdi_halfpel_ms(void);
 
 #ifdef __cplusplus
 }

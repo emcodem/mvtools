@@ -13,6 +13,11 @@ namespace mvc_fdi
 
   // frames: pass 1 E(n-1), E(n), E(n+1), unused; pass 2 C(n-1), C(n), C(n+1), E(n); each one device buffer (8-bit planar)
   // vb, vf: int32 (by, bx, 3) vector sets; win: the 56 window floats; out: one frame
-  void pass(int which, const unsigned char *const frames[4], const int *vb, const int *vf, const float *win,
-    unsigned char *out, const FdiArgs &a, cudaStream_t st);
+  // hb / hf: the half-sample planes (halfpel) of frames[2] / frames[0]
+  void pass(int which, const unsigned char *const frames[4], const unsigned char *hb, const unsigned char *hf,
+    const int *vb, const int *vf, const float *win, unsigned char *out, const FdiArgs &a, cudaStream_t st);
+
+  // the 4 half-sample phase sets of one frame, each its 3 planes padded by 4 samples on every side (halfpel_bytes)
+  size_t halfpel_bytes(const FdiArgs &a);
+  void halfpel(const unsigned char *frame, unsigned char *hp, const FdiArgs &a, cudaStream_t st);
 }

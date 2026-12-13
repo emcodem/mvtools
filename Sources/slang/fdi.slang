@@ -114,6 +114,66 @@ int fdi_wsample(RoBuf<uint> f, int off, int pw, int ph, int hy, int hx)
     return fdi_wiener6(v[0], v[1], v[2], v[3], v[4], v[5]);
 }
 
+// ---- half-sample planes of a reference frame (prepass, once per frame) -------------------------------------------------------
+// Layout: 4 phase sets (q = 2 * (hy & 1) + (hx & 1)), each the 3 planes padded by 4 samples on every side ((pw + 8) x (ph + 8),
+// padded sample (r, c) = fdi_wsample at (2 r + oy, 2 c + ox)). Outside the padding every position gives the value of the
+// nearest padded one (all filter taps are clamped to the same edge row / column there), so a fetch clamps r, c to the padding.
+
+void fdi_hp_geom(FdiArgs a, int p, out int poff, out int tot)
+{
+    const int cw = a.w / 2 + 8, ch = a.h / a.cy + 8;
+    const int ly = (a.w + 8) * (a.h + 8);
+    poff = p == 0 ? 0 : ly + (p - 1) * cw * ch;
+    tot = ly + 2 * cw * ch;
+}
+
+int fdi_hps(RoBuf<uint> hp, int poff, int tot, int pw, int ph, int hy, int hx)
+{
+    const int q = ((hy & 1) << 1) | (hx & 1);
+    const int r = clamp(hy >> 1, -4, ph + 3), c = clamp(hx >> 1, -4, pw + 3);
+    return int(fdi_byte(hp, q * tot + poff + (r + 4) * (pw + 8) + c + 4));
+}
+
+// prepass: 256 threads = 4 padded rows x 64 words; gid.z = 3 * q + plane
+[shader("compute")] [numthreads(256, 1, 1)]
+void k_fdi_hp_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<uint> f1, uniform RwBuf<uint> outw,
+    uniform FdiArgs a)
+{
+    const int q = int(gid.z) / 3, p = int(gid.z) - 3 * q;
+    int off, pw, ph, poff, tot;
+    fdi_plane(a, p, off, pw, ph);
+    fdi_hp_geom(a, p, poff, tot);
+    const int rr = int(gid.y) * 4 + (int(tid.x) >> 6), j = (int(gid.x) * 64 + (int(tid.x) & 63)) * 4;
+    if (rr < ph + 8 && j < pw + 8)
+    {
+        // the 4 samples of the word share their taps: the sharp filter of every column / row is done once (same values as
+        // fdi_wsample at each position)
+        const int r = rr - 4, c = j - 4;
+        int v[9];
+        [ForceUnroll]
+        for (int m = 0; m < 9; m++)
+        {
+            const int cc = c - 2 + m;
+            if (q == 0 || q == 1)
+                v[m] = fdi_pix(f1, off, pw, ph, r, cc);
+            else if (q == 3 || (m >= 2 && m < 6))
+                v[m] = fdi_wiener6(fdi_pix(f1, off, pw, ph, r - 2, cc), fdi_pix(f1, off, pw, ph, r - 1, cc),
+                    fdi_pix(f1, off, pw, ph, r, cc), fdi_pix(f1, off, pw, ph, r + 1, cc), fdi_pix(f1, off, pw, ph, r + 2, cc),
+                    fdi_pix(f1, off, pw, ph, r + 3, cc));
+            else
+                v[m] = 0;
+        }
+        uint word = 0u;
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+        {
+            const int s = (q & 1) != 0 ? fdi_wiener6(v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 4], v[k + 5]) : v[k + 2];
+            word |= uint(s) << uint(8 * k);
+        }
+        outw[(q * tot + poff + rr * (pw + 8) + j) >> 2] = word;
+    }
+}
+
 // weight of a vector by its block difference (th <= 2560: 256 * th^2 stays inside 32 bits)
 int fdi_dw(int th, int sad)
 {
@@ -136,23 +196,79 @@ int2 fdi_vec(FdiArgs a, int p, RoBuf<int> v, int blk)
     return int2(vx, vy);
 }
 
+// ---- per workgroup block table: the blend weights and vectors of every block the tile's region touches ----------------------
+// 16 block rows x 12 block columns from (bty0, btx0) = (max(y0 - 9, 0) / sy - 1, max(x0 - 3, 0) / sx - 1); 3 words per block:
+//   w0 = nb | nf << 9 | (backward usable for bc) << 18 | (forward usable for fc) << 19, w1 / w2 = backward / forward vector
+//   (x in the low, y in the high 16 bits, half samples of the plane).
+#define FDI_BTR 16
+#define FDI_BTC 12
+groupshared uint sh_bt[FDI_BTR * FDI_BTC * 3];
+
+int2 fdi_bt_base(FdiArgs a, int p, uint3 gid)
+{
+    const int sx = p != 0 ? 4 : 8, sy = p != 0 ? 8 / a.cy : 8;
+    return int2(max(int(gid.y) * FDI_TILE - 9, 0) / sy - 1, max(int(gid.x) * FDI_TILE - 3, 0) / sx - 1);
+}
+
+uint fdi_v16(int2 v)
+{
+    return (uint(v.x) & 0xffffu) | (uint(v.y) << 16);
+}
+
+int2 fdi_unv16(uint w)
+{
+    return int2(int(w << 16) >> 16, int(w) >> 16);
+}
+
+// all threads call it, then a barrier
+void fdi_bt_fill(uint tid, uint3 gid, FdiArgs a, RoBuf<int> vb, RoBuf<int> vf)
+{
+    const int t = int(tid);
+    if (t < FDI_BTR * FDI_BTC)
+    {
+        const int p = int(gid.z);
+        const int2 b0 = fdi_bt_base(a, p, gid);
+        const int by = b0.x + t / FDI_BTC, bx = b0.y + t % FDI_BTC;
+        uint w0 = 0u, w1 = 0u, w2 = 0u;
+        if (by >= 0 && by < a.by && bx >= 0 && bx < a.bx)
+        {
+            const int blk = by * a.bx + bx;
+            const int sadb = vb[blk * 3 + 2], sadf = vf[blk * 3 + 2];
+            const int wb = a.use_b != 0 ? fdi_dw(a.th, sadb) : 0, wf = a.use_f != 0 ? fdi_dw(a.th, sadf) : 0;
+            const int ws = wb + wf + 257;
+            const int nb = wb * 256 / ws, nf = wf * 256 / ws;
+            const bool ucb = a.use_b != 0 && sadb <= 40000, ucf = a.use_f != 0 && sadf <= 40000;
+            w0 = uint(nb) | (uint(nf) << 9) | (ucb ? 1u << 18 : 0u) | (ucf ? 1u << 19 : 0u);
+            w1 = fdi_v16(fdi_vec(a, p, vb, blk));
+            w2 = fdi_v16(fdi_vec(a, p, vf, blk));
+        }
+        sh_bt[t * 3] = w0;
+        sh_bt[t * 3 + 1] = w1;
+        sh_bt[t * 3 + 2] = w2;
+    }
+}
+
 // Overlapped block compensation at plane sample (Y, X): the weighted sum over the 4 neighbouring blocks (cos^2 windows,
 // float, the order of the 4 parts and the plain multiply-add rounding matter) of
 //   deg: the cur / backward / forward blend of the vector weights,
 //   bc, fc (only when wantc): the backward / forward compensated value, or cur where that vector is not usable.
-// fcur = the frame itself, fb / ff = the backward (next frame) / forward (previous frame) reference.
-void fdi_obmc(FdiArgs a, int p, int pw, int ph, int off, int Y, int X, RoBuf<uint> fcur, RoBuf<uint> fb, RoBuf<uint> ff,
-    RoBuf<int> vb, RoBuf<int> vf, RoBuf<float> win, bool wantc, out int deg, out int bcv, out int fcv)
+// fcur = the frame itself, hb / hf = the half-sample planes of the backward (next frame) / forward (previous frame)
+// reference; the block weights and vectors come from the block table (b0 = its base).
+void fdi_obmc(FdiArgs a, int p, int pw, int ph, int off, int Y, int X, RoBuf<uint> fcur, RoBuf<uint> hb, RoBuf<uint> hf,
+    int2 b0, RoBuf<float> win, bool wantc, out int deg, out int bcv, out int fcv)
 {
-    const int sx = p != 0 ? 4 : 8, sy = p != 0 ? 8 / a.cy : 8;
+    const int lsx = p != 0 ? 2 : 3, lsy = p != 0 && a.cy == 2 ? 2 : 3;
+    const int sx = 1 << lsx, sy = 1 << lsy;
     const int wxo = p != 0 ? 32 : 0, wyo = p != 0 ? 40 : 16;
+    int poff, tot;
+    fdi_hp_geom(a, p, poff, tot);
     const int cur = fdi_pix(fcur, off, pw, ph, Y, X);
     float acc_d = 0.0, acc_b = 0.0, acc_f = 0.0, sw = 0.0;
     [ForceUnroll]
     for (int part = 0; part < 4; part++)
     {
         const int dy = part >> 1, dx = part & 1;
-        const int by = Y / sy - dy, bx = X / sx - dx;
+        const int by = (Y >> lsy) - dy, bx = (X >> lsx) - dx;   // Y, X >= 0: the block steps are powers of 2
         const bool ok = by >= 0 && by < a.by && bx >= 0 && bx < a.bx;
         const int byc = clamp(by, 0, a.by - 1), bxc = clamp(bx, 0, a.bx - 1);
         const float gy = win[wyo + clamp(Y - byc * sy, 0, 2 * sy - 1)] * (by >= 0 && by < a.by ? 1.0 : 0.0);
@@ -160,22 +276,20 @@ void fdi_obmc(FdiArgs a, int p, int pw, int ph, int off, int Y, int X, RoBuf<uin
         const float w = gy * gx;
         if (ok)
         {
-            const int blk = byc * a.bx + bxc;
-            const int sadb = vb[blk * 3 + 2], sadf = vf[blk * 3 + 2];
-            const int wb = a.use_b != 0 ? fdi_dw(a.th, sadb) : 0, wf = a.use_f != 0 ? fdi_dw(a.th, sadf) : 0;
-            const int ws = wb + wf + 257;
-            const int nb = wb * 256 / ws, nf = wf * 256 / ws, ns = 256 - nb - nf;
-            const bool ucb = wantc && a.use_b != 0 && sadb <= 40000, ucf = wantc && a.use_f != 0 && sadf <= 40000;
+            const int e = ((by - b0.x) * FDI_BTC + (bx - b0.y)) * 3;
+            const uint w0 = sh_bt[e];
+            const int nb = int(w0 & 511u), nf = int((w0 >> 9) & 511u), ns = 256 - nb - nf;
+            const bool ucb = wantc && (w0 & (1u << 18)) != 0u, ucf = wantc && (w0 & (1u << 19)) != 0u;
             int rb = 0, rf = 0;
             if (nb != 0 || ucb)
             {
-                const int2 v = fdi_vec(a, p, vb, blk);
-                rb = fdi_wsample(fb, off, pw, ph, 2 * Y + v.y, 2 * X + v.x);
+                const int2 v = fdi_unv16(sh_bt[e + 1]);
+                rb = fdi_hps(hb, poff, tot, pw, ph, 2 * Y + v.y, 2 * X + v.x);
             }
             if (nf != 0 || ucf)
             {
-                const int2 v = fdi_vec(a, p, vf, blk);
-                rf = fdi_wsample(ff, off, pw, ph, 2 * Y + v.y, 2 * X + v.x);
+                const int2 v = fdi_unv16(sh_bt[e + 2]);
+                rf = fdi_hps(hf, poff, tot, pw, ph, 2 * Y + v.y, 2 * X + v.x);
             }
             const int d = (cur * ns + rb * nb + rf * nf + 128) >> 8;
             acc_d += w * float(d);
@@ -191,7 +305,7 @@ void fdi_obmc(FdiArgs a, int p, int pw, int ph, int off, int Y, int X, RoBuf<uin
 
 // pass 1, stages deg (dbg 1) and blend of deg with the frame (dbg 2): 4 samples per thread, no shared memory
 void fdi_p1_deg_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1, RoBuf<uint> f2, RoBuf<int> vb,
-    RoBuf<int> vf, RoBuf<float> win, RwBuf<uint> outw)
+    RoBuf<int> vf, RoBuf<float> win, RoBuf<uint> hpb, RoBuf<uint> hpf, RwBuf<uint> outw)
 {
     const int p = int(gid.z);
     int off, pw, ph;
@@ -204,7 +318,7 @@ void fdi_p1_deg_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint>
         for (int k = 0; k < 4; k++)
         {
             int deg, bc, fc;
-            fdi_obmc(a, p, pw, ph, off, y, x + k, f1, f2, f0, vb, vf, win, false, deg, bc, fc);
+            fdi_obmc(a, p, pw, ph, off, y, x + k, f1, hpb, hpf, fdi_bt_base(a, p, gid), win, false, deg, bc, fc);
             int o = deg;
             if (a.dbg == 2)
                 o = (deg * 24576 + fdi_pix(f1, off, pw, ph, y, x + k) * 8192 + 16384) >> 15;
@@ -255,7 +369,7 @@ int fdi_med3(int u, int a, int d)
 }
 
 void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1, RoBuf<uint> f2, RoBuf<int> vb,
-    RoBuf<int> vf, RoBuf<float> win, RwBuf<uint> outw)
+    RoBuf<int> vf, RoBuf<float> win, RoBuf<uint> hpb, RoBuf<uint> hpf, RwBuf<uint> outw)
 {
     const int p = int(gid.z);
     int off, pw, ph;
@@ -267,7 +381,8 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
     const int flo = (y0 - 9 + par) >> 1;
     const int t = int(tid);
 
-    // 1. proc: real lines = the frame, new lines = merge(deg, frame)
+    // 1. proc: real lines = the frame, new lines = merge(deg, frame); for dbg 0 the same compensation also gives the
+    //    clamp neighbours bc, fc of the output tile (all its lines), kept in sh_reg (bc | fc << 8, 32 x 32)
     if (live)
     {
         for (int i = t; i < FDI_PR * FDI_PC; i += 256)
@@ -278,11 +393,16 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
             if (y >= 0 && y < ph && x >= 0 && x < pw)
             {
                 v = fdi_pix(f1, off, pw, ph, y, x);
-                if ((y & 1) != par)
+                const bool nl = (y & 1) != par;
+                const bool wc = a.dbg == 0 && ry >= 9 && ry < 9 + FDI_TILE && rx >= 3 && rx < 3 + FDI_TILE;
+                if (nl || wc)
                 {
                     int deg, bc, fc;
-                    fdi_obmc(a, p, pw, ph, off, y, x, f1, f2, f0, vb, vf, win, false, deg, bc, fc);
-                    v = (deg * 24576 + v * 8192 + 16384) >> 15;
+                    fdi_obmc(a, p, pw, ph, off, y, x, f1, hpb, hpf, fdi_bt_base(a, p, gid), win, wc, deg, bc, fc);
+                    if (nl)
+                        v = (deg * 24576 + v * 8192 + 16384) >> 15;
+                    if (wc)
+                        sh_reg[(ry - 9) * FDI_TILE + rx - 3] = uint(bc) | (uint(fc) << 8);
                 }
             }
             sh_proc[i] = uint(clamp(v, 0, 255));
@@ -466,9 +586,9 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
                     int o = clamp(int(floor(float(l1) + float(l1 - rg) * 1.2 + 0.5)), 0, 255);
                     if (a.dbg == 0)
                     {
-                        int deg, bc, fc;
+                        const uint cw = sh_reg[ty * FDI_TILE + tx + k];
+                        const int bc = int(cw & 255u), fc = int(cw >> 8);
                         const int cur = fdi_pix(f1, off, pw, ph, y, gx);
-                        fdi_obmc(a, p, pw, ph, off, y, gx, f1, f2, f0, vb, vf, win, true, deg, bc, fc);
                         o = clamp(o, min(min(cur, bc), fc), max(max(cur, bc), fc));
                     }
                     word |= uint(o) << uint(8 * k);
@@ -481,24 +601,27 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
 
 // keeps the whole parameter list alive (the buffers are bound in order); never true
 void fdi_touch(FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f2, RoBuf<uint> f3, RoBuf<int> vb, RoBuf<int> vf, RoBuf<float> win,
-    RwBuf<uint> outw)
+    RoBuf<uint> hb, RoBuf<uint> hf, RwBuf<uint> outw)
 {
     if (a.dbg == 0x7fffffff)
-        outw[0] = f0[0] + f2[0] + f3[0] + uint(vb[0] + vf[0]) + asuint(win[0]);
+        outw[0] = f0[0] + f2[0] + f3[0] + uint(vb[0] + vf[0]) + asuint(win[0]) + hb[0] + hf[0];
 }
 
+// hb / hf: the half-sample planes (k_fdi_hp_u8) of f2 / f0
 [shader("compute")] [numthreads(256, 1, 1)]
 void k_fdi_p1_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<uint> f0, uniform RoBuf<uint> f1,
     uniform RoBuf<uint> f2, uniform RoBuf<uint> f3, uniform RoBuf<int> vb, uniform RoBuf<int> vf, uniform RoBuf<float> win,
-    uniform RwBuf<uint> outw, uniform FdiArgs a)
+    uniform RoBuf<uint> hb, uniform RoBuf<uint> hf, uniform RwBuf<uint> outw, uniform FdiArgs a)
 {
+    fdi_bt_fill(tid.x, gid, a, vb, vf);
+    GroupMemoryBarrierWithGroupSync();
     if (a.dbg == 1 || a.dbg == 2)
-        fdi_p1_deg_body(tid.x, gid, a, f0, f1, f2, vb, vf, win, outw);
+        fdi_p1_deg_body(tid.x, gid, a, f0, f1, f2, vb, vf, win, hb, hf, outw);
     else if (a.dbg == 3 || a.dbg == 4 || a.dbg == 0)
-        fdi_p1_l1_body(tid.x, gid, a, f0, f1, f2, vb, vf, win, outw);
+        fdi_p1_l1_body(tid.x, gid, a, f0, f1, f2, vb, vf, win, hb, hf, outw);
     else
         fdi_copy_body(tid.x, gid, a, f1, outw);
-    fdi_touch(a, f0, f2, f3, vb, vf, win, outw);
+    fdi_touch(a, f0, f2, f3, vb, vf, win, hb, hf, outw);
 }
 
 // ---- pass 2: stabilise (degrain of the pass 1 frame), then keep only the shimmer fixes of the difference to the source --------
@@ -532,7 +655,7 @@ int fdi_pk(int lo, int hi)
 }
 
 void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1, RoBuf<uint> f2, RoBuf<uint> f3,
-    RoBuf<int> vb, RoBuf<int> vf, RoBuf<float> win, RwBuf<uint> outw)
+    RoBuf<int> vb, RoBuf<int> vf, RoBuf<float> win, RoBuf<uint> hpb, RoBuf<uint> hpf, RwBuf<uint> outw)
 {
     const int p = int(gid.z);
     int off, pw, ph;
@@ -552,7 +675,7 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
             if (y >= 0 && y < ph && x >= 0 && x < pw)
             {
                 int deg, bc, fc;
-                fdi_obmc(a, p, pw, ph, off, y, x, f1, f2, f0, vb, vf, win, false, deg, bc, fc);
+                fdi_obmc(a, p, pw, ph, off, y, x, f1, hpb, hpf, fdi_bt_base(a, p, gid), win, false, deg, bc, fc);
                 const int stb = clamp(deg, 0, 255);
                 const int diff = clamp(fdi_pix(f3, off, pw, ph, y, x) - stb + 128, 0, 255);
                 v = fdi_pk(stb, diff);
@@ -675,11 +798,13 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
 [shader("compute")] [numthreads(256, 1, 1)]
 void k_fdi_p2_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<uint> f0, uniform RoBuf<uint> f1,
     uniform RoBuf<uint> f2, uniform RoBuf<uint> f3, uniform RoBuf<int> vb, uniform RoBuf<int> vf, uniform RoBuf<float> win,
-    uniform RwBuf<uint> outw, uniform FdiArgs a)
+    uniform RoBuf<uint> hb, uniform RoBuf<uint> hf, uniform RwBuf<uint> outw, uniform FdiArgs a)
 {
+    fdi_bt_fill(tid.x, gid, a, vb, vf);
+    GroupMemoryBarrierWithGroupSync();
     if (a.dbg == 5 || a.dbg == 0)
-        fdi_p2_body(tid.x, gid, a, f0, f1, f2, f3, vb, vf, win, outw);
+        fdi_p2_body(tid.x, gid, a, f0, f1, f2, f3, vb, vf, win, hb, hf, outw);
     else
         fdi_copy_body(tid.x, gid, a, f1, outw);
-    fdi_touch(a, f0, f2, f3, vb, vf, win, outw);
+    fdi_touch(a, f0, f2, f3, vb, vf, win, hb, hf, outw);
 }
