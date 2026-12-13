@@ -38,6 +38,24 @@ void fdi_plane(FdiArgs a, int p, out int off, out int pw, out int ph)
     off = p == 0 ? 0 : (a.w * a.h + (p - 1) * cw * ch);
 }
 
+// the 32 x 32 tile (x, y, plane) of workgroup g of a one-dimensional grid: the luma tiles, then those of each chroma plane
+// (no workgroups outside a plane)
+uint3 fdi_tile(FdiArgs a, uint g)
+{
+    const int tx = (a.w + 31) >> 5, ty = (a.h + 31) >> 5;
+    const int cx = (a.w / 2 + 31) >> 5, cty = (a.h / a.cy + 31) >> 5;
+    int i = int(g), p = 0, nx = tx;
+    if (i >= tx * ty)
+    {
+        i -= tx * ty;
+        p = 1 + (i >= cx * cty ? 1 : 0);
+        i -= (p - 1) * cx * cty;
+        nx = cx;
+    }
+    const int y = i / nx;
+    return uint3(uint(i - y * nx), uint(y), uint(p));
+}
+
 uint fdi_byte(RoBuf<uint> f, int i)
 {
     return (f[i >> 2] >> uint((i & 3) * 8)) & 255u;
@@ -755,10 +773,11 @@ void fdi_touch(FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f2, RoBuf<uint> f3, RoBuf<
 
 // hb / hf: the half-sample planes (k_fdi_hp_u8) of f2 / f0
 [shader("compute")] [numthreads(256, 1, 1)]
-void k_fdi_p1_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<uint> f0, uniform RoBuf<uint> f1,
+void k_fdi_p1_u8(uint3 tid : SV_GroupThreadID, uint3 gl : SV_GroupID, uniform RoBuf<uint> f0, uniform RoBuf<uint> f1,
     uniform RoBuf<uint> f2, uniform RoBuf<uint> f3, uniform RoBuf<int> vb, uniform RoBuf<int> vf, uniform RoBuf<float> win,
     uniform RoBuf<uint> hb, uniform RoBuf<uint> hf, uniform RwBuf<uint> outw, uniform FdiArgs a)
 {
+    const uint3 gid = fdi_tile(a, gl.x);
     fdi_bt_fill(tid.x, gid, a, vb, vf, win);
     GroupMemoryBarrierWithGroupSync();
     if (a.dbg == 1 || a.dbg == 2)
@@ -957,10 +976,11 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
 }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void k_fdi_p2_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<uint> f0, uniform RoBuf<uint> f1,
+void k_fdi_p2_u8(uint3 tid : SV_GroupThreadID, uint3 gl : SV_GroupID, uniform RoBuf<uint> f0, uniform RoBuf<uint> f1,
     uniform RoBuf<uint> f2, uniform RoBuf<uint> f3, uniform RoBuf<int> vb, uniform RoBuf<int> vf, uniform RoBuf<float> win,
     uniform RoBuf<uint> hb, uniform RoBuf<uint> hf, uniform RwBuf<uint> outw, uniform FdiArgs a)
 {
+    const uint3 gid = fdi_tile(a, gl.x);
     fdi_bt_fill(tid.x, gid, a, vb, vf, win);
     GroupMemoryBarrierWithGroupSync();
     if (a.dbg == 5 || a.dbg == 0)
