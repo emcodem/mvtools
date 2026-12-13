@@ -261,6 +261,12 @@ Speed steps: todo_performance.md.
 - Release timing 2026-12-01 vs 2026-11-27: Placebo PAL 11.4 -> 11.6 s, HD 8.5 -> 9.0 s (dominated by the CPU noise
   clip and noisy; check with repeated runs). HD QTGMC Slow about 3 % slower with the cooperative launch on the 5090:
   not explained.
+- Benchmark results do not say which build made them (2026-12-13: a user's RTX 5050 UConvert result could only be
+  matched to its package by the zip's sha256). Plan: the build writes the git commit and release tag into
+  mvtools_gpu.dll and mvtools_cuda.dll, and both report them in the `mvtools GPU devices:` line; the UConvert bench
+  (and the other benches) record `build: {commit, tag, dll md5}` in every result; a save script files results under
+  `profile\bench_archive\<bench>\<commit-or-tag>\` and keeps an `index.csv` (bench, commit, tag, GPU, date, fps per
+  stage).
 
 ## Build / code hygiene
 
