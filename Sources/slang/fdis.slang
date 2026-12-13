@@ -717,6 +717,46 @@ int fdis_sadf(RoBuf<uint> ref, int off, int pitch, int cy, int cx, int dqx, int 
     return sad;
 }
 
+// fdis_sad at the plane borders: the clamped bilinear equals the unclamped one on the plane extended by edge replication
+// (a clamped position falls on two equal samples or carries weight 0 on the other), so the rows of the fast form are
+// built from single samples at clamped positions
+int fdis_sadc(RoBuf<uint> ref, int off, int pitch, int pw, int ph, int cy, int cx, int dqx, int dqy, int cb)
+{
+    const uint fx = uint(dqx & 3), fy = uint(dqy & 3);
+    const int x0 = cx + (dqx >> 2), y0 = cy + (dqy >> 2);
+    uint hp0 = 0u, hp1 = 0u, hp2 = 0u, hp3 = 0u;
+    int sad = 0;
+    [ForceUnroll]
+    for (int r = 0; r <= 8; r++)
+    {
+        const int yy = clamp(y0 + r, 0, ph - 1);
+        uint q[9];
+        [ForceUnroll]
+        for (int c = 0; c < 9; c++)
+            q[c] = uint(fdis_p(ref, off, pitch, yy, clamp(x0 + c, 0, pw - 1)));
+        const uint h0 = (q[0] | (q[1] << 16u)) * (4u - fx) + (q[1] | (q[2] << 16u)) * fx;
+        const uint h1 = (q[2] | (q[3] << 16u)) * (4u - fx) + (q[3] | (q[4] << 16u)) * fx;
+        const uint h2 = (q[4] | (q[5] << 16u)) * (4u - fx) + (q[5] | (q[6] << 16u)) * fx;
+        const uint h3 = (q[6] | (q[7] << 16u)) * (4u - fx) + (q[7] | (q[8] << 16u)) * fx;
+        if (r > 0)
+        {
+            const int c = cb + 4 * (r - 1);
+            const uint v0 = hp0 * (4u - fy) + h0 * fy, v1 = hp1 * (4u - fy) + h1 * fy, v2 = hp2 * (4u - fy) + h2 * fy,
+                v3 = hp3 * (4u - fy) + h3 * fy;
+            const uint c0 = it_cur[c], c1 = it_cur[c + 1], c2 = it_cur[c + 2], c3 = it_cur[c + 3];
+            sad += abs(int(v0 & 0xffffu) - int(c0 & 0xffffu)) + abs(int(v0 >> 16u) - int(c0 >> 16u)) +
+                abs(int(v1 & 0xffffu) - int(c1 & 0xffffu)) + abs(int(v1 >> 16u) - int(c1 >> 16u)) +
+                abs(int(v2 & 0xffffu) - int(c2 & 0xffffu)) + abs(int(v2 >> 16u) - int(c2 >> 16u)) +
+                abs(int(v3 & 0xffffu) - int(c3 & 0xffffu)) + abs(int(v3 >> 16u) - int(c3 >> 16u));
+        }
+        hp0 = h0;
+        hp1 = h1;
+        hp2 = h2;
+        hp3 = h3;
+    }
+    return sad;
+}
+
 // the SAD of fdis_sad, by the fast form when no read clamps
 int fdis_sadq(RoBuf<uint> cur, RoBuf<uint> ref, int off, int pitch, int pw, int ph, int lev, int cy, int cx, int vx, int vy,
     int cb)
@@ -726,7 +766,7 @@ int fdis_sadq(RoBuf<uint> cur, RoBuf<uint> ref, int off, int pitch, int pw, int 
     if (cy >= 0 && cx >= 0 && cy + 7 <= ph - 1 && cx + 7 <= pw - 1 && 4 * cy + dqy >= 0 && 4 * cx + dqx >= 0 &&
         4 * (cy + 7) + dqy < 4 * (ph - 1) && 4 * (cx + 7) + dqx < 4 * (pw - 1))
         return fdis_sadf(ref, off, pitch, cy, cx, dqx, dqy, cb);
-    return fdis_sad(cur, ref, off, pitch, pw, ph, lev, cy, cx, vx, vy);
+    return fdis_sadc(ref, off, pitch, pw, ph, cy, cx, dqx, dqy, cb);
 }
 
 [shader("compute")] [numthreads(256, 1, 1)]
