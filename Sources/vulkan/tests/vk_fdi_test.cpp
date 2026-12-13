@@ -390,8 +390,8 @@ namespace
       v.push_back(ms);
       std::printf("repeat %d: %.4f ms per production set\n", r, ms);
       if (c.stage_ms)
-        std::printf("  stages alone (ms): sc %.4f proj %.4f fs %.4f l4 %.4f\n", c.stage_ms(0), c.stage_ms(1), c.stage_ms(2),
-          c.stage_ms(3));
+        std::printf("  stages alone (ms): sc %.4f proj %.4f fs %.4f l4 %.4f it %.4f\n", c.stage_ms(0), c.stage_ms(1),
+          c.stage_ms(2), c.stage_ms(3), c.stage_ms(4));
     }
     std::sort(v.begin(), v.end());
     std::printf("median %.4f ms per production set\n", v[v.size() / 2]);

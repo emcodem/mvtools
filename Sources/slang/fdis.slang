@@ -23,6 +23,8 @@
 //                vector, then the zero vector).
 //   k_fdis_l4:   level 4 global vector (median of the exhaustive results) and the two level 4 iterations, one workgroup per
 //                direction.
+//   k_fdis_it:   one iteration of a level 3 .. 0 (one dispatch per iteration, 16 nodes per workgroup, 16 lanes per node, one
+//                candidate per lane, first strict minimum wins); the level buffer holds the field after every iteration.
 // Directions: 0 = backward (frame n against n + 1), 1 = forward (frame n against n - 1).
 
 import mvc_common;
@@ -31,7 +33,7 @@ struct FdisArgs
 {
     int w, h;    // luma size (multiples of 8)
     int dbg;     // stage select (0: production)
-    int pad;
+    int dstride;     // ints per direction in the level buffer (level 4 iterations, then levels 3 .. 0)
     int bx, by;      // block grid of the vector fields (8 x 8 blocks, step 8, 16 x 16 measuring windows)
     int n4x, n4y;    // node grid of the coarsest level (level 4: stride 16 blocks, first node at block 7)
 };
@@ -631,10 +633,164 @@ void k_fdis_l4(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoB
                 const int nd2 = ch * 32 + t;
                 l4_vx[wr + nd2] = l4_cx[8 * t + bj];
                 l4_vy[wr + nd2] = l4_cy[8 * t + bj];
-                l4[2 * ((dir * 2 + it) * n4 + nd2)] = l4_cx[8 * t + bj];
-                l4[2 * ((dir * 2 + it) * n4 + nd2) + 1] = l4_cy[8 * t + bj];
+                l4[dir * a.dstride + 2 * (it * n4 + nd2)] = l4_cx[8 * t + bj];
+                l4[dir * a.dstride + 2 * (it * n4 + nd2) + 1] = l4_cy[8 * t + bj];
             }
             GroupMemoryBarrierWithGroupSync();
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// levels 3 .. 0
+
+struct FdisItArgs
+{
+    int lev;      // level 3 .. 0
+    int it;       // iteration counter of the whole search (level 4: 0, 1; level 3: 2, 3; ... level 0: 8)
+    int lit;      // iteration within the level
+    int off_out;  // ints from the start of a direction's part of the level buffer: field written
+    int off_in;   // field of the previous iteration of this level (lit > 0)
+    int off_par;  // final field of the parent level
+    int pad0, pad1;
+};
+
+// node grid of a level: stride t (blocks), offset of the first node, node count along an axis of b blocks
+int fdis_t(int lev) { return lev >= 2 ? (1 << lev) : 1; }
+int fdis_o(int lev) { return max(fdis_t(lev) / 2 - 1, 0); }
+int fdis_nn(int b, int lev) { return (b - 1 - fdis_o(lev)) / fdis_t(lev) + 1; }
+
+int2 fdis_ld(RwBuf<int> lv, int base, int node)
+{
+    return int2(lv[base + 2 * node], lv[base + 2 * node + 1]);
+}
+
+groupshared int it_cost[256];
+groupshared int it_vx[256];
+groupshared int it_vy[256];
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void k_fdis_it(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<int> tb, uniform RoBuf<int> tgt,
+    uniform RoBuf<uint> pn, uniform RoBuf<uint> pc, uniform RoBuf<uint> pp, uniform RoBuf<int> glob, uniform RwBuf<int> lv,
+    uniform FdisArgs a, uniform FdisItArgs b)
+{
+    const int t = int(tid.x), dir = int(gid.y);
+    const int lev = b.lev;
+    const int ny = fdis_nn(a.by, lev), nx = fdis_nn(a.bx, lev), nn = nx * ny;
+    const int tl = fdis_t(lev), ol = fdis_o(lev);
+    const int tp = fdis_t(lev + 1), op = fdis_o(lev + 1);
+    const int pny = fdis_nn(a.by, lev + 1), pnx = fdis_nn(a.bx, lev + 1);
+    const int base = dir * a.dstride;
+    const int node = int(gid.x) * 16 + (t >> 4), lane = t & 15;
+    const bool zero = lev == 3;
+    const int ncand = zero ? 12 : 11;
+    int off, pw, ph;
+    fdis_level(a.w, a.h, lev, off, pw, ph);
+    const int pitch = (pw + 1) & ~1;
+    int cost = 0x7fffffff, cvx = 0, cvy = 0;
+    if (node < nn && lane < ncand)
+    {
+        const int ky = node / nx, kx = node - ky * nx;
+        const int rby = tl * ky + ol, rbx = tl * kx + ol;
+        // field of the previous iteration (the parent's final vector per node in the first iteration)
+        int2 own, nl, nr, nu, nd;
+        const int kyu = max(ky - 1, 0), kyd = min(ky + 1, ny - 1), kxl = max(kx - 1, 0), kxr = min(kx + 1, nx - 1);
+        if (b.lit == 0)
+        {
+            const int py = clamp(rby / tp, 0, pny - 1), px = clamp(rbx / tp, 0, pnx - 1);
+            own = fdis_ld(lv, base + b.off_par, py * pnx + px);
+            nl = fdis_ld(lv, base + b.off_par, clamp((tl * ky + ol) / tp, 0, pny - 1) * pnx + clamp((tl * kxl + ol) / tp, 0, pnx - 1));
+            nr = fdis_ld(lv, base + b.off_par, clamp((tl * ky + ol) / tp, 0, pny - 1) * pnx + clamp((tl * kxr + ol) / tp, 0, pnx - 1));
+            nu = fdis_ld(lv, base + b.off_par, clamp((tl * kyu + ol) / tp, 0, pny - 1) * pnx + clamp((tl * kx + ol) / tp, 0, pnx - 1));
+            nd = fdis_ld(lv, base + b.off_par, clamp((tl * kyd + ol) / tp, 0, pny - 1) * pnx + clamp((tl * kx + ol) / tp, 0, pnx - 1));
+        }
+        else
+        {
+            own = fdis_ld(lv, base + b.off_in, node);
+            nl = fdis_ld(lv, base + b.off_in, ky * nx + kxl);
+            nr = fdis_ld(lv, base + b.off_in, ky * nx + kxr);
+            nu = fdis_ld(lv, base + b.off_in, kyu * nx + kx);
+            nd = fdis_ld(lv, base + b.off_in, kyd * nx + kx);
+        }
+        const int sumx = nl.x + nr.x + nu.x + nd.x, sumy = nl.y + nr.y + nu.y + nd.y;
+        const bool ev = (b.it & 1) == 0;
+        const int2 s0 = ev ? nl : nr, s1 = ev ? nu : nd;
+        const int bidx = rbx + 3 * rby + b.it;
+        const int sc = 1 << lev;
+        int pen = 0;
+        if (lane == 0)
+        {
+            cvx = own.x;
+            cvy = own.y;
+        }
+        else if (lane == 1)
+        {
+            cvx = s0.x;
+            cvy = s0.y;
+        }
+        else if (lane == 2)
+        {
+            cvx = s1.x;
+            cvy = s1.y;
+        }
+        else if (lane < 7)
+        {
+            const int py = clamp(rby / tp, 0, pny - 1), px = clamp(rbx / tp, 0, pnx - 1);
+            const int sy = rby >= tp * py + op ? 1 : -1, sx = rbx >= tp * px + op ? 1 : -1;
+            const int py2 = clamp(py + sy, 0, pny - 1), px2 = clamp(px + sx, 0, pnx - 1);
+            const int cy2 = (lane == 5 || lane == 6) ? py2 : py, cx2 = (lane == 4 || lane == 6) ? px2 : px;
+            const int2 c = fdis_ld(lv, base + b.off_par, cy2 * pnx + cx2);
+            cvx = c.x;
+            cvy = c.y;
+            pen = 2048;
+        }
+        else if (lane == 7)
+        {
+            fdis_temp(tb, tgt, dir, rby * a.bx + rbx, cvx, cvy);
+            pen = 4096;
+        }
+        else if (lane == 8)
+        {
+            cvx = glob[2 * dir];
+            cvy = glob[2 * dir + 1];
+            pen = 2048;
+        }
+        else
+        {
+            const int u = lane - (zero ? 10 : 9);  // -1: zero candidate, 0: own + u1, 1: spatial + u2
+            if (u < 0)
+                pen = 2048;
+            else if (u == 0)
+            {
+                cvx = own.x + sc * FDIS_UPX[bidx & 15];
+                cvy = own.y + sc * FDIS_UPY[bidx & 15];
+                pen = 8192;
+            }
+            else
+            {
+                cvx = s0.x + sc * FDIS_UPX[(bidx + 7) & 15];
+                cvy = s0.y + sc * FDIS_UPY[(bidx + 7) & 15];
+                pen = 8192;
+            }
+        }
+        const int cy = ((8 * rby + 8) >> lev) - 4, cx = ((8 * rbx + 8) >> lev) - 4;
+        cost = fdis_sadd(dir, pc, pn, pp, off, pitch, pw, ph, lev, cy, cx, cvx, cvy) + pen +
+            (128 >> lev) * (abs(4 * cvx - sumx) + abs(4 * cvy - sumy));
+    }
+    it_cost[t] = cost;
+    it_vx[t] = cvx;
+    it_vy[t] = cvy;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0 && node < nn)
+    {
+        int bj = 0, bc = it_cost[t];
+        for (int j = 1; j < ncand; j++)
+            if (it_cost[t + j] < bc)
+            {
+                bc = it_cost[t + j];
+                bj = j;
+            }
+        lv[base + b.off_out + 2 * node] = it_vx[t + bj];
+        lv[base + b.off_out + 2 * node + 1] = it_vy[t + bj];
     }
 }

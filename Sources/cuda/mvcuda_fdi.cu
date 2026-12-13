@@ -48,7 +48,7 @@ namespace
   Dev g_frame[4], g_vb, g_vf, g_win, g_out, g_hp[2], g_sc;
   Dev g_sy[7], g_spyr[3], g_ssr[3]; // search side: luma of n-3 .. n+3, pyramid and Sr of n-1, n, n+1
   Dev g_stb, g_stgt, g_sfs4, g_sglob, g_sl4; // temporal input, projection winners, level 4 results
-  double g_stage_ms[4] = { 0, 0, 0, 0 };
+  double g_stage_ms[5] = { 0, 0, 0, 0, 0 };
   double g_hp_ms = 0;
 }
 
@@ -186,7 +186,18 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
   int *dtgt = (int *)g_stgt.get(nb * sizeof(int));
   int *dfs4 = (int *)g_sfs4.get((size_t)2 * n4 * 2 * sizeof(int));
   int *dglob = (int *)g_sglob.get(4 * sizeof(int));
-  int *dl4 = (int *)g_sl4.get((size_t)2 * 2 * n4 * 2 * sizeof(int));
+  // level buffer: per direction the level 4 fields after both iterations, then levels 3 .. 0 after each iteration
+  int ny[5], nx[5], offl[5][2];
+  size_t dstride = 4 * (size_t)n4;
+  for (int L = 3; L >= 0; L--)
+  {
+    ny[L] = mvc_fdis::nodes(by, L);
+    nx[L] = mvc_fdis::nodes(bx, L);
+    offl[L][0] = (int)dstride;
+    offl[L][1] = (int)dstride + 2 * ny[L] * nx[L];
+    dstride += (size_t)ny[L] * nx[L] * 2 * (L == 0 ? 1 : 2);
+  }
+  int *dl4 = (int *)g_sl4.get(2 * dstride * sizeof(int));
   if (!dtb || !dtgt || !dfs4 || !dglob || !dl4)
     return -2;
   if (tb ? cudaMemcpy(dtb, tb, nb * 2 * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess
@@ -200,12 +211,30 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
   a.by = by;
   a.n4x = n4x;
   a.n4y = n4y;
+  a.dstride = (int)dstride;
   double ms = 0;
+  // levels 3 .. 0: two iterations each, one at level 0; the counter continues after the two level 4 iterations
+  auto levels = [&](cudaStream_t st) {
+    int it = 2;
+    for (int L = 3; L >= 0; L--)
+      for (int i = 0; i < (L == 0 ? 1 : 2); i++, it++)
+      {
+        mvc_fdis::FdisItArgs b = {};
+        b.lev = L;
+        b.it = it;
+        b.lit = i;
+        b.off_out = offl[L][i];
+        b.off_in = offl[L][0];
+        b.off_par = L == 3 ? 2 * n4 : offl[L + 1][1];
+        mvc_fdis::it(dtb, dtgt, dp[0], dp[1], dp[2], dglob, dl4, a, b, st);
+      }
+  };
   // the search of frame n on the pyramids dp[0 .. 2] (frames n - 1, n, n + 1)
   auto search = [&](cudaStream_t st) {
     mvc_fdis::proj(dtb, dtgt, a, st);
     mvc_fdis::fs(dtb, dtgt, dp[0], dp[1], dp[2], dfs4, a, st);
     mvc_fdis::l4(dtb, dtgt, dp[0], dp[1], dp[2], dfs4, dglob, dl4, a, st);
+    levels(st);
   };
   int rc = mvc::leased_call(nullptr, 0, [&](cudaStream_t st) {
     for (int i = 0; i < 3; i++)
@@ -233,6 +262,7 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
       g_stage_ms[1] = wall([&] { mvc_fdis::proj(dtb, dtgt, a, st); });
       g_stage_ms[2] = wall([&] { mvc_fdis::fs(dtb, dtgt, dp[0], dp[1], dp[2], dfs4, a, st); });
       g_stage_ms[3] = wall([&] { mvc_fdis::l4(dtb, dtgt, dp[0], dp[1], dp[2], dfs4, dglob, dl4, a, st); });
+      g_stage_ms[4] = wall([&] { levels(st); });
     }
     return 0;
   }, true);
@@ -246,15 +276,7 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
     return cudaMemcpy(dbg_out, ds[1], lbytes, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -2;
   if (p->dbg == 7)
   {
-    // level node counts per axis (levels >= 2 on the grid), parts in blob order
-    int ny[5], nx[5];
-    for (int L = 0; L < 5; L++)
-    {
-      const int t = L >= 2 ? 1 << L : 1, o = L >= 2 ? t / 2 - 1 : 0;
-      ny[L] = (by - 1 - o) / t + 1;
-      nx[L] = (bx - 1 - o) / t + 1;
-    }
-    std::vector<int> tgt(nb), tbh(nb * 2), fs4(2 * n4 * 2), l4h(2 * 2 * n4 * 2), gl(4);
+    std::vector<int> tgt(nb), tbh(nb * 2), fs4(2 * n4 * 2), l4h(2 * dstride), gl(4);
     if (cudaMemcpy(tgt.data(), dtgt, nb * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess ||
       cudaMemcpy(tbh.data(), dtb, nb * 2 * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess ||
       cudaMemcpy(fs4.data(), dfs4, fs4.size() * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess ||
@@ -262,9 +284,6 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
       cudaMemcpy(gl.data(), dglob, 4 * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess)
       return -2;
     int *o = (int *)dbg_out;
-    size_t l3to0 = 0;
-    for (int L = 0; L < 4; L++)
-      l3to0 += (size_t)ny[L] * nx[L] * 2 * (L == 0 ? 1 : 2);
     for (int d = 0; d < 2; d++)
     {
       if (d == 1)
@@ -278,10 +297,8 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
       *o++ = gl[2 * d + 1];
       for (int k = 0; k < n4 * 2; k++)
         *o++ = fs4[d * n4 * 2 + k];
-      for (int it = 0; it < 2; it++)
-        for (int k = 0; k < n4 * 2; k++)
-          *o++ = l4h[(d * 2 + it) * n4 * 2 + k];
-      o += l3to0;
+      for (size_t k = 0; k < dstride; k++)
+        *o++ = l4h[d * dstride + k];
     }
     return 0;
   }
@@ -304,5 +321,5 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
 
 extern "C" double mvcuda_fdi_search_stage_ms(int i)
 {
-  return i >= 0 && i < 4 ? g_stage_ms[i] : -1.0;
+  return i >= 0 && i < 5 ? g_stage_ms[i] : -1.0;
 }

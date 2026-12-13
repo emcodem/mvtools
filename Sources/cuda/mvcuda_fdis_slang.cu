@@ -65,4 +65,14 @@ namespace mvc_fdis
       .ro("fs4", fs4).rw("glob", glob).rw("l4", l4o).val("a", args);
     mvg::dispatch(MVG_KERNEL(k_fdis_l4), dim3(1, 2, 1), dim3(256), st, c);
   }
+
+  void it(const int *tb, const int *tgt, const unsigned char *pn, const unsigned char *pc, const unsigned char *pp,
+    const int *glob, int *lv, const FdisArgs &args, const FdisItArgs &b, cudaStream_t st)
+  {
+    const int nn = nodes(args.bx, b.lev) * nodes(args.by, b.lev);
+    mvg::Args c;
+    c.ro("tb", tb).ro("tgt", tgt).ro("pn", (const unsigned *)pn).ro("pc", (const unsigned *)pc).ro("pp", (const unsigned *)pp)
+      .ro("glob", glob).rw("lv", lv).val("a", args).val("b", b);
+    mvg::dispatch(MVG_KERNEL(k_fdis_it), dim3((unsigned)((nn + 15) / 16), 2, 1), dim3(256), st, c);
+  }
 }

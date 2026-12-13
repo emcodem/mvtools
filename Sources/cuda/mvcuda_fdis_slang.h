@@ -10,7 +10,7 @@ namespace mvc_fdis
   // the Slang struct FdisArgs (16 bytes)
   struct FdisArgs
   {
-    int w, h, dbg, pad;
+    int w, h, dbg, dstride;  // dstride: ints per direction in the level buffer
     int bx, by;    // block grid of the vector fields
     int n4x, n4y;  // node grid of the coarsest level
   };
@@ -35,4 +35,22 @@ namespace mvc_fdis
     const FdisArgs &a, cudaStream_t st);
   void l4(const int *tb, const int *tgt, const unsigned char *pn, const unsigned char *pc, const unsigned char *pp,
     const int *fs4, int *glob, int *l4, const FdisArgs &a, cudaStream_t st);
+
+  // one iteration of a level 3 .. 0 (the Slang struct FdisItArgs, 32 bytes); offsets in ints inside a direction's part
+  struct FdisItArgs
+  {
+    int lev, it, lit, off_out, off_in, off_par, pad0, pad1;
+  };
+
+  // node count per axis of a block axis of b blocks at level lev (levels >= 2 on a grid, 1 and 0 one per block)
+  inline int nodes(int b, int lev)
+  {
+    const int t = lev >= 2 ? 1 << lev : 1, o = t / 2 > 1 ? t / 2 - 1 : 0;
+    return (b - 1 - o) / t + 1;
+  }
+
+  // one iteration; lv = level buffer (per direction: level 4 fields after both iterations, then levels 3 .. 0 after each
+  // iteration), glob = global vectors
+  void it(const int *tb, const int *tgt, const unsigned char *pn, const unsigned char *pc, const unsigned char *pp,
+    const int *glob, int *lv, const FdisArgs &a, const FdisItArgs &b, cudaStream_t st);
 }
