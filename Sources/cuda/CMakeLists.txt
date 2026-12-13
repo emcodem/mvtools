@@ -12,7 +12,7 @@ set(MVCUDA_SOURCES
   mvcuda_analyse_16.cu mvcuda_analyse_8.cu
   mvcuda_super_8.cu mvcuda_super_16.cu mvcuda_recalc_8.cu mvcuda_recalc_16.cu
   mvcuda_flow_8.cu mvcuda_flow_16.cu mvcuda_nvof_vec_8.cu mvcuda_nvof_vec_16.cu mvcuda_nvenc_vec_8.cu mvcuda_nvenc_vec_16.cu
-  mvcuda_splat.cu mvcuda_splat_exact.cu mvcuda_splat_fast.cu mvg_cuda.cu)
+  mvcuda_splat.cu mvcuda_splat_exact.cu mvcuda_splat_fast.cu mvcuda_fdi.cu mvg_cuda.cu)
 
 # launchers of Slang kernels: mvcuda_<module>_slang.cu
 file(GLOB MVCUDA_SLANG_LAUNCHERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mvcuda_*_slang.cu")

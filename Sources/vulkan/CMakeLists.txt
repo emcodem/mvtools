@@ -48,9 +48,9 @@ set(_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/spv")
 file(MAKE_DIRECTORY "${_host_dir}" "${_stub_dir}" "${_spv_dir}")
 
 # ---- kernels: SPIR-V per entry point ------------------------------------------------------------------------------------
-set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_band;search_aux;search_recalc;search_wave;comp;flow;gnsearch1;conv" CACHE STRING
+set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_band;search_aux;search_recalc;search_wave;comp;flow;gnsearch1;conv;fdi" CACHE STRING
   "Slang kernel files (Sources/slang/<name>.slang) compiled into mvtools_gpu")
-set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample" CACHE STRING
+set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample;fdi" CACHE STRING
   "kernel files compiled with -fp-mode precise (exact variants)")
 file(GLOB _slang_modules CONFIGURE_DEPENDS "${_slang_dir}/mvc_*.slang")
 
@@ -74,7 +74,7 @@ file(GLOB _launchers RELATIVE "${_cuda_dir}" CONFIGURE_DEPENDS "${_cuda_dir}/mvc
 set(_host_units mvcuda.cu mvcuda_core.cu mvcuda_frames.cu mvcuda_splat.cu mvcuda_splat_fast.cu mvcuda_splat_exact.cu
   mvcuda_resample.cu mvcuda_conv.cu mvcuda_temporal.cu mvcuda_merge.cu mvcuda_kobs.cu mvcuda_nnedi3.cu mvcuda_comp.cu
   mvcuda_analyse_16.cu mvcuda_analyse_8.cu mvcuda_super_8.cu mvcuda_super_16.cu
-  mvcuda_recalc_8.cu mvcuda_recalc_16.cu mvcuda_flow_8.cu mvcuda_flow_16.cu ${_launchers})
+  mvcuda_recalc_8.cu mvcuda_recalc_16.cu mvcuda_flow_8.cu mvcuda_flow_16.cu mvcuda_fdi.cu ${_launchers})
 set(_host_srcs)
 set(_host_deps)
 foreach(_f IN LISTS _host_headers)
@@ -197,4 +197,15 @@ if(WIN32)
   set_target_properties(vk_super_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
 else()
   target_link_libraries(vk_super_test PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+# vk_fdi_test <library> ...: the FixedDeint output passes (mvcuda_fdi_pass_host) against reference dumps, and their timing
+add_executable(vk_fdi_test tests/vk_fdi_test.cpp)
+target_include_directories(vk_fdi_test PRIVATE "${_cuda_dir}")
+set_target_properties(vk_fdi_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+if(WIN32)
+  target_compile_definitions(vk_fdi_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  set_target_properties(vk_fdi_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+else()
+  target_link_libraries(vk_fdi_test PRIVATE ${CMAKE_DL_LIBS})
 endif()

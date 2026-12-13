@@ -912,6 +912,24 @@ MVCUDA_API int mvcuda_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry 
 #define MVCUDA_DEVSEL_LOG 2
 MVCUDA_API int mvcuda_device_select(const char *spec, int flags, const char *who, char *err, int err_len);
 
+// ---- FixedDeint output passes, test entry (see mvcuda_fdi.cu) --------------------------------------------------------
+
+typedef struct
+{
+  int w, h;         // luma size, multiples of 8
+  int cy;           // 1: 4:2:2, 2: 4:2:0
+  int par;          // line parity of the source lines of the frame
+  int use_b, use_f; // vector sets usable
+  int dbg;          // stage select (9: copy of the input frame 1)
+} MvCudaFdiParams;
+
+// Runs pass 1 or 2 on 8-bit planar frames (Y, U, V without pitch; host memory). frames: pass 1 E(n-1), E(n), E(n+1),
+// unused; pass 2 C(n-1), C(n), C(n+1), E(n). vb, vf: int32 (by, bx, 3) vectors. out receives one frame. iters > 0: that many
+// further dispatches on the same device buffers after one warm-up are timed (ms_per_iter, wall time per dispatch).
+// 0 done, -1 no device, -2 error, -4 bad arguments. Test entry point.
+MVCUDA_API int mvcuda_fdi_pass_host(const MvCudaFdiParams *p, int pass, const void *const frames[4], const int *vb,
+  const int *vf, void *out, int iters, double *ms_per_iter);
+
 #ifdef __cplusplus
 }
 #endif

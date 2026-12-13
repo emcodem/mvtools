@@ -1,0 +1,294 @@
+// FixedDeint output passes through the host-memory test entry of the GPU library (mvcuda_fdi_pass_host).
+//   vk_fdi_test <library> <clip dir> <W> <H> <422|420> <tag> <mode> [args]
+//   check <first n> <count> <out dir>   writes <out dir>\s3_<stage>.yuv (count frames each, frame k = n first + k) for the
+//                                       stages deg1 b1 l1 rs sl1 (pass 1), stb out (pass 2 with C from fq_<tag>_L2_sl1.yuv),
+//                                       outc (pass 2 with C from our own pass 1) and copy (debug stage 9, pass 1)
+//   copy <first n> <count> <out dir>    only the copy stage (needs no reference dumps; a synthetic input when
+//                                       <clip dir>\nn.yuv is missing)
+//   time <n> <iters> <repeats>          device-resident timing: pass 1 and pass 2, `iters` dispatches x `repeats`
+// Inputs: frames from <clip dir>\nn.yuv (8-bit planar), vectors from <clip dir>\fq_<tag>_vb.i32 / _vf.i32 (all frames,
+// int32 (BY, BX, 3) each).
+#include "mvcuda.h"
+#include "dyn_lib.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace
+{
+  const int T0 = 4; // frame index of the first frame of the reference dumps
+
+  struct Ctx
+  {
+    decltype(&mvcuda_fdi_pass_host) pass = nullptr;
+    std::string dir, tag;
+    int W = 0, H = 0, cy = 1, BX = 0, BY = 0;
+    size_t fbytes = 0;
+    bool synth = false;
+    std::vector<int> vb, vf;
+    int nf_vec = 0;
+  };
+
+  bool read_at(const std::string &path, size_t off, void *dst, size_t n)
+  {
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f)
+      return false;
+#ifdef _WIN32
+    const int sk = _fseeki64(f, (long long)off, SEEK_SET);
+#else
+    const int sk = fseeko(f, (off_t)off, SEEK_SET);
+#endif
+    const bool ok = !sk && std::fread(dst, 1, n, f) == n;
+    std::fclose(f);
+    return ok;
+  }
+
+  // a deterministic picture with gradients, edges and noise (synthetic frame n)
+  void synth_frame(const Ctx &c, int n, std::vector<uint8_t> &fr)
+  {
+    fr.resize(c.fbytes);
+    uint32_t s = 12345u + 7919u * (uint32_t)n;
+    for (size_t i = 0; i < fr.size(); i++)
+    {
+      s = s * 1664525u + 1013904223u;
+      fr[i] = (uint8_t)(((i * 31u) >> 3) + (s >> 24) + 17u * n);
+    }
+  }
+
+  bool get_frame(const Ctx &c, const std::string &name, int n, std::vector<uint8_t> &fr)
+  {
+    fr.resize(c.fbytes);
+    if (c.synth && name == "nn.yuv")
+    {
+      synth_frame(c, n, fr);
+      return true;
+    }
+    return read_at(c.dir + "\\" + name, (size_t)n * c.fbytes, fr.data(), c.fbytes);
+  }
+
+  size_t vec_ints(const Ctx &c) { return (size_t)c.BX * c.BY * 3; }
+
+  bool usable(const Ctx &c, const int *v)
+  {
+    if (!v)
+      return false;
+    int bad = 0;
+    for (size_t i = 0; i < (size_t)c.BX * c.BY; i++)
+      bad += v[3 * i + 2] > 720;
+    return bad <= 98 * c.BX * c.BY / 256;
+  }
+
+  MvCudaFdiParams params(const Ctx &c, int n, const int *vb, const int *vf, int dbg)
+  {
+    MvCudaFdiParams p = {};
+    p.w = c.W;
+    p.h = c.H;
+    p.cy = c.cy;
+    p.par = n % 2;
+    p.use_b = usable(c, vb);
+    p.use_f = usable(c, vf);
+    p.dbg = dbg;
+    return p;
+  }
+
+  int run_pass(const Ctx &c, int pass, int n, const std::vector<uint8_t> *fr[4], int dbg, std::vector<uint8_t> &out,
+    int iters = 0, double *ms = nullptr)
+  {
+    const int *vb = c.vb.empty() ? nullptr : c.vb.data() + (size_t)n * vec_ints(c);
+    const int *vf = c.vf.empty() ? nullptr : c.vf.data() + (size_t)n * vec_ints(c);
+    const MvCudaFdiParams p = params(c, n, vb, vf, dbg);
+    const void *fp[4];
+    for (int i = 0; i < 4; i++)
+      fp[i] = fr[i] ? fr[i]->data() : nullptr;
+    out.resize(c.fbytes);
+    return c.pass(&p, pass, fp, vb, vf, out.data(), iters, ms);
+  }
+
+  bool write_all(const std::string &path, const std::vector<uint8_t> &d)
+  {
+    FILE *f = std::fopen(path.c_str(), "wb");
+    if (!f)
+      return false;
+    const bool ok = std::fwrite(d.data(), 1, d.size(), f) == d.size();
+    std::fclose(f);
+    return ok;
+  }
+
+  int do_check(Ctx &c, int first, int count, const std::string &od, bool copy_only)
+  {
+    struct Stage { const char *name; int pass, dbg; };
+    const Stage p1[] = { { "deg1", 1, 1 }, { "b1", 1, 2 }, { "l1", 1, 3 }, { "rs", 1, 4 }, { "sl1", 1, 0 }, { "copy", 1, 9 } };
+    std::vector<std::vector<uint8_t>> acc; // per stage output files
+    const char *names[] = { "deg1", "b1", "l1", "rs", "sl1", "stb", "out", "outc", "copy" };
+    std::vector<uint8_t> files[9];
+    for (int k = 0; k < count; k++)
+    {
+      const int n = first + k;
+      std::vector<uint8_t> e[3], out;
+      for (int i = 0; i < 3; i++)
+        if (!get_frame(c, "nn.yuv", n - 1 + i, e[i]))
+        {
+          std::printf("cannot read frame %d of nn.yuv\n", n - 1 + i);
+          return 2;
+        }
+      const std::vector<uint8_t> *fr[4] = { &e[0], &e[1], &e[2], nullptr };
+      for (const Stage &s : p1)
+      {
+        if (copy_only && s.dbg != 9)
+          continue;
+        const int rc = run_pass(c, s.pass, n, fr, s.dbg, out);
+        if (rc)
+        {
+          std::printf("stage %s frame %d: rc %d\n", s.name, n, rc);
+          return 3;
+        }
+        const int idx = (int)(std::find_if(std::begin(names), std::end(names), [&](const char *x) { return !std::strcmp(x, s.name); }) - names);
+        files[idx].insert(files[idx].end(), out.begin(), out.end());
+      }
+      if (copy_only)
+        continue;
+      // pass 2 with the reference C frames
+      std::vector<uint8_t> cc[3];
+      for (int i = 0; i < 3; i++)
+        if (!read_at(c.dir + "\\fq_" + c.tag + "_L2_sl1.yuv", (size_t)(n - 1 + i - T0) * c.fbytes, (cc[i].resize(c.fbytes), cc[i].data()), c.fbytes))
+        {
+          std::printf("cannot read C frame %d\n", n - 1 + i);
+          return 2;
+        }
+      const std::vector<uint8_t> *f2[4] = { &cc[0], &cc[1], &cc[2], &e[1] };
+      for (int dbg : { 5, 0 })
+      {
+        const int rc = run_pass(c, 2, n, f2, dbg, out);
+        if (rc)
+        {
+          std::printf("pass 2 dbg %d frame %d: rc %d\n", dbg, n, rc);
+          return 3;
+        }
+        auto &fl = files[dbg == 5 ? 5 : 6];
+        fl.insert(fl.end(), out.begin(), out.end());
+      }
+      // pass 2 with our own pass 1 output
+      std::vector<uint8_t> own[3];
+      for (int i = 0; i < 3; i++)
+      {
+        std::vector<uint8_t> ee[3];
+        for (int j = 0; j < 3; j++)
+          if (!get_frame(c, "nn.yuv", n - 2 + i + j, ee[j]))
+            return 2;
+        const std::vector<uint8_t> *f1[4] = { &ee[0], &ee[1], &ee[2], nullptr };
+        if (run_pass(c, 1, n - 1 + i, f1, 0, own[i]))
+          return 3;
+      }
+      const std::vector<uint8_t> *f3[4] = { &own[0], &own[1], &own[2], &e[1] };
+      if (run_pass(c, 2, n, f3, 0, out))
+        return 3;
+      files[7].insert(files[7].end(), out.begin(), out.end());
+    }
+    for (int i = 0; i < 9; i++)
+      if (!files[i].empty() && !write_all(od + "\\s3_" + names[i] + ".yuv", files[i]))
+      {
+        std::printf("cannot write %s\n", names[i]);
+        return 4;
+      }
+    std::printf("check done: %d frames from n = %d%s\n", count, first, c.synth ? " (synthetic input)" : "");
+    return 0;
+  }
+
+  int do_time(Ctx &c, int n, int iters, int repeats)
+  {
+    std::vector<uint8_t> e[3], out;
+    for (int i = 0; i < 3; i++)
+      if (!get_frame(c, "nn.yuv", n - 1 + i, e[i]))
+        return 2;
+    const std::vector<uint8_t> *f1[4] = { &e[0], &e[1], &e[2], nullptr };
+    const std::vector<uint8_t> *f2[4] = { &e[0], &e[1], &e[2], &e[1] };
+    double med[2] = {};
+    for (int pass = 1; pass <= 2; pass++)
+    {
+      std::vector<double> v;
+      for (int r = 0; r < repeats; r++)
+      {
+        double ms = 0;
+        const int rc = run_pass(c, pass, n, pass == 1 ? f1 : f2, 0, out, iters, &ms);
+        if (rc)
+          return 3;
+        v.push_back(ms);
+        std::printf("pass %d repeat %d: %.4f ms per dispatch\n", pass, r, ms);
+      }
+      std::sort(v.begin(), v.end());
+      med[pass - 1] = v[v.size() / 2];
+      std::printf("pass %d median %.4f ms\n", pass, med[pass - 1]);
+    }
+    std::printf("sum of the medians %.4f ms\n", med[0] + med[1]);
+    return 0;
+  }
+}
+
+int main(int argc, char **argv)
+{
+#ifdef _WIN32
+  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+#endif
+  if (argc < 8)
+  {
+    std::printf("usage: vk_fdi_test <library> <clip dir> <W> <H> <422|420> <tag> <check|copy|time> [args]\n");
+    return 1;
+  }
+  Ctx c;
+  void *lib = dynlib::open(argv[1]);
+  c.pass = lib ? reinterpret_cast<decltype(c.pass)>(dynlib::symbol(lib, "mvcuda_fdi_pass_host")) : nullptr;
+  if (!c.pass)
+  {
+    std::printf("cannot load the library\n");
+    return 1;
+  }
+  c.dir = argv[2];
+  c.W = std::atoi(argv[3]);
+  c.H = std::atoi(argv[4]);
+  c.cy = std::strcmp(argv[5], "420") == 0 ? 2 : 1;
+  c.tag = argv[6];
+  c.BX = (c.W - 16) / 8 + 1;
+  c.BY = (c.H - 16) / 8 + 1;
+  c.fbytes = (size_t)c.W * c.H + 2 * (size_t)(c.W / 2) * (c.H / c.cy);
+  const std::string mode = argv[7];
+  if (FILE *f = std::fopen((c.dir + "\\nn.yuv").c_str(), "rb"))
+    std::fclose(f);
+  else
+    c.synth = true;
+  // the vector sets (optional for the copy stage)
+  for (int s = 0; s < 2; s++)
+  {
+    const std::string path = c.dir + "\\fq_" + c.tag + (s ? "_vf.i32" : "_vb.i32");
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f)
+      continue;
+    std::fseek(f, 0, SEEK_END);
+    const long long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<int> &v = s ? c.vf : c.vb;
+    v.resize((size_t)(sz / 4));
+    if (std::fread(v.data(), 4, v.size(), f) != v.size())
+      v.clear();
+    std::fclose(f);
+  }
+  if (mode == "check" || mode == "copy")
+  {
+    if (argc < 11)
+      return 1;
+    return do_check(c, std::atoi(argv[8]), std::atoi(argv[9]), argv[10], mode == "copy");
+  }
+  if (mode == "time")
+  {
+    if (argc < 11)
+      return 1;
+    return do_time(c, std::atoi(argv[8]), std::atoi(argv[9]), std::atoi(argv[10]));
+  }
+  std::printf("unknown mode\n");
+  return 1;
+}
