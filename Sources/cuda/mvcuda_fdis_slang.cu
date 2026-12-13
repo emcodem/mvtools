@@ -75,4 +75,14 @@ namespace mvc_fdis
       .ro("glob", glob).rw("lv", lv).val("a", args).val("b", b);
     mvg::dispatch(MVG_KERNEL(k_fdis_it), dim3((unsigned)((nn + 15) / 16), 2, 1), dim3(256), st, c);
   }
+
+  void sad(const unsigned char *srm, const unsigned char *src, const unsigned char *srp, const int *lv, int *vv, int *cnt,
+    const FdisArgs &args, const FdisItArgs &b, cudaStream_t st)
+  {
+    cudaMemsetAsync(cnt, 0, 2 * sizeof(int), st);
+    mvg::Args c;
+    c.ro("srm", (const unsigned *)srm).ro("src", (const unsigned *)src).ro("srp", (const unsigned *)srp).ro("lv", lv)
+      .rw("vv", vv).rw("cnt", cnt).val("a", args).val("b", b);
+    mvg::dispatch(MVG_KERNEL(k_fdis_sad), dim3((unsigned)((args.bx * args.by + 3) / 4), 2, 1), dim3(256), st, c);
+  }
 }

@@ -16,7 +16,9 @@
 //   vcheck <first n> <count> <out dir> open|closed
 //                                       search side vectors. open: temporal input = fq_<tag>_bq.i32 frame n - 1 of the
 //                                       reference dump; for the frames that have fq_<tag>_lv_<n>.i32 the level blob
-//                                       (debug stage 7) is written to s3s_lv_<n>.i32. closed: not implemented yet
+//                                       (debug stage 7) is written to s3s_lv_<n>.i32. closed: temporal input = our own bq of frame n - 1
+//                                       (first must be 0; frame 0 is not written). Both write s3s_bq.i32 / s3s_fq.i32 / s3s_vb.i32 / s3s_vf.i32 (frames
+//                                       first ..) and s3s_cnt.txt ("n cb cf" per frame)
 // Inputs: frames from <clip dir>\nn.yuv (8-bit planar), vectors from <clip dir>\fq_<tag>_vb.i32 / _vf.i32 (all frames,
 // int32 (BY, BX, 3) each).
 #include "mvcuda.h"
@@ -259,8 +261,15 @@ namespace
 namespace
 {
   // search side: the 7 frames n-3 .. n+3 (indices clamped into the clip), one debug stage per call
+  // vector outputs of the search side
+  struct SearchVec
+  {
+    std::vector<int> bq, fq, vb, vf;
+    int cnt[2] = { 0, 0 };
+  };
+
   int search_call(const Ctx &c, int n, int nframes, int dbg, std::vector<uint8_t> &out, size_t out_bytes, int iters = 0,
-    double *ms = nullptr, const int *tb = nullptr)
+    double *ms = nullptr, const int *tb = nullptr, SearchVec *sv = nullptr)
   {
     std::vector<uint8_t> fr[7];
     const void *fp[7];
@@ -280,7 +289,16 @@ namespace
     p.cy = c.cy;
     p.dbg = dbg;
     out.assign(out_bytes, 0);
-    return c.search(&p, fp, tb, nullptr, nullptr, nullptr, nullptr, nullptr, out.data(), iters, ms);
+    if (sv)
+    {
+      const size_t nb = (size_t)c.BX * c.BY;
+      sv->bq.assign(nb * 2, 0);
+      sv->fq.assign(nb * 2, 0);
+      sv->vb.assign(nb * 3, 0);
+      sv->vf.assign(nb * 3, 0);
+    }
+    return c.search(&p, fp, tb, sv ? sv->bq.data() : nullptr, sv ? sv->fq.data() : nullptr, sv ? sv->vb.data() : nullptr,
+      sv ? sv->vf.data() : nullptr, sv ? sv->cnt : nullptr, out.data(), iters, ms);
   }
 
   int nframes_of(const Ctx &c)
@@ -390,8 +408,8 @@ namespace
       v.push_back(ms);
       std::printf("repeat %d: %.4f ms per production set\n", r, ms);
       if (c.stage_ms)
-        std::printf("  stages alone (ms): sc %.4f proj %.4f fs %.4f l4 %.4f it %.4f\n", c.stage_ms(0), c.stage_ms(1),
-          c.stage_ms(2), c.stage_ms(3), c.stage_ms(4));
+        std::printf("  stages alone (ms): sc %.4f proj %.4f fs %.4f l4 %.4f it %.4f sad %.4f\n", c.stage_ms(0), c.stage_ms(1),
+          c.stage_ms(2), c.stage_ms(3), c.stage_ms(4), c.stage_ms(5));
     }
     std::sort(v.begin(), v.end());
     std::printf("median %.4f ms per production set\n", v[v.size() / 2]);
@@ -422,39 +440,65 @@ namespace
       std::printf("the library has no search-side entry\n");
       return 1;
     }
-    if (kind != "open")
+    const bool closed = kind == "closed";
+    if (!closed && kind != "open")
     {
-      std::printf("vcheck %s is not implemented yet\n", kind.c_str());
+      std::printf("vcheck: open or closed\n");
+      return 1;
+    }
+    if (closed && first != 0)
+    {
+      std::printf("vcheck closed starts at frame 0\n");
       return 1;
     }
     const int nf = nframes_of(c);
-    int done = 0;
+    int blobs = 0;
+    std::vector<int> abq, afq, avb, avf, prev((size_t)c.BX * c.BY * 2, 0);
+    std::string cntt;
     for (int k = 0; k < count; k++)
     {
       const int n = first + k;
-      const std::string rp = c.dir + "\\fq_" + c.tag + "_lv_" + std::to_string(n) + ".i32";
-      FILE *rf = std::fopen(rp.c_str(), "rb");
-      if (!rf)
-        continue;
-      std::fclose(rf);
       std::vector<int> tb;
-      if (!ref_bq(c, n - 1, tb))
+      if (closed)
+        tb = prev;
+      else if (!ref_bq(c, n - 1, tb))
       {
         std::printf("cannot read the reference vectors of frame %d\n", n - 1);
         return 2;
       }
+      bool blob = false;
+      if (FILE *rf = std::fopen((c.dir + "\\fq_" + c.tag + "_lv_" + std::to_string(n) + ".i32").c_str(), "rb"))
+      {
+        std::fclose(rf);
+        blob = true;
+      }
       std::vector<uint8_t> o;
-      const int rc = search_call(c, n, nf, 7, o, blob_ints(c) * 4, 0, nullptr, tb.data());
+      SearchVec sv;
+      int rc = search_call(c, n, nf, blob ? 7 : 0, o, blob ? blob_ints(c) * 4 : 0, 0, nullptr, tb.data(), &sv);
       if (rc)
       {
         std::printf("search frame %d: rc %d\n", n, rc);
         return 3;
       }
-      if (!write_all(od + "\\s3s_lv_" + std::to_string(n) + ".i32", o))
+      if (blob && !write_all(od + "\\s3s_lv_" + std::to_string(n) + ".i32", o))
         return 4;
-      done++;
+      blobs += blob;
+      prev = sv.bq;
+      if (closed && n == 0)
+        continue; // frame 0 only feeds the temporal input; the outputs start at frame 1 (as the open runs)
+      abq.insert(abq.end(), sv.bq.begin(), sv.bq.end());
+      afq.insert(afq.end(), sv.fq.begin(), sv.fq.end());
+      avb.insert(avb.end(), sv.vb.begin(), sv.vb.end());
+      avf.insert(avf.end(), sv.vf.begin(), sv.vf.end());
+      cntt += std::to_string(n) + " " + std::to_string(sv.cnt[0]) + " " + std::to_string(sv.cnt[1]) + "\n";
     }
-    std::printf("vcheck done: %d level blobs\n", done);
+    auto wi = [&](const char *nm, const std::vector<int> &v) {
+      return write_all(od + "\\" + nm, std::vector<uint8_t>((const uint8_t *)v.data(), (const uint8_t *)(v.data() + v.size())));
+    };
+    if (!wi("s3s_bq.i32", abq) || !wi("s3s_fq.i32", afq) || !wi("s3s_vb.i32", avb) || !wi("s3s_vf.i32", avf) ||
+      !write_all(od + "\\s3s_cnt.txt", std::vector<uint8_t>(cntt.begin(), cntt.end())))
+      return 4;
+    std::printf("vcheck %s done: %d frames, %d level blobs\n", kind.c_str(), count, blobs);
     return 0;
   }
 }

@@ -6,6 +6,7 @@
 #include "mvcuda_fdi_slang.h"
 #include "mvcuda_fdis_slang.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -48,7 +49,8 @@ namespace
   Dev g_frame[4], g_vb, g_vf, g_win, g_out, g_hp[2], g_sc;
   Dev g_sy[7], g_spyr[3], g_ssr[3]; // search side: luma of n-3 .. n+3, pyramid and Sr of n-1, n, n+1
   Dev g_stb, g_stgt, g_sfs4, g_sglob, g_sl4; // temporal input, projection winners, level 4 results
-  double g_stage_ms[5] = { 0, 0, 0, 0, 0 };
+  Dev g_svv, g_scnt; // vectors with SAD (both directions), counts
+  double g_stage_ms[6] = { 0, 0, 0, 0, 0, 0 };
   double g_hp_ms = 0;
 }
 
@@ -149,12 +151,13 @@ extern "C" double mvcuda_fdi_halfpel_ms()
 // temporal field (by, bx, 2)], the global vector (2), the exhaustive level 4 field (n4y, n4x, 2), the level 4 fields after
 // iteration 0 and 1, then (parts not written yet stay as the caller initialised them) the levels 3 .. 0 fields after each
 // iteration; node grids: levels >= 2 one node per 2^L blocks starting at block 2^L / 2 - 1, levels 1 and 0 one per block. The
-// vector outputs (bq, fq, vb, vf, cnt) are not produced yet. iters > 0: that many production sets (frame n + 1, as in
+// vector outputs: bq / fq = the final level 0 fields (int32 (by, bx, 2), quarter-pel, backward = against frame n + 1, forward
+// = against n - 1), vb / vf = half-pel vectors with SAD (int32 (by, bx, 3): vx, vy, SAD of the 16 x 16 window on the measuring
+// clips), cnt = blocks with SAD > 720 per direction; each is skipped when its pointer is null. iters > 0: that many production sets (frame n + 1, as in
 // production one new frame per field) after one warm-up are timed.
 extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *const y[7], const int *tb, int *bq, int *fq,
   int *vb, int *vf, int cnt[2], void *dbg_out, int iters, double *ms_per_iter)
 {
-  (void)bq; (void)fq; (void)vb; (void)vf; (void)cnt;
   if (!p || !y || p->w < 8 || p->h < 8 || (p->w & 7) || (p->h & 7))
     return -4;
   if (p->dbg < 0 || p->dbg > 7)
@@ -198,7 +201,9 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
     dstride += (size_t)ny[L] * nx[L] * 2 * (L == 0 ? 1 : 2);
   }
   int *dl4 = (int *)g_sl4.get(2 * dstride * sizeof(int));
-  if (!dtb || !dtgt || !dfs4 || !dglob || !dl4)
+  int *dvv = (int *)g_svv.get(2 * nb * 3 * sizeof(int));
+  int *dcnt = (int *)g_scnt.get(2 * sizeof(int));
+  if (!dtb || !dtgt || !dfs4 || !dglob || !dl4 || !dvv || !dcnt)
     return -2;
   if (tb ? cudaMemcpy(dtb, tb, nb * 2 * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess
          : cudaMemset(dtb, 0, nb * 2 * sizeof(int)) != cudaSuccess)
@@ -236,6 +241,11 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
     mvc_fdis::l4(dtb, dtgt, dp[0], dp[1], dp[2], dfs4, dglob, dl4, a, st);
     levels(st);
   };
+  auto sad = [&](cudaStream_t st) {
+    mvc_fdis::FdisItArgs b = {};
+    b.off_in = offl[0][0];
+    mvc_fdis::sad(ds[0], ds[1], ds[2], dl4, dvv, dcnt, a, b, st);
+  };
   int rc = mvc::leased_call(nullptr, 0, [&](cudaStream_t st) {
     for (int i = 0; i < 3; i++)
     {
@@ -243,6 +253,7 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
       mvc_fdis::sc(ys, dp[i], ds[i], a, st);
     }
     search(st);
+    sad(st);
     if (iters > 0)
     {
       cudaStreamSynchronize(st); // warm-up done
@@ -257,12 +268,14 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
       ms = wall([&] {
         mvc_fdis::sc(ys, dp[2], ds[2], a, st);
         search(st);
+        sad(st);
       });
       g_stage_ms[0] = wall([&] { mvc_fdis::sc(ys, dp[2], ds[2], a, st); });
       g_stage_ms[1] = wall([&] { mvc_fdis::proj(dtb, dtgt, a, st); });
       g_stage_ms[2] = wall([&] { mvc_fdis::fs(dtb, dtgt, dp[0], dp[1], dp[2], dfs4, a, st); });
       g_stage_ms[3] = wall([&] { mvc_fdis::l4(dtb, dtgt, dp[0], dp[1], dp[2], dfs4, dglob, dl4, a, st); });
       g_stage_ms[4] = wall([&] { levels(st); });
+      g_stage_ms[5] = wall([&] { sad(st); });
     }
     return 0;
   }, true);
@@ -270,6 +283,33 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
     return rc;
   if (ms_per_iter)
     *ms_per_iter = ms;
+  if (bq || fq)
+  {
+    std::vector<int> l0(2 * dstride);
+    if (cudaMemcpy(l0.data(), dl4, l0.size() * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess)
+      return -2;
+    if (bq)
+      std::copy(l0.begin() + offl[0][0], l0.begin() + offl[0][0] + 2 * nb, bq);
+    if (fq)
+      std::copy(l0.begin() + dstride + offl[0][0], l0.begin() + dstride + offl[0][0] + 2 * nb, fq);
+  }
+  if (vb || vf || cnt)
+  {
+    std::vector<int> vh(2 * nb * 3);
+    int ch[2];
+    if (cudaMemcpy(vh.data(), dvv, vh.size() * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess ||
+      cudaMemcpy(ch, dcnt, sizeof(ch), cudaMemcpyDeviceToHost) != cudaSuccess)
+      return -2;
+    if (vb)
+      std::copy(vh.begin(), vh.begin() + 3 * nb, vb);
+    if (vf)
+      std::copy(vh.begin() + 3 * nb, vh.end(), vf);
+    if (cnt)
+    {
+      cnt[0] = ch[0];
+      cnt[1] = ch[1];
+    }
+  }
   if (!dbg_out || p->dbg == 0)
     return 0;
   if (p->dbg >= 3 && p->dbg <= 6)
@@ -321,5 +361,5 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
 
 extern "C" double mvcuda_fdi_search_stage_ms(int i)
 {
-  return i >= 0 && i < 5 ? g_stage_ms[i] : -1.0;
+  return i >= 0 && i < 6 ? g_stage_ms[i] : -1.0;
 }

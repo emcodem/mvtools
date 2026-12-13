@@ -53,4 +53,10 @@ namespace mvc_fdis
   // iteration), glob = global vectors
   void it(const int *tb, const int *tgt, const unsigned char *pn, const unsigned char *pc, const unsigned char *pp,
     const int *glob, int *lv, const FdisArgs &a, const FdisItArgs &b, cudaStream_t st);
+
+  // vectors with SAD for the output passes: vv = (direction, block, 3) ints (vx, vy in half samples, SAD), cnt[2] = blocks
+  // with SAD > 720 per direction (zeroed here); srm / src / srp = measuring clips of frames n - 1, n, n + 1; the level 0
+  // field is at b.off_in inside a direction's part of lv
+  void sad(const unsigned char *srm, const unsigned char *src, const unsigned char *srp, const int *lv, int *vv, int *cnt,
+    const FdisArgs &a, const FdisItArgs &b, cudaStream_t st);
 }

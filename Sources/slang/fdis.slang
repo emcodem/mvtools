@@ -794,3 +794,103 @@ void k_fdis_it(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoB
         lv[base + b.off_out + 2 * node + 1] = it_vy[t + bj];
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// vectors with SAD for the output passes
+
+int fdis_pxc(RoBuf<uint> f, int w, int h, int y, int x)
+{
+    return fdis_ldb(f, w, clamp(y, 0, h - 1), clamp(x, 0, w - 1));
+}
+
+int fdis_w6(int a, int b, int c, int d, int e, int f)
+{
+    return clamp((a - 5 * b + 20 * c + 20 * d - 5 * e + f + 16) >> 5, 0, 255);
+}
+
+// value of the measuring clip at the half-sample position (hy, hx) (units of half samples, edge replicated): sharp 6-tap
+// half-sample planes, the diagonal one by the vertical filter first and the horizontal filter over its results
+int fdis_wsample(RoBuf<uint> f, int w, int h, int hy, int hx)
+{
+    const int r = hy >> 1, c = hx >> 1;
+    const bool oy = (hy & 1) != 0, ox = (hx & 1) != 0;
+    if (!oy && !ox)
+        return fdis_pxc(f, w, h, r, c);
+    if (!oy)
+        return fdis_w6(fdis_pxc(f, w, h, r, c - 2), fdis_pxc(f, w, h, r, c - 1), fdis_pxc(f, w, h, r, c),
+            fdis_pxc(f, w, h, r, c + 1), fdis_pxc(f, w, h, r, c + 2), fdis_pxc(f, w, h, r, c + 3));
+    if (!ox)
+        return fdis_w6(fdis_pxc(f, w, h, r - 2, c), fdis_pxc(f, w, h, r - 1, c), fdis_pxc(f, w, h, r, c),
+            fdis_pxc(f, w, h, r + 1, c), fdis_pxc(f, w, h, r + 2, c), fdis_pxc(f, w, h, r + 3, c));
+    int v[6];
+    [ForceUnroll]
+    for (int k = 0; k < 6; k++)
+    {
+        const int cc = c - 2 + k;
+        v[k] = fdis_w6(fdis_pxc(f, w, h, r - 2, cc), fdis_pxc(f, w, h, r - 1, cc), fdis_pxc(f, w, h, r, cc),
+            fdis_pxc(f, w, h, r + 1, cc), fdis_pxc(f, w, h, r + 2, cc), fdis_pxc(f, w, h, r + 3, cc));
+    }
+    return fdis_w6(v[0], v[1], v[2], v[3], v[4], v[5]);
+}
+
+// n / 2 rounded half to even
+int fdis_rhe1(int n)
+{
+    const int q = n >> 1, r = n - 2 * q;
+    return q + ((r == 1 && (q & 1) == 1) ? 1 : 0);
+}
+
+groupshared int sd_sum[256];
+
+// One workgroup = 4 blocks of 64 threads (4 samples each of the 16 x 16 window). vv = (direction, block, 3) ints (vx, vy in
+// half samples, SAD of the window against the other frame's half-sample image at the vector); cnt = blocks with SAD > 720 per
+// direction (zeroed by the host). Direction 0 measures against the next frame (srp), direction 1 against the previous (srm).
+// The vector is the final level 0 field (at offset b.off_in inside a direction's part of lv), quarter-pel, rounded to half-pel.
+[shader("compute")] [numthreads(256, 1, 1)]
+void k_fdis_sad(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<uint> srm, uniform RoBuf<uint> src,
+    uniform RoBuf<uint> srp, uniform RoBuf<int> lv, uniform RwBuf<int> vv, uniform RWStructuredBuffer<int> cnt, uniform FdisArgs a,
+    uniform FdisItArgs b)
+{
+    const int t = int(tid.x), dir = int(gid.y);
+    const int nb = a.bx * a.by;
+    const int blk = int(gid.x) * 4 + (t >> 6), tl = t & 63;
+    const bool ok = blk < nb;
+    const int by = ok ? blk / a.bx : 0, bx = ok ? blk - by * a.bx : 0;
+    const int qx = lv[dir * a.dstride + b.off_in + 2 * (ok ? blk : 0)];
+    const int qy = lv[dir * a.dstride + b.off_in + 2 * (ok ? blk : 0) + 1];
+    const int vx = fdis_rhe1(qx), vy = fdis_rhe1(qy);
+    const int row = tl >> 2, col0 = (tl & 3) * 4;
+    int sad = 0;
+    if (ok)
+    {
+        const int gy = 8 * by + row;
+        // position in half samples, clamped to the frame padded by 8 samples
+        const int hy = clamp(2 * gy + vy, -16, 2 * a.h + 15);
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+        {
+            const int gx = 8 * bx + col0 + k;
+            const int hx = clamp(2 * gx + vx, -16, 2 * a.w + 15);
+            const int u = dir == 0 ? fdis_wsample(srp, a.w, a.h, hy, hx) : fdis_wsample(srm, a.w, a.h, hy, hx);
+            sad += abs(u - fdis_ldb(src, a.w, gy, gx));
+        }
+    }
+    sd_sum[t] = sad;
+    GroupMemoryBarrierWithGroupSync();
+    for (int s = 32; s > 0; s >>= 1)
+    {
+        if (tl < s)
+            sd_sum[t] += sd_sum[t + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tl == 0 && ok)
+    {
+        const int o = (dir * nb + blk) * 3;
+        const int total = sd_sum[t];
+        vv[o] = vx;
+        vv[o + 1] = vy;
+        vv[o + 2] = total;
+        if (total > 720)
+            InterlockedAdd(cnt[dir], 1);
+    }
+}
