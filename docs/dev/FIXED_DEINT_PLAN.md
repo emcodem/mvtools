@@ -174,6 +174,34 @@ worse on park / ducks, fewer bad blocks (8x8 window), smoother fields (16s windo
 Gate 2: passed with a caveat (park / ducks dg). Next: tune penalties / candidates and cut the candidate count
 toward ~10-15 per block, then step 3.
 
+## 6c. Step 2, measurement v2 (2026-12-13)
+
+User objection: the SVT clips are progressive originals, so v1 (6b) was not a realistic deinterlacing test. v1 is kept
+only as a stress case. v2 (profile\fdi\s2\gen2.py, data2):
+- A, synthetic but realistic (truth known): SVT 50p -> vertical [1,2,1]/4 camera-like filter (= truth) -> 25i ->
+  MPEG-2 4:2:2 50 Mbit interlaced encode -> decode -> NNEDI3 bob. Scored as in v1.
+- B, real interlaced originals (no truth): field prediction. Vectors are searched between fields t-1 and t+1 only
+  (delta 2, the search never sees field t); field t's real lines are predicted halfway along the vectors and
+  compared with the actual lines. Baseline = mvtools delta 2, same settings. "bad" = blocks > 3 worse than the
+  zero-motion blend.
+
+| clip | kind | reference | base | rec 8x8 | rec 16s | bad% base / rec 8x8 |
+|---|---|---|---|---|---|---|
+| crowdA | A dg | NNEDI3 3.78 | 3.68 | 3.65 | 3.68 | 1.88 / 1.46 |
+| parkA | A dg | 5.37 | 4.99 | 5.00 | 5.01 | 1.41 / 1.24 |
+| ducksA | A dg | 4.77 | 5.06 | 5.11 | 5.16 | 6.17 / 5.65 |
+| treeA | A dg | 2.37 | 2.30 | 2.30 | 2.30 | 0.02 / 0.01 |
+| townA | A dg | 2.35 | 2.27 | 2.26 | 2.26 | 0 / 0 |
+| PAL mpg @200 | B pred | zero 2.64 | 2.22 | 2.21 | 2.21 | 0.05 / 0.06 |
+| PAL mpg @500 | B pred | zero 2.31 | 2.08 | 2.08 | 2.08 | 0.07 / 0.05 |
+| DTL DV (BFF) | B pred | zero 5.97 | 4.52 | 4.64 | 4.62 | 1.39 / 1.61 |
+| XDCAM HD | B pred | zero 1.01 | 1.03 | 1.02 | 1.02 | (almost static, no motion info) |
+
+Reading: on realistic synthetic material the recursive search is within 1 % of the QTGMC-settings search. On the
+only real original with clear motion (DV) it is 2.5 % worse with more bad blocks: tuning target. ducksA shows that a
+plain average with the compensated fields can be worse than NNEDI3 alone: the step-3 combiner needs confidence
+weights. Weakness of the set: only one real interlaced original with strong motion.
+
 ## 7. Decisions (user, 2026-12-13)
 
 - Original field lines: undecided by design. Step 3 builds both behaviours behind one internal switch (keep the
