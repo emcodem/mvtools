@@ -44,7 +44,7 @@ namespace
       return p;
     }
   };
-  Dev g_frame[4], g_vb, g_vf, g_win, g_out, g_hp[2];
+  Dev g_frame[4], g_vb, g_vf, g_win, g_out, g_hp[2], g_sc;
   double g_hp_ms = 0;
 }
 
@@ -101,17 +101,20 @@ extern "C" int mvcuda_fdi_pass_host(const MvCudaFdiParams *p, int pass, const vo
   for (int i = 0; i < 2; i++)
     if (!(dh[i] = (unsigned char *)g_hp[i].get(mvc_fdi::halfpel_bytes(a))))
       return -2;
+  unsigned char *dsc = (unsigned char *)g_sc.get(mvc_fdi::scratch_bytes(a));
+  if (!dsc)
+    return -2;
   double ms = 0;
   int rc = mvc::leased_call(nullptr, 0, [&](cudaStream_t st) {
     mvc_fdi::halfpel(cf[0], dh[0], a, st);
     mvc_fdi::halfpel(cf[2], dh[1], a, st);
-    mvc_fdi::pass(pass, cf, dh[1], dh[0], dvb, dvf, dwin, dout, a, st);
+    mvc_fdi::pass(pass, cf, dh[1], dh[0], dvb, dvf, dwin, dsc, dout, a, st);
     if (iters > 0)
     {
       cudaStreamSynchronize(st); // warm-up done
       auto t0 = std::chrono::steady_clock::now();
       for (int i = 0; i < iters; i++)
-        mvc_fdi::pass(pass, cf, dh[1], dh[0], dvb, dvf, dwin, dout, a, st);
+        mvc_fdi::pass(pass, cf, dh[1], dh[0], dvb, dvf, dwin, dsc, dout, a, st);
       cudaStreamSynchronize(st);
       ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
       t0 = std::chrono::steady_clock::now();
