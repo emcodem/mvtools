@@ -461,26 +461,38 @@ void fdis_temp(RoBuf<int> tb, RoBuf<int> tgt, int dir, int b, out int tx, out in
 }
 
 // 8 x 8 SAD (unit 1/256 grey) of the core at (cy, cx) of the current level plane against the reference plane shifted by
-// the full-resolution quarter-pel vector (vx, vy): the shift at the level is rounded to quarter-pel of the level, bilinear
+// the full-resolution quarter-pel vector (vx, vy): the shift at the level is rounded to quarter-pel of the level, bilinear,
+// positions clamped to the plane. The clamped bilinear equals the unclamped one on the plane extended by edge replication,
+// so each reference row is read once (9 samples at clamped columns) and blended horizontally, then rows by sliding.
 int fdis_sad(RoBuf<uint> cur, RoBuf<uint> ref, int off, int pitch, int pw, int ph, int lev, int cy, int cx, int vx, int vy)
 {
     const int hr = (1 << lev) >> 1;
     const int dqx = (vx + hr) >> lev, dqy = (vy + hr) >> lev;
+    const int fx = dqx & 3, fy = dqy & 3, x0 = cx + (dqx >> 2), y0 = cy + (dqy >> 2);
+    int hp[8];
     int sad = 0;
-    for (int r = 0; r < 8; r++)
+    [ForceUnroll]
+    for (int r = 0; r <= 8; r++)
     {
-        const int ry = clamp(4 * (cy + r) + dqy, 0, 4 * (ph - 1));
-        const int y0 = min(ry >> 2, ph - 2), fy = ry - 4 * y0;
-        const int yc = clamp(cy + r, 0, ph - 1);
+        const int yy = clamp(y0 + r, 0, ph - 1);
+        int q[9];
+        [ForceUnroll]
+        for (int c = 0; c < 9; c++)
+            q[c] = fdis_p(ref, off, pitch, yy, clamp(x0 + c, 0, pw - 1));
+        int h[8];
+        [ForceUnroll]
         for (int c = 0; c < 8; c++)
+            h[c] = q[c] * (4 - fx) + q[c + 1] * fx;
+        if (r > 0)
         {
-            const int rx = clamp(4 * (cx + c) + dqx, 0, 4 * (pw - 1));
-            const int x0 = min(rx >> 2, pw - 2), fx = rx - 4 * x0;
-            const int a0 = fdis_p(ref, off, pitch, y0, x0), b0 = fdis_p(ref, off, pitch, y0, x0 + 1),
-                c0 = fdis_p(ref, off, pitch, y0 + 1, x0), d0 = fdis_p(ref, off, pitch, y0 + 1, x0 + 1);
-            const int val = (a0 * (4 - fx) + b0 * fx) * (4 - fy) + (c0 * (4 - fx) + d0 * fx) * fy;
-            sad += abs(val - 16 * fdis_p(cur, off, pitch, yc, clamp(cx + c, 0, pw - 1)));
+            const int yc = clamp(cy + r - 1, 0, ph - 1);
+            [ForceUnroll]
+            for (int c = 0; c < 8; c++)
+                sad += abs(hp[c] * (4 - fy) + h[c] * fy - 16 * fdis_p(cur, off, pitch, yc, clamp(cx + c, 0, pw - 1)));
         }
+        [ForceUnroll]
+        for (int c = 0; c < 8; c++)
+            hp[c] = h[c];
     }
     return sad;
 }
