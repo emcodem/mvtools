@@ -757,7 +757,7 @@ groupshared int it_cost[256];
 groupshared int it_vx[256];
 groupshared int it_vy[256];
 // 16 x the current core of every node of the group, two samples per word (low = even column), 8 rows of 4 words
-groupshared uint it_cur[16 * 32];
+groupshared uint it_cur[23 * 32];
 
 uint fdis_fun(uint a, uint b)
 {
@@ -869,9 +869,11 @@ void k_fdis_it(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoB
     const int tp = fdis_t(lev + 1), op = fdis_o(lev + 1), sp = fdis_ts(lev + 1);
     const int pny = fdis_nn(a.by, lev + 1), pnx = fdis_nn(a.bx, lev + 1);
     const int base = dir * a.dstride;
-    const int node = int(gid.x) * 16 + (t >> 4), lane = t & 15;
+    // ncand lanes per node, 256 / ncand nodes per group (the last 3 or 4 threads idle)
     const bool zero = lev == 3;
-    const int ncand = zero ? 12 : 11;
+    const int ncand = zero ? 12 : 11, npg = zero ? 21 : 23;
+    const int ln = zero ? t / 12 : t / 11, lane = t - ln * ncand;
+    const int node = ln < npg ? int(gid.x) * npg + ln : nn;
     int off, pw, ph;
     fdis_level(a.w, a.h, lev, off, pw, ph);
     const int pitch = (pw + 1) & ~1;
@@ -882,9 +884,11 @@ void k_fdis_it(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoB
     if (node < nn)
     {
         [ForceUnroll]
-        for (int k = 0; k < 2; k++)
+        for (int k = 0; k < 3; k++)
         {
-            const int q = 2 * lane + k;
+            const int q = lane + ncand * k;
+            if (q < 32)
+            {
             const int yc = clamp(cy + (q >> 2), 0, ph - 1), xc = cx + 2 * (q & 3);
             uint w;
             if (xc + 1 <= pw - 1)
@@ -892,11 +896,12 @@ void k_fdis_it(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoB
             else
                 w = uint(fdis_p(pc, off, pitch, yc, clamp(xc, 0, pw - 1))) |
                     (uint(fdis_p(pc, off, pitch, yc, clamp(xc + 1, 0, pw - 1))) << 16u);
-            it_cur[(t >> 4) * 32 + q] = w << 4u;
+            it_cur[ln * 32 + q] = w << 4u;
+            }
         }
     }
     int cost = 0x7fffffff, cvx = 0, cvy = 0;
-    if (node < nn && lane < ncand)
+    if (node < nn)
     {
         const int rby = tl * ky + ol, rbx = tl * kx + ol;
         // field of the previous iteration (the parent's final vector per node in the first iteration)
@@ -982,9 +987,9 @@ void k_fdis_it(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoB
         cost = pen + (128 >> lev) * (abs(4 * cvx - sumx) + abs(4 * cvy - sumy));
     }
     GroupMemoryBarrierWithGroupSync();
-    if (node < nn && lane < ncand)
+    if (node < nn)
     {
-        const int cb = (t >> 4) * 32;
+        const int cb = ln * 32;
         if (dir == 0)
             cost += fdis_sadq(pc, pp, off, pitch, pw, ph, lev, cy, cx, cvx, cvy, cb);
         else

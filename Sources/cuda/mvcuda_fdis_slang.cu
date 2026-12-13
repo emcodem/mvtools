@@ -73,7 +73,8 @@ namespace mvc_fdis
     mvg::Args c;
     c.ro("tb", tb).ro("tgt", tgt).ro("pn", (const unsigned *)pn).ro("pc", (const unsigned *)pc).ro("pp", (const unsigned *)pp)
       .ro("glob", glob).rw("lv", lv).val("a", args).val("b", b);
-    mvg::dispatch(MVG_KERNEL(k_fdis_it), dim3((unsigned)((nn + 15) / 16), 2, 1), dim3(256), st, c);
+    const int npg = b.lev == 3 ? 21 : 23;   // nodes per group (12 or 11 candidate lanes per node)
+    mvg::dispatch(MVG_KERNEL(k_fdis_it), dim3((unsigned)((nn + npg - 1) / npg), 2, 1), dim3(256), st, c);
   }
 
   void sad(const unsigned char *srm, const unsigned char *src, const unsigned char *srp, const int *lv, int *vv, int *cnt,
