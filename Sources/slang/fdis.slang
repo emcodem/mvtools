@@ -249,7 +249,33 @@ void fdis_srp<let IN : bool>(int t, int ty, int tx, int oy, int ox, RoBuf<uint> 
             o |= ((sh_p[(10 + wy) * FS_C + 6 + 4 * wx + k] >> 8u) & 255u) << uint(8 * k);
         sr[(ty0 * W + tx0) >> 2] = o;
     }
-    // stage 1: vertical erosion / dilation twice of the difference (min / max over 5 rows) -> plane 1 = min | max << 8
+    // stage 1: vertical erosion / dilation twice of the difference (min / max over 5 rows) -> plane 1 = min | max << 8.
+    // Inside the frame: column runs of 12 rows (4 runs x 44 columns), each source row read once, sliding pair minima
+    if (IN)
+    {
+        if (t < 4 * FS_C)
+        {
+            const int rx = t - (t / FS_C) * FS_C, r0 = 2 + 12 * (t / FS_C);
+            uint d[16];
+            [ForceUnroll]
+            for (int k = 0; k < 16; k++)
+                d[k] = sh_p[(r0 - 2 + k) * FS_C + rx] & 255u;
+            uint pn[14], px[14];
+            [ForceUnroll]
+            for (int k = 0; k < 14; k++)
+            {
+                pn[k] = min(d[k], d[k + 1]);
+                px[k] = max(d[k], d[k + 1]);
+            }
+            [ForceUnroll]
+            for (int i = 0; i < 12; i++)
+            {
+                const uint mn = min(min(pn[i], pn[i + 2]), d[i + 4]), mx = max(max(px[i], px[i + 2]), d[i + 4]);
+                sh_p[P1 + (r0 + i) * FS_C + rx] = mn | (mx << 8u);
+            }
+        }
+    }
+    else
     {
         const int R0 = 2, NR = FS_R - 4, C0 = 0, NC = FS_C;
         int ry = R0 + t / NC, rx = C0 + t % NC;
@@ -275,7 +301,37 @@ void fdis_srp<let IN : bool>(int t, int ty, int tx, int oy, int ox, RoBuf<uint> 
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    // stage 2: 3x3 mean of both, combined with the eroded / dilated value -> plane 2 = c1 base | c2 base << 8
+    // stage 2: 3x3 mean of both, combined with the eroded / dilated value -> plane 2 = c1 base | c2 base << 8.
+    // Inside the frame: column runs of 8 rows (6 runs x 42 columns, the last run 6 rows), row sums of 3 columns with both
+    // values in 16-bit halves, then sliding sums of 3 rows
+    if (IN)
+    {
+        if (t < 6 * (FS_C - 2))
+        {
+            const int q = t / (FS_C - 2);
+            const int rx = 1 + t - q * (FS_C - 2), r0 = 3 + 8 * q, n = min(8, FS_R - 3 - r0);
+            uint hs[10], cv[10];
+            [ForceUnroll]
+            for (int k = 0; k < 10; k++)
+            {
+                const int b = P1 + (r0 - 1 + k) * FS_C + rx;
+                const uint a0 = sh_p[b - 1], a1 = sh_p[b], a2 = sh_p[b + 1];
+                cv[k] = a1;
+                hs[k] = (a0 & 255u) + (a1 & 255u) + (a2 & 255u) + (((a0 >> 8u) + (a1 >> 8u) + (a2 >> 8u)) << 16u);
+            }
+            [ForceUnroll]
+            for (int i = 0; i < 8; i++)
+            {
+                if (i < n)
+                {
+                    const uint sm = hs[i] + hs[i + 1] + hs[i + 2], own = cv[i + 1];
+                    const uint m1 = min(own & 255u, ((sm & 0xffffu) + 4u) / 9u), m2 = max(own >> 8u, ((sm >> 16u) + 4u) / 9u);
+                    sh_p[P2 + (r0 + i) * FS_C + rx] = m1 | (m2 << 8u);
+                }
+            }
+        }
+    }
+    else
     {
         const int R0 = 3, NR = FS_R - 6, C0 = 1, NC = FS_C - 2;
         int ry = R0 + t / NC, rx = C0 + t % NC;
@@ -311,7 +367,43 @@ void fdis_srp<let IN : bool>(int t, int ty, int tx, int oy, int ox, RoBuf<uint> 
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    // stage 3: vertical dilation / erosion twice (max / min over 5 rows), the shimmer fix r, r0 = b0 + r -> plane 1
+    // stage 3: vertical dilation / erosion twice (max / min over 5 rows), the shimmer fix r, r0 = b0 + r -> plane 1.
+    // Inside the frame: column runs of 7 rows (6 runs x 42 columns), each source row read once, sliding pair extrema
+    if (IN)
+    {
+        if (t < 6 * (FS_C - 2))
+        {
+            const int q = t / (FS_C - 2);
+            const int rx = 1 + t - q * (FS_C - 2), r0 = 5 + 7 * q;
+            uint u1[11], u2[11];
+            [ForceUnroll]
+            for (int k = 0; k < 11; k++)
+            {
+                const uint u = sh_p[P2 + (r0 - 2 + k) * FS_C + rx];
+                u1[k] = u & 255u;
+                u2[k] = u >> 8u;
+            }
+            uint p1[9], p2[9];
+            [ForceUnroll]
+            for (int k = 0; k < 9; k++)
+            {
+                p1[k] = max(u1[k], u1[k + 1]);
+                p2[k] = min(u2[k], u2[k + 1]);
+            }
+            [ForceUnroll]
+            for (int i = 0; i < 7; i++)
+            {
+                const int e = (r0 + i) * FS_C + rx;
+                const int c1 = int(max(max(p1[i], p1[i + 2]), u1[i + 4])), c2 = int(min(min(p2[i], p2[i + 2]), u2[i + 4]));
+                const uint own = sh_p[e];
+                const int d = int(own & 255u), b0 = int(own >> 8u);
+                int r = d < 129 ? d : (c1 < 128 ? 128 : c1);
+                r = r > 127 ? r : (c2 > 128 ? 128 : c2);
+                sh_p[P1 + e] = uint(clamp(b0 + r - 128, 0, 255));
+            }
+        }
+    }
+    else
     {
         const int R0 = 5, NR = FS_R - 10, C0 = 1, NC = FS_C - 2;
         int ry = R0 + t / NC, rx = C0 + t % NC;
@@ -348,7 +440,37 @@ void fdis_srp<let IN : bool>(int t, int ty, int tx, int oy, int ox, RoBuf<uint> 
             o |= (sh_p[P1 + (10 + wy) * FS_C + 6 + 4 * wx + k] & 255u) << uint(8 * k);
         sr[(ty0 * W + tx0) >> 2] = o;
     }
-    // stage 4: 3x3 binomial of r0 (frame border pixels unchanged) -> plane 0, as float
+    // stage 4: 3x3 binomial of r0 (frame border pixels unchanged) -> plane 0, as float. Inside the frame: column runs of 7
+    // rows (6 runs x 40 columns, the last run 5 rows), the vertical [1 2 1] of 3 columns per row, then the horizontal one
+    if (IN)
+    {
+        if (t < 6 * (FS_C - 4))
+        {
+            const int q = t / (FS_C - 4);
+            const int rx = 2 + t - q * (FS_C - 4), r0 = 6 + 7 * q, n = min(7, FS_R - 6 - r0);
+            uint a0[9], a1[9], a2[9];
+            [ForceUnroll]
+            for (int k = 0; k < 9; k++)
+            {
+                const int b = P1 + (r0 - 1 + k) * FS_C + rx;
+                a0[k] = sh_p[b - 1];
+                a1[k] = sh_p[b];
+                a2[k] = sh_p[b + 1];
+            }
+            [ForceUnroll]
+            for (int i = 0; i < 7; i++)
+            {
+                if (i < n)
+                {
+                    const uint v0 = a0[i] + 2u * a0[i + 1] + a0[i + 2], v1 = a1[i] + 2u * a1[i + 1] + a1[i + 2],
+                        v2 = a2[i] + 2u * a2[i + 1] + a2[i + 2];
+                    const uint v = (v0 + 2u * v1 + v2 + 8u) >> 4u;
+                    sh_p[(r0 + i) * FS_C + rx] = asuint(asfloat(v | 0x4b000000u) - 8388608.0f);
+                }
+            }
+        }
+    }
+    else
     {
         const int R0 = 6, NR = FS_R - 12, C0 = 2, NC = FS_C - 4;
         int ry = R0 + t / NC, rx = C0 + t % NC;
