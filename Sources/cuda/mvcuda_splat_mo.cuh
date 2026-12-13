@@ -602,6 +602,7 @@ namespace SPLAT_NS
     mvc_slang::assign(grid(w, h, 1, blk), blk, st, F.rf, F.ef, prv ? F.rb : nullptr, F.eb, n + 1, w, h, bias.b,
       cfg.speed_change_cost, cfg.occlusion_error, cfg.occlusion_error_factor, cfg.vector_length_cost, fwd, bwd);
 #endif
+    // channel 3 of fwd / bwd (the fallback weight)
     lf_dev(st, cfg, w, h, fwd, bwd, F.lf);
   }
 
@@ -745,9 +746,13 @@ namespace SPLAT_NS
     mvc_slang::assign(grid(w, h, 1, blk), blk, st, drf, def, rb ? drb : nullptr, deb, n + 1, w, h, bs.b,
       cfg.speed_change_cost, cfg.occlusion_error, cfg.occlusion_error_factor, cfg.vector_length_cost, df, db);
 #endif
-    cudaMemcpyAsync(fwd, df, sizeof(float) * 4 * np, cudaMemcpyDeviceToHost, st);
-    cudaMemcpyAsync(bwd, db, sizeof(float) * 4 * np, cudaMemcpyDeviceToHost, st);
-    return finish(st);
+    cudaMemcpyAsync(fwd, df, sizeof(float) * 3 * np, cudaMemcpyDeviceToHost, st);
+    cudaMemcpyAsync(bwd, db, sizeof(float) * 3 * np, cudaMemcpyDeviceToHost, st);
+    const int r = finish(st);
+    // channel 3 is not written by the assignment
+    std::fill(fwd + 3 * np, fwd + 4 * np, 0.0f);
+    std::fill(bwd + 3 * np, bwd + 4 * np, 0.0f);
+    return r;
   }
 
   int fields_host(const MvCudaSplatParams &p, const float *Ap, const float *Ac, const float *An, const float *cand_f,

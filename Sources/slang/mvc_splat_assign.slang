@@ -27,33 +27,40 @@ void occlusion_switch(inout float vx, inout float vy, float e, inout float ox, i
     }
 }
 
-void assign_pairs<let NB : int>(StructuredBuffer<float> rf, StructuredBuffer<float> ef, StructuredBuffer<float> rb,
-    StructuredBuffer<float> eb, int n, int np, int k, float lam, float lenc, inout float best, inout float vx,
-    inout float vy, inout float e, inout float ovx, inout float ovy, inout float oe)
+// The pair search: the lowest cost over all pairs (forward candidate i, backward candidate p); among equal costs the
+// lowest i, then the lowest p. The backward candidates are held in registers in chunks of PAIR_CHUNK; one call covers
+// the backward candidates p0 .. p0 + PAIR_CHUNK - 1 and takes a pair of equal cost to the best of an earlier chunk only
+// with a lower i (ib, pb: i and p of the best pair so far, -1: none). One chunk per call keeps the registers of a
+// single chunk, which sets the occupancy of the kernel.
+static const int PAIR_CHUNK = 16;
+
+void assign_pairs<let p0 : int>(StructuredBuffer<float> rf, StructuredBuffer<float> ef, StructuredBuffer<float> rb,
+    StructuredBuffer<float> eb, int n, int np, int k, float lam, float lenc, inout float best,
+    inout float vx, inout float vy, inout float e, inout int ib, inout int pb)
 {
+    static const int NB = PAIR_CHUNK, NQ = 4, Q = NB / NQ;
+    const bool prune = lam > 0.0f;
     float ox[NB], oy[NB], lp[NB];
     [ForceUnroll]
-    for (int p = 0; p < NB; p++)
+    for (int j = 0; j < NB; j++)
     {
-        // Branch-free, without a per-p guard: loads from valid (clamped) indices, then selects; entries p >= n get
-        // lp = +inf, so their pair costs are +inf (or NaN) and never pass a strict < (the same result as skipping
-        // them). In the CUDA output, guards and ternaries around loads became branches whose predicates Slang shares
-        // between the unrolled loops, which cost predicate spills.
+        // Branch-free, without a per-p guard: loads from valid (clamped) indices, then selects; entries p >= n
+        // get lp = +inf, so their pair costs are +inf (or NaN) and never pass a strict < (the same result as
+        // skipping them). In the CUDA output, guards and ternaries around loads became branches whose predicates
+        // Slang shares between the unrolled loops, which cost predicate spills.
+        const int p = p0 + j;
         const int pc = clamp(p, 0, max(n - 2, 0)), pe = min(p, n - 1);
-        ox[p] = select(p < n - 1, rb[2 * pc * np + k], 0.0f);
-        oy[p] = select(p < n - 1, rb[(2 * pc + 1) * np + k], 0.0f);
-        lp[p] = select(p < n, eb[pe * np + k] + lenc * (abs(ox[p]) + abs(oy[p])), INF);
+        ox[j] = select(p < n - 1, rb[2 * pc * np + k], 0.0f);
+        oy[j] = select(p < n - 1, rb[(2 * pc + 1) * np + k], 0.0f);
+        lp[j] = select(p < n, eb[pe * np + k] + lenc * (abs(ox[j]) + abs(oy[j])), INF);
     }
     float lpmin = INF, bmin = INF;
     [ForceUnroll]
-    for (int p = 0; p < NB; p++)
+    for (int j = 0; j < NB; j++)
     {
-        lpmin = min(lpmin, lp[p]);
-        bmin = min(bmin, select(p < n, as_sb[p], INF));
+        lpmin = min(lpmin, lp[j]);
+        bmin = min(bmin, select(p0 + j < n, as_sb[p0 + j], INF));
     }
-    const bool prune = lam > 0.0f;
-    static const int NQ = 4, Q = NB / NQ;
-    int pb = -1;
     for (int i = 0; i < n; i++)
     {
         const int ic = clamp(i, 0, max(n - 2, 0));
@@ -61,8 +68,12 @@ void assign_pairs<let NB : int>(StructuredBuffer<float> rf, StructuredBuffer<flo
         const float ei = ef[i * np + k];
         const float li = ei + lenc * (abs(cx) + abs(cy));
         const float bi = as_sb[i];
-        if (prune && !((li + lpmin) + (bmin + bi) < best))
-            continue;
+        if (prune)
+        {
+            const float lb = (li + lpmin) + (bmin + bi);
+            if (!(lb < best || (lb == best && i < ib)))
+                continue;
+        }
         float qc[NQ];
         int qp[NQ];
         [ForceUnroll]
@@ -76,15 +87,15 @@ void assign_pairs<let NB : int>(StructuredBuffer<float> rf, StructuredBuffer<flo
             [ForceUnroll]
             for (int q = 0; q < NQ; q++)
             {
-                const int p = q * Q + j;
-                const float t = li + lp[p];
-                const float pen = lam * (abs(cx + ox[p]) + abs(cy + oy[p]));
+                const int jj = q * Q + j;
+                const float t = li + lp[jj];
+                const float pen = lam * (abs(cx + ox[jj]) + abs(cy + oy[jj]));
                 float c = t + pen;
-                c = c + (as_sb[p] + bi);
+                c = c + (as_sb[p0 + jj] + bi);
                 if (c < qc[q])
                 {
                     qc[q] = c;
-                    qp[q] = p;
+                    qp[q] = p0 + jj;
                 }
             }
         [ForceUnroll]
@@ -94,22 +105,18 @@ void assign_pairs<let NB : int>(StructuredBuffer<float> rf, StructuredBuffer<flo
                 qc[0] = qc[q];
                 qp[0] = qp[q];
             }
-        if (qc[0] < best)
+        if (qc[0] < best || (qc[0] == best && i < ib))
         {
             best = qc[0];
             vx = cx; vy = cy; e = ei;
             pb = qp[0];
+            ib = i;
         }
-    }
-    if (pb >= 0)
-    {
-        ovx = pb < n - 1 ? rb[2 * pb * np + k] : 0.0f;
-        ovy = pb < n - 1 ? rb[(2 * pb + 1) * np + k] : 0.0f;
-        oe = eb[pb * np + k];
     }
 }
 
-// n = number of errors per side (candidates + zero); has_b == 0: forward side only (biased argmin); block 32 x 8
+// n = number of errors per side (candidates + zero); has_b == 0: forward side only (biased argmin); block 32 x 8.
+// fwd / bwd: channels 0-2 written (vector, error); channel 3 is left to the caller.
 void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBuffer<float> ef,
     StructuredBuffer<float> rb, StructuredBuffer<float> eb, int has_b, int n, int w, int h, Bias bias, float lam,
     float thresh, float ratio, float lenc, RWStructuredBuffer<float> fwd, RWStructuredBuffer<float> bwd)
@@ -128,17 +135,18 @@ void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBu
         for (int i = 0; i < n; i++)
         {
             const float sx = i < n - 1 ? rf[2 * i * np + k] : 0.0f, sy = i < n - 1 ? rf[(2 * i + 1) * np + k] : 0.0f;
-            const float c = (ef[i * np + k] + lenc * (abs(sx) + abs(sy))) + as_sb[i];
+            const float ei = ef[i * np + k];
+            const float c = (ei + lenc * (abs(sx) + abs(sy))) + as_sb[i];
             if (c < best)
             {
                 best = c;
                 vx = sx;
                 vy = sy;
-                e = ef[i * np + k];
+                e = ei;
             }
         }
-        fwd[k] = vx; fwd[np + k] = vy; fwd[2 * np + k] = e; fwd[3 * np + k] = 0.0f;
-        bwd[k] = 0.0f; bwd[np + k] = 0.0f; bwd[2 * np + k] = NO_SIDE_ERROR; bwd[3 * np + k] = 0.0f;
+        fwd[k] = vx; fwd[np + k] = vy; fwd[2 * np + k] = e;
+        bwd[k] = 0.0f; bwd[np + k] = 0.0f; bwd[2 * np + k] = NO_SIDE_ERROR;
         return;
     }
     if (lam == 0.0f)
@@ -147,30 +155,41 @@ void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBu
         for (int i = 0; i < n; i++)
         {
             const float cx = i < n - 1 ? rf[2 * i * np + k] : 0.0f, cy = i < n - 1 ? rf[(2 * i + 1) * np + k] : 0.0f;
-            const float c = (ef[i * np + k] + lenc * (abs(cx) + abs(cy))) + as_sb[i];
+            const float ei = ef[i * np + k];
+            const float c = (ei + lenc * (abs(cx) + abs(cy))) + as_sb[i];
             if (c < best)
             {
                 best = c;
-                vx = cx; vy = cy; e = ef[i * np + k];
+                vx = cx; vy = cy; e = ei;
             }
         }
         for (int p = 0; p < n; p++)
         {
             const float ox = p < n - 1 ? rb[2 * p * np + k] : 0.0f, oy = p < n - 1 ? rb[(2 * p + 1) * np + k] : 0.0f;
-            const float c = (eb[p * np + k] + lenc * (abs(ox) + abs(oy))) + as_sb[p];
+            const float ep = eb[p * np + k];
+            const float c = (ep + lenc * (abs(ox) + abs(oy))) + as_sb[p];
             if (c < bb)
             {
                 bb = c;
-                ovx = ox; ovy = oy; oe = eb[p * np + k];
+                ovx = ox; ovy = oy; oe = ep;
             }
         }
     }
-    else if (n <= 16)
-        assign_pairs<16>(rf, ef, rb, eb, n, np, k, lam, lenc, best, vx, vy, e, ovx, ovy, oe);
     else
-        assign_pairs<MAX_COSTS>(rf, ef, rb, eb, n, np, k, lam, lenc, best, vx, vy, e, ovx, ovy, oe);
+    {
+        int ib = -1, pb = -1;
+        assign_pairs<0>(rf, ef, rb, eb, n, np, k, lam, lenc, best, vx, vy, e, ib, pb);
+        if (n > PAIR_CHUNK)
+            assign_pairs<PAIR_CHUNK>(rf, ef, rb, eb, n, np, k, lam, lenc, best, vx, vy, e, ib, pb);
+        if (pb >= 0)
+        {
+            ovx = pb < n - 1 ? rb[2 * pb * np + k] : 0.0f;
+            ovy = pb < n - 1 ? rb[(2 * pb + 1) * np + k] : 0.0f;
+            oe = eb[pb * np + k];
+        }
+    }
     occlusion_switch(vx, vy, e, ovx, ovy, oe, thresh, ratio);
-    fwd[k] = vx; fwd[np + k] = vy; fwd[2 * np + k] = e; fwd[3 * np + k] = 0.0f;
-    bwd[k] = ovx; bwd[np + k] = ovy; bwd[2 * np + k] = oe; bwd[3 * np + k] = 0.0f;
+    fwd[k] = vx; fwd[np + k] = vy; fwd[2 * np + k] = e;
+    bwd[k] = ovx; bwd[np + k] = ovy; bwd[2 * np + k] = oe;
 }
 
