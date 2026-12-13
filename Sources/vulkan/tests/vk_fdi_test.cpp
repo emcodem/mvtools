@@ -6,6 +6,12 @@
 //   copy <first n> <count> <out dir>    only the copy stage (needs no reference dumps; a synthetic input when
 //                                       <clip dir>\nn.yuv is missing)
 //   time <n> <iters> <repeats>          device-resident timing: pass 1 and pass 2, `iters` dispatches x `repeats`
+//   scheck <first n> <count> <out dir> [dbg list]
+//                                       search side (mvcuda_fdi_search_host), writes <out dir>\s3s_s16.u16 (debug stage 1),
+//                                       s3s_pyr.u16 (2), s3s_sr.u8 (6) with count frames each (frame k = n first + k) and,
+//                                       for the stages 3 / 4 / 5 (b0, r0, g) of the frames that have
+//                                       fq_<tag>_dbgsr_<n>.u8, s3s_dbgsr_<n>.u8; dbg list default "1,2,6"
+//   stime <n> <iters> <repeats>         search side timing: ms per production set, `repeats` runs and the median
 // Inputs: frames from <clip dir>\nn.yuv (8-bit planar), vectors from <clip dir>\fq_<tag>_vb.i32 / _vf.i32 (all frames,
 // int32 (BY, BX, 3) each).
 #include "mvcuda.h"
@@ -27,6 +33,7 @@ namespace
   {
     decltype(&mvcuda_fdi_pass_host) pass = nullptr;
     decltype(&mvcuda_fdi_halfpel_ms) hp_ms = nullptr;
+    decltype(&mvcuda_fdi_search_host) search = nullptr;
     std::string dir, tag;
     int W = 0, H = 0, cy = 1, BX = 0, BY = 0;
     size_t fbytes = 0;
@@ -243,6 +250,135 @@ namespace
   }
 }
 
+namespace
+{
+  // search side: the 7 frames n-3 .. n+3 (indices clamped into the clip), one debug stage per call
+  int search_call(const Ctx &c, int n, int nframes, int dbg, std::vector<uint8_t> &out, size_t out_bytes, int iters = 0,
+    double *ms = nullptr)
+  {
+    std::vector<uint8_t> fr[7];
+    const void *fp[7];
+    for (int i = 0; i < 7; i++)
+    {
+      const int m = std::min(std::max(n - 3 + i, 0), nframes - 1);
+      if (!get_frame(c, "nn.yuv", m, fr[i]))
+      {
+        std::printf("cannot read frame %d of nn.yuv\n", m);
+        return 2;
+      }
+      fp[i] = fr[i].data();
+    }
+    MvCudaFdiParams p = {};
+    p.w = c.W;
+    p.h = c.H;
+    p.cy = c.cy;
+    p.dbg = dbg;
+    out.assign(out_bytes, 0);
+    return c.search(&p, fp, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, out.data(), iters, ms);
+  }
+
+  int nframes_of(const Ctx &c)
+  {
+    FILE *f = std::fopen((c.dir + "\\nn.yuv").c_str(), "rb");
+    if (!f)
+      return 64; // synthetic input
+    std::fseek(f, 0, SEEK_END);
+    const long long sz = std::ftell(f);
+    std::fclose(f);
+    return (int)(sz / (long long)c.fbytes);
+  }
+
+  int do_scheck(Ctx &c, int first, int count, const std::string &od, const std::string &dbgs)
+  {
+    if (!c.search)
+    {
+      std::printf("the library has no search-side entry\n");
+      return 1;
+    }
+    const int nf = nframes_of(c);
+    std::vector<int> list;
+    for (size_t i = 0; i < dbgs.size(); i++)
+      if (dbgs[i] >= '0' && dbgs[i] <= '9')
+        list.push_back(dbgs[i] - '0');
+    int pw = c.W, ph = c.H;
+    size_t pyr_n = 0;
+    for (int l = 1; l <= 4; l++)
+    {
+      pw /= 2;
+      ph /= 2;
+      pyr_n += (size_t)pw * ph;
+    }
+    std::vector<uint8_t> s16, pyr, sr;
+    for (int k = 0; k < count; k++)
+    {
+      const int n = first + k;
+      std::vector<uint8_t> o;
+      for (int dbg : list)
+      {
+        const size_t sz = dbg == 1 ? (size_t)c.W * c.H * 2 : dbg == 2 ? pyr_n * 2 : (size_t)c.W * c.H;
+        if (dbg >= 3 && dbg <= 5)
+          continue;
+        const int rc = search_call(c, n, nf, dbg, o, sz);
+        if (rc)
+        {
+          std::printf("search stage %d frame %d: rc %d\n", dbg, n, rc);
+          return 3;
+        }
+        std::vector<uint8_t> &dst = dbg == 1 ? s16 : dbg == 2 ? pyr : sr;
+        dst.insert(dst.end(), o.begin(), o.end());
+      }
+      FILE *rf = std::fopen((c.dir + "\\fq_" + c.tag + "_dbgsr_" + std::to_string(n) + ".u8").c_str(), "rb");
+      if (rf)
+      {
+        std::fclose(rf);
+        std::vector<uint8_t> all;
+        bool any = false;
+        for (int dbg = 3; dbg <= 5; dbg++)
+          if (std::find(list.begin(), list.end(), dbg) != list.end())
+          {
+            const int rc = search_call(c, n, nf, dbg, o, (size_t)c.W * c.H);
+            if (rc)
+            {
+              std::printf("search stage %d frame %d: rc %d\n", dbg, n, rc);
+              return 3;
+            }
+            all.insert(all.end(), o.begin(), o.end());
+            any = true;
+          }
+        if (any && !write_all(od + "\\s3s_dbgsr_" + std::to_string(n) + ".u8", all))
+          return 4;
+      }
+    }
+    if ((!s16.empty() && !write_all(od + "\\s3s_s16.u16", s16)) || (!pyr.empty() && !write_all(od + "\\s3s_pyr.u16", pyr)) ||
+      (!sr.empty() && !write_all(od + "\\s3s_sr.u8", sr)))
+    {
+      std::printf("cannot write the outputs\n");
+      return 4;
+    }
+    std::printf("scheck done: %d frames from n = %d\n", count, first);
+    return 0;
+  }
+
+  int do_stime(Ctx &c, int n, int iters, int repeats)
+  {
+    const int nf = nframes_of(c);
+    std::vector<double> v;
+    std::vector<uint8_t> o;
+    for (int r = 0; r < repeats; r++)
+    {
+      double ms = 0;
+      const int rc = search_call(c, n, nf, 0, o, 0, iters, &ms);
+      if (rc)
+        return 3;
+      v.push_back(ms);
+      std::printf("repeat %d: %.4f ms per production set\n", r, ms);
+    }
+    std::sort(v.begin(), v.end());
+    std::printf("median %.4f ms per production set\n", v[v.size() / 2]);
+    return 0;
+  }
+}
+
 int main(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -257,6 +393,7 @@ int main(int argc, char **argv)
   void *lib = dynlib::open(argv[1]);
   c.pass = lib ? reinterpret_cast<decltype(c.pass)>(dynlib::symbol(lib, "mvcuda_fdi_pass_host")) : nullptr;
   c.hp_ms = lib ? reinterpret_cast<decltype(c.hp_ms)>(dynlib::symbol(lib, "mvcuda_fdi_halfpel_ms")) : nullptr;
+  c.search = lib ? reinterpret_cast<decltype(c.search)>(dynlib::symbol(lib, "mvcuda_fdi_search_host")) : nullptr;
   if (!c.pass)
   {
     std::printf("cannot load the library\n");
@@ -302,6 +439,18 @@ int main(int argc, char **argv)
     if (argc < 11)
       return 1;
     return do_time(c, std::atoi(argv[8]), std::atoi(argv[9]), std::atoi(argv[10]));
+  }
+  if (mode == "scheck")
+  {
+    if (argc < 11)
+      return 1;
+    return do_scheck(c, std::atoi(argv[8]), std::atoi(argv[9]), argv[10], argc > 11 ? argv[11] : "1,2,6");
+  }
+  if (mode == "stime")
+  {
+    if (argc < 11)
+      return 1;
+    return do_stime(c, std::atoi(argv[8]), std::atoi(argv[9]), std::atoi(argv[10]));
   }
   std::printf("unknown mode\n");
   return 1;

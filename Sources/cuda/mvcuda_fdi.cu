@@ -4,6 +4,7 @@
 
 #include "mvcuda_internal.h"
 #include "mvcuda_fdi_slang.h"
+#include "mvcuda_fdis_slang.h"
 
 #include <chrono>
 #include <cmath>
@@ -45,6 +46,7 @@ namespace
     }
   };
   Dev g_frame[4], g_vb, g_vf, g_win, g_out, g_hp[2], g_sc;
+  Dev g_sy[7], g_spyr[3], g_ssr[3]; // search side: luma of n-3 .. n+3, pyramid and Sr of n-1, n, n+1
   double g_hp_ms = 0;
 }
 
@@ -135,4 +137,83 @@ extern "C" int mvcuda_fdi_pass_host(const MvCudaFdiParams *p, int pass, const vo
 extern "C" double mvcuda_fdi_halfpel_ms()
 {
   return g_hp_ms;
+}
+
+// Search-side test entry. y = frames n-3 .. n+3 (frame layout of the output passes, only the luma plane is read; the caller
+// clamps the indices into the clip). dbg 1: S16 of frame n (uint16, w x h); dbg 2: P1 .. P4 of S(n), one after the other
+// (uint16, sizes h / 2^L x w / 2^L, no row padding); dbg 6: the measuring clip of frame n (uint8, w x h). The vector outputs
+// (tb, bq, fq, vb, vf, cnt) are not produced yet. iters > 0: that many search-clip dispatches (frame n + 1, as in
+// production one new frame per field) after one warm-up are timed.
+extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *const y[7], const int *tb, int *bq, int *fq,
+  int *vb, int *vf, int cnt[2], void *dbg_out, int iters, double *ms_per_iter)
+{
+  (void)tb; (void)bq; (void)fq; (void)vb; (void)vf; (void)cnt;
+  if (!p || !y || p->w < 8 || p->h < 8 || (p->w & 7) || (p->h & 7))
+    return -4;
+  if (p->dbg != 0 && p->dbg != 1 && p->dbg != 2 && p->dbg != 6)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  const int w = p->w, h = p->h;
+  const size_t lbytes = (size_t)w * h, pbytes = mvc_fdis::pyr_bytes(w, h);
+  unsigned char *dy[7], *dp[3], *ds[3];
+  for (int i = 0; i < 7; i++)
+  {
+    dy[i] = (unsigned char *)g_sy[i].get(lbytes);
+    if (!dy[i] || (y[i] && cudaMemcpy(dy[i], y[i], lbytes, cudaMemcpyHostToDevice) != cudaSuccess))
+      return -2;
+  }
+  for (int i = 0; i < 3; i++)
+  {
+    dp[i] = (unsigned char *)g_spyr[i].get(pbytes);
+    ds[i] = (unsigned char *)g_ssr[i].get(lbytes);
+    if (!dp[i] || !ds[i])
+      return -2;
+  }
+  mvc_fdis::FdisArgs a = {};
+  a.w = w;
+  a.h = h;
+  a.dbg = p->dbg;
+  double ms = 0;
+  int rc = mvc::leased_call(nullptr, 0, [&](cudaStream_t st) {
+    for (int i = 0; i < 3; i++)
+    {
+      const unsigned char *const ys[5] = { dy[i], dy[i + 1], dy[i + 2], dy[i + 3], dy[i + 4] };
+      mvc_fdis::sc(ys, dp[i], ds[i], a, st);
+    }
+    if (iters > 0)
+    {
+      cudaStreamSynchronize(st); // warm-up done
+      const unsigned char *const ys[5] = { dy[2], dy[3], dy[4], dy[5], dy[6] };
+      auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < iters; i++)
+        mvc_fdis::sc(ys, dp[2], ds[2], a, st);
+      cudaStreamSynchronize(st);
+      ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+    }
+    return 0;
+  }, true);
+  if (rc)
+    return rc;
+  if (ms_per_iter)
+    *ms_per_iter = ms;
+  if (!dbg_out || p->dbg == 0)
+    return 0;
+  if (p->dbg == 6)
+    return cudaMemcpy(dbg_out, ds[1], lbytes, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -2;
+  std::vector<uint16_t> pyr(pbytes / 2);
+  if (cudaMemcpy(pyr.data(), dp[1], pbytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+    return -2;
+  uint16_t *o = (uint16_t *)dbg_out;
+  for (int lev = (p->dbg == 1 ? 0 : 1); lev <= (p->dbg == 1 ? 0 : 4); lev++)
+  {
+    size_t off;
+    int pw, ph;
+    mvc_fdis::level(w, h, lev, off, pw, ph);
+    const int pitch = (pw + 1) & ~1;
+    for (int r = 0; r < ph; r++)
+      for (int c = 0; c < pw; c++)
+        *o++ = pyr[off + (size_t)r * pitch + c];
+  }
+  return 0;
 }
