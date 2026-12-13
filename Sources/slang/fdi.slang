@@ -340,7 +340,7 @@ void fdi_bt_fill(uint tid, uint3 gid, FdiArgs a, RoBuf<int> vb, RoBuf<int> vf, R
 // planes of the backward (next frame) / forward (previous frame) reference; b0 = the block table base. Results packed
 // (sample k in bits 8 k); normalisation by one reciprocal per sample.
 void fdi_obmc4(FdiArgs a, int p, int pw, int ph, int Y, int X, uint curw, RoBuf<uint> hb, RoBuf<uint> hf, int2 b0,
-    bool wantc, out uint degw, out uint bcw, out uint fcw)
+    bool wantd, bool wantc, bool pk, out uint degw, out uint bcw, out uint fcw)
 {
     const int lsx = p != 0 ? 2 : 3, lsy = p != 0 && a.cy == 2 ? 2 : 3;
     const int wxo = p != 0 ? 32 : 0, wyo = p != 0 ? 40 : 16;
@@ -369,15 +369,26 @@ void fdi_obmc4(FdiArgs a, int p, int pw, int ph, int Y, int X, uint curw, RoBuf<
             const int nb = int(w0 & 511u), nf = int((w0 >> 9) & 511u), ns = 256 - nb - nf;
             const bool ucb = wantc && (w0 & (1u << 18)) != 0u, ucf = wantc && (w0 & (1u << 19)) != 0u;
             uint rbw = 0u, rfw = 0u;
-            if (nb != 0 || ucb)
+            if ((wantd && nb != 0) || ucb)
             {
                 const int2 v = fdi_unv16(sh_bt[e + 1]);
                 rbw = fdi_hps4(hb, (((v.y & 1) << 1) | (v.x & 1)) * tot + poff, pw, ph, Y + (v.y >> 1), X + (v.x >> 1));
             }
-            if (nf != 0 || ucf)
+            if ((wantd && nf != 0) || ucf)
             {
                 const int2 v = fdi_unv16(sh_bt[e + 2]);
                 rfw = fdi_hps4(hf, (((v.y & 1) << 1) | (v.x & 1)) * tot + poff, pw, ph, Y + (v.y >> 1), X + (v.x >> 1));
+            }
+            // d = (cur ns + rb nb + rf nf + 128) >> 8 of the 4 samples in two 16-bit lanes per word (ns + nb + nf = 256:
+            // every lane stays below 65536); pk = 0: per sample (cheaper where the bytes are extracted anyway for bc / fc)
+            uint dw = 0u;
+            if (wantd && pk)
+            {
+                const uint m = 0x00ff00ffu;
+                const uint lo = (curw & m) * uint(ns) + (rbw & m) * uint(nb) + (rfw & m) * uint(nf) + 0x00800080u;
+                const uint hi = ((curw >> 8u) & m) * uint(ns) + ((rbw >> 8u) & m) * uint(nb) + ((rfw >> 8u) & m) * uint(nf)
+                    + 0x00800080u;
+                dw = ((lo >> 8u) & m) | (hi & 0xff00ff00u);
             }
             [ForceUnroll]
             for (int k = 0; k < 4; k++)
@@ -385,8 +396,8 @@ void fdi_obmc4(FdiArgs a, int p, int pw, int ph, int Y, int X, uint curw, RoBuf<
                 const float w = gy * sh_win[gxo + k];
                 const int cur = int((curw >> uint(8 * k)) & 255u);
                 const int rb = int((rbw >> uint(8 * k)) & 255u), rf = int((rfw >> uint(8 * k)) & 255u);
-                const int d = (cur * ns + rb * nb + rf * nf + 128) >> 8;
-                acc_d[k] += w * float(d);
+                if (wantd)
+                    acc_d[k] += w * float(pk ? (dw >> uint(8 * k)) & 255u : uint((cur * ns + rb * nb + rf * nf + 128) >> 8));
                 if (wantc)
                 {
                     acc_b[k] += w * float(ucb ? rb : cur);
@@ -408,7 +419,8 @@ void fdi_obmc4(FdiArgs a, int p, int pw, int ph, int Y, int X, uint curw, RoBuf<
     for (int k = 0; k < 4; k++)
     {
         const float inv = 1.0 / sw[k];
-        degw |= uint(int(floor(acc_d[k] * inv + 0.5))) << uint(8 * k);
+        if (wantd)
+            degw |= uint(int(floor(acc_d[k] * inv + 0.5))) << uint(8 * k);
         if (wantc)
         {
             bcw |= uint(int(floor(acc_b[k] * inv + 0.5))) << uint(8 * k);
@@ -442,7 +454,7 @@ void fdi_p1_deg_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint>
     {
         const uint curw = f1[(off + y * pw + x) >> 2];
         uint degw, bcw, fcw;
-        fdi_obmc4(a, p, pw, ph, y, x, curw, hpb, hpf, fdi_bt_base(a, p, gid), false, degw, bcw, fcw);
+        fdi_obmc4(a, p, pw, ph, y, x, curw, hpb, hpf, fdi_bt_base(a, p, gid), true, false, true, degw, bcw, fcw);
         outw[(off + y * pw + x) >> 2] = a.dbg == 2 ? fdi_merge4(degw, curw) : degw;
     }
 }
@@ -549,7 +561,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
                 if (nl || wc)
                 {
                     uint degw, bcw, fcw;
-                    fdi_obmc4(a, p, pw, ph, y, xw, curw, hpb, hpf, fdi_bt_base(a, p, gid), wc, degw, bcw, fcw);
+                    fdi_obmc4(a, p, pw, ph, y, xw, curw, hpb, hpf, fdi_bt_base(a, p, gid), nl, wc, false, degw, bcw, fcw);
                     if (nl)
                         vw = fdi_merge4(degw, curw);
                     if (wc)
@@ -850,7 +862,7 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
             {
                 const int wi = (off + y * pw + xw) >> 2;
                 uint bcw, fcw;
-                fdi_obmc4(a, p, pw, ph, y, xw, f1[wi], hpb, hpf, fdi_bt_base(a, p, gid), false, degw, bcw, fcw);
+                fdi_obmc4(a, p, pw, ph, y, xw, f1[wi], hpb, hpf, fdi_bt_base(a, p, gid), true, false, true, degw, bcw, fcw);
                 srcw = f3[wi];
             }
             [ForceUnroll]
