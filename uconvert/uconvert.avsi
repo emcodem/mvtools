@@ -103,9 +103,12 @@ function UConvert(string file, int out_h, int out_w, string "out_interlace", int
 
 
 # threads < 0: automatic (GPU chain: uc_gpu_threads with deinterlacing, else 1 with frame-rate conversion / 0; CPU chain 3; UConvert's default). threads = 0: no thread pool.
-# threads > 0: UConvertClip places the thread pool itself - Prefetch(threads) on the progressive chain before the
-# interlace step and Prefetch(3) at the end. Do not add a large Prefetch after it: with the pool behind the
-# interlace step, threads compute the same deint/FRC frames twice (measured: 25i output at half speed).
+# threads > 0: UConvertClip places the thread pool itself - interlaced output: Prefetch(threads) on the progressive
+# chain before the interlace step and Prefetch(3) at the end; progressive output: one Prefetch(threads) at the end,
+# no second pool (a Prefetch behind the pool of the deinterlacer made some runs compute every frame twice or four
+# times, decided at start-up: HD 1080i -> 1080p 392 or 181 or 100 fps). Do not add a large Prefetch after it: with
+# the pool behind the interlace step, threads compute the same deint/FRC frames twice (measured: 25i output at half
+# speed).
 # GPU frame-rate conversion: CudaSplatFps takes one frame at a time and wants its frames in order, so the pool sits
 # in front of it instead, with Prefetch(1) after it and at the end (each stage in its own thread).
 function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int "out_rate_nom", int "out_rate_den",
@@ -261,7 +264,7 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
             c = c.SelectEvery(1, 0, 0).AssumeFPS(m_n, m_d)
             plan = plan + " | pictures x2"
         }
-        c = threads > 0 && !mc_gpu ? c.Prefetch(threads) : c
+        c = threads > 0 && !mc_gpu && i_out ? c.Prefetch(threads) : c
         if (i_out) {
             c = onestep ? uc_Order(c.CudaConvolution(width=out_w, height=out_h, preset=uc_cc_preset, field_order=oi, convert=false), oi == "tff")
             \          : uc_Interlace(c, oi == "tff", gpu)
@@ -288,7 +291,7 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
     \      string(out_rate_nom) + "/" + string(out_rate_den) + " " + c.PixelType
     c = c.propSet("_uc_plan", plan)
     c = src.HasAudio ? AudioDub(c, src).Trim(0, 0) : c
-    return threads > 0 ? c.Prefetch(mc_gpu ? 1 : 3) : c
+    return threads > 0 ? c.Prefetch(mc_gpu ? 1 : i_out ? 3 : threads) : c
 }
 
 
