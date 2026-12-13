@@ -865,43 +865,37 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // 2. inpand_v / expand_v of diff (rows +-1, plane rows replicated)
+    // 2. chain 1: inpand_v twice, chain 2: expand_v twice = the min / max of diff over 5 rows (plane rows replicated: the
+    //    two clamped 3-row steps reach the same rows), at region rows y0 - 3 .. y0 + 34 (the rows step 3 reads)
     if (live)
     {
-        for (int i = t; i < FDI_QN; i += 256)
+        for (int i = t; i < 38 * FDI_QC; i += 256)
         {
-            const int ry = i / FDI_QC, rx = i - ry * FDI_QC;
-            const int y = y0 - 5 + ry, x = x0 - 1 + rx;
-            const int u = fdi_unp(fdi_qsd(ph, pw, y0, x0, y - 1, x)).y, c = fdi_unp(fdi_qsd(ph, pw, y0, x0, y, x)).y,
-                      d = fdi_unp(fdi_qsd(ph, pw, y0, x0, y + 1, x)).y;
-            sh_reg[i] = uint(fdi_pk(min(min(u, c), d), max(max(u, c), d)));
+            const int r = i / FDI_QC, rx = i - r * FDI_QC;
+            const int y = y0 - 3 + r, x = x0 - 1 + rx;
+            int mn = 255, mx = 0;
+            [ForceUnroll]
+            for (int k = -2; k <= 2; k++)
+            {
+                const int d = fdi_unp(fdi_qsd(ph, pw, y0, x0, y + k, x)).y;
+                mn = min(mn, d);
+                mx = max(mx, d);
+            }
+            sh_l1[(r + 2) * FDI_QC + rx] = uint(fdi_pk(mn, mx));
         }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // 3. second inpand_v (chain 1) / expand_v (chain 2)
+    // 3. c1m = min(c1a, rg20(c1a)), c2m = max(c2a, rg20(c2a)); rg20 = mean of the 3 x 3 (the plane border keeps the value),
+    //    at region rows y0 - 2 .. y0 + 33, the 32 tile columns (the rows and columns the output reads)
     if (live)
     {
-        for (int i = t; i < FDI_QN; i += 256)
+        for (int i = t; i < 36 * FDI_TILE; i += 256)
         {
-            const int ry = i / FDI_QC, rx = i - ry * FDI_QC;
-            const int y = y0 - 5 + ry, x = x0 - 1 + rx;
-            const int2 u = fdi_unp(fdi_qx(ph, pw, y0, x0, y - 1, x)), c = fdi_unp(fdi_qx(ph, pw, y0, x0, y, x)),
-                       d = fdi_unp(fdi_qx(ph, pw, y0, x0, y + 1, x));
-            sh_l1[i] = uint(fdi_pk(min(min(u.x, c.x), d.x), max(max(u.y, c.y), d.y)));
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    // 4. c1m = min(c1a, rg20(c1a)), c2m = max(c2a, rg20(c2a)); rg20 = mean of the 3 x 3 (the plane border keeps the value)
-    if (live)
-    {
-        for (int i = t; i < FDI_QN; i += 256)
-        {
-            const int ry = i / FDI_QC, rx = i - ry * FDI_QC;
-            const int y = y0 - 5 + ry, x = x0 - 1 + rx;
+            const int r = i >> 5, cx = i & 31;
+            const int y = y0 - 2 + r, x = x0 + cx;
             const int2 c = fdi_unp(fdi_qy(ph, pw, y0, x0, y, x));
-            int2 r = c;
+            int2 rr = c;
             if (y > 0 && y < ph - 1 && x > 0 && x < pw - 1)
             {
                 int s1 = 0, s2 = 0;
@@ -912,42 +906,14 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
                     s1 += n.x;
                     s2 += n.y;
                 }
-                r = int2((s1 + 4) / 9, (s2 + 4) / 9);
+                rr = int2((s1 + 4) / 9, (s2 + 4) / 9);
             }
-            sh_reg[i] = uint(fdi_pk(min(c.x, r.x), max(c.y, r.y)));
+            sh_reg[(r + 3) * FDI_QC + cx + 1] = uint(fdi_pk(min(c.x, rr.x), max(c.y, rr.y)));
         }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // 5. first expand_v (chain 1) / inpand_v (chain 2)
-    if (live)
-    {
-        for (int i = t; i < FDI_QN; i += 256)
-        {
-            const int ry = i / FDI_QC, rx = i - ry * FDI_QC;
-            const int y = y0 - 5 + ry, x = x0 - 1 + rx;
-            const int2 u = fdi_unp(fdi_qx(ph, pw, y0, x0, y - 1, x)), c = fdi_unp(fdi_qx(ph, pw, y0, x0, y, x)),
-                       d = fdi_unp(fdi_qx(ph, pw, y0, x0, y + 1, x));
-            sh_l1[i] = uint(fdi_pk(max(max(u.x, c.x), d.x), min(min(u.y, c.y), d.y)));
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    // 6. second expand_v (chain 1) / inpand_v (chain 2): c1, c2
-    if (live)
-    {
-        for (int i = t; i < FDI_QN; i += 256)
-        {
-            const int ry = i / FDI_QC, rx = i - ry * FDI_QC;
-            const int y = y0 - 5 + ry, x = x0 - 1 + rx;
-            const int2 u = fdi_unp(fdi_qy(ph, pw, y0, x0, y - 1, x)), c = fdi_unp(fdi_qy(ph, pw, y0, x0, y, x)),
-                       d = fdi_unp(fdi_qy(ph, pw, y0, x0, y + 1, x));
-            sh_reg[i] = uint(fdi_pk(max(max(u.x, c.x), d.x), min(min(u.y, c.y), d.y)));
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    // output: dbg 5 = stb, dbg 0 = adddiff(stb, r)
+    // output: dbg 5 = stb, dbg 0 = adddiff(stb, r); c1 = expand_v twice of c1m, c2 = inpand_v twice of c2m (5 rows, as step 2)
     if (live)
     {
         const int ty = t >> 3, tx = (t & 7) * 4;
@@ -960,12 +926,19 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
             {
                 const int b = (ty + 5) * FDI_QC + tx + k + 1;
                 const int2 sd = fdi_unp(int(sh_proc[b]));
-                const int2 cc = fdi_unp(int(sh_reg[b]));
                 int o = sd.x;
                 if (a.dbg != 5)
                 {
-                    int r = sd.y < 129 ? sd.y : (cc.x < 128 ? 128 : cc.x);
-                    r = r > 127 ? r : (cc.y > 128 ? 128 : cc.y);
+                    int c1 = 0, c2 = 255;
+                    [ForceUnroll]
+                    for (int m = -2; m <= 2; m++)
+                    {
+                        const int2 n = fdi_unp(fdi_qx(ph, pw, y0, x0, y + m, x + k));
+                        c1 = max(c1, n.x);
+                        c2 = min(c2, n.y);
+                    }
+                    int r = sd.y < 129 ? sd.y : (c1 < 128 ? 128 : c1);
+                    r = r > 127 ? r : (c2 > 128 ? 128 : c2);
                     o = clamp(sd.x + r - 128, 0, 255);
                 }
                 word |= uint(o) << uint(8 * k);
