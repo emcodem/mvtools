@@ -71,7 +71,8 @@ namespace mvc_slang
       return;
     }
 #endif
-    mvg::dispatch(MVG_KERNEL(k_splat), g, b, st, a);
+    // k_splat takes the side from blockIdx.x (g.z == 2: the two sides)
+    mvg::dispatch(MVG_KERNEL(k_splat), dim3(g.x * g.z, g.y, 1), b, st, a);
   }
 
   void refine_strip7(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d,
