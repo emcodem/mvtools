@@ -313,13 +313,13 @@ namespace SPLAT_NS
 #endif
 
   // k_splat (vector accumulation, splat_hot.slang) or k_splat_s (planes)
-  static void run_splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h,
+  static void run_splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int h16, int w, int h,
     const LevelField &fp, const LevelField &fn, float *acc)
   {
     if (splat_vec_acc())
-      mvc_slang::splat(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc);
+      mvc_slang::splat(g, b, st, P, N, h16, w, h, slang_field(fp), slang_field(fn), acc);
     else
-      mvc_sl::splat_s(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc);
+      mvc_sl::splat_s(g, b, st, P, N, h16, w, h, slang_field(fp), slang_field(fn), acc);
   }
 #endif
 
@@ -398,10 +398,10 @@ namespace SPLAT_NS
     int pw = 0, ph = 0;
     for (int i = L; i >= 0; i--)
     {
-      const int w = lw[i], h = lh[i];
+      const int w = lw[i], h = lh[i], h16 = i < L ? 1 : 0; // half-precision bands (fast variant), float32 coarsest level
 #ifdef SPLAT_EXACT
       cudaMemsetAsync(S.acc, 0, sizeof(float) * 4 * (w + 1) * (h + 1), st);
-      mvc_sl::inplace(grid(w, h, 1, blk), blk, st, band[0][i], band[1][i], w, h, slang_field(lf[0][i]), slang_field(lf[1][i]), S.acc);
+      mvc_sl::inplace(grid(w, h, 1, blk), blk, st, band[0][i], band[1][i], h16, w, h, slang_field(lf[0][i]), slang_field(lf[1][i]), S.acc);
       {
         const size_t n = (size_t)w * h;
         const unsigned none = (unsigned)((size_t)(w + 1) * (h + 1));
@@ -425,16 +425,16 @@ namespace SPLAT_NS
       // with vector accumulation k_splat adds the in-place parts too (side by side, into a zeroed accumulator)
       cudaMemsetAsync(S.acc, 0, sizeof(float) * 4 * (w + 1) * (h + 1), st);
       if (!splat_vec_acc())
-        mvc_sl::inplace(grid(w, h, 1, blk), blk, st, band[0][i], band[1][i], w, h, slang_field(lf[0][i]), slang_field(lf[1][i]), S.acc);
-      run_splat(grid(w, h, 2, blk), blk, st, band[0][i], band[1][i], w, h, lf[0][i], lf[1][i], S.acc);
+        mvc_sl::inplace(grid(w, h, 1, blk), blk, st, band[0][i], band[1][i], h16, w, h, slang_field(lf[0][i]), slang_field(lf[1][i]), S.acc);
+      run_splat(grid(w, h, 2, blk), blk, st, band[0][i], band[1][i], h16, w, h, lf[0][i], lf[1][i], S.acc);
 #endif
       // the finest level goes straight into dout without the border (W x H at pad_x, pad_y)
       if (i == 0)
-        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, SPL_VEC, band[0][i], band[1][i], w, h, d, prev, pw, ph, 1, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y);
+        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, SPL_VEC, band[0][i], band[1][i], h16, w, h, d, prev, pw, ph, 1, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y);
       else
       {
         float *o = S.rec[i & 1];
-        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, SPL_VEC, band[0][i], band[1][i], w, h, d, prev, pw, ph, 0, cfg.hole_weight, o, w, h, 0, 0);
+        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, SPL_VEC, band[0][i], band[1][i], h16, w, h, d, prev, pw, ph, 0, cfg.hole_weight, o, w, h, 0, 0);
         prev = o;
         pw = w;
         ph = h;
@@ -508,22 +508,22 @@ namespace SPLAT_NS
     int pw = 0, ph = 0;
     for (int i = L; i >= 0; i--)
     {
-      const int w = lw[i], h = lh[i];
+      const int w = lw[i], h = lh[i], h16 = i < L ? 1 : 0;
       const size_t abytes = sizeof(float) * 4 * (w + 1) * (h + 1);
       // one splat pass per build, each right after its accumulator is cleared (the memset leaves it in L2, where the
       // atomics then hit; clearing it in the previous normalisation instead measured 14 % slower at HD); a single
       // pass into both accumulators measured slower too (twice the atomic working set in L2 at once)
       cudaMemsetAsync(S.acc, 0, abytes, st);
-      run_splat(grid(w, h, 2, blk), blk, st, band[0][0][i], band[0][1][i], w, h, lf[0][i], lf[1][i], S.acc);
+      run_splat(grid(w, h, 2, blk), blk, st, band[0][0][i], band[0][1][i], h16, w, h, lf[0][i], lf[1][i], S.acc);
       cudaMemsetAsync(S2.acc, 0, abytes, st);
-      run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc);
+      run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], h16, w, h, lf[0][i], lf[1][i], S2.acc);
       if (i == 0)
         mvc_sl::norm_mix(grid(w, h, 1, blk_up), blk, st, S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc, band[1][0][i], band[1][1][i], prev[1], SPL_VEC, w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e, S.MW, S.MH, ba, codes, cf, code_planes);
       else
       {
         float *o = S.rec[i & 1], *o2 = S2.rec[i & 1];
-        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, SPL_VEC, band[0][0][i], band[0][1][i], w, h, d, prev[0], pw, ph, 0, cfg.hole_weight, o, w, h, 0, 0);
-        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S2.acc, SPL_VEC, band[1][0][i], band[1][1][i], w, h, d, prev[1], pw, ph, 0, S2.cfg.hole_weight, o2, w, h, 0, 0);
+        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, SPL_VEC, band[0][0][i], band[0][1][i], h16, w, h, d, prev[0], pw, ph, 0, cfg.hole_weight, o, w, h, 0, 0);
+        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S2.acc, SPL_VEC, band[1][0][i], band[1][1][i], h16, w, h, d, prev[1], pw, ph, 0, S2.cfg.hole_weight, o2, w, h, 0, 0);
         prev[0] = o;
         prev[1] = o2;
         pw = w;

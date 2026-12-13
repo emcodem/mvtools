@@ -72,21 +72,21 @@ void assign(dim3 g, dim3 b, cudaStream_t st, const float *rf, const float *ef, c
 }
 #endif
 
-void inplace(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, mvc_slang::Field fp,
+void inplace(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int h16, int w, int h, mvc_slang::Field fp,
   mvc_slang::Field fn, float *acc)
 {
   mvg::Args a;
-  a.ro("P", P).ro("N", N).val("w", w).val("h", h).ro("Gp", fp.G).val("fp", lfa(fp)).ro("Gn", fn.G).val("fn", lfa(fn))
+  a.ro("P", P).ro("N", N).val("h16", h16).val("w", w).val("h", h).ro("Gp", fp.G).val("fp", lfa(fp)).ro("Gn", fn.G).val("fn", lfa(fn))
     .rw("acc", acc);
   mvg::dispatch(SPLK(k_inplace), g, b, st, a);
 }
 
 #if !SPLAT_SL_EXACT
-void splat_s(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, mvc_slang::Field fp,
+void splat_s(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int h16, int w, int h, mvc_slang::Field fp,
   mvc_slang::Field fn, float *acc)
 {
   mvg::Args a;
-  a.ro("P", P).ro("N", N).val("w", w).val("h", h).ro("Gp", fp.G).val("fp", lfa(fp)).ro("Gn", fn.G).val("fn", lfa(fn))
+  a.ro("P", P).ro("N", N).val("h16", h16).val("w", w).val("h", h).ro("Gp", fp.G).val("fp", lfa(fp)).ro("Gn", fn.G).val("fn", lfa(fn))
     .rw("acc", acc);
   mvg::dispatch(SPLK(k_splat_s), g, b, st, a);
 }
@@ -173,11 +173,11 @@ void ordered(dim3 g, dim3 b, cudaStream_t st, const float *pic, int w, int h, mv
 }
 #endif
 
-void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, int vec, const float *P, const float *N, int w, int h,
+void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, int vec, const float *P, const float *N, int h16, int w, int h,
   float d, const float *coarser, int cw, int ch, int clamp, float hole, float *out, int ow, int oh, int ox, int oy)
 {
   mvg::Args a;
-  a.ro("acc", acc).ro("P", P).ro("N", N).val("w", w).val("h", h).val("d", d)
+  a.ro("acc", acc).ro("P", P).ro("N", N).val("h16", h16).val("w", w).val("h", h).val("d", d)
     .ro("coarser", coarser ? coarser : acc).val("has_c", coarser ? 1 : 0).val("cw", cw).val("ch", ch)
     .val("clamp", clamp).val("hole", hole).rw("out", out).val("ow", ow).val("oh", oh).val("ox", ox).val("oy", oy);
 #if SPLAT_SL_EXACT

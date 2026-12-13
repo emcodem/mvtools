@@ -57,6 +57,55 @@ public T ld_plain<T>(StructuredBuffer<T> b, int i)
     }
 }
 
+// ---- half-precision storage (conversions only, no 16-bit arithmetic) ------------------------------------------------
+// the IEEE half bit pattern h as float / v rounded to the nearest half
+public float half_bits_to_float(uint h)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__half2float(__ushort_as_half((unsigned short)($0)))";
+    case spirv:
+        // the 32-bit unpack instruction: f16tof32 would declare 16-bit float arithmetic (Float16)
+    {
+        const float2 r = spirv_asm { result:$$float2 = OpExtInst glsl450 UnpackHalf2x16 $h };
+        return r.x;
+    }
+    default:
+        return f16tof32(h);
+    }
+}
+
+public uint16_t float_to_half_bits(float v)
+{
+    __target_switch
+    {
+    case cuda:
+        __intrinsic_asm "__half_as_ushort(__float2half_rn($0))";
+    case spirv:
+    {
+        const float2 p = float2(v, 0.0f);
+        return uint16_t(spirv_asm { result:$$uint = OpExtInst glsl450 PackHalf2x16 $p });
+    }
+    default:
+        return uint16_t(f32tof16(v));
+    }
+}
+
+// a plane of half-precision values (h16 != 0), or (h16 == 0) of float32 values read as pairs of 16-bit words: one
+// buffer type for a set of planes of which only some keep float32
+public struct HalfOrFloat
+{
+    public StructuredBuffer<uint16_t> b;
+    public int h16;
+    public float ld(int i)
+    {
+        if (h16 != 0)
+            return half_bits_to_float(uint(b[i]));
+        return asfloat(uint(b[2 * i]) | (uint(b[2 * i + 1]) << 16u));
+    }
+}
+
 // ---- atomics -------------------------------------------------------------------------------------------------------
 // atomic add of 4 consecutive floats starting at element i (i % 4 == 0): one float4 atomic on CUDA 9.0+, 4 scalar
 // atomics elsewhere (float atomics on Vulkan need VK_EXT_shader_atomic_float, on Metal Apple7+)

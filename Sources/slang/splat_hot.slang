@@ -96,7 +96,7 @@ groupshared float4 sp_bot[SPLAT_BH][33];
 [shader("compute")]
 [numthreads(32, SPLAT_BH, 1)]
 void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
-    uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h,
+    uniform StructuredBuffer<uint16_t> P, uniform StructuredBuffer<uint16_t> N, uniform int h16, uniform int w, uniform int h,
     uniform StructuredBuffer<float> Gp, uniform LevelField fp, uniform StructuredBuffer<float> Gn,
     uniform LevelField fn, uniform RWStructuredBuffer<float> acc)
 {
@@ -105,7 +105,7 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     const bool inr = x < w && y < h;
     const int aw = w + 1, an = aw * (h + 1);
     const int n = w * h, i = y * w + x;
-    const StructuredBuffer<float> pic = side != 0 ? N : P;
+    const HalfOrFloat pic = { side != 0 ? N : P, h16 }; // the picture's band (half) or coarsest level (h16 = 0)
     const StructuredBuffer<float> G = side != 0 ? Gn : Gp;
     const LevelField f = side != 0 ? fn : fp;
     SideSample t = {};
@@ -134,7 +134,7 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     const bool uni = wave_all(mv && dx == dx0 && dy == dy0);
     float4 inpl = float4(0.0f);
     if (inr && t.st != 0.0f)
-        inpl = float4(pic[i] * t.st, pic[n + i] * t.st, pic[2 * n + i] * t.st, t.st);
+        inpl = float4(pic.ld(i) * t.st, pic.ld(n + i) * t.st, pic.ld(2 * n + i) * t.st, t.st);
     float4 c[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
     if (mv)
     {
@@ -142,7 +142,7 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
         float lt[3];
         [ForceUnroll]
         for (int k = 0; k < 3; k++)
-            lt[k] = pic[k * n + i] * t.mc;
+            lt[k] = pic.ld(k * n + i) * t.mc;
         [ForceUnroll]
         for (int k = 0; k < 4; k++)
             c[k] = float4(lt[0] * wa[k], lt[1] * wa[k], lt[2] * wa[k], wa[k] * t.mc);
@@ -228,7 +228,7 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
 [shader("compute")]
 [numthreads(32, SPLAT_BH, 1)]
 void k_splat_nw(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
-    uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h,
+    uniform StructuredBuffer<uint16_t> P, uniform StructuredBuffer<uint16_t> N, uniform int h16, uniform int w, uniform int h,
     uniform StructuredBuffer<float> Gp, uniform LevelField fp, uniform StructuredBuffer<float> Gn,
     uniform LevelField fn, uniform RWStructuredBuffer<float> acc)
 {
@@ -237,12 +237,12 @@ void k_splat_nw(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
         return;
     const int aw = w + 1, an = aw * (h + 1);
     const int n = w * h, i = y * w + x;
-    const StructuredBuffer<float> pic = side != 0 ? N : P;
+    const HalfOrFloat pic = { side != 0 ? N : P, h16 }; // the picture's band (half) or coarsest level (h16 = 0)
     const StructuredBuffer<float> G = side != 0 ? Gn : Gp;
     const LevelField f = side != 0 ? fn : fp;
     const SideSample t = side_at(G, f, x, y);
     if (t.st != 0.0f)
-        acc_add(acc, y * aw + x, an, float4(pic[i] * t.st, pic[n + i] * t.st, pic[2 * n + i] * t.st, t.st));
+        acc_add(acc, y * aw + x, an, float4(pic.ld(i) * t.st, pic.ld(n + i) * t.st, pic.ld(2 * n + i) * t.st, t.st));
     if (t.zero)
         return;
     const float px = float(x) + t.vx, py = float(y) + t.vy;
@@ -252,7 +252,7 @@ void k_splat_nw(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     const int ix = int(fix), iy = int(fiy);
     const float fx = px - fix, fy = py - fiy;
     const float wa[4] = { (1.0f - fx) * (1.0f - fy), fx * (1.0f - fy), (1.0f - fx) * fy, fx * fy };
-    const float l0 = pic[i] * t.mc, l1 = pic[n + i] * t.mc, l2 = pic[2 * n + i] * t.mc;
+    const float l0 = pic.ld(i) * t.mc, l1 = pic.ld(n + i) * t.mc, l2 = pic.ld(2 * n + i) * t.mc;
     const int cells[4] = { iy * aw + ix, iy * aw + ix + 1, (iy + 1) * aw + ix, (iy + 1) * aw + ix + 1 };
     [ForceUnroll]
     for (int k = 0; k < 4; k++)

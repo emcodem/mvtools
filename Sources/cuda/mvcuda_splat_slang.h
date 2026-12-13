@@ -23,7 +23,7 @@ namespace mvc_slang
   // the scalar part of a level field
   struct Field { const float *G; int gw, gh, stride, sh; float still; };
 
-  void splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, Field fp, Field fn,
+  void splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int h16, int w, int h, Field fp, Field fn,
     float *acc);
   void refine_strip7(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d,
     const float *err, int w, int h, int neg, float eps, float wscale, float *out);
@@ -57,10 +57,10 @@ namespace mvc_slang
   void assign(dim3 g, dim3 b, cudaStream_t st, const float *rf, const float *ef, const float *rb, const float *eb,   \
     int n, int w, int h, const float *bias32, float lam, float thresh, float ratio, float lenc, float *fwd,          \
     float *bwd); /* exact variant */                                                                                   \
-  void inplace(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, mvc_slang::Field fp,  \
-    mvc_slang::Field fn, float *acc);                                                                                  \
-  void splat_s(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, mvc_slang::Field fp,  \
-    mvc_slang::Field fn, float *acc);                                                                                  \
+  void inplace(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int h16, int w, int h,                 \
+    mvc_slang::Field fp, mvc_slang::Field fn, float *acc);                                                             \
+  void splat_s(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int h16, int w, int h,                 \
+    mvc_slang::Field fp, mvc_slang::Field fn, float *acc);                                                             \
   void keys(dim3 g, dim3 b, cudaStream_t st, const float *pic, int w, int h, mvc_slang::Field f, int corner,        \
     unsigned none, unsigned *key, unsigned *idx);                                                                      \
   size_t sort_cells_words(size_t n, size_t ncells); /* exact variant: temporary words of sort_cells */              \
@@ -68,7 +68,7 @@ namespace mvc_slang
     unsigned *idx_out);                                                                                                \
   void ordered(dim3 g, dim3 b, cudaStream_t st, const float *pic, int w, int h, mvc_slang::Field f, int corner,     \
     unsigned none, const unsigned *key, const unsigned *idx, float *acc);                                              \
-  void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, int vec, const float *P, const float *N, int w,       \
+  void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, int vec, const float *P, const float *N, int h16, int w,\
     int h, float d, const float *coarser, int cw, int ch, int clamp, float hole, float *out, int ow, int oh, int ox,  \
     int oy);                                                                                                           \
   void norm_mix(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *P, const float *N,                  \

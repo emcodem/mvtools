@@ -50,11 +50,11 @@ namespace mvc_slang
   struct BiasArg { float b[32]; };
   static LevelFieldArg lf(const Field &f) { return { f.gw, f.gh, f.stride, f.sh, f.still }; }
 
-  void splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, Field fp, Field fn,
+  void splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int h16, int w, int h, Field fp, Field fn,
     float *acc)
   {
     mvg::Args a;
-    a.ro("P", P).ro("N", N).val("w", w).val("h", h).ro("Gp", fp.G).val("fp", lf(fp)).ro("Gn", fn.G).val("fn", lf(fn))
+    a.ro("P", P).ro("N", N).val("h16", h16).val("w", w).val("h", h).ro("Gp", fp.G).val("fp", lf(fp)).ro("Gn", fn.G).val("fn", lf(fn))
       .rw("acc", acc);
 #ifdef MVG_VULKAN
     // integrated GPUs: k_splat_nw (no 32-lane wave operations; measured faster on an Intel iGPU); MVC_SPLAT_NOWAVE=0/1
