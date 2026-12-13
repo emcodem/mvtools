@@ -656,9 +656,10 @@ struct FdisItArgs
 };
 
 // node grid of a level: stride t (blocks), offset of the first node, node count along an axis of b blocks
-int fdis_t(int lev) { return lev >= 2 ? (1 << lev) : 1; }
+int fdis_ts(int lev) { return lev >= 2 ? lev : 0; }
+int fdis_t(int lev) { return 1 << fdis_ts(lev); }
 int fdis_o(int lev) { return max(fdis_t(lev) / 2 - 1, 0); }
-int fdis_nn(int b, int lev) { return (b - 1 - fdis_o(lev)) / fdis_t(lev) + 1; }
+int fdis_nn(int b, int lev) { return ((b - 1 - fdis_o(lev)) >> fdis_ts(lev)) + 1; }
 
 int2 fdis_ld(RwBuf<int> lv, int base, int node)
 {
@@ -778,7 +779,7 @@ void k_fdis_it(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoB
     const int lev = b.lev;
     const int ny = fdis_nn(a.by, lev), nx = fdis_nn(a.bx, lev), nn = nx * ny;
     const int tl = fdis_t(lev), ol = fdis_o(lev);
-    const int tp = fdis_t(lev + 1), op = fdis_o(lev + 1);
+    const int tp = fdis_t(lev + 1), op = fdis_o(lev + 1), sp = fdis_ts(lev + 1);
     const int pny = fdis_nn(a.by, lev + 1), pnx = fdis_nn(a.bx, lev + 1);
     const int base = dir * a.dstride;
     const int node = int(gid.x) * 16 + (t >> 4), lane = t & 15;
@@ -787,22 +788,41 @@ void k_fdis_it(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoB
     int off, pw, ph;
     fdis_level(a.w, a.h, lev, off, pw, ph);
     const int pitch = (pw + 1) & ~1;
+    const int ky = node / nx, kx = node - ky * nx;
+    const int cy = ((8 * (tl * ky + ol) + 8) >> lev) - 4, cx = ((8 * (tl * kx + ol) + 8) >> lev) - 4;
+    // the current core of the node, 16 x, two words per lane (cx is even: whole words when the core is inside the plane;
+    // 16 x a word of two samples below 2^12 stays two halves)
+    if (node < nn)
+    {
+        [ForceUnroll]
+        for (int k = 0; k < 2; k++)
+        {
+            const int q = 2 * lane + k;
+            const int yc = clamp(cy + (q >> 2), 0, ph - 1), xc = cx + 2 * (q & 3);
+            uint w;
+            if (xc + 1 <= pw - 1)
+                w = pc[(off + yc * pitch + xc) >> 1];
+            else
+                w = uint(fdis_p(pc, off, pitch, yc, clamp(xc, 0, pw - 1))) |
+                    (uint(fdis_p(pc, off, pitch, yc, clamp(xc + 1, 0, pw - 1))) << 16u);
+            it_cur[(t >> 4) * 32 + q] = w << 4u;
+        }
+    }
     int cost = 0x7fffffff, cvx = 0, cvy = 0;
     if (node < nn && lane < ncand)
     {
-        const int ky = node / nx, kx = node - ky * nx;
         const int rby = tl * ky + ol, rbx = tl * kx + ol;
         // field of the previous iteration (the parent's final vector per node in the first iteration)
         int2 own, nl, nr, nu, nd;
         const int kyu = max(ky - 1, 0), kyd = min(ky + 1, ny - 1), kxl = max(kx - 1, 0), kxr = min(kx + 1, nx - 1);
         if (b.lit == 0)
         {
-            const int py = clamp(rby / tp, 0, pny - 1), px = clamp(rbx / tp, 0, pnx - 1);
+            const int py = clamp(rby >> sp, 0, pny - 1), px = clamp(rbx >> sp, 0, pnx - 1);
             own = fdis_ld(lv, base + b.off_par, py * pnx + px);
-            nl = fdis_ld(lv, base + b.off_par, clamp((tl * ky + ol) / tp, 0, pny - 1) * pnx + clamp((tl * kxl + ol) / tp, 0, pnx - 1));
-            nr = fdis_ld(lv, base + b.off_par, clamp((tl * ky + ol) / tp, 0, pny - 1) * pnx + clamp((tl * kxr + ol) / tp, 0, pnx - 1));
-            nu = fdis_ld(lv, base + b.off_par, clamp((tl * kyu + ol) / tp, 0, pny - 1) * pnx + clamp((tl * kx + ol) / tp, 0, pnx - 1));
-            nd = fdis_ld(lv, base + b.off_par, clamp((tl * kyd + ol) / tp, 0, pny - 1) * pnx + clamp((tl * kx + ol) / tp, 0, pnx - 1));
+            nl = fdis_ld(lv, base + b.off_par, clamp((tl * ky + ol) >> sp, 0, pny - 1) * pnx + clamp((tl * kxl + ol) >> sp, 0, pnx - 1));
+            nr = fdis_ld(lv, base + b.off_par, clamp((tl * ky + ol) >> sp, 0, pny - 1) * pnx + clamp((tl * kxr + ol) >> sp, 0, pnx - 1));
+            nu = fdis_ld(lv, base + b.off_par, clamp((tl * kyu + ol) >> sp, 0, pny - 1) * pnx + clamp((tl * kx + ol) >> sp, 0, pnx - 1));
+            nd = fdis_ld(lv, base + b.off_par, clamp((tl * kyd + ol) >> sp, 0, pny - 1) * pnx + clamp((tl * kx + ol) >> sp, 0, pnx - 1));
         }
         else
         {
@@ -817,6 +837,19 @@ void k_fdis_it(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoB
         const int2 s0 = ev ? nl : nr, s1 = ev ? nu : nd;
         const int bidx = rbx + 3 * rby + b.it;
         const int sc = 1 << lev;
+        // the sources of every lane loaded by all lanes (no divergent loads): parent (lanes 3 .. 6 pick their neighbour),
+        // temporal, global
+        const int py = clamp(rby >> sp, 0, pny - 1), px = clamp(rbx >> sp, 0, pnx - 1);
+        const int sy = rby >= tp * py + op ? 1 : -1, sx = rbx >= tp * px + op ? 1 : -1;
+        const int py2 = clamp(py + sy, 0, pny - 1), px2 = clamp(px + sx, 0, pnx - 1);
+        const int cy2 = (lane == 5 || lane == 6) ? py2 : py, cx2 = (lane == 4 || lane == 6) ? px2 : px;
+        const int2 pv = fdis_ld(lv, base + b.off_par, cy2 * pnx + cx2);
+        int tvx, tvy;
+        fdis_temp(tb, tgt, dir, rby * a.bx + rbx, tvx, tvy);
+        const int gvx = glob[2 * dir], gvy = glob[2 * dir + 1];
+        const int u = lane - (zero ? 10 : 9);  // lanes >= 9: -1 zero candidate, 0 own + u1, 1 spatial + u2
+        const int ui = u == 0 ? (bidx & 15) : ((bidx + 7) & 15);
+        const int2 ub = u == 0 ? own : s0;
         int pen = 0;
         if (lane == 0)
         {
@@ -835,62 +868,31 @@ void k_fdis_it(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoB
         }
         else if (lane < 7)
         {
-            const int py = clamp(rby / tp, 0, pny - 1), px = clamp(rbx / tp, 0, pnx - 1);
-            const int sy = rby >= tp * py + op ? 1 : -1, sx = rbx >= tp * px + op ? 1 : -1;
-            const int py2 = clamp(py + sy, 0, pny - 1), px2 = clamp(px + sx, 0, pnx - 1);
-            const int cy2 = (lane == 5 || lane == 6) ? py2 : py, cx2 = (lane == 4 || lane == 6) ? px2 : px;
-            const int2 c = fdis_ld(lv, base + b.off_par, cy2 * pnx + cx2);
-            cvx = c.x;
-            cvy = c.y;
+            cvx = pv.x;
+            cvy = pv.y;
             pen = 2048;
         }
         else if (lane == 7)
         {
-            fdis_temp(tb, tgt, dir, rby * a.bx + rbx, cvx, cvy);
+            cvx = tvx;
+            cvy = tvy;
             pen = 4096;
         }
         else if (lane == 8)
         {
-            cvx = glob[2 * dir];
-            cvy = glob[2 * dir + 1];
+            cvx = gvx;
+            cvy = gvy;
             pen = 2048;
         }
+        else if (u < 0)
+            pen = 2048;
         else
         {
-            const int u = lane - (zero ? 10 : 9);  // -1: zero candidate, 0: own + u1, 1: spatial + u2
-            if (u < 0)
-                pen = 2048;
-            else if (u == 0)
-            {
-                cvx = own.x + sc * FDIS_UPX[bidx & 15];
-                cvy = own.y + sc * FDIS_UPY[bidx & 15];
-                pen = 8192;
-            }
-            else
-            {
-                cvx = s0.x + sc * FDIS_UPX[(bidx + 7) & 15];
-                cvy = s0.y + sc * FDIS_UPY[(bidx + 7) & 15];
-                pen = 8192;
-            }
+            cvx = ub.x + sc * FDIS_UPX[ui];
+            cvy = ub.y + sc * FDIS_UPY[ui];
+            pen = 8192;
         }
         cost = pen + (128 >> lev) * (abs(4 * cvx - sumx) + abs(4 * cvy - sumy));
-    }
-    // the current core of the node, 16 x, two words per lane
-    int cy = 0, cx = 0;
-    if (node < nn)
-    {
-        const int ky = node / nx, kx = node - ky * nx;
-        cy = ((8 * (tl * ky + ol) + 8) >> lev) - 4;
-        cx = ((8 * (tl * kx + ol) + 8) >> lev) - 4;
-        [ForceUnroll]
-        for (int k = 0; k < 2; k++)
-        {
-            const int q = 2 * lane + k;
-            const int yc = clamp(cy + (q >> 2), 0, ph - 1), xc = cx + 2 * (q & 3);
-            const uint lo = uint(fdis_p(pc, off, pitch, yc, clamp(xc, 0, pw - 1)));
-            const uint hi = uint(fdis_p(pc, off, pitch, yc, clamp(xc + 1, 0, pw - 1)));
-            it_cur[(t >> 4) * 32 + q] = (16u * lo) | ((16u * hi) << 16u);
-        }
     }
     GroupMemoryBarrierWithGroupSync();
     if (node < nn && lane < ncand)
