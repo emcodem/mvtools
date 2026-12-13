@@ -11,7 +11,12 @@
 //                                       s3s_pyr.u16 (2), s3s_sr.u8 (6) with count frames each (frame k = n first + k) and,
 //                                       for the stages 3 / 4 / 5 (b0, r0, g) of the frames that have
 //                                       fq_<tag>_dbgsr_<n>.u8, s3s_dbgsr_<n>.u8; dbg list default "1,2,6"
-//   stime <n> <iters> <repeats>         search side timing: ms per production set, `repeats` runs and the median
+//   stime <n> <iters> <repeats>         search side timing: ms per production set, `repeats` runs and the median, then the
+//                                       time of each stage dispatch alone (temporal input: fq_<tag>_bq.i32 frame n - 1)
+//   vcheck <first n> <count> <out dir> open|closed
+//                                       search side vectors. open: temporal input = fq_<tag>_bq.i32 frame n - 1 of the
+//                                       reference dump; for the frames that have fq_<tag>_lv_<n>.i32 the level blob
+//                                       (debug stage 7) is written to s3s_lv_<n>.i32. closed: not implemented yet
 // Inputs: frames from <clip dir>\nn.yuv (8-bit planar), vectors from <clip dir>\fq_<tag>_vb.i32 / _vf.i32 (all frames,
 // int32 (BY, BX, 3) each).
 #include "mvcuda.h"
@@ -34,6 +39,7 @@ namespace
     decltype(&mvcuda_fdi_pass_host) pass = nullptr;
     decltype(&mvcuda_fdi_halfpel_ms) hp_ms = nullptr;
     decltype(&mvcuda_fdi_search_host) search = nullptr;
+    decltype(&mvcuda_fdi_search_stage_ms) stage_ms = nullptr;
     std::string dir, tag;
     int W = 0, H = 0, cy = 1, BX = 0, BY = 0;
     size_t fbytes = 0;
@@ -254,7 +260,7 @@ namespace
 {
   // search side: the 7 frames n-3 .. n+3 (indices clamped into the clip), one debug stage per call
   int search_call(const Ctx &c, int n, int nframes, int dbg, std::vector<uint8_t> &out, size_t out_bytes, int iters = 0,
-    double *ms = nullptr)
+    double *ms = nullptr, const int *tb = nullptr)
   {
     std::vector<uint8_t> fr[7];
     const void *fp[7];
@@ -274,7 +280,7 @@ namespace
     p.cy = c.cy;
     p.dbg = dbg;
     out.assign(out_bytes, 0);
-    return c.search(&p, fp, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, out.data(), iters, ms);
+    return c.search(&p, fp, tb, nullptr, nullptr, nullptr, nullptr, nullptr, out.data(), iters, ms);
   }
 
   int nframes_of(const Ctx &c)
@@ -359,22 +365,96 @@ namespace
     return 0;
   }
 
+  // backward vectors of frame n of the reference dump (int32 (BY, BX, 2)); false when there is no dump
+  bool ref_bq(const Ctx &c, int n, std::vector<int> &v)
+  {
+    v.assign((size_t)c.BX * c.BY * 2, 0);
+    if (n < 0)
+      return true;
+    return read_at(c.dir + "\\fq_" + c.tag + "_bq.i32", (size_t)n * v.size() * 4, v.data(), v.size() * 4);
+  }
+
   int do_stime(Ctx &c, int n, int iters, int repeats)
   {
     const int nf = nframes_of(c);
     std::vector<double> v;
     std::vector<uint8_t> o;
+    std::vector<int> tb;
+    const bool have_tb = ref_bq(c, n - 1, tb);
     for (int r = 0; r < repeats; r++)
     {
       double ms = 0;
-      const int rc = search_call(c, n, nf, 0, o, 0, iters, &ms);
+      const int rc = search_call(c, n, nf, 0, o, 0, iters, &ms, have_tb ? tb.data() : nullptr);
       if (rc)
         return 3;
       v.push_back(ms);
       std::printf("repeat %d: %.4f ms per production set\n", r, ms);
+      if (c.stage_ms)
+        std::printf("  stages alone (ms): sc %.4f proj %.4f fs %.4f l4 %.4f\n", c.stage_ms(0), c.stage_ms(1), c.stage_ms(2),
+          c.stage_ms(3));
     }
     std::sort(v.begin(), v.end());
     std::printf("median %.4f ms per production set\n", v[v.size() / 2]);
+    return 0;
+  }
+
+  // element count of the level blob (debug stage 7)
+  size_t blob_ints(const Ctx &c)
+  {
+    size_t tot = 0;
+    for (int d = 0; d < 2; d++)
+    {
+      tot += (d ? (size_t)c.BX * c.BY * 2 : 0) + 2;
+      for (int L = 4; L >= 0; L--)
+      {
+        const int t = L >= 2 ? 1 << L : 1, o = L >= 2 ? t / 2 - 1 : 0;
+        const size_t ny = (c.BY - 1 - o) / t + 1, nx = (c.BX - 1 - o) / t + 1;
+        tot += ny * nx * 2 * (L == 4 ? 3 : L == 0 ? 1 : 2);
+      }
+    }
+    return tot;
+  }
+
+  int do_vcheck(Ctx &c, int first, int count, const std::string &od, const std::string &kind)
+  {
+    if (!c.search)
+    {
+      std::printf("the library has no search-side entry\n");
+      return 1;
+    }
+    if (kind != "open")
+    {
+      std::printf("vcheck %s is not implemented yet\n", kind.c_str());
+      return 1;
+    }
+    const int nf = nframes_of(c);
+    int done = 0;
+    for (int k = 0; k < count; k++)
+    {
+      const int n = first + k;
+      const std::string rp = c.dir + "\\fq_" + c.tag + "_lv_" + std::to_string(n) + ".i32";
+      FILE *rf = std::fopen(rp.c_str(), "rb");
+      if (!rf)
+        continue;
+      std::fclose(rf);
+      std::vector<int> tb;
+      if (!ref_bq(c, n - 1, tb))
+      {
+        std::printf("cannot read the reference vectors of frame %d\n", n - 1);
+        return 2;
+      }
+      std::vector<uint8_t> o;
+      const int rc = search_call(c, n, nf, 7, o, blob_ints(c) * 4, 0, nullptr, tb.data());
+      if (rc)
+      {
+        std::printf("search frame %d: rc %d\n", n, rc);
+        return 3;
+      }
+      if (!write_all(od + "\\s3s_lv_" + std::to_string(n) + ".i32", o))
+        return 4;
+      done++;
+    }
+    std::printf("vcheck done: %d level blobs\n", done);
     return 0;
   }
 }
@@ -394,6 +474,7 @@ int main(int argc, char **argv)
   c.pass = lib ? reinterpret_cast<decltype(c.pass)>(dynlib::symbol(lib, "mvcuda_fdi_pass_host")) : nullptr;
   c.hp_ms = lib ? reinterpret_cast<decltype(c.hp_ms)>(dynlib::symbol(lib, "mvcuda_fdi_halfpel_ms")) : nullptr;
   c.search = lib ? reinterpret_cast<decltype(c.search)>(dynlib::symbol(lib, "mvcuda_fdi_search_host")) : nullptr;
+  c.stage_ms = lib ? reinterpret_cast<decltype(c.stage_ms)>(dynlib::symbol(lib, "mvcuda_fdi_search_stage_ms")) : nullptr;
   if (!c.pass)
   {
     std::printf("cannot load the library\n");
@@ -445,6 +526,12 @@ int main(int argc, char **argv)
     if (argc < 11)
       return 1;
     return do_scheck(c, std::atoi(argv[8]), std::atoi(argv[9]), argv[10], argc > 11 ? argv[11] : "1,2,6");
+  }
+  if (mode == "vcheck")
+  {
+    if (argc < 12)
+      return 1;
+    return do_vcheck(c, std::atoi(argv[8]), std::atoi(argv[9]), argv[10], argv[11]);
   }
   if (mode == "stime")
   {

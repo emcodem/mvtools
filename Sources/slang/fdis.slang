@@ -13,7 +13,17 @@
 //     pixels keep their value in the 3x3 filters. dbg 3, 4, 5 write the intermediate b0 / r0 / g of the tile to sr instead.
 // Layout of the pyramid buffer of a frame: the 16-bit planes P0 .. P4 one after the other, two samples per word (even
 // column in the low half), every row padded to an even number of samples (fdis_level).
-// All integer, no atomics; every thread reaches every barrier.
+// All integer; every thread reaches every barrier.
+//
+// The recursive search (levels 4 .. 0, integer, vectors in quarter-pel of the full resolution; node grids: levels >= 2 one
+// node per 2^L x 2^L blocks, levels 1 and 0 one node per block):
+//   k_fdis_proj: forward temporal input. The backward field of the previous frame, projected to this frame, one block
+//                per thread; per target block the source with the largest raster index wins (atomic max, order free).
+//   k_fdis_fs:   level 4 exhaustive search, one workgroup per node and direction (289 positions around the rounded temporal
+//                vector, then the zero vector).
+//   k_fdis_l4:   level 4 global vector (median of the exhaustive results) and the two level 4 iterations, one workgroup per
+//                direction.
+// Directions: 0 = backward (frame n against n + 1), 1 = forward (frame n against n - 1).
 
 import mvc_common;
 
@@ -22,6 +32,8 @@ struct FdisArgs
     int w, h;    // luma size (multiples of 8)
     int dbg;     // stage select (0: production)
     int pad;
+    int bx, by;      // block grid of the vector fields (8 x 8 blocks, step 8, 16 x 16 measuring windows)
+    int n4x, n4y;    // node grid of the coarsest level (level 4: stride 16 blocks, first node at block 7)
 };
 
 #define FDIS_TILE 32
@@ -304,5 +316,325 @@ void k_fdis_sc_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
         }
         if (a.dbg != 3 && a.dbg != 4)
             sr[(ty0 * W + tx0) >> 2] = o;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// recursive search
+
+int fdis_rhe(int n, int k)
+{
+    const int q = n >> k, r = n - (q << k), h = 1 << (k - 1);
+    return q + ((r > h || (r == h && (q & 1) == 1)) ? 1 : 0);
+}
+
+int fdis_p(RoBuf<uint> p, int off, int pitch, int y, int x)
+{
+    const int i = off + y * pitch + x;
+    return int((p[i >> 1] >> uint(16 * (i & 1))) & 0xffffu);
+}
+
+// temporal vector of block b (quarter-pel): backward = the previous backward field, forward = its negated projection
+void fdis_temp(RoBuf<int> tb, RoBuf<int> tgt, int dir, int b, out int tx, out int ty)
+{
+    int src = b, sg = 1;
+    if (dir != 0)
+    {
+        const int g = tgt[b];
+        src = g >= 0 ? g : b;
+        sg = -1;
+    }
+    tx = sg * tb[2 * src];
+    ty = sg * tb[2 * src + 1];
+}
+
+// 8 x 8 SAD (unit 1/256 grey) of the core at (cy, cx) of the current level plane against the reference plane shifted by
+// the full-resolution quarter-pel vector (vx, vy): the shift at the level is rounded to quarter-pel of the level, bilinear
+int fdis_sad(RoBuf<uint> cur, RoBuf<uint> ref, int off, int pitch, int pw, int ph, int lev, int cy, int cx, int vx, int vy)
+{
+    const int hr = (1 << lev) >> 1;
+    const int dqx = (vx + hr) >> lev, dqy = (vy + hr) >> lev;
+    int sad = 0;
+    for (int r = 0; r < 8; r++)
+    {
+        const int ry = clamp(4 * (cy + r) + dqy, 0, 4 * (ph - 1));
+        const int y0 = min(ry >> 2, ph - 2), fy = ry - 4 * y0;
+        const int yc = clamp(cy + r, 0, ph - 1);
+        for (int c = 0; c < 8; c++)
+        {
+            const int rx = clamp(4 * (cx + c) + dqx, 0, 4 * (pw - 1));
+            const int x0 = min(rx >> 2, pw - 2), fx = rx - 4 * x0;
+            const int a0 = fdis_p(ref, off, pitch, y0, x0), b0 = fdis_p(ref, off, pitch, y0, x0 + 1),
+                c0 = fdis_p(ref, off, pitch, y0 + 1, x0), d0 = fdis_p(ref, off, pitch, y0 + 1, x0 + 1);
+            const int val = (a0 * (4 - fx) + b0 * fx) * (4 - fy) + (c0 * (4 - fx) + d0 * fx) * fy;
+            sad += abs(val - 16 * fdis_p(cur, off, pitch, yc, clamp(cx + c, 0, pw - 1)));
+        }
+    }
+    return sad;
+}
+
+int fdis_sadd(int dir, RoBuf<uint> cur, RoBuf<uint> pn, RoBuf<uint> pp, int off, int pitch, int pw, int ph, int lev, int cy,
+    int cx, int vx, int vy)
+{
+    if (dir == 0)
+        return fdis_sad(cur, pp, off, pitch, pw, ph, lev, cy, cx, vx, vy);
+    return fdis_sad(cur, pn, off, pitch, pw, ph, lev, cy, cx, vx, vy);
+}
+
+groupshared int fs_cur[64];
+groupshared int fs_c[256];
+groupshared int fs_i[256];
+
+// the integer-pel SAD of the exhaustive search (shift in whole level pixels); cur values come from shared memory
+int fdis_isad(RoBuf<uint> ref, int off, int pitch, int pw, int ph, int cy, int cx, int mx, int my)
+{
+    int sad = 0;
+    for (int r = 0; r < 8; r++)
+    {
+        const int ry = clamp(cy + r + my, 0, ph - 1);
+        for (int c = 0; c < 8; c++)
+            sad += abs(fdis_p(ref, off, pitch, ry, clamp(cx + c + mx, 0, pw - 1)) - fs_cur[r * 8 + c]);
+    }
+    return sad;
+}
+
+static const int FDIS_UPX[16] = { 1, -1, 0, 0, 2, -2, 0, 0, 4, -4, 0, 0, 1, -1, 1, -1 };
+static const int FDIS_UPY[16] = { 0, 0, 1, -1, 0, 0, 2, -2, 0, 0, 4, -4, 1, -1, -1, 1 };
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void k_fdis_proj(uint3 gid : SV_DispatchThreadID, uniform RoBuf<int> tb, uniform RWStructuredBuffer<int> tgt,
+    uniform FdisArgs a)
+{
+    const int b = int(gid.x);
+    if (b < a.bx * a.by)
+    {
+        const int by = b / a.bx, bx = b - by * a.bx;
+        const int ty = clamp(fdis_rhe(32 * by + tb[2 * b + 1], 5), 0, a.by - 1);
+        const int tx = clamp(fdis_rhe(32 * bx + tb[2 * b], 5), 0, a.bx - 1);
+        int o;
+        InterlockedMax(tgt[ty * a.bx + tx], b, o);
+    }
+}
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void k_fdis_fs(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<int> tb, uniform RoBuf<int> tgt,
+    uniform RoBuf<uint> pn, uniform RoBuf<uint> pc, uniform RoBuf<uint> pp, uniform RwBuf<int> fs4, uniform FdisArgs a)
+{
+    const int t = int(tid.x), node = int(gid.x), dir = int(gid.y);
+    const int ky = node / a.n4x, kx = node - ky * a.n4x;
+    const int rby = 16 * ky + 7, rbx = 16 * kx + 7;
+    int tx, ty;
+    fdis_temp(tb, tgt, dir, rby * a.bx + rbx, tx, ty);
+    const int clx = fdis_rhe(tx, 6), cly = fdis_rhe(ty, 6);
+    const int cy = ((8 * rby + 8) >> 4) - 4, cx = ((8 * rbx + 8) >> 4) - 4;
+    int off, pw, ph;
+    fdis_level(a.w, a.h, 4, off, pw, ph);
+    const int pitch = (pw + 1) & ~1;
+    if (t < 64)
+        fs_cur[t] = fdis_p(pc, off, pitch, clamp(cy + (t >> 3), 0, ph - 1), clamp(cx + (t & 7), 0, pw - 1));
+    GroupMemoryBarrierWithGroupSync();
+    int bc = 0x7fffffff, bi = 0;
+    for (int k = 0; k < 2; k++)
+    {
+        const int idx = t + 256 * k;
+        if (idx < 290)
+        {
+            int mx = 0, my = 0, pen = 1024;
+            if (idx < 289)
+            {
+                const int j = idx / 17;
+                const int dy = j - 8, dx = idx - 17 * j - 8;
+                mx = clx + dx;
+                my = cly + dy;
+                pen = 128 * (abs(dx) + abs(dy)) - ((dx == 0 && dy == 0) ? 8192 : 0);
+            }
+            const int sad = dir == 0 ? fdis_isad(pp, off, pitch, pw, ph, cy, cx, mx, my)
+                                     : fdis_isad(pn, off, pitch, pw, ph, cy, cx, mx, my);
+            const int cost = 16 * sad + pen;
+            if (cost < bc)
+            {
+                bc = cost;
+                bi = idx;
+            }
+        }
+    }
+    fs_c[t] = bc;
+    fs_i[t] = bi;
+    GroupMemoryBarrierWithGroupSync();
+    for (int s = 128; s > 0; s >>= 1)
+    {
+        if (t < s)
+        {
+            const int c2 = fs_c[t + s], i2 = fs_i[t + s];
+            if (c2 < fs_c[t] || (c2 == fs_c[t] && i2 < fs_i[t]))
+            {
+                fs_c[t] = c2;
+                fs_i[t] = i2;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (t == 0)
+    {
+        const int idx = fs_i[0];
+        int vx = 0, vy = 0;
+        if (idx < 289)
+        {
+            const int j = idx / 17;
+            vx = 64 * (clx + idx - 17 * j - 8);
+            vy = 64 * (cly + j - 8);
+        }
+        const int o = 2 * (dir * a.n4x * a.n4y + node);
+        fs4[o] = vx;
+        fs4[o + 1] = vy;
+    }
+}
+
+#define FDIS_N4MAX 512
+groupshared int l4_vx[2 * FDIS_N4MAX];
+groupshared int l4_vy[2 * FDIS_N4MAX];
+groupshared int l4_m[4];
+groupshared int l4_cost[256];
+groupshared int l4_cx[256];
+groupshared int l4_cy[256];
+
+// level 4: global vector and two iterations (Jacobi: every node reads the field of the previous iteration)
+[shader("compute")] [numthreads(256, 1, 1)]
+void k_fdis_l4(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<int> tb, uniform RoBuf<int> tgt,
+    uniform RoBuf<uint> pn, uniform RoBuf<uint> pc, uniform RoBuf<uint> pp, uniform RoBuf<int> fs4, uniform RwBuf<int> glob,
+    uniform RwBuf<int> l4, uniform FdisArgs a)
+{
+    const int t = int(tid.x), dir = int(gid.y);
+    const int nx = a.n4x, n4 = a.n4x * a.n4y;
+    int off, pw, ph;
+    fdis_level(a.w, a.h, 4, off, pw, ph);
+    const int pitch = (pw + 1) & ~1;
+    for (int i = t; i < n4; i += 256)
+    {
+        l4_vx[i] = fs4[2 * (dir * n4 + i)];
+        l4_vy[i] = fs4[2 * (dir * n4 + i) + 1];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // median of each component (rank by value, then by index)
+    for (int comp = 0; comp < 2; comp++)
+    {
+        for (int i = t; i < n4; i += 256)
+        {
+            const int ai = comp == 0 ? l4_vx[i] : l4_vy[i];
+            int rank = 0;
+            for (int j = 0; j < n4; j++)
+            {
+                const int aj = comp == 0 ? l4_vx[j] : l4_vy[j];
+                rank += (aj < ai || (aj == ai && j < i)) ? 1 : 0;
+            }
+            if ((n4 & 1) != 0)
+            {
+                if (rank == n4 / 2)
+                    l4_m[2 * comp] = ai;
+            }
+            else
+            {
+                if (rank == n4 / 2 - 1)
+                    l4_m[2 * comp] = ai;
+                if (rank == n4 / 2)
+                    l4_m[2 * comp + 1] = ai;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const int gx = (n4 & 1) != 0 ? l4_m[0] : fdis_rhe(l4_m[0] + l4_m[1], 1);
+    const int gy = (n4 & 1) != 0 ? l4_m[2] : fdis_rhe(l4_m[2] + l4_m[3], 1);
+    if (t == 0)
+    {
+        glob[2 * dir] = gx;
+        glob[2 * dir + 1] = gy;
+    }
+    const int nch = (n4 + 31) / 32;
+    for (int it = 0; it < 2; it++)
+    {
+        const int rd = (it & 1) * FDIS_N4MAX, wr = (1 - (it & 1)) * FDIS_N4MAX;
+        for (int ch = 0; ch < nch; ch++)
+        {
+            // thread = (node of the chunk, candidate)
+            const int node = ch * 32 + (t >> 3), cand = t & 7;
+            int cost = 0x7fffffff, cvx = 0, cvy = 0;
+            if (node < n4)
+            {
+                const int ky = node / nx, kx = node - ky * nx;
+                const int rby = 16 * ky + 7, rbx = 16 * kx + 7;
+                const int nl = ky * nx + max(kx - 1, 0), nr = ky * nx + min(kx + 1, nx - 1);
+                const int nu = max(ky - 1, 0) * nx + kx, nd = min(ky + 1, a.n4y - 1) * nx + kx;
+                const int sumx = l4_vx[rd + nl] + l4_vx[rd + nr] + l4_vx[rd + nu] + l4_vx[rd + nd];
+                const int sumy = l4_vy[rd + nl] + l4_vy[rd + nr] + l4_vy[rd + nu] + l4_vy[rd + nd];
+                const int s0 = (it & 1) == 0 ? nl : nr, s1 = (it & 1) == 0 ? nu : nd;
+                const int bidx = rbx + 3 * rby + it;
+                int pen = 0;
+                if (cand == 0)
+                {
+                    cvx = l4_vx[rd + node];
+                    cvy = l4_vy[rd + node];
+                }
+                else if (cand == 1)
+                {
+                    cvx = l4_vx[rd + s0];
+                    cvy = l4_vy[rd + s0];
+                }
+                else if (cand == 2)
+                {
+                    cvx = l4_vx[rd + s1];
+                    cvy = l4_vy[rd + s1];
+                }
+                else if (cand == 3)
+                {
+                    fdis_temp(tb, tgt, dir, rby * a.bx + rbx, cvx, cvy);
+                    pen = 4096;
+                }
+                else if (cand == 4)
+                {
+                    cvx = gx;
+                    cvy = gy;
+                    pen = 2048;
+                }
+                else if (cand == 5)
+                {
+                    pen = 2048;
+                }
+                else if (cand == 6)
+                {
+                    cvx = l4_vx[rd + node] + 16 * FDIS_UPX[bidx & 15];
+                    cvy = l4_vy[rd + node] + 16 * FDIS_UPY[bidx & 15];
+                    pen = 8192;
+                }
+                else
+                {
+                    cvx = l4_vx[rd + s0] + 16 * FDIS_UPX[(bidx + 7) & 15];
+                    cvy = l4_vy[rd + s0] + 16 * FDIS_UPY[(bidx + 7) & 15];
+                    pen = 8192;
+                }
+                const int cy = ((8 * rby + 8) >> 4) - 4, cx = ((8 * rbx + 8) >> 4) - 4;
+                cost = fdis_sadd(dir, pc, pn, pp, off, pitch, pw, ph, 4, cy, cx, cvx, cvy) + pen +
+                    8 * (abs(4 * cvx - sumx) + abs(4 * cvy - sumy));
+            }
+            l4_cost[t] = cost;
+            l4_cx[t] = cvx;
+            l4_cy[t] = cvy;
+            GroupMemoryBarrierWithGroupSync();
+            if (t < 32 && ch * 32 + t < n4)
+            {
+                int bj = 0, bcst = l4_cost[8 * t];
+                for (int j = 1; j < 8; j++)
+                    if (l4_cost[8 * t + j] < bcst)
+                    {
+                        bcst = l4_cost[8 * t + j];
+                        bj = j;
+                    }
+                const int nd2 = ch * 32 + t;
+                l4_vx[wr + nd2] = l4_cx[8 * t + bj];
+                l4_vy[wr + nd2] = l4_cy[8 * t + bj];
+                l4[2 * ((dir * 2 + it) * n4 + nd2)] = l4_cx[8 * t + bj];
+                l4[2 * ((dir * 2 + it) * n4 + nd2) + 1] = l4_cy[8 * t + bj];
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
     }
 }

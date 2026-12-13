@@ -38,4 +38,31 @@ namespace mvc_fdis
       .rw("sr", (unsigned *)sr).val("a", args);
     mvg::dispatch(MVG_KERNEL(k_fdis_sc_u8), dim3(tiles, 1, 1), dim3(256), st, c);
   }
+
+  void proj(const int *tb, int *tgt, const FdisArgs &args, cudaStream_t st)
+  {
+    const int nb = args.bx * args.by;
+    cudaMemsetAsync(tgt, 0xff, (size_t)nb * sizeof(int), st);
+    mvg::Args c;
+    c.ro("tb", tb).rw("tgt", tgt).val("a", args);
+    mvg::dispatch(MVG_KERNEL(k_fdis_proj), dim3((unsigned)((nb + 255) / 256), 1, 1), dim3(256), st, c);
+  }
+
+  void fs(const int *tb, const int *tgt, const unsigned char *pn, const unsigned char *pc, const unsigned char *pp, int *fs4,
+    const FdisArgs &args, cudaStream_t st)
+  {
+    mvg::Args c;
+    c.ro("tb", tb).ro("tgt", tgt).ro("pn", (const unsigned *)pn).ro("pc", (const unsigned *)pc).ro("pp", (const unsigned *)pp)
+      .rw("fs4", fs4).val("a", args);
+    mvg::dispatch(MVG_KERNEL(k_fdis_fs), dim3((unsigned)(args.n4x * args.n4y), 2, 1), dim3(256), st, c);
+  }
+
+  void l4(const int *tb, const int *tgt, const unsigned char *pn, const unsigned char *pc, const unsigned char *pp,
+    const int *fs4, int *glob, int *l4o, const FdisArgs &args, cudaStream_t st)
+  {
+    mvg::Args c;
+    c.ro("tb", tb).ro("tgt", tgt).ro("pn", (const unsigned *)pn).ro("pc", (const unsigned *)pc).ro("pp", (const unsigned *)pp)
+      .ro("fs4", fs4).rw("glob", glob).rw("l4", l4o).val("a", args);
+    mvg::dispatch(MVG_KERNEL(k_fdis_l4), dim3(1, 2, 1), dim3(256), st, c);
+  }
 }

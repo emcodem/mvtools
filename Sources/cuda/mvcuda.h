@@ -935,10 +935,13 @@ MVCUDA_API double mvcuda_fdi_halfpel_ms(void);
 // FixedDeint search side, test entry (see mvcuda_fdi.cu): y = the 7 frames n-3 .. n+3 (frame layout as above, luma only is
 // read, indices clamped into the clip by the caller), tb = the backward vectors of frame n-1 (int32 (by, bx, 2), quarter
 // pel), bq / fq / vb / vf / cnt the results of frame n, dbg_out the debug stage selected by p->dbg (1: S16, 2: pyramid
-// P1 .. P4, 6: measuring clip; further stages as they are written). iters > 0: that many production sets after one warm-up
+// P1 .. P4, 6: measuring clip, 7: the level blob below; further stages as they are written). iters > 0: that many production sets after one warm-up
 // are timed (ms_per_iter). 0 done, -1 no device, -2 error, -4 bad arguments. Test entry point.
 MVCUDA_API int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *const y[7], const int *tb, int *bq, int *fq,
   int *vb, int *vf, int cnt[2], void *dbg_out, int iters, double *ms_per_iter);
+// wall ms per dispatch of stage i (0 search clip, 1 projection, 2 exhaustive level 4, 3 level 4 iterations) measured by the
+// last timed mvcuda_fdi_search_host (each stage repeated alone), -1 when i is out of range
+MVCUDA_API double mvcuda_fdi_search_stage_ms(int i);
 
 #ifdef __cplusplus
 }
