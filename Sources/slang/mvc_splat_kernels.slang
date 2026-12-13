@@ -716,11 +716,18 @@ struct AccCells : IAcc
 // out: ow x oh planes holding sample (ox + x', oy + y') at (x', y')
 // (entry points k_norm: plane accumulator, k_norm_v: interleaved cells)
 groupshared float nm_t[3 * UPT_N];
+// the 32 x 16 sample blocks of a w x h level in reverse launch order: the splat pass before (blocks launched in row
+// order) leaves the last lines of its accumulator in L2, and a pass reading them first finds them there
+uint3 rev_up_blocks(uint3 gid, int w, int h)
+{
+    return uint3(uint((w + UP_BW - 1) / UP_BW) - 1u - gid.x, uint((h + UP_BH - 1) / UP_BH) - 1u - gid.y, gid.z);
+}
 // HASC: a coarser level exists (the body is instantiated for both)
-void norm_body2<A : IAcc, let HASC : bool>(uint3 gt, uint3 gid, A acc, StructuredBuffer<float> P,
+void norm_body2<A : IAcc, let HASC : bool>(uint3 gt, uint3 gid_in, A acc, StructuredBuffer<float> P,
     StructuredBuffer<float> N, int w, int h, float d, StructuredBuffer<float> coarser, int cw, int ch,
     int clamp, float hole, RWStructuredBuffer<float> outp, int ow, int oh, int ox, int oy)
 {
+    const uint3 gid = EX ? gid_in : rev_up_blocks(gid_in, w, h);
     const int x = int(gid.x) * 32 + int(gt.x), c = int(gid.z);
     const int aw = w + 1, ah = h + 1;
     const int an = aw * ah, n = w * h;
@@ -925,11 +932,12 @@ struct NmOut
             c16[i] = uint16_t(k);
     }
 }
-void norm_mix_body<A : IAcc>(uint3 gt, uint3 gid, A acc, StructuredBuffer<float> P,
+void norm_mix_body<A : IAcc>(uint3 gt, A acc, StructuredBuffer<float> P,
     StructuredBuffer<float> N, StructuredBuffer<float> coarser, A acc2, StructuredBuffer<float> P2,
     StructuredBuffer<float> N2, StructuredBuffer<float> coarser2, int w, int h, float d, int cw, int ch, float hole,
-    NmOut dst, int ow, int oh, int ox, int oy, StructuredBuffer<float> e, int mw, int mh, BlendArgs a)
+    NmOut dst, int ow, int oh, int ox, int oy, StructuredBuffer<float> e, int mw, int mh, BlendArgs a, uint3 gid_in)
 {
+    const uint3 gid = rev_up_blocks(gid_in, w, h); // the second build's splat ran last: its accumulator lines first
     const int x = int(gid.x) * 32 + int(gt.x);
     const int aw = w + 1, ah = h + 1;
     const int an = aw * ah, n = w * h, cn = cw * ch, on = ow * oh;
@@ -991,8 +999,8 @@ void KN(k_norm_mix)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
 {
     AccPlanes ac = { acc }, ac2 = { acc2 };
     NmOut o = { outp, c8, c16, f, code_planes };
-    norm_mix_body(gt, gid, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, o, ow, oh, ox, oy, e, mw,
-        mh, a);
+    norm_mix_body(gt, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, o, ow, oh, ox, oy, e, mw,
+        mh, a, gid);
 }
 
 [shader("compute")]
@@ -1008,8 +1016,8 @@ void KN(k_norm_mix_v)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, unifo
 {
     AccCells ac = { acc }, ac2 = { acc2 };
     NmOut o = { outp, c8, c16, f, code_planes };
-    norm_mix_body(gt, gid, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, o, ow, oh, ox, oy, e, mw,
-        mh, a);
+    norm_mix_body(gt, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, o, ow, oh, ox, oy, e, mw,
+        mh, a, gid);
 }
 #endif
 
