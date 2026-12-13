@@ -1074,6 +1074,34 @@ int fdis_wsample(RoBuf<uint> f, int w, int h, int hy, int hx)
     return fdis_w6(v[0], v[1], v[2], v[3], v[4], v[5]);
 }
 
+// fdis_wsample at (hy, hx0 + 2 k), k = 0 .. 3 (no column clamp of the positions): one phase, the filter taps shared
+void fdis_wsample4(RoBuf<uint> f, int w, int h, int hy, int hx0, out int u[4])
+{
+    const int r = hy >> 1, c = hx0 >> 1;
+    const bool oy = (hy & 1) != 0, ox = (hx0 & 1) != 0;
+    int v[9];
+    if (oy)
+    {
+        [ForceUnroll]
+        for (int j = 0; j < 9; j++)
+        {
+            const int cc = c - 2 + j;
+            v[j] = (ox || (j >= 2 && j < 6)) ? fdis_w6(fdis_pxc(f, w, h, r - 2, cc), fdis_pxc(f, w, h, r - 1, cc),
+                fdis_pxc(f, w, h, r, cc), fdis_pxc(f, w, h, r + 1, cc), fdis_pxc(f, w, h, r + 2, cc),
+                fdis_pxc(f, w, h, r + 3, cc)) : 0;
+        }
+    }
+    else
+    {
+        [ForceUnroll]
+        for (int j = 0; j < 9; j++)
+            v[j] = (ox || (j >= 2 && j < 6)) ? fdis_pxc(f, w, h, r, c - 2 + j) : 0;
+    }
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+        u[k] = ox ? fdis_w6(v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 4], v[k + 5]) : v[k + 2];
+}
+
 // n / 2 rounded half to even
 int fdis_rhe1(int n)
 {
@@ -1107,13 +1135,30 @@ void k_fdis_sad(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform Ro
         const int gy = 8 * by + row;
         // position in half samples, clamped to the frame padded by 8 samples
         const int hy = clamp(2 * gy + vy, -16, 2 * a.h + 15);
-        [ForceUnroll]
-        for (int k = 0; k < 4; k++)
+        const int hx0 = 2 * (8 * bx + col0) + vx;
+        if (hx0 >= -16 && hx0 + 6 <= 2 * a.w + 15)
         {
-            const int gx = 8 * bx + col0 + k;
-            const int hx = clamp(2 * gx + vx, -16, 2 * a.w + 15);
-            const int u = dir == 0 ? fdis_wsample(srp, a.w, a.h, hy, hx) : fdis_wsample(srm, a.w, a.h, hy, hx);
-            sad += abs(u - fdis_ldb(src, a.w, gy, gx));
+            // no column clamp: the 4 samples share the phase and their filter taps
+            int u[4];
+            if (dir == 0)
+                fdis_wsample4(srp, a.w, a.h, hy, hx0, u);
+            else
+                fdis_wsample4(srm, a.w, a.h, hy, hx0, u);
+            const uint cw = src[(gy * a.w + 8 * bx + col0) >> 2];
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+                sad += abs(u[k] - int(fdis_b(cw, k)));
+        }
+        else
+        {
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+            {
+                const int gx = 8 * bx + col0 + k;
+                const int hx = clamp(2 * gx + vx, -16, 2 * a.w + 15);
+                const int u = dir == 0 ? fdis_wsample(srp, a.w, a.h, hy, hx) : fdis_wsample(srm, a.w, a.h, hy, hx);
+                sad += abs(u - fdis_ldb(src, a.w, gy, gx));
+            }
         }
     }
     sd_sum[t] = sad;
