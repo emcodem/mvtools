@@ -13,6 +13,8 @@
 //                                       fq_<tag>_dbgsr_<n>.u8, s3s_dbgsr_<n>.u8; dbg list default "1,2,6"
 //   stime <n> <iters> <repeats>         search side timing: ms per production set, `repeats` runs and the median, then the
 //                                       time of each stage dispatch alone (temporal input: fq_<tag>_bq.i32 frame n - 1)
+//   chain <first n> <count> <out dir>   closed-loop search from frame 0, then the output passes with the searched vectors
+//                                       (use flags from the counts): writes <out dir>\s3s_out.yuv (frame k = n first + k)
 //   vcheck <first n> <count> <out dir> open|closed
 //                                       search side vectors. open: temporal input = fq_<tag>_bq.i32 frame n - 1 of the
 //                                       reference dump; for the frames that have fq_<tag>_lv_<n>.i32 the level blob
@@ -392,6 +394,95 @@ namespace
     return read_at(c.dir + "\\fq_" + c.tag + "_bq.i32", (size_t)n * v.size() * 4, v.data(), v.size() * 4);
   }
 
+  // chain: closed-loop search from frame 0 (vectors and counts stay in host memory), then the output passes of the
+  // frames first .. first + count - 1 with the searched vectors and the use flags derived from the counts
+  int do_chain(Ctx &c, int first, int count, const std::string &od)
+  {
+    if (!c.search)
+    {
+      std::printf("the library has no search-side entry\n");
+      return 1;
+    }
+    const int nf = nframes_of(c);
+    const int last = first + count; // vectors of frame n + 1 are needed
+    if (first < 2 || last > nf - 2)
+    {
+      std::printf("chain: frames first - 1 .. last + 1 must lie in 1 .. %d\n", nf - 2);
+      return 1;
+    }
+    const size_t nb = (size_t)c.BX * c.BY;
+    std::vector<std::vector<int>> vbs(last + 1), vfs(last + 1);
+    std::vector<int> ub(last + 1, 0), uf(last + 1, 0);
+    std::vector<int> prev(nb * 2, 0);
+    for (int n = 0; n <= last; n++)
+    {
+      std::vector<uint8_t> o;
+      SearchVec sv;
+      const int rc = search_call(c, n, nf, 0, o, 0, 0, nullptr, prev.data(), &sv);
+      if (rc)
+      {
+        std::printf("search frame %d: rc %d\n", n, rc);
+        return 3;
+      }
+      prev = sv.bq;
+      vbs[n] = sv.vb;
+      vfs[n] = sv.vf;
+      const int lim = (int)(98 * nb / 256);
+      ub[n] = sv.cnt[0] <= lim;
+      uf[n] = sv.cnt[1] <= lim;
+    }
+    auto pass_at = [&](int pass, int m, const std::vector<uint8_t> *fr[4], std::vector<uint8_t> &out) {
+      MvCudaFdiParams p = {};
+      p.w = c.W;
+      p.h = c.H;
+      p.cy = c.cy;
+      p.par = m % 2;
+      p.use_b = ub[m];
+      p.use_f = uf[m];
+      const void *fp[4];
+      for (int i = 0; i < 4; i++)
+        fp[i] = fr[i] ? fr[i]->data() : nullptr;
+      out.resize(c.fbytes);
+      return c.pass(&p, pass, fp, vbs[m].data(), vfs[m].data(), out.data(), 0, nullptr);
+    };
+    std::vector<std::vector<uint8_t>> p1(last + 2);
+    auto get_p1 = [&](int m) -> int {
+      if (!p1[m].empty())
+        return 0;
+      std::vector<uint8_t> ee[3];
+      for (int j = 0; j < 3; j++)
+        if (!get_frame(c, "nn.yuv", m - 1 + j, ee[j]))
+          return 2;
+      const std::vector<uint8_t> *f1[4] = { &ee[0], &ee[1], &ee[2], nullptr };
+      return pass_at(1, m, f1, p1[m]) ? 3 : 0;
+    };
+    std::vector<uint8_t> all, e1, out;
+    for (int k = 0; k < count; k++)
+    {
+      const int n = first + k;
+      for (int i = 0; i < 3; i++)
+        if (const int rc = get_p1(n - 1 + i))
+        {
+          std::printf("pass 1 frame %d: rc %d\n", n - 1 + i, rc);
+          return rc;
+        }
+      if (!get_frame(c, "nn.yuv", n, e1))
+        return 2;
+      const std::vector<uint8_t> *f3[4] = { &p1[n - 1], &p1[n], &p1[n + 1], &e1 };
+      if (pass_at(2, n, f3, out))
+      {
+        std::printf("pass 2 frame %d failed\n", n);
+        return 3;
+      }
+      all.insert(all.end(), out.begin(), out.end());
+      std::vector<uint8_t>().swap(p1[n - 1]);
+    }
+    if (!write_all(od + "\\s3s_out.yuv", all))
+      return 4;
+    std::printf("chain done: %d frames from n = %d\n", count, first);
+    return 0;
+  }
+
   int do_stime(Ctx &c, int n, int iters, int repeats)
   {
     const int nf = nframes_of(c);
@@ -576,6 +667,12 @@ int main(int argc, char **argv)
     if (argc < 12)
       return 1;
     return do_vcheck(c, std::atoi(argv[8]), std::atoi(argv[9]), argv[10], argv[11]);
+  }
+  if (mode == "chain")
+  {
+    if (argc < 11)
+      return 1;
+    return do_chain(c, std::atoi(argv[8]), std::atoi(argv[9]), argv[10]);
   }
   if (mode == "stime")
   {
