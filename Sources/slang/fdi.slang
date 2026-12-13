@@ -214,6 +214,213 @@ void fdi_p1_deg_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint>
     }
 }
 
+// ---- pass 1, lossless stage (dbg 3): proc region, field-space cleaning, l1 ---------------------------------------------------
+// Region of the processing arrays: 50 rows (y0 - 9 ..) x 38 columns (x0 - 3 ..) of the plane; the new (interpolated) lines of
+// the region form a field array of 25 rows x 38 columns. Every read of a neighbour clamps its plane coordinate first (the
+// edge replication of every stage), then maps it into the tile array (clamped again; only cells whose result is never used
+// can reach that second clamp).
+
+#define FDI_PR 50
+#define FDI_PC 38
+#define FDI_FR 25
+#define FDI_LR 36
+#define FDI_LC 34
+
+groupshared uint sh_proc[FDI_PR * FDI_PC];
+groupshared uint sh_fa[FDI_FR * FDI_PC];
+groupshared uint sh_fb[FDI_FR * FDI_PC];
+groupshared uint sh_l1[FDI_LR * FDI_LC];
+
+int fdi_sp(int ph, int pw, int y0, int x0, int gy, int gx)
+{
+    const int ry = clamp(clamp(gy, 0, ph - 1) - (y0 - 9), 0, FDI_PR - 1);
+    const int rx = clamp(clamp(gx, 0, pw - 1) - (x0 - 3), 0, FDI_PC - 1);
+    return int(sh_proc[ry * FDI_PC + rx]);
+}
+
+// field array read at field row f, column x (plane coordinates), hf = number of field rows
+#define FDI_FIELD_READ(NAME, ARR) \
+int NAME(int hf, int pw, int flo, int x0, int f, int x) \
+{ \
+    const int fl = clamp(clamp(f, 0, hf - 1) - flo, 0, FDI_FR - 1); \
+    const int rx = clamp(clamp(x, 0, pw - 1) - (x0 - 3), 0, FDI_PC - 1); \
+    return int(ARR[fl * FDI_PC + rx]); \
+}
+FDI_FIELD_READ(fdi_ra, sh_fa)
+FDI_FIELD_READ(fdi_rb, sh_fb)
+
+int fdi_med3(int u, int a, int d)
+{
+    return max(min(u, a), min(max(u, a), d));
+}
+
+void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1, RoBuf<uint> f2, RoBuf<int> vb,
+    RoBuf<int> vf, RoBuf<float> win, RwBuf<uint> outw)
+{
+    const int p = int(gid.z);
+    int off, pw, ph;
+    fdi_plane(a, p, off, pw, ph);
+    const int x0 = int(gid.x) * FDI_TILE, y0 = int(gid.y) * FDI_TILE;
+    const bool live = x0 < pw && y0 < ph;
+    const int par = a.par;
+    const int hf = (ph - (1 - par) + 1) >> 1;
+    const int flo = (y0 - 9 + par) >> 1;
+    const int t = int(tid);
+
+    // 1. proc: real lines = the frame, new lines = merge(deg, frame)
+    if (live)
+    {
+        for (int i = t; i < FDI_PR * FDI_PC; i += 256)
+        {
+            const int ry = i / FDI_PC, rx = i - ry * FDI_PC;
+            const int y = y0 - 9 + ry, x = x0 - 3 + rx;
+            int v = 0;
+            if (y >= 0 && y < ph && x >= 0 && x < pw)
+            {
+                v = fdi_pix(f1, off, pw, ph, y, x);
+                if ((y & 1) != par)
+                {
+                    int deg, bc, fc;
+                    fdi_obmc(a, p, pw, ph, off, y, x, f1, f2, f0, vb, vf, win, false, deg, bc, fc);
+                    v = (deg * 24576 + v * 8192 + 16384) >> 15;
+                }
+            }
+            sh_proc[i] = uint(clamp(v, 0, 255));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 2. n1 = makediff(proc, vclean1(proc)) at the new lines (the first and last frame line keep: 128)
+    if (live)
+    {
+        for (int i = t; i < FDI_FR * FDI_PC; i += 256)
+        {
+            const int fl = i / FDI_PC, rx = i - fl * FDI_PC;
+            const int f = flo + fl, x = x0 - 3 + rx;
+            const int y = (1 - par) + 2 * f;
+            int v = 0;
+            if (f >= 0 && f < hf && x >= 0 && x < pw)
+            {
+                v = 128;
+                if (y > 0 && y < ph - 1)
+                {
+                    const int c = fdi_sp(ph, pw, y0, x0, y, x);
+                    const int m = fdi_med3(fdi_sp(ph, pw, y0, x0, y - 1, x), c, fdi_sp(ph, pw, y0, x0, y + 1, x));
+                    v = clamp(c - m + 128, 0, 255);
+                }
+            }
+            sh_fa[i] = uint(v);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 3. n2 from n1: field-space vclean1, then keep the smaller deviation unless the signs differ
+    if (live)
+    {
+        for (int i = t; i < FDI_FR * FDI_PC; i += 256)
+        {
+            const int fl = i / FDI_PC, rx = i - fl * FDI_PC;
+            const int f = flo + fl, x = x0 - 3 + rx;
+            int v = 0;
+            if (f >= 0 && f < hf && x >= 0 && x < pw)
+            {
+                const int n1 = fdi_ra(hf, pw, flo, x0, f, x);
+                int vc = n1;
+                if (f > 0 && f < hf - 1)
+                    vc = fdi_med3(fdi_ra(hf, pw, flo, x0, f - 1, x), n1, fdi_ra(hf, pw, flo, x0, f + 1, x));
+                v = n1;
+                if ((vc - 128) * (n1 - 128) < 0)
+                    v = 128;
+                else if (abs(vc - 128) < abs(n1 - 128))
+                    v = vc;
+            }
+            sh_fb[i] = uint(v);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 4. rg2 of n2 (clip to the 2nd smallest / 2nd largest neighbour; the field and plane border keep n2) into sh_fa
+    if (live)
+    {
+        for (int i = t; i < FDI_FR * FDI_PC; i += 256)
+        {
+            const int fl = i / FDI_PC, rx = i - fl * FDI_PC;
+            const int f = flo + fl, x = x0 - 3 + rx;
+            int v = 0;
+            if (f >= 0 && f < hf && x >= 0 && x < pw)
+            {
+                const int c = fdi_rb(hf, pw, flo, x0, f, x);
+                v = c;
+                if (f > 0 && f < hf - 1 && x > 0 && x < pw - 1)
+                {
+                    int lo1 = 255, lo2 = 255, hi1 = 0, hi2 = 0;
+                    [ForceUnroll]
+                    for (int k = 0; k < 9; k++)
+                    {
+                        if (k != 4)
+                        {
+                            const int n = fdi_rb(hf, pw, flo, x0, f + k / 3 - 1, x + k % 3 - 1);
+                            if (n < lo1) { lo2 = lo1; lo1 = n; } else if (n < lo2) { lo2 = n; }
+                            if (n > hi1) { hi2 = hi1; hi1 = n; } else if (n > hi2) { hi2 = n; }
+                        }
+                    }
+                    v = min(max(c, lo2), hi2);
+                }
+            }
+            sh_fa[i] = uint(v);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 5. l1 on rows y0 - 2 .. y0 + 33, columns x0 - 1 .. x0 + 32: real lines = frame, new lines = makediff(b1, n3),
+    //    n3 = n2 clipped to the min / max of the 3 x 3 of rg2(n2) (field and plane border keep n2)
+    if (live)
+    {
+        for (int i = t; i < FDI_LR * FDI_LC; i += 256)
+        {
+            const int ly = i / FDI_LC, lx = i - ly * FDI_LC;
+            const int y = y0 - 2 + ly, x = x0 - 1 + lx;
+            int v = 0;
+            if (y >= 0 && y < ph && x >= 0 && x < pw)
+            {
+                v = fdi_sp(ph, pw, y0, x0, y, x);
+                if ((y & 1) != par)
+                {
+                    const int f = (y - (1 - par)) >> 1;
+                    int n3 = fdi_rb(hf, pw, flo, x0, f, x);
+                    if (f > 0 && f < hf - 1 && x > 0 && x < pw - 1)
+                    {
+                        int mn = 255, mx = 0;
+                        [ForceUnroll]
+                        for (int k = 0; k < 9; k++)
+                        {
+                            const int n = fdi_ra(hf, pw, flo, x0, f + k / 3 - 1, x + k % 3 - 1);
+                            mn = min(mn, n);
+                            mx = max(mx, n);
+                        }
+                        n3 = min(max(n3, mn), mx);
+                    }
+                    v = clamp(v - n3 + 128, 0, 255);
+                }
+            }
+            sh_l1[i] = uint(v);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // output (dbg 3: l1)
+    if (live)
+    {
+        const int ty = t >> 3, tx = (t & 7) * 4;
+        const int y = y0 + ty, x = x0 + tx;
+        if (y < ph && x < pw)
+        {
+            const int b = (ty + 2) * FDI_LC + tx + 1;
+            outw[(off + y * pw + x) >> 2] = sh_l1[b] | (sh_l1[b + 1] << 8) | (sh_l1[b + 2] << 16) | (sh_l1[b + 3] << 24);
+        }
+    }
+}
+
 // keeps the whole parameter list alive (the buffers are bound in order); never true
 void fdi_touch(FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f2, RoBuf<uint> f3, RoBuf<int> vb, RoBuf<int> vf, RoBuf<float> win,
     RwBuf<uint> outw)
@@ -229,6 +436,8 @@ void k_fdi_p1_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform R
 {
     if (a.dbg == 1 || a.dbg == 2)
         fdi_p1_deg_body(tid.x, gid, a, f0, f1, f2, vb, vf, win, outw);
+    else if (a.dbg == 3)
+        fdi_p1_l1_body(tid.x, gid, a, f0, f1, f2, vb, vf, win, outw);
     else
         fdi_copy_body(tid.x, gid, a, f1, outw);
     fdi_touch(a, f0, f2, f3, vb, vf, win, outw);
