@@ -191,25 +191,53 @@ void fdis_srp<let IN : bool>(int t, int ty, int tx, int oy, int ox, RoBuf<uint> 
     const int wy = t >> 3, wx = t & 7;
     const int ty0 = ty * FDIS_TILE + wy, tx0 = tx * FDIS_TILE + 4 * wx;   // first pixel of this thread's output word
     const bool wok = ty0 < H && tx0 < W;
-    const int ry0 = t / FS_C, rx0 = t - ry0 * FS_C;
-    // stage 0: b0 and the difference to frame n over the whole region -> plane 0 = diff | b0 << 8
+    // stage 0: b0 and the difference to frame n over the whole region -> plane 0 = diff | b0 << 8. One word of the frames
+    // per step (region columns -2 .. +45 in words of 4; columns outside the region are skipped); whole-word loads when
+    // the words lie inside the frame, else clamped single samples
     {
-        int ry = ry0, rx = rx0;
-        for (int e = t; e < FS_N; e += 256)
+        const bool wl = IN && ox + FS_C + 2 <= W;
+        for (int q = t; q < FS_R * 12; q += 256)
         {
-            const int cy = IN ? oy + ry : clamp(oy + ry, 0, H - 1), cx = IN ? ox + rx : clamp(ox + rx, 0, W - 1);
-            const int v0 = fdis_ldb(f0, W, cy, cx), v1 = fdis_ldb(f1, W, cy, cx), v2 = fdis_ldb(f2, W, cy, cx),
-                v3 = fdis_ldb(f3, W, cy, cx), v4 = fdis_ldb(f4, W, cy, cx);
-            const uint ts1 = (2u * uint(v1 + v2 + v3) + 3u) / 6u, ts2 = (2u * uint(v0 + v1 + v2 + v3 + v4) + 5u) / 10u;
-            const int m1 = (int(ts1) * (32768 - 11698) + int(ts2) * 11698 + 16384) >> 15;
-            const int b0 = (m1 * (32768 - 4096) + v2 * 4096 + 16384) >> 15;
-            sh_p[e] = uint(clamp(v2 - b0 + 128, 0, 255)) | (uint(b0) << 8u);
-            rx += 36;
-            ry += 5;
-            if (rx >= FS_C)
+            const int ry = q / 12, xw = q - ry * 12;
+            uint u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u, u4 = 0u;
+            if (wl)
             {
-                rx -= FS_C;
-                ry++;
+                const int wi = ((oy + ry) * W + ox - 2 + 4 * xw) >> 2;
+                u0 = f0[wi];
+                u1 = f1[wi];
+                u2 = f2[wi];
+                u3 = f3[wi];
+                u4 = f4[wi];
+            }
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+            {
+                const int rx = 4 * xw - 2 + k;
+                if (rx >= 0 && rx < FS_C)
+                {
+                    int v0, v1, v2, v3, v4;
+                    if (wl)
+                    {
+                        v0 = int(fdis_b(u0, k));
+                        v1 = int(fdis_b(u1, k));
+                        v2 = int(fdis_b(u2, k));
+                        v3 = int(fdis_b(u3, k));
+                        v4 = int(fdis_b(u4, k));
+                    }
+                    else
+                    {
+                        const int cy = clamp(oy + ry, 0, H - 1), cx = clamp(ox + rx, 0, W - 1);
+                        v0 = fdis_ldb(f0, W, cy, cx);
+                        v1 = fdis_ldb(f1, W, cy, cx);
+                        v2 = fdis_ldb(f2, W, cy, cx);
+                        v3 = fdis_ldb(f3, W, cy, cx);
+                        v4 = fdis_ldb(f4, W, cy, cx);
+                    }
+                    const uint ts1 = (2u * uint(v1 + v2 + v3) + 3u) / 6u, ts2 = (2u * uint(v0 + v1 + v2 + v3 + v4) + 5u) / 10u;
+                    const int m1 = (int(ts1) * (32768 - 11698) + int(ts2) * 11698 + 16384) >> 15;
+                    const int b0 = (m1 * (32768 - 4096) + v2 * 4096 + 16384) >> 15;
+                    sh_p[ry * FS_C + rx] = uint(clamp(v2 - b0 + 128, 0, 255)) | (uint(b0) << 8u);
+                }
             }
         }
     }
