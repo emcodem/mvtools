@@ -172,34 +172,39 @@ namespace dynlib
   constexpr const char *gpu_lib_name = "libmvtools_gpu.so";
 #endif
 
-  // The GPU library in folder dir (same C API, mvcuda.h): mvtools_cuda (CUDA) when it reports a device, else
-  // mvtools_gpu (Vulkan) when it loads, else mvtools_cuda (whose "no device" state the caller then reports).
-  // MVTOOLS_GPU_BACKEND=cuda or vulkan forces one (e.g. Vulkan on an NVIDIA GPU). *name (optional): the file name of
-  // the library returned (also when it is null). Every caller gets the same choice, so all plugins of a process use one
-  // library (one frame registry).
+  // Text of the last open_gpu failure that has a better explanation than "not found" (empty otherwise); callers append
+  // it to their "GPU not available" reason.
+  inline std::string &gpu_open_error()
+  {
+    static std::string e;
+    return e;
+  }
+
+  // The GPU library in folder dir (same C API, mvcuda.h): mvtools_gpu (Vulkan, every vendor) by default.
+  // MVTOOLS_GPU_BACKEND=cuda loads the CUDA reference library mvtools_cuda instead (developer builds with
+  // MVTOOLS_CUDA=ON; releases do not ship it), and fails with gpu_open_error() set when the file is not there.
+  // *name (optional): the file name of the library chosen (also when it is null). Every caller gets the same choice, so
+  // all plugins of a process use one library (one frame registry).
   inline void *open_gpu(const std::filesystem::path &dir, const char **name = nullptr)
   {
     const char *f = std::getenv("MVTOOLS_GPU_BACKEND");
     const std::string force = f ? f : "";
-    auto pick = [&](const char *n) {
-      if (name)
-        *name = n;
-      return open(dir / n);
-    };
-    if (force == "vulkan" || force == "Vulkan" || force == "gpu")
-      return pick(gpu_lib_name);
-    void *cuda = pick(cuda_lib_name);
+    gpu_open_error().clear();
     if (force == "cuda" || force == "CUDA")
-      return cuda;
-    auto count = reinterpret_cast<int (*)()>(symbol(cuda, "mvcuda_device_count"));
-    if (cuda && count && count() > 0)
-      return cuda;
-    void *gpu = open(dir / gpu_lib_name);
-    if (!gpu)
-      return cuda;
+    {
+      if (name)
+        *name = cuda_lib_name;
+      std::error_code ec;
+      if (!std::filesystem::exists(dir / cuda_lib_name, ec))
+      {
+        gpu_open_error() = "MVTOOLS_GPU_BACKEND=cuda: mvtools_cuda is not shipped in releases; build it with MVTOOLS_CUDA=ON";
+        return nullptr;
+      }
+      return open(dir / cuda_lib_name);
+    }
     if (name)
       *name = gpu_lib_name;
-    return gpu;
+    return open(dir / gpu_lib_name);
   }
 
   // folder of the module (exe, DLL or .so) that contains addr; empty on failure. Pass the address of a function or

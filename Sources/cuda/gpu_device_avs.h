@@ -48,7 +48,8 @@ namespace gpudev
       void *h = dynlib::open_gpu(dir, &r.name);
       if (!h)
       {
-        r.why = std::string(r.name ? r.name : "the GPU library") + " was not found in the plugin folder or could not be loaded";
+        r.why = !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error()
+          : std::string(r.name ? r.name : "the GPU library") + " was not found in the plugin folder or could not be loaded";
         return r;
       }
       auto version = reinterpret_cast<int (*)()>(dynlib::symbol(h, "mvcuda_api_version"));

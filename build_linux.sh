@@ -5,12 +5,14 @@
 #
 # Environment (all optional):
 #   CMAKE / NINJA         cmake / ninja binaries (default: from the PATH; pip install cmake ninja works without root)
-#   NVCC                  nvcc for libmvtools_cuda.so: CUDA 12.8 .. 12.x only, 12.9 recommended (CUDA 13 has no Pascal /
-#                         Volta targets). Default: the first CUDA 12.8+ one of $CUDA_PATH/bin, /usr/local/cuda-12.9,
-#                         /usr/local/cuda-12.8, the PATH, /usr/local/cuda, ~/opt/cuda. NVCC=none skips it
+#   CUDA_REFERENCE=1      also build libmvtools_cuda.so, the CUDA reference library for developers (the default build is
+#                         libmvtools_gpu.so, Vulkan, with libmvtools_nvhw.so; MVTOOLS_GPU_BACKEND=cuda loads the reference)
+#   NVCC                  with CUDA_REFERENCE=1: nvcc for libmvtools_cuda.so: CUDA 12.8 .. 12.x only, 12.9 recommended
+#                         (CUDA 13 has no Pascal / Volta targets). Default: the first CUDA 12.8+ one of $CUDA_PATH/bin,
+#                         /usr/local/cuda-12.9, /usr/local/cuda-12.8, the PATH, /usr/local/cuda, ~/opt/cuda
 #   CUDA_HOST_CXX         host compiler for nvcc when the default g++ is newer than CUDA 12 accepts (12.9: GCC 14 and
 #                         older), e.g. CUDA_HOST_CXX=g++-14
-#   SLANG_DIR             Slang release folder (bin/slangc), needed with CUDA: the GPU kernels are compiled from Slang at
+#   SLANG_DIR             Slang release folder (bin/slangc): the GPU kernels are compiled from Slang at
 #                         build time (nothing of Slang is needed at run time). Default: slangc from the PATH, else CMake
 #                         downloads the pinned release (cmake/MvtoolsSlang.cmake; -DMVTOOLS_SLANG_DOWNLOAD=OFF disables)
 #   CUDA_ARCH             e.g. "120-real" (local GPU only, much faster); default: the list of CUDA_ARCH_SET
@@ -41,7 +43,7 @@ if [ -n "$NINJA" ]; then
 fi
 
 # CUDA
-if [ "${NVCC:-}" = "none" ]; then
+if [ "${CUDA_REFERENCE:-0}" != 1 ] || [ "${NVCC:-}" = "none" ]; then
   args+=(-DMVTOOLS_CUDA=OFF)
 else
   # CUDA 12.8 .. 12.x only
@@ -91,6 +93,7 @@ slangc=""
 [ -z "$slangc" ] && slangc="$(command -v slangc || true)"
 stamp="src=$SRC
 builddir=$BUILD
+cuda_reference=${CUDA_REFERENCE:-0}
 cmakeargs=${args[*]}
 cc=$(tool "${CC:-cc}" --version | cut -d'|' -f1-2)
 cxx=$(tool "${CXX:-c++}" --version | cut -d'|' -f1-2)

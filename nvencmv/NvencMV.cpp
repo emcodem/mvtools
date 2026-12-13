@@ -37,7 +37,7 @@
 
 namespace
 {
-  // the process's main GPU library (dynlib::open_gpu: mvtools_cuda or mvtools_gpu, the same choice every plugin of the
+  // the process's main GPU library (dynlib::open_gpu: mvtools_gpu, or mvtools_cuda with MVTOOLS_GPU_BACKEND=cuda, the same choice every plugin of the
   // process makes, so token frames come from its registry)
   struct CudaLib
   {
@@ -71,7 +71,8 @@ namespace
         main_name = "the GPU library";
       if (!lib)
       {
-        why = "no GPU library (mvtools_cuda / mvtools_gpu) was found or could be loaded from the plugin folder";
+        why = !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error()
+          : "the GPU library (mvtools_gpu) was not found or could not be loaded from the plugin folder";
         return;
       }
       auto version = reinterpret_cast<int (*)()>(dynlib::symbol(lib, "mvcuda_api_version"));
