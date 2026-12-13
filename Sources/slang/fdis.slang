@@ -160,23 +160,58 @@ void k_fdis_sc_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // ---- measuring clip Sr on the halo region ----
+    // ---- measuring clip Sr on the halo region (tiles whose region lies inside the frame need no clamps) ----
     const int oy = ty * FDIS_TILE - 10, ox = tx * FDIS_TILE - 6;
+    if (oy >= 0 && ox >= 0 && oy + FS_R <= H && ox + FS_C <= W)
+        fdis_srp<true>(t, ty, tx, oy, ox, f0, f1, f2, f3, f4, sr, a);
+    else
+        fdis_srp<false>(t, ty, tx, oy, ox, f0, f1, f2, f3, f4, sr, a);
+}
+
+// region-relative row / column with the frame clamp of fdis_cl; IN: the region lies inside the frame and every index
+// stays inside the region, so no clamp applies
+int fdis_clg<let IN : bool>(int r, int o, int n, int d)
+{
+    if (IN)
+        return r + d;
+    return fdis_cl(r, o, n, d);
+}
+
+static const float FS_KF[9] = { 381.0f, 1005.0f, 2010.0f, 3047.0f, 3498.0f, 3047.0f, 2010.0f, 1005.0f, 381.0f };
+
+// the Sr chain of k_fdis_sc_u8 on the halo region of tile (ty, tx). Element loops walk the region in steps of 256 elements
+// (5 rows + 36 columns). The Gaussian passes run in float: their operands and sums are integers below 2^24 (the kernel
+// sums to 16384, values <= 255), so every product and partial sum is exact and the rounding shift is a floor of an
+// exact quotient.
+void fdis_srp<let IN : bool>(int t, int ty, int tx, int oy, int ox, RoBuf<uint> f0, RoBuf<uint> f1, RoBuf<uint> f2,
+    RoBuf<uint> f3, RoBuf<uint> f4, RwBuf<uint> sr, FdisArgs a)
+{
+    const int W = a.w, H = a.h;
     const int P1 = FS_N, P2 = 2 * FS_N;
     const int wy = t >> 3, wx = t & 7;
     const int ty0 = ty * FDIS_TILE + wy, tx0 = tx * FDIS_TILE + 4 * wx;   // first pixel of this thread's output word
     const bool wok = ty0 < H && tx0 < W;
+    const int ry0 = t / FS_C, rx0 = t - ry0 * FS_C;
     // stage 0: b0 and the difference to frame n over the whole region -> plane 0 = diff | b0 << 8
-    for (int e = t; e < FS_N; e += 256)
     {
-        const int ry = e / FS_C, rx = e - ry * FS_C;
-        const int cy = clamp(oy + ry, 0, H - 1), cx = clamp(ox + rx, 0, W - 1);
-        const int v0 = fdis_ldb(f0, W, cy, cx), v1 = fdis_ldb(f1, W, cy, cx), v2 = fdis_ldb(f2, W, cy, cx),
-            v3 = fdis_ldb(f3, W, cy, cx), v4 = fdis_ldb(f4, W, cy, cx);
-        const int ts1 = (2 * (v1 + v2 + v3) + 3) / 6, ts2 = (2 * (v0 + v1 + v2 + v3 + v4) + 5) / 10;
-        const int m1 = (ts1 * (32768 - 11698) + ts2 * 11698 + 16384) >> 15;
-        const int b0 = (m1 * (32768 - 4096) + v2 * 4096 + 16384) >> 15;
-        sh_p[e] = uint(clamp(v2 - b0 + 128, 0, 255)) | (uint(b0) << 8u);
+        int ry = ry0, rx = rx0;
+        for (int e = t; e < FS_N; e += 256)
+        {
+            const int cy = IN ? oy + ry : clamp(oy + ry, 0, H - 1), cx = IN ? ox + rx : clamp(ox + rx, 0, W - 1);
+            const int v0 = fdis_ldb(f0, W, cy, cx), v1 = fdis_ldb(f1, W, cy, cx), v2 = fdis_ldb(f2, W, cy, cx),
+                v3 = fdis_ldb(f3, W, cy, cx), v4 = fdis_ldb(f4, W, cy, cx);
+            const uint ts1 = (2u * uint(v1 + v2 + v3) + 3u) / 6u, ts2 = (2u * uint(v0 + v1 + v2 + v3 + v4) + 5u) / 10u;
+            const int m1 = (int(ts1) * (32768 - 11698) + int(ts2) * 11698 + 16384) >> 15;
+            const int b0 = (m1 * (32768 - 4096) + v2 * 4096 + 16384) >> 15;
+            sh_p[e] = uint(clamp(v2 - b0 + 128, 0, 255)) | (uint(b0) << 8u);
+            rx += 36;
+            ry += 5;
+            if (rx >= FS_C)
+            {
+                rx -= FS_C;
+                ry++;
+            }
+        }
     }
     GroupMemoryBarrierWithGroupSync();
     if (a.dbg == 3 && wok)
@@ -187,66 +222,97 @@ void k_fdis_sc_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
         sr[(ty0 * W + tx0) >> 2] = o;
     }
     // stage 1: vertical erosion / dilation twice of the difference (min / max over 5 rows) -> plane 1 = min | max << 8
-    for (int e = t; e < FS_N; e += 256)
     {
-        const int ry = e / FS_C, rx = e - ry * FS_C;
-        if (ry >= 2 && ry <= FS_R - 3)
+        int ry = ry0, rx = rx0;
+        for (int e = t; e < FS_N; e += 256)
         {
-            uint mn = 255u, mx = 0u;
-            for (int k = -2; k <= 2; k++)
+            if (ry >= 2 && ry <= FS_R - 3)
             {
-                const uint d = sh_p[fdis_cl(ry, oy, H, k) * FS_C + rx] & 255u;
-                mn = min(mn, d);
-                mx = max(mx, d);
+                uint mn = 255u, mx = 0u;
+                [ForceUnroll]
+                for (int k = -2; k <= 2; k++)
+                {
+                    const uint d = sh_p[fdis_clg<IN>(ry, oy, H, k) * FS_C + rx] & 255u;
+                    mn = min(mn, d);
+                    mx = max(mx, d);
+                }
+                sh_p[P1 + e] = mn | (mx << 8u);
             }
-            sh_p[P1 + e] = mn | (mx << 8u);
+            rx += 36;
+            ry += 5;
+            if (rx >= FS_C)
+            {
+                rx -= FS_C;
+                ry++;
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
     // stage 2: 3x3 mean of both, combined with the eroded / dilated value -> plane 2 = c1 base | c2 base << 8
-    for (int e = t; e < FS_N; e += 256)
     {
-        const int ry = e / FS_C, rx = e - ry * FS_C;
-        if (ry >= 3 && ry <= FS_R - 4 && rx >= 1 && rx <= FS_C - 2)
+        int ry = ry0, rx = rx0;
+        for (int e = t; e < FS_N; e += 256)
         {
-            const int cy = clamp(oy + ry, 0, H - 1), cx = clamp(ox + rx, 0, W - 1);
-            const uint own = sh_p[P1 + e];
-            uint m1 = own & 255u, m2 = own >> 8u;
-            if (cy > 0 && cy < H - 1 && cx > 0 && cx < W - 1)
+            if (ry >= 3 && ry <= FS_R - 4 && rx >= 1 && rx <= FS_C - 2)
             {
-                int s1 = 0, s2 = 0;
-                for (int dy = -1; dy <= 1; dy++)
-                    for (int dx = -1; dx <= 1; dx++)
-                    {
-                        const uint u = sh_p[P1 + fdis_cl(ry, oy, H, dy) * FS_C + fdis_cl(rx, ox, W, dx)];
-                        s1 += int(u & 255u);
-                        s2 += int(u >> 8u);
-                    }
-                m1 = min(m1, uint((s1 + 4) / 9));
-                m2 = max(m2, uint((s2 + 4) / 9));
+                const int cy = oy + ry, cx = ox + rx;
+                const uint own = sh_p[P1 + e];
+                uint m1 = own & 255u, m2 = own >> 8u;
+                if (IN || (cy > 0 && cy < H - 1 && cx > 0 && cx < W - 1))
+                {
+                    uint s1 = 0u, s2 = 0u;
+                    [ForceUnroll]
+                    for (int dy = -1; dy <= 1; dy++)
+                        [ForceUnroll]
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            const uint u = sh_p[P1 + fdis_clg<IN>(ry, oy, H, dy) * FS_C + fdis_clg<IN>(rx, ox, W, dx)];
+                            s1 += u & 255u;
+                            s2 += u >> 8u;
+                        }
+                    m1 = min(m1, (s1 + 4u) / 9u);
+                    m2 = max(m2, (s2 + 4u) / 9u);
+                }
+                sh_p[P2 + e] = m1 | (m2 << 8u);
             }
-            sh_p[P2 + e] = m1 | (m2 << 8u);
+            rx += 36;
+            ry += 5;
+            if (rx >= FS_C)
+            {
+                rx -= FS_C;
+                ry++;
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
     // stage 3: vertical dilation / erosion twice (max / min over 5 rows), the shimmer fix r, r0 = b0 + r -> plane 1
-    for (int e = t; e < FS_N; e += 256)
     {
-        const int ry = e / FS_C, rx = e - ry * FS_C;
-        if (ry >= 5 && ry <= FS_R - 6 && rx >= 1 && rx <= FS_C - 2)
+        int ry = ry0, rx = rx0;
+        for (int e = t; e < FS_N; e += 256)
         {
-            int c1 = 0, c2 = 255;
-            for (int k = -2; k <= 2; k++)
+            if (ry >= 5 && ry <= FS_R - 6 && rx >= 1 && rx <= FS_C - 2)
             {
-                const uint u = sh_p[P2 + fdis_cl(ry, oy, H, k) * FS_C + rx];
-                c1 = max(c1, int(u & 255u));
-                c2 = min(c2, int(u >> 8u));
+                int c1 = 0, c2 = 255;
+                [ForceUnroll]
+                for (int k = -2; k <= 2; k++)
+                {
+                    const uint u = sh_p[P2 + fdis_clg<IN>(ry, oy, H, k) * FS_C + rx];
+                    c1 = max(c1, int(u & 255u));
+                    c2 = min(c2, int(u >> 8u));
+                }
+                const uint own = sh_p[e];
+                const int d = int(own & 255u), b0 = int(own >> 8u);
+                int r = d < 129 ? d : (c1 < 128 ? 128 : c1);
+                r = r > 127 ? r : (c2 > 128 ? 128 : c2);
+                sh_p[P1 + e] = uint(clamp(b0 + r - 128, 0, 255));
             }
-            const uint own = sh_p[e];
-            const int d = int(own & 255u), b0 = int(own >> 8u);
-            int r = d < 129 ? d : (c1 < 128 ? 128 : c1);
-            r = r > 127 ? r : (c2 > 128 ? 128 : c2);
-            sh_p[P1 + e] = uint(clamp(b0 + r - 128, 0, 255));
+            rx += 36;
+            ry += 5;
+            if (rx >= FS_C)
+            {
+                rx -= FS_C;
+                ry++;
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -257,40 +323,59 @@ void k_fdis_sc_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
             o |= (sh_p[P1 + (10 + wy) * FS_C + 6 + 4 * wx + k] & 255u) << uint(8 * k);
         sr[(ty0 * W + tx0) >> 2] = o;
     }
-    // stage 4: 3x3 binomial of r0 (frame border pixels unchanged) -> plane 0
-    for (int e = t; e < FS_N; e += 256)
+    // stage 4: 3x3 binomial of r0 (frame border pixels unchanged) -> plane 0, as float
     {
-        const int ry = e / FS_C, rx = e - ry * FS_C;
-        if (ry >= 6 && ry <= FS_R - 7 && rx >= 2 && rx <= FS_C - 3)
+        int ry = ry0, rx = rx0;
+        for (int e = t; e < FS_N; e += 256)
         {
-            const int cy = clamp(oy + ry, 0, H - 1), cx = clamp(ox + rx, 0, W - 1);
-            const int ya = fdis_cl(ry, oy, H, -1), yb = fdis_cl(ry, oy, H, 1), xa = fdis_cl(rx, ox, W, -1),
-                xb = fdis_cl(rx, ox, W, 1), xc = fdis_cl(rx, ox, W, 0), yc = fdis_cl(ry, oy, H, 0);
-            const int c = int(sh_p[P1 + yc * FS_C + xc] & 255u);
-            int v = c;
-            if (cy > 0 && cy < H - 1 && cx > 0 && cx < W - 1)
+            if (ry >= 6 && ry <= FS_R - 7 && rx >= 2 && rx <= FS_C - 3)
             {
-                const int cr = int(sh_p[P1 + yc * FS_C + xa]) + int(sh_p[P1 + yc * FS_C + xb]) +
-                    int(sh_p[P1 + ya * FS_C + xc]) + int(sh_p[P1 + yb * FS_C + xc]);
-                const int dg = int(sh_p[P1 + ya * FS_C + xa]) + int(sh_p[P1 + ya * FS_C + xb]) +
-                    int(sh_p[P1 + yb * FS_C + xa]) + int(sh_p[P1 + yb * FS_C + xb]);
-                v = (4 * c + 2 * cr + dg + 8) >> 4;
+                const int cy = oy + ry, cx = ox + rx;
+                const int ya = fdis_clg<IN>(ry, oy, H, -1), yb = fdis_clg<IN>(ry, oy, H, 1), xa = fdis_clg<IN>(rx, ox, W, -1),
+                    xb = fdis_clg<IN>(rx, ox, W, 1), xc = fdis_clg<IN>(rx, ox, W, 0), yc = fdis_clg<IN>(ry, oy, H, 0);
+                const uint c = sh_p[P1 + yc * FS_C + xc] & 255u;
+                uint v = c;
+                if (IN || (cy > 0 && cy < H - 1 && cx > 0 && cx < W - 1))
+                {
+                    const uint cr = sh_p[P1 + yc * FS_C + xa] + sh_p[P1 + yc * FS_C + xb] + sh_p[P1 + ya * FS_C + xc] +
+                        sh_p[P1 + yb * FS_C + xc];
+                    const uint dg = sh_p[P1 + ya * FS_C + xa] + sh_p[P1 + ya * FS_C + xb] + sh_p[P1 + yb * FS_C + xa] +
+                        sh_p[P1 + yb * FS_C + xb];
+                    v = (4u * c + 2u * cr + dg + 8u) >> 4u;
+                }
+                sh_p[e] = asuint(asfloat(v | 0x4b000000u) - 8388608.0f);
             }
-            sh_p[e] = uint(v);
+            rx += 36;
+            ry += 5;
+            if (rx >= FS_C)
+            {
+                rx -= FS_C;
+                ry++;
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    // stage 5: fixed-point Gaussian, horizontal pass, on the rows -4 .. +35 and the tile columns -> plane 2
-    for (int e = t; e < FS_N; e += 256)
+    // stage 5: fixed-point Gaussian, horizontal pass, on the rows -4 .. +35 and the tile columns -> plane 2, as float
     {
-        const int ry = e / FS_C, rx = e - ry * FS_C;
-        if (ry >= 6 && ry <= FS_R - 7 && rx >= 6 && rx <= 37)
+        int ry = ry0, rx = rx0;
+        for (int e = t; e < FS_N; e += 256)
         {
-            const int yc = fdis_cl(ry, oy, H, 0);
-            int acc = 0;
-            for (int j = 0; j < 9; j++)
-                acc += FS_KINT[j] * int(sh_p[yc * FS_C + fdis_cl(rx, ox, W, j - 4)]);
-            sh_p[P2 + e] = uint(clamp((acc + 8192) >> 14, 0, 255));
+            if (ry >= 6 && ry <= FS_R - 7 && rx >= 6 && rx <= 37)
+            {
+                const int yc = fdis_clg<IN>(ry, oy, H, 0);
+                float acc = 0.0f;
+                [ForceUnroll]
+                for (int j = 0; j < 9; j++)
+                    acc += FS_KF[j] * asfloat(sh_p[yc * FS_C + fdis_clg<IN>(rx, ox, W, j - 4)]);
+                sh_p[P2 + e] = asuint(clamp(floor((acc + 8192.0f) * (1.0f / 16384.0f)), 0.0f, 255.0f));
+            }
+            rx += 36;
+            ry += 5;
+            if (rx >= FS_C)
+            {
+                rx -= FS_C;
+                ry++;
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -299,13 +384,15 @@ void k_fdis_sc_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
     {
         const uint u2 = f2[(ty0 * W + tx0) >> 2];
         uint o = 0u;
+        [ForceUnroll]
         for (int k = 0; k < 4; k++)
         {
             const int ry = 10 + wy, rx = 6 + 4 * wx + k;
-            int acc = 0;
+            float acc = 0.0f;
+            [ForceUnroll]
             for (int j = 0; j < 9; j++)
-                acc += FS_KINT[j] * int(sh_p[P2 + fdis_cl(ry, oy, H, j - 4) * FS_C + rx]);
-            const int g = clamp((acc + 8192) >> 14, 0, 255);
+                acc += FS_KF[j] * asfloat(sh_p[P2 + fdis_clg<IN>(ry, oy, H, j - 4) * FS_C + rx]);
+            const int g = int(asuint(clamp(floor((acc + 8192.0f) * (1.0f / 16384.0f)), 0.0f, 255.0f) + 8388608.0f) & 255u);
             int outv = g;
             if (a.dbg != 5)
             {
