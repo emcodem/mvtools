@@ -25,7 +25,7 @@ namespace SPLAT_NS
   // splat_core.cpp (input_rows / output_rows, to_val / to_code) operation by operation.
   using CodeFmt = mvc_slang::CodeFmt; // W, H, cw, ch, bits, sub_w, sub_h, centre
 
-  // the padded grid (GW x GH per plane, picture at px, py) that k_s0 also writes; pad null: none
+  // the padded grid (GW x GH per plane, picture at px, py) that k_s0 writes
   struct PadOut { float *pad; int GW, GH, px, py; };
 
   // the border of a padded grid whose interior k_s0 wrote: each border sample repeats the nearest picture sample
@@ -125,7 +125,7 @@ namespace SPLAT_NS
   {
     struct Src
     {
-      float *pic = nullptr, *A = nullptr, *B = nullptr; // 3 planes W x H; ME pictures
+      float *A = nullptr, *B = nullptr;                 // ME pictures
       float *pyr = nullptr, *band[MAXL + 1] = {};       // its pyramid (made once, used by every frame built from it)
       float *pyr2 = nullptr, *band2[MAXL + 1] = {};     // the pyramid of the second build (two-build blend only)
     };
@@ -154,6 +154,11 @@ namespace SPLAT_NS
     bool blend_ = false;
     BuildScratch BS2_;
     float *dout2_ = nullptr, *berr_ = nullptr;
+    // fast variant, fused two-build blend: the planes 0 .. code_planes_ - 1 k_norm_mix writes as output codes itself
+    // (luma always; chroma too where k_s11 only takes a sample through: 4:4:4, left siting without vertical
+    // subsampling), k_s11 makes the rest from dout_; 0: k_s11 makes all three
+    bool fused_ = false;
+    int code_planes_ = 0;
     unsigned char *codes_ = nullptr; // Y, U, V codes of one picture (in or out), packed as cf_ says
     float *tmp_ = nullptr, *vf_ = nullptr, *vb_ = nullptr, *dg_ = nullptr, *dout_ = nullptr;
     // vf_, vb_ and F_ for n candidates (waits for the stream when they exist: the old ones may be in use)
@@ -219,7 +224,6 @@ namespace SPLAT_NS
 
     void free_src(Src &s)
     {
-      mvc::dev_free(s.pic, sizeof(float) * 3 * NP);
       mvc::dev_free(s.A, sizeof(float) * np);
       mvc::dev_free(s.B, sizeof(float) * np);
       mvc::dev_free(s.pyr, sizeof(float) * BS_.pyr_floats());
@@ -332,16 +336,23 @@ namespace SPLAT_NS
       codes_ = (unsigned char *)B_.get((code_bytes + 3) / 4);
       tmp_ = B_.get((size_t)w * H);
       dg_ = B_.get(8);
-      dout_ = B_.get(3 * NP);
       tfr_ = (double *)B_.get(2 * 2 * (size_t)h);
       blend_ = cfg_.blend_sigma > 0.0;
       if (blend_)
-      {
-        dout2_ = B_.get(3 * NP);
         berr_ = B_.get(np);
-      }
       if (B_.failed || !alloc_cands(nc_) || BS_.alloc(cfg_, W, H, st_) ||
           (blend_ && BS2_.alloc(splat::blend_config(cfg_), W, H, st_)))
+        return;
+#ifndef SPLAT_EXACT
+      fused_ = blend_ && blend_fusable(BS_, BS2_);
+#endif
+      if (fused_)
+        code_planes_ = cf_.sub_h == 0 && (cf_.sub_w == 0 || !cf_.centre) ? 3 : 1;
+      if (code_planes_ < 3)
+        dout_ = B_.get(3 * NP);
+      if (blend_ && !fused_)
+        dout2_ = B_.get(3 * NP);
+      if (B_.failed)
         return;
       for (int i = 0; i < NSTAGE; i++)
         if (!(stage_[i] = (unsigned char *)mvc::pin_alloc(code_bytes)) ||
@@ -432,13 +443,12 @@ namespace SPLAT_NS
       }
       else
       {
-        s.pic = (float *)mvc::dev_alloc(sizeof(float) * 3 * NP);
         s.A = (float *)mvc::dev_alloc(sizeof(float) * np);
         s.B = (float *)mvc::dev_alloc(sizeof(float) * np);
         s.pyr = (float *)mvc::dev_alloc(sizeof(float) * BS_.pyr_floats());
         if (blend_)
           s.pyr2 = (float *)mvc::dev_alloc(sizeof(float) * BS2_.pyr_floats());
-        if (!s.pic || !s.A || !s.B || !s.pyr || (blend_ && !s.pyr2))
+        if (!s.A || !s.B || !s.pyr || (blend_ && !s.pyr2))
         {
           free_src(s);
           return -2;
@@ -459,14 +469,14 @@ namespace SPLAT_NS
       cudaMemcpyAsync(codes_, stage_[k], code_bytes, cudaMemcpyHostToDevice, st_);
       cudaEventRecord(stage_ev_[k], st_);
       const dim3 blk(32, 8);
-      // the picture, and the same samples straight into the main pyramid's padded grid (no separate pad pass)
+      // the picture straight into the main pyramid's padded grid (the pyramids start from there; no picture is kept),
+      // the ME pictures straight from the luma codes
       const PadOut po = { BS_.low[0][0], BS_.GW, BS_.GH, cfg_.pad_x, cfg_.pad_y };
-      mvc_sl::s0(grid(W, H, 3, blk), blk, st_, cf_.bits != 8, codes_, cf_, s.pic, po.pad, po.GW, po.GH, po.px,
-        po.py);
+      mvc_sl::s0(grid(W, H, 3, blk), blk, st_, cf_.bits != 8, codes_, cf_, po.pad, po.GW, po.GH, po.px, po.py);
       if (pad_border_count(po, H))
         mvc_sl::pad_border(dim3(nblk(pad_border_count(po, H)), 3), 256, st_, po.pad, po.GW, po.GH, po.px, po.py, W,
           H);
-      me_pics_dev(st_, cfg_, s.pic, W, H, w, h, tmp_, s.A, s.B);
+      me_pics_dev(st_, cfg_, nullptr, W, H, w, h, tmp_, s.A, s.B, codes_, cf_.bits);
       bool v2_done = false;        // the second pyramid's level-0 vertical pass is in BS2_.tmp (level-0 bands: k_band2)
       const float *low1_main = nullptr; // level 1 of the main pyramid
       bool band2 = false;               // both level-0 bands by k_band2
@@ -490,7 +500,8 @@ namespace SPLAT_NS
         // the level-0 bands together (k_band2) only where the padded picture does not stay in L2 between the two
         // pyramids (UHD); smaller pictures measured faster with two k_band passes
         band2 = v2 && (size_t)3 * BS_.GW * BS_.GH * sizeof(float) > l2_bytes();
-        pyramid_run(st_, BS_, s.pic, low, s.band, BS_.L >= 1, v2 ? BS_.tmp : nullptr, !band2);
+        // levels >= 1 (config_check): the padded grid is level 0, so the picture is not read
+        pyramid_run(st_, BS_, nullptr, low, s.band, true, v2 ? BS_.tmp : nullptr, !band2);
         v2_done = v2;
         low1_main = low[1];
       }
@@ -503,10 +514,9 @@ namespace SPLAT_NS
         for (int i = 0; i < BS2_.L; i++)
           low[i] = BS2_.low[0][i];
         low[BS2_.L] = s.band2[BS2_.L];
-        const bool share = BS_.L >= 1 && BS2_.L >= 1 && BS_.GW == BS2_.GW && BS_.GH == BS2_.GH;
-        if (share)
-          low[0] = BS_.low[0][0];
-        pyramid_run(st_, BS2_, s.pic, low, s.band2, share, v2_done ? BS2_.tmp : nullptr, !band2);
+        // both builds have levels >= 1 (config_check) and the same border
+        low[0] = BS_.low[0][0];
+        pyramid_run(st_, BS2_, nullptr, low, s.band2, true, v2_done ? BS2_.tmp : nullptr, !band2);
         if (band2)
         {
           // both level-0 bands from one read of the padded picture
@@ -554,19 +564,17 @@ namespace SPLAT_NS
       if (d_adj)
         *d_adj = dd;
       // fast variant: both builds and the mix in one pass where the settings allow it
-      bool fused = false;
+      // (the builds get the pyramids, so the pictures are not read)
 #ifndef SPLAT_EXACT
-      fused = blend_ && blend_fusable(BS_, BS2_);
-      if (fused)
-        rc = build_run_blend(st_, BS_, BS2_, src_[p].pic, src_[p + 1].pic, fp.fwd, fn.bwd, (float)dd, dout_, berr_,
-          src_[p].band, src_[p + 1].band, src_[p].band2, src_[p + 1].band2);
+      if (fused_)
+        rc = build_run_blend(st_, BS_, BS2_, nullptr, nullptr, fp.fwd, fn.bwd, (float)dd, dout_, berr_, src_[p].band,
+          src_[p + 1].band, src_[p].band2, src_[p + 1].band2, codes_, cf_, code_planes_);
 #endif
-      if (!fused)
-        rc = build_run(st_, BS_, src_[p].pic, src_[p + 1].pic, fp.fwd, fn.bwd, (float)dd, dout_, src_[p].band,
-          src_[p + 1].band);
-      if (!rc && blend_ && !fused)
+      if (!fused_)
+        rc = build_run(st_, BS_, nullptr, nullptr, fp.fwd, fn.bwd, (float)dd, dout_, src_[p].band, src_[p + 1].band);
+      if (!rc && blend_ && !fused_)
       {
-        rc = build_run(st_, BS2_, src_[p].pic, src_[p + 1].pic, fp.fwd, fn.bwd, (float)dd, dout2_, src_[p].band2,
+        rc = build_run(st_, BS2_, nullptr, nullptr, fp.fwd, fn.bwd, (float)dd, dout2_, src_[p].band2,
           src_[p + 1].band2);
         if (!rc)
           blend_run(st_, cfg_, fp.fwd, fn.bwd, w, h, berr_, dout_, dout2_, W, H);
@@ -574,7 +582,8 @@ namespace SPLAT_NS
       if (rc)
         return rc;
       const dim3 blk(32, 8);
-      mvc_sl::s11(grid(W, H, 3, blk), blk, st_, cf_.bits != 8, dout_, cf_, codes_);
+      if (code_planes_ < 3)
+        mvc_sl::s11(grid(W, H, 3 - code_planes_, blk), blk, st_, cf_.bits != 8, dout_, cf_, code_planes_, codes_);
       const int k = (pend_head_ + pend_n_) % NOUT;
       cudaMemcpyAsync(pout_[k], codes_, code_bytes, cudaMemcpyDeviceToHost, st_);
       cudaEventRecord(out_ev_[k], st_);

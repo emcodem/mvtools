@@ -78,12 +78,14 @@ namespace mvc_slang
   void norm_mix(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *P, const float *N,                  \
     const float *coarser, const float *acc2, const float *P2, const float *N2, const float *coarser2, int vec, int w, \
     int h, float d, int cw, int ch, float hole, float *out, int ow, int oh, int ox, int oy, const float *e, int mw,  \
-    int mh, mvc_slang::BlendArgs a);                                                                                   \
+    int mh, mvc_slang::BlendArgs a, void *codes, mvc_slang::CodeFmt f, int code_planes);                            \
   void blend_err(dim3 g, dim3 b, cudaStream_t st, const float *fP, const float *fN, int mw, int mh, float *e);     \
   void blend_mix(dim3 g, dim3 b, cudaStream_t st, float *main, const float *second, int W, int H, const float *e,   \
     int mw, int mh, mvc_slang::BlendArgs a);                                                                           \
   bool me_h(dim3 g, dim3 b, cudaStream_t st, const float *y, int W, int H, const float *taps, int tn, float *out,   \
     int mw, int px, int sc);                                                                                           \
+  bool me_h_codes(dim3 g, dim3 b, cudaStream_t st, const void *codes, int bits, int W, int H, const float *taps,     \
+    int tn, float *out, int mw, int px, int sc);                                                                       \
   bool me_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int mw, int H, const float *taps, int tn, float *out, \
     int mh, int py, int sc);                                                                                           \
   void absdfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h,                  \
@@ -108,10 +110,10 @@ namespace mvc_slang
   bool refine_fused(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d,            \
     const float *err, int w, int h, int neg, float eps, float wscale, int r, float *out); /* fast variant only */      \
   void neg(dim3 g, dim3 b, cudaStream_t st, const float *in, size_t n, float *out);                                \
-  void s0(dim3 g, dim3 b, cudaStream_t st, bool u16, const void *codes, mvc_slang::CodeFmt f, float *out,            \
-    float *pad, int GW, int GH, int px, int py);                                                                       \
+  void s0(dim3 g, dim3 b, cudaStream_t st, bool u16, const void *codes, mvc_slang::CodeFmt f, float *pad, int GW,     \
+    int GH, int px, int py);                                                                                           \
   void pad_border(dim3 g, dim3 b, cudaStream_t st, float *pad, int GW, int GH, int px, int py, int W, int H);      \
-  void s11(dim3 g, dim3 b, cudaStream_t st, bool u16, const float *in, mvc_slang::CodeFmt f, void *codes);
+  void s11(dim3 g, dim3 b, cudaStream_t st, bool u16, const float *in, mvc_slang::CodeFmt f, int c0, void *codes);
 
 namespace mvc_slang_f
 {

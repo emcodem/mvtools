@@ -474,10 +474,12 @@ namespace SPLAT_NS
   // Both builds of the two-build blend and the mix (fast variant): the fields once (S's scratch), per level a splat
   // pass per build, the coarser levels normalised per build, the finest level of both normalised and mixed straight
   // into dout. pyr / pyr2: the pictures' pyramids of the two builds (null: made here,
-  // the second from the first one's padded picture). e: the error map (S.MW x S.MH).
+  // the second from the first one's padded picture). e: the error map (S.MW x S.MH). code_planes > 0: planes
+  // 0 .. code_planes - 1 go straight into the output code planes codes (format cf, as k_s11 writes them), only the
+  // others into dout.
   static int build_run_blend(cudaStream_t st, BuildScratch &S, BuildScratch &S2, const float *P, const float *N,
     const float *fwdP, const float *bwdN, float d, float *dout, float *e, float *const *pyrP, float *const *pyrN,
-    float *const *pyr2P, float *const *pyr2N)
+    float *const *pyr2P, float *const *pyr2N, void *codes = nullptr, mvc_slang::CodeFmt cf = {}, int code_planes = 0)
   {
     const splat::Config &cfg = S.cfg;
     const int W = S.W, H = S.H, L = S.L;
@@ -523,7 +525,7 @@ namespace SPLAT_NS
       cudaMemsetAsync(S2.acc, 0, abytes, st);
       run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc);
       if (i == 0)
-        mvc_sl::norm_mix(grid(w, h, 1, blk_up), blk, st, S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc, band[1][0][i], band[1][1][i], prev[1], SPL_VEC, w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e, S.MW, S.MH, ba);
+        mvc_sl::norm_mix(grid(w, h, 1, blk_up), blk, st, S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc, band[1][0][i], band[1][1][i], prev[1], SPL_VEC, w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e, S.MW, S.MH, ba, codes, cf, code_planes);
       else
       {
         float *o = S.rec[i & 1], *o2 = S2.rec[i & 1];

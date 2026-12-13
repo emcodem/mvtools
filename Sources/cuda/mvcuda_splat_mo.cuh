@@ -782,15 +782,20 @@ namespace SPLAT_NS
     return finish(st);
   }
 
-  // ME pictures A and B of a luma plane (device), into a / b
+  // ME pictures A and B of a luma plane (device), into a / b: float samples y, or (y null) the luma codes of a
+  // picture's code planes (bits per sample: 8 bytes, more 16-bit words; the values as k_s0 makes them)
   static void me_pics_dev(cudaStream_t st, const splat::Config &cfg, const float *y, int W, int H, int mw, int mh, float *tmp,
-    float *a, float *b)
+    float *a, float *b, const void *codes = nullptr, int bits = 0)
   {
     const dim3 blk(32, 8);
     for (int fir = 0; fir < 2; fir++)
     {
       const Taps t = taps_of_cfg(cfg, fir);
-      SPL_MUST(mvc_sl::me_h(grid(mw, H, 1, blk), blk, st, y, W, H, t.h, t.n, tmp, mw, cfg.pad_x, cfg.scale));
+      if (y)
+        SPL_MUST(mvc_sl::me_h(grid(mw, H, 1, blk), blk, st, y, W, H, t.h, t.n, tmp, mw, cfg.pad_x, cfg.scale));
+      else
+        SPL_MUST(mvc_sl::me_h_codes(grid(mw, H, 1, blk), blk, st, codes, bits, W, H, t.h, t.n, tmp, mw, cfg.pad_x,
+          cfg.scale));
       SPL_MUST(mvc_sl::me_v(grid(mw, mh, 1, blk), blk, st, tmp, mw, H, t.h, t.n, fir ? b : a, mh, cfg.pad_y, cfg.scale));
     }
   }
