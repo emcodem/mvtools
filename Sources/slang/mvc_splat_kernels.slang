@@ -16,6 +16,9 @@
 
 import mvc_wide;
 
+#define SPLAT_ME_HALF (!SPLAT_EXACT)
+#include "mvc_splat_planes.slang"
+
 static const bool EX = SPLAT_EXACT != 0;
 
 float exp_ref(float x)
@@ -1243,7 +1246,7 @@ float tex_bilinear(StructuredBuffer<float> img, int w, int h, float x, float y)
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_absdfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> other,
-    uniform int w, uniform int h, uniform StructuredBuffer<float> vecs, uniform int n, uniform RWStructuredBuffer<float> outp)
+    uniform int w, uniform int h, uniform MeR vecs, uniform int n, uniform MeW outp)
 {
     const int x = int(t.x), y = int(t.y);
     if (x >= w || y >= h)
@@ -1251,8 +1254,8 @@ void KN(k_absdfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float>
     const int np = w * h, i = y * w + x;
     const float cv = cur[i], fx = float(x), fy = float(y);
     for (int c = 0; c < n; c++)
-        outp[c * np + i] = abs(cv - tex_bilinear(other, w, h, fx + vecs[2 * c * np + i], fy + vecs[(2 * c + 1) * np + i]));
-    outp[n * np + i] = abs(cv - tex_bilinear(other, w, h, fx + 0.0f, fy + 0.0f));
+        pl_st(outp, c * np + i, abs(cv - tex_bilinear(other, w, h, fx + pl_ld(vecs, 2 * c * np + i), fy + pl_ld(vecs, (2 * c + 1) * np + i))));
+    pl_st(outp, n * np + i, abs(cv - tex_bilinear(other, w, h, fx + 0.0f, fy + 0.0f)));
 }
 
 // vertical box load: take_abs != 0 sums |in| (the box of the absolute differences reads the signed ones)
@@ -1309,12 +1312,19 @@ void KN(k_box_h)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform S
     outp[off + x] = s;
 }
 #else
-// sliding vertical box sums (fast variant): thread = (column x, segment of BOX_SEG_V rows); planes along z
+// sliding vertical box sums (fast variant): thread = (column x, segment of BOX_SEG_V rows); planes along z. hio != 0:
+// input and output are fp16 motion planes (inh / outh, the same buffers as inp / outp)
 static const int BOX_SEG_V = 4;
+float boxs_ld(StructuredBuffer<float> inp, MeR inh, int hio, int i, int take_abs)
+{
+    const float v = hio != 0 ? pl_ld(inh, i) : inp[i];
+    return take_abs != 0 ? abs(v) : v;
+}
 [shader("compute")]
 [numthreads(32, 4, 1)]
-void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp, uniform int w, uniform int h,
-    uniform int size, uniform int take_abs, uniform RWStructuredBuffer<float> outp)
+void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp, uniform MeR inh,
+    uniform int w, uniform int h, uniform int size, uniform int take_abs, uniform int hio, uniform RWStructuredBuffer<float> outp,
+    uniform MeW outh)
 {
     const int x = int(t.x), y0 = int(t.y) * BOX_SEG_V;
     if (x >= w || y0 >= h)
@@ -1328,8 +1338,8 @@ void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform 
         int p = off + (y0 - r) * w;
         float s = 0.0f;
         for (int i = 0; i <= 2 * r; i++, p += w)
-            s += box_ld(inp, p, take_abs);
-        outp[o] = s;
+            s += boxs_ld(inp, inh, hio, p, take_abs);
+        if (hio != 0) pl_st(outh, o, s); else outp[o] = s;
         int q = off + (y0 - r) * w; // the row that leaves
         [ForceUnroll]
         for (int k = 1; k < BOX_SEG_V; k++)
@@ -1337,8 +1347,8 @@ void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform 
             if (y0 + k < y1)
             {
                 o += w;
-                s += box_ld(inp, p, take_abs) - box_ld(inp, q, take_abs);
-                outp[o] = s;
+                s += boxs_ld(inp, inh, hio, p, take_abs) - boxs_ld(inp, inh, hio, q, take_abs);
+                if (hio != 0) pl_st(outh, o, s); else outp[o] = s;
                 p += w;
                 q += w;
             }
@@ -1349,16 +1359,16 @@ void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform 
     for (int i = -r; i <= r; i++)
     {
         const int yy = y0 + i;
-        s += (yy < 0 || yy >= h) ? 0.0f : box_ld(inp, off + yy * w, take_abs);
+        s += (yy < 0 || yy >= h) ? 0.0f : boxs_ld(inp, inh, hio, off + yy * w, take_abs);
     }
-    outp[o] = s;
+    if (hio != 0) pl_st(outh, o, s); else outp[o] = s;
     for (int y = y0 + 1; y < y1; y++)
     {
         o += w;
         const int ya = y + r, yb = y - r - 1;
-        s += ((ya < 0 || ya >= h) ? 0.0f : box_ld(inp, off + ya * w, take_abs)) -
-            ((yb < 0 || yb >= h) ? 0.0f : box_ld(inp, off + yb * w, take_abs));
-        outp[o] = s;
+        s += ((ya < 0 || ya >= h) ? 0.0f : boxs_ld(inp, inh, hio, off + ya * w, take_abs)) -
+            ((yb < 0 || yb >= h) ? 0.0f : boxs_ld(inp, inh, hio, off + yb * w, take_abs));
+        if (hio != 0) pl_st(outh, o, s); else outp[o] = s;
     }
 }
 #endif
@@ -1367,7 +1377,7 @@ void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform 
 // (1 - wq) e + wq min of e at the four diagonal shifts; one thread per pixel, all nplanes planes
 [shader("compute")]
 [numthreads(32, 8, 1)]
-void KN(k_oppmin)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> e, uniform int w, uniform int h,
+void KN(k_oppmin)(uint3 t : SV_DispatchThreadID, uniform MeR e, uniform int w, uniform int h,
     uniform int nplanes, uniform float wq, uniform int D, uniform int mode, uniform RWStructuredBuffer<float> outp)
 {
     const int x = int(t.x), y = int(t.y);
@@ -1381,12 +1391,12 @@ void KN(k_oppmin)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float>
         const int p = z * np;
         if (mode == 1)
         {
-            const float m = min(min(e[p + ru + xl], e[p + ru + xr]), min(e[p + rd + xl], e[p + rd + xr]));
-            outp[p + ry + x] = keep * e[p + ry + x] + wq * m;
+            const float m = min(min(pl_ld(e, p + ru + xl), pl_ld(e, p + ru + xr)), min(pl_ld(e, p + rd + xl), pl_ld(e, p + rd + xr)));
+            outp[p + ry + x] = keep * pl_ld(e, p + ry + x) + wq * m;
             continue;
         }
-        const float l = e[p + ry + xl], r = e[p + ry + xr], u = e[p + ru + x], dd = e[p + rd + x];
-        outp[p + ry + x] = keep * e[p + ry + x] + half * (min(l, r) + min(u, dd));
+        const float l = pl_ld(e, p + ry + xl), r = pl_ld(e, p + ry + xr), u = pl_ld(e, p + ru + x), dd = pl_ld(e, p + rd + x);
+        outp[p + ry + x] = keep * pl_ld(e, p + ry + x) + half * (min(l, r) + min(u, dd));
     }
 }
 
@@ -1435,7 +1445,7 @@ void KN(k_lf_d)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform St
 [numthreads(32, 8, 1)]
 void KN(k_dfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> other,
     uniform int w, uniform int h, uniform StructuredBuffer<float> vecs, uniform int n, uniform float s,
-    uniform RWStructuredBuffer<float> d)
+    uniform MeW d)
 {
     const int x = int(t.x), y = int(t.y);
     if (x >= w || y >= h)
@@ -1444,7 +1454,7 @@ void KN(k_dfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cu
     const float cv = cur[i], fx = float(x), fy = float(y);
     for (int c = 0; c < n; c++)
     {
-        d[c * np + i] = cv - tex_bilinear(other, w, h, fx + s * vecs[2 * c * np + i], fy + s * vecs[(2 * c + 1) * np + i]);
+        pl_st(d, c * np + i, cv - tex_bilinear(other, w, h, fx + s * vecs[2 * c * np + i], fy + s * vecs[(2 * c + 1) * np + i]));
     }
 }
 
@@ -1452,7 +1462,7 @@ void KN(k_dfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cu
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_terms)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> vecs,
-    uniform StructuredBuffer<float> d, uniform StructuredBuffer<float> err, uniform int w, uniform int h, uniform int neg,
+    uniform MeR d, uniform MeR err, uniform int w, uniform int h, uniform int neg,
     uniform float eps, uniform float wscale, uniform RWStructuredBuffer<float> T)
 {
     const int x = int(t.x), y = int(t.y), c = int(gz.z);
@@ -1462,14 +1472,14 @@ void KN(k_terms)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform S
     const float gx = (cur[y * w + min(x + 1, w - 1)] - cur[y * w + max(x - 1, 0)]) / 2.0f;
     const float gy = (cur[min(y + 1, h - 1) * w + x] - cur[max(y - 1, 0) * w + x]) / 2.0f;
     const float ixx = gx * gx, iyy = gy * gy, ixy = gx * gy;
-    const float wt = exp_ref(-err[c * np + i] / wscale);
+    const float wt = exp_ref(-pl_ld(err, c * np + i) / wscale);
     float vx = vecs[2 * c * np + i], vy = vecs[(2 * c + 1) * np + i];
     if (neg != 0)
     {
         vx = -vx;
         vy = -vy;
     }
-    const float dd = d[c * np + i];
+    const float dd = pl_ld(d, c * np + i);
     float b1 = ixx * vx + ixy * vy;
     b1 = b1 + gx * dd;
     float b2 = ixy * vx + iyy * vy;
@@ -1486,7 +1496,7 @@ void KN(k_terms)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform S
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_solve)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> Bs, uniform int w, uniform int h,
-    uniform RWStructuredBuffer<float> outp)
+    uniform MeW outp)
 {
     const int x = int(t.x), y = int(t.y), c = int(gz.z);
     if (x >= w || y >= h)
@@ -1495,8 +1505,8 @@ void KN(k_solve)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform S
     const int s = 5 * c * np + i;
     const float b1 = Bs[s], b2 = Bs[s + np], a = Bs[s + 2 * np], cc = Bs[s + 3 * np], bxy = Bs[s + 4 * np];
     const float det = a * cc - bxy * bxy;
-    outp[2 * c * np + i] = (cc * b1 - bxy * b2) / det;
-    outp[(2 * c + 1) * np + i] = (a * b2 - bxy * b1) / det;
+    pl_st(outp, 2 * c * np + i, (cc * b1 - bxy * b2) / det);
+    pl_st(outp, (2 * c + 1) * np + i, (a * b2 - bxy * b1) / det);
 }
 
 #if !SPLAT_EXACT
@@ -1515,8 +1525,8 @@ interface IRfSh
 }
 
 void refine_fused_body<S : IRfSh, let r : int>(uint3 gt, uint3 gid, StructuredBuffer<float> cur,
-    StructuredBuffer<float> vecs, StructuredBuffer<float> d, StructuredBuffer<float> err, int w, int h, int neg, float eps,
-    float wscale, RWStructuredBuffer<float> outp)
+    StructuredBuffer<float> vecs, MeR d, MeR err, int w, int h, int neg, float eps,
+    float wscale, MeW outp)
 {
     const int HH = RF_T + 2 * r, HW = RF_T + 2 * r, c = int(gid.z);
     const int nt = 256;
@@ -1538,14 +1548,14 @@ void refine_fused_body<S : IRfSh, let r : int>(uint3 gt, uint3 gid, StructuredBu
             const float gx = (cur[i - x + min(x + 1, w - 1)] - cur[i - x + max(x - 1, 0)]) * 0.5f;
             const float gy = (cur[min(y + 1, h - 1) * w + x] - cur[max(y - 1, 0) * w + x]) * 0.5f;
             const float ixx = gx * gx, iyy = gy * gy, ixy = gx * gy;
-            const float wt = fast_exp(err[eo + i] * nis);
+            const float wt = fast_exp(pl_ld(err, eo + i) * nis);
             float vx = vecs[vxo + i], vy = vecs[vyo + i];
             if (neg != 0)
             {
                 vx = -vx;
                 vy = -vy;
             }
-            const float dd = d[eo + i];
+            const float dd = pl_ld(d, eo + i);
             float b1 = ixx * vx + ixy * vy;
             b1 = b1 + gx * dd;
             float b2 = ixy * vx + iyy * vy;
@@ -1611,8 +1621,8 @@ void refine_fused_body<S : IRfSh, let r : int>(uint3 gt, uint3 gid, StructuredBu
                         bxy = S.ld(4 * vp + k);
             const float id = 1.0f / (a * cc - bxy * bxy);
             const int i = y * w + x;
-            outp[vxo + i] = (cc * b1 - bxy * b2) * id;
-            outp[vyo + i] = (a * b2 - bxy * b1) * id;
+            pl_st(outp, vxo + i, (cc * b1 - bxy * b2) * id);
+            pl_st(outp, vyo + i, (a * b2 - bxy * b1) * id);
         }
     }
 }
@@ -1627,9 +1637,9 @@ struct RfSh##R : IRfSh                                                          
 [shader("compute")]                                                                                                   \
 [numthreads(32, 8, 1)]                                                                                                \
 void KN(k_refine_fused_r##R)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> cur, \
-    uniform StructuredBuffer<float> vecs, uniform StructuredBuffer<float> d, uniform StructuredBuffer<float> err,     \
+    uniform StructuredBuffer<float> vecs, uniform MeR d, uniform MeR err,                                             \
     uniform int w, uniform int h, uniform int neg, uniform float eps, uniform float wscale,                           \
-    uniform RWStructuredBuffer<float> outp)                                                                           \
+    uniform MeW outp)                                                                                                 \
 {                                                                                                                     \
     refine_fused_body<RfSh##R, R>(gt, gid, cur, vecs, d, err, w, h, neg, eps, wscale, outp);                          \
 }
@@ -1649,12 +1659,13 @@ RF_ENTRY(12)
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
-void KN(k_neg)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> inp, uniform int n,
-    uniform RWStructuredBuffer<float> outp)
+void KN(k_vcopy)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> inp, uniform int n, uniform float s,
+    uniform MeW outp)
 {
+    // a candidate set times s (1 or -1, exact) in the refined-vector plane format
     const int i = int(t.x);
     if (i < n)
-        outp[i] = -inp[i];
+        pl_st(outp, i, s * inp[i]);
 }
 
 // fminf(c, v) for c > 0: v when v < c, else c (also for a NaN v); CUDA fminf, written out elsewhere (min() leaves the
@@ -2022,7 +2033,7 @@ void KN(k_s11c_u16)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, unifor
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_assign)(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
-    uniform StructuredBuffer<float> rf, uniform StructuredBuffer<float> ef, uniform StructuredBuffer<float> rb,
+    uniform MeR rf, uniform StructuredBuffer<float> ef, uniform MeR rb,
     uniform StructuredBuffer<float> eb, uniform int has_b, uniform int n, uniform int w, uniform int h,
     uniform Bias bias, uniform float lam, uniform float thresh, uniform float ratio, uniform float lenc,
     uniform RWStructuredBuffer<float> fwd, uniform RWStructuredBuffer<float> bwd)

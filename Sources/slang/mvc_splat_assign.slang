@@ -27,7 +27,7 @@ void occlusion_switch(inout float vx, inout float vy, float e, inout float ox, i
     }
 }
 
-void assign_pairs<let NB : int>(StructuredBuffer<float> rf, StructuredBuffer<float> ef, StructuredBuffer<float> rb,
+void assign_pairs<let NB : int>(MeR rf, StructuredBuffer<float> ef, MeR rb,
     StructuredBuffer<float> eb, int n, int np, int k, float lam, float lenc, inout float best, inout float vx,
     inout float vy, inout float e, inout float ovx, inout float ovy, inout float oe)
 {
@@ -40,8 +40,8 @@ void assign_pairs<let NB : int>(StructuredBuffer<float> rf, StructuredBuffer<flo
         // them). In the CUDA output, guards and ternaries around loads became branches whose predicates Slang shares
         // between the unrolled loops, which cost predicate spills.
         const int pc = clamp(p, 0, max(n - 2, 0)), pe = min(p, n - 1);
-        ox[p] = select(p < n - 1, rb[2 * pc * np + k], 0.0f);
-        oy[p] = select(p < n - 1, rb[(2 * pc + 1) * np + k], 0.0f);
+        ox[p] = select(p < n - 1, pl_ld(rb, 2 * pc * np + k), 0.0f);
+        oy[p] = select(p < n - 1, pl_ld(rb, (2 * pc + 1) * np + k), 0.0f);
         lp[p] = select(p < n, eb[pe * np + k] + lenc * (abs(ox[p]) + abs(oy[p])), INF);
     }
     float lpmin = INF, bmin = INF;
@@ -57,7 +57,7 @@ void assign_pairs<let NB : int>(StructuredBuffer<float> rf, StructuredBuffer<flo
     for (int i = 0; i < n; i++)
     {
         const int ic = clamp(i, 0, max(n - 2, 0));
-        const float cx = select(i < n - 1, rf[2 * ic * np + k], 0.0f), cy = select(i < n - 1, rf[(2 * ic + 1) * np + k], 0.0f);
+        const float cx = select(i < n - 1, pl_ld(rf, 2 * ic * np + k), 0.0f), cy = select(i < n - 1, pl_ld(rf, (2 * ic + 1) * np + k), 0.0f);
         const float ei = ef[i * np + k];
         const float li = ei + lenc * (abs(cx) + abs(cy));
         const float bi = as_sb[i];
@@ -103,15 +103,15 @@ void assign_pairs<let NB : int>(StructuredBuffer<float> rf, StructuredBuffer<flo
     }
     if (pb >= 0)
     {
-        ovx = pb < n - 1 ? rb[2 * pb * np + k] : 0.0f;
-        ovy = pb < n - 1 ? rb[(2 * pb + 1) * np + k] : 0.0f;
+        ovx = pb < n - 1 ? pl_ld(rb, 2 * pb * np + k) : 0.0f;
+        ovy = pb < n - 1 ? pl_ld(rb, (2 * pb + 1) * np + k) : 0.0f;
         oe = eb[pb * np + k];
     }
 }
 
 // n = number of errors per side (candidates + zero); has_b == 0: forward side only (biased argmin); block 32 x 8
-void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBuffer<float> ef,
-    StructuredBuffer<float> rb, StructuredBuffer<float> eb, int has_b, int n, int w, int h, Bias bias, float lam,
+void assign_body(uint3 gtid, uint3 gid, MeR rf, StructuredBuffer<float> ef,
+    MeR rb, StructuredBuffer<float> eb, int has_b, int n, int w, int h, Bias bias, float lam,
     float thresh, float ratio, float lenc, RWStructuredBuffer<float> fwd, RWStructuredBuffer<float> bwd)
 {
     const int tid = int(gtid.y) * 32 + int(gtid.x);
@@ -127,7 +127,7 @@ void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBu
     {
         for (int i = 0; i < n; i++)
         {
-            const float sx = i < n - 1 ? rf[2 * i * np + k] : 0.0f, sy = i < n - 1 ? rf[(2 * i + 1) * np + k] : 0.0f;
+            const float sx = i < n - 1 ? pl_ld(rf, 2 * i * np + k) : 0.0f, sy = i < n - 1 ? pl_ld(rf, (2 * i + 1) * np + k) : 0.0f;
             const float c = (ef[i * np + k] + lenc * (abs(sx) + abs(sy))) + as_sb[i];
             if (c < best)
             {
@@ -146,7 +146,7 @@ void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBu
         float bb = INF;
         for (int i = 0; i < n; i++)
         {
-            const float cx = i < n - 1 ? rf[2 * i * np + k] : 0.0f, cy = i < n - 1 ? rf[(2 * i + 1) * np + k] : 0.0f;
+            const float cx = i < n - 1 ? pl_ld(rf, 2 * i * np + k) : 0.0f, cy = i < n - 1 ? pl_ld(rf, (2 * i + 1) * np + k) : 0.0f;
             const float c = (ef[i * np + k] + lenc * (abs(cx) + abs(cy))) + as_sb[i];
             if (c < best)
             {
@@ -156,7 +156,7 @@ void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBu
         }
         for (int p = 0; p < n; p++)
         {
-            const float ox = p < n - 1 ? rb[2 * p * np + k] : 0.0f, oy = p < n - 1 ? rb[(2 * p + 1) * np + k] : 0.0f;
+            const float ox = p < n - 1 ? pl_ld(rb, 2 * p * np + k) : 0.0f, oy = p < n - 1 ? pl_ld(rb, (2 * p + 1) * np + k) : 0.0f;
             const float c = (eb[p * np + k] + lenc * (abs(ox) + abs(oy))) + as_sb[p];
             if (c < bb)
             {

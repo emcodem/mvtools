@@ -498,7 +498,7 @@ namespace SPLAT_NS
   {
     const dim3 blk(32, 8);
     mvc_sl::dfd(grid(w, h, 1, blk), blk, st, cur, other, w, h, vecs, n, neg ? -1.0f : 1.0f, R.d);
-    box_sum(st, R.d, R.t1, R.t0, w, h, n, cfg.error_box, 1, -1.0f, true);
+    box_sum(st, R.d, R.t1, R.t0, w, h, n, cfg.error_box, 1, -1.0f, true, true);
 #ifndef SPLAT_EXACT
     const int r = (cfg.refine_box - 1) / 2;
     if (r == REFINE_R_FIXED)
@@ -524,7 +524,7 @@ namespace SPLAT_NS
   {
     const dim3 blk(32, 8);
     mvc_sl::absdfd(grid(w, h, 1, blk), blk, st, cur, other, w, h, vecs, n, R.T);
-    box_sum(st, R.T, R.T2, R.T, w, h, n + 1, cfg.error_box, 1, -1.0f);
+    box_sum(st, R.T, R.T2, R.T, w, h, n + 1, cfg.error_box, 1, -1.0f, false, true);
     mvc_sl::oppmin(grid(w, h, 1, blk), blk, st, R.T, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist, cfg.error_edge_mode, errs);
   }
 
@@ -582,16 +582,14 @@ namespace SPLAT_NS
     if (refine)
       refine_dev(st, cfg, F.R, cur, nxt, w, h, cf, n, false, F.rf);
     else
-      cudaMemcpyAsync(F.rf, cf, sizeof(float) * 2 * np * n, cudaMemcpyDeviceToDevice, st);
+      mvc_sl::vcopy(nblk(2 * np * n), 256, st, cf, 2 * np * n, 1.0f, F.rf);
     errors_dev(st, cfg, F.R, cur, nxt, w, h, F.rf, n, F.ef);
     if (prv)
     {
       if (refine)
         refine_dev(st, cfg, F.R, cur, prv, w, h, cb, n, !toward_b, F.rb);
-      else if (toward_b)
-        cudaMemcpyAsync(F.rb, cb, sizeof(float) * 2 * np * n, cudaMemcpyDeviceToDevice, st);
       else
-        mvc_sl::neg(nblk(2 * np * n), 256, st, cb, 2 * np * n, F.rb);
+        mvc_sl::vcopy(nblk(2 * np * n), 256, st, cb, 2 * np * n, toward_b ? 1.0f : -1.0f, F.rb);
       errors_dev(st, cfg, F.R, cur, prv, w, h, F.rb, n, F.eb);
     }
 #ifdef SPLAT_EXACT
@@ -709,8 +707,25 @@ namespace SPLAT_NS
     cudaMemcpyAsync(dn, other, sizeof(float) * np, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(dv, cands, sizeof(float) * 2 * np * n, cudaMemcpyHostToDevice, st);
     refine_dev(st, cfg, R, dc, dn, w, h, dv, n, neg != 0, dout);
+#ifdef SPLAT_EXACT
     cudaMemcpyAsync(out, dout, sizeof(float) * 2 * np * n, cudaMemcpyDeviceToHost, st);
     return finish(st);
+#else
+    // the fast variant's refined vectors are fp16 planes: widened here
+    std::vector<uint16_t> hv(2 * np * n);
+    cudaMemcpyAsync(hv.data(), dout, sizeof(uint16_t) * hv.size(), cudaMemcpyDeviceToHost, st);
+    const int rc = finish(st);
+    for (size_t i = 0; i < hv.size(); i++)
+    {
+      const uint32_t v = hv[i], sgn = (v & 0x8000u) << 16, e = (v >> 10) & 31, m = v & 1023;
+      float f = e == 0 ? std::ldexp((float)m, -24) : e == 31 ? (m ? NAN : INFINITY) : std::ldexp((float)(m | 1024), (int)e - 25);
+      uint32_t bits;
+      std::memcpy(&bits, &f, 4);
+      bits |= sgn;
+      std::memcpy(&out[i], &bits, 4);
+    }
+    return rc;
+#endif
   }
 
   int assign_host(const MvCudaSplatParams &p, const float *rf, const float *ef, const float *rb, const float *eb, int n,

@@ -314,10 +314,11 @@ void box_h(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int s
   mvg::dispatch(SPLK(k_box_h), g, b, st, a);
 }
 #else
-void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out)
+void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, int hio, float *out)
 {
   mvg::Args a;
-  a.ro("in", in).val("w", w).val("h", h).val("size", size).val("take_abs", take_abs).rw("out", out);
+  a.ro("in", in).ro("inh", in).val("w", w).val("h", h).val("size", size).val("take_abs", take_abs).val("hio", hio)
+    .rw("out", out).rw("outh", out);
   mvg::dispatch(SPLK(k_boxs_v), g, b, st, a);
 }
 #endif
@@ -419,11 +420,11 @@ void tf_rows(dim3, dim3 b, cudaStream_t st, const float *fP, const float *fN, in
   mvg::dispatch(soft ? SPLK(k_tf_rows_s) : SPLK(k_tf_rows), g, b, st, a);
 }
 
-void neg(dim3 g, dim3 b, cudaStream_t st, const float *in, size_t n, float *out)
+void vcopy(dim3 g, dim3 b, cudaStream_t st, const float *in, size_t n, float s, float *out)
 {
   mvg::Args a;
-  a.ro("in", in).val("n", (int)n).rw("out", out);
-  mvg::dispatch(SPLK(k_neg), g, b, st, a);
+  a.ro("in", in).val("n", (int)n).val("s", s).rw("out", out);
+  mvg::dispatch(SPLK(k_vcopy), g, b, st, a);
 }
 
 void s0(dim3 g, dim3 b, cudaStream_t st, bool u16, const void *codes, mvc_slang::CodeFmt f, float *pad, int GW, int GH,

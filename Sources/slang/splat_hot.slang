@@ -7,6 +7,9 @@
 
 import mvc_common;
 
+#define SPLAT_ME_HALF 1
+#include "mvc_splat_planes.slang"
+
 // ---- k_splat -------------------------------------------------------------------------------------------------------
 // the scalar part of a level field (its plane buffer is a separate parameter)
 struct LevelField
@@ -279,8 +282,7 @@ int vix(int t, int j, int col) { return (t * RS_CH + j) * RS_W + col; }
 // (immediate group-shared offsets instead of per-sample slot arithmetic in vector registers; 2.6x the code); G = 1 is
 // the plain chunk loop (smaller code, faster on integrated GPUs, k_refine_strip7_l)
 void refine_strip7_body<let G : int>(uint3 gtid, uint3 gid, StructuredBuffer<float> cur, StructuredBuffer<float> vecs,
-    StructuredBuffer<float> d, StructuredBuffer<float> err, int w, int h, int neg, float eps, float wscale,
-    RWStructuredBuffer<float> outp)
+    MeR d, MeR err, int w, int h, int neg, float eps, float wscale, MeW outp)
 {
     const int tid = int(gtid.y) * 32 + int(gtid.x), c = int(gid.z);
     const int x0 = int(gid.x) * RS_W, y0 = int(gid.y) * RS_H;
@@ -317,14 +319,14 @@ void refine_strip7_body<let G : int>(uint3 gtid, uint3 gid, StructuredBuffer<flo
                 const float gx = (cur[i - x + min(x + 1, w - 1)] - cur[i - x + max(x - 1, 0)]) * 0.5f;
                 const float gy = (cur[min(y + 1, h - 1) * w + x] - cur[max(y - 1, 0) * w + x]) * 0.5f;
                 const float ixx = gx * gx, iyy = gy * gy, ixy = gx * gy;
-                const float wt = fast_exp(err[errc + i] * nis);
+                const float wt = fast_exp(pl_ld(err, errc + i) * nis);
                 float vx = vecs[vxc + i], vy = vecs[vyc + i];
                 if (neg != 0)
                 {
                     vx = -vx;
                     vy = -vy;
                 }
-                const float dd = d[dc + i];
+                const float dd = pl_ld(d, dc + i);
                 t0 = (ixx * vx + ixy * vy + gx * dd) * wt;
                 t1 = (ixy * vx + iyy * vy + gy * dd) * wt;
                 t2 = (ixx + eps) * wt;
@@ -387,8 +389,8 @@ void refine_strip7_body<let G : int>(uint3 gtid, uint3 gid, StructuredBuffer<flo
                             cc = rs_T[vix(3, j, col)], bxy = rs_T[vix(4, j, col)];
                 const float id = 1.0f / (a * cc - bxy * bxy);
                 const int i = y * w + x;
-                outp[oxc + i] = (cc * b1 - bxy * b2) * id;
-                outp[oyc + i] = (a * b2 - bxy * b1) * id;
+                pl_st(outp, oxc + i, (cc * b1 - bxy * b2) * id);
+                pl_st(outp, oyc + i, (a * b2 - bxy * b1) * id);
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -398,9 +400,9 @@ void refine_strip7_body<let G : int>(uint3 gtid, uint3 gid, StructuredBuffer<flo
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void k_refine_strip7(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
-    uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> vecs, uniform StructuredBuffer<float> d,
-    uniform StructuredBuffer<float> err, uniform int w, uniform int h, uniform int neg, uniform float eps,
-    uniform float wscale, uniform RWStructuredBuffer<float> outp)
+    uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> vecs, uniform MeR d,
+    uniform MeR err, uniform int w, uniform int h, uniform int neg, uniform float eps,
+    uniform float wscale, uniform MeW outp)
 {
     refine_strip7_body<RS_RING / RS_CH>(gtid, gid, cur, vecs, d, err, w, h, neg, eps, wscale, outp);
 }
@@ -408,9 +410,9 @@ void k_refine_strip7(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void k_refine_strip7_l(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
-    uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> vecs, uniform StructuredBuffer<float> d,
-    uniform StructuredBuffer<float> err, uniform int w, uniform int h, uniform int neg, uniform float eps,
-    uniform float wscale, uniform RWStructuredBuffer<float> outp)
+    uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> vecs, uniform MeR d,
+    uniform MeR err, uniform int w, uniform int h, uniform int neg, uniform float eps,
+    uniform float wscale, uniform MeW outp)
 {
     refine_strip7_body<1>(gtid, gid, cur, vecs, d, err, w, h, neg, eps, wscale, outp);
 }
@@ -421,7 +423,7 @@ void k_refine_strip7_l(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void k_assign(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
-    uniform StructuredBuffer<float> rf, uniform StructuredBuffer<float> ef, uniform StructuredBuffer<float> rb,
+    uniform MeR rf, uniform StructuredBuffer<float> ef, uniform MeR rb,
     uniform StructuredBuffer<float> eb, uniform int has_b, uniform int n, uniform int w, uniform int h,
     uniform Bias bias, uniform float lam, uniform float thresh, uniform float ratio, uniform float lenc,
     uniform RWStructuredBuffer<float> fwd, uniform RWStructuredBuffer<float> bwd)
@@ -432,11 +434,21 @@ void k_assign(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
 // ---- k_boxs_h_* ----------------------------------------------------------------------------------------------------
 // horizontal zero-padded box sum: block = one row of one plane (group x = row, group y = plane), the padded row in
 // group-shared memory, thread = segment of BOX_SEG_H columns; average: / size^2, max_val >= 0: cap. Group-shared
-// memory has a fixed size, so there is one entry point per row capacity (w + size - 1 floats).
+// memory has a fixed size, so there is one entry point per row capacity (w + size - 1 floats). hio != 0: input and
+// output are fp16 motion planes (inh / outh, the same buffers as inp / outp).
 static const int BOX_SEG_H = 7, BOX_H_THREADS = 64;
 
-void boxs_h_body<let CAP : int>(int ltid, int row_i, int plane, StructuredBuffer<float> inp, int w, int h, int size,
-    int average, float max_val, RWStructuredBuffer<float> outp, __ref groupshared float row[CAP])
+void bh_st(RWStructuredBuffer<float> outp, MeW outh, int hio, uint i, float v)
+{
+    if (hio != 0)
+        pl_st(outh, int(i), v);
+    else
+        outp[i] = v;
+}
+
+void boxs_h_body<let CAP : int>(int ltid, int row_i, int plane, StructuredBuffer<float> inp, MeR inh, int w, int h,
+    int size, int average, float max_val, int hio, RWStructuredBuffer<float> outp, MeW outh,
+    __ref groupshared float row[CAP])
 {
     // unsigned indices (see tix)
     const uint r = uint((size - 1) / 2), uw = uint(w);
@@ -447,7 +459,7 @@ void boxs_h_body<let CAP : int>(int ltid, int row_i, int plane, StructuredBuffer
         row[r + uw + i] = 0.0f;
     }
     for (uint i = uint(ltid); i < uw; i += BOX_H_THREADS)
-        row[r + i] = inp[off + i];
+        row[r + i] = hio != 0 ? pl_ld(inh, int(off + i)) : inp[off + i];
     GroupMemoryBarrierWithGroupSync();
     const float inv = 1.0f / float(size * size);
     for (uint x0 = uint(ltid) * BOX_SEG_H; x0 < uw; x0 += BOX_H_THREADS * BOX_SEG_H)
@@ -458,7 +470,7 @@ void boxs_h_body<let CAP : int>(int ltid, int row_i, int plane, StructuredBuffer
         float v = s;
         if (average != 0) v = v * inv;
         if (max_val >= 0.0f) v = min(max_val, v);
-        outp[off + x0] = v;
+        bh_st(outp, outh, hio, off + x0, v);
         if (x0 + BOX_SEG_H <= uw)
         {
             [ForceUnroll]
@@ -468,7 +480,7 @@ void boxs_h_body<let CAP : int>(int ltid, int row_i, int plane, StructuredBuffer
                 v = s;
                 if (average != 0) v = v * inv;
                 if (max_val >= 0.0f) v = min(max_val, v);
-                outp[off + x0 + k] = v;
+                bh_st(outp, outh, hio, off + x0 + k, v);
             }
             continue;
         }
@@ -478,7 +490,7 @@ void boxs_h_body<let CAP : int>(int ltid, int row_i, int plane, StructuredBuffer
             v = s;
             if (average != 0) v = v * inv;
             if (max_val >= 0.0f) v = min(max_val, v);
-            outp[off + x] = v;
+            bh_st(outp, outh, hio, off + x, v);
         }
     }
 }
@@ -491,36 +503,36 @@ groupshared float bh_row12k[12288];
 [shader("compute")]
 [numthreads(BOX_H_THREADS, 1, 1)]
 void k_boxs_h_1k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp,
-    uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
-    uniform RWStructuredBuffer<float> outp)
+    uniform MeR inh, uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
+    uniform int hio, uniform RWStructuredBuffer<float> outp, uniform MeW outh)
 {
-    boxs_h_body<1088>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, outp, bh_row1k);
+    boxs_h_body<1088>(int(gtid.x), int(gid.x), int(gid.y), inp, inh, w, h, size, average, max_val, hio, outp, outh, bh_row1k);
 }
 
 [shader("compute")]
 [numthreads(BOX_H_THREADS, 1, 1)]
 void k_boxs_h_2k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp,
-    uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
-    uniform RWStructuredBuffer<float> outp)
+    uniform MeR inh, uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
+    uniform int hio, uniform RWStructuredBuffer<float> outp, uniform MeW outh)
 {
-    boxs_h_body<2112>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, outp, bh_row2k);
+    boxs_h_body<2112>(int(gtid.x), int(gid.x), int(gid.y), inp, inh, w, h, size, average, max_val, hio, outp, outh, bh_row2k);
 }
 
 [shader("compute")]
 [numthreads(BOX_H_THREADS, 1, 1)]
 void k_boxs_h_4k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp,
-    uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
-    uniform RWStructuredBuffer<float> outp)
+    uniform MeR inh, uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
+    uniform int hio, uniform RWStructuredBuffer<float> outp, uniform MeW outh)
 {
-    boxs_h_body<4160>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, outp, bh_row4k);
+    boxs_h_body<4160>(int(gtid.x), int(gid.x), int(gid.y), inp, inh, w, h, size, average, max_val, hio, outp, outh, bh_row4k);
 }
 
 // rows up to 12288 floats (48 KB of group-shared memory; wide ME pictures)
 [shader("compute")]
 [numthreads(BOX_H_THREADS, 1, 1)]
 void k_boxs_h_12k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp,
-    uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
-    uniform RWStructuredBuffer<float> outp)
+    uniform MeR inh, uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
+    uniform int hio, uniform RWStructuredBuffer<float> outp, uniform MeW outh)
 {
-    boxs_h_body<12288>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, outp, bh_row12k);
+    boxs_h_body<12288>(int(gtid.x), int(gid.x), int(gid.y), inp, inh, w, h, size, average, max_val, hio, outp, outh, bh_row12k);
 }

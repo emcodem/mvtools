@@ -30,8 +30,9 @@ namespace mvc_slang
   void assign(dim3 g, dim3 b, cudaStream_t st, const float *rf, const float *ef, const float *rb, const float *eb, int n,
     int w, int h, const float *bias32, float lam, float thresh, float ratio, float lenc, float *fwd, float *bwd);
   // false: the row (w + size - 1 floats) does not fit any entry point (more than 12288)
+  // hio: in and out are fp16 motion planes
   bool boxs_h(cudaStream_t st, const float *in, int w, int h, int planes, int size, int average, float max_val,
-    float *out);
+    int hio, float *out);
 
   // plain argument structs (field by field the Slang structs of mvc_splat_kernels.slang)
   struct RTaps { float d0, d1, d2, d3; };
@@ -89,7 +90,8 @@ namespace mvc_slang
   void box_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out);  \
   void box_h(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int average, float max_val,  \
     float *out);                                                                                                       \
-  void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out); \
+  void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, int hio,      \
+    float *out);                                                                                                       \
   void oppmin(dim3 g, dim3 b, cudaStream_t st, const float *e, int w, int h, int nplanes, float wq, int D, int mode, \
     float *out);                                                                                                       \
   void g3(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int horizontal, float h0, float h1,       \
@@ -105,7 +107,7 @@ namespace mvc_slang
     int y0, int y1, float cap, double *rows);                                                                          \
   bool refine_fused(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d,            \
     const float *err, int w, int h, int neg, float eps, float wscale, int r, float *out); /* fast variant only */      \
-  void neg(dim3 g, dim3 b, cudaStream_t st, const float *in, size_t n, float *out);                                \
+  void vcopy(dim3 g, dim3 b, cudaStream_t st, const float *in, size_t n, float s, float *out);                     \
   void s0(dim3 g, dim3 b, cudaStream_t st, bool u16, const void *codes, mvc_slang::CodeFmt f, float *pad, int GW,     \
     int GH, int px, int py);                                                                                           \
   void pad_border(dim3 g, dim3 b, cudaStream_t st, float *pad, int GW, int GH, int px, int py, int W, int H);      \

@@ -19,9 +19,9 @@ namespace SPLAT_NS
 #endif
 
   // separable zero-padded box over `planes` planes: in -> tmp (vertical) -> out (horizontal); out may be in;
-  // take_abs: sum |in| (abs on load, in stays signed)
+  // take_abs: sum |in| (abs on load, in stays signed); me: in, tmp and out are motion planes (fp16 in the fast variant)
   static void box_sum(cudaStream_t st, const float *in, float *tmp, float *out, int w, int h, int planes, int size,
-    int average, float max_val, bool take_abs = false)
+    int average, float max_val, bool take_abs = false, bool me = false)
   {
 #ifdef SPLAT_EXACT
     const dim3 blk(32, 8);
@@ -31,8 +31,8 @@ namespace SPLAT_NS
     const dim3 bv(32, 4);
     const int segs = (h + BOX_SEG_V - 1) / BOX_SEG_V;
     mvc_sl::boxs_v(dim3((w + bv.x - 1) / bv.x, (segs + bv.y - 1) / bv.y, planes), bv, st, in, w, h, size,
-      take_abs ? 1 : 0, tmp);
-    SPL_MUST(mvc_slang::boxs_h(st, tmp, w, h, planes, size, average, max_val, out));
+      take_abs ? 1 : 0, me ? 1 : 0, tmp);
+    SPL_MUST(mvc_slang::boxs_h(st, tmp, w, h, planes, size, average, max_val, me ? 1 : 0, out));
 #endif
   }
 
@@ -132,16 +132,20 @@ namespace SPLAT_NS
     cudaStream_t st = lease.s;
     Bufs B;
     float *dc = B.get(np), *dn = B.get(np), *dv = B.get(2 * np * (n > 0 ? n : 1)), *t0 = B.get(np * (n + 1)),
-      *t1 = B.get(np * (n + 1));
+      *t1 = B.get(2 * np * (n + 1));
     if (B.failed)
       return -2;
     const dim3 blk(32, 8);
     cudaMemcpyAsync(dc, cur, sizeof(float) * np, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(dn, other, sizeof(float) * np, cudaMemcpyHostToDevice, st);
     if (n > 0)
-      cudaMemcpyAsync(dv, vecs, sizeof(float) * 2 * np * n, cudaMemcpyHostToDevice, st);
+    {
+      // the vectors in the refined-vector plane format (t1 as staging)
+      cudaMemcpyAsync(t1, vecs, sizeof(float) * 2 * np * n, cudaMemcpyHostToDevice, st);
+      mvc_sl::vcopy(dim3((unsigned)((2 * np * n + 255) / 256)), 256, st, t1, 2 * np * n, 1.0f, dv);
+    }
     mvc_sl::absdfd(grid(w, h, 1, blk), blk, st, dc, dn, w, h, dv, n, t0);
-    box_sum(st, t0, t1, t0, w, h, n + 1, cfg.error_box, 1, -1.0f);
+    box_sum(st, t0, t1, t0, w, h, n + 1, cfg.error_box, 1, -1.0f, false, true);
     mvc_sl::oppmin(grid(w, h, 1, blk), blk, st, t0, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist, cfg.error_edge_mode, t1);
     cudaMemcpyAsync(errs, t1, sizeof(float) * np * (n + 1), cudaMemcpyDeviceToHost, st);
     return finish(st);
