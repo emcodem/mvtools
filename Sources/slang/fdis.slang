@@ -668,6 +668,66 @@ int2 fdis_ld(RwBuf<int> lv, int base, int node)
 groupshared int it_cost[256];
 groupshared int it_vx[256];
 groupshared int it_vy[256];
+// 16 x the current core of every node of the group, two samples per word (low = even column), 8 rows of 4 words
+groupshared uint it_cur[16 * 32];
+
+uint fdis_fun(uint a, uint b)
+{
+    return (a >> 16u) | (b << 16u);
+}
+
+// fdis_sad when no read is clamped (the core and the whole bilinear footprint inside the plane): rows of two samples per
+// word, the horizontal blend of two columns per multiply (every partial sum stays below 2^16, no carry between halves),
+// then the vertical blend of two rows; the current core comes from it_cur at cb
+int fdis_sadf(RoBuf<uint> ref, int off, int pitch, int cy, int cx, int dqx, int dqy, int cb)
+{
+    const uint fx = uint(dqx & 3), fy = uint(dqy & 3);
+    const int x0 = cx + (dqx >> 2), y0 = cy + (dqy >> 2);
+    const bool par = (x0 & 1) != 0;
+    const int wp = pitch >> 1;
+    int ri = (off + y0 * pitch + x0) >> 1;
+    uint hp0 = 0u, hp1 = 0u, hp2 = 0u, hp3 = 0u;
+    int sad = 0;
+    [ForceUnroll]
+    for (int r = 0; r <= 8; r++)
+    {
+        const uint w0 = ref[ri], w1 = ref[ri + 1], w2 = ref[ri + 2], w3 = ref[ri + 3], w4 = ref[ri + 4];
+        ri += wp;
+        const uint f0 = fdis_fun(w0, w1), f1 = fdis_fun(w1, w2), f2 = fdis_fun(w2, w3), f3 = fdis_fun(w3, w4);
+        const uint h0 = (par ? f0 : w0) * (4u - fx) + (par ? w1 : f0) * fx;
+        const uint h1 = (par ? f1 : w1) * (4u - fx) + (par ? w2 : f1) * fx;
+        const uint h2 = (par ? f2 : w2) * (4u - fx) + (par ? w3 : f2) * fx;
+        const uint h3 = (par ? f3 : w3) * (4u - fx) + (par ? w4 : f3) * fx;
+        if (r > 0)
+        {
+            const int c = cb + 4 * (r - 1);
+            const uint v0 = hp0 * (4u - fy) + h0 * fy, v1 = hp1 * (4u - fy) + h1 * fy, v2 = hp2 * (4u - fy) + h2 * fy,
+                v3 = hp3 * (4u - fy) + h3 * fy;
+            const uint c0 = it_cur[c], c1 = it_cur[c + 1], c2 = it_cur[c + 2], c3 = it_cur[c + 3];
+            sad += abs(int(v0 & 0xffffu) - int(c0 & 0xffffu)) + abs(int(v0 >> 16u) - int(c0 >> 16u)) +
+                abs(int(v1 & 0xffffu) - int(c1 & 0xffffu)) + abs(int(v1 >> 16u) - int(c1 >> 16u)) +
+                abs(int(v2 & 0xffffu) - int(c2 & 0xffffu)) + abs(int(v2 >> 16u) - int(c2 >> 16u)) +
+                abs(int(v3 & 0xffffu) - int(c3 & 0xffffu)) + abs(int(v3 >> 16u) - int(c3 >> 16u));
+        }
+        hp0 = h0;
+        hp1 = h1;
+        hp2 = h2;
+        hp3 = h3;
+    }
+    return sad;
+}
+
+// the SAD of fdis_sad, by the fast form when no read clamps
+int fdis_sadq(RoBuf<uint> cur, RoBuf<uint> ref, int off, int pitch, int pw, int ph, int lev, int cy, int cx, int vx, int vy,
+    int cb)
+{
+    const int hr = (1 << lev) >> 1;
+    const int dqx = (vx + hr) >> lev, dqy = (vy + hr) >> lev;
+    if (cy >= 0 && cx >= 0 && cy + 7 <= ph - 1 && cx + 7 <= pw - 1 && 4 * cy + dqy >= 0 && 4 * cx + dqx >= 0 &&
+        4 * (cy + 7) + dqy < 4 * (ph - 1) && 4 * (cx + 7) + dqx < 4 * (pw - 1))
+        return fdis_sadf(ref, off, pitch, cy, cx, dqx, dqy, cb);
+    return fdis_sad(cur, ref, off, pitch, pw, ph, lev, cy, cx, vx, vy);
+}
 
 [shader("compute")] [numthreads(256, 1, 1)]
 void k_fdis_it(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<int> tb, uniform RoBuf<int> tgt,
@@ -773,9 +833,33 @@ void k_fdis_it(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoB
                 pen = 8192;
             }
         }
-        const int cy = ((8 * rby + 8) >> lev) - 4, cx = ((8 * rbx + 8) >> lev) - 4;
-        cost = fdis_sadd(dir, pc, pn, pp, off, pitch, pw, ph, lev, cy, cx, cvx, cvy) + pen +
-            (128 >> lev) * (abs(4 * cvx - sumx) + abs(4 * cvy - sumy));
+        cost = pen + (128 >> lev) * (abs(4 * cvx - sumx) + abs(4 * cvy - sumy));
+    }
+    // the current core of the node, 16 x, two words per lane
+    int cy = 0, cx = 0;
+    if (node < nn)
+    {
+        const int ky = node / nx, kx = node - ky * nx;
+        cy = ((8 * (tl * ky + ol) + 8) >> lev) - 4;
+        cx = ((8 * (tl * kx + ol) + 8) >> lev) - 4;
+        [ForceUnroll]
+        for (int k = 0; k < 2; k++)
+        {
+            const int q = 2 * lane + k;
+            const int yc = clamp(cy + (q >> 2), 0, ph - 1), xc = cx + 2 * (q & 3);
+            const uint lo = uint(fdis_p(pc, off, pitch, yc, clamp(xc, 0, pw - 1)));
+            const uint hi = uint(fdis_p(pc, off, pitch, yc, clamp(xc + 1, 0, pw - 1)));
+            it_cur[(t >> 4) * 32 + q] = (16u * lo) | ((16u * hi) << 16u);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (node < nn && lane < ncand)
+    {
+        const int cb = (t >> 4) * 32;
+        if (dir == 0)
+            cost += fdis_sadq(pc, pp, off, pitch, pw, ph, lev, cy, cx, cvx, cvy, cb);
+        else
+            cost += fdis_sadq(pc, pn, off, pitch, pw, ph, lev, cy, cx, cvx, cvy, cb);
     }
     it_cost[t] = cost;
     it_vx[t] = cvx;

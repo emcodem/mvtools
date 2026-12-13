@@ -501,6 +501,9 @@ namespace
       if (c.stage_ms)
         std::printf("  stages alone (ms): sc %.4f proj %.4f fs %.4f l4 %.4f it %.4f sad %.4f\n", c.stage_ms(0), c.stage_ms(1),
           c.stage_ms(2), c.stage_ms(3), c.stage_ms(4), c.stage_ms(5));
+      if (c.stage_ms && c.stage_ms(12) >= 0)
+        std::printf("  level iterations alone (ms): L3 %.4f %.4f L2 %.4f %.4f L1 %.4f %.4f L0 %.4f\n", c.stage_ms(6), c.stage_ms(7),
+          c.stage_ms(8), c.stage_ms(9), c.stage_ms(10), c.stage_ms(11), c.stage_ms(12));
     }
     std::sort(v.begin(), v.end());
     std::printf("median %.4f ms per production set\n", v[v.size() / 2]);

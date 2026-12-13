@@ -50,7 +50,7 @@ namespace
   Dev g_sy[7], g_spyr[3], g_ssr[3]; // search side: luma of n-3 .. n+3, pyramid and Sr of n-1, n, n+1
   Dev g_stb, g_stgt, g_sfs4, g_sglob, g_sl4; // temporal input, projection winners, level 4 results
   Dev g_svv, g_scnt; // vectors with SAD (both directions), counts
-  double g_stage_ms[6] = { 0, 0, 0, 0, 0, 0 };
+  double g_stage_ms[13] = { 0 };  // stages, then the 7 level iterations alone
   double g_hp_ms = 0;
 }
 
@@ -276,6 +276,21 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
       g_stage_ms[3] = wall([&] { mvc_fdis::l4(dtb, dtgt, dp[0], dp[1], dp[2], dfs4, dglob, dl4, a, st); });
       g_stage_ms[4] = wall([&] { levels(st); });
       g_stage_ms[5] = wall([&] { sad(st); });
+      {
+        int it = 2, k = 6;
+        for (int L = 3; L >= 0; L--)
+          for (int i = 0; i < (L == 0 ? 1 : 2); i++, it++, k++)
+          {
+            mvc_fdis::FdisItArgs b = {};
+            b.lev = L;
+            b.it = it;
+            b.lit = i;
+            b.off_out = offl[L][i];
+            b.off_in = offl[L][0];
+            b.off_par = L == 3 ? 2 * n4 : offl[L + 1][1];
+            g_stage_ms[k] = wall([&] { mvc_fdis::it(dtb, dtgt, dp[0], dp[1], dp[2], dglob, dl4, a, b, st); });
+          }
+      }
     }
     return 0;
   }, true);
@@ -361,5 +376,5 @@ extern "C" int mvcuda_fdi_search_host(const MvCudaFdiParams *p, const void *cons
 
 extern "C" double mvcuda_fdi_search_stage_ms(int i)
 {
-  return i >= 0 && i < 6 ? g_stage_ms[i] : -1.0;
+  return i >= 0 && i < 13 ? g_stage_ms[i] : -1.0;
 }
