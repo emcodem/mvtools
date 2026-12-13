@@ -17,7 +17,8 @@ namespace mvc_fdi
   void pass(int which, const unsigned char *const frames[4], const unsigned char *hb, const unsigned char *hf,
     const int *vb, const int *vf, const float *win, unsigned char *out, const FdiArgs &a, cudaStream_t st);
 
-  // the 4 half-sample phase sets of one frame, each its 3 planes padded by 4 samples on every side (halfpel_bytes)
+  // the 3 half-sample phase sets of one frame (the full-sample positions are the frame itself), each its 3 planes padded
+  // by 4 samples on every side (halfpel_bytes)
   size_t halfpel_bytes(const FdiArgs &a);
   void halfpel(const unsigned char *frame, unsigned char *hp, const FdiArgs &a, cudaStream_t st);
 }

@@ -133,8 +133,9 @@ int fdi_wsample(RoBuf<uint> f, int off, int pw, int ph, int hy, int hx)
 }
 
 // ---- half-sample planes of a reference frame (prepass, once per frame) -------------------------------------------------------
-// Layout: 4 phase sets (q = 2 * (hy & 1) + (hx & 1)), each the 3 planes padded by 4 samples on every side ((pw + 8) x (ph + 8),
-// padded sample (r, c) = fdi_wsample at (2 r + oy, 2 c + ox)). Outside the padding every position gives the value of the
+// Layout: the 3 half-sample phase sets q = 2 * (hy & 1) + (hx & 1) = 1, 2, 3 (set q - 1; full-sample positions read the
+// frame itself), each the 3 planes padded by 4 samples on every side ((pw + 8) x (ph + 8), padded sample (r, c) =
+// fdi_wsample at (2 r + oy, 2 c + ox)). Outside the padding every position gives the value of the
 // nearest padded one (all filter taps are clamped to the same edge row / column there), so a fetch clamps r, c to the padding.
 
 void fdi_hp_geom(FdiArgs a, int p, out int poff, out int tot)
@@ -152,6 +153,16 @@ uint fdi_fetch4(RoBuf<uint> hp, int i)
     const uint lo = hp[i >> 2], hi = hp[(i >> 2) + 1];
     const uint sh = uint(i & 3) * 8u;
     return (lo >> sh) | ((hi << 1u) << (31u - sh));
+}
+
+// the same from a frame buffer (no spare bytes after it: the second word only when the 4 samples span two)
+uint fdi_fetch4f(RoBuf<uint> f, int i)
+{
+    const uint lo = f[i >> 2];
+    const uint sh = uint(i & 3) * 8u;
+    if (sh == 0u)
+        return lo;
+    return (lo >> sh) | (f[(i >> 2) + 1] << (32u - sh));
 }
 
 // 4 consecutive samples (one word, sample k in bits 8 k) of one padded phase plane (base = its first byte) at row r, columns
@@ -174,7 +185,7 @@ uint fdi_hps4(RoBuf<uint> hp, int base, int pw, int ph, int r, int c)
     return w;
 }
 
-// prepass: one workgroup = 8 padded rows x 256 padded columns of one plane (gid.z), all 4 phase sets. The source rows and
+// prepass: one workgroup = 8 padded rows x 256 padded columns of one plane (gid.z), the 3 phase sets. The source rows and
 // columns the 6-tap filters need (edge replicated) are staged in groupshared, then the vertical filter of every staged
 // column (phase sets 2, 3), then each thread writes 2 words of each phase set.
 #define FDI_HPR 13    // staged rows: plane rows r0 - 2 .. r0 + 10 (r0 = first plane row of the tile)
@@ -228,7 +239,7 @@ void k_fdi_hp_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform R
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    // 3. the 4 phase sets: full (the source), horizontal, vertical, diagonal (horizontal filter of the vertical one)
+    // 3. the 3 phase sets: horizontal, vertical, diagonal (horizontal filter of the vertical one)
     if (live)
     {
         [ForceUnroll]
@@ -240,12 +251,11 @@ void k_fdi_hp_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform R
             if (rr < ph + 8 && j < pw + 8)
             {
                 const int bs = (s + 2) * FDI_HPC + 4 * w + 4, bv = s * FDI_HPC + 4 * w + 4;   // staged column of plane column j - 4
-                uint w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+                uint w1 = 0u, w2 = 0u, w3 = 0u;
                 [ForceUnroll]
                 for (int k = 0; k < 4; k++)
                 {
                     const int a0 = bs + k, v0 = bv + k;
-                    w0 |= sh_hs[a0] << uint(8 * k);
                     w1 |= uint(fdi_wiener6(int(sh_hs[a0 - 2]), int(sh_hs[a0 - 1]), int(sh_hs[a0]), int(sh_hs[a0 + 1]),
                         int(sh_hs[a0 + 2]), int(sh_hs[a0 + 3]))) << uint(8 * k);
                     w2 |= sh_hv[v0] << uint(8 * k);
@@ -253,10 +263,9 @@ void k_fdi_hp_u8(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform R
                         int(sh_hv[v0 + 2]), int(sh_hv[v0 + 3]))) << uint(8 * k);
                 }
                 const int o = (poff + rr * (pw + 8) + j) >> 2;
-                outw[o] = w0;
-                outw[o + (tot >> 2)] = w1;
-                outw[o + 2 * (tot >> 2)] = w2;
-                outw[o + 3 * (tot >> 2)] = w3;
+                outw[o] = w1;
+                outw[o + (tot >> 2)] = w2;
+                outw[o + 2 * (tot >> 2)] = w3;
             }
         }
     }
@@ -293,7 +302,8 @@ int2 fdi_vec(FdiArgs a, int p, RoBuf<int> v, int blk)
 // ---- per workgroup block table: the blend weights and vectors of every block the tile's region touches ----------------------
 // 16 block rows x 12 block columns from (bty0, btx0) = (max(y0 - 9, 0) / sy - 1, max(x0 - 3, 0) / sx - 1); 3 words per block:
 //   w0 = nb | nf << 9 | (backward usable for bc) << 18 | (forward usable for fc) << 19 | (backward / forward window inside
-//   the padding) << 20 / 21, w1 / w2 = the backward / forward fetch offset (fdi_bt_off).
+//   the frame or padding) << 20 / 21 | (backward / forward vector full-sample) << 22 / 23, w1 / w2 = the backward / forward
+//   fetch offset (fdi_bt_off).
 #define FDI_BTR 16
 #define FDI_BTC 12
 groupshared uint sh_bt[FDI_BTR * FDI_BTC * 3];
@@ -305,19 +315,44 @@ int2 fdi_bt_base(FdiArgs a, int p, uint3 gid)
     return int2((max(int(gid.y) * FDI_TILE - 9, 0) >> lsy) - 1, (max(int(gid.x) * FDI_TILE - 3, 0) >> lsx) - 1);
 }
 
-// a block's fetch offset into the phase planes for a vector (half samples): word (Y, X) of the compensated block reads
-// from padded-plane index off + Y (pw + 8) + X
-int fdi_bt_off(int2 v, int poff, int tot, int pw)
+// a block's fetch offset for a vector (half samples): a full-sample vector reads word (Y, X) of the compensated block from
+// frame index off + Y pw + X, the others from the phase planes at off + Y (pw + 8) + X
+int fdi_bt_off(int2 v, int off, int poff, int tot, int pw)
 {
-    return (((v.y & 1) << 1) | (v.x & 1)) * tot + poff + ((v.y >> 1) + 4) * (pw + 8) + (v.x >> 1) + 4;
+    const int q = ((v.y & 1) << 1) | (v.x & 1);
+    if (q == 0)
+        return off + (v.y >> 1) * pw + (v.x >> 1);
+    return (q - 1) * tot + poff + ((v.y >> 1) + 4) * (pw + 8) + (v.x >> 1) + 4;
 }
 
 // true when every word fetch of the block's window (rows y0 .. y0 + n - 1, word starts x0 .. x0 + m - 4) stays inside the
-// padding, so no clamp applies
+// frame (full-sample vector) or the padding, so no clamp applies
 bool fdi_bt_safe(int2 v, int y0, int x0, int n, int m, int pw, int ph)
 {
     const int dy = v.y >> 1, dx = v.x >> 1;
-    return y0 + dy >= -4 && y0 + n - 1 + dy <= ph + 3 && x0 + dx >= -4 && x0 + m - 4 + dx <= pw;
+    const int e = ((v.x | v.y) & 1) != 0 ? 4 : 0;
+    return y0 + dy >= -e && y0 + n - 1 + dy <= ph - 1 + e && x0 + dx >= -e && x0 + m - 4 + dx <= pw - 4 + e;
+}
+
+// one reference word of a block (w0: table word, s / z: its bits "inside" / "full-sample", o: the fetch offset): the
+// frame fr itself for full-sample vectors, else the phase planes hp; outside the frame / padding the clamped fetch
+uint fdi_ref4(FdiArgs a, int p, int pw, int ph, int off, int poff, int tot, RoBuf<uint> fr, RoBuf<uint> hp, uint w0, uint s,
+    uint z, int o, int yx, int yxf, RoBuf<int> vv, int blk, int Y, int X)
+{
+    const bool full = (w0 & z) != 0u;
+    if ((w0 & s) != 0u)
+        return full ? fdi_fetch4f(fr, o + yxf) : fdi_fetch4(hp, o + yx);
+    const int2 v = fdi_vec(a, p, vv, blk);
+    const int r = Y + (v.y >> 1), c = X + (v.x >> 1);
+    if (full)
+    {
+        uint w = 0u;
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            w |= uint(fdi_pix(fr, off, pw, ph, r, c + k)) << uint(8 * k);
+        return w;
+    }
+    return fdi_hps4(hp, ((((v.y & 1) << 1) | (v.x & 1)) - 1) * tot + poff, pw, ph, r, c);
 }
 
 // all threads call it, then a barrier
@@ -347,9 +382,10 @@ void fdi_bt_fill(uint tid, uint3 gid, FdiArgs a, RoBuf<int> vb, RoBuf<int> vf, R
             const int2 v1 = fdi_vec(a, p, vb, blk), v2 = fdi_vec(a, p, vf, blk);
             w0 = uint(nb) | (uint(nf) << 9) | (ucb ? 1u << 18 : 0u) | (ucf ? 1u << 19 : 0u) |
                 (fdi_bt_safe(v1, by << lsy, bx << lsx, 2 << lsy, 2 << lsx, pw, ph) ? 1u << 20 : 0u) |
-                (fdi_bt_safe(v2, by << lsy, bx << lsx, 2 << lsy, 2 << lsx, pw, ph) ? 1u << 21 : 0u);
-            w1 = uint(fdi_bt_off(v1, poff, tot, pw));
-            w2 = uint(fdi_bt_off(v2, poff, tot, pw));
+                (fdi_bt_safe(v2, by << lsy, bx << lsx, 2 << lsy, 2 << lsx, pw, ph) ? 1u << 21 : 0u) |
+                (((v1.x | v1.y) & 1) == 0 ? 1u << 22 : 0u) | (((v2.x | v2.y) & 1) == 0 ? 1u << 23 : 0u);
+            w1 = uint(fdi_bt_off(v1, off, poff, tot, pw));
+            w2 = uint(fdi_bt_off(v2, off, poff, tot, pw));
         }
         sh_bt[t * 3] = w0;
         sh_bt[t * 3 + 1] = w1;
@@ -366,15 +402,15 @@ void fdi_bt_fill(uint tid, uint3 gid, FdiArgs a, RoBuf<int> vb, RoBuf<int> vf, R
 // reference fetches (one word of a phase plane per vector) are per word. curw = the frame's word, hb / hf = the half-sample
 // planes of the backward (next frame) / forward (previous frame) reference; b0 = the block table base. Results packed
 // (sample k in bits 8 k); normalisation by one reciprocal per sample.
-void fdi_obmc4(FdiArgs a, int p, int pw, int ph, int Y, int X, uint curw, RoBuf<uint> hb, RoBuf<uint> hf, RoBuf<int> vb,
-    RoBuf<int> vf, int2 b0,
+void fdi_obmc4(FdiArgs a, int p, int off, int pw, int ph, int Y, int X, uint curw, RoBuf<uint> frb, RoBuf<uint> frf,
+    RoBuf<uint> hb, RoBuf<uint> hf, RoBuf<int> vb, RoBuf<int> vf, int2 b0,
     bool wantd, bool wantc, bool pk, out uint degw, out uint bcw, out uint fcw)
 {
     const int lsx = p != 0 ? 2 : 3, lsy = p != 0 && a.cy == 2 ? 2 : 3;
     const int wxo = p != 0 ? 32 : 0, wyo = p != 0 ? 40 : 16;
     int poff, tot;
     fdi_hp_geom(a, p, poff, tot);
-    const int yx = Y * (pw + 8) + X;
+    const int yx = Y * (pw + 8) + X, yxf = Y * pw + X;
     float acc_d[4], acc_b[4], acc_f[4], sw[4];
     [ForceUnroll]
     for (int k = 0; k < 4; k++)
@@ -400,23 +436,13 @@ void fdi_obmc4(FdiArgs a, int p, int pw, int ph, int Y, int X, uint curw, RoBuf<
             uint rbw = 0u, rfw = 0u;
             if ((wantd && nb != 0) || ucb)
             {
-                if ((w0 & (1u << 20)) != 0u)
-                    rbw = fdi_fetch4(hb, int(sh_bt[e + 1]) + yx);
-                else
-                {
-                    const int2 v = fdi_vec(a, p, vb, by * a.bx + bx);
-                    rbw = fdi_hps4(hb, (((v.y & 1) << 1) | (v.x & 1)) * tot + poff, pw, ph, Y + (v.y >> 1), X + (v.x >> 1));
-                }
+                rbw = fdi_ref4(a, p, pw, ph, off, poff, tot, frb, hb, w0, 1u << 20, 1u << 22, int(sh_bt[e + 1]), yx, yxf, vb,
+                    by * a.bx + bx, Y, X);
             }
             if ((wantd && nf != 0) || ucf)
             {
-                if ((w0 & (1u << 21)) != 0u)
-                    rfw = fdi_fetch4(hf, int(sh_bt[e + 2]) + yx);
-                else
-                {
-                    const int2 v = fdi_vec(a, p, vf, by * a.bx + bx);
-                    rfw = fdi_hps4(hf, (((v.y & 1) << 1) | (v.x & 1)) * tot + poff, pw, ph, Y + (v.y >> 1), X + (v.x >> 1));
-                }
+                rfw = fdi_ref4(a, p, pw, ph, off, poff, tot, frf, hf, w0, 1u << 21, 1u << 23, int(sh_bt[e + 2]), yx, yxf, vf,
+                    by * a.bx + bx, Y, X);
             }
             // d = (cur ns + rb nb + rf nf + 128) >> 8 of the 4 samples in two 16-bit lanes per word (ns + nb + nf = 256:
             // every lane stays below 65536); pk = 0: per sample (cheaper where the bytes are extracted anyway for bc / fc)
@@ -493,7 +519,7 @@ void fdi_p1_deg_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint>
     {
         const uint curw = f1[(off + y * pw + x) >> 2];
         uint degw, bcw, fcw;
-        fdi_obmc4(a, p, pw, ph, y, x, curw, hpb, hpf, vb, vf, fdi_bt_base(a, p, gid), true, false, true, degw, bcw, fcw);
+        fdi_obmc4(a, p, off, pw, ph, y, x, curw, f2, f0, hpb, hpf, vb, vf, fdi_bt_base(a, p, gid), true, false, true, degw, bcw, fcw);
         outw[(off + y * pw + x) >> 2] = a.dbg == 2 ? fdi_merge4(degw, curw) : degw;
     }
 }
@@ -605,7 +631,7 @@ void fdi_p1_l1_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> 
                 if (nl || wc)
                 {
                     uint degw, bcw, fcw;
-                    fdi_obmc4(a, p, pw, ph, y, xw, curw, hpb, hpf, vb, vf, fdi_bt_base(a, p, gid), nl, wc, false, degw, bcw, fcw);
+                    fdi_obmc4(a, p, off, pw, ph, y, xw, curw, f2, f0, hpb, hpf, vb, vf, fdi_bt_base(a, p, gid), nl, wc, false, degw, bcw, fcw);
                     if (nl)
                         vw = fdi_merge4(degw, curw);
                     if (wc)
@@ -1062,7 +1088,7 @@ void fdi_p2_body(uint tid, uint3 gid, FdiArgs a, RoBuf<uint> f0, RoBuf<uint> f1,
             {
                 const int wi = (off + y * pw + xw) >> 2;
                 uint bcw, fcw;
-                fdi_obmc4(a, p, pw, ph, y, xw, f1[wi], hpb, hpf, vb, vf, fdi_bt_base(a, p, gid), true, false, true, degw, bcw, fcw);
+                fdi_obmc4(a, p, off, pw, ph, y, xw, f1[wi], f2, f0, hpb, hpf, vb, vf, fdi_bt_base(a, p, gid), true, false, true, degw, bcw, fcw);
                 srcw = f3[wi];
             }
             [ForceUnroll]
