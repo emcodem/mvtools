@@ -139,7 +139,7 @@ namespace SPLAT_NS
     splat::Config cfg_;
     Bias costs_;    // costs of the phase-correlation set
     int nc_ = 0;    // phase-correlation candidates per pair
-    int ncap_ = 0;  // candidates the candidate buffers (vf_, vb_, F_) hold
+    int ncap_ = 0;  // candidates the candidate buffers (F_; vf_, vb_ when planes_) hold
     std::unique_ptr<Bufs> CB_; // candidate buffers (grown by candidates() when an external set is larger)
     int W, H, w, h;
     size_t NP, np, code_bytes;
@@ -161,24 +161,30 @@ namespace SPLAT_NS
     int code_planes_ = 0;
     unsigned char *codes_ = nullptr; // Y, U, V codes of one picture (in or out), packed as cf_ says
     float *tmp_ = nullptr, *vf_ = nullptr, *vb_ = nullptr, *dg_ = nullptr, *dout_ = nullptr;
-    // vf_, vb_ and F_ for n candidates (waits for the stream when they exist: the old ones may be in use)
-    bool alloc_cands(int n)
+    bool planes_ = false;
+    // F_ for n candidates, and vf_, vb_ when with_planes (the external candidates; the phase correlation's are looked
+    // up through its block map); waits for the stream when they exist: the old ones may be in use
+    bool alloc_cands(int n, bool with_planes)
     {
-      if (n <= ncap_)
+      if (n <= ncap_ && (planes_ || !with_planes))
         return true;
+      n = std::max(n, ncap_);
+      with_planes = with_planes || planes_;
       if (CB_)
         cudaStreamSynchronize(st_);
       CB_.reset(new Bufs);
       F_ = FieldsTmp();
       const size_t npl = (size_t)w * h;
-      vf_ = CB_->get(2 * npl * n);
-      vb_ = CB_->get(2 * npl * n);
+      vf_ = with_planes ? CB_->get(2 * npl * n) : nullptr;
+      vb_ = with_planes ? CB_->get(2 * npl * n) : nullptr;
       if (CB_->failed || !F_.alloc(*CB_, w, h, n))
       {
         ncap_ = 0;
+        planes_ = false;
         return false;
       }
       ncap_ = n;
+      planes_ = with_planes;
       return true;
     }
     double *tfr_ = nullptr;
@@ -298,17 +304,18 @@ namespace SPLAT_NS
       const bool single = c == 0;
       slot(c);
       slot(c + 1);
-      splat_exact::pcorr_pair(S_, st_, c % 3, (c + 1) % 3, vf_, dg_);
+      const mvc_slang::Cands cf = splat_exact::pcorr_pair_lk(S_, st_, c % 3, (c + 1) % 3, 0, dg_);
+      mvc_slang::Cands cb = cf;
       if (!single)
       {
         slot(c - 1);
-        splat_exact::pcorr_pair(S_, st_, (c - 1) % 3, c % 3, vb_, dg_);
+        cb = splat_exact::pcorr_pair_lk(S_, st_, (c - 1) % 3, c % 3, 1, dg_);
       }
       Fld f;
       if (!take_fld(f))
         return -2;
-      fields_dev(st_, cfg_, F_, single ? nullptr : src_[c - 1].A, src_[c].A, src_[c + 1].A, w, h, vf_, vb_, nc_, false, true,
-        costs_, f.fwd, f.bwd);
+      fields_dev(st_, cfg_, F_, single ? nullptr : src_[c - 1].A, src_[c].A, src_[c + 1].A, w, h, cf, cb, nc_, false,
+        true, costs_, f.fwd, f.bwd);
       fld_[c] = f;
       return 0;
     }
@@ -340,7 +347,7 @@ namespace SPLAT_NS
       blend_ = cfg_.blend_sigma > 0.0;
       if (blend_)
         berr_ = B_.get(np);
-      if (B_.failed || !alloc_cands(nc_) || BS_.alloc(cfg_, W, H, st_) ||
+      if (B_.failed || !alloc_cands(nc_, false) || BS_.alloc(cfg_, W, H, st_) ||
           (blend_ && BS2_.alloc(splat::blend_config(cfg_), W, H, st_)))
         return;
 #ifndef SPLAT_EXACT
@@ -415,7 +422,7 @@ namespace SPLAT_NS
       if (!fwd || n < 1 || n > MAX_NC || !src_.count(c) || !src_.count(c + 1) ||
           (bwd && (c == 0 || !src_.count(c - 1))))
         return -4;
-      if (!alloc_cands(n))
+      if (!alloc_cands(n, true))
         return -2;
       // the sets go through the candidate buffers (stream order: the previous user of vf_ / vb_ is queued before)
       const size_t row = sizeof(float) * w;
@@ -425,8 +432,8 @@ namespace SPLAT_NS
       Fld f;
       if (!take_fld(f))
         return -2;
-      fields_dev(st_, cfg_, F_, bwd ? src_[c - 1].A : nullptr, src_[c].A, src_[c + 1].A, w, h, vf_, vb_, n, bwd_toward,
-        refine, bias_of(bias, n + 1), f.fwd, f.bwd);
+      fields_dev(st_, cfg_, F_, bwd ? src_[c - 1].A : nullptr, src_[c].A, src_[c + 1].A, w, h, planes(vf_), planes(vb_),
+        n, bwd_toward, refine, bias_of(bias, n + 1), f.fwd, f.bwd);
       fld_[c] = f;
       return cudaPeekAtLastError() == cudaSuccess ? 0 : -2;
     }

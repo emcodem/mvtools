@@ -22,6 +22,10 @@ namespace mvc_slang
 
   // the scalar part of a level field
   struct Field { const float *G; int gw, gh, stride, sh; float still; };
+  // a candidate set: per-pixel planes (v: 2 planes per candidate; tab null), or the phase-correlation set looked up
+  // through the block-to-pixel map tab (v: the global vectors, 2 floats each, then the block vectors; nbc block
+  // candidates)
+  struct Cands { const float *v; const int *tab; int nbc; };
 
   void splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, Field fp, Field fn,
     float *acc);
@@ -96,8 +100,9 @@ namespace mvc_slang
     float *out);                                                                                                       \
   void lf_d(dim3 g, dim3 b, cudaStream_t st, const float *v, const float *sm, int w, int h, mvc_slang::LfArgs a,   \
     const float *e0, const float *e1, float *out);                                                                     \
-  void dfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h, const float *vecs,  \
-    int n, float s, float *d);                                                                                         \
+  /* vout: the candidates as planes when vecs is looked up (2 np n floats), else unused */                        \
+  void dfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h,                    \
+    mvc_slang::Cands vecs, int n, float s, float *d, float *vout);                                                     \
   void terms(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d, const float *err, \
     int w, int h, int neg, float eps, float wscale, float *T);                                                         \
   void solve(dim3 g, dim3 b, cudaStream_t st, const float *Bs, int w, int h, float *out);                          \
@@ -142,6 +147,8 @@ namespace mvc_slang_pc
   bool peaks_part(dim3 g, dim3 b, cudaStream_t st, int K, const float *C, int S, void *part);
   bool peaks_merge(dim3 g, dim3 b, cudaStream_t st, int K, const void *part, int nchunk, int S, int npk, int nb,
     float ratio, float *vec, int vo, float *h0, int ho);
+  // the device copy of a block-to-pixel map (89 ints) with its flag word for nbc block candidates; null: refused
+  const int *cand_table(const void *b2p, size_t b2p_bytes, int nbc);
   bool cands(dim3 g, dim3 b, cudaStream_t st, const float *bv, const void *b2p, size_t b2p_bytes, int nbc,
     const float *glob, const float *glob2, int g2o, int w, int h, float *cands);
   bool wp_rows(dim3 g, dim3 b, cudaStream_t st, const float *x, const float *y, int W, int H, const float *wx,

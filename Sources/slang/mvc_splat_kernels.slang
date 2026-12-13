@@ -1430,21 +1430,49 @@ void KN(k_lf_d)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform St
 }
 
 // ---- refinement ----------------------------------------------------------------------------------------------------
-// signed difference d = cur - other(x + s v) of every candidate (the box of |d| takes abs() on load)
+#include "mvc_splat_cands.slang"
+
+// signed difference d = cur - other(x + s v) of every candidate (the box of |d| takes abs() on load). The candidates:
+// per-pixel planes (vecs, 2 per candidate; nbc < 0), or the phase-correlation set looked up through the
+// block-to-pixel map gtab (vecs: the looked-up vector buffer, nbc block candidates; see mvc_splat_cands.slang), then
+// also written as planes to vout for the refinement
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_dfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> other,
-    uniform int w, uniform int h, uniform StructuredBuffer<float> vecs, uniform int n, uniform float s,
-    uniform RWStructuredBuffer<float> d)
+    uniform int w, uniform int h, uniform StructuredBuffer<float> vecs, uniform StructuredBuffer<int> gtab,
+    uniform int nbc, uniform int n, uniform float s, uniform RWStructuredBuffer<float> d,
+    uniform RWStructuredBuffer<float> vout)
 {
     const int x = int(t.x), y = int(t.y);
     if (x >= w || y >= h)
         return;
     const int np = w * h, i = y * w + x;
     const float cv = cur[i], fx = float(x), fy = float(y);
+    int2 cx = int2(0, 0), cy = int2(0, 0);
     for (int c = 0; c < n; c++)
     {
-        d[c * np + i] = cv - tex_bilinear(other, w, h, fx + s * vecs[2 * c * np + i], fy + s * vecs[(2 * c + 1) * np + i]);
+        float vx, vy;
+        if (nbc >= 0)
+        {
+            // the covering blocks again only where the grid changes (the same for every pixel)
+            const CandMap m = cand_map(gtab, nbc, c);
+            if (m.redo)
+            {
+                cx = cand_cover_x(m, x);
+                cy = cand_cover_y(m, y);
+            }
+            const int o = cand_index(m, cx, cy);
+            vx = vecs[o];
+            vy = vecs[o + 1];
+            vout[2 * c * np + i] = vx;
+            vout[(2 * c + 1) * np + i] = vy;
+        }
+        else
+        {
+            vx = vecs[2 * c * np + i];
+            vy = vecs[(2 * c + 1) * np + i];
+        }
+        d[c * np + i] = cv - tex_bilinear(other, w, h, fx + s * vx, fy + s * vy);
     }
 }
 
