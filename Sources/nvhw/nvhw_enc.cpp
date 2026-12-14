@@ -490,6 +490,16 @@ namespace nvhw_enc
         err = status(p->enc, r, "nvEncRunMotionEstimationOnly");
         rc = -2;
       }
+      else
+      {
+#ifndef _WIN32
+        // atexit handlers run last-registered first: this one runs before those the driver libraries registered while
+        // the encoder was created and used, so the sessions are closed while the driver is still fully alive. (Windows:
+        // the process ends the driver's threads itself; a handler run at library detach there crashes the exit.)
+        static std::once_flag once;
+        std::call_once(once, [] { std::atexit([] { shutdown(); }); });
+#endif
+      }
     }
     if (!rc)
     {
@@ -516,6 +526,19 @@ namespace nvhw_enc
     for (int i = 0; i < mapped; i++)
       g_f.nvEncUnmapInputResource(p->enc, mi[i].mappedResource);
     return rc;
+  }
+
+  void shutdown()
+  {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (g_pool.empty())
+      return;
+    nvhw::CtxGuard cg;
+    for (Session *s : g_pool)
+      destroy(s);
+    g_pool.clear();
+    g_open = 0;
+    g_cv.notify_all();
   }
 
   CUstream stream(Session *s)

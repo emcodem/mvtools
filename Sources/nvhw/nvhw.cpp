@@ -433,16 +433,24 @@ namespace nvhw
       std::lock_guard<std::mutex> lk(g_mu);
       if (g_opened)
       {
-        CtxGuard g;
-        for (auto &kv : g_mem)
-          if (g.ok)
-          {
-            g_cu.MemFree(kv.second.p);
-            g_cu.DestroyExternalMemory(kv.second.em);
-          }
-        g_mem.clear();
+        // encoders and flow sessions first (they use the imported memory's copies, not the memory itself)
+        nvhw_enc::shutdown();
+        nvhw_ofa::shutdown();
+        {
+          CtxGuard g;
+          for (auto &kv : g_mem)
+            if (g.ok)
+            {
+              g_cu.MemFree(kv.second.p);
+              g_cu.DestroyExternalMemory(kv.second.em);
+            }
+          g_mem.clear();
+        }
+        if (g_cu.PrimaryCtxRelease)
+          g_cu.PrimaryCtxRelease(g_dev);
+        g_ctx = nullptr;
+        g_opened = false;
       }
-      // (the encoder sessions of the pool are left to process exit: their destruction needs the encoder library alive)
     }
 
     const NvhwApi g_api = { NVHW_API_VERSION, api_open, api_available, api_import_mem, api_release_mem, api_import_sem,

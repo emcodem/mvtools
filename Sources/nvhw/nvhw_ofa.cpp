@@ -227,6 +227,17 @@ namespace nvhw_ofa
     return result;
   }
 
+  void shutdown()
+  {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (g_pool.empty())
+      return;
+    nvhw::CtxGuard cg;
+    for (Session *s : g_pool)
+      destroy(s);
+    g_pool.clear();
+  }
+
   void release(Session *s)
   {
     if (!s)

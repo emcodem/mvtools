@@ -63,6 +63,10 @@ namespace nvhw_enc
   // 1 when the library loads, the driver supports the header's API version and a small ME-only session of that codec
   // can be made, else 0 (reason in err). Context current.
   int available(int hevc, std::string &err);
+  // Destroys every pooled session (encoders, registrations, vector buffers, pictures, streams); idempotent, thread-safe,
+  // the pool can grow again afterwards. Takes the CUDA context itself. Registered with atexit after the first
+  // successful run, so it runs before the driver libraries' own exit handlers; api_close calls it as well.
+  void shutdown();
 }
 
 #endif

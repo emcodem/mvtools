@@ -35,6 +35,8 @@ namespace nvhw_ofa
   // Flow of in[0] -> in[1] on the session's stream (after the copies queued on it). 0 or an error (err set).
   int execute(Session *s, std::string &err);
   void release(Session *s);
+  // Destroys every pooled session; idempotent, thread-safe (context taken inside).
+  void shutdown();
 }
 
 #endif
