@@ -13,9 +13,10 @@
 #   depan           DePan.dll / libdepan.so
 #   depanestimate   DePanEstimate.dll / libdepanestimate.so
 #   mvtools_vsbridge  VapourSynth host for the plugins above (MVTOOLS_VAPOURSYNTH)
-#   mvtools_cuda, cudafilters   GPU part (MVTOOLS_GPU; mvtools_cuda needs CUDA 12, on Windows with MSVC 14.4x)
+#   mvtools_gpu, mvtools_nvhw, cudafilters   GPU part (MVTOOLS_GPU, MVTOOLS_VULKAN, MVTOOLS_NVHW); mvtools_cuda: CUDA
+#                   reference library, only with MVTOOLS_CUDA=ON (CUDA 12, on Windows with MSVC 14.4x)
 #   splatfps        splatfps.dll (MVTOOLS_SPLATFPS)
-#   nvencmv         nvencmv.dll (MVTOOLS_NVENCMV; needs mvtools_cuda at run time)
+#   nvencmv         nvencmv.dll (MVTOOLS_NVENCMV; needs mvtools_gpu + mvtools_nvhw at run time)
 #   CudaConvolution CudaConvolution.dll / libCudaConvolution.so (MVTOOLS_CUDACONVOLUTION, x64; cudaconvolution/README.md)
 #   movingpattern   MovingPattern.dll / libmovingpattern.so (MVTOOLS_MOVINGPATTERN; synthetic test clips)
 # This CMake build is the one we maintain and test. The Visual Studio solution (mvtools.sln / .slnx) is upstream's,
@@ -163,15 +164,19 @@ if(MVTOOLS_VAPOURSYNTH)
   add_subdirectory("vsbridge")
 endif()
 
-# GPU part: mvtools_cuda (needs the CUDA toolkit) and the cudafilters plugin. mvtools2 itself never links against it:
-# it opens mvtools_cuda at run time and uses the CPU when the library, the driver or a device is missing. cudafilters is
-# plain C++ and is built whenever MVTOOLS_GPU is on, also without a CUDA compiler (it then uses its CPU fallbacks).
+# GPU part: the cudafilters plugin and, with MVTOOLS_CUDA=ON, the CUDA reference library mvtools_cuda (needs the CUDA
+# toolkit). mvtools2 itself never links against a GPU library: it opens mvtools_gpu (Vulkan, below) at run time and uses
+# the CPU when the library, the driver or a device is missing. cudafilters is plain C++ and is built whenever MVTOOLS_GPU
+# is on, also without a CUDA compiler.
 # mvtools_cuda is built with CUDA 12 only (12.8 or newer for the RTX 50xx code, 12.9 recommended): CUDA 13 has no
 # Pascal / Volta targets. On Windows, CUDA 12 needs the MSVC 14.4x host toolset (v143, VS 2022 or the "MSVC v143"
 # component of the VS 2026 installer); build_windows.ps1 selects it. Any other toolkit or host compiler: a warning, and
 # the build goes on without mvtools_cuda.
 option(MVTOOLS_GPU "Build cudafilters and (MVTOOLS_CUDA) mvtools_cuda" ON)
-option(MVTOOLS_CUDA "Build mvtools_cuda (needs CUDA 12.8 .. 12.x: CMAKE_CUDA_COMPILER)" ON)
+# Off by default: the default GPU library is mvtools_gpu (Vulkan, MVTOOLS_VULKAN) with mvtools_nvhw (MVTOOLS_NVHW) for the
+# NVIDIA hardware engines; no CUDA toolkit is needed. MVTOOLS_CUDA=ON additionally builds the CUDA reference library
+# mvtools_cuda (developer builds; MVTOOLS_GPU_BACKEND=cuda selects it at run time).
+option(MVTOOLS_CUDA "Build the CUDA reference library mvtools_cuda (needs CUDA 12.8 .. 12.x: CMAKE_CUDA_COMPILER)" OFF)
 # Which GPU architectures get their own machine code (mvtools_cuda and CudaConvolution). nightly (default): one per GPU
 # generation (Turing runs the Volta code, Ampere RTX 30xx and Ada the A100 code, Pascal the P100 code; same source
 # paths, only the instruction scheduling is not tuned for them), about 30 % less build time. full: one per
@@ -217,11 +222,18 @@ if(MVTOOLS_GPU)
   mv_plugin_exports(cudafilters)
 endif()
 
-# mvtools_gpu: the GPU library on Vulkan (same C API as mvtools_cuda; SplatFps so far), for GPUs without CUDA. Needs
-# slangc and Python at build time (Sources/vulkan/CMakeLists.txt); off by default.
-option(MVTOOLS_VULKAN "Build mvtools_gpu (Vulkan; needs slangc and Python 3)" OFF)
+# mvtools_gpu: the GPU library on Vulkan, the default backend on every GPU vendor. Needs slangc and Python at build time
+# (Sources/vulkan/CMakeLists.txt), no CUDA toolkit.
+option(MVTOOLS_VULKAN "Build mvtools_gpu (Vulkan; needs slangc and Python 3)" ON)
 if(MVTOOLS_VULKAN)
   add_subdirectory("Sources/vulkan")
+endif()
+
+# mvtools_nvhw: the NVIDIA hardware engines (encoder motion estimation, optical flow accelerator) for mvtools_gpu; plain C++ on the CUDA driver API
+# loaded at run time, so it needs no CUDA toolkit. mvtools_gpu loads it next to itself when it is there.
+option(MVTOOLS_NVHW "Build mvtools_nvhw (NVENC motion estimation for mvtools_gpu; no CUDA toolkit needed)" ON)
+if(MVTOOLS_NVHW AND MVTOOLS_VULKAN)
+  add_subdirectory("Sources/nvhw")
 endif()
 
 # SplatFps (motion-compensated frame-rate conversion), its own plugin; plain C++, device code in mvtools_cuda.
@@ -259,7 +271,7 @@ endif()
 # Everything the plugins load from their own folder, in one place: <build>/bin (copied after each build).
 set(MVTOOLS_DIST_DIR "${CMAKE_BINARY_DIR}/bin" CACHE PATH "Folder that receives all plugin libraries after the build")
 set(_mv_dist_targets mvtools2 depan depanestimate mvtools_vsbridge cudafilters mvtools_cuda splatfps nvencmv CudaConvolution
-  movingpattern mvtools_gpu)
+  movingpattern mvtools_gpu mvtools_nvhw)
 set(_mv_dist_cmds "")
 set(_mv_dist_deps "")
 foreach(t ${_mv_dist_targets})

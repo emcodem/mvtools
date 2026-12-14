@@ -8,14 +8,16 @@
 
 set(MVCUDA_SOURCES
   mvcuda.cu mvcuda_core.cu mvcuda_frames.cu mvcuda_resample.cu mvcuda_conv.cu mvcuda_temporal.cu mvcuda_merge.cu mvcuda_kobs.cu
-  mvcuda_nnedi3.cu mvcuda_comp.cu mvcuda_nvofa.cu mvcuda_nvenc.cu
+  mvcuda_nnedi3.cu mvcuda_comp.cu
   mvcuda_analyse_16.cu mvcuda_analyse_8.cu
   mvcuda_super_8.cu mvcuda_super_16.cu mvcuda_recalc_8.cu mvcuda_recalc_16.cu
-  mvcuda_flow_8.cu mvcuda_flow_16.cu mvcuda_nvof_vec_8.cu mvcuda_nvof_vec_16.cu mvcuda_nvenc_vec_8.cu mvcuda_nvenc_vec_16.cu
+  mvcuda_flow_8.cu mvcuda_flow_16.cu
   mvcuda_splat.cu mvcuda_splat_exact.cu mvcuda_splat_fast.cu mvg_cuda.cu)
 
 # launchers of Slang kernels: mvcuda_<module>_slang.cu
 file(GLOB MVCUDA_SLANG_LAUNCHERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/mvcuda_*_slang.cu")
+# the optical flow accelerator / encoder helpers (nvhw.slang, mvcuda_nvhw_slang.cu) belong to the Vulkan library only
+list(FILTER MVCUDA_SLANG_LAUNCHERS EXCLUDE REGEX "mvcuda_nvhw_slang\\.cu$")
 
 add_library(mvtools_cuda SHARED ${MVCUDA_SOURCES})
 
@@ -36,6 +38,7 @@ if(MVTOOLS_SLANG)
   mvtools_find_slangc()
   set(_slang_dir "${CMAKE_CURRENT_SOURCE_DIR}/../slang")
   file(GLOB _slang_all CONFIGURE_DEPENDS "${_slang_dir}/*.slang")
+  list(FILTER _slang_all EXCLUDE REGEX "[/\\\\]nvhw\\.slang$")
   file(GLOB _slang_modules CONFIGURE_DEPENDS "${_slang_dir}/mvc_*.slang")
   # Modules whose generated source is one huge compilation unit (every kernel is a large fully unrolled body, ptxas takes
   # many minutes on it): "<slang file name>:<launcher .cu>:<number of units>". The generated source is cut into that

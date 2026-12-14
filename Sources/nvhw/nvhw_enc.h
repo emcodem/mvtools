@@ -1,15 +1,17 @@
-// NVIDIA video encoder (NVENC) in motion-estimation-only mode: the session pool behind mvcuda_nvenc_token
-// (mvcuda_nvenc_vec.cu, the nvencmv plugin's CudaNVENCAnalyse). Video Codec SDK header third_party/nvenc/nvEncodeAPI.h
+// NVIDIA video encoder (NVENC) in motion-estimation-only mode: the session pool behind the nvencmv plugin's
+// CudaNVENCAnalyse (driven by nvhw.cpp for mvtools_gpu). Video Codec SDK header third_party/nvenc/nvEncodeAPI.h
 // (MIT); nvEncodeAPI64.dll (Linux: libnvidia-encode.so.1) of the driver is loaded at run time.
 // SDK: https://developer.nvidia.com/video-codec-sdk
-#ifndef MVCUDA_NVENC_H
-#define MVCUDA_NVENC_H
+#ifndef NVHW_ENC_H
+#define NVHW_ENC_H
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
 
-namespace mvc_nvenc
+#include "nvhw_cu.h"
+
+namespace nvhw_enc
 {
   // What makes two sessions interchangeable (the encoder is configured once per session).
   struct Config
@@ -36,18 +38,18 @@ namespace mvc_nvenc
   };
 
   // An encoder session with `slots` NV12 picture buffers in device memory (luma rows then interleaved chroma rows, pitch
-  // bytes per row; the chroma is set to 128 once). Kernels write the luma of slot i at pic[i]; run() reads two slots.
+  // bytes per row; the chroma is set to 128 once). The luma of slot i is copied to pic[i]; run() reads two slots.
   struct Session
   {
     Config cfg;
-    uint8_t *pic[9] = {}; // slots, then the flat picture of reset runs
+    CUdeviceptr pic[9] = {}; // slots, then the flat picture of reset runs
     size_t pitch = 0;
     int gw = 0, gh = 0; // the 8x8 grid of the output
     void *priv = nullptr;
   };
 
-  // A free session of that configuration (made on first use; at most `pool_cap` sessions open). Call from a worker
-  // thread with the CUDA device current, never from the submitter thread (NVENC calls block). nullptr + err on failure.
+  // A free session of that configuration (made on first use; at most `pool_cap` sessions open). Call with the CUDA context
+  // current (nvhw::CtxGuard), never from a thread that must not block (NVENC calls block). nullptr + err on failure.
   Session *acquire(const Config &c, std::string &err);
   // Motion estimation of slot cur into slot ref; the device writes to the slots must have finished. The encoder keeps
   // the previous field as predictors, which makes the result depend on the call order; mode 1: a new encoder for this
@@ -55,10 +57,16 @@ namespace mvc_nvenc
   // candidates (x, y in integer pel of the ME picture) per 16x16 macroblock in raster order, or null. out: gw x gh
   // vectors. Blocks; 0 or an error (err set).
   int run(Session *s, int cur, int ref, int mode, const Mv *hints, Mv *out, std::string &err);
+  // the stream of the session (its picture copies are ordered on it)
+  CUstream stream(Session *s);
   void release(Session *s);
   // 1 when the library loads, the driver supports the header's API version and a small ME-only session of that codec
-  // can be made, else 0 (reason in err). Device current.
+  // can be made, else 0 (reason in err). Context current.
   int available(int hevc, std::string &err);
+  // Destroys every pooled session (encoders, registrations, vector buffers, pictures, streams); idempotent, thread-safe,
+  // the pool can grow again afterwards. Takes the CUDA context itself. Registered with atexit after the first
+  // successful run, so it runs before the driver libraries' own exit handlers; api_close calls it as well.
+  void shutdown();
 }
 
 #endif

@@ -28,6 +28,7 @@
 
 #include "mvg.h"
 #include "mvg_vk_kernels.h"
+#include "mvg_vk_ext.h"
 #include "mvg_g1name.h"
 #include "mvcuda_devsel.h"
 
@@ -72,6 +73,8 @@ namespace
     size_t size = 0;
     char *host = nullptr; // mapped (host-visible memory)
     bool sys = false;     // in system memory (not device-local): the device reaches it over the bus
+    uint64_t mem_id = 0;  // stable id of the allocation (unique in the process)
+    size_t mem_size = 0;  // size of the device memory allocation
   };
 
   struct Staging : Alloc
@@ -120,6 +123,9 @@ namespace
     bool pstats = false;   // MVG_VK_PIPESTATS: VK_KHR_pipeline_executable_properties enabled (diagnostics)
     bool fault = false;    // VK_EXT_device_fault enabled: what the device reports when it is lost
     bool host_import = false; // VK_EXT_external_memory_host (detected; uploads use staging copies)
+    bool ext_mem = false;     // VK_KHR_external_memory_win32 / _fd enabled (exchange layer, mvg_vk_ext.cpp)
+    bool ext_sem = false;     // VK_KHR_external_semaphore_win32 / _fd enabled
+    uint8_t dev_uuid[16] = {}, drv_uuid[16] = {}; // VkPhysicalDeviceIDProperties
     bool coop = false;        // VK_KHR_cooperative_matrix with int8 16 x 8 x 32 (subgroup): <kernel>_cm entry points
     uint32_t feats = 0;       // the optional features enabled on the device (mvg::vk::Need bits): what kernels may need
     bool uma = false;      // integrated GPU
@@ -253,16 +259,28 @@ namespace
     return UINT32_MAX;
   }
 
+  std::atomic<uint64_t> g_mem_ids{ 0 };
+
   // a buffer with a device address; host: host-visible and mapped; dev_near (with host): device-local memory the host
-  // can write when there is such (resizable BAR, integrated GPUs), else as host
-  bool make_buffer(Alloc &a, size_t bytes, bool host, bool dev_near = false)
+  // can write when there is such (resizable BAR, integrated GPUs), else as host. ext (device memory only): exportable
+  // or imported memory of the exchange layer (a dedicated allocation where the handle type needs one)
+  bool make_buffer(Alloc &a, size_t bytes, bool host, bool dev_near = false, const mvg::vk::core::ExtMem *ext = nullptr)
   {
     Dev &d = D();
     a = Alloc();
     a.size = (bytes + 255) / 256 * 256;
     if (!a.size)
       a.size = 256;
+    if (ext && ext->import_info)
+      a.size = ext->import_size;
     VkBufferCreateInfo bi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkExternalMemoryBufferCreateInfo ebi{ VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
+    bool dedicated = false;
+    if (ext)
+    {
+      ebi.handleTypes = ext->vk_handle_type;
+      bi.pNext = &ebi;
+    }
     bi.size = a.size;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
@@ -283,6 +301,39 @@ namespace
     VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     ai.pNext = &fi;
     ai.allocationSize = req.size;
+    VkExportMemoryAllocateInfo emi{ VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO };
+    VkMemoryDedicatedAllocateInfo mdi{ VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+    if (ext)
+    {
+      VkPhysicalDeviceExternalBufferInfo q{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO };
+      q.usage = bi.usage;
+      q.handleType = (VkExternalMemoryHandleTypeFlagBits)ext->vk_handle_type;
+      VkExternalBufferProperties ep{ VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES };
+      vkGetPhysicalDeviceExternalBufferProperties(d.pd, &q, &ep);
+      dedicated = (ep.externalMemoryProperties.externalMemoryFeatures &
+        VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
+      const void *chain = &fi;
+      if (dedicated)
+      {
+        mdi.buffer = a.buf;
+        mdi.pNext = chain;
+        chain = &mdi;
+      }
+      if (ext->import_info)
+      {
+        // the platform's VkImportMemory*Info (sType, pNext first); the foreign allocation's size
+        ((VkBaseOutStructure *)ext->import_info)->pNext = (VkBaseOutStructure *)chain;
+        chain = ext->import_info;
+        ai.allocationSize = ext->import_size;
+      }
+      else
+      {
+        emi.handleTypes = ext->vk_handle_type;
+        emi.pNext = chain;
+        chain = &emi;
+      }
+      ai.pNext = chain;
+    }
     const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const uint32_t near_type = host && dev_near
       ? mem_type(req.memoryTypeBits, hv | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0) : UINT32_MAX;
@@ -311,6 +362,8 @@ namespace
     dai.buffer = a.buf;
     a.addr = vkGetBufferDeviceAddress(d.dev, &dai);
     a.sys = !(d.mp.memoryTypes[ai.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    a.mem_id = ++g_mem_ids;
+    a.mem_size = (size_t)ai.allocationSize;
     return true;
   }
 
@@ -550,6 +603,7 @@ struct MvgVkStream
   VkPipeline bound = VK_NULL_HANDLE;
   uint64_t bound_prep = 0; // the prepared launch whose descriptors are pushed (vk_record)
   std::vector<std::pair<VkSemaphore, uint64_t>> waits; // for the next submission
+  std::vector<std::pair<VkSemaphore, uint64_t>> sigs;  // more semaphores the next submission signals (exchange layer)
   bool legacy = false; // stream 0
   struct Pending
   {
@@ -778,8 +832,8 @@ struct MvgVkStream
       return xfer_flush();
     // nothing recorded: no submission, unless waits are pending (cudaStreamWaitEvent): an event recorded or a host wait
     // now must include them (the stream's next value then completes only after what it waits for, as on CUDA)
-    if (!cb && (waits.empty() || !rec()))
-      return waits.empty();
+    if (!cb && ((waits.empty() && sigs.empty()) || !rec()))
+      return waits.empty() && sigs.empty();
     // results are visible to the host once the timeline value is reached
     barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
       VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT);
@@ -825,8 +879,21 @@ struct MvgVkStream
     VkTimelineSemaphoreSubmitInfo ti{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
     ti.waitSemaphoreValueCount = (uint32_t)wv.size();
     ti.pWaitSemaphoreValues = wv.data();
-    ti.signalSemaphoreValueCount = 1;
-    ti.pSignalSemaphoreValues = &value;
+    // the stream's timeline, and the exchange layer's semaphores when there are (no allocation otherwise)
+    std::vector<VkSemaphore> ss;
+    std::vector<uint64_t> sv;
+    if (!sigs.empty())
+    {
+      ss.push_back(tl);
+      sv.push_back(value);
+      for (auto &g : sigs)
+      {
+        ss.push_back(g.first);
+        sv.push_back(g.second);
+      }
+    }
+    ti.signalSemaphoreValueCount = sigs.empty() ? 1 : (uint32_t)sv.size();
+    ti.pSignalSemaphoreValues = sigs.empty() ? &value : sv.data();
     VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.pNext = &ti;
     si.waitSemaphoreCount = (uint32_t)ws.size();
@@ -834,8 +901,8 @@ struct MvgVkStream
     si.pWaitDstStageMask = wst.data();
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
-    si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &tl;
+    si.signalSemaphoreCount = sigs.empty() ? 1 : (uint32_t)ss.size();
+    si.pSignalSemaphores = sigs.empty() ? &tl : ss.data();
     VkResult r;
     qi = pick_queue();
     {
@@ -851,6 +918,7 @@ struct MvgVkStream
       return false;
     }
     waits.clear();
+    sigs.clear();
     submitted = value;
     inflight.push_back({ cb, value, std::move(rec_stage), std::move(rec_prof) });
     rec_stage.clear();
@@ -1319,6 +1387,25 @@ namespace
     vkEnumerateDeviceExtensionProperties(d.pd, nullptr, &ne, ext.data());
     d.budget = has_ext(ext, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     d.host_import = has_ext(ext, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    // exchange layer (mvg_vk_ext.cpp): memory and timeline semaphores shared with other APIs by OS handles, where the
+    // device has the extensions; the device's UUIDs identify it to them
+#ifdef _WIN32
+    const char *ext_mem_name = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
+    const char *ext_sem_name = VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
+#else
+    const char *ext_mem_name = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+    const char *ext_sem_name = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
+#endif
+    d.ext_mem = has_ext(ext, ext_mem_name);
+    d.ext_sem = has_ext(ext, ext_sem_name);
+    {
+      VkPhysicalDeviceIDProperties idp{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+      VkPhysicalDeviceProperties2 p2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+      p2.pNext = &idp;
+      vkGetPhysicalDeviceProperties2(d.pd, &p2);
+      std::memcpy(d.dev_uuid, idp.deviceUUID, 16);
+      std::memcpy(d.drv_uuid, idp.driverUUID, 16);
+    }
     // cooperative matrices: kernels with a <name>_cm variant (int8 16 x 8 x 32 products, e.g. the NNEDI3 predictor)
     // run that one where the device has the shape (MVG_VK_COOP=0: never)
     const bool coop_ext = has_ext(ext, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) && !(std::getenv("MVG_VK_COOP") &&
@@ -1519,6 +1606,10 @@ namespace
       en.push_back(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
     if (d.fault)
       en.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    if (d.ext_mem)
+      en.push_back(ext_mem_name);
+    if (d.ext_sem)
+      en.push_back(ext_sem_name);
     VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.pNext = &e2;
     di.queueCreateInfoCount = d.nxq ? 2 : 1;
@@ -3631,4 +3722,114 @@ cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t a, cudaEvent_t b)
 cudaError_t cudaLaunchKernel(const void *, dim3, dim3, void **, size_t, cudaStream_t)
 {
   return fail(cudaErrorNotSupported);
+}
+
+// ---- exchange layer internals (mvg_vk_ext.cpp) -------------------------------------------------------------------------
+namespace mvg
+{
+  namespace vk
+  {
+    namespace core
+    {
+      bool dev_info(DevInfo &out, std::string *why)
+      {
+        out = DevInfo();
+        if (!ready())
+        {
+          if (why)
+            *why = D().lost ? "the Vulkan device was lost" : D().why;
+          return false;
+        }
+        const Dev &d = D();
+        out.inst = (void *)d.inst;
+        out.pd = (void *)d.pd;
+        out.dev = (void *)d.dev;
+        out.ext_mem = d.ext_mem;
+        out.ext_sem = d.ext_sem;
+        std::memcpy(out.device_uuid, d.dev_uuid, 16);
+        std::memcpy(out.driver_uuid, d.drv_uuid, 16);
+        return true;
+      }
+
+      bool alloc_ext(size_t bytes, const ExtMem &ext, Buf &out)
+      {
+        out = Buf();
+        if (!ready() || !D().ext_mem)
+          return false;
+        Alloc *a = new Alloc;
+        if (!make_buffer(*a, bytes, false, false, &ext))
+        {
+          delete a;
+          return false;
+        }
+        {
+          std::lock_guard<std::mutex> lk(D().amu);
+          D().by_addr[a->addr] = a;
+        }
+        out.addr = a->addr;
+        out.mem_id = a->mem_id;
+        out.mem_size = a->mem_size;
+        out.mem = (void *)a->mem;
+        return true;
+      }
+
+      bool free_ext(uint64_t addr)
+      {
+        return cudaFree((void *)(uintptr_t)addr) == cudaSuccess;
+      }
+
+      bool find(const void *p, Buf &out, size_t &offset)
+      {
+        out = Buf();
+        offset = 0;
+        if (!p || !ready())
+          return false;
+        VkDeviceSize off = 0;
+        Alloc *a = find_dev(p, off);
+        if (!a)
+          return false;
+        out.addr = a->addr;
+        out.mem_id = a->mem_id;
+        out.mem_size = a->mem_size;
+        out.mem = (void *)a->mem;
+        offset = (size_t)off;
+        return true;
+      }
+
+      bool stream_wait(cudaStream_t st, void *sem, uint64_t value)
+      {
+        if (!ready() || !sem)
+          return false;
+        MvgVkStream *s = S(st);
+        std::lock_guard<std::mutex> lk(s->m);
+        // copies queued for a copy engine come before the wait
+        if (!s->xpend.empty() && !s->submit())
+          return false;
+        for (auto &w : s->waits)
+          if (w.first == (VkSemaphore)sem)
+          {
+            w.second = std::max(w.second, value);
+            return true;
+          }
+        s->waits.push_back({ (VkSemaphore)sem, value });
+        return true;
+      }
+
+      bool stream_signal(cudaStream_t st, void *sem, uint64_t value)
+      {
+        if (!ready() || !sem)
+          return false;
+        MvgVkStream *s = S(st);
+        std::lock_guard<std::mutex> lk(s->m);
+        // what is recorded or queued goes out first; then a submission (ordered after it on the stream's timeline)
+        // that also signals sem
+        if (!s->submit())
+          return false;
+        s->sigs.push_back({ (VkSemaphore)sem, value });
+        const bool ok = s->submit();
+        s->sigs.clear();
+        return ok;
+      }
+    }
+  }
 }

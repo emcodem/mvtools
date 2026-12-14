@@ -4,8 +4,9 @@
 
 .DESCRIPTION
   Output (-Out, default <repo>\build\win-x64\bin): mvtools2.dll, DePan.dll, DePanEstimate.dll, mvtools_vsbridge.dll,
-  cudafilters.dll, splatfps.dll, CudaConvolution.dll, mvtools_cuda.dll (when a CUDA 12 toolkit and the MSVC 14.4x
-  toolset are found; without it CudaConvolution.dll is the CPU-only build).
+  cudafilters.dll, splatfps.dll, CudaConvolution.dll, mvtools_gpu.dll (the GPU library, Vulkan, every vendor),
+  mvtools_nvhw.dll (NVIDIA hardware engines, no CUDA toolkit needed). With -CudaReference also mvtools_cuda.dll, the CUDA
+  reference library for developers (needs a CUDA 12 toolkit and the MSVC 14.4x toolset; MVTOOLS_GPU_BACKEND=cuda loads it).
 
   Tools are taken from the parameters, else from the environment, else from the usual install locations:
     MSVC     newest Visual Studio / Build Tools with the C++ workload (vswhere); vcvars64.bat is run here. With CUDA the
@@ -15,22 +16,21 @@
     NASM     -Nasm, %NASMPATH%, the PATH, Visual Studio's VC folder, %ProgramFiles%\NASM
     nvcc     CUDA 12.8 .. 12.x only (12.9 recommended; CUDA 13 has no Pascal / Volta targets): -Nvcc, %CUDA_PATH_V12_9%,
              %CUDA_PATH_V12_8%, the newest 12.x under "NVIDIA GPU Computing Toolkit", %CUDA_PATH%, the PATH;
-             -NoCuda skips mvtools_cuda
-    slangc   with CUDA: the GPU kernels are compiled from Slang at build time (nothing of Slang is needed at run time):
+             only used with -CudaReference
+    slangc   the GPU kernels are compiled from Slang at build time (nothing of Slang is needed at run time):
              %SLANG_DIR%\bin, the PATH, else CMake downloads the pinned release into the build folder
              (cmake/MvtoolsSlang.cmake; -CMakeArgs -DMVTOOLS_SLANG_DOWNLOAD=OFF disables, -DSLANGC_EXECUTABLE=... sets it)
 
 .EXAMPLE
   .\build_windows.ps1
-  .\build_windows.ps1 -BuildDir C:\tmp\b -CudaArch 120-real           # mvtools_cuda for the local RTX 50xx only, faster
-  .\build_windows.ps1 -CudaArchSet full       # releases: machine code for every architecture (default nightly:
-                                                # one per GPU generation, ~30 % less build time)
-  .\build_windows.ps1 -CudaArch 61-virtual      # Pascal code only, JIT-compiled for the local GPU (tests those paths)
-  .\build_windows.ps1 -NoCuda                    # CPU plugins + bridge + cudafilters only, about 1 minute
+  .\build_windows.ps1 -CudaReference -BuildDir C:\tmp\b -CudaArch 120-real   # + mvtools_cuda for the local RTX 50xx only
+  .\build_windows.ps1 -CudaReference -CudaArchSet full   # mvtools_cuda with machine code for every architecture
+                                                # (default nightly: one per GPU generation, ~30 % less build time)
+  .\build_windows.ps1 -CudaReference -CudaArch 61-virtual   # Pascal code only, JIT-compiled for the local GPU
   .\build_windows.ps1 -Fresh                     # wipe the build folder first (-Clean is the old name of it)
-  .\build_windows.ps1 -CudaArchSet full -Target mvtools_cuda   # only these CMake targets (their DLLs are copied to
-                                                # -Out); split builds: one PC builds mvtools_cuda, another the rest
-                                                # with -NoCuda -VcvarsVer 14.44 (the toolset a CUDA build uses)
+  .\build_windows.ps1 -CudaReference -CudaArchSet full -Target mvtools_cuda   # only these CMake targets (their DLLs are
+                                                # copied to -Out); split builds: one PC builds mvtools_cuda, another
+                                                # the rest without -CudaReference (-VcvarsVer 14.44 = the CUDA toolset)
 
   The build folder is reused: only changed sources rebuild. It holds build_stamp.txt (source tree, arguments, versions
   of cl / MSVC toolset, nvcc, slangc, CMake, Ninja, NASM), written after a successful build. When the stamp is missing
@@ -49,7 +49,9 @@ param(
   [string]$CudaArch = '',
   [ValidateSet('nightly', 'full')][string]$CudaArchSet = 'nightly',
   [string]$VcvarsVer = '',
-  [switch]$NoCuda,
+  # also build the CUDA reference library mvtools_cuda (developer builds; not part of releases)
+  [switch]$CudaReference,
+  [switch]$NoCuda, # no effect: the default build has no CUDA library any more (kept so that old command lines work)
   [switch]$NoVapourSynth,
   [Alias('Clean')][switch]$Fresh,
   [string[]]$Target = @(),
@@ -82,7 +84,7 @@ if (-not $vsPath) { throw 'No Visual Studio / Build Tools with the C++ x64 tools
 
 # --- CUDA 12 (before MSVC: it decides the toolset) --------------------------------------------------------------------
 $cudaArgs = @()
-if ($NoCuda) {
+if (-not $CudaReference) {
   $cudaArgs += '-DMVTOOLS_CUDA=OFF'
 } else {
   if ($Nvcc) {
@@ -180,6 +182,7 @@ $stamp = [ordered]@{
   builddir    = $BuildDir
   out         = $Out
   config      = $Config
+  cudareference = "$([bool]$CudaReference)"
   cuda        = ($cudaArgs -join ' ')
   vapoursynth = ($vsArgs -join ' ')
   cmakeargs   = ($CMakeArgs -join ' ')

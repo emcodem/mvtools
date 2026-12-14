@@ -35,7 +35,7 @@ $log = Join-Path $dir ("bench_chain_{0}_{1}.txt" -f $env:COMPUTERNAME, (Get-Date
 function Out-Log([string]$s) { Write-Host $s; Add-Content -Path $log -Value $s }
 
 foreach ($f in 'QTGMC_gpu_load.avsi', 'scripts\QTGMC_gpu.avsi', 'plugins\CudaConvolution.dll', 'plugins\splatfps.dll',
-               'plugins\LSMASHSource.dll', 'plugins\mvtools_cuda.dll') {
+               'plugins\LSMASHSource.dll', 'plugins\mvtools_gpu.dll') {
   if (-not (Test-Path (Join-Path $dir $f))) { throw "$f missing (run this script from the benchmark package folder)" }
 }
 if ($Nvof -and -not (Select-String -Path (Join-Path $dir 'scripts\QTGMC_gpu.avsi') -Pattern 'QTGMC_gpu_nvof' -SimpleMatch -Quiet)) {

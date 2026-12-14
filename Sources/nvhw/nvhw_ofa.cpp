@@ -1,19 +1,26 @@
-// NVOFA sessions (mvcuda_nvofa.h). The SDK headers (third_party/nvof, NVIDIA, BSD-3) only
-// declare types; nvofapi64.dll (Linux: libnvidia-opticalflow.so.1) is loaded at run time, so the library has no new link
-// dependency and works without it.
-#include "mvcuda_nvofa.h"
+// NVOFA sessions (nvhw_ofa.h). The SDK headers (third_party/nvof, NVIDIA, BSD-3) only declare types; nvofapi64.dll
+// (Linux: libnvidia-opticalflow.so.1) is loaded at run time, so the library has no link dependency on it.
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#endif
+#include "nvhw_ofa.h"
+#include "nvhw_cu.hpp"
 
 #include "third_party/nvof/nvOpticalFlowCuda.h"
 
 #include "dyn_lib.h"
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
 
-namespace mvc_nvofa
+namespace nvhw_ofa
 {
   namespace
   {
@@ -28,10 +35,8 @@ namespace mvc_nvofa
     std::mutex g_mutex;
     NV_OF_CUDA_API_FUNCTION_LIST g_f;
     int g_loaded = 0; // 0 not tried, 1 ok, -1 failed
+    std::string g_load_err;
     std::vector<Session *> g_pool;
-
-    typedef CUresult(CUDAAPI *PFN_ctx_get)(CUcontext *);
-    PFN_ctx_get g_ctx_get = nullptr;
 
     bool load_locked()
     {
@@ -41,30 +46,27 @@ namespace mvc_nvofa
       void *m = dynlib::open(dynlib::nvofa_lib_name);
       if (!m)
       {
-        fprintf(stderr, "mvcuda nvofa: %s not found (%s)\n", dynlib::nvofa_lib_name, dynlib::last_error().c_str());
+        g_load_err = std::string(dynlib::nvofa_lib_name) + " not found (" + dynlib::last_error() + ")";
         return false;
       }
       typedef NV_OF_STATUS(NVOFAPI * PFN_create)(uint32_t, NV_OF_CUDA_API_FUNCTION_LIST *);
       auto create = (PFN_create)dynlib::symbol(m, "NvOFAPICreateInstanceCuda");
-      cudaDriverEntryPointQueryResult q;
-      if (!create || create(NV_OF_API_VERSION, &g_f) != NV_OF_SUCCESS
-        || cudaGetDriverEntryPointByVersion("cuCtxGetCurrent", (void **)&g_ctx_get, 12000, cudaEnableDefault, &q) != cudaSuccess
-        || !g_ctx_get)
+      if (!create || create(NV_OF_API_VERSION, &g_f) != NV_OF_SUCCESS)
       {
-        fprintf(stderr, "mvcuda nvofa: NvOFAPICreateInstanceCuda / cuCtxGetCurrent failed\n");
+        g_load_err = "NvOFAPICreateInstanceCuda failed (driver older than the optical flow API of this build)";
         return false;
       }
       g_loaded = 1;
       return true;
     }
 
-    void report(NvOFHandle h, NV_OF_STATUS s, const char *what)
+    std::string report(NvOFHandle h, NV_OF_STATUS s, const char *what)
     {
       char msg[512] = "";
       uint32_t n = sizeof msg;
       if (h)
         g_f.nvOFGetLastError(h, msg, &n);
-      fprintf(stderr, "mvcuda nvofa: %s failed (status %d) %s\n", what, (int)s, msg);
+      return std::string(what) + " failed (status " + std::to_string((int)s) + ") " + msg;
     }
 
     void destroy(Session *s)
@@ -77,27 +79,28 @@ namespace mvc_nvofa
         g_f.nvOFDestroyGPUBufferCuda(p->b_out);
       if (p->h)
         g_f.nvOFDestroy(p->h);
+      if (s->stream)
+        nvhw::g_cu.StreamDestroy(s->stream);
       delete p;
       delete s;
     }
 
-    Session *create_session(int width, int height, int level)
+    Session *create_session(int width, int height, int level, std::string &err)
     {
-      CUcontext ctx = nullptr;
-      g_ctx_get(&ctx);
-      if (!ctx)
-      {
-        fprintf(stderr, "mvcuda nvofa: no current CUDA context\n");
-        return nullptr;
-      }
       Session *s = new Session();
       Priv *p = new Priv();
       s->priv = p;
       p->level = level;
-      NV_OF_STATUS r = g_f.nvCreateOpticalFlowCuda(ctx, &p->h);
+      if (nvhw::g_cu.StreamCreate(&s->stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS)
+      {
+        err = "cuStreamCreate failed";
+        destroy(s);
+        return nullptr;
+      }
+      NV_OF_STATUS r = g_f.nvCreateOpticalFlowCuda(nvhw::ctx(), &p->h);
       if (r)
       {
-        report(nullptr, r, "nvCreateOpticalFlowCuda");
+        err = report(nullptr, r, "nvCreateOpticalFlowCuda");
         destroy(s);
         return nullptr;
       }
@@ -110,7 +113,7 @@ namespace mvc_nvofa
       ip.perfLevel = (NV_OF_PERF_LEVEL)level;
       if ((r = g_f.nvOFInit(p->h, &ip)) != NV_OF_SUCCESS)
       {
-        report(p->h, r, "nvOFInit");
+        err = report(p->h, r, "nvOFInit");
         destroy(s);
         return nullptr;
       }
@@ -128,38 +131,37 @@ namespace mvc_nvofa
         r = g_f.nvOFGPUBufferGetStrideInfo(p->b_out, &so);
       if (r)
       {
-        report(p->h, r, "buffer creation");
+        err = report(p->h, r, "buffer creation");
         destroy(s);
         return nullptr;
       }
       for (int i = 0; i < 2; i++)
-        s->in[i] = (uint8_t *)g_f.nvOFGPUBufferGetCUdeviceptr(p->b_in[i]);
+        s->in[i] = g_f.nvOFGPUBufferGetCUdeviceptr(p->b_in[i]);
       s->in_pitch = si.strideInfo[0].strideXInBytes;
-      s->flow = (const short2 *)g_f.nvOFGPUBufferGetCUdeviceptr(p->b_out);
+      s->flow = g_f.nvOFGPUBufferGetCUdeviceptr(p->b_out);
       s->flow_pitch = so.strideInfo[0].strideXInBytes;
       s->width = width;
       s->height = height;
-      s->grid = grid;
       s->gw = gw;
       s->gh = gh;
       return s;
     }
-  }
 
-  namespace
-  {
     int perf_level(int preset)
     {
       return preset == 1 ? (int)NV_OF_PERF_LEVEL_FAST : preset == 3 ? (int)NV_OF_PERF_LEVEL_SLOW : (int)NV_OF_PERF_LEVEL_MEDIUM;
     }
   }
 
-  Session *acquire(int width, int height, int preset)
+  Session *acquire(int width, int height, int preset, std::string &err)
   {
     const int level = perf_level(preset);
     std::lock_guard<std::mutex> lk(g_mutex);
     if (!load_locked())
+    {
+      err = g_load_err;
       return nullptr;
+    }
     for (Session *s : g_pool)
     {
       Priv *p = (Priv *)s->priv;
@@ -169,7 +171,7 @@ namespace mvc_nvofa
         return s;
       }
     }
-    Session *s = create_session(width, height, level);
+    Session *s = create_session(width, height, level, err);
     if (s)
     {
       ((Priv *)s->priv)->busy = true;
@@ -178,13 +180,13 @@ namespace mvc_nvofa
     return s;
   }
 
-  int execute(Session *s, cudaStream_t st)
+  int execute(Session *s, std::string &err)
   {
     Priv *p = (Priv *)s->priv;
-    NV_OF_STATUS r = g_f.nvOFSetIOCudaStreams(p->h, (CUstream)st, (CUstream)st);
+    NV_OF_STATUS r = g_f.nvOFSetIOCudaStreams(p->h, (CUstream)s->stream, (CUstream)s->stream);
     if (r)
     {
-      report(p->h, r, "nvOFSetIOCudaStreams");
+      err = report(p->h, r, "nvOFSetIOCudaStreams");
       return -2;
     }
     NV_OF_EXECUTE_INPUT_PARAMS ei = {};
@@ -196,27 +198,44 @@ namespace mvc_nvofa
     eo.outputBuffer = p->b_out;
     if ((r = g_f.nvOFExecute(p->h, &ei, &eo)) != NV_OF_SUCCESS)
     {
-      report(p->h, r, "nvOFExecute");
+      err = report(p->h, r, "nvOFExecute");
       return -2;
     }
     return 0;
   }
 
-  bool available()
+  int available(std::string &err)
   {
     static int result = -1; // under g_mutex: -1 not tested, 0 no, 1 yes
+    static std::string why;
     {
       std::lock_guard<std::mutex> lk(g_mutex);
       if (result >= 0)
-        return result > 0;
+      {
+        err = why;
+        return result;
+      }
     }
-    cudaFree(nullptr); // makes the primary context current on this thread
-    Session *s = acquire(160, 128, 2);
+    std::string e;
+    Session *s = acquire(160, 128, 2, e);
     std::lock_guard<std::mutex> lk(g_mutex);
     if (s)
       ((Priv *)s->priv)->busy = false;
     result = s ? 1 : 0;
-    return s != nullptr;
+    why = e;
+    err = e;
+    return result;
+  }
+
+  void shutdown()
+  {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (g_pool.empty())
+      return;
+    nvhw::CtxGuard cg;
+    for (Session *s : g_pool)
+      destroy(s);
+    g_pool.clear();
   }
 
   void release(Session *s)

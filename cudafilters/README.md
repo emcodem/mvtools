@@ -5,9 +5,9 @@ QTGMC uses, plus fused QTGMC stages. Every filter is bit-exact with the CPU filt
 CPU filter chain too: it makes a frame the GPU cannot make (uploaded again, the output stays token frames). A filter that
 cannot run on the GPU at all (no device or library, format or settings not covered) stops with an error at creation,
 unless `global cuda_cpu_fallback = true` or the environment variable `CUDA_CPU_FALLBACK=1` is set: then it runs that CPU
-chain and returns normal frames. The kernels live in `mvtools_cuda.dll`
+chain and returns normal frames. The kernels live in `mvtools_gpu.dll` (Vulkan, the default; the local `mvtools_cuda.dll` reference build is the CUDA alternative)
 (`..\Sources\cuda`); this plugin loads it from its own folder at run time, so `cudafilters.dll`, `mvtools2.dll` and
-`mvtools_cuda.dll` must sit in one folder and come from one build (library API version check).
+`mvtools_gpu.dll` must sit in one folder and come from one build (library API version check).
 
 GPU filters return *token frames* (also for normal input, which they upload themselves): ordinary AviSynth frames whose
 first luma row holds a `MvCudaTokenHeader` while the picture stays in device memory. `CudaDownload` turns them back into

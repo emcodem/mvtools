@@ -13,8 +13,9 @@ Needs: ffmpeg with AviSynth input (ffmpeg.exe next to this script, in the UConve
 else -FFmpeg <path>); AviSynth+ 3.7 or newer, x64, with AviSynth.dll in System32 or next to ffmpeg.exe; for the GPU
 stages an NVIDIA GPU with a current driver. Both ffmpeg checks run first, before anything else.
 
--Backend: the GPU library the GPU stages run on: CUDA (mvtools_cuda.dll), Vulkan (mvtools_gpu.dll) or both, one
-after the other per stage (default). The stages that use NVIDIA hardware units (_nvof, _nvenc) run on CUDA only.
+-Backend: the GPU library the GPU stages run on: Vulkan (mvtools_gpu.dll, the default; "both" is the same unless a local
+mvtools_cuda.dll reference build sits in the UConvert folder, then it runs too, one after the other per stage) or cuda
+(needs that reference DLL). The stages that use NVIDIA hardware units (_nvof, _nvenc) need an NVIDIA GPU and mvtools_nvhw.dll.
 #>
 param(
   [string]$FFmpeg = "",
@@ -494,7 +495,8 @@ function Time-Stage([string]$avs) {
 
 # ---- GPU libraries: the backend and device each one uses on this machine (GpuDeviceList names both on stderr).
 # MVTOOLS_GPU_BACKEND is set in this process only; ffmpeg inherits it.
-$backends = if ($Backend -eq "both") { @("cuda", "vulkan") } else { @($Backend) }
+$cudaDll = Get-ChildItem -Path $ucDir -Filter "mvtools_cuda.dll" -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 1
+$backends = if ($Backend -eq "both") { if ($cudaDll) { @("vulkan", "cuda") } else { @("vulkan") } } else { @($Backend) }
 $beInfo = [ordered]@{}
 foreach ($be in $backends) {
   $env:MVTOOLS_GPU_BACKEND = $be
@@ -518,7 +520,6 @@ $host_.gpu_backends = $beInfo
 $results = @()
 $t0 = Get-Date
 foreach ($s in $run) {
-  $hwUnit = $s.nvof -or $s.nvenc
   $stageBe = if ($s.name -eq "chain_cpu") { @("cpu") } else { $backends }
   foreach ($be in $stageBe) {
     $res = [ordered]@{ stage = $s.name; backend = $be; what = $s.desc }
@@ -527,9 +528,6 @@ foreach ($s in $run) {
     if ($be -ne "cpu" -and -not $beInfo[$be].ok) {
       $res.ok = $false
       $res.skipped = "$be not usable: $($beInfo[$be].error)"
-    } elseif ($hwUnit -and $be -ne "cuda") {
-      $res.ok = $false
-      $res.skipped = "NVIDIA hardware unit, CUDA only"
     }
     if ($res.skipped) {
       Write-Host ("  {0,-14} {1,-6} skipped: {2}" -f $s.name, $be, $res.skipped) -ForegroundColor Yellow
@@ -545,7 +543,7 @@ foreach ($s in $run) {
       Write-Host ("  {0,-14} {1,-6} FAILED: {2}" -f $s.name, $be, $res.error) -ForegroundColor Red
     } elseif (($s.nvof -and $plan -notmatch 'nvof') -or ($s.nvenc -and $plan -notmatch 'nvenc')) {
       $res.ok = $false
-      $res.skipped = if ($s.nvof) { "no NVIDIA optical flow accelerator on this GPU (Turing or newer)" }
+      $res.skipped = if ($s.nvof) { "no NVIDIA optical flow accelerator on this GPU (Turing or newer) or mvtools_nvhw.dll missing" }
                      else { "no NVENC motion estimation (nvencmv.dll missing, or a GPU older than Pascal)" }
       Write-Host ("  {0,-14} {1,-6} skipped: {2}" -f $s.name, $be, $res.skipped) -ForegroundColor Yellow
     } else {

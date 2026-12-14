@@ -1,5 +1,5 @@
-// NVENC motion-estimation-only sessions (mvcuda_nvenc.h). The SDK header only declares types; the driver's encoder
-// library is loaded at run time, so mvtools_cuda gets no new link dependency and works without it.
+// NVENC motion-estimation-only sessions (nvhw_enc.h). The SDK header only declares types; the driver's encoder
+// library is loaded at run time, so mvtools_nvhw has no link dependency on it and works without it.
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -8,17 +8,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #endif
-#include "mvcuda_nvenc.h"
+#include "nvhw_enc.h"
+#include "nvhw_cu.hpp"
 
-#ifdef __NVCC__
-#pragma nv_diag_suppress 108 // signed one-bit fields in the SDK header
-#endif
 #include "third_party/nvenc/nvEncodeAPI.h"
 
 #include "dyn_lib.h"
-
-#include <cuda.h>
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <condition_variable>
@@ -26,9 +21,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
-namespace mvc_nvenc
+namespace nvhw_enc
 {
   namespace
   {
@@ -39,6 +35,7 @@ namespace mvc_nvenc
       NV_ENC_OUTPUT_PTR mv = nullptr;
       bool used = false; // the encoder has run since it was opened
       bool busy = false;
+      CUstream stream = nullptr; // copies into the pictures; created with the session
       std::vector<NVENC_EXTERNAL_ME_HINT> hints;
     };
 
@@ -49,9 +46,6 @@ namespace mvc_nvenc
     std::string g_load_err;
     std::vector<Session *> g_pool;
     int g_open = 0; // sessions with an open encoder or being opened
-
-    typedef CUresult(CUDAAPI *PFN_ctx_get)(CUcontext *);
-    PFN_ctx_get g_ctx_get = nullptr;
 
     int pool_cap()
     {
@@ -95,12 +89,9 @@ namespace mvc_nvenc
       }
       std::memset(&g_f, 0, sizeof g_f);
       g_f.version = NV_ENCODE_API_FUNCTION_LIST_VER;
-      cudaDriverEntryPointQueryResult q;
-      if (create(&g_f) != NV_ENC_SUCCESS
-        || cudaGetDriverEntryPointByVersion("cuCtxGetCurrent", (void **)&g_ctx_get, 12000, cudaEnableDefault, &q) != cudaSuccess
-        || !g_ctx_get)
+      if (create(&g_f) != NV_ENC_SUCCESS)
       {
-        g_load_err = "NvEncodeAPICreateInstance / cuCtxGetCurrent failed";
+        g_load_err = "NvEncodeAPICreateInstance failed";
         return false;
       }
       g_loaded = 1;
@@ -144,11 +135,10 @@ namespace mvc_nvenc
     {
       Priv *p = (Priv *)s->priv;
       const Config &c = s->cfg;
-      CUcontext ctx = nullptr;
-      g_ctx_get(&ctx);
+      CUcontext ctx = nvhw::ctx();
       if (!ctx)
       {
-        err = "no current CUDA context";
+        err = "no CUDA context";
         return false;
       }
       const GUID codec = c.hevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
@@ -230,7 +220,7 @@ namespace mvc_nvenc
         rr.width = (uint32_t)c.width;
         rr.height = (uint32_t)c.height;
         rr.pitch = (uint32_t)s->pitch;
-        rr.resourceToRegister = s->pic[i];
+        rr.resourceToRegister = (void *)(uintptr_t)s->pic[i];
         rr.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
         rr.bufferUsage = NV_ENC_INPUT_IMAGE;
         if ((r = g_f.nvEncRegisterResource(p->enc, &rr)) != NV_ENC_SUCCESS)
@@ -259,7 +249,9 @@ namespace mvc_nvenc
       close_enc(s);
       for (auto &b : s->pic)
         if (b)
-          cudaFree(b);
+          nvhw::g_cu.MemFree(b);
+      if (((Priv *)s->priv)->stream)
+        nvhw::g_cu.StreamDestroy(((Priv *)s->priv)->stream);
       delete (Priv *)s->priv;
       delete s;
     }
@@ -271,25 +263,33 @@ namespace mvc_nvenc
       s->priv = new Priv();
       s->gw = c.hevc ? (c.width + 7) / 8 : (c.width + 15) / 16 * 2;
       s->gh = c.hevc ? (c.height + 7) / 8 : (c.height + 15) / 16 * 2;
-      for (int i = 0; i <= c.slots; i++) // slot c.slots: flat grey (reset runs)
+      if (nvhw::g_cu.StreamCreate(&((Priv *)s->priv)->stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS)
       {
-        void *b = nullptr;
-        size_t pitch = 0;
-        if (cudaMallocPitch(&b, &pitch, (size_t)c.width, (size_t)c.height * 3 / 2) != cudaSuccess
-          || cudaMemset2D((uint8_t *)b + (i == c.slots ? 0 : pitch * c.height), pitch, 128, (size_t)c.width,
-               (size_t)(i == c.slots ? c.height * 3 / 2 : c.height / 2)) != cudaSuccess)
-        {
-          cudaGetLastError();
-          if (b)
-            cudaFree(b);
-          err = "out of device memory for the NVENC pictures";
-          destroy(s);
-          return nullptr;
-        }
-        s->pic[i] = (uint8_t *)b;
-        s->pitch = pitch;
+        err = "cannot create a CUDA stream for the NVENC session";
+        destroy(s);
+        return nullptr;
       }
-      if (cudaDeviceSynchronize() != cudaSuccess || !open_enc(s, err))
+      CUstream st = ((Priv *)s->priv)->stream;
+      bool ok = true;
+      for (int i = 0; ok && i <= c.slots; i++) // slot c.slots: flat grey (reset runs)
+      {
+        CUdeviceptr b = 0;
+        size_t pitch = 0;
+        ok = nvhw::g_cu.MemAllocPitch(&b, &pitch, (size_t)c.width, (size_t)c.height * 3 / 2, 4) == CUDA_SUCCESS;
+        if (!ok)
+          err = "out of device memory for the NVENC pictures";
+        else
+        {
+          s->pic[i] = b;
+          s->pitch = pitch;
+          const bool flat = i == c.slots;
+          ok = nvhw::g_cu.MemsetD2D8Async(b + (flat ? 0 : pitch * (size_t)c.height), pitch, 128, (size_t)c.width,
+                 (size_t)(flat ? c.height * 3 / 2 : c.height / 2), st) == CUDA_SUCCESS;
+        }
+      }
+      if (ok)
+        ok = nvhw::g_cu.StreamSynchronize(st) == CUDA_SUCCESS && open_enc(s, err);
+      if (!ok)
       {
         if (err.empty())
           err = "CUDA error while preparing the NVENC pictures";
@@ -490,6 +490,16 @@ namespace mvc_nvenc
         err = status(p->enc, r, "nvEncRunMotionEstimationOnly");
         rc = -2;
       }
+      else
+      {
+#ifndef _WIN32
+        // atexit handlers run last-registered first: this one runs before those the driver libraries registered while
+        // the encoder was created and used, so the sessions are closed while the driver is still fully alive. (Windows:
+        // the process ends the driver's threads itself; a handler run at library detach there crashes the exit.)
+        static std::once_flag once;
+        std::call_once(once, [] { std::atexit([] { shutdown(); }); });
+#endif
+      }
     }
     if (!rc)
     {
@@ -518,6 +528,24 @@ namespace mvc_nvenc
     return rc;
   }
 
+  void shutdown()
+  {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (g_pool.empty())
+      return;
+    nvhw::CtxGuard cg;
+    for (Session *s : g_pool)
+      destroy(s);
+    g_pool.clear();
+    g_open = 0;
+    g_cv.notify_all();
+  }
+
+  CUstream stream(Session *s)
+  {
+    return ((Priv *)s->priv)->stream;
+  }
+
   void release(Session *s)
   {
     if (!s)
@@ -540,7 +568,6 @@ namespace mvc_nvenc
         return result[hevc];
       }
     }
-    cudaFree(nullptr); // makes the primary context current on this thread
     Config c;
     c.width = 160;
     c.height = 128;

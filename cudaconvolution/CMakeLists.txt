@@ -97,7 +97,7 @@ endif()
 # VapourSynth bridge) next to the plugin after each build, so this build folder can be loaded and tested in place. Only
 # targets of this configuration (none in the standalone build).
 set(_cc_runtime_cmds "")
-foreach(_t mvtools_cuda mvtools_gpu cudafilters mvtools_vsbridge)
+foreach(_t mvtools_cuda mvtools_gpu mvtools_nvhw cudafilters mvtools_vsbridge)
   if(TARGET ${_t})
     add_dependencies(CudaConvolution ${_t})
     list(APPEND _cc_runtime_cmds COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${_t}>"

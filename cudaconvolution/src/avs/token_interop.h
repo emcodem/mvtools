@@ -5,7 +5,7 @@
 // A token frame is an ordinary AviSynth frame whose luma row 0 holds a small header (magic, token, producer, frame
 // number, format); the picture lives in device memory, owned by the registry in the GPU library. Nothing links against
 // that library: it is opened from CudaConvolution's folder by the rule every GPU plugin of this package follows
-// (MVTOOLS_GPU_BACKEND, else mvtools_cuda when it has a device, else mvtools_gpu), so all plugins of a process share
+// (mvtools_gpu, or mvtools_cuda with MVTOOLS_GPU_BACKEND=cuda), so all plugins of a process share
 // one device and one registry. Without it CudaConvolution runs on the CPU only (cpu=true), and a token frame it cannot
 // read is an error, never picture data. The library is accepted only with a token API this file knows (see Registry).
 #include <atomic>
@@ -95,7 +95,7 @@ class Registry {
   decltype(&mvcuda_conv_free) conv_free_ = nullptr;
   decltype(&mvcuda_conv_run) conv_run_ = nullptr;
   decltype(&mvcuda_conv_poly_create) conv_poly_create_ = nullptr;
-  const char* lib_name_ = "mvtools_cuda.dll";
+  const char* lib_name_ = "mvtools_gpu.dll";
   bool vulkan_ = false;
 };
 

@@ -38,18 +38,18 @@ namespace cf
       return;
     }
     // the same file mvtools2 loads: one process-wide instance, so both plugins share one frame registry
-    // (mvtools_cuda, or mvtools_gpu when CUDA has no device: dyn_lib.h open_gpu)
-    const char *lib_name = dynlib::cuda_lib_name;
+    // (mvtools_gpu, or mvtools_cuda with MVTOOLS_GPU_BACKEND=cuda: dyn_lib.h open_gpu)
+    const char *lib_name = dynlib::gpu_lib_name;
     void *lib = dynlib::open_gpu(dir, &lib_name);
     if (!lib)
     {
-#ifdef _WIN32
-      why = "mvtools_cuda.dll was not found or could not be loaded from the plugin folder";
-#else
-      why = "libmvtools_cuda.so was not found or could not be loaded from the plugin folder";
-#endif
+      why = !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error().c_str()
+        : std::strcmp(lib_name, dynlib::gpu_lib_name) == 0
+          ? "mvtools_gpu was not found or could not be loaded from the plugin folder"
+          : "mvtools_cuda was not found or could not be loaded from the plugin folder";
       if (log_enabled())
-        std::fprintf(stderr, "cudafilters: %s not loaded (%s)\n", dynlib::cuda_lib_name, dynlib::last_error().c_str());
+        std::fprintf(stderr, "cudafilters: %s not loaded (%s)\n", lib_name,
+          !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error().c_str() : dynlib::last_error().c_str());
       return;
     }
     auto version = reinterpret_cast<int (*)()>(dynlib::symbol(lib, "mvcuda_api_version"));

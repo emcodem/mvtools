@@ -2,11 +2,6 @@
 
 #include "mvcuda.h"
 #include "mvcuda_internal.h"
-#ifndef MVG_VULKAN // the Vulkan library (mvtools_gpu) has its own information entries and no NVIDIA engines
-#include "mvcuda_nvofa.h"
-#include "mvcuda_nvenc.h"
-#endif
-
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -223,38 +218,23 @@ extern "C" int mvcuda_analyse_token(const MvCudaSuperParams *sp, const MvCudaAna
 }
 
 #ifndef MVG_VULKAN
-extern "C" int mvcuda_nvof_token_8(const MvCudaSuperParams *, const MvCudaNvofParams *, unsigned long long, unsigned long long, int *, int);
-extern "C" int mvcuda_nvof_token_16(const MvCudaSuperParams *, const MvCudaNvofParams *, unsigned long long, unsigned long long, int *, int);
-
-extern "C" int mvcuda_nvof_token(const MvCudaSuperParams *sp, const MvCudaNvofParams *np, unsigned long long src_token,
-  unsigned long long ref_token, int *payload, int payload_words)
+// The optical flow accelerator and the encoder motion estimation live in the Vulkan library (mvtools_gpu with
+// mvtools_nvhw); this reference library has no implementation of them.
+extern "C" int mvcuda_nvof_token(const MvCudaSuperParams *, const MvCudaNvofParams *, unsigned long long, unsigned long long,
+  int *, int)
 {
-  if (!sp)
-    return -4;
-  return sp->bits_per_pixel <= 8
-    ? mvcuda_nvof_token_8(sp, np, src_token, ref_token, payload, payload_words)
-    : mvcuda_nvof_token_16(sp, np, src_token, ref_token, payload, payload_words);
+  return MVCUDA_NEEDS_CPU;
 }
 
 extern "C" int mvcuda_nvof_available(void)
 {
-  return mvc::use_device() && mvc_nvofa::available() ? 1 : 0;
+  return 0;
 }
 
-extern "C" int mvcuda_nvenc_token_8(const MvCudaSuperParams *, const MvCudaNvencParams *, unsigned long long, unsigned long long,
-  const short *, int *, int, short *, int, long long *);
-extern "C" int mvcuda_nvenc_token_16(const MvCudaSuperParams *, const MvCudaNvencParams *, unsigned long long, unsigned long long,
-  const short *, int *, int, short *, int, long long *);
-
-extern "C" int mvcuda_nvenc_token(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, unsigned long long src_token,
-  unsigned long long ref_token, const short *hints, int *payload, int payload_words, short *grid_out, int grid_words,
-  long long *stats)
+extern "C" int mvcuda_nvenc_token(const MvCudaSuperParams *, const MvCudaNvencParams *, unsigned long long,
+  unsigned long long, const short *, int *, int, short *, int, long long *)
 {
-  if (!sp)
-    return -4;
-  return sp->bits_per_pixel <= 8
-    ? mvcuda_nvenc_token_8(sp, ep, src_token, ref_token, hints, payload, payload_words, grid_out, grid_words, stats)
-    : mvcuda_nvenc_token_16(sp, ep, src_token, ref_token, hints, payload, payload_words, grid_out, grid_words, stats);
+  return MVCUDA_NEEDS_CPU;
 }
 
 extern "C" int mvcuda_nvenc_grid(int width, int height, int codec, int half, int *grid_w, int *grid_h)
@@ -268,20 +248,14 @@ extern "C" int mvcuda_nvenc_grid(int width, int height, int codec, int half, int
   return 0;
 }
 
-extern "C" int mvcuda_nvenc_available(int codec, char *why, int why_len)
+extern "C" int mvcuda_nvenc_available(int, char *why, int why_len)
 {
-  std::string err;
-  int r = 0;
-  if (!mvc::use_device())
-    err = "no usable CUDA device";
-  else
-    r = mvc_nvenc::available(codec, err);
   if (why && why_len > 0)
   {
-    std::strncpy(why, err.c_str(), (size_t)why_len - 1);
+    std::strncpy(why, "use the Vulkan library", (size_t)why_len - 1);
     why[why_len - 1] = 0;
   }
-  return r;
+  return 0;
 }
 #endif
 
