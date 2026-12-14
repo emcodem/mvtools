@@ -192,84 +192,204 @@ namespace
   }
 }
 
+
+namespace mvc
+{
+  bool up_copy(void *d, void *pin, size_t bytes, cudaEvent_t *done); // mvcuda_frames.cu
+}
+
+namespace
+{
+  // the window floats once per chroma layout (kept for the process)
+  const float *fdi_windows(int cy)
+  {
+    static std::mutex m;
+    static void *dev[2] = {};
+    std::lock_guard<std::mutex> lk(m);
+    if (!dev[cy - 1])
+    {
+      float win[56] = {};
+      cos2win(8, &win[0]);                 // luma x, y
+      cos2win(8, &win[16]);
+      cos2win(4, &win[32]);                // chroma x
+      cos2win(cy == 1 ? 8 : 4, &win[40]);  // chroma y (step 8 / cy)
+      dev[cy - 1] = mvc::pipe_upload(win, sizeof win);
+    }
+    return (const float *)dev[cy - 1];
+  }
+
+  // a vector set on the device: vb at 0, vf at vstep (256-byte aligned: buffer arguments must be aligned)
+  struct VecSet
+  {
+    void *d = nullptr;
+    size_t bytes = 0, vstep = 0;
+  };
+  std::mutex g_vs_m;
+  std::vector<std::pair<unsigned long long, VecSet>> g_vs;
+  unsigned long long g_vs_next = 1;
+
+  size_t vec_ints(int w, int h) { return (size_t)((w - 16) / 8 + 1) * ((h - 16) / 8 + 1) * 3; }
+
+  // both directions in one pinned buffer and one copy ahead of the pipeline (nullptr directions: zeros)
+  bool vec_put(int w, int h, const int *vb, const int *vf, VecSet &v)
+  {
+    const size_t vbytes = vec_ints(w, h) * sizeof(int);
+    v.vstep = (vbytes + 255) & ~(size_t)255;
+    v.bytes = 2 * v.vstep;
+    v.d = mvc::up_alloc(v.bytes);
+    if (!v.d)
+      return false;
+    unsigned char *pin = (unsigned char *)mvc::pin_alloc(v.bytes);
+    if (pin)
+    {
+      for (int k = 0; k < 2; k++)
+      {
+        const int *s = k ? vf : vb;
+        if (s)
+          std::memcpy(pin + k * v.vstep, s, vbytes);
+        else
+          std::memset(pin + k * v.vstep, 0, vbytes);
+      }
+      if (mvc::up_copy(v.d, pin, v.bytes, nullptr)) // the pinned buffer goes back to its pool after the copy
+        return true;
+      mvc::pin_free(pin, v.bytes); // nothing queued
+    }
+    // fallback: pageable staging through the generic upload
+    std::vector<unsigned char> host(v.bytes, 0);
+    if (vb)
+      std::memcpy(host.data(), vb, vbytes);
+    if (vf)
+      std::memcpy(host.data() + v.vstep, vf, vbytes);
+    mvc::up_free(v.d, v.bytes);
+    v.d = mvc::pipe_upload(host.data(), v.bytes);
+    return v.d != nullptr;
+  }
+
+  // queues the pass on device frames with the vectors at db / df (device)
+  int pass_dev(const MvCudaFdiParams *p, int pass, const unsigned long long frames[4], const int *db, const int *df,
+    unsigned long long producer, int frame, MvCudaTokenHeader *out)
+  {
+    const int w = p->w, h = p->h, cy = p->cy;
+    std::shared_ptr<mvc::DevFrame> fr[4];
+    const int nfr = pass == 1 ? 3 : 4;
+    for (int i = 0; i < nfr; i++)
+    {
+      if (!(fr[i] = mvc::frame_get(frames[i])))
+        return MVCUDA_TOKEN_GONE;
+      if (!fdi_packed(*fr[i], w, h, cy))
+        return -4;
+    }
+    auto dst = mvc::frame_alloc(fr[0]->f);
+    if (!dst)
+      return -2;
+    if (!fdi_packed(*dst, w, h, cy))
+      return -4;
+    mvc_fdi::FdiArgs a = {};
+    a.w = w;
+    a.h = h;
+    a.cy = cy;
+    a.par = p->par;
+    a.use_b = p->use_b;
+    a.use_f = p->use_f;
+    a.th = pass == 1 ? 2560 : 1024;
+    a.dbg = p->dbg;
+    a.bx = (w - 16) / 8 + 1;
+    a.by = (h - 16) / 8 + 1;
+    const float *win = fdi_windows(cy);
+    const size_t sb = mvc_fdi::scratch_bytes(a);
+    unsigned char *sc = (unsigned char *)mvc::pipe_alloc(sb);
+    unsigned char *hb = hp_of(frames[2], (const unsigned char *)fr[2]->plane[0], a);
+    unsigned char *hf = hp_of(frames[0], (const unsigned char *)fr[0]->plane[0], a);
+    if (!win || !sc || !hb || !hf)
+    {
+      mvc::pipe_free(sc, sb);
+      return -2;
+    }
+    const unsigned char *cf[4];
+    for (int i = 0; i < 4; i++) // pass 1 reads no frame 3; every binding must name a buffer (Vulkan)
+      cf[i] = (const unsigned char *)fr[i < nfr ? i : 1]->plane[0];
+    unsigned char *d = (unsigned char *)dst->plane[0];
+    mvc::pipe_submit([=](cudaStream_t st) {
+      const unsigned char *f4[4] = { cf[0], cf[1], cf[2], cf[3] };
+      mvc_fdi::pass(pass, f4, hb, hf, db, df, win, sc, d, a, st);
+    });
+    mvc::pipe_free(sc, sb);
+    mvc::frame_put(dst, producer, frame, *out);
+    return 0;
+  }
+
+  bool fdi_args_ok(const MvCudaFdiParams *p, int pass)
+  {
+    return p && (pass == 1 || pass == 2) && p->w >= 16 && p->h >= 16 && !(p->w & 7) && !(p->h & 7) &&
+      (p->cy == 1 || p->cy == 2);
+  }
+}
+
 // Device-frame form of mvcuda_fdi_pass_host: the frames are tokens of 8-bit 3-plane frames (4:2:2 / 4:2:0, w x h), the
 // output a new token. Queued on the pipeline stream, returns at once (vb / vf are copied before the return).
 extern "C" int mvcuda_fdi_pass_token(const MvCudaFdiParams *p, int pass, const unsigned long long frames[4], const int *vb,
   const int *vf, unsigned long long producer, int frame, MvCudaTokenHeader *out)
 {
-  if (!p || !frames || !out || (pass != 1 && pass != 2) || p->w < 8 || p->h < 8 || (p->w & 7) || (p->h & 7) ||
-    (p->cy != 1 && p->cy != 2))
+  if (!fdi_args_ok(p, pass) || !frames || !out)
     return -4;
   if (!mvc::use_device())
     return -1;
-  const int w = p->w, h = p->h, cy = p->cy;
-  std::shared_ptr<mvc::DevFrame> fr[4];
-  const int nfr = pass == 1 ? 3 : 4;
-  for (int i = 0; i < nfr; i++)
-  {
-    if (!(fr[i] = mvc::frame_get(frames[i])))
-      return MVCUDA_TOKEN_GONE;
-    if (!fdi_packed(*fr[i], w, h, cy))
-      return -4;
-  }
-  auto dst = mvc::frame_alloc(fr[0]->f);
-  if (!dst)
+  VecSet v;
+  if (!vec_put(p->w, p->h, vb, vf, v))
     return -2;
-  if (!fdi_packed(*dst, w, h, cy))
-    return -4;
-  const int bx = (w - 16) / 8 + 1, by = (h - 16) / 8 + 1;
-  const size_t vn = (size_t)bx * by * 3;
+  const int rc = pass_dev(p, pass, frames, (const int *)v.d, (const int *)((unsigned char *)v.d + v.vstep), producer, frame, out);
+  mvc::up_free(v.d, v.bytes);
+  return rc;
+}
 
-  mvc_fdi::FdiArgs a = {};
-  a.w = w;
-  a.h = h;
-  a.cy = cy;
-  a.par = p->par;
-  a.use_b = p->use_b;
-  a.use_f = p->use_f;
-  a.th = pass == 1 ? 2560 : 1024;
-  a.dbg = p->dbg;
-  a.bx = bx;
-  a.by = by;
-  // one upload: vb, vf, the window floats (each at a 256-byte offset: buffer arguments must be aligned)
-  static thread_local std::vector<unsigned char> host;
-  const size_t vstep = (vn * sizeof(int) + 255) & ~(size_t)255;
-  const size_t up_bytes = 2 * vstep + 56 * sizeof(float);
-  host.assign(up_bytes, 0);
-  if (vb)
-    std::memcpy(host.data(), vb, vn * sizeof(int));
-  if (vf)
-    std::memcpy(host.data() + vstep, vf, vn * sizeof(int));
-  float *win = (float *)(host.data() + 2 * vstep);
-  cos2win(8, &win[0]);
-  cos2win(8, &win[16]);
-  cos2win(4, &win[32]);
-  cos2win(cy == 1 ? 8 : 4, &win[40]);
-  unsigned char *up = (unsigned char *)mvc::pipe_upload(host.data(), up_bytes);
-  if (!up)
+// The vector set of one frame on the device, for both passes of the frame: vb / vf as for mvcuda_fdi_pass_token
+// (nullptr: zeros), copied before the return; handle receives its id. 0 done, -1 no device, -2 error, -4 bad arguments.
+extern "C" int mvcuda_fdi_vec_put(const MvCudaFdiParams *p, const int *vb, const int *vf, unsigned long long *handle)
+{
+  if (!fdi_args_ok(p, 1) || !handle)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  VecSet v;
+  if (!vec_put(p->w, p->h, vb, vf, v))
     return -2;
-  const size_t sb = mvc_fdi::scratch_bytes(a);
-  unsigned char *sc = (unsigned char *)mvc::pipe_alloc(sb);
-  unsigned char *hb = hp_of(frames[2], (const unsigned char *)fr[2]->plane[0], a);
-  unsigned char *hf = hp_of(frames[0], (const unsigned char *)fr[0]->plane[0], a);
-  if (!sc || !hb || !hf)
-  {
-    mvc::up_free(up, up_bytes);
-    mvc::pipe_free(sc, sb);
-    return -2;
-  }
-  const unsigned char *cf[4];
-  for (int i = 0; i < 4; i++) // pass 1 reads no frame 3; every binding must name a buffer (Vulkan)
-    cf[i] = (const unsigned char *)fr[i < nfr ? i : 1]->plane[0];
-  unsigned char *d = (unsigned char *)dst->plane[0];
-  mvc::pipe_submit([=](cudaStream_t st) {
-    const unsigned char *f4[4] = { cf[0], cf[1], cf[2], cf[3] };
-    mvc_fdi::pass(pass, f4, hb, hf, (const int *)up, (const int *)(up + vstep), (const float *)(up + 2 * vstep), sc, d, a, st);
-  });
-  mvc::up_free(up, up_bytes);
-  mvc::pipe_free(sc, sb);
-  mvc::frame_put(dst, producer, frame, *out);
+  std::lock_guard<std::mutex> lk(g_vs_m);
+  *handle = g_vs_next++;
+  g_vs.emplace_back(*handle, v);
   return 0;
+}
+
+// Frees a vector set once the queued work that reads it has run (stream-ordered).
+extern "C" void mvcuda_fdi_vec_release(unsigned long long handle)
+{
+  std::lock_guard<std::mutex> lk(g_vs_m);
+  for (size_t i = 0; i < g_vs.size(); i++)
+    if (g_vs[i].first == handle)
+    {
+      mvc::up_free(g_vs[i].second.d, g_vs[i].second.bytes);
+      g_vs.erase(g_vs.begin() + (long long)i);
+      return;
+    }
+}
+
+// mvcuda_fdi_pass_token with the vectors of a vector set (mvcuda_fdi_vec_put). MVCUDA_TOKEN_GONE also for an unknown set.
+extern "C" int mvcuda_fdi_pass_vtoken(const MvCudaFdiParams *p, int pass, const unsigned long long frames[4],
+  unsigned long long vecs, unsigned long long producer, int frame, MvCudaTokenHeader *out)
+{
+  if (!fdi_args_ok(p, pass) || !frames || !out)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  VecSet v;
+  {
+    std::lock_guard<std::mutex> lk(g_vs_m);
+    for (auto &e : g_vs)
+      if (e.first == vecs)
+        v = e.second;
+  }
+  if (!v.d)
+    return MVCUDA_TOKEN_GONE;
+  return pass_dev(p, pass, frames, (const int *)v.d, (const int *)((unsigned char *)v.d + v.vstep), producer, frame, out);
 }
 
 // Search-side test entry. y = frames n-3 .. n+3 (frame layout of the output passes, only the luma plane is read; the caller

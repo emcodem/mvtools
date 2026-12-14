@@ -936,6 +936,14 @@ MVCUDA_API int mvcuda_fdi_pass_host(const MvCudaFdiParams *p, int pass, const vo
 // frame layout, MVCUDA_TOKEN_GONE. Test entry point.
 MVCUDA_API int mvcuda_fdi_pass_token(const MvCudaFdiParams *p, int pass, const unsigned long long frames[4], const int *vb,
   const int *vf, unsigned long long producer, int frame, MvCudaTokenHeader *out);
+// The vector set of one frame on the device, uploaded once for both passes of the frame: vb / vf as above (nullptr:
+// zeros), copied before the return; handle receives its id. mvcuda_fdi_vec_release frees it once the queued work that
+// reads it has run. mvcuda_fdi_pass_vtoken = mvcuda_fdi_pass_token with the vectors of a set (MVCUDA_TOKEN_GONE also for
+// an unknown set). Test entry points.
+MVCUDA_API int mvcuda_fdi_vec_put(const MvCudaFdiParams *p, const int *vb, const int *vf, unsigned long long *handle);
+MVCUDA_API void mvcuda_fdi_vec_release(unsigned long long handle);
+MVCUDA_API int mvcuda_fdi_pass_vtoken(const MvCudaFdiParams *p, int pass, const unsigned long long frames[4],
+  unsigned long long vecs, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 // ms per frame of the half-sample plane prepass (one reference frame), measured by the last timed mvcuda_fdi_pass_host
 MVCUDA_API double mvcuda_fdi_halfpel_ms(void);
 

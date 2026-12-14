@@ -1024,11 +1024,16 @@ namespace
     QSrch q;
     GSearch g;
     decltype(&mvcuda_fdi_pass_token) pass = nullptr;
+    decltype(&mvcuda_fdi_vec_put) vput = nullptr;
+    decltype(&mvcuda_fdi_vec_release) vrel = nullptr;
+    decltype(&mvcuda_fdi_pass_vtoken) vpass = nullptr;
+    bool vsets = true; // vectors of a frame uploaded once for both passes (environment FDI_VSETS=0: per pass)
+    std::vector<unsigned long long> vh; // vector set of frame t (0: none)
     MvCudaFrameFormat f3 = {};
     int nsrc = 0, nb = 0;
     std::vector<unsigned long long> src, nn, bob, sr, c1;
     std::vector<std::vector<int>> pb, pf; // payload of the backward search of n / forward search of n
-    std::vector<char> have_b, have_f;
+    std::vector<char> have_b, have_f, use_b, use_f; // use flags: computed once per vector set
     size_t l0 = 0; // offset of the level-0 triples in a payload
 
     const int *vb(int t) const { return have_b[t] ? pb[t].data() + l0 : nullptr; }
@@ -1041,6 +1046,12 @@ namespace
       std::fill(c1.begin(), c1.end(), 0ull);
       std::fill(have_b.begin(), have_b.end(), 0);
       std::fill(have_f.begin(), have_f.end(), 0);
+      for (auto &h : vh)
+        if (h)
+        {
+          vrel(h);
+          h = 0;
+        }
     }
     // search-clip frame m (bob frames m - 2 .. m + 2 made when missing)
     int make_sr(int m)
@@ -1063,6 +1074,8 @@ namespace
       if (rc || pb[m][0] != g.words || pf[m + 1][0] != g.words)
         return 200 + (rc ? rc : 99);
       have_b[m] = have_f[m + 1] = 1;
+      use_b[m] = usable(*c, vb(m));
+      use_f[m + 1] = usable(*c, vf(m + 1));
       return 0;
     }
     int run(int which, int n, const unsigned long long fr[4], unsigned long long &out)
@@ -1072,10 +1085,23 @@ namespace
       p.h = c->H;
       p.cy = c->cy;
       p.par = n % 2;
-      p.use_b = usable(*c, vb(n));
-      p.use_f = usable(*c, vf(n));
+      p.use_b = have_b[n] && use_b[n];
+      p.use_f = have_f[n] && use_f[n];
       MvCudaTokenHeader h = {};
-      const int rc = pass(&p, which, fr, vb(n), vf(n), 0, n, &h);
+      int rc;
+      if (vsets)
+      {
+        if (!vh[n] && (rc = vput(&p, vb(n), vf(n), &vh[n])) != 0)
+          return 500 + (rc < 0 ? -rc : rc);
+        rc = vpass(&p, which, fr, vh[n], 0, n, &h);
+        if (which == 2)
+        {
+          vrel(vh[n]);
+          vh[n] = 0;
+        }
+      }
+      else
+        rc = pass(&p, which, fr, vb(n), vf(n), 0, n, &h);
       out = h.token;
       return rc ? 300 + 10 * which + (rc < 0 ? -rc : rc) : 0;
     }
@@ -1162,6 +1188,14 @@ namespace
     QChain z;
     z.c = &c;
     z.pass = reinterpret_cast<decltype(z.pass)>(dynlib::symbol(lib, "mvcuda_fdi_pass_token"));
+    z.vput = reinterpret_cast<decltype(z.vput)>(dynlib::symbol(lib, "mvcuda_fdi_vec_put"));
+    z.vrel = reinterpret_cast<decltype(z.vrel)>(dynlib::symbol(lib, "mvcuda_fdi_vec_release"));
+    z.vpass = reinterpret_cast<decltype(z.vpass)>(dynlib::symbol(lib, "mvcuda_fdi_pass_vtoken"));
+    {
+      const char *e = std::getenv("FDI_VSETS");
+      z.vsets = !(e && e[0] == '0') && z.vput && z.vrel && z.vpass;
+    }
+    std::printf("vector sets: %s\n", z.vsets ? "once per frame" : "per pass");
     if (!z.pass || !qsrch_init(c, lib, z.q) || !gsearch_init(c, lib, z.g))
     {
       std::printf("the library lacks an entry of the chain\n");
@@ -1193,6 +1227,9 @@ namespace
     z.pf.assign(nb, std::vector<int>(z.g.words));
     z.have_b.assign(nb, 0);
     z.have_f.assign(nb, 0);
+    z.use_b.assign(nb, 0);
+    z.vh.assign(nb, 0);
+    z.use_f.assign(nb, 0);
     z.l0 = (size_t)z.g.words - (size_t)c.BX * c.BY * 3;
     std::vector<uint8_t> fr(c.fbytes);
     const size_t ys = (size_t)c.W * c.H, cs = (size_t)(c.W / 2) * (c.H / c.cy);
@@ -1284,6 +1321,7 @@ namespace
       for (int t = n0 - 1; t <= n1 + 1; t++)
         if (z.pass1(t))
           return 3;
+      const auto t2q = clk::now();
       if (z.download(z.c1[n1 + 1], tmp))
         return 3;
       auto t3 = clk::now();
@@ -1291,6 +1329,7 @@ namespace
       for (int n = n0; n <= n1; n++)
         if (z.pass2(n, o))
           return 3;
+      const auto t3q = clk::now();
       if (z.download(o, tmp))
         return 3;
       auto t4 = clk::now();
@@ -1298,8 +1337,8 @@ namespace
       sse.push_back(ms(t1, t2) / (nk + 3));
       sp1.push_back(ms(t2, t3) / (nk + 2));
       sp2.push_back(ms(t3, t4) / nk);
-      std::printf("rep %d: chain %.3f | search clip %.3f pair %.3f pass1 %.3f pass2 %.3f ms per frame\n", r, tot.back(),
-        ssc.back(), sse.back(), sp1.back(), sp2.back());
+      std::printf("rep %d: chain %.3f | search clip %.3f pair %.3f pass1 %.3f pass2 %.3f ms per frame (queued in %.3f / %.3f)\n", r, tot.back(),
+        ssc.back(), sse.back(), sp1.back(), sp2.back(), ms(t2, t2q) / (nk + 2), ms(t3, t3q) / nk);
     }
     auto med = [](std::vector<double> v) {
       std::sort(v.begin(), v.end());
