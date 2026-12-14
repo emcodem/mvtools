@@ -41,6 +41,7 @@
 #include "Resample.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -48,7 +49,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -1029,6 +1032,7 @@ namespace
     decltype(&mvcuda_fdi_pass_vtoken) vpass = nullptr;
     bool vsets = true; // vectors of a frame uploaded once for both passes (environment FDI_VSETS=0: per pass)
     std::vector<unsigned long long> vh; // vector set of frame t (0: none)
+    std::vector<uint8_t> last_frame; // the last output frame of a timed chain
     MvCudaFrameFormat f3 = {};
     int nsrc = 0, nb = 0;
     std::vector<unsigned long long> src, nn, bob, sr, c1;
@@ -1078,7 +1082,7 @@ namespace
       use_f[m + 1] = usable(*c, vf(m + 1));
       return 0;
     }
-    int run(int which, int n, const unsigned long long fr[4], unsigned long long &out)
+    MvCudaFdiParams prm(int n) const
     {
       MvCudaFdiParams p = {};
       p.w = c->W;
@@ -1087,12 +1091,26 @@ namespace
       p.par = n % 2;
       p.use_b = have_b[n] && use_b[n];
       p.use_f = have_f[n] && use_f[n];
+      return p;
+    }
+    // the vector set of frame n on the device (once)
+    int vset(int n)
+    {
+      if (!vsets || vh[n])
+        return 0;
+      const MvCudaFdiParams p = prm(n);
+      const int rc = vput(&p, vb(n), vf(n), &vh[n]);
+      return rc ? 500 + (rc < 0 ? -rc : rc) : 0;
+    }
+    int run(int which, int n, const unsigned long long fr[4], unsigned long long &out)
+    {
+      const MvCudaFdiParams p = prm(n);
       MvCudaTokenHeader h = {};
       int rc;
       if (vsets)
       {
-        if (!vh[n] && (rc = vput(&p, vb(n), vf(n), &vh[n])) != 0)
-          return 500 + (rc < 0 ? -rc : rc);
+        if ((rc = vset(n)) != 0)
+          return rc;
         rc = vpass(&p, which, fr, vh[n], 0, n, &h);
         if (which == 2)
         {
@@ -1155,11 +1173,82 @@ namespace
         }
       }
       if (!sink && last)
-      {
-        std::vector<uint8_t> tmp;
-        return download(last, tmp);
-      }
+        return download(last, last_frame);
       return 0;
+    }
+    // the same work with the search side on its own host threads: one thread makes the search-clip frames, `pt` threads
+    // run the pair searches (pair m on thread m % pt, each blocking on its own payload readback) and put the vector sets;
+    // the calling thread queues the passes as soon as their vectors exist. Only the last output frame is downloaded.
+    int chain_mt(int n0, int n1, int pt)
+    {
+      const int m0 = n0 - 2, m1 = n1 + 2, cnt = m1 - m0 + 1;
+      std::unique_ptr<std::atomic<int>[]> srd(new std::atomic<int>[cnt]), vd(new std::atomic<int>[cnt]);
+      for (int i = 0; i < cnt; i++)
+      {
+        srd[i] = 0;
+        vd[i] = 0;
+      }
+      std::atomic<int> err{ 0 };
+      auto wait_flag = [&](std::atomic<int> &f) {
+        while (!f.load(std::memory_order_acquire) && !err)
+          std::this_thread::yield();
+        return !err;
+      };
+      std::vector<std::thread> th;
+      th.emplace_back([&] {
+        for (int m = m0; m <= m1 && !err; m++)
+        {
+          if (int rc = make_sr(m))
+            err = rc;
+          else
+            srd[m - m0].store(1, std::memory_order_release);
+        }
+      });
+      for (int k = 0; k < pt; k++)
+        th.emplace_back([&, k] {
+          for (int m = m0 + 1 + k; m <= m1 && !err; m += pt)
+          {
+            if (!wait_flag(srd[m - m0]) || !wait_flag(srd[m - 1 - m0]))
+              return;
+            int rc = pair(m - 1);
+            if (rc)
+            {
+              err = rc;
+              return;
+            }
+            // the vectors of t = m - 1 are complete once pair (t - 1, t) is done too
+            const int t = m - 1;
+            if (t >= n0 - 1 && t <= n1 + 1)
+            {
+              if (t - 1 >= m0 && !wait_flag(vd[t - 1 - m0]))
+                return;
+              if ((rc = vset(t)) != 0)
+              {
+                err = rc;
+                return;
+              }
+            }
+            vd[t - m0].store(1, std::memory_order_release);
+          }
+        });
+      int rc = 0;
+      unsigned long long last = 0;
+      for (int t = n0 - 1; t <= n1 + 1 && !rc; t++)
+      {
+        if (!wait_flag(vd[t - m0]))
+          break;
+        rc = pass1(t);
+        const int n = t - 1;
+        if (!rc && n >= n0 && n <= n1)
+          rc = pass2(n, last);
+      }
+      if (rc)
+        err = rc;
+      for (auto &x : th)
+        x.join();
+      if (err)
+        return err;
+      return last ? download(last, last_frame) : 0;
     }
   };
 
@@ -1284,9 +1373,10 @@ namespace
       std::printf("qchain done: %d output frames from n = %d\n", count, first);
       return 0;
     }
+    const int pthreads = std::getenv("FDI_PAIR_THREADS") ? std::max(1, std::atoi(std::getenv("FDI_PAIR_THREADS"))) : 2;
     const int K = 16, n0 = 4, n1 = std::min(nb - 5, n0 + K - 1), nk = n1 - n0 + 1;
     std::vector<uint8_t> tmp;
-    std::vector<double> tot, ssc, sse, sp1, sp2;
+    std::vector<double> tot, tmt, ssc, sse, sp1, sp2;
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     for (int r = 0; r < reps; r++)
@@ -1300,6 +1390,20 @@ namespace
         return 3;
       }
       tot.push_back(ms(t0, clk::now()) / nk);
+      const std::vector<uint8_t> serial_last = z.last_frame;
+      z.reset();
+      t0 = clk::now();
+      if (int rc = z.chain_mt(n0, n1, pthreads))
+      {
+        std::printf("qctime: chain_mt error %d\n", rc);
+        return 3;
+      }
+      tmt.push_back(ms(t0, clk::now()) / nk);
+      if (z.last_frame != serial_last)
+      {
+        std::printf("qctime: the threaded chain's last output frame differs from the serial chain's\n");
+        return 3;
+      }
       // stage by stage over the same frames
       z.reset();
       t0 = clk::now();
@@ -1337,7 +1441,7 @@ namespace
       sse.push_back(ms(t1, t2) / (nk + 3));
       sp1.push_back(ms(t2, t3) / (nk + 2));
       sp2.push_back(ms(t3, t4) / nk);
-      std::printf("rep %d: chain %.3f | search clip %.3f pair %.3f pass1 %.3f pass2 %.3f ms per frame (queued in %.3f / %.3f)\n", r, tot.back(),
+      std::printf("rep %d: chain %.3f two threads %.3f | search clip %.3f pair %.3f pass1 %.3f pass2 %.3f ms per frame (queued in %.3f / %.3f)\n", r, tot.back(), tmt.back(),
         ssc.back(), sse.back(), sp1.back(), sp2.back(), ms(t2, t2q) / (nk + 2), ms(t3, t3q) / nk);
     }
     auto med = [](std::vector<double> v) {
@@ -1346,6 +1450,7 @@ namespace
     };
     auto mn = [](const std::vector<double> &v) { return *std::min_element(v.begin(), v.end()); };
     std::printf("qctime: %d output frames x %d reps, ms per output frame: chain median %.3f min %.3f\n", nk, reps, med(tot), mn(tot));
+    std::printf("qctime search side on its own host threads (%d pair threads): chain median %.3f min %.3f\n", pthreads, med(tmt), mn(tmt));
     std::printf("qctime stages (median, ms per frame of the stage): search clip %.3f pair search %.3f pass 1 %.3f pass 2 %.3f "
       "sum %.3f\n", med(ssc), med(sse), med(sp1), med(sp2), med(ssc) + med(sse) + med(sp1) + med(sp2));
     return 0;
