@@ -28,7 +28,7 @@ Post numbers as in the copy on branch mdegrain4d, docs/dev/mdegrain4d/DTL_SPEC.m
    or double. Proposed fix: with remap, a member keeps its own x / y and only its frame index moves to the centre
    frame (with mc_interleaved all frames are aligned to the centre, so that is the right place). Then compare
    kremap 0 / fixed 1 on DTL's clip; docs: when kremap helps.
-2a. Per-frame statistics (post 12), moved up by the user 12-14 (helps every following item): first version for
+2a. DONE 2026-12-14 (stats=true, see history). Per-frame statistics (post 12), moved up by the user 12-14 (helps every following item): first version for
    engine 2: admitted members before the power-of-two cut, group size histogram 1 / 2 / 4 / 8 / 16, kept
    coefficient share, spatial / temporal member share, kremap target split (reference position / own position).
    Compile-time variant (off = same kernels and md5), output as frame properties + optional log line. Later:
@@ -168,6 +168,14 @@ Then a new pre-release for DTL (CUDA arch 61).
   to rounding (with mc_interleaved both are the same sum). Plain input: a small trade (low +0.008, high -0.006).
   Radius 0: kremap 1 md5 == kremap 0. Docs: 0 is the safe choice. profile\bm3d\thsadnl\RESULTS.md (second part).
 - 2026-12-14 user: per-frame statistics moved up to item 2a (helps every following item).
+- 2026-12-14: item 2a done: CudaBM3D stats=true (engine 2) gives per frame and plane the frame properties
+  BM3D_<P>_refs / listed / admitted / members / groups (1/2/4/8/16) / kept / ref_temporal / nl_same / nl_other (64-bit
+  counters, statistics variants _s of the kernels, export mvcuda_bm3d_stats), + one stderr line with CUDABM3D_LOG.
+  md5 with stats on == off in 6 cases (Vulkan). DTL's clip, r1 / group 8 / thSAD_nl 12: 86 % of the luma groups are
+  size 2, the power-of-two cut drops 24 % of the admitted blocks (reference + 2 temporal = 3 -> 2): item 3 in numbers;
+  r3 / group 16 / thSAD_nl 50: cut drops 14 %. Without thSAD_nl 28-41 % of the members are neighbour-frame blocks
+  found from same-frame matches. profile\bm3d\stats\RESULTS.md. Not done: CUDA build (pre-release), CudaMDegrain3D
+  counters, distances / overlap (item 4).
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
   codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc

@@ -81,6 +81,7 @@ public:
   int (*bm3d_convert)(void *, int, const unsigned long long *, const int *, const int *);
   int (*bm3d_centre)(void *, int, const int *, int, const int *, const int *, const int *);
   int (*bm3d_emit)(void *, int, unsigned long long, unsigned long long, int, MvCudaTokenHeader *);
+  int (*bm3d_stats)(void *, unsigned long long *); // null in libraries without it
   // optional exports (CudaMDegrain3D, mvcuda_md3d_*); null when the library has none
   void *(*md3d_create)(const MvCudaMd3dParams *, const MvCudaFrameFormat *, unsigned long long *);
   void (*md3d_free)(void *);

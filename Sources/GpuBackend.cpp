@@ -370,6 +370,7 @@ GpuBackend::GpuBackend()
   , bm3d_convert(nullptr)
   , bm3d_centre(nullptr)
   , bm3d_emit(nullptr)
+  , bm3d_stats(nullptr)
   , md3d_create(nullptr)
   , md3d_free(nullptr)
   , md3d_run(nullptr)
@@ -434,6 +435,7 @@ GpuBackend::GpuBackend()
   bm3d_convert = reinterpret_cast<decltype(bm3d_convert)>(dynlib::symbol(lib, "mvcuda_bm3d_convert"));
   bm3d_centre = reinterpret_cast<decltype(bm3d_centre)>(dynlib::symbol(lib, "mvcuda_bm3d_centre"));
   bm3d_emit = reinterpret_cast<decltype(bm3d_emit)>(dynlib::symbol(lib, "mvcuda_bm3d_emit"));
+  bm3d_stats = reinterpret_cast<decltype(bm3d_stats)>(dynlib::symbol(lib, "mvcuda_bm3d_stats"));
   md3d_create = reinterpret_cast<decltype(md3d_create)>(dynlib::symbol(lib, "mvcuda_md3d_create"));
   md3d_free = reinterpret_cast<decltype(md3d_free)>(dynlib::symbol(lib, "mvcuda_md3d_free"));
   md3d_run = reinterpret_cast<decltype(md3d_run)>(dynlib::symbol(lib, "mvcuda_md3d_run"));

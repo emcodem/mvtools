@@ -69,6 +69,8 @@ namespace
     {
       if (buf_)
         mvc::dev_free(buf_, bytes_);
+      if (stats_)
+        mvc::dev_free(stats_, stats_bytes);
     }
     Bm3dCtx(const Bm3dCtx &) = delete;
     Bm3dCtx &operator=(const Bm3dCtx &) = delete;
@@ -85,6 +87,10 @@ namespace
     int clear(cudaStream_t st, int acc);
     int add(cudaStream_t st, int acc, int z);
     int emit(cudaStream_t st, int acc, const mvc::DevFrame *src, const mvc::DevFrame &out);
+    // statistics (engine 2): collection on; the counters of the last computed centre
+    bool stats_on();
+    bool stats_collect() const { return stats_ != nullptr; }
+    int stats_read(cudaStream_t st, unsigned long long *out);
 
   private:
     int plane_w(int q) const { return q == 0 ? f_.width : f_.width / f_.x_ratio_uv; }
@@ -109,7 +115,39 @@ namespace
     float *res_lo_ = nullptr;  // engine 2: the fine parts, laid out as res_ (both go into acc_ with bm3d2_acc)
     float thr_[3] = {};        // engine 2: hard threshold on the orthonormal coefficients (float units)
     float *acc_ = nullptr;     // [window][acc_floats]
+    // engine 2 statistics: per plane [MVCUDA_BM3D_NSTAT][2] uints (64-bit counters, low word first), each plane's part
+    // 256 bytes from the previous one (buffer offsets aligned for every backend)
+    static constexpr int stats_plane = 64;
+    static constexpr size_t stats_bytes = 3 * stats_plane * sizeof(unsigned);
+    unsigned *stats_ = nullptr;
   };
+
+  static_assert(MVCUDA_BM3D_NSTAT == mvc_slang_bm3d::bm3d2_nstat && 2 * MVCUDA_BM3D_NSTAT <= 64,
+    "statistics layout of the kernel");
+
+  bool Bm3dCtx::stats_on()
+  {
+    if (p_.engine != 2)
+      return false;
+    if (!stats_)
+      stats_ = static_cast<unsigned *>(mvc::dev_alloc(stats_bytes));
+    return stats_ != nullptr;
+  }
+
+  int Bm3dCtx::stats_read(cudaStream_t st, unsigned long long *out)
+  {
+    unsigned h[3 * stats_plane];
+    if (cudaMemcpyAsync(h, stats_, stats_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess
+      || cudaStreamSynchronize(st) != cudaSuccess)
+      return -2;
+    for (int q = 0; q < 3; ++q)
+      for (int i = 0; i < MVCUDA_BM3D_NSTAT; ++i)
+      {
+        const unsigned *c = h + q * stats_plane + 2 * i;
+        out[q * MVCUDA_BM3D_NSTAT + i] = c[0] | (static_cast<unsigned long long>(c[1]) << 32);
+      }
+    return 0;
+  }
 
   bool Bm3dCtx::init()
   {
@@ -223,6 +261,8 @@ namespace
         p_.bm_range[0], p_.radius, p_.ps_num[0], p_.ps_range[0], true, sigma_k_[1], sigma_k_[2], p_.final_ != 0,
         extractor_);
     }
+    if (stats_ && cudaMemsetAsync(stats_, 0, stats_bytes, st) != cudaSuccess)
+      return -2;
     for (int q = 0; q < f_.planes; ++q)
     {
       if (!processed(q))
@@ -244,7 +284,8 @@ namespace
           return -2;
         if (const int rc = mvc_slang_bm3d::bm3d2(st, res, lo, win_, plane_w(q), plane_h(q), stride_, thr_[q],
               p_.block_step[q], p_.bm_range[q], p_.radius, p_.ps_num[q], p_.ps_range[q], p_.group, p_.remap != 0,
-              p_.thsad_nl / 255.0f)) // one 8-bit step is 1/255 in the float units of the converted planes
+              p_.thsad_nl / 255.0f, // one 8-bit step is 1/255 in the float units of the converted planes
+              stats_ ? stats_ + q * stats_plane : nullptr))
           return rc;
         continue;
       }
@@ -647,6 +688,25 @@ namespace
     float *rpic_ = nullptr, *rsub_ = nullptr;
     int *grp_ = nullptr;
   };
+}
+
+extern "C" int mvcuda_bm3d_stats(void *ctx, unsigned long long *out)
+{
+  if (!ctx)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  Bm3dCtx &c = *static_cast<Bm3dCtx *>(ctx);
+  if (!out)
+    return c.stats_on() ? 0 : -4;
+  if (!c.stats_collect())
+    return -4;
+  bool ran = false;
+  int rc = mvc::leased_call(nullptr, 0, [&](cudaStream_t st) {
+    ran = true;
+    return c.stats_read(st, out);
+  });
+  return rc == 0 && !ran ? -2 : rc;
 }
 
 extern "C" void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes)

@@ -22,12 +22,22 @@
 // only) admits a non-local member (a same-frame match, or a neighbour-frame match that comes from one) only when
 // its 8x8 SAD against the reference is below it (8-bit scale, any bit depth; list order kept, group cut to a power
 // of two); the reference's own temporal matches always stay. 0 = off.
+//
+// stats = true (engine 2): every output frame gets the statistics of the group building of its centre frame as frame
+// properties, per processed plane P (Y, U, V), counted over the reference blocks: BM3D_P_refs (references),
+// BM3D_P_listed (matched list entries), BM3D_P_admitted (entries admitted by thSAD_nl, before the power-of-two cut),
+// BM3D_P_members (members filtered), BM3D_P_groups (array: groups of 1, 2, 4, 8, 16 members), BM3D_P_kept (3-D
+// coefficients kept by the hard threshold, of members * 64), BM3D_P_ref_temporal (members that are temporal matches of
+// the reference), BM3D_P_nl_same (non-local members from the reference's frame), BM3D_P_nl_other (non-local members
+// from other frames). members = refs + ref_temporal + nl_same + nl_other. The picture is the same as with stats = false.
+// With the environment variable CUDABM3D_LOG set, one line per centre frame goes to stderr as well.
 
 #include "Bm3dFilter.h"
 
 #include "GpuBackend.h"
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -94,8 +104,10 @@ namespace
   class CudaBM3D : public GenericVideoFilter
   {
   public:
-    CudaBM3D(PClip child, PClip ref, const MvCudaBm3dParams &p, const MvCudaFrameFormat &tf, bool mc, bool remap)
-      : GenericVideoFilter(child), ref_(ref), p_(p), tf_(tf), win_(2 * p.radius + 1), mc_(mc), remap_(remap)
+    CudaBM3D(PClip child, PClip ref, const MvCudaBm3dParams &p, const MvCudaFrameFormat &tf, bool mc, bool remap,
+      bool stats)
+      : GenericVideoFilter(child), ref_(ref), p_(p), tf_(tf), win_(2 * p.radius + 1), mc_(mc), remap_(remap),
+        stats_(stats)
     {
       in_frames_ = vi.num_frames;
       if (mc_)
@@ -142,6 +154,8 @@ namespace
       PVideoFrame src = child->GetFrame(src_index(n), env); // frame properties
       PVideoFrame dst = env->NewVideoFrameP(vi, &src);
       GpuBackend::write_token(dst, h);
+      if (stats_)
+        set_stats(n, dst, env);
       return dst;
     }
 
@@ -158,6 +172,71 @@ namespace
       PClip clip;
     };
     static constexpr int kAhead = 16; // outputs made ahead of a request before the window starts anew
+    using Stats = std::array<unsigned long long, 3 * MVCUDA_BM3D_NSTAT>;
+
+    // stats: the counters of the centre frame just computed, kept for output frame o
+    void keep_stats(int o, IScriptEnvironment *env)
+    {
+      Stats s = {};
+      check(GpuBackend::instance().bm3d_stats(ctx_, s.data()), o, "statistics", env);
+      stats_by_frame_[o] = s;
+      // forget frames far behind (a request for them computes them again)
+      while (!stats_by_frame_.empty() && stats_by_frame_.begin()->first < o - 2 * kAhead - 2 * p_.radius)
+        stats_by_frame_.erase(stats_by_frame_.begin());
+      if (!logging())
+        return;
+      for (int q = 0; q < tf_.planes; ++q)
+      {
+        if (!(p_.sigma[q] > 0.0f))
+          continue;
+        const unsigned long long *c = s.data() + q * MVCUDA_BM3D_NSTAT;
+        const double refs = c[MVCUDA_BM3D_ST_REFS] ? double(c[MVCUDA_BM3D_ST_REFS]) : 1.0;
+        const double mem = c[MVCUDA_BM3D_ST_MEMBERS] ? double(c[MVCUDA_BM3D_ST_MEMBERS]) : 1.0;
+        std::fprintf(stderr, "CudaBM3D stats frame %d plane %c: refs %llu, per ref listed %.2f admitted %.2f members "
+          "%.2f, groups 1/2/4/8/16 %.1f/%.1f/%.1f/%.1f/%.1f %%, kept %.2f %%, members ref-temporal %.1f %% "
+          "nl-same %.1f %% nl-other %.1f %%\n", o, "YUV"[q], c[MVCUDA_BM3D_ST_REFS], c[MVCUDA_BM3D_ST_LISTED] / refs,
+          c[MVCUDA_BM3D_ST_ADMITTED] / refs, c[MVCUDA_BM3D_ST_MEMBERS] / refs, 100.0 * c[MVCUDA_BM3D_ST_N1] / refs,
+          100.0 * c[MVCUDA_BM3D_ST_N1 + 1] / refs, 100.0 * c[MVCUDA_BM3D_ST_N1 + 2] / refs,
+          100.0 * c[MVCUDA_BM3D_ST_N1 + 3] / refs, 100.0 * c[MVCUDA_BM3D_ST_N1 + 4] / refs,
+          100.0 * c[MVCUDA_BM3D_ST_KEPT] / (64.0 * mem), 100.0 * c[MVCUDA_BM3D_ST_REFT] / mem,
+          100.0 * c[MVCUDA_BM3D_ST_NLS] / mem, 100.0 * c[MVCUDA_BM3D_ST_NLT] / mem);
+      }
+    }
+
+    // stats: the frame properties of output frame n
+    void set_stats(int n, PVideoFrame &dst, IScriptEnvironment *env)
+    {
+      Stats s;
+      {
+        std::lock_guard<std::mutex> lock(m_);
+        auto it = stats_by_frame_.find(n);
+        if (it == stats_by_frame_.end())
+          return;
+        s = it->second;
+      }
+      AVSMap *props = env->getFramePropsRW(dst);
+      static const char *kNames[] = { "refs", "listed", "admitted", "members", nullptr, nullptr, nullptr, nullptr,
+        nullptr, "kept", "ref_temporal", "nl_same", "nl_other" };
+      for (int q = 0; q < tf_.planes; ++q)
+      {
+        if (!(p_.sigma[q] > 0.0f))
+          continue;
+        const unsigned long long *c = s.data() + q * MVCUDA_BM3D_NSTAT;
+        char key[64];
+        for (int i = 0; i < MVCUDA_BM3D_NSTAT; ++i)
+        {
+          if (!kNames[i])
+            continue;
+          std::snprintf(key, sizeof(key), "BM3D_%c_%s", "YUV"[q], kNames[i]);
+          env->propSetInt(props, key, static_cast<int64_t>(c[i]), PROPAPPENDMODE_REPLACE);
+        }
+        int64_t groups[5];
+        for (int i = 0; i < 5; ++i)
+          groups[i] = static_cast<int64_t>(c[MVCUDA_BM3D_ST_N1 + i]);
+        std::snprintf(key, sizeof(key), "BM3D_%c_groups", "YUV"[q]);
+        env->propSetIntArray(props, key, groups, 5);
+      }
+    }
 
     // the registry asks for an output frame it evicted
     static int regen_out(void *user, int n, void *env, MvCudaTokenHeader *out)
@@ -250,6 +329,8 @@ namespace
       ctx_ = GpuBackend::instance().bm3d_create(&p_, &tf_, &bytes);
       if (!ctx_)
         env->ThrowError("CudaBM3D: the GPU buffers could not be allocated (device memory full?).");
+      if (stats_ && GpuBackend::instance().bm3d_stats(ctx_, nullptr) != 0)
+        env->ThrowError("CudaBM3D: the statistics buffer could not be allocated.");
       if (logging())
         std::fprintf(stderr, "CudaBM3D: %.1f MB of buffers\n", bytes / 1048576.0);
     }
@@ -340,6 +421,8 @@ namespace
       const int rc = GpuBackend::instance().bm3d_centre(ctx_, compute ? 1 : 0, slots.data(), (int)acc.size(),
         acc.data(), zz.data(), clear.data());
       check(rc, cc, "BM3D", env);
+      if (compute && stats_)
+        keep_stats(cc, env);
       if (compute)
         res_centre_ = cc;
       for (size_t i = 0; i < acc.size(); i++)
@@ -442,6 +525,8 @@ namespace
       const int rc = GpuBackend::instance().bm3d_centre(ctx_, 1, slots.data(), (int)acc.size(), acc.data(), zz.data(),
         clear.data());
       check(rc, n, "BM3D", env);
+      if (stats_)
+        keep_stats(n, env);
       emit(n, env, h);
     }
 
@@ -449,7 +534,7 @@ namespace
     MvCudaBm3dParams p_;
     MvCudaFrameFormat tf_;
     const int win_;
-    const bool mc_, remap_;
+    const bool mc_, remap_, stats_;
     int in_frames_ = 0;
     bool copy_planes_;
     Upload src_user_ = {}, ref_user_ = {};
@@ -463,6 +548,7 @@ namespace
     std::vector<int> ring_frame_[2];           // frame held by each float slot (source, reference), -1 none
     std::vector<int> acc_owner_;               // output frame held by each accumulator slot, -1 none
     std::map<int, MvCudaTokenHeader> pending_; // outputs made ahead of their request
+    std::map<int, Stats> stats_by_frame_;      // stats: counters per computed centre frame
   };
 
   // per-plane array argument: missing entries repeat the previous one (the upstream rule)
@@ -595,6 +681,10 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   if (thsad_nl > 0 && p.engine != 2)
     env->ThrowError("CudaBM3D: \"thSAD_nl\" needs engine=2.");
   p.thsad_nl = static_cast<float>(thsad_nl);
+  const bool stats = args[16].AsBool(false);
+  if (stats && (p.engine != 2 || !g.bm3d_stats))
+    env->ThrowError(p.engine != 2 ? "CudaBM3D: \"stats\" needs engine=2."
+      : "CudaBM3D: the GPU library loaded has no statistics (\"stats\"); it is of another release.");
   if (p.engine != 1 && p.engine != 2)
     env->ThrowError("CudaBM3D: \"engine\" must be 1 or 2.");
   if (p.engine == 2)
@@ -621,5 +711,5 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
       env->ThrowError("CudaBM3D: engine 1 (the default) runs on the CUDA library only; the GPU library loaded "
         "(mvtools_gpu, Vulkan) has engine=2 (basic step, no ref, no chroma=true).");
   }
-  return new CudaBM3D(child, ref, p, tf, mc, !mc_centre_only);
+  return new CudaBM3D(child, ref, p, tf, mc, !mc_centre_only, stats);
 }

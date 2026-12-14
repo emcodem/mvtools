@@ -779,6 +779,21 @@ MVCUDA_API int mvcuda_bm3d_centre(void *ctx, int compute, const int *slots, int 
 // copied from src (a token of the source frame; 0 when every plane is processed)
 MVCUDA_API int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsigned long long producer, int frame,
   MvCudaTokenHeader *out);
+// Statistics of the group building (engine 2; optional export, absent in older libraries). out null: from now on every
+// computed centre frame collects them (call before the first mvcuda_bm3d_centre). out given: the counters of the last
+// computed centre frame, out[plane * MVCUDA_BM3D_NSTAT + i], 0 for planes not processed; i: MVCUDA_BM3D_ST_*.
+// -4 when the context is not engine 2 or collection is off.
+#define MVCUDA_BM3D_NSTAT 13
+#define MVCUDA_BM3D_ST_REFS 0      // references (blocks on the block_step grid)
+#define MVCUDA_BM3D_ST_LISTED 1    // valid entries of the matched lists (group size before the admission)
+#define MVCUDA_BM3D_ST_ADMITTED 2  // entries admitted by thSAD_nl (= listed without it), before the power-of-two cut
+#define MVCUDA_BM3D_ST_MEMBERS 3   // members filtered (the group sizes summed)
+#define MVCUDA_BM3D_ST_N1 4        // groups of 1, 2, 4, 8, 16 members: MVCUDA_BM3D_ST_N1 + log2(size)
+#define MVCUDA_BM3D_ST_KEPT 9      // 3-D coefficients kept by the hard threshold (of members * 64)
+#define MVCUDA_BM3D_ST_REFT 10     // members that are temporal matches of the reference
+#define MVCUDA_BM3D_ST_NLS 11      // non-local members from the reference's frame
+#define MVCUDA_BM3D_ST_NLT 12      // non-local members from other frames
+MVCUDA_API int mvcuda_bm3d_stats(void *ctx, unsigned long long *out);
 
 // ---- CudaMDegrain3D: BM3D groups from motion vectors (mvcuda_bm3d.cu) -------------------------------------------------
 // Optional exports (feature MVCUDA_FEAT_MD3D). Per reference block of the centre frame's luma the group holds the block

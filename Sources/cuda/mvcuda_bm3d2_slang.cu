@@ -29,7 +29,8 @@ namespace mvc_slang_bm3d
   }
 
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
-    float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap, float thsad)
+    float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap, float thsad,
+    unsigned *stats)
   {
     const int s = block_step;
     const int nx = (width - 8 + 2 * s - 1) / s, ny = (height - 8 + 2 * s - 1) / s;
@@ -37,17 +38,25 @@ namespace mvc_slang_bm3d
       7 * s + 8 + 2 * bm_range, s + 8 + 2 * bm_range, thsad };
     mvg::Kernel k;
     const bool adm = thsad > 0.0f; // the variants with group admission
-    if (group == 8)
+    if (group == 8 && !stats)
       k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_a) : MVG_KERNEL(k_bm3d2_basic_k8_a))
               : (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t) : MVG_KERNEL(k_bm3d2_basic_k8));
-    else if (group == 16)
+    else if (group == 16 && !stats)
       k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_a) : MVG_KERNEL(k_bm3d2_basic_k16_a))
               : (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t) : MVG_KERNEL(k_bm3d2_basic_k16));
+    else if (group == 8)
+      k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_a_s) : MVG_KERNEL(k_bm3d2_basic_k8_a_s))
+              : (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_s) : MVG_KERNEL(k_bm3d2_basic_k8_s));
+    else if (group == 16)
+      k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_a_s) : MVG_KERNEL(k_bm3d2_basic_k16_a_s))
+              : (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_s) : MVG_KERNEL(k_bm3d2_basic_k16_s));
     else
       return -4;
     const dim3 grid((nx + 7) / 8, (ny + 1) / 2);
     mvg::Args a;
     a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("src", src).val("a", ba);
+    if (stats)
+      a.rw("stats", stats);
     return mvg::dispatch(k, grid, dim3(128), st, a) == cudaSuccess ? 0 : -2;
   }
 
