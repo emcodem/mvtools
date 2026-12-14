@@ -52,7 +52,7 @@ import mvc_common;
 import mvc_search;
 
 // Value uses of the body parameters W16 / CH / C4 / DCT in the functions of the one-wave-per-block search (V_*).
-// MVG_G1_SPEC (a second compile of this file, only for the general entry points k_g1_plain_g*): they read run-time
+// MVG_G1_SPEC (a second compile of this file, only for the general entry points k_g1_<family>_g*): they read run-time
 // values instead, so one general entry point per pel and block layout serves every combination. SPIR-V: specialization
 // constants (the driver removes the paths they switch off when it makes the pipeline). CUDA: bits 4..7 of G1Args fopt,
 // copied into g1_rt by the entry point; the host sets them from the launched name. The generic arguments of those
@@ -2489,12 +2489,12 @@ void eval1<let W16 : bool, let CH : bool, let BK : int, let DCT : int, let C4 : 
     }
     const uint4 r = load8<W16>(r4, r1, rb + qy * a.pitch + qx, a.ns);
     uint4 rc = uint4(0, 0, 0, 0), rt = rc;
-    if (CH)
+    if (V_CH)
         rc = cref_lane<W16, 1>(cr, a, cl, qx, qy);
-    if (CH && C4)
+    if (V_CH && V_C4)
         rt = cref_lane_t<W16, 1>(cr, a, cl, qx, qy);
     uint sad = luma_wave<DCT, 2>(a, s, r, qq.m0);
-    if (CH)
+    if (V_CH)
         sad += cscale(a, uint(wave_sum(int(csad_lane<C4>(cl, rc, rt)))));
     const uint64_t k = cost_key(a, bc, sad, qx, qy);
     if (k < best)
@@ -4136,9 +4136,9 @@ uint bres_mix<let W16 : bool, let PEL : int, let BK : int>(REF_PARAMS, G1Args a,
 uint bres_sad<let W16 : bool, let PEL : int, let BK : int, let DCT : int>(REF_PARAMS, G1Args a, int x0, int y0, int vx, int vy)
 {
     uint acc = 0;
-    if (DCT != 0 && mix_on(a))
+    if (V_DCT != 0 && mix_on(a))
         return bres_mix<W16, PEL, BK>(REF_ARGS, a, x0, y0, vx, vy);
-    if (DCT != 0)
+    if (V_DCT != 0)
     {
         // SATD: rows in groups of 4 (the block height is a multiple of 4), 8 columns at a time
         if (BK == 2)
@@ -4233,13 +4233,13 @@ void bres_eval<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let D
         return;
     // BK 3 (any geometry): the source block from the plane (s4 / s1), not from e_src
     uint sad;
-    if (BK == 3 && DCT != 0 && mix_on(a))
+    if (BK == 3 && V_DCT != 0 && mix_on(a))
         sad = mix_fin(a, lsad_w_mix<W16, PEL>(REF_ARGS, s4, s1, a, a.org + y0 * a.pitch + x0, 0, 1, vx, vy));
     else if (BK == 3)
         sad = luma_fin<DCT>(lsad_w<W16, PEL, DCT>(REF_ARGS, s4, s1, a, a.org + y0 * a.pitch + x0, 0, 1, vx, vy));
     else
         sad = bres_sad<W16, PEL, BK, DCT>(REF_ARGS, a, x0, y0, vx, vy);
-    if (CH)
+    if (V_CH)
         sad += csad_1<W16, PEL, BK, C4>(cs, cr, a, x0, y0, vx, vy);
     const uint64_t k = cost_key(a, bc, sad, vx, vy);
     if (k < best)
@@ -12712,12 +12712,13 @@ void k_g1_fnbr_p4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 
 #ifdef MVG_G1_SPEC
 // ---- general one-wave-per-block entry points ------------------------------------------------------------------------
-// k_g1_plain_g_<layout>_p<pel>[_x2]: one entry point per parameter list, pel and block layout BK (l: 16x16 layout luma
-// without chroma parameters, c: 16x16 layout with them, b: 32x32, e: 8x8, w: any geometry). 8/16-bit samples, chroma
-// (4:2:0 / 4:2:2 / 4:4:4) and SATD are run-time values (V_*): on SPIR-V the specialization constants SC_W16, SC_CH,
-// SC_C4 and SC_DCT (the backend makes one pipeline per set), on CUDA bits 4..7 of G1Args fopt. A launch of a
-// fixed-parameter name (k_g1_plain_p2_bc_x2_16, ...) that has no kernel of its own runs this code with the values of
-// that name. The parameter lists are those of the fixed-parameter kernels of the same layout and pel.
+// k_g1_<family>_g_<layout>_p<pel>[_x2] for the families plain, bres, fnbr, nbr, top, pgrp and pgrp4: one entry point
+// per family, parameter list, pel and block layout BK (l: 16x16 layout luma without chroma parameters, c: 16x16 layout
+// with them, b: 32x32, e: 8x8, w: any geometry). 8/16-bit samples, chroma (4:2:0 / 4:2:2 / 4:4:4) and SATD are
+// run-time values (V_*): on SPIR-V the specialization constants SC_W16, SC_CH, SC_C4 and SC_DCT (the backend makes one
+// pipeline per set), on CUDA bits 4..7 of G1Args fopt. A launch of a fixed-parameter name (k_g1_bres_p2_bc4_d_16, ...)
+// that has no kernel of its own runs this code with the values of that name. The parameter lists, group sizes and
+// buffer picks are those of the fixed-parameter kernels of the same family, layout and pel.
 #ifdef MVG_SLANG_CUDA
 #define G1G_SET g1_rt = a.fopt;
 #else
@@ -12742,14 +12743,38 @@ void k_g1_fnbr_p4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 #define G1G_PX1 G1G_L1, G1G_CAB, G1G_PAY2
 #define G1G_PX2 G1G_L2, G1G_Q2, G1G_CAB, G1G_PAY2
 
-// single search: PRM the parameter list, REF the reference planes, CS / CR the chroma buffers
-#define G1G_ONE(NM, PEL, BK, PRM, REF, CS, CR) \
+// PAIR_PEL1 / PAIR_PEL2 under the short names of the macros below (which take names, not lists: a list passed
+// through a second macro would split into more arguments)
+#define G1G_PP1 PAIR_PEL1
+#define G1G_PP2 PAIR_PEL2
+// the reference arguments of the bodies: R8 / XR8 the 8 reference planes of the pel 1 forms (single / pair), RA / XRA
+// those of pel 2 / 4, R2 / XR2 the two of the families without sub-sample planes (top, nbr, pgrp)
+#define G1G_REF_R8 REF_ONE
+#define G1G_REF_XR8 XREF_ONE
+#define G1G_REF_RA REF_ARGS
+#define G1G_REF_XRA XREF_ARGS
+#define G1G_REF_R2 r4, r1
+#define G1G_REF_XR2 xr4, xr1
+
+// the body of each family with its placeholder generic arguments (only PEL and BK are real; NW of pgrp / pgrp4 is the
+// family's group size)
+#define G1G_B_plain(PEL, BK) plain_body_c<false, PEL, false, BK, 0, false>
+#define G1G_B_bres(PEL, BK) bres_body_c<false, PEL, false, BK, 0, false>
+#define G1G_B_fnbr(PEL, BK) fnbr_body<false, PEL, false, BK, 0, false>
+#define G1G_B_nbr(PEL, BK) nbr_body<false, false, BK, 0, false>
+#define G1G_B_top(PEL, BK) top_body_c<false, false, BK, 0, false>
+#define G1G_B_pgrp(PEL, BK) pgrp_body_c<false, 8, false, BK, 0, false>
+#define G1G_B_pgrp4(PEL, BK) pgrp_body_c<false, 4, false, BK, 0, false>
+
+// single search: NT the group size, F the family, PRM the parameter list (G1G_<PRM>), REF the reference planes
+// (G1G_REF_<REF>), CS / CR the chroma buffers
+#define G1G_ONE(NM, NT, F, PEL, BK, PRM, REF, CS, CR) \
 [shader("compute")] \
-[numthreads(256, 1, 1)] \
-void NM(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PRM) \
+[numthreads(NT, 1, 1)] \
+void NM(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, G1G_##PRM) \
 { \
     G1G_SET \
-    plain_body_c<false, PEL, false, BK, 0, false>(gid, gtid, a, s4, s1, REF, CS, CR, pay); \
+    G1G_B_##F(PEL, BK)(gid, gtid, a, s4, s1, G1G_REF_##REF, CS, CR, pay); \
 }
 
 // pair: z 0 frame A against B into pay, z 1 B against A into pay2 (as the fixed-parameter pair kernels: buffers
@@ -12757,50 +12782,59 @@ void NM(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
 #define G1G_SEL_1 PAIR_SEL1
 #define G1G_SEL_2 PAIR_SEL2
 #define G1G_SEL_4 PAIR_SEL2
-#define G1G_XREF_1 XREF_ONE
-#define G1G_XREF_2 XREF_ARGS
-#define G1G_XREF_4 XREF_ARGS
-#define G1G_TWO(NM, PEL, BK, PRM, CA, CB) \
+#define G1G_TWO(NM, NT, F, PEL, BK, PRM, XREF, CA, CB) \
 [shader("compute")] \
-[numthreads(256, 1, 1)] \
-void NM(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, PRM) \
+[numthreads(NT, 1, 1)] \
+void NM(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, G1G_##PRM) \
 { \
     G1G_SET \
     G1G_SEL_##PEL \
     RoBuf<uint> xcs = z1 ? CB : CA; \
     RoBuf<uint> xcr = z1 ? CA : CB; \
-    plain_body_c<false, PEL, false, BK, 0, false>(gid, gtid, a, xs4, xs1, G1G_XREF_##PEL, xcs, xcr, xp); \
+    G1G_B_##F(PEL, BK)(gid, gtid, a, xs4, xs1, G1G_REF_##XREF, xcs, xcr, xp); \
 }
 
-G1G_ONE(k_g1_plain_g_l_p1, 1, 0, G1G_PL1, REF_ONE, s1, r1)
-G1G_ONE(k_g1_plain_g_l_p2, 2, 0, G1G_PL2, REF_ARGS, s1, r1)
-G1G_ONE(k_g1_plain_g_l_p4, 4, 0, G1G_PL2, REF_ARGS, s1, r1)
-G1G_TWO(k_g1_plain_g_l_p1_x2, 1, 0, PAIR_PEL1, s1, r1)
-G1G_TWO(k_g1_plain_g_l_p2_x2, 2, 0, PAIR_PEL2, s1, r1)
-G1G_TWO(k_g1_plain_g_l_p4_x2, 4, 0, PAIR_PEL2, s1, r1)
+// the layouts l, c, b, e (single and pair) and w (single) of a family at pel 1 (R / XR: its reference arguments) and
+// at pel 2 or 4 (sub-sample planes)
+#define G1G_P1(F, NT, R, XR) \
+G1G_ONE(k_g1_##F##_g_l_p1, NT, F, 1, 0, PL1, R, s1, r1) \
+G1G_TWO(k_g1_##F##_g_l_p1_x2, NT, F, 1, 0, PP1, XR, s1, r1) \
+G1G_ONE(k_g1_##F##_g_c_p1, NT, F, 1, 0, PC1, R, cs, cr) \
+G1G_TWO(k_g1_##F##_g_c_p1_x2, NT, F, 1, 0, PX1, XR, ca, cb) \
+G1G_ONE(k_g1_##F##_g_b_p1, NT, F, 1, 1, PC1, R, cs, cr) \
+G1G_TWO(k_g1_##F##_g_b_p1_x2, NT, F, 1, 1, PX1, XR, ca, cb) \
+G1G_ONE(k_g1_##F##_g_e_p1, NT, F, 1, 2, PC1, R, cs, cr) \
+G1G_TWO(k_g1_##F##_g_e_p1_x2, NT, F, 1, 2, PX1, XR, ca, cb) \
+G1G_ONE(k_g1_##F##_g_w_p1, NT, F, 1, 3, PC1, R, cs, cr)
+#define G1G_PN(F, NT, PEL) \
+G1G_ONE(k_g1_##F##_g_l_p##PEL, NT, F, PEL, 0, PL2, RA, s1, r1) \
+G1G_TWO(k_g1_##F##_g_l_p##PEL##_x2, NT, F, PEL, 0, PP2, XRA, s1, r1) \
+G1G_ONE(k_g1_##F##_g_c_p##PEL, NT, F, PEL, 0, PC2, RA, cs, cr) \
+G1G_TWO(k_g1_##F##_g_c_p##PEL##_x2, NT, F, PEL, 0, PX2, XRA, ca, cb) \
+G1G_ONE(k_g1_##F##_g_b_p##PEL, NT, F, PEL, 1, PC2, RA, cs, cr) \
+G1G_TWO(k_g1_##F##_g_b_p##PEL##_x2, NT, F, PEL, 1, PX2, XRA, ca, cb) \
+G1G_ONE(k_g1_##F##_g_e_p##PEL, NT, F, PEL, 2, PC2, RA, cs, cr) \
+G1G_TWO(k_g1_##F##_g_e_p##PEL##_x2, NT, F, PEL, 2, PX2, XRA, ca, cb) \
+G1G_ONE(k_g1_##F##_g_w_p##PEL, NT, F, PEL, 3, PC2, RA, cs, cr)
+// the families without pairs, every layout with the chroma parameters (PRM) and the reference arguments R
+#define G1G_NP(F, NT, PEL, PRM, R) \
+G1G_ONE(k_g1_##F##_g_l_p##PEL, NT, F, PEL, 0, PRM, R, cs, cr) \
+G1G_ONE(k_g1_##F##_g_c_p##PEL, NT, F, PEL, 0, PRM, R, cs, cr) \
+G1G_ONE(k_g1_##F##_g_b_p##PEL, NT, F, PEL, 1, PRM, R, cs, cr) \
+G1G_ONE(k_g1_##F##_g_e_p##PEL, NT, F, PEL, 2, PRM, R, cs, cr) \
+G1G_ONE(k_g1_##F##_g_w_p##PEL, NT, F, PEL, 3, PRM, R, cs, cr)
 
-G1G_ONE(k_g1_plain_g_c_p1, 1, 0, G1G_PC1, REF_ONE, cs, cr)
-G1G_ONE(k_g1_plain_g_c_p2, 2, 0, G1G_PC2, REF_ARGS, cs, cr)
-G1G_ONE(k_g1_plain_g_c_p4, 4, 0, G1G_PC2, REF_ARGS, cs, cr)
-G1G_TWO(k_g1_plain_g_c_p1_x2, 1, 0, G1G_PX1, ca, cb)
-G1G_TWO(k_g1_plain_g_c_p2_x2, 2, 0, G1G_PX2, ca, cb)
-G1G_TWO(k_g1_plain_g_c_p4_x2, 4, 0, G1G_PX2, ca, cb)
-
-G1G_ONE(k_g1_plain_g_b_p1, 1, 1, G1G_PC1, REF_ONE, cs, cr)
-G1G_ONE(k_g1_plain_g_b_p2, 2, 1, G1G_PC2, REF_ARGS, cs, cr)
-G1G_ONE(k_g1_plain_g_b_p4, 4, 1, G1G_PC2, REF_ARGS, cs, cr)
-G1G_TWO(k_g1_plain_g_b_p1_x2, 1, 1, G1G_PX1, ca, cb)
-G1G_TWO(k_g1_plain_g_b_p2_x2, 2, 1, G1G_PX2, ca, cb)
-G1G_TWO(k_g1_plain_g_b_p4_x2, 4, 1, G1G_PX2, ca, cb)
-
-G1G_ONE(k_g1_plain_g_e_p1, 1, 2, G1G_PC1, REF_ONE, cs, cr)
-G1G_ONE(k_g1_plain_g_e_p2, 2, 2, G1G_PC2, REF_ARGS, cs, cr)
-G1G_ONE(k_g1_plain_g_e_p4, 4, 2, G1G_PC2, REF_ARGS, cs, cr)
-G1G_TWO(k_g1_plain_g_e_p1_x2, 1, 2, G1G_PX1, ca, cb)
-G1G_TWO(k_g1_plain_g_e_p2_x2, 2, 2, G1G_PX2, ca, cb)
-G1G_TWO(k_g1_plain_g_e_p4_x2, 4, 2, G1G_PX2, ca, cb)
-
-G1G_ONE(k_g1_plain_g_w_p1, 1, 3, G1G_PC1, REF_ONE, cs, cr)
-G1G_ONE(k_g1_plain_g_w_p2, 2, 3, G1G_PC2, REF_ARGS, cs, cr)
-G1G_ONE(k_g1_plain_g_w_p4, 4, 3, G1G_PC2, REF_ARGS, cs, cr)
+G1G_P1(plain, 256, R8, XR8)
+G1G_PN(plain, 256, 2)
+G1G_PN(plain, 256, 4)
+G1G_P1(bres, 64, R8, XR8)
+G1G_PN(bres, 64, 2)
+G1G_PN(bres, 64, 4)
+G1G_NP(fnbr, 256, 1, PC2, R8)
+G1G_NP(fnbr, 256, 2, PC2, RA)
+G1G_NP(fnbr, 256, 4, PC2, RA)
+G1G_NP(nbr, 256, 1, PC1, R2)
+G1G_P1(top, 256, R2, XR2)
+G1G_P1(pgrp, 256, R2, XR2)
+G1G_P1(pgrp4, 128, R2, XR2)
 #endif
