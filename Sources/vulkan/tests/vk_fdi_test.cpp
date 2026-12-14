@@ -21,6 +21,11 @@
 //                                       (debug stage 7) is written to s3s_lv_<n>.i32. closed: temporal input = our own bq of frame n - 1
 //                                       (first must be 0; frame 0 is not written). Both write s3s_bq.i32 / s3s_fq.i32 / s3s_vb.i32 / s3s_vf.i32 (frames
 //                                       first ..) and s3s_cnt.txt ("n cb cf" per frame)
+//   gcheck <search clip file> <first n> <count> <out dir>
+//                                       QTGMC Slow's motion search (public parallel-search entry, one pair call per
+//                                       frame pair) on the Y planes of the file (*.u8: Y only, else planar frames of
+//                                       the clip's format), frames first .. first + count - 1: writes <out dir>\g1_b.bin
+//                                       / g1_f.bin in the vector-clip layout (256-byte header, zeros here, + payload)
 // Inputs: frames from <clip dir>\nn.yuv (8-bit planar), vectors from <clip dir>\fq_<tag>_vb.i32 / _vf.i32 (all frames,
 // int32 (BY, BX, 3) each).
 #include "mvcuda.h"
@@ -595,6 +600,146 @@ namespace
     std::printf("vcheck %s done: %d frames, %d level blobs\n", kind.c_str(), count, blobs);
     return 0;
   }
+
+  // The motion search of QTGMC Slow (pNum 3) as the public parallel-search entry runs it: MSuper pel 2, sharp 2,
+  // hpad = vpad = 8, luma only; blocks 16x16 overlap 8, all levels, hexagon search (searchparam 2, pelsearch 2,
+  // search_coarse 3), lambda 400, lsad 400, pnew = pzero 25, global, plevel 0, badSAD 10000, badrange 24, meander.
+  struct GSearch
+  {
+    decltype(&mvcuda_frame_upload) upload = nullptr;
+    decltype(&mvcuda_gnsearch2_token) search2 = nullptr;
+    MvCudaSuperParams sp = {};
+    MvCudaGnParams gp = {};
+    int words = 0; // payload words of one frame (MAnalyse layout)
+  };
+
+  bool gsearch_init(const Ctx &c, void *lib, GSearch &g)
+  {
+    g.upload = reinterpret_cast<decltype(g.upload)>(dynlib::symbol(lib, "mvcuda_frame_upload"));
+    g.search2 = reinterpret_cast<decltype(g.search2)>(dynlib::symbol(lib, "mvcuda_gnsearch2_token"));
+    if (!g.upload || !g.search2)
+      return false;
+    const int bs = 16, ov = 8;
+    // levels as MAnalyse with levels 0: down to one block; MSuper of the same frame size has at least as many
+    const int wb = (bs - ov) * c.BX + ov, hb = (bs - ov) * c.BY + ov;
+    int levels = 0;
+    g.words = 2;
+    while (((wb >> levels) - ov) / (bs - ov) > 0 && ((hb >> levels) - ov) / (bs - ov) > 0)
+    {
+      g.words += 1 + 3 * (((wb >> levels) - ov) / (bs - ov)) * (((hb >> levels) - ov) / (bs - ov));
+      levels++;
+    }
+    MvCudaSuperParams &sp = g.sp;
+    sp.width = c.W;
+    sp.height = c.H;
+    sp.x_ratio_uv = 2; // the luma level sizes of MSuper depend on the chroma ratios, also without chroma
+    sp.y_ratio_uv = c.cy;
+    sp.hpad = 8;
+    sp.vpad = 8;
+    sp.pel = 2;
+    sp.levels = levels;
+    sp.bits_per_pixel = 8;
+    sp.chroma = 0;
+    sp.rfilter = 2;
+    sp.sharp = 2;
+    MvCudaGnParams &gp = g.gp;
+    gp.blk_x = gp.blk_y = bs;
+    gp.overlap_x = gp.overlap_y = ov;
+    gp.n_blk_x = c.BX;
+    gp.n_blk_y = c.BY;
+    gp.n_levels = levels;
+    gp.lambda = 100 * bs * bs / 64;
+    gp.lsad = 400 * bs * bs / 64;
+    gp.pnew = 25;
+    gp.pzero = 25;
+    gp.pglobal = 0;
+    gp.plevel = 0;
+    gp.use_global = 1;
+    gp.search = 4;
+    gp.pel_search = 2;
+    gp.search_coarse = 3;
+    gp.search_param = 2;
+    gp.bad_sad = 10000 * bs * bs / 64;
+    gp.bad_range = 24;
+    gp.meander = 1;
+    return true;
+  }
+
+  // gcheck: the search on every frame pair (n, n + 1) of a search clip file: one pair call gives the backward vectors
+  // of n (n against n + 1) and the forward vectors of n + 1 (n + 1 against n). Writes <out dir>\g1_b.bin / g1_f.bin as
+  // the vector clips of MAnalyse (isb true / false, delta 1): per frame a 256-byte header (zeros here) and the payload;
+  // frames without a partner (b: the last one, f: the first one) are all zero.
+  int do_gcheck(Ctx &c, void *lib, const std::string &file, int first, int count, const std::string &od)
+  {
+    GSearch g;
+    if (!gsearch_init(c, lib, g))
+    {
+      std::printf("the library has no parallel-search entry\n");
+      return 1;
+    }
+    // .u8: Y planes only, else 8-bit planar frames of the clip's format
+    const bool yonly = file.size() > 3 && file.compare(file.size() - 3, 3, ".u8") == 0;
+    const size_t fsz = yonly ? (size_t)c.W * c.H : c.fbytes;
+    const size_t fb = 256 + (size_t)g.words * 4;
+    std::vector<uint8_t> outb(fb * count, 0), outf(fb * count, 0);
+    std::vector<uint8_t> fa(fsz), fbuf(fsz);
+    MvCudaFrameFormat fmt = {};
+    fmt.width = c.W;
+    fmt.height = c.H;
+    fmt.planes = 1;
+    fmt.bytes_per_sample = 1;
+    fmt.bits_per_sample = 8;
+    fmt.x_ratio_uv = fmt.y_ratio_uv = 1;
+    auto up = [&](const std::vector<uint8_t> &fr, unsigned long long &tk) {
+      const void *src[3] = { fr.data(), nullptr, nullptr };
+      const int pitch[3] = { c.W, 0, 0 };
+      MvCudaTokenHeader h = {};
+      const int rc = g.upload(&fmt, src, pitch, 0, 0, &h);
+      tk = h.token;
+      return rc;
+    };
+    if (!read_at(file, (size_t)first * fsz, fa.data(), fsz))
+    {
+      std::printf("cannot read frame %d of %s\n", first, file.c_str());
+      return 2;
+    }
+    unsigned long long ta = 0, tb = 0;
+    if (up(fa, ta))
+      return 3;
+    int pairs = 0;
+    for (int k = 0; k + 1 < count; k++)
+    {
+      if (!read_at(file, (size_t)(first + k + 1) * fsz, fbuf.data(), fsz))
+      {
+        std::printf("cannot read frame %d of %s\n", first + k + 1, file.c_str());
+        return 2;
+      }
+      if (up(fbuf, tb))
+        return 3;
+      int *pb = (int *)(outb.data() + fb * k + 256);
+      int *pf = (int *)(outf.data() + fb * (k + 1) + 256);
+      int rc = g.search2(&g.sp, &g.gp, ta, tb, pb, pf, g.words);
+      if (rc == MVCUDA_TOKEN_GONE)
+      {
+        // evicted: upload both again (their super frames are made again on first use)
+        if (up(fa, ta) || up(fbuf, tb))
+          return 3;
+        rc = g.search2(&g.sp, &g.gp, ta, tb, pb, pf, g.words);
+      }
+      if (rc || pb[0] != g.words || pf[0] != g.words)
+      {
+        std::printf("pair %d/%d: rc %d, words %d %d (expected %d)\n", first + k, first + k + 1, rc, pb[0], pf[0], g.words);
+        return 3;
+      }
+      fa.swap(fbuf);
+      ta = tb;
+      pairs++;
+    }
+    if (!write_all(od + "\\g1_b.bin", outb) || !write_all(od + "\\g1_f.bin", outf))
+      return 4;
+    std::printf("gcheck done: %d pairs, %d levels, %d words per frame\n", pairs, g.sp.levels, g.words);
+    return 0;
+  }
 }
 
 int main(int argc, char **argv)
@@ -682,6 +827,12 @@ int main(int argc, char **argv)
     if (argc < 11)
       return 1;
     return do_stime(c, std::atoi(argv[8]), std::atoi(argv[9]), std::atoi(argv[10]));
+  }
+  if (mode == "gcheck")
+  {
+    if (argc < 12)
+      return 1;
+    return do_gcheck(c, lib, argv[8], std::atoi(argv[9]), std::atoi(argv[10]), argv[11]);
   }
   std::printf("unknown mode\n");
   return 1;
