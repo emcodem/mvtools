@@ -31,7 +31,8 @@
 //           weights (index 1, one value per patch at its top-left sample); res_hi takes the values rounded to the grid
 //           of 2^-11, res_lo the remainders rounded to 2^-26; k_bm3d2_acc adds both, with the weights spread over
 //           their samples, into an accumulator. remap = 1: every member's estimate goes into the
-//           centre frame (slice radius) at the reference block's position instead of its own position.
+//           centre frame (slice radius): the reference's temporal matches at the reference position, the other
+//           members at their own position (b2_out).
 
 import mvc_common;
 
@@ -54,7 +55,7 @@ struct Bm3d2Args
     int width, height, stride;
     float thr;                 // hard threshold on the orthonormal 3-D coefficients (float sample units)
     int block_step, bm_range, radius, ps_num, ps_range;
-    int remap;                 // 1: all members into the centre frame at the reference position
+    int remap;                 // 1: all members into the centre frame (b2_out)
     int nx, ny;                // references per row / column
     int tw, th;                // tile size: 7 * block_step + 8 + 2 * bm_range, block_step + 8 + 2 * bm_range
     float thsad;               // thSAD_nl: admission of the non-local members, SAD of an 8x8 member against the
@@ -318,6 +319,22 @@ void b2_dump<let K : int>(float ld[K], uint li[K], int team, int lane)
 
 // split pre-rounding into the two accumulators (needs exact float semantics: a compiler that reassociates turns
 // (v + 4096) - 4096 into v; the Vulkan build compiles this file with -fp-mode precise)
+// Output offset of a member's estimate (top-left sample, slice + plane 0). remap = 0: the member's own frame and
+// position. remap = 1: the centre frame; the reference's own temporal matches (neighbour-frame members at most
+// |frame distance| * ps_range from the reference position, the reach of the temporal search) at the reference
+// position, every other member (same-frame matches and the neighbour-frame matches found from them) at its own x / y:
+// with mc_interleaved all frames are aligned to the centre, so that is where it belongs.
+int b2_out(uint p, bool remap, int radius, int rx, int ry, int ps_range, int plane, int stride)
+{
+    if (!remap)
+        return b2_pz(p) * 2 * plane + b2_py(p) * stride + b2_px(p);
+    const int dz = abs(b2_pz(p) - radius);
+    const int dd = max(abs(b2_px(p) - rx), abs(b2_py(p) - ry));
+    if (dz > 0 && dd <= dz * ps_range)
+        return radius * 2 * plane + ry * stride + rx;
+    return radius * 2 * plane + b2_py(p) * stride + b2_px(p);
+}
+
 void b2_acc(RWStructuredBuffer<float> hi, RWStructuredBuffer<float> lo, int i, float v)
 {
     const float h = (v + 4096.0f) - 4096.0f;
@@ -751,9 +768,8 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
                 if ((row == 0) & (tkx < a.nx) & (tky < a.ny))
                 {
                     const uint p = b2_gp[lbase + b0 * K + slot];
-                    const int o = a.remap != 0
-                        ? radius * 2 * plane + min(tky * s, height - 8) * stride + min(tkx * s, width - 8)
-                        : b2_pz(p) * 2 * plane + b2_py(p) * stride + b2_px(p);
+                    const int o = b2_out(p, a.remap != 0, radius, min(tkx * s, width - 8), min(tky * s, height - 8),
+                        a.ps_range, plane, stride);
                     b2_acc(res_hi, res_lo, o + plane, w);
                 }
             }
@@ -773,9 +789,8 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
             if ((tkx < a.nx) & (tky < a.ny))
             {
                 const uint p = b2_gp[lbase + b0 * K + slot];
-                const int o = a.remap != 0
-                    ? radius * 2 * plane + min(tky * s, height - 8) * stride + min(tkx * s, width - 8)
-                    : b2_pz(p) * 2 * plane + b2_py(p) * stride + b2_px(p);
+                const int o = b2_out(p, a.remap != 0, radius, min(tkx * s, width - 8), min(tky * s, height - 8),
+                    a.ps_range, plane, stride);
                 b2_acc(res_hi, res_lo, o + row * stride + k, b2_u[slot * B2_GSTR + row * 8 + k]);
             }
         }

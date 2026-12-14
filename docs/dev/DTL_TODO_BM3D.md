@@ -23,11 +23,16 @@ Post numbers as in the copy on branch mdegrain4d, docs/dev/mdegrain4d/DTL_SPEC.m
    matches seeded from them); always admit the reference's own temporal matches (within ps_range of the reference
    position, or the same position at ps_range 0). Rename to `thSAD_nl` as DTL asks (post 8 / 9; only in the 12-12
    pre-release so far, so no alias needed). Gate: off = old md5; DTL's clip at 12 / 25 / 50 / 75.
-2. kremap = 1 with bm_range > 0 (issue #7): the aggregation writes every member at the reference position
+2. DONE 2026-12-14 (see history): kremap = 1 with bm_range > 0 (issue #7): the aggregation writes every member at the reference position
    (bm3d2.slang steps e / f), also members that the spatial search found elsewhere, so high-contrast details shift
    or double. Proposed fix: with remap, a member keeps its own x / y and only its frame index moves to the centre
    frame (with mc_interleaved all frames are aligned to the centre, so that is the right place). Then compare
    kremap 0 / fixed 1 on DTL's clip; docs: when kremap helps.
+2a. Per-frame statistics (post 12), moved up by the user 12-14 (helps every following item): first version for
+   engine 2: admitted members before the power-of-two cut, group size histogram 1 / 2 / 4 / 8 / 16, kept
+   coefficient share, spatial / temporal member share, kremap target split (reference position / own position).
+   Compile-time variant (off = same kernels and md5), output as frame properties + optional log line. Later:
+   member distances / overlap, CudaMDegrain3D counters (guard / thSAD rejects, refine moves). See item 4.
 2b. Engine 2 replaces engine 1 (user 12-14): engine 2 gets the `ref` clip (final / Wiener step), `chroma=true` and a
    larger bm_range (DTL uses 32), then becomes the default; engine 1 (upstream kernel, CUDA only) stays in the
    source only as the reference, and is not built normally (user 12-14): the md5 values recorded from it (gates
@@ -40,7 +45,7 @@ Post numbers as in the copy on branch mdegrain4d, docs/dev/mdegrain4d/DTL_SPEC.m
    the issue is real for N = 1 / 2. Measure variants (fixed / scaled / identity at N = 1 / weight cap) in engine 2
    and in CudaMDegrain3D (md_n also varies), on Gaussian noise and DTL's clip; after 1, because 1 removes most
    N = 1 groups.
-4. Per-frame statistics (post 12): compile-time statistics variant of the engine 2 and CudaMDegrain3D kernels (off =
+4. Per-frame statistics, full set (post 12; first version is 2a): compile-time statistics variant of the engine 2 and CudaMDegrain3D kernels (off =
    same kernels and md5 as now): admitted members before / after the power-of-two cut, group size histogram, kept
    coefficient share, spatial / temporal member share, member distances / overlap, guard / thSAD rejects
    (CudaMDegrain3D), removed-noise statistics. Output as frame properties and a log line; first the counters that
@@ -157,6 +162,12 @@ Then a new pre-release for DTL (CUDA arch 61).
   0.789 -> 0.761: group = reference + 2 temporal = 3, cut to 2 and thresholded as a full group (priority 3). The plain
   hf ratio of the 12-12 tests cannot show this blur (lone blocks add block structure = more hf). Vulkan build only;
   CUDA gates before the next pre-release.
+- 2026-12-14: priority 2 done (issue #7): with kremap = 1 the reference's temporal matches go to the reference
+  position, every other member to its own x / y in the centre frame (before: all to the reference position). DTL's MC
+  chain: old kremap 1 lost high-contrast detail (r1 0.975 -> 0.957, r3 0.977 -> 0.964); new kremap 1 = kremap 0 up
+  to rounding (with mc_interleaved both are the same sum). Plain input: a small trade (low +0.008, high -0.006).
+  Radius 0: kremap 1 md5 == kremap 0. Docs: 0 is the safe choice. profile\bm3d\thsadnl\RESULTS.md (second part).
+- 2026-12-14 user: per-frame statistics moved up to item 2a (helps every following item).
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
   codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc

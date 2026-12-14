@@ -17,8 +17,8 @@
 // the previous frame; with ps_num = 1 the reference block's own position).
 //
 // Engine switch (engine = 2, CUDA and Vulkan): the portable kernel (basic step, no chroma group) with
-// group = 8 / 16 members and kremap = 1 (every member's estimate into the centre frame at its reference block's
-// position) instead of the upstream kernel; sigma keeps the upstream kernel's strength. thSAD_nl > 0 (engine 2
+// group = 8 / 16 members and kremap = 1 (every member's estimate into the centre frame: the reference's temporal
+// matches at the reference position, the other members at their own position) instead of the upstream kernel; sigma keeps the upstream kernel's strength. thSAD_nl > 0 (engine 2
 // only) admits a non-local member (a same-frame match, or a neighbour-frame match that comes from one) only when
 // its 8x8 SAD against the reference is below it (8-bit scale, any bit depth; list order kept, group cut to a power
 // of two); the reference's own temporal matches always stay. 0 = off.
