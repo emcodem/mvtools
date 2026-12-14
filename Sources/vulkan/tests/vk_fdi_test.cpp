@@ -30,6 +30,10 @@
 //                                       of <clip dir>\src.yuv (top field first): writes <out dir>\qsc.u8 (all bob
 //                                       frames, Y only), then the gcheck search on its frames first .. first + count - 1
 //   qtime <reps>                        ms per search-clip frame (bob + chain, call wall time, 16 frames per pass)
+//   qchain <first n> <count> <out dir>  the whole chain on device frames: qcheck's search clip from src.yuv, the pair
+//                                       searches, the output passes (device-frame entry) on nn.yuv with the level-0
+//                                       vectors: writes <out dir>\qc_out.yuv (frame k = n first + k) and qc_use.txt
+//   qctime <reps>                       ms per output frame of qchain (16 frames, production order) and per stage
 // Inputs: frames from <clip dir>\nn.yuv (8-bit planar), vectors from <clip dir>\fq_<tag>_vb.i32 / _vf.i32 (all frames,
 // int32 (BY, BX, 3) each).
 #include "mvcuda.h"
@@ -43,6 +47,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -1008,6 +1013,304 @@ namespace
     std::printf("qcheck done: %d search-clip frames, %d pairs\n", nb, pairs);
     return 0;
   }
+
+  // qchain: the whole chain on device frames. Source luma (src.yuv) -> field bob -> QTGMC Slow's search clip -> one pair
+  // search per frame pair (n, n + 1) -> the output passes (device-frame entry) on the edi frames (nn.yuv, uploaded once)
+  // with the level-0 vectors / SADs of the searches; only the payloads (host, the engine's API) and the output frames
+  // leave the device. Production order: per new search-clip frame m the pair (m - 1, m), pass 1 of m - 1, pass 2 of m - 2.
+  struct QChain
+  {
+    const Ctx *c = nullptr;
+    QSrch q;
+    GSearch g;
+    decltype(&mvcuda_fdi_pass_token) pass = nullptr;
+    MvCudaFrameFormat f3 = {};
+    int nsrc = 0, nb = 0;
+    std::vector<unsigned long long> src, nn, bob, sr, c1;
+    std::vector<std::vector<int>> pb, pf; // payload of the backward search of n / forward search of n
+    std::vector<char> have_b, have_f;
+    size_t l0 = 0; // offset of the level-0 triples in a payload
+
+    const int *vb(int t) const { return have_b[t] ? pb[t].data() + l0 : nullptr; }
+    const int *vf(int t) const { return have_f[t] ? pf[t].data() + l0 : nullptr; }
+
+    void reset()
+    {
+      std::fill(bob.begin(), bob.end(), 0ull);
+      std::fill(sr.begin(), sr.end(), 0ull);
+      std::fill(c1.begin(), c1.end(), 0ull);
+      std::fill(have_b.begin(), have_b.end(), 0);
+      std::fill(have_f.begin(), have_f.end(), 0);
+    }
+    // search-clip frame m (bob frames m - 2 .. m + 2 made when missing)
+    int make_sr(int m)
+    {
+      if (sr[m])
+        return 0;
+      for (int k = std::max(0, m - 2); k <= std::min(nb - 1, m + 2); k++)
+        if (!bob[k])
+          if (int rc = qs_bob(q, src[k >> 1], k, bob[k]))
+            return 100 + rc;
+      unsigned long long b5[5];
+      for (int k = 0; k < 5; k++)
+        b5[k] = bob[std::clamp(m - 2 + k, 0, nb - 1)];
+      return qs_frame(q, b5, m, sr[m]);
+    }
+    // pair (m, m + 1): backward vectors of m, forward vectors of m + 1
+    int pair(int m)
+    {
+      const int rc = g.search2(&g.sp, &g.gp, sr[m], sr[m + 1], pb[m].data(), pf[m + 1].data(), g.words);
+      if (rc || pb[m][0] != g.words || pf[m + 1][0] != g.words)
+        return 200 + (rc ? rc : 99);
+      have_b[m] = have_f[m + 1] = 1;
+      return 0;
+    }
+    int run(int which, int n, const unsigned long long fr[4], unsigned long long &out)
+    {
+      MvCudaFdiParams p = {};
+      p.w = c->W;
+      p.h = c->H;
+      p.cy = c->cy;
+      p.par = n % 2;
+      p.use_b = usable(*c, vb(n));
+      p.use_f = usable(*c, vf(n));
+      MvCudaTokenHeader h = {};
+      const int rc = pass(&p, which, fr, vb(n), vf(n), 0, n, &h);
+      out = h.token;
+      return rc ? 300 + 10 * which + (rc < 0 ? -rc : rc) : 0;
+    }
+    int pass1(int t)
+    {
+      const unsigned long long fr[4] = { nn[t - 1], nn[t], nn[t + 1], 0 };
+      return run(1, t, fr, c1[t]);
+    }
+    int pass2(int n, unsigned long long &out)
+    {
+      const unsigned long long fr[4] = { c1[n - 1], c1[n], c1[n + 1], nn[n] };
+      return run(2, n, fr, out);
+    }
+    int download(unsigned long long tk, std::vector<uint8_t> &dst)
+    {
+      dst.resize(c->fbytes);
+      const size_t ys = (size_t)c->W * c->H, cs = (size_t)(c->W / 2) * (c->H / c->cy);
+      void *d3[3] = { dst.data(), dst.data() + ys, dst.data() + ys + cs };
+      const int p3[3] = { c->W, c->W / 2, c->W / 2 };
+      return q.download(tk, d3, p3);
+    }
+    // production order over the output frames n0 .. n1; each output frame goes to sink (nullptr: kept as a token, only
+    // the last one is downloaded to wait for the device)
+    int chain(int n0, int n1, const std::function<int(int, unsigned long long)> &sink)
+    {
+      unsigned long long last = 0;
+      for (int m = n0 - 2; m <= n1 + 2; m++)
+      {
+        if (int rc = make_sr(m))
+          return rc;
+        if (m == n0 - 2)
+          continue;
+        if (int rc = pair(m - 1))
+          return rc;
+        const int t = m - 1; // vectors of t complete (pairs t - 1 / t and t / t + 1) once pair (t, t + 1) is done
+        if (t >= n0 - 1 && t <= n1 + 1)
+          if (int rc = pass1(t))
+            return rc;
+        const int n = t - 1;
+        if (n >= n0 && n <= n1)
+        {
+          unsigned long long o = 0;
+          if (int rc = pass2(n, o))
+            return rc;
+          if (sink)
+          {
+            if (int rc = sink(n, o))
+              return rc;
+          }
+          last = o;
+        }
+      }
+      if (!sink && last)
+      {
+        std::vector<uint8_t> tmp;
+        return download(last, tmp);
+      }
+      return 0;
+    }
+  };
+
+  long long file_size(const std::string &p)
+  {
+    FILE *f = std::fopen(p.c_str(), "rb");
+    if (!f)
+      return -1;
+#ifdef _WIN32
+    _fseeki64(f, 0, SEEK_END);
+    const long long s = _ftelli64(f);
+#else
+    fseeko(f, 0, SEEK_END);
+    const long long s = (long long)ftello(f);
+#endif
+    std::fclose(f);
+    return s;
+  }
+
+  // qchain <first n> <count> <out dir>: writes <out dir>\qc_out.yuv (frame k = n first + k) and qc_use.txt ("n use_b
+  // use_f" per pass-1 frame). qctime <reps>: ms per output frame of the chain over 16 output frames (production order, one
+  // wait at the end) and the stages run one after the other over the same frames (each ended by a wait: search clip, pair
+  // searches, pass 1, pass 2), median of reps.
+  int do_qchain(Ctx &c, void *lib, int first, int count, const std::string &od, int reps)
+  {
+    QChain z;
+    z.c = &c;
+    z.pass = reinterpret_cast<decltype(z.pass)>(dynlib::symbol(lib, "mvcuda_fdi_pass_token"));
+    if (!z.pass || !qsrch_init(c, lib, z.q) || !gsearch_init(c, lib, z.g))
+    {
+      std::printf("the library lacks an entry of the chain\n");
+      return 1;
+    }
+    const std::string sp = c.dir + "\\src.yuv", np = c.dir + "\\nn.yuv";
+    z.nsrc = (int)(file_size(sp) / (long long)c.fbytes);
+    z.nb = 2 * z.nsrc;
+    const int nnn = (int)(file_size(np) / (long long)c.fbytes);
+    if (z.nsrc <= 0 || nnn < z.nb)
+    {
+      std::printf("qchain: src.yuv %d frames, nn.yuv %d frames (needs %d)\n", z.nsrc, nnn, z.nb);
+      return 2;
+    }
+    const int nb = z.nb;
+    z.f3.width = c.W;
+    z.f3.height = c.H;
+    z.f3.planes = 3;
+    z.f3.bytes_per_sample = 1;
+    z.f3.bits_per_sample = 8;
+    z.f3.x_ratio_uv = 2;
+    z.f3.y_ratio_uv = c.cy;
+    z.src.assign(z.nsrc, 0);
+    z.nn.assign(nb, 0);
+    z.bob.assign(nb, 0);
+    z.sr.assign(nb, 0);
+    z.c1.assign(nb, 0);
+    z.pb.assign(nb, std::vector<int>(z.g.words));
+    z.pf.assign(nb, std::vector<int>(z.g.words));
+    z.have_b.assign(nb, 0);
+    z.have_f.assign(nb, 0);
+    z.l0 = (size_t)z.g.words - (size_t)c.BX * c.BY * 3;
+    std::vector<uint8_t> fr(c.fbytes);
+    const size_t ys = (size_t)c.W * c.H, cs = (size_t)(c.W / 2) * (c.H / c.cy);
+    for (int k = 0; k < z.nsrc; k++)
+    {
+      if (!read_at(sp, (size_t)k * c.fbytes, fr.data(), ys))
+        return 2;
+      const void *s3[3] = { fr.data(), nullptr, nullptr };
+      const int p3[3] = { c.W, 0, 0 };
+      MvCudaTokenHeader h = {};
+      if (z.q.upload(&z.q.fmt, s3, p3, 0, k, &h))
+        return 3;
+      z.src[k] = h.token;
+    }
+    for (int k = 0; k < nb; k++)
+    {
+      if (!read_at(np, (size_t)k * c.fbytes, fr.data(), c.fbytes))
+        return 2;
+      const void *s3[3] = { fr.data(), fr.data() + ys, fr.data() + ys + cs };
+      const int p3[3] = { c.W, c.W / 2, c.W / 2 };
+      MvCudaTokenHeader h = {};
+      if (z.q.upload(&z.f3, s3, p3, 0, k, &h))
+        return 3;
+      z.nn[k] = h.token;
+    }
+    if (reps <= 0)
+    {
+      const int last = first + count - 1;
+      if (first < 2 || last + 2 > nb - 1)
+      {
+        std::printf("qchain: output frames must lie in 2 .. %d\n", nb - 3);
+        return 1;
+      }
+      std::vector<uint8_t> all, o;
+      all.reserve(c.fbytes * count);
+      const int rc = z.chain(first, last, [&](int, unsigned long long tk) {
+        if (int r = z.download(tk, o))
+          return 400 + (r < 0 ? -r : r);
+        all.insert(all.end(), o.begin(), o.end());
+        return 0;
+      });
+      if (rc)
+      {
+        std::printf("qchain: error %d\n", rc);
+        return 3;
+      }
+      std::string use;
+      for (int t = first - 1; t <= last + 1; t++)
+        use += std::to_string(t) + " " + std::to_string((int)usable(c, z.vb(t))) + " " + std::to_string((int)usable(c, z.vf(t))) + "\n";
+      if (!write_all(od + "\\qc_out.yuv", all) || !write_all(od + "\\qc_use.txt", std::vector<uint8_t>(use.begin(), use.end())))
+        return 4;
+      std::printf("qchain done: %d output frames from n = %d\n", count, first);
+      return 0;
+    }
+    const int K = 16, n0 = 4, n1 = std::min(nb - 5, n0 + K - 1), nk = n1 - n0 + 1;
+    std::vector<uint8_t> tmp;
+    std::vector<double> tot, ssc, sse, sp1, sp2;
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    for (int r = 0; r < reps; r++)
+    {
+      // production order
+      z.reset();
+      auto t0 = clk::now();
+      if (int rc = z.chain(n0, n1, nullptr))
+      {
+        std::printf("qctime: chain error %d\n", rc);
+        return 3;
+      }
+      tot.push_back(ms(t0, clk::now()) / nk);
+      // stage by stage over the same frames
+      z.reset();
+      t0 = clk::now();
+      for (int m = n0 - 2; m <= n1 + 2; m++)
+        if (int rc = z.make_sr(m))
+          return 3;
+      {
+        tmp.resize(ys);
+        void *d3[3] = { tmp.data(), nullptr, nullptr };
+        const int p3[3] = { c.W, 0, 0 };
+        if (z.q.download(z.sr[n1 + 2], d3, p3))
+          return 3;
+      }
+      auto t1 = clk::now();
+      for (int m = n0 - 2; m <= n1 + 1; m++)
+        if (z.pair(m))
+          return 3;
+      auto t2 = clk::now();
+      for (int t = n0 - 1; t <= n1 + 1; t++)
+        if (z.pass1(t))
+          return 3;
+      if (z.download(z.c1[n1 + 1], tmp))
+        return 3;
+      auto t3 = clk::now();
+      unsigned long long o = 0;
+      for (int n = n0; n <= n1; n++)
+        if (z.pass2(n, o))
+          return 3;
+      if (z.download(o, tmp))
+        return 3;
+      auto t4 = clk::now();
+      ssc.push_back(ms(t0, t1) / (nk + 4));
+      sse.push_back(ms(t1, t2) / (nk + 3));
+      sp1.push_back(ms(t2, t3) / (nk + 2));
+      sp2.push_back(ms(t3, t4) / nk);
+      std::printf("rep %d: chain %.3f | search clip %.3f pair %.3f pass1 %.3f pass2 %.3f ms per frame\n", r, tot.back(),
+        ssc.back(), sse.back(), sp1.back(), sp2.back());
+    }
+    auto med = [](std::vector<double> v) {
+      std::sort(v.begin(), v.end());
+      return v[v.size() / 2];
+    };
+    auto mn = [](const std::vector<double> &v) { return *std::min_element(v.begin(), v.end()); };
+    std::printf("qctime: %d output frames x %d reps, ms per output frame: chain median %.3f min %.3f\n", nk, reps, med(tot), mn(tot));
+    std::printf("qctime stages (median, ms per frame of the stage): search clip %.3f pair search %.3f pass 1 %.3f pass 2 %.3f "
+      "sum %.3f\n", med(ssc), med(sse), med(sp1), med(sp2), med(ssc) + med(sse) + med(sp1) + med(sp2));
+    return 0;
+  }
 }
 
 int main(int argc, char **argv)
@@ -1113,6 +1416,18 @@ int main(int argc, char **argv)
     if (argc < 9)
       return 1;
     return do_qcheck(c, lib, 0, 0, "", std::max(1, std::atoi(argv[8])));
+  }
+  if (mode == "qchain")
+  {
+    if (argc < 11)
+      return 1;
+    return do_qchain(c, lib, std::atoi(argv[8]), std::atoi(argv[9]), argv[10], 0);
+  }
+  if (mode == "qctime")
+  {
+    if (argc < 9)
+      return 1;
+    return do_qchain(c, lib, 0, 0, "", std::max(1, std::atoi(argv[8])));
   }
   std::printf("unknown mode\n");
   return 1;

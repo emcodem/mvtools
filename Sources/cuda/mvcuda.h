@@ -929,6 +929,13 @@ typedef struct
 // 0 done, -1 no device, -2 error, -4 bad arguments. Test entry point.
 MVCUDA_API int mvcuda_fdi_pass_host(const MvCudaFdiParams *p, int pass, const void *const frames[4], const int *vb,
   const int *vf, void *out, int iters, double *ms_per_iter);
+// The same pass on device frames: frames are tokens of 8-bit 3-plane frames of size w x h (planes packed back to back,
+// as frames of this size are kept when w * h and the chroma plane size are multiples of 256); the result is a new token
+// in out. Queued on the pipeline, returns at once; vb / vf (nullptr: zeros) are copied before the return. The half-sample
+// planes of the reference frames are kept for the last few tokens. 0 done, -1 no device, -2 error, -4 bad arguments or
+// frame layout, MVCUDA_TOKEN_GONE. Test entry point.
+MVCUDA_API int mvcuda_fdi_pass_token(const MvCudaFdiParams *p, int pass, const unsigned long long frames[4], const int *vb,
+  const int *vf, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 // ms per frame of the half-sample plane prepass (one reference frame), measured by the last timed mvcuda_fdi_pass_host
 MVCUDA_API double mvcuda_fdi_halfpel_ms(void);
 
