@@ -65,7 +65,14 @@ Results:
   tr 6), -4 % at tr 12 with detail loss. DTL (doom9 #59): one pass failed, two passes about equal to CudaBM3D.
   This is the reason for the gate in PLAN.md.
 - thSAD_group in CudaBM3D engine 2 (7b45c70): on DTL's pre-denoised clip the useful range is 50 to 100; 200 and
-  above do nothing; 25 over-filters; group 16 is blurrier than 8. Eye verdict from DTL: open (asked 12-12 in #6).
+  above do nothing; 25 over-filters; group 16 is blurrier than 8. DTL's verdict (discussion #6 post 9, 12-13): low
+  values (about 12) blur the whole frame, because the check also removes the co-located temporal copies of the
+  reference, the group falls to 1 and the lone block is filtered hard. Do not copy the `_a` admission as it is:
+  the non-local threshold must test only non-local members (fix planned on bm3d-dtl2 as `thSAD_nl`).
+- `kremap = 1` in CudaBM3D engine 2 writes every member at the reference position, also members the spatial search
+  found elsewhere: high-contrast details shift / double (GitHub issue #7). Copy the aggregation only with the fix
+  (member keeps its own x / y; only the frame index goes to the centre).
+- Group 16 vs 8 on DTL's material (post 9): 3474 -> 3386 kb/s, 0.66 -> 0.59 fps on his GTX 1060, very slight blur.
 - Predictor clips (zero / global) for the vectors help every filter a little, the ranking stays.
 - Speed, 1080p 8 bit, tr 6, 5090: CudaMDegrain3D about 11 fps with the old multi search; 35 fps with CudaMAnalyseP
   clips interleaved, Prefetch 8. The filter is serialised (MT_SERIALIZED), which limits Prefetch.

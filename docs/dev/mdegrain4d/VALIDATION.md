@@ -1,6 +1,7 @@
 # CudaMDegrain4D: validation
 
-Status: plan, 2026-12-12. Nothing of this exists yet. Steps and gates: PLAN.md.
+Status: plan, 2026-12-12; DTL's material answer (discussion #6 post 7) added 2026-12-14. Nothing of this exists
+yet. Steps and gates: PLAN.md.
 
 ## 1. The problem
 
@@ -104,9 +105,10 @@ Real grain (layer 4, and grain donors for layer 2):
 | TESTFILES\DTL_ma_uhdfs.mp4 | layer 4, donor | UHD | same |
 | TESTFILES\DTL_CLIP_1_aos_xtr2.avi | layer 4, donor | | same |
 | ma_pass2.mkv (discussion #6; profile\bm3d\thsadgroup) | layer 4, second stage only | already MDegrainN-denoised: not a donor | |
-| clips DTL names in his answer in #6 | | asked 12-12 | waiting |
+| clips DTL names in his answer in #6 | | answered 12-12 (post 7): no new clips, content and method instead (section 3a) | |
 
-Ground truth (layers 2 and 3): clean sources still to choose. Dancers and CrowdRun were used in the BM3D tests.
+Ground truth (layers 2 and 3): clean sources still to choose; DTL's proposal in section 3a. Dancers and CrowdRun
+were used in the BM3D tests.
 Content the set has to cover:
 
 | Content | What it shows |
@@ -123,6 +125,42 @@ Content the set has to cover:
 
 A set of short sequences (2 to 5 s each), not one long clip.
 
+## 3a. DTL's answer on the material (discussion #6 post 7, 2026-12-12)
+
+His proposal, in our words (full text in DTL_SPEC.md post 7):
+
+- Clean sources: computer-animated feature releases (FullHD and UHD) with finely detailed textures: no camera
+  noise, real detail.
+- Shape their spectrum towards a film or video look by downsizing with UserDefined2Resize (UHD -> HD, or HD -> SD:
+  the frame size matters little for the test). His tool for the b / c values of a given conversion (film to film,
+  film to video): https://github.com/DTL2020/SincDownsizeCoeffs
+- Add the noise either before the downsizing (noise and picture pass through the same filter, as in a camera that
+  works at 2x resolution) or after it (flat-spectrum noise on a picture whose highest frequencies are near zero:
+  poor signal-to-noise ratio at the top frequencies, less natural). Both are real workflows (a user filters the
+  full-resolution source, or a source someone else downsized). He proposes testing both.
+- The noise spectrum differs per axis: X / Y are shaped by the optics and the sinc workflow, the T axis is flat
+  (digital time sampling). So the X / Y and T settings of a 4-D filter will differ; the M axis is probably closer to
+  T (no shaping along it).
+- Film-grain generators for AviSynth exist on doom9 (he uses none).
+- Noise that matters today and later (plain Gaussian / thermal noise is rare in file workflows; added film grain
+  in files too):
+  1. Archive transfers: camera / sensor noise and analogue tape noise (BetacamSP, VHS, poor DV / DVCAM tapes).
+  2. HD news cameras at high gain in bad light.
+  3. High frame rate capture (100 / 120, later 200 / 240 fps): more photon shot noise per frame (Poisson in dark
+     areas, Gaussian in mid and bright areas), and a much longer T axis for the same time span (1 s at 100 fps =
+     radius about 50). HFR capture is also down-converted to normal frame rates.
+
+What this changes in the set:
+
+- Clean sources (layer 2): add computer-animated clips next to downscaled camera footage. They have no own
+  noise, which removes the "own noise low enough" question for them.
+- Grain transplant (layer 2) and noise models: two insertion points (before / after the downsizing) for every
+  noise type; noise types = transplanted film grain (as planned), tape / sensor noise for 1, high-gain sensor noise
+  for 2, Poisson-Gaussian shot noise for 3.
+- Layer 3: measure the noise left per axis (X / Y spectrum and T spectrum separately), since the two differ.
+- HFR (type 3): a radius of about 50 is far beyond tr 12 of the CudaMDegrain filters; one short HFR clip in the set
+  shows where the T axis runs out. Not a gate item for the first round.
+
 ## 4. Gates
 
 1. The set passes its calibration (layer 2).
@@ -134,8 +172,11 @@ A set of short sequences (2 to 5 s each), not one long clip.
 
 ## 5. Open
 
-- DTL's answer in #6: which material shows removed detail or harmful work, and his test cards.
+- DTL's answer in #6 (post 7, 12-12): material in section 3a; he tests on the GTX 1060 6 GB, sometimes on later
+  Quadro cards.
 - Clean sources: which, and whether their own noise is low enough.
 - Tolerance values for layer 1.
 - Whether the grain strength curve can be measured well enough from the donors' flat areas.
-- Pascal test card: the GT 1030 (not installed yet) or the 4060 Ti box; DTL asked in #6 which cards we test on.
+- Pascal test card: the GT 1030 (not installed yet) or the 4060 Ti box.
+- Which noise models stand for his noise types 1 to 3 (section 3a), and whether noise is added before or after
+  the downsizing (he proposes both; doubles the set).

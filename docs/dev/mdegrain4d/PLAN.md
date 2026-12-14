@@ -24,6 +24,50 @@ Files in this folder:
 - 2026-12-12: ideas from the doom9 thread t=187172 added (auto noise estimate, vectors from a pre-cleaned clip,
   target hardware, group size reason; test method and damage types in VALIDATION.md). Some of those posts were
   read only as a summary: check the exact text before quoting them.
+- 2026-12-14: DTL posts 7 to 12 of discussion #6 (12-12 evening to 12-13) copied into DTL_SPEC.md and sorted below
+  ("DTL posts 7 to 12"). The BM3D-only parts (thSAD_group scope bug, kremap, small-group threshold in CudaBM3D /
+  CudaMDegrain3D, issue #7) went to DTL_TODO_BM3D.md on bm3d-dtl2; what they mean for the 4-D filter is listed here.
+
+## DTL posts 7 to 12 (2026-12-12 / 13): what applies to the 4-D filter
+
+1. Validation material (post 7): answer to our question in post 6. Details in VALIDATION.md section 3.
+2. Test hardware (post 7): GTX 1060 6 GB mostly; sometimes Quadro cards of later generations (weekends / nights).
+   The Pascal target in section 6 stays.
+3. Parameter names (post 8): "group" is unclear when there are T and M groups. He proposes `thSAD_m` / `sigma_m`,
+   or `_mgroup`, or `_nl` / `_nlgroup` (non-local); in post 9 he asks for `thSAD_nl` in CudaBM3D. Proposal: `_nl`
+   in both filters (one name for the same thing), documented as "non-local members of the same frame (M axis)".
+   Section 6 below still shows the old names until the user decides.
+4. Choosing M members (post 8): the M group is small and costly, so members should cover different grain
+   (little overlap). Open research point for him too: rank by lowest SAD (may overlap) or prefer non-overlapping
+   members first and fill the rest with overlapping ones. To compare in the numpy gate, as max_overlap variants
+   (section 2, step 2): (a) best SAD only, (b) max_overlap spacing rule, (c) non-overlapping first, then fill. He
+   also points at KNLMeansCL as a source of other gathering methods.
+5. Larger non-local search (post 8): a step-1 full search over 3x the block size is slow and small. Ideas: a
+   faster pattern search (UMH and others from MAnalyse); or move the non-local search out of the filter: an
+   MAnalyse mode or a separate "NLAnalyse" filter that outputs, per grid block, a list of the best non-local
+   positions in the same frame, which the 4-D filter reads like a vector clip. This fits the chain rule of section
+   5 (search separate, filter separate). Not in the first gate (bm_range as engine 2); own step after it if the
+   gate shows that M helps.
+6. N = 1 rule (post 11), a design rule for every axis: if admission leaves only the reference along an axis, that
+   axis must not use a threshold set for a full group, and the lone block must not outweigh neighbouring blocks with
+   full groups in the aggregation. He proposes thr * sqrt(N / K), or identity along that axis with only a spatial
+   threshold, plus a lower aggregation weight for small groups. Our reading: a hard threshold on an orthonormal
+   transform sees noise sigma on every coefficient, whatever N is, so the fixed threshold is the standard BM3D rule;
+   the real effect is that a lone block gets plain 2-D DCT hard thresholding (strong on low-contrast texture) and
+   weight 1 / kept (large when little is kept). Treated as a numpy-gate variant (fixed thr / scaled thr / identity
+   for N = 1 / weight cap), measured on the layer-3 curves, not taken on trust. CudaBM3D engine 2 is the place to
+   measure it first (DTL_TODO_BM3D.md).
+7. Per-frame statistics (post 12): admitted members per axis before and after the power-of-two cut, kept
+   coefficient share, spatial / temporal member share, distances and overlap between members, guard / thSAD
+   rejects, removed-noise statistics. For the 4-D filter: the numpy prototype reports all of them from the start
+   (they are also layer-3 numbers); the GPU kernel gets a compile-time statistics variant (off = no cost), as
+   planned for CudaBM3D / CudaMDegrain3D.
+8. Centre-only aggregation (post 10, said for CudaMDegrain3D): add only the filtered reference member back, not
+   all members of the group at the reference position. For the 4-D filter: an aggregation variant in the numpy
+   gate (all members to their own positions / all to the reference / reference only).
+9. Lessons from the CudaBM3D posts (9, issue #7) for the copied code (REUSE_FROM_BM3D.md): the non-local threshold
+   applies only to M members, never to the T copies of the reference; members found by the non-local search keep
+   their own position in the aggregation.
 
 ## 1. What it is
 
@@ -74,6 +118,10 @@ and would help CudaMDegrain3D as well.
    motion search"; his dual-input search takes the current block from a pre-denoised clip). New vectors from the
    basic pass did not help CudaMDegrain3D (bm3d-dtl2), but his variant and the predictor clips (slang-port) were
    not tried with it.
+   Variants from DTL posts 8, 10, 11 (section "DTL posts 7 to 12"), each against the same baseline: M member
+   choice (best SAD / max_overlap / non-overlapping first), aggregation (own position / reference position /
+   reference only), small groups (fixed thr / scaled thr / identity for N = 1 / weight cap). The prototype prints
+   the per-frame statistics of post 12.
    Starting point: the numpy BM3D model of the S2a study (profile\bm3d\s2a\bm3dmodel.py) and the CudaMDegrain3D
    runners (profile\bm3d\s4a).
    Go on only if C or B clearly beats A on the layer-3 curves. If only the frequency table helps: put it into
@@ -173,4 +221,7 @@ Decided 2026-12-12, for the implementation:
 
 Open:
 
-1. Go for step 1 (build the test set).
+1. Go for step 1 (build the test set). DTL answered the material question (post 7, VALIDATION.md), so nothing
+   on his side blocks it.
+2. Names of the M-axis parameters: `thSAD_nl` / `sigma_nl` (proposed, same as the CudaBM3D rename) or DTL's
+   other options (`_m`, `_mgroup`, `_nlgroup`).
