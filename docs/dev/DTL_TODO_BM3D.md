@@ -5,7 +5,14 @@ the original CUDA kernel, engine 2 = portable Slang kernel) and CudaMDegrain3D (
 CUDA and Vulkan). Worktree C:\dev\wt_bm3d; test notes profile\bm3d (RESULTS.md files per step). The sections below
 this history keep the full request, design steps and measurements.
 
-## Priority order (2026-12-14, proposed after DTL's discussion #6 posts 7 to 12 and issue #7; waits for the user)
+## Priority order (2026-12-14, after DTL's discussion #6 posts 7 to 12 and issue #7; accepted by the user 12-14)
+
+Way of working (user 12-14): keep working on this branch as it is (no rebase now); build and test with the Vulkan
+library only (engine 2 and CudaMDegrain3D run there); before the next DTL pre-release merge origin/slang-port once
+(a merge, not a rebase: the pushed history and the pre-release tags stay), then CUDA build (arch 61) and all md5 gates.
+Trial merge 12-14 (slang-port 5b789e9 era, 150 commits ahead): 7 conflicting files, all plumbing (GpuBackend,
+Interface.cpp, mvcuda.h, both CMakeLists.txt, DTL_COMMENTS_TODO.md). slang-port builds the CUDA library only as a
+local reference build now, so the DTL build has to switch it on.
 
 Post numbers as in the copy on branch mdegrain4d, docs/dev/mdegrain4d/DTL_SPEC.md (post 0 = the opening post).
 
@@ -21,6 +28,9 @@ Post numbers as in the copy on branch mdegrain4d, docs/dev/mdegrain4d/DTL_SPEC.m
    or double. Proposed fix: with remap, a member keeps its own x / y and only its frame index moves to the centre
    frame (with mc_interleaved all frames are aligned to the centre, so that is the right place). Then compare
    kremap 0 / fixed 1 on DTL's clip; docs: when kremap helps.
+2b. Engine 2 replaces engine 1 (user 12-14): engine 2 gets the `ref` clip (final / Wiener step), `chroma=true` and a
+   larger bm_range (DTL uses 32), then becomes the default; engine 1 (upstream kernel, CUDA only) stays as the
+   reference for the md5 gates. Today engine 1 is the default and DTL's #6 script runs on it.
 3. Small groups (post 11): a lone reference block gets the full hard threshold (plain 2-D DCT hard thresholding)
    and weight 1 / kept, which is large when little is kept, so it can outweigh its neighbours. DTL proposes
    thr * sqrt(N / K), identity along an empty axis, a smaller weight for small groups. Our reading: the fixed
@@ -39,8 +49,8 @@ Post numbers as in the copy on branch mdegrain4d, docs/dev/mdegrain4d/DTL_SPEC.m
    Cheap to try (aggregation only).
 6. Separate spatial (t = 0) and temporal (t > 0) sigma in CudaMDegrain3D, also in the Wiener pass (#59).
 7. Same-frame matches (`ps_num`-like) in CudaMDegrain3D (#59), with the threshold of 1.
-8. Engine 2 bm_range above 24 at block_step 2 (DTL uses 32 / 20; tile limit). Larger non-local searches (post 8:
-   UMH-like search, or a separate filter that outputs non-local positions) belong to the MDegrain4D plan.
+8. Larger non-local searches (post 8: UMH-like search, or a separate filter that outputs non-local positions)
+   belong to the MDegrain4D plan (engine 2 bm_range above 24 is part of 2b).
 9. x264 crash: only when DTL posts a script / log (parked since #61); then separate error codes per failure site.
 10. Parked: MDegrain4D (now on its own branch mdegrain4d, planning) and its mirror / rotated matches; pel 4
    (dropped 2026-12-09).
