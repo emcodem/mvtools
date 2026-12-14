@@ -5,7 +5,48 @@ the original CUDA kernel, engine 2 = portable Slang kernel) and CudaMDegrain3D (
 CUDA and Vulkan). Worktree C:\dev\wt_bm3d; test notes profile\bm3d (RESULTS.md files per step). The sections below
 this history keep the full request, design steps and measurements.
 
-## Priority order (2026-12-12, accepted by the user; reorder as needed)
+## Priority order (2026-12-14, proposed after DTL's discussion #6 posts 7 to 12 and issue #7; waits for the user)
+
+Post numbers as in the copy on branch mdegrain4d, docs/dev/mdegrain4d/DTL_SPEC.md (post 0 = the opening post).
+
+1. thSAD_group scope bug (post 9): the check removes every member with SAD >= thSAD_group, also the co-located
+   temporal copies of the reference (bm3d2.slang step 4b: every entry of the group list is tested). With noise both
+   blocks carry noise, so at low values (DTL: about 12) the temporal copies fail, the group falls to 1 and the frame
+   blurs. Fix: test only non-local members (centre-frame matches away from the reference, and the neighbour-frame
+   matches seeded from them); always admit the reference's own temporal matches (within ps_range of the reference
+   position, or the same position at ps_range 0). Rename to `thSAD_nl` as DTL asks (post 8 / 9; only in the 12-12
+   pre-release so far, so no alias needed). Gate: off = old md5; DTL's clip at 12 / 25 / 50 / 75.
+2. kremap = 1 with bm_range > 0 (issue #7): the aggregation writes every member at the reference position
+   (bm3d2.slang steps e / f), also members that the spatial search found elsewhere, so high-contrast details shift
+   or double. Proposed fix: with remap, a member keeps its own x / y and only its frame index moves to the centre
+   frame (with mc_interleaved all frames are aligned to the centre, so that is the right place). Then compare
+   kremap 0 / fixed 1 on DTL's clip; docs: when kremap helps.
+3. Small groups (post 11): a lone reference block gets the full hard threshold (plain 2-D DCT hard thresholding)
+   and weight 1 / kept, which is large when little is kept, so it can outweigh its neighbours. DTL proposes
+   thr * sqrt(N / K), identity along an empty axis, a smaller weight for small groups. Our reading: the fixed
+   threshold is the standard BM3D rule (noise sigma is the same on every coefficient of an orthonormal transform);
+   the issue is real for N = 1 / 2. Measure variants (fixed / scaled / identity at N = 1 / weight cap) in engine 2
+   and in CudaMDegrain3D (md_n also varies), on Gaussian noise and DTL's clip; after 1, because 1 removes most
+   N = 1 groups.
+4. Per-frame statistics (post 12): compile-time statistics variant of the engine 2 and CudaMDegrain3D kernels (off =
+   same kernels and md5 as now): admitted members before / after the power-of-two cut, group size histogram, kept
+   coefficient share, spatial / temporal member share, member distances / overlap, guard / thSAD rejects
+   (CudaMDegrain3D), removed-noise statistics. Output as frame properties and a log line; first the counters that
+   items 1 to 3 need.
+5. CudaMDegrain3D centre-only aggregation (post 10): option to add only the filtered reference member (m = 0) at
+   the reference position instead of all members (DTL suspects the all-members sum softens the first pass). S3a
+   measured all-members better than the MCompensate + CudaBM3D route on Gaussian noise; not measured on grain.
+   Cheap to try (aggregation only).
+6. Separate spatial (t = 0) and temporal (t > 0) sigma in CudaMDegrain3D, also in the Wiener pass (#59).
+7. Same-frame matches (`ps_num`-like) in CudaMDegrain3D (#59), with the threshold of 1.
+8. Engine 2 bm_range above 24 at block_step 2 (DTL uses 32 / 20; tile limit). Larger non-local searches (post 8:
+   UMH-like search, or a separate filter that outputs non-local positions) belong to the MDegrain4D plan.
+9. x264 crash: only when DTL posts a script / log (parked since #61); then separate error codes per failure site.
+10. Parked: MDegrain4D (now on its own branch mdegrain4d, planning) and its mirror / rotated matches; pel 4
+   (dropped 2026-12-09).
+Then a new pre-release for DTL (CUDA arch 61).
+
+## Priority order (2026-12-12, accepted by the user; superseded by the list above)
 
 1. DONE 2026-12-12 (see history): `thSAD_group` for CudaBM3D (GitHub discussion #6): an admission threshold for same-frame group members in engine 2
    (the upstream engine 1 stays unchanged), engine 2 public with group 8 / 16; test on DTL's clip and script
@@ -80,6 +121,20 @@ this history keep the full request, design steps and measurements.
   fixed. Chain fps 1080p: CudaMAnalyseP + MD3D 74, DTL's CPU predictor chain 0.88.
 - 2026-12-12: pre-release bm3d-dtl-2026-12-12 (sm_61 + sm_120, all gates pass, thSAD_group example in README).
   From the next build on: CUDA arch `61` (SASS + PTX: native on DTL's GTX 1060, JIT on newer cards for local tests).
+- 2026-12-12..13 DTL discussion #6 posts 7 to 12 and issue #7 (copy: mdegrain4d branch DTL_SPEC.md). For this
+  branch: (post 7) he tests on the GTX 1060 6 GB, sometimes on later Quadro cards. (post 8) rename thSAD_group /
+  sigma_group: "group" is unclear with T and M groups; `_nl` / `_m` / `_mgroup`. (post 9) thSAD_group also rejects the
+  co-located temporal copies of the reference: at about 12 the whole frame blurs at radius 1 and 3; wants
+  `thSAD_nl` on non-local members only, temporal copies always in; expected result of very low values: more noise
+  left on unique high-contrast detail. Group 16 vs 8 (radius 3, bm_range 20, ps_num 5, ps_range 0, thSAD_group 0):
+  3474 -> 3386 kb/s, 0.66 -> 0.59 fps, very slight detail blur, noise changes over the whole frame. (issue #7)
+  kremap = 1 with bm_range > 0 shifts / doubles high-contrast ~8x8 details against kremap 0 (all members aggregated
+  at the reference position); asks for docs or remap only for temporal members. (post 10) CudaMDegrain3D: the
+  always-on remap may soften the first pass; proposes aggregating only the centre member after the 3-D filter.
+  (post 11) small groups: fixed thr for N < K and weight 1 / kept let lone blocks smear; proposes thr * sqrt(N / K)
+  and smaller weights; general N = 1 rule for future filters. (post 12) per-frame statistics output. Checked in the
+  code: posts 9 and issue #7 describe the kernel correctly (step 4b tests all list entries; steps e / f use the
+  reference position for every member). Sorted into the priority list of 2026-12-14 (top of this file).
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
   codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc
