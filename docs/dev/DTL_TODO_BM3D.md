@@ -15,6 +15,8 @@ Interface.cpp, mvcuda.h, both CMakeLists.txt, DTL_COMMENTS_TODO.md). slang-port 
 local reference build now, so the DTL build has to switch it on.
 
 Post numbers as in the copy on branch mdegrain4d, docs/dev/mdegrain4d/DTL_SPEC.md (post 0 = the opening post).
+DTL's posts of discussion #6 and issue #7 in full, each followed by what we did and the result:
+docs/dev/DTL_POSTS_AND_RESULTS.md (keep it up to date with every step).
 
 1. DONE 2026-12-14 (see history): thSAD_group scope bug (post 9): the check removes every member with SAD >= thSAD_group, also the co-located
    temporal copies of the reference (bm3d2.slang step 4b: every entry of the group list is tested). With noise both
