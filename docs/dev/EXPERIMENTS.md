@@ -5,6 +5,48 @@ Experiments and dead ends, newest first. Each entry is short: goal, what was tri
 folders stay where they are; this file only points to them. Choices that later work must respect go to
 `DECISIONS.md`; this file keeps the reasons and numbers behind them, and the things that did not work.
 
+## E2. Content-adaptive interlace pre-filter for CudaConvolution (2026-12-14, stopped)
+
+**Goal.** CudaConvolution's vertical low-pass (`balanced`, design preset `aperture`) blurs every pixel before
+P -> i (50p -> 25i, UHD -> HD interlaced). Keep detail where it would not twitter or ring. Research only, in Python
+(separate project `C:\dev\scaler_auto_blur`); opponent `kuerbiskern_orig.MP4` (1080p29.97 drone, fine grass and
+trees), plus static-detail sources (title card, OldTown, 25p-in-50p mix).
+
+**What was built.**
+- Automatic judge: interlaced output -> receiver models (bob, motion-adaptive bwdif, weave; yadif and w3fdif held
+  out) -> compared with the unfiltered progressive source at each field time. Scores: ColorVideoVDP JOD and own
+  error split; the one that counts is `twitter_excess` (field-rate alternation energy above the reference, per tile).
+  Rule "twitter first": a variant is better only at equal twitter (10 % + 0.05), then less blur wins.
+- Variants: A fixed kernels (sharp / normal / balanced / soft / 1-2-1), B amplitude limiter (sharp + tanh-limited
+  difference), D motion mask (sharp where static), VT vertical-temporal (static detail sharper, field-rate detail
+  softer; same binomial kernels as QTGMC's bob-shimmer smoothing), per-tile choice by analysis-by-synthesis (each
+  64 px tile tries every kernel through bob + bwdif, keeps the sharpest that adds no twitter there).
+- Python twin of the plugin: real CudaConvolution (gpu-2026-12-13, `cpu=true`) matches `balanced` within +-1.
+
+**Result.**
+- Judge calibration on 4 eye verdicts: `twitter_excess` 4/4 on bob and bwdif; JOD at most 3/4 at any ppd (it
+  underweights interline twitter). Eye threshold: a ~4 % twitter change was invisible.
+- Everything sharper than `balanced` adds twitter on at least one receiver: `sharp` +12 % (visible), B "lots of
+  twitter", D ends up = balanced, per-tile with a strict rule picks balanced in 80..100 % of tiles (detail gain
+  0.000..0.008); with a loose rule it becomes global `normal` (+10..30 % twitter).
+- `normal` ~= `balanced` (slightly more detail and twitter); `soft` / 1-2-1 lose detail for nothing.
+- VT `vt:normal:soft:3` in 50p -> 25i field motion: equal or less twitter, small detail gain in the numbers;
+  invisible by eye (PC monitor). In PsF it costs detail.
+- User rule: no assumptions about the receiver (bob displays count). Stopped 2026-12-14: keep the presets.
+
+**Lessons.**
+- Fine vertical detail above the field Nyquist IS the twitter band, and they are coupled locally, not only on
+  average: in every tile where a sharper kernel adds detail it adds twitter there on a bob or motion-adaptive
+  receiver. Content-adaptive choice cannot buy detail for free unless bob-type receivers are excluded.
+- Judge interlace pre-filters with a twitter measure on receiver models, not with JOD/PSNR alone; drop the first and
+  last 4 fields (deinterlacer warm-up).
+- 29.97p sources run as 59.94 fields/s in field-motion tests = 2x the real per-field motion (harsh case).
+
+**Where.**
+- `C:\dev\scaler_auto_blur` (own local git, tag `archive/scaler-auto-blur`; out\ and venv\ not in git): `README.md` = method + all result tables; `src\common.py` (kernels,
+  receivers, metrics), `variants.py`, `run.py`, `calib.py`, `cccmp.py` (plugin vs Python), `tilesel.py`, `render.py`.
+- Eye clips `profile\tv\sab1s..sab6s_*.ts` (3 s split screens, balanced left).
+
 ## E1. FixedDeint: a fixed-function QTGMC-class deinterlacer (2026-12-12 .. 12-14, stopped)
 
 **Goal.** One new filter with a fixed algorithm (no options, bob rate only), about 3x faster than QTGMC Slow on slower

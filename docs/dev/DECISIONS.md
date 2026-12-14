@@ -6,6 +6,14 @@ done, `ARCHITECTURE.md` summarises the design; this file is the short
 list of choices that later work must respect or consciously revisit. Status: **decided**, **open** (needs a decision),
 **superseded** (with a pointer).
 
+## D22. Interlace pre-filter stays content-independent; no receiver assumptions (2026-12-14, decided)
+
+CudaConvolution's vertical low-pass for P -> i keeps its fixed presets (`balanced`, design `aperture`). Interlaced
+output must be safe on any receiver, bob / line-doubling displays included. Under that rule no content-adaptive
+variant (amplitude limiter, motion mask, vertical-temporal, per-tile choice) kept visibly more detail without adding
+twitter. Details and numbers: `EXPERIMENTS.md` E2. Rules out: content- or motion-adaptive pre-filter strength, and
+tuning the pre-filter for weaving / motion-adaptive receivers only.
+
 ## D21. No separate fixed-function deinterlacer; deinterlace speed comes from the motion search (2026-12-14, decided)
 
 FixedDeint (a fixed QTGMC Slow-class filter, goal 3x Slow) was stopped: clean motion on small fast objects needs a
