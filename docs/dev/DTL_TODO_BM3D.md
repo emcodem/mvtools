@@ -29,8 +29,10 @@ Post numbers as in the copy on branch mdegrain4d, docs/dev/mdegrain4d/DTL_SPEC.m
    frame (with mc_interleaved all frames are aligned to the centre, so that is the right place). Then compare
    kremap 0 / fixed 1 on DTL's clip; docs: when kremap helps.
 2b. Engine 2 replaces engine 1 (user 12-14): engine 2 gets the `ref` clip (final / Wiener step), `chroma=true` and a
-   larger bm_range (DTL uses 32), then becomes the default; engine 1 (upstream kernel, CUDA only) stays as the
-   reference for the md5 gates. Today engine 1 is the default and DTL's #6 script runs on it.
+   larger bm_range (DTL uses 32), then becomes the default; engine 1 (upstream kernel, CUDA only) stays in the
+   source only as the reference, and is not built normally (user 12-14): the md5 values recorded from it (gates
+   S1 / p1 / run_s1, profile\bm3d) are what new work is compared against; build it only when a new reference md5
+   is needed. Today engine 1 is the default and DTL's #6 script runs on it.
 3. Small groups (post 11): a lone reference block gets the full hard threshold (plain 2-D DCT hard thresholding)
    and weight 1 / kept, which is large when little is kept, so it can outweigh its neighbours. DTL proposes
    thr * sqrt(N / K), identity along an empty axis, a smaller weight for small groups. Our reading: the fixed
