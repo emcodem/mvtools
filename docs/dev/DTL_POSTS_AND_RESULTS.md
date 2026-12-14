@@ -1,6 +1,6 @@
 # DTL's posts on CudaBM3D / MDegrain4D and what we did
 
-DTL2020's posts in GitHub discussion emcodem/mvtools#6 ("CudaBM3D non-local members issue") and issue #7, copied unchanged (text fetched 2026-12-14; headings inside a post are moved down three levels so that they stay below the post heading). Below each post: what we did and the result. Post 6 is our own reply and is not copied. The broken characters in post 1 (for example `8Ã—8` for 8x8) are in the post itself.
+DTL2020's posts in GitHub discussion emcodem/mvtools#6 ("CudaBM3D non-local members issue") and issue #7, text fetched 2026-12-14. The words are as posted; for reading, the formatting was edited: headings, list markup, code blocks and paragraph breaks added where the post had plain lines or one long paragraph (the link above each post leads to the original). Below each post: what we did and the result. Post 6 is our own reply and is not copied.
 
 Status 2026-12-14: the work of 2026-12-14 (`thSAD_nl`, the kremap fix, `stats`) is committed on branch bm3d-dtl2 but not pushed and not yet in a build for DTL. It was tested with the Vulkan build only. Before the next pre-release: merge slang-port, CUDA build for arch 61, all md5 gates. The MDegrain4D work is planning only (branch mdegrain4d, docs/dev/mdegrain4d). Details: docs/dev/DTL_TODO_BM3D.md (history), test notes under profile\bm3d (thsadgroup, thsadnl, stats).
 
@@ -190,11 +190,11 @@ DTL2020, 2026-12-10T20:19:54Z (edited 2026-12-11T14:44:01Z): https://github.com/
 
 Refined algorithm for possible MDegrain4D filter of the 2 stages: (edited by Google AI) (initial version started at https://forum.doom9.org/showthread.php?p=2053327#post2053327 ) -
 
-Refined Two-Stage Pipeline for MDegrain4D (8×8×T → 8×8×M via 2D DCT Buffer)
+#### Refined Two-Stage Pipeline for MDegrain4D (8×8×T → 8×8×M via 2D DCT Buffer)
 
 To avoid holding a huge 8×8×T×M 4D tensor in GPU registers at once—and to prevent temporal grain from corrupting intra-frame block matching—the 4D denoising can be split into two sequential GPU passes within a single filter call, passing 2D DCT spectra through an intermediate VRAM buffer:
 
-Stage 1: Temporal Filtering along Trajectory T (Produces Denoised 2D DCT Spectra)
+##### Stage 1: Temporal Filtering along Trajectory T (Produces Denoised 2D DCT Spectra)
 
 For each 8×8 reference block on the block_step grid:
 1. Gather the temporal stack along mvmulti (2 * tr + 1 blocks, guarded by thSAD, thSADw, and thSCD1/2, cut to power-of-two N as in CudaMDegrain3D).
@@ -202,28 +202,28 @@ For each 8×8 reference block on the block_step grid:
 3. Apply the MDegrain linear FIR frequency weights H(k) and hard-threshold the temporal AC slices (t > 0) with sigma_temporal (leaving t = 0 untouched at this stage).
 4. Compute only the inverse 1D Haar (T) to extract the temporally denoised t = 0 slice—which is already the 2D DCT spectrum (64 floats) of the temporally cleaned 8×8 block—and store it in an intermediate VRAM buffer. (No inverse 2D DCT is needed yet).
 
-Stage 2: Non-Local Spatial Grouping M & 3D Filtering (X + Y + M)
+##### Stage 2: Non-Local Spatial Grouping M & 3D Filtering (X + Y + M)
 
 Operating directly on the temporally denoised 2D DCT blocks stored in VRAM:
-1. Noise-free Spatial Block Matching (bm_range):
-Search for up to Mlimit (e.g., 1..8 or 16) similar blocks around the reference block within bm_range. Because temporal grain was already suppressed in Stage 1, block matching reflects true image structure rather than random grain clumps. (Note: by Parseval's theorem, L2 distance in the 2D DCT domain equals pixel-domain L2 distance, so matching can run directly on the cached 2D DCT spectra or pixel buffer).
-2. Rejection Threshold (thSAD_group):
-Admit a spatial candidate into the M group only if its distance to the reference block is below thSAD_group (similar to thSAD in MDegrainN). On unique, high-contrast textures where no true spatial matches exist, M shrinks adaptively to 1 (preventing texture blurring), while on flat areas it expands up to Mlimit.
-3. Spatial Diversity / Non-Maximum Suppression (max_overlap, default 0, range 0..blksize/2):
-To prevent top-K candidates from clustering at trivial (±1, 0) / (0, ±1) shifts around (0, 0) on low-frequency film grain—while still allowing periodic textures (e.g., 5–6 px period) to match—candidates are sorted by similarity and accepted only if their distance to already accepted M blocks satisfies max(|dx|, |dy|) >= blksize - max_overlap.
-4. 3D Transform (2D DCT already done + 1D Haar along M) & Separate Thresholds:
-	• Apply forward 1D Haar (M) across the accepted M spectra.
-	• Threshold the intra-block spatial AC frequencies (m = 0, excluding 3D DC) with sigma_spatial, and the inter-block M slices (m > 0) with sigma_group.
-	• Perform inverse 1D Haar (M) + inverse 2D DCT (X, Y) and weighted Kaiser-window aggregation into the output frame.
+1. **Noise-free Spatial Block Matching (bm_range):**
+   Search for up to Mlimit (e.g., 1..8 or 16) similar blocks around the reference block within bm_range. Because temporal grain was already suppressed in Stage 1, block matching reflects true image structure rather than random grain clumps. (Note: by Parseval's theorem, L2 distance in the 2D DCT domain equals pixel-domain L2 distance, so matching can run directly on the cached 2D DCT spectra or pixel buffer).
+2. **Rejection Threshold (thSAD_group):**
+   Admit a spatial candidate into the M group only if its distance to the reference block is below thSAD_group (similar to thSAD in MDegrainN). On unique, high-contrast textures where no true spatial matches exist, M shrinks adaptively to 1 (preventing texture blurring), while on flat areas it expands up to Mlimit.
+3. **Spatial Diversity / Non-Maximum Suppression (max_overlap, default 0, range 0..blksize/2):**
+   To prevent top-K candidates from clustering at trivial (±1, 0) / (0, ±1) shifts around (0, 0) on low-frequency film grain—while still allowing periodic textures (e.g., 5–6 px period) to match—candidates are sorted by similarity and accepted only if their distance to already accepted M blocks satisfies max(|dx|, |dy|) >= blksize - max_overlap.
+4. **3D Transform (2D DCT already done + 1D Haar along M) & Separate Thresholds:**
+   - Apply forward 1D Haar (M) across the accepted M spectra.
+   - Threshold the intra-block spatial AC frequencies (m = 0, excluding 3D DC) with sigma_spatial, and the inter-block M slices (m > 0) with sigma_group.
+   - Perform inverse 1D Haar (M) + inverse 2D DCT (X, Y) and weighted Kaiser-window aggregation into the output frame.
 
-Why this two-stage architecture is ideal for GPU:
+##### Why this two-stage architecture is ideal for GPU:
 
-• Low register pressure: Stage 1 only holds 8×8×T in registers; Stage 2 only holds 8×8×M.
-• Zero redundant transforms: Forward 2D DCT runs once in Stage 1; inverse 2D DCT runs once at the end of Stage 2; every block on the block_step grid is temporally filtered along T only once.
-• Full axis control: Decouples temporal grain suppression (sigma_temporal), intra-block detail preservation (sigma_spatial), and non-local spatial smoothing (sigma_group + thSAD_group + max_overlap).
+- Low register pressure: Stage 1 only holds 8×8×T in registers; Stage 2 only holds 8×8×M.
+- Zero redundant transforms: Forward 2D DCT runs once in Stage 1; inverse 2D DCT runs once at the end of Stage 2; every block on the block_step grid is temporally filtered along T only once.
+- Full axis control: Decouples temporal grain suppression (sigma_temporal), intra-block detail preservation (sigma_spatial), and non-local spatial smoothing (sigma_group + thSAD_group + max_overlap).
 
 Additional idea about why 2D DCT is better as first stage and how sigma_temporal may be sloped (depend on u,v 2D axes): 
-###### Why Keeping 2D DCT in Stage 1 (`8×8×T`) Matters (Energy Compaction & Frequency-Dependent `sigma_temporal`)
+##### Why Keeping 2D DCT in Stage 1 (`8×8×T`) Matters (Energy Compaction & Frequency-Dependent `sigma_temporal`)
 
 While 2D DCT (`X, Y`) and 1D Haar (`T`) are linear and commutative on their own, **hard thresholding (`sigma_temporal`) in the 2D DCT domain is not equivalent to pixel-domain temporal thresholding**:
 
@@ -269,9 +269,9 @@ DTL2020, 2026-12-12T10:22:57Z (edited 2026-12-12T10:41:03Z): https://github.com/
 
 ### Original text
 
-MDegrain4D Specification Addendum: Hybrid Separable DCT + Adaptive KLT (HOSVD) Architecture for Archival-Grade Restoration
+#### MDegrain4D Specification Addendum: Hybrid Separable DCT + Adaptive KLT (HOSVD) Architecture for Archival-Grade Restoration
 
-1. Overview & Theoretical Background
+##### 1. Overview & Theoretical Background
 
 To achieve maximum energy compaction (narrow passbands around true signal peaks and wide stopbands for noise/grain suppression without increasing tensor dimensions $T$ or $M$), `MDegrain4D` adopts a two-stage hybrid transform architecture inspired by **BM3D-SAPCA** (Shape-Adaptive PCA for still images) and **V-BM3D-PCA** (Video BM3D with Principal Component Analysis).
 
@@ -280,13 +280,13 @@ Instead of applying a single monolithic transform or computationally prohibitive
 * **Pass 1 (Basic Estimate):** Fixed **2D-DCT** (spatial $X,Y$) $\otimes$ **1D-DCT** (temporal $T$) $\otimes$ **1D-DCT** (non-local group $M$) with Hard Thresholding.
 * **Pass 2 (Final Wiener Estimate — Archival Quality Mode):** Fixed **2D-DCT** (spatial $X,Y$) $\otimes$ **Adaptive 1D-KLT** (temporal $T$) $\otimes$ **Adaptive 1D-KLT** (non-local group $M$) driven by the clean `ref` clip from Pass 1, followed by empirical Wiener shrinkage.
 
-2. Why Two-Stage Hybrid (DCT → KLT) is Required
+##### 2. Why Two-Stage Hybrid (DCT → KLT) is Required
 
 1. Avoiding Noise Overfitting in KLT (Pass 1): Computing an empirical covariance matrix directly from noisy/grainy input (src) causes the eigenvectors to fit random noise spikes rather than underlying structures. Therefore, Pass 1 must use a rigid, data-independent 1D-DCT along both T and M axes to produce a noise-free pilot estimate (ref).
 2. Handling Non-Stationary Temporal/Spatial Variations (Pass 2): Once ref is available, 1D-KLT (PCA) along axis T adapts to non-harmonic variations such as film flicker, gradual exposure changes, or residual sub-pixel motion drift. Along axis M, 1D-KLT adapts to the exact similarity decay curve across spatial neighbors. This concentrates virtually all signal energy into the first 1–2 principal components, leaving remaining components pure noise.
 3. Statistical Stability via Cross-Mode Pooling: Estimating a T × T covariance matrix from a single T-vector is ill-conditioned. By pooling across all 64 spatial pixels and all M non-local blocks (64 × M samples per T-fiber), the sample covariance matrix becomes well-conditioned and robust on GPU.
 
-3. Mathematical Formulation (Pass 2: KLT + Empirical Wiener)
+##### 3. Mathematical Formulation (Pass 2: KLT + Empirical Wiener)
 
 Let ${\mathcal{X}}_{\text{noisy}} \in \mathbb{R}^{64 \times T \times M}$ and ${\mathcal{X}}_{\text{ref}} \in \mathbb{R}^{64 \times T \times M}$ denote the 4D block tensors formed from the noisy source (`src`) and the Pass 1 basic estimate (`ref`), respectively, after applying the spatial **2D-DCT** to each $8 \times 8$ slice (flattening $8 \times 8 \rightarrow 64$ spatial frequency bins $s \in [0, 63]$).
 
@@ -347,35 +347,36 @@ $$\hat{\mathcal{X}}(s,t,m) = \sum_{i=0}^{T-1} \sum_{j=0}^{M-1} U_{T}(t,i) \, U_{
 $$w_{\text{agg}} = \frac{1}{\sigma^{2} \sum_{s,i,j} W(s,i,j)^{2}}$$
 
 
-4. Proposed AviSynth+ / VapourSynth Filter Parameters
+##### 4. Proposed AviSynth+ / VapourSynth Filter Parameters
 
 To expose this cleanly without breaking simpler workflows, add transform_t and transform_m controls to MDegrain4D / CudaMDegrain4D:
-• transform_t (string, default "dct"): Transform along temporal axis T.
-	• "dct": Fast 1D-DCT-II (recommended for Pass 1 / fast modes).
-	• "klt": Adaptive 1D-KLT via Jacobi eigendecomposition (requires ref clip; automatically falls back to "dct" if ref is not provided).
-• transform_m (string, default "dct"): Transform along non-local spatial neighbor axis M.
-	• "dct": Fast 1D-DCT-II.
-	• "klt": Adaptive 1D-KLT (requires ref clip; falls back to "dct" if ref is omitted).
-• klt_reg (float, default 1e-5): Diagonal regularization ε added to covariance matrices \(C_T, C_M\) to guarantee numerical stability on low-variance / flat blocks.
+- transform_t (string, default "dct"): Transform along temporal axis T.
+  - "dct": Fast 1D-DCT-II (recommended for Pass 1 / fast modes).
+  - "klt": Adaptive 1D-KLT via Jacobi eigendecomposition (requires ref clip; automatically falls back to "dct" if ref is not provided).
+- transform_m (string, default "dct"): Transform along non-local spatial neighbor axis M.
+  - "dct": Fast 1D-DCT-II.
+  - "klt": Adaptive 1D-KLT (requires ref clip; falls back to "dct" if ref is omitted).
+- klt_reg (float, default 1e-5): Diagonal regularization ε added to covariance matrices \(C_T, C_M\) to guarantee numerical stability on low-variance / flat blocks.
 
-Recommended Archival Restoration Call Pattern
+**Recommended Archival Restoration Call Pattern**
 
-avisynth
-#### Pass 1: Rigid 2D-DCT x 1D-DCT(T) x 1D-DCT(M) with Hard Thresholding
+```avisynth
+# Pass 1: Rigid 2D-DCT x 1D-DCT(T) x 1D-DCT(M) with Hard Thresholding
 basic = CudaMDegrain4D(src, super, mvm, tr=6, Mlimit=8, bm_range=24, \
     sigma_spatial=[1.5, 1.5, 1.5], sigma_temporal=[3.5, 3.5, 3.5], sigma_group=[2.5, 2.5, 2.5], \
     transform_t="dct", transform_m="dct", thSAD=250, thSCD1=700)
 
-#### Pass 2: Adaptive 1D-KLT(T) x 1D-KLT(M) + Empirical Wiener Filtering driven by 'basic'
+# Pass 2: Adaptive 1D-KLT(T) x 1D-KLT(M) + Empirical Wiener Filtering driven by 'basic'
 final = CudaMDegrain4D(src, super, mvm, tr=6, Mlimit=8, bm_range=24, \
     sigma_spatial=[0.8, 0.8, 0.8], sigma_temporal=[2.5, 2.5, 2.5], sigma_group=[1.8, 1.8, 1.8], \
     transform_t="klt", transform_m="klt", thSAD=250, thSCD1=700, ref=basic)
+```
 
-5. GPU Implementation Notes (CUDA / Slang)
+##### 5. GPU Implementation Notes (CUDA / Slang)
 
-• Matrix Dimensions & Register Fit: Since T ≤ 33 (for tr ≤ 16) and M ≤ 16, both \(C_{T}\) and \(C_{M}\) fit entirely inside thread-group shared memory (float C[32][32] = 4 KB).
-• Jacobi Eigensolver: A cyclic Jacobi eigensolver converges to machine precision in 4–6 sweeps for symmetric matrices of size ≤ 32 × 32. Parallelizing across the 32 threads of a warp allows each thread to handle independent off-diagonal Givens rotations simultaneously.
-• Temporal FIR Weight Integration (\(w_{k}\) from MDegrain): When MDegrain-style SAD weights \(w_t \in [0, 1]\) are enabled along axis T, apply \(\sqrt{w_{t}}\) scaling to the temporal samples prior to both DCT and KLT covariance estimation so that poorly compensated frames are attenuated before eigen-decomposition.
+- Matrix Dimensions & Register Fit: Since T ≤ 33 (for tr ≤ 16) and M ≤ 16, both \(C_{T}\) and \(C_{M}\) fit entirely inside thread-group shared memory (float C[32][32] = 4 KB).
+- Jacobi Eigensolver: A cyclic Jacobi eigensolver converges to machine precision in 4–6 sweeps for symmetric matrices of size ≤ 32 × 32. Parallelizing across the 32 threads of a warp allows each thread to handle independent off-diagonal Givens rotations simultaneously.
+- Temporal FIR Weight Integration (\(w_{k}\) from MDegrain): When MDegrain-style SAD weights \(w_t \in [0, 1]\) are enabled along axis T, apply \(\sqrt{w_{t}}\) scaling to the temporal samples prior to both DCT and KLT covariance estimation so that poorly compensated frames are attenuated before eigen-decomposition.
 
 ##### 6. References & Academic Prior Art
 
@@ -425,11 +426,11 @@ DTL2020, 2026-12-12T13:36:18Z (edited 2026-12-12T13:40:49Z): https://github.com/
 
 ### Original text
 
-##### 7. Decoupled Admission Thresholds (`thSAD` vs. `thSAD_group`) & Oracle-Guided Grouping
+#### 7. Decoupled Admission Thresholds (`thSAD` vs. `thSAD_group`) & Oracle-Guided Grouping
 
 Because temporal trajectory blocks (axis $T$) and non-local spatial neighbors (axis $M$) have fundamentally different physical properties, they require **separate admission thresholds and weighting strategies** prior to the 4D transform:
 
-###### 7.1 Physical & Algorithmic Distinction
+##### 7.1 Physical & Algorithmic Distinction
 
 | Property | Temporal Axis $T$ (`thSAD`, `thSAD2`) | Non-Local Spatial Axis $M$ (`thSAD_group`) |
 | :--- | :--- | :--- |
@@ -437,13 +438,13 @@ Because temporal trajectory blocks (axis $T$) and non-local spatial neighbors (a
 | **Gating Behavior** | **Soft weighting** $w_t \in [0, 1]$ (standard `MDegrainN` curve with `thSAD` $\rightarrow$ `thSAD2` decay) + scene-change cutoffs (`thSCD1`, `thSCD2`). | **Hard admission cutoff**: candidates with SAD > `thSAD_group` are rejected, adaptively shrinking active group size $M$ from `Mlimit` down to `1`. |
 | **Recommended Ratio** | Baseline `thSAD` (tolerant enough to pass heavy film grain fluctuations along motion trajectories). | Stricter threshold: `thSAD_group` $\approx 0.5\text{–}0.7 \times$ `thSAD` (prevents pulling mismatched spatial textures into the $M$ stack, which would corrupt $U_M$ and blur fine details). |
 
-###### 7.2 Oracle-Guided Spatial Matching & Source Preservation in Pass 2
+##### 7.2 Oracle-Guided Spatial Matching & Source Preservation in Pass 2
 When `ref` (Pass 1 basic estimate) is supplied for Pass 2 (KLT + Empirical Wiener):
 1. **Noise-Free $M$-Search on `ref`:** Spatial block matching within `bm_range` and `thSAD_group` admission checks are evaluated **strictly on the denoised `ref` frame**, not on `src`. Because Pass 1 has already suppressed random grain clumps, the measured SAD reflects true structural similarity rather than accidental grain correlation, allowing a much tighter `thSAD_group` without false rejections.
 2. **Unmodified `src` Filtering:** Once the optimal spatial neighbor coordinates `(dx_m, dy_m)` are selected from `ref`, the actual data tensors $X$<sub>noisy</sub> and $X$<sub>ref</sub> are extracted at those exact coordinates from the **unmodified original `src`** and `ref`, respectively. Pass 1 (`ref`) acts purely as an oracle for basis estimation ($U$<sub>T</sub>, $U$<sub>M</sub>), neighbor selection, and Wiener weights $W(s,i,j)$—ensuring that subtle archival details present in `src` are never degraded by intermediate Pass 1 artifacts.
 
 
-###### 7.3 Updated Parameter Summary
+##### 7.3 Updated Parameter Summary
 * `thSAD` / `thSAD2` (int): Soft-weighting thresholds along temporal axis $T$ (inherited from `MDegrainN`).
 * `thSAD_group` (int, default `0.6 * thSAD`): Hard SAD rejection threshold for non-local spatial candidates along axis $M$. Setting `thSAD_group = 0` disables spatial grouping ($M = 1$, pure temporal 3D filtering).
 
@@ -472,7 +473,25 @@ DTL2020, 2026-12-12T20:47:19Z: https://github.com/emcodem/mvtools/discussions/6#
 
 Thank you for the new version. I will test it tomorrow at my work. For testing I mostly use the GTX1060 6 GB card but we also have some NLE with pro grade NVIDIA cards (QUADRO) of a bit later architectures and I can try to test some versions too (but free time of the NLE is limited, mostly at weekends or night time).
 
-About validation content set: There is an idea to add some clean sources from 3D renders (like animations of the FullHD and UHD releases) from typical global brands like Disney/Pixar/Dreamworks with fine detailed textures. To move its spectrum shaping closer to video or film look the UserDefined2Resize() may be used with downsize from UHD to FullHD frame (or even from FullHD to SD because for testing the real frame size do not matter a lot). The new software made with help of Google AI helps to compute possibly more precise b and c members for the required conversion (film to film or film to video) - https://github.com/DTL2020/SincDownsizeCoeffs . After being prepared in the target resolution the different noise/grain types may be added. As I remember there were some users attempting to make more film-look grain type functions/filters/plugins for AVS - they may be found at the doom9 forum (but I still do not use any). Though the question exists: If it is better to add noise to original resolution or to the prepared conditioned to sinc-based workflow downsized frame. Or both may be tested (yes - it will double size of the test conditions). The real use cases may be: User process the highest resolution source with its natural noise (sensor noise or film grain, or analog tape machine combined noise) or user process downsized (by some unknown method) noised source. The spectrum shape is different in these 2 workflows: After downsizing with anti-Gibbs spectrum shaping the highest (Nyquist valid) frequencies of the image are about zeroed and if we add flat spectrum shaped Gauss noise it may be not really natural (the signal to noise ratio at the highest valid frequencies will be low). If we add flat spectrum noise to the high resolution source and perform downsize to target resolution of the already noised source - the both noise and image amplitudes will be conditioned by single filter and the signal to noise ratio at the highest valid frequencies will be better (different). If we mix noise to the target test resolution, we may need to think how to shape the spectrum of the added noise relative to the clean source to make test footage more close to real data for denoise. The good 3chip camera makes processing in 2x resolution and some image spectrum shaping happens in both optical lens and some in the downsizing to target system output frame size. Also the important note on the noise spectrum: Because we process in many dimensions we may (and expected really have) the different spectrum shapes of noise in different dimensions: The X,Y 2D axes of the image plane are (may be) conditioned to sinc-based workflow and have more or less anti-Gibbs spectrum shaping (highest valid spatial frequencies are of low or even zero amplitudes). But for the T axis we may have completely flat frequency response of the digital workflow and noise and T-axis image data may have different both image and noise spectrum power distribution (expected flat spectrum with high amplitudes of low and high frequency components). This also may be source of the difference in XxYxTxM denoiser settings for XxY spatial axes and temporal T axis and some more magic M axis (its spectrum properties may be subject of the additional thinking but at the first view it looks closer to the T axis - it is sampled with zero time shift and no special spectrum shaping applied to this artificial axis). With current digital workflows with files we typically never get digital content being damaged by flat gauss/thermal/shot noise in the file exchange (there may exist some digital files with added film grain noise but it is expected to be a rare source). The most important today and future noised footage types: 1. Archival digital files with camera+sensor and/or analog tape noise (like old BetacamSP SD tape to digital transfers and even still widely used home VHS to digital transfers, also some poor quality DVCAM DV tapes also can have lots of camera noise). 2. Current HD cameras with low gain mostly produce low noise levels but in outdoor news gathering there may still be some bad lighting conditions with high gain required. 3. The future High FrameRate video systems will be physically more damaged by photon shot noise (sensor noise) because each frame accumulation time becomes lower and each frame is more damaged by photon shot noise (with Poisson distribution at the dark areas and Gauss at the mid and high brightness). Also the HFR systems with greatly increase the T-axis required size to process with same real time of the cutscene duration (the 1 second of 100/120 Hz HFR footage is already about 100 frames to process with radius about 50 and the future HFR systems may reach 200/240 fps). Also capturing in HFR and down convert to standard frame rate helps in both dynamic range expansion and better keep from motion blur moving objects smoothing. Real viewer of the scene can track any single moving object by eye rotation and view it with most possible sharpness but a single shooting camera can track only 1 or no one (really static background) moving objects and they will be blurred depending on the shutter opening time or framerate. So the good denoise engine is still required today and any future workflows.
+About validation content set: There is an idea to add some clean sources from 3D renders (like animations of the FullHD and UHD releases) from typical global brands like Disney/Pixar/Dreamworks with fine detailed textures. To move its spectrum shaping closer to video or film look the UserDefined2Resize() may be used with downsize from UHD to FullHD frame (or even from FullHD to SD because for testing the real frame size do not matter a lot). The new software made with help of Google AI helps to compute possibly more precise b and c members for the required conversion (film to film or film to video) - https://github.com/DTL2020/SincDownsizeCoeffs . After being prepared in the target resolution the different noise/grain types may be added. As I remember there were some users attempting to make more film-look grain type functions/filters/plugins for AVS - they may be found at the doom9 forum (but I still do not use any).
+
+Though the question exists: If it is better to add noise to original resolution or to the prepared conditioned to sinc-based workflow downsized frame. Or both may be tested (yes - it will double size of the test conditions).
+
+The real use cases may be: User process the highest resolution source with its natural noise (sensor noise or film grain, or analog tape machine combined noise) or user process downsized (by some unknown method) noised source. The spectrum shape is different in these 2 workflows: After downsizing with anti-Gibbs spectrum shaping the highest (Nyquist valid) frequencies of the image are about zeroed and if we add flat spectrum shaped Gauss noise it may be not really natural (the signal to noise ratio at the highest valid frequencies will be low). If we add flat spectrum noise to the high resolution source and perform downsize to target resolution of the already noised source - the both noise and image amplitudes will be conditioned by single filter and the signal to noise ratio at the highest valid frequencies will be better (different). If we mix noise to the target test resolution, we may need to think how to shape the spectrum of the added noise relative to the clean source to make test footage more close to real data for denoise.
+
+The good 3chip camera makes processing in 2x resolution and some image spectrum shaping happens in both optical lens and some in the downsizing to target system output frame size.
+
+Also the important note on the noise spectrum: Because we process in many dimensions we may (and expected really have) the different spectrum shapes of noise in different dimensions: The X,Y 2D axes of the image plane are (may be) conditioned to sinc-based workflow and have more or less anti-Gibbs spectrum shaping (highest valid spatial frequencies are of low or even zero amplitudes). But for the T axis we may have completely flat frequency response of the digital workflow and noise and T-axis image data may have different both image and noise spectrum power distribution (expected flat spectrum with high amplitudes of low and high frequency components). This also may be source of the difference in XxYxTxM denoiser settings for XxY spatial axes and temporal T axis and some more magic M axis (its spectrum properties may be subject of the additional thinking but at the first view it looks closer to the T axis - it is sampled with zero time shift and no special spectrum shaping applied to this artificial axis).
+
+With current digital workflows with files we typically never get digital content being damaged by flat gauss/thermal/shot noise in the file exchange (there may exist some digital files with added film grain noise but it is expected to be a rare source).
+
+The most important today and future noised footage types:
+
+1. Archival digital files with camera+sensor and/or analog tape noise (like old BetacamSP SD tape to digital transfers and even still widely used home VHS to digital transfers, also some poor quality DVCAM DV tapes also can have lots of camera noise).
+2. Current HD cameras with low gain mostly produce low noise levels but in outdoor news gathering there may still be some bad lighting conditions with high gain required.
+3. The future High FrameRate video systems will be physically more damaged by photon shot noise (sensor noise) because each frame accumulation time becomes lower and each frame is more damaged by photon shot noise (with Poisson distribution at the dark areas and Gauss at the mid and high brightness). Also the HFR systems with greatly increase the T-axis required size to process with same real time of the cutscene duration (the 1 second of 100/120 Hz HFR footage is already about 100 frames to process with radius about 50 and the future HFR systems may reach 200/240 fps).
+
+   Also capturing in HFR and down convert to standard frame rate helps in both dynamic range expansion and better keep from motion blur moving objects smoothing. Real viewer of the scene can track any single moving object by eye rotation and view it with most possible sharpness but a single shooting camera can track only 1 or no one (really static background) moving objects and they will be blurred depending on the shutter opening time or framerate. So the good denoise engine is still required today and any future workflows.
 
 ### What we did and the result
 
@@ -494,7 +513,17 @@ DTL2020, 2026-12-12T21:31:37Z: https://github.com/emcodem/mvtools/discussions/6#
 
 Some note on naming: The thSAD_group (also sigma_group) was suggested initially by Google AI but it may be not very clear in the domain of the BM3D and around denoises with different groups. The old BM3D implementations may have only one mixed group (from spatial and temporal gathered blocks). But in the 4D denoisers with separated axes we have T and M groups separated and may be better to name params for M-group somehow more clear like sigma_m and thSAD_m with a descrition in the documentation what M axis means. Or may be sigma_mgroup and thSAD_mgroup if _m is not very clear too. Single word 'group' in the many groups algorithm looks not very clear. The other axes params like _temporal and _spatial uses widely known names but the special non-local members group looks not very clearly named. Other possible hints are 'nl' or 'nlgroup' from non-local members.
 
-Note about new param for MDegrain4D of 'max_overlap' : the best help for denoise from non-local blocks we can get only if the additional block sample completely different patch of the noise source (like piece of film with a grain or piece of magnetic tape with a grain/noise or different time interval of the other media noise like photon shot noise at different sensor areas or thermal noise etc). But if the bm_search radius is stepped with +1 step it is possible to get many overlapped blocks candidates and they may be significantly overlapped. But the M group space is very costly in memory limit and computing so it is beneficial to have some sort algorithm to gather by the first order (higher rank) blocks with zero overlap. But the blocks with zero overlap may have larger differences (may be cut off the group entering by thSAD completely). But because thSAD is hard cutoff in current design there may be found > Mlimit count of the blocks with SAD not above thSAD. And it is current research subject: Either allow to keep in the group the blocks with lowest SAD difference (but they may be significantly overlapped) or keep first (set higher rank) zero (lowest) overlapped blocks first even with highest still valid SAD and leave overlapped only if some free space in the Mlimit sized group left. I do not remember how current BM3D implementations solve this (maybe simply keep fist found and with lowest SAD blocks in the combined group). If we have some computing performance left it may be even subject of the M-axis processing algorithm expansion (or look also for existing solutions in the filters like KNLmeansCL https://github.com/Khanattila/KNLMeansCL too): try several different algorithms of the blocks gathering to the group and compare processing output results by some metric if possible to select better. It is still an open question (to AI tools too). Second complex question to the non-local blocks search algorithm: Current implementation looks like a very simple exhaustive search with step 1 but it may be not great in performance. Maybe add some more advanced (balanced in larger radius with better performance) searches like UMH or other (used in MAnalyse). Or maybe somehow offload non-local blocks search to the search filters (like special mode of the MAnalyse to output some non-local predictors (not winned best cost/SAD in the best cost single best MV search) with much larger distance in comparison with very limited current bm_search of about 3x size of 8x8 block only. It is also a very important algorithm task because to get maximum gain from non-local blocks we need to analyse in the best case full frame. Maybe it is even better to do with some external dedicated NLAnalyse filter with feeding only coordinates of the found (some list of the) best positions of nonlocal blocks for the current block in a grid.
+Note about new param for MDegrain4D of 'max_overlap' : the best help for denoise from non-local blocks we can get only if the additional block sample completely different patch of the noise source (like piece of film with a grain or piece of magnetic tape with a grain/noise or different time interval of the other media noise like photon shot noise at different sensor areas or thermal noise etc).
+
+But if the bm_search radius is stepped with +1 step it is possible to get many overlapped blocks candidates and they may be significantly overlapped. But the M group space is very costly in memory limit and computing so it is beneficial to have some sort algorithm to gather by the first order (higher rank) blocks with zero overlap. But the blocks with zero overlap may have larger differences (may be cut off the group entering by thSAD completely). But because thSAD is hard cutoff in current design there may be found > Mlimit count of the blocks with SAD not above thSAD.
+
+And it is current research subject: Either allow to keep in the group the blocks with lowest SAD difference (but they may be significantly overlapped) or keep first (set higher rank) zero (lowest) overlapped blocks first even with highest still valid SAD and leave overlapped only if some free space in the Mlimit sized group left. I do not remember how current BM3D implementations solve this (maybe simply keep fist found and with lowest SAD blocks in the combined group).
+
+If we have some computing performance left it may be even subject of the M-axis processing algorithm expansion (or look also for existing solutions in the filters like KNLmeansCL https://github.com/Khanattila/KNLMeansCL too): try several different algorithms of the blocks gathering to the group and compare processing output results by some metric if possible to select better. It is still an open question (to AI tools too).
+
+Second complex question to the non-local blocks search algorithm: Current implementation looks like a very simple exhaustive search with step 1 but it may be not great in performance. Maybe add some more advanced (balanced in larger radius with better performance) searches like UMH or other (used in MAnalyse). Or maybe somehow offload non-local blocks search to the search filters (like special mode of the MAnalyse to output some non-local predictors (not winned best cost/SAD in the best cost single best MV search) with much larger distance in comparison with very limited current bm_search of about 3x size of 8x8 block only.
+
+It is also a very important algorithm task because to get maximum gain from non-local blocks we need to analyse in the best case full frame. Maybe it is even better to do with some external dedicated NLAnalyse filter with feeding only coordinates of the found (some list of the) best positions of nonlocal blocks for the current block in a grid.
 
 ### What we did and the result
 
@@ -517,15 +546,18 @@ DTL2020, 2026-12-13T07:48:44Z: https://github.com/emcodem/mvtools/discussions/6#
 ### Original text
 
 Checked the new build of CudaBM3D from 12 December 2026. It looks like there is some misunderstanding in the usage of the new threshold: It must be applied only to the spatially found (non-local) blocks (and only non-local temporal copies of that blocks). Google AI make good analysis of the .slang file and make issue text:
-In Sources/slang/bm3d.slang (step 4b, ADMIT path in bm3d2_body), a.thsad (thSAD_group) is currently applied uniformly to every entry of the merged group list b2_gp[gl + j]. Because the name thSAD_group may look like it suggests filtering the whole BM3D group, it ends up checking co-located temporal matches of the reference block alongside non-local candidates.
-When a low threshold (e.g. ~12) is used to reject dissimilar non-local matches on textured areas, valid co-located temporal blocks from neighbour frames are also rejected because their 8x8 SAD includes noise from both blocks. The group then shrinks down to n = 1 (or n = 2), and step 5c still runs b2_haar_thr<1, 0, K> with the full hard threshold thr on the 2-D DCT-8 coefficients of the single reference block. Combined with the higher aggregation weight w = 1 / b2_cnt, this smears low- and mid-contrast detail instead of simply reducing denoising strength.
-Could thSAD_group be renamed to thSAD_nl (non-local) and applied only to non-local candidates — both spatial matches in the centre frame (b2_pz(p) == radius with (b2_px(p), b2_py(p)) != (rx, ry)) and copies of those non-local positions fetched from neighbour frames via b2_sseed / b2_seed — while always admitting co-located temporal matches of the reference block (abs(b2_px(p) - rx) <= a.ps_range && abs(b2_py(p) - ry) <= a.ps_range && b2_pz(p) != radius, or b2_px(p) == rx && b2_py(p) == ry when ps_range == 0)? A separate temporal threshold does not seem necessary for now since the baseline temporal matching already behaves reasonably well without one.
+
+> In Sources/slang/bm3d.slang (step 4b, ADMIT path in bm3d2_body), a.thsad (thSAD_group) is currently applied uniformly to every entry of the merged group list b2_gp[gl + j]. Because the name thSAD_group may look like it suggests filtering the whole BM3D group, it ends up checking co-located temporal matches of the reference block alongside non-local candidates.
+>
+> When a low threshold (e.g. ~12) is used to reject dissimilar non-local matches on textured areas, valid co-located temporal blocks from neighbour frames are also rejected because their 8x8 SAD includes noise from both blocks. The group then shrinks down to n = 1 (or n = 2), and step 5c still runs b2_haar_thr<1, 0, K> with the full hard threshold thr on the 2-D DCT-8 coefficients of the single reference block. Combined with the higher aggregation weight w = 1 / b2_cnt, this smears low- and mid-contrast detail instead of simply reducing denoising strength.
+>
+> Could thSAD_group be renamed to thSAD_nl (non-local) and applied only to non-local candidates — both spatial matches in the centre frame (b2_pz(p) == radius with (b2_px(p), b2_py(p)) != (rx, ry)) and copies of those non-local positions fetched from neighbour frames via b2_sseed / b2_seed — while always admitting co-located temporal matches of the reference block (abs(b2_px(p) - rx) <= a.ps_range && abs(b2_py(p) - ry) <= a.ps_range && b2_pz(p) != radius, or b2_px(p) == rx && b2_py(p) == ry when ps_range == 0)? A separate temporal threshold does not seem necessary for now since the baseline temporal matching already behaves reasonably well without one.
 
 In the current release setting thSAD_group to the low enough value (like 12, expected to reject non-local blocks to save contrast textures without good spatial repeatability from blurring) causes significant blurring of the total frame objects in both radius=1 and radius=3 modes. The expected cause: the thSAD applied to temporal copies of the current block too and this causes total group members count degradation to 1 and this causes 'overfiltering' by other parts of the BM3D algorithm (like too hard 2D DCT coefficients suppression ?).
 
 Expected output result of the very low thSAD_nl values: simply pass more noise at the high contrast objects with spatial repeating neighbours not present in bm_range spatial radius.
 
-The group size addition to 16 really helps a bit as expected: calls with ps_num=5 and other params as CudaBM3D(noised_mci_r3, sigma=[my_sigma, my_sigma, my_sigma], radius=3, block_step=2, bm_range=20, ps_num=5, ps_range=0, chroma=false, mc_interleaved=true, thSAD_group=0, engine=2, group=8)  with group=8 makes 3474 Kbit/s MPEG output (fps 0.66) and group=16 makes 3386 Kbit/s MPEG output (fps 0.59). Setting group size to 16 instead of 8 results in very slight details blur (with still not working thSAD limitation for non-local blocks - with working expected better results) but general frame area noise changes.
+The group size addition to 16 really helps a bit as expected: calls with ps_num=5 and other params as CudaBM3D(noised_mci_r3, sigma=[my_sigma, my_sigma, my_sigma], radius=3, block_step=2, bm_range=20, ps_num=5, ps_range=0, chroma=false, mc_interleaved=true, thSAD_group=0, engine=2, group=8)  with group=8 makes 3474 Kbit/s MPEG output (fps 0.66) and group=16 makes 3386 Kbit/s MPEG output (fps 0.59). Setting group size to 16 instead of 8 results in very slight details blur (with still not working thSAD limitation for non-local blocks - with working expected better results) but general frame area noise changes.
 
 ### What we did and the result
 
@@ -562,27 +594,33 @@ DTL2020, 2026-12-13T08:40:19Z: https://github.com/emcodem/mvtools/discussions/6#
 New kremap=1 mode for CudaBM3D looks like not applicable with the non-local spatial members usage enabled (ps_num>1). New issue created https://github.com/emcodem/mvtools/issues/7 .
 
 Also as Google AI estimates the hard implemented kremap=1 in the MDegrain3D may be also the cause of the general blurring of the 1st pass output in comparison with CudaBM3D 1st pass (single pass) and only 2nd pass MDegrain3D somehow saves the details/sharpness. But unfortunetely it says in the current architecture of MDegrain3D making mode like kremap=0 is not simply possible (strange why ?). It is somehow interconnected with sub-pel precision of internal blocks motion compensation too (with pel=2) inside MDegrain3D. 
-The Google AI description:
-Why a kremap=0-equivalent mode is difficult in CudaMDegrain3D's current architecture (and how it relates to MCompensate + CudaBM3D)
 
-1. Why kremap=0 is difficult in the current CudaMDegrain3D design
+The Google AI description:
+
+#### Why a kremap=0-equivalent mode is difficult in CudaMDegrain3D's current architecture (and how it relates to MCompensate + CudaBM3D)
+
+##### 1. Why kremap=0 is difficult in the current CudaMDegrain3D design
 
 In CudaMDegrain3D, every member of a 3D group is unconditionally aggregated onto the reference block's position (remap=1 behavior) because of two architectural constraints in bm3d2.slang:
-1. Sub-pel coordinates vs. integer output grid:
-In md3d_match, candidate positions (md_cx, md_cy) are tracked in pel units (e.g. pel=2 half-pel coordinates) and sampled from pre-interpolated sub-pel planes (sub). However, the output accumulators (res_hi, res_lo) exist only on the integer pixel grid of the centre frame. Scattering a half-pel member back to (md_cx, md_cy) is not directly possible without fractional resampling/splatting back onto the integer grid.
-2. No neighbour frame accumulators & arbitrary motion vectors:
-Unlike CudaBM3D (which allocates [2 * radius + 1] slices in res_hi/res_lo and accumulates every member into its own integer (z, y, x) coordinate), CudaMDegrain3D only allocates output buffers for the single centre frame ([2][height][stride]). Neighbour frame candidates (c >= 1) do not belong to the centre frame's coordinate space—scattering them into the centre frame at (md_cx >> sh, md_cy >> sh) would project moved objects from t ± dt onto wrong spatial positions in t = 0.
+1. **Sub-pel coordinates vs. integer output grid:**
+   In md3d_match, candidate positions (md_cx, md_cy) are tracked in pel units (e.g. pel=2 half-pel coordinates) and sampled from pre-interpolated sub-pel planes (sub). However, the output accumulators (res_hi, res_lo) exist only on the integer pixel grid of the centre frame. Scattering a half-pel member back to (md_cx, md_cy) is not directly possible without fractional resampling/splatting back onto the integer grid.
+2. **No neighbour frame accumulators & arbitrary motion vectors:**
+   Unlike CudaBM3D (which allocates [2 * radius + 1] slices in res_hi/res_lo and accumulates every member into its own integer (z, y, x) coordinate), CudaMDegrain3D only allocates output buffers for the single centre frame ([2][height][stride]). Neighbour frame candidates (c >= 1) do not belong to the centre frame's coordinate space—scattering them into the centre frame at (md_cx >> sh, md_cy >> sh) would project moved objects from t ± dt onto wrong spatial positions in t = 0.
+
 (As a side effect, summing all N sub-pel candidates directly onto the reference block's position acts as an extra spatial-temporal averaging pass on top of 3D Haar thresholding, which explains why single-pass CudaMDegrain3D is slightly softer than single-pass CudaBM3D with kremap=0.)
 
-2. Why MCompensate + CudaBM3D(ps_range=0, kremap=0) works—and how a similar approach could be implemented
+##### 2. Why MCompensate + CudaBM3D(ps_range=0, kremap=0) works—and how a similar approach could be implemented
 
 The reason MCompensate + CudaBM3D(ps_range=0, kremap=0) preserves sharpness so well is that:
 1. MCompensate already warps neighbour frames into the centre frame's integer coordinate grid (handling sub-pel interpolation once up front).
 2. CudaBM3D (kremap=0) then aggregates only the reference slice's members back to their exact integer positions (or, if bm_range=0, aggregates only the reference block m=0 itself after 3D collaborative filtering, discarding the warped neighbour layers m > 0 during aggregation while still benefiting from their temporal support during 3D Haar/Wiener shrinkage).
-Feasibility for CudaMDegrain3D:
+
+**Feasibility for CudaMDegrain3D:**
+
 A kremap=0-like behavior is possible in CudaMDegrain3D, specifically by aggregating only the centre-frame reference member (m = 0) after 3D filtering (instead of summing all m = 0 .. n-1 members onto (rx, ry)):
-• In md3d_filter / md3d_wiener_filter, the 3D Haar/Wiener transform across all N motion-tracked members would still run identically (providing full temporal denoising),
-• Only m = 0 (the unshifted centre-frame reference block) would be accumulated into res_hi/res_lo at (rx, ry) with weight 1 / kept_coeffs (or 1 / md_ws), while the m > 0 sub-pel neighbour patches are discarded after the inverse 3D transform.
+- In md3d_filter / md3d_wiener_filter, the 3D Haar/Wiener transform across all N motion-tracked members would still run identically (providing full temporal denoising),
+- Only m = 0 (the unshifted centre-frame reference block) would be accumulated into res_hi/res_lo at (rx, ry) with weight 1 / kept_coeffs (or 1 / md_ws), while the m > 0 sub-pel neighbour patches are discarded after the inverse 3D transform.
+
 This avoids any sub-pel scattering or extra frame buffers, completely eliminates the sub-pel/vector-mismatch blurring caused by summing m > 0 patches onto (rx, ry), and closely mirrors the behavior of MCompensate + CudaBM3D(ps_range=0, kremap=0) on the reference grid.
 
 ### What we did and the result
@@ -603,26 +641,30 @@ DTL2020, 2026-12-13T13:10:06Z (edited 2026-12-13T13:31:56Z): https://github.com/
 ### Original text
 
 Also it looks in the initial BM3D algorithm (from Vapoursynth BM3DCUDA implementation) there exist a design issue about actual collected group size processing and the current thSAD_group implementation only triggers it. But it may also happens in the other reasons when full group size is not collected (like if also using thSAD_temporal):
-Here is Google AI description and fixes suggested:
-Additional Issue: Severe Smearing When Group Size Drops (thSAD_group / ADMIT with Small \(N\), e.g., \(N = 1\))
 
-Problem Description
+Here is Google AI description and fixes suggested:
+
+#### Additional Issue: Severe Smearing When Group Size Drops (thSAD_group / ADMIT with Small \(N\), e.g., \(N = 1\))
+
+##### Problem Description
 
 When setting a low thSAD_group threshold (e.g., thSAD_group = 1) where candidate blocks fail admission (ADMIT) and the admitted group size shrinks to n = 1 (or n = 2), the output image suffers from severe 8×8 block smearing/blurring instead of simply falling back to weaker temporal denoising.
 
-Root Cause Analysis (bm3d2.slang)
+##### Root Cause Analysis (bm3d2.slang)
 
 There are two compounding causes in the current ADMIT path:
-1. Unscaled 3D Threshold Across Varying Group Sizes \(N\) (b2_haar_thr):
-In bm3d2_body (Stage 5c), the same constant threshold a.thr (calibrated for a full group of \(K\) blocks) is passed to b2_haar_thr<N, LOGN, K> regardless of the actual admitted count \(N\):
-else if (n == 2)
-    kept = b2_haar_thr<2, 1, K>(r, pos, thr);
-else
-    kept = b2_haar_thr<1, 0, K>(r, pos, thr);
+1. **Unscaled 3D Threshold Across Varying Group Sizes \(N\) (b2_haar_thr):**
+   In bm3d2_body (Stage 5c), the same constant threshold a.thr (calibrated for a full group of \(K\) blocks) is passed to b2_haar_thr<N, LOGN, K> regardless of the actual admitted count \(N\):
+   ```hlsl
+   else if (n == 2)
+       kept = b2_haar_thr<2, 1, K>(r, pos, thr);
+   else
+       kept = b2_haar_thr<1, 0, K>(r, pos, thr);
+   ```
 
-Because `b2_haar_fwd` is **orthonormal**, a matching spatial feature of amplitude $A$ across $N$ blocks produces a group-average coefficient of $\sqrt{N} \cdot A$ while noise standard deviation remains $\sigma$:
-* For $N = K = 16$, the feature amplitude is boosted by $\sqrt{16} = 4\times$, so it survives hard thresholding when $A \ge \text{thr} / 4$.
-* For $N = 1$, there is no $\sqrt{N}$ coherent gain ($1 \cdot A$), yet it is still thresholded against the full `thr`. Consequently, the effective spatial cutoff threshold for real signal amplitude becomes $\sqrt{K}$ times harsher ($4\times$ higher for $K = 16$, $2.83\times$ higher for $K = 8$), wiping out almost all AC 2D-DCT coefficients (`pos = 1..63`) and turning the isolated block into a flat/smeared patch.
+   Because `b2_haar_fwd` is **orthonormal**, a matching spatial feature of amplitude $A$ across $N$ blocks produces a group-average coefficient of $\sqrt{N} \cdot A$ while noise standard deviation remains $\sigma$:
+   * For $N = K = 16$, the feature amplitude is boosted by $\sqrt{16} = 4\times$, so it survives hard thresholding when $A \ge \text{thr} / 4$.
+   * For $N = 1$, there is no $\sqrt{N}$ coherent gain ($1 \cdot A$), yet it is still thresholded against the full `thr`. Consequently, the effective spatial cutoff threshold for real signal amplitude becomes $\sqrt{K}$ times harsher ($4\times$ higher for $K = 16$, $2.83\times$ higher for $K = 8$), wiping out almost all AC 2D-DCT coefficients (`pos = 1..63`) and turning the isolated block into a flat/smeared patch.
 
 2. **Dominant Aggregation Weight (`w = 1.0`) for Isolated Blocks (Stage 5e):**
    Because almost all AC coefficients of an `n = 1` block are zeroed out, `kept` (`b2_cnt[r]`) drops to `1` (only the DC component `m == 0 && pos == 0` survives). Its aggregation weight then becomes:
@@ -631,7 +673,7 @@ Because `b2_haar_fwd` is **orthonormal**, a matching spatial feature of amplitud
    ```
    Meanwhile, neighbouring overlapping blocks that successfully formed groups of $N = 8\text{–}16$ typically keep `15–40` coefficients, giving each of their patches a much smaller weight (`w = 1/15 .. 1/40`, i.e., `0.025–0.066`). During `k_bm3d2_acc`, the heavily blurred `n = 1` block with `w = 1.0` completely dominates overlapping estimates and imprints a smeared 8×8 square onto the frame.
 
-###### Suggested Fixes
+##### Suggested Fixes
 
 1. **Scale `thr` according to the admitted group size $N$:**
    Adjust the threshold passed to `b2_haar_thr` based on $\sqrt{N / K}$ (or clamp with a lower 2D threshold floor $\lambda_{2D}\sigma$, as in standard BM3D):
@@ -641,7 +683,7 @@ Because `b2_haar_fwd` is **orthonormal**, a matching spatial feature of amplitud
    Prevent isolated `n = 1` blocks (which lack 3D collaborative support) from overriding overlapping multi-member groups (`n > 1`) with `w = 1.0`—for example, by scaling patch weights by $N / K$ (or assigning a smaller fallback weight when `n == 1`) so overlapping blocks with stronger 3D matches take priority during accumulation.
 
 
-###### Why This Design Flaw Was Masked in Original `VapourSynth-BM3DCUDA` (and Why It Surfaces Here)
+##### Why This Design Flaw Was Masked in Original `VapourSynth-BM3DCUDA` (and Why It Surfaces Here)
 
 Although the underlying mathematical issue (fixed `thr` regardless of effective group similarity/count) exists in the original `VapourSynth-BM3DCUDA` kernel, it rarely caused visible block smearing there due to three design differences:
 
@@ -653,7 +695,7 @@ However, when `CudaBM3D` (`engine=2`) is used with **SAD-based group admission (
 
 
 Also general rule for denoise filters design (of such kind): 
-###### Design Invariant / Rule for Future Implementations (`MDegrain3D`, `MDegrain4D`, new `BM3D` engines)
+##### Design Invariant / Rule for Future Implementations (`MDegrain3D`, `MDegrain4D`, new `BM3D` engines)
 
 > **Fallback Rule for Degenerate Group Axes ($N = 1$ along any transform axis):**
 > If block matching / admission (`thSAD`) fails to find similar blocks along one or more collaborative axes (i.e., the admitted group size collapses to $N = 1$ along the temporal axis $T$, spatial matching axis $M$, or both), **the unpopulated collaborative axis must NOT apply thresholds calibrated for multi-member 3D/4D groups ($N > 1$)**, nor should the isolated block receive a dominant aggregation weight ($w = 1.0$) over overlapping multi-member estimates.
@@ -694,7 +736,7 @@ DTL2020, 2026-12-13T16:56:59Z (edited 2026-12-13T17:04:26Z): https://github.com/
 
 ### Original text
 
-###### Feature Request: Optional Per-Frame Debug Statistics for `CudaBM3D`, `CudaMDegrain3D`, and Future Filters
+#### Feature Request: Optional Per-Frame Debug Statistics for `CudaBM3D`, `CudaMDegrain3D`, and Future Filters
 
 Also, a highly needed feature for filter setup, parameter tuning, and development is a debug print mode (e.g., via a boolean switch or overlay/log output) that reports internal per-frame processing statistics.
 
@@ -789,11 +831,11 @@ DTL2020, 2026-12-13T08:23:35Z: https://github.com/emcodem/mvtools/issues/7
 
 **[CudaBM3D / engine=2] kremap=1 causes spatial shifting/ghosting of medium-to-high contrast ~8x8 details**
 
-Description
+#### Description
 
 In the new engine=2 implementation (bm3d2.slang release 12 Dec 2026), enabling kremap=1 causes noticeable spatial shifting of medium-to-high contrast details (roughly ~8×8 block-sized features) compared to kremap=0, even when feeding identical motion-compensated frames (MCompensate) with ps_range=0 and identical filter parameters.
 
-Root Cause Analysis (bm3d2.slang)
+#### Root Cause Analysis (bm3d2.slang)
 
 Unlike CudaMDegrain3D (where candidates are gathered strictly along motion vectors of the same physical point), CudaBM3D performs intra-frame spatial block matching within ±bm_range (Phase 2) and uses those spatially offset matches as seeds (b2_sseed) for temporal search across neighbour frames (Phase 3):
 1. When a reference block at \((x_0, y_0)\) sits near a medium/high-contrast edge or texture, the 3D group collects spatially shifted blocks at \((x_0 + \Delta x, y_0 + \Delta y)\) within bm_range.
@@ -809,11 +851,11 @@ const int o = a.remap != 0
 
 4. With kremap=0, each surviving member patch is written back to its own (px, py) coordinates, preserving true geometry. With kremap=1, edges located at \((x_0 + \Delta x, y_0 + \Delta y)\) are pulled onto \((x_0, y_0)\), visibly shifting or doubling ~8×8 high-contrast features.
 
-Reproduction / Comparison
+#### Reproduction / Comparison
 
-• Input: Motion-compensated clip via MCompensate (with ps_range=0) or any source with medium/high-contrast edges/textures and bm_range > 0.
-• Settings: CudaBM3D(..., engine=2, kremap=1) vs CudaBM3D(..., engine=2, kremap=0) with identical sigma, radius, bm_range, block_step, etc.
-• Observed: kremap=0 preserves spatial geometry cleanly; kremap=1 introduces ~8×8 spatial shifts on contrasting details.
+- Input: Motion-compensated clip via MCompensate (with ps_range=0) or any source with medium/high-contrast edges/textures and bm_range > 0.
+- Settings: CudaBM3D(..., engine=2, kremap=1) vs CudaBM3D(..., engine=2, kremap=0) with identical sigma, radius, bm_range, block_step, etc.
+- Observed: kremap=0 preserves spatial geometry cleanly; kremap=1 introduces ~8×8 spatial shifts on contrasting details.
 
 Example of the call:
 ```
@@ -822,10 +864,10 @@ r3_psr0e2_kr0=CudaBM3D(noised_mci_r3, sigma=[my_sigma, my_sigma, my_sigma], radi
 r3_psr0e2_kr1=CudaBM3D(noised_mci_r3, sigma=[my_sigma, my_sigma, my_sigma], radius=3, block_step=2, bm_range=20, ps_num=5, ps_range=0, chroma=false, mc_interleaved=true, thSAD_group=0, engine=2, group=16, kremap=1) 
 ```
 
-Suggested Clarification / Mitigation
+#### Suggested Clarification / Mitigation
 
-• Document in the kremap parameter description that kremap=1 assumes all group members are spatially aligned to the reference block (i.e., only valid when bm_range=0 on pre-compensated clips), and will cause spatial shifting/ghosting when bm_range > 0.
-• Alternatively, consider restricting kremap=1 to temporal candidates at (rx, ry) only, or keeping kremap=0 as the strongly recommended default whenever spatial block matching (bm_range > 0) is active.
+- Document in the kremap parameter description that kremap=1 assumes all group members are spatially aligned to the reference block (i.e., only valid when bm_range=0 on pre-compensated clips), and will cause spatial shifting/ghosting when bm_range > 0.
+- Alternatively, consider restricting kremap=1 to temporal candidates at (rx, ry) only, or keeping kremap=0 as the strongly recommended default whenever spatial block matching (bm_range > 0) is active.
 
 ### What we did and the result
 
