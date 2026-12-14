@@ -1,7 +1,7 @@
 # Open work
 
 All open work of slang-port (the default branch), sorted by topic. Design background: [ARCHITECTURE.md](ARCHITECTURE.md),
-decisions: [DECISIONS.md](DECISIONS.md).
+decisions: [DECISIONS.md](DECISIONS.md), experiments and dead ends: [EXPERIMENTS.md](EXPERIMENTS.md).
 
 Where else open work is kept (nowhere else):
 - [DTL_COMMENTS_TODO.md](DTL_COMMENTS_TODO.md): DTL's requests from doom9 t=187172, by topic, with post numbers.

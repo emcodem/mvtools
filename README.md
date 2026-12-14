@@ -275,7 +275,7 @@ memory, `GpuDevice(N)` (number, part of the name or PCI address) before the firs
   and the example scripts of the Windows release bundle.
 * Windows release bundles (AviSynth+ x64, DLLs, patched QTGMC, examples, docs): GitHub releases `gpu-<date>` of
   github.com/emcodem/mvtools (also VapourSynth Windows and Linux bundles, and UConvert with its benchmark).
-* Developer notes: `docs/dev/` (`ARCHITECTURE.md` design and lessons, `DECISIONS.md`, `TODO.md` open work).
+* Developer notes: `docs/dev/` (`ARCHITECTURE.md` design and lessons, `DECISIONS.md`, `EXPERIMENTS.md` what was tried, `TODO.md` open work).
 
 ## SplatFps (this branch, in development)
 

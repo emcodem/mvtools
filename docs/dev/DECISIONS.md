@@ -6,6 +6,14 @@ done, `ARCHITECTURE.md` summarises the design; this file is the short
 list of choices that later work must respect or consciously revisit. Status: **decided**, **open** (needs a decision),
 **superseded** (with a pointer).
 
+## D21. No separate fixed-function deinterlacer; deinterlace speed comes from the motion search (2026-12-14, decided)
+
+FixedDeint (a fixed QTGMC Slow-class filter, goal 3x Slow) was stopped: clean motion on small fast objects needs a
+search as good as QTGMC's, and with that search the filter is only 1.1x faster than QTGMC Slow on a 4060 Ti; cheaper
+own searches left visible dirt. Details and numbers: `EXPERIMENTS.md` E1. Rules out: a second deinterlacer next to
+QTGMC built on a cheaper search. Faster deinterlacing goes through the shared search engine (and optionally the
+faster fused output chain from branch `fixed-deint`).
+
 ## D20. Vulkan is the default backend; mvtools_cuda is a local reference build; mvtools_nvhw for NVOFA / NVENC (2026-12-13, decided)
 
 - Vulkan (mvtools_gpu) is the default GPU backend for every GPU, NVIDIA included. The full CUDA library (643 MB, long
