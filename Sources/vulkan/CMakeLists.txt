@@ -200,8 +200,9 @@ else()
 endif()
 
 # vk_fdi_test <library> ...: the FixedDeint output passes (mvcuda_fdi_pass_host) against reference dumps, and their timing
-add_executable(vk_fdi_test tests/vk_fdi_test.cpp)
-target_include_directories(vk_fdi_test PRIVATE "${_cuda_dir}")
+# (+ the AviSynth resampling programs of cudafilters for the search-clip chain)
+add_executable(vk_fdi_test tests/vk_fdi_test.cpp "${CMAKE_CURRENT_SOURCE_DIR}/../../cudafilters/Resample.cpp")
+target_include_directories(vk_fdi_test PRIVATE "${_cuda_dir}" "${CMAKE_CURRENT_SOURCE_DIR}/../../cudafilters")
 set_target_properties(vk_fdi_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 if(WIN32)
   target_compile_definitions(vk_fdi_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)

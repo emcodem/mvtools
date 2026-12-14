@@ -26,17 +26,25 @@
 //                                       frame pair) on the Y planes of the file (*.u8: Y only, else planar frames of
 //                                       the clip's format), frames first .. first + count - 1: writes <out dir>\g1_b.bin
 //                                       / g1_f.bin in the vector-clip layout (256-byte header, zeros here, + payload)
+//   qcheck <first n> <count> <out dir>  QTGMC Slow's search clip on the device (library token entries) from the Y planes
+//                                       of <clip dir>\src.yuv (top field first): writes <out dir>\qsc.u8 (all bob
+//                                       frames, Y only), then the gcheck search on its frames first .. first + count - 1
+//   qtime <reps>                        ms per search-clip frame (bob + chain, call wall time, 16 frames per pass)
 // Inputs: frames from <clip dir>\nn.yuv (8-bit planar), vectors from <clip dir>\fq_<tag>_vb.i32 / _vf.i32 (all frames,
 // int32 (BY, BX, 3) each).
 #include "mvcuda.h"
 #include "dyn_lib.h"
+#include "Resample.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace
@@ -740,6 +748,266 @@ namespace
     std::printf("gcheck done: %d pairs, %d levels, %d words per frame\n", pairs, g.sp.levels, g.words);
     return 0;
   }
+
+  // QTGMC Slow's search clip (TR0 2, Rep0 4, SrchClipPP 3, no chroma motion) on the device, luma only, through the
+  // library's token entries: Bob(0, 0.5) of every field, TemporalSoften 1 / 2 (scenechange 28) merged 0.357 / 0.125,
+  // KeepOnlyBobShimmerFixes 4, RemoveGrain 12, GaussResize p=2 over w + epsilon, MergeLuma 0.1, then the two lutxy
+  // limits. The resampling programs are AviSynth's, made on the host.
+  struct QSrch
+  {
+    decltype(&mvcuda_frame_upload) upload = nullptr;
+    decltype(&mvcuda_frame_download) download = nullptr;
+    decltype(&mvcuda_resample_program_create) prog_create = nullptr;
+    decltype(&mvcuda_resample_v) resample_v = nullptr;
+    decltype(&mvcuda_resample_2d) resample_2d = nullptr;
+    decltype(&mvcuda_temporal_binomial) binomial = nullptr;
+    decltype(&mvcuda_lut2_create) lut_create = nullptr;
+    decltype(&mvcuda_kobs) kobs = nullptr;
+    decltype(&mvcuda_removegrain) removegrain = nullptr;
+    decltype(&mvcuda_merge) merge = nullptr;
+    decltype(&mvcuda_mt) mt = nullptr;
+    MvCudaFrameFormat fmt = {}; // Y only, W x H
+    unsigned long long bob[2][3] = {}, gh[3] = {}, gv[3] = {}; // bob[1]: top fields
+    int g_h_first = 0;
+    unsigned long long lut_k1 = 0, lut_k2 = 0, lut_tw = 0, lut_fin = 0;
+    int sc = 0, w1 = 0, inv1 = 0, w2 = 0, inv2 = 0, tail = 0, wm = 0, invm = 0;
+  };
+
+  unsigned long long qs_program(const QSrch &q, const cf::ResampleKernel &k, int src, double start, double size, int dst)
+  {
+    const cf::ResampleProgram p = cf::make_program(k, src, start, size, dst, 8, 0.5, 0.5);
+    return q.prog_create(p.target_size, p.taps, p.offset.data(), p.coeff.data());
+  }
+
+  bool qsrch_init(const Ctx &c, void *lib, QSrch &q)
+  {
+    auto sym = [&](auto &fn, const char *name) {
+      fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dynlib::symbol(lib, name));
+      return fn != nullptr;
+    };
+    if (!sym(q.upload, "mvcuda_frame_upload") || !sym(q.download, "mvcuda_frame_download") ||
+      !sym(q.prog_create, "mvcuda_resample_program_create") || !sym(q.resample_v, "mvcuda_resample_v") ||
+      !sym(q.resample_2d, "mvcuda_resample_2d") || !sym(q.binomial, "mvcuda_temporal_binomial") ||
+      !sym(q.lut_create, "mvcuda_lut2_create") || !sym(q.kobs, "mvcuda_kobs") || !sym(q.removegrain, "mvcuda_removegrain") ||
+      !sym(q.merge, "mvcuda_merge") || !sym(q.mt, "mvcuda_mt"))
+      return false;
+    q.fmt.width = c.W;
+    q.fmt.height = c.H;
+    q.fmt.planes = 1;
+    q.fmt.bytes_per_sample = 1;
+    q.fmt.bits_per_sample = 8;
+    q.fmt.x_ratio_uv = q.fmt.y_ratio_uv = 1;
+    // Bob: FilteredResizeV of each field, subrange_top +0.25 (top) / -0.25 (bottom)
+    const cf::MitchellNetravaliKernel bic(0.0, 0.5);
+    const int fh = c.H / 2;
+    for (int t = 0; t < 2; t++)
+      if (!(q.bob[t][0] = qs_program(q, bic, fh, t ? 0.25 : -0.25, (double)fh, c.H)))
+        return false;
+    // GaussResize(w, h, 0, 0, w + epsilon, h + epsilon, p=2): epsilon 0.0001 of the script (a double in the script
+    // language; QSC_EPS_FLOAT=1 rounds the window to float instead)
+    const bool epsf = std::getenv("QSC_EPS_FLOAT") && std::atoi(std::getenv("QSC_EPS_FLOAT"));
+    const double sw = epsf ? (double)(float)(c.W + 0.0001) : c.W + 0.0001, sh = epsf ? (double)(float)(c.H + 0.0001) : c.H + 0.0001;
+    const cf::GaussianKernel gauss(2.0, 2.0, 4.0);
+    q.g_h_first = !(sh * c.W < sw * c.H) ? 1 : 0;
+    if (!(q.gh[0] = qs_program(q, gauss, c.W, 0.0, sw, c.W)) || !(q.gv[0] = qs_program(q, gauss, c.H, 0.0, sh, c.H)))
+      return false;
+    // lutxy tables, index x * 256 + y
+    std::vector<unsigned char> k1(65536), k2(65536), tw(65536), fin(65536);
+    const int rnd = std::getenv("QSC_RND") ? std::atoi(std::getenv("QSC_RND")) : 0;
+    for (int x = 0; x < 256; x++)
+      for (int y = 0; y < 256; y++)
+      {
+        const int i = x * 256 + y;
+        k1[i] = (unsigned char)(x < 129 ? x : (y < 128 ? 128 : y));
+        k2[i] = (unsigned char)(x > 127 ? x : (y > 128 ? 128 : y));
+        tw[i] = (unsigned char)(x + 3 < y ? x + 3 : x - 3 > y ? x - 3 : y);
+        int v;
+        if (x + 7 < y)
+          v = x + 2;
+        else if (x - 7 > y)
+          v = x - 2;
+        else
+        {
+          const float f = (float)(x * 51 + y * 49) / 100.0f;
+          v = rnd == 1 ? (int)f : rnd == 2 ? (int)std::nearbyint(f) : (int)(f + 0.5f);
+        }
+        fin[i] = (unsigned char)std::clamp(v, 0, 255);
+      }
+    if (!(q.lut_k1 = q.lut_create(k1.data())) || !(q.lut_k2 = q.lut_create(k2.data())) || !(q.lut_tw = q.lut_create(tw.data())) ||
+      !(q.lut_fin = q.lut_create(fin.data())))
+      return false;
+    // TemporalSoften's scene change threshold as its constructor scales it; Merge weights of the weighted mode
+    q.sc = 28 * ((c.W / 32) * 32) * c.H;
+    q.w1 = (int)(0.357f * 32767.0f + 0.5f);
+    q.inv1 = 32767 - q.w1;
+    q.w2 = (int)(0.125f * 32767.0f + 0.5f);
+    q.inv2 = 32767 - q.w2;
+    q.wm = (int)(0.1f * 32767.0f + 0.5f);
+    q.invm = 32767 - q.wm;
+    q.tail = c.W / 16 * 16;
+    return true;
+  }
+
+  // The field bob frame n (top field first) of the source token of frame n / 2
+  int qs_bob(const QSrch &q, unsigned long long src, int n, unsigned long long &out)
+  {
+    const bool top = (n & 1) == 0;
+    const int r = top ? 0 : 1;
+    const int rs[3] = { r, r, r }, st[3] = { 2, 2, 2 };
+    MvCudaTokenHeader h = {};
+    const int rc = q.resample_v(q.bob[top ? 1 : 0], src, rs, st, &q.fmt, 0, n, &h);
+    out = h.token;
+    return rc;
+  }
+
+  // The search clip frame from the bob frames b[0 .. 4] = n - 2 .. n + 2 (clamped to the clip)
+  int qs_frame(const QSrch &q, const unsigned long long b[5], int n, unsigned long long &out)
+  {
+    MvCudaTokenHeader h = {};
+    int rc = q.binomial(b, 255, 0, q.sc, q.w1, q.inv1, q.w2, q.inv2, q.tail, 0, 0, 0, n, &h);
+    if (rc)
+      return 10 + rc;
+    const unsigned long long bin = h.token;
+    if ((rc = q.kobs(bin, b[2], 4, 1, q.lut_k1, q.lut_k2, 0, n, &h)))
+      return 20 + rc;
+    const unsigned long long r0 = h.token;
+    const int rgm[3] = { 12, -1, -1 };
+    if ((rc = q.removegrain(r0, rgm, 0, n, &h)))
+      return 30 + rc;
+    const unsigned long long rg = h.token;
+    if ((rc = q.resample_2d(q.gh, q.gv, q.g_h_first, rg, &q.fmt, 0, n, &h)))
+      return 40 + rc;
+    const unsigned long long gs = h.token;
+    const int mm[3] = { 1, 0, 0 }, tl[3] = { q.tail, 0, 0 };
+    if ((rc = q.merge(gs, r0, mm, q.wm, q.invm, tl, 0, n, &h)))
+      return 50 + rc;
+    const unsigned long long sb = h.token;
+    const int op[3] = { MVCUDA_MT_LUT, MVCUDA_MT_COPY_A, MVCUDA_MT_COPY_A };
+    if ((rc = q.mt(op, r0, b[2], b[2], q.lut_tw, 0, 0, 0, n, &h)))
+      return 60 + rc;
+    const unsigned long long tw = h.token;
+    if ((rc = q.mt(op, sb, tw, tw, q.lut_fin, 0, 0, 0, n, &h)))
+      return 70 + rc;
+    out = h.token;
+    return 0;
+  }
+
+  // qcheck: the search clip of every bob frame of <clip dir>\src.yuv (written to <out dir>\qsc.u8, Y only), then the
+  // search on the pairs (n, n + 1), n = first .. first + count - 2, from those device frames as gcheck (g1_b.bin /
+  // g1_f.bin). qtime: ms per search-clip frame (bob + chain, wall time of the calls, `reps` passes over 16 frames).
+  int do_qcheck(Ctx &c, void *lib, int first, int count, const std::string &od, int reps)
+  {
+    QSrch q;
+    GSearch g;
+    if (!qsrch_init(c, lib, q) || !gsearch_init(c, lib, g))
+    {
+      std::printf("the library lacks an entry of the search-clip chain\n");
+      return 1;
+    }
+    const std::string sp = c.dir + "\\src.yuv";
+    FILE *f = std::fopen(sp.c_str(), "rb");
+    if (!f)
+      return 2;
+#ifdef _WIN32
+    _fseeki64(f, 0, SEEK_END);
+    const long long fsize = _ftelli64(f);
+#else
+    fseeko(f, 0, SEEK_END);
+    const long long fsize = (long long)ftello(f);
+#endif
+    const int nsrc = (int)(fsize / (long long)c.fbytes);
+    std::fclose(f);
+    const int nb = 2 * nsrc;
+    std::vector<unsigned long long> src(nsrc), bob(nb), sr(nb);
+    std::vector<uint8_t> fr((size_t)c.W * c.H);
+    for (int k = 0; k < nsrc; k++)
+    {
+      if (!read_at(sp, (size_t)k * c.fbytes, fr.data(), fr.size()))
+        return 2;
+      const void *s3[3] = { fr.data(), nullptr, nullptr };
+      const int p3[3] = { c.W, 0, 0 };
+      MvCudaTokenHeader h = {};
+      if (q.upload(&q.fmt, s3, p3, 0, k, &h))
+        return 3;
+      src[k] = h.token;
+    }
+    auto build = [&](int n0, int n1) {
+      for (int n = std::max(0, n0 - 2); n <= std::min(nb - 1, n1 + 2); n++)
+        if (int rc = qs_bob(q, src[n >> 1], n, bob[n]))
+          return 100 + rc;
+      for (int n = n0; n <= n1; n++)
+      {
+        unsigned long long b5[5];
+        for (int k = 0; k < 5; k++)
+          b5[k] = bob[std::clamp(n - 2 + k, 0, nb - 1)];
+        if (int rc = qs_frame(q, b5, n, sr[n]))
+          return rc;
+      }
+      return 0;
+    };
+    if (reps > 0)
+    {
+      const int n0 = 4, n1 = std::min(nb - 3, n0 + 15);
+      std::vector<double> ms;
+      for (int r = 0; r < reps; r++)
+      {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (int rc = build(n0, n1))
+        {
+          std::printf("qtime: chain error %d\n", rc);
+          return 3;
+        }
+        void *d3[3] = { fr.data(), nullptr, nullptr };
+        const int p3[3] = { c.W, 0, 0 };
+        if (q.download(sr[n1], d3, p3)) // waits for the last frame
+          return 3;
+        const auto t1 = std::chrono::steady_clock::now();
+        ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count() / (n1 - n0 + 1));
+      }
+      std::vector<double> s = ms;
+      std::sort(s.begin(), s.end());
+      std::printf("qtime: %d frames x %d reps, ms per search-clip frame: median %.3f min %.3f max %.3f\n", n1 - n0 + 1, reps,
+        s[s.size() / 2], s.front(), s.back());
+      return 0;
+    }
+    if (int rc = build(0, nb - 1))
+    {
+      std::printf("qcheck: chain error %d\n", rc);
+      return 3;
+    }
+    std::vector<uint8_t> all((size_t)c.W * c.H * nb);
+    for (int n = 0; n < nb; n++)
+    {
+      void *d3[3] = { all.data() + (size_t)n * c.W * c.H, nullptr, nullptr };
+      const int p3[3] = { c.W, 0, 0 };
+      if (int rc = q.download(sr[n], d3, p3))
+      {
+        std::printf("qcheck: download of %d: %d\n", n, rc);
+        return 3;
+      }
+    }
+    if (!write_all(od + "\\qsc.u8", all))
+      return 4;
+    const size_t fb = 256 + (size_t)g.words * 4;
+    std::vector<uint8_t> outb(fb * count, 0), outf(fb * count, 0);
+    int pairs = 0;
+    for (int k = 0; k + 1 < count && first + k + 1 < nb; k++)
+    {
+      int *pb = (int *)(outb.data() + fb * k + 256);
+      int *pf = (int *)(outf.data() + fb * (k + 1) + 256);
+      const int rc = g.search2(&g.sp, &g.gp, sr[first + k], sr[first + k + 1], pb, pf, g.words);
+      if (rc || pb[0] != g.words || pf[0] != g.words)
+      {
+        std::printf("pair %d/%d: rc %d\n", first + k, first + k + 1, rc);
+        return 3;
+      }
+      pairs++;
+    }
+    if (!write_all(od + "\\g1_b.bin", outb) || !write_all(od + "\\g1_f.bin", outf))
+      return 4;
+    std::printf("qcheck done: %d search-clip frames, %d pairs\n", nb, pairs);
+    return 0;
+  }
 }
 
 int main(int argc, char **argv)
@@ -833,6 +1101,18 @@ int main(int argc, char **argv)
     if (argc < 12)
       return 1;
     return do_gcheck(c, lib, argv[8], std::atoi(argv[9]), std::atoi(argv[10]), argv[11]);
+  }
+  if (mode == "qcheck")
+  {
+    if (argc < 11)
+      return 1;
+    return do_qcheck(c, lib, std::atoi(argv[8]), std::atoi(argv[9]), argv[10], 0);
+  }
+  if (mode == "qtime")
+  {
+    if (argc < 9)
+      return 1;
+    return do_qcheck(c, lib, 0, 0, "", std::max(1, std::atoi(argv[8])));
   }
   std::printf("unknown mode\n");
   return 1;
