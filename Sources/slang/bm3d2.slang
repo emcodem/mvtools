@@ -57,7 +57,8 @@ struct Bm3d2Args
     int remap;                 // 1: all members into the centre frame at the reference position
     int nx, ny;                // references per row / column
     int tw, th;                // tile size: 7 * block_step + 8 + 2 * bm_range, block_step + 8 + 2 * bm_range
-    float thsad;               // group admission: SAD of an 8x8 member against the reference (float sample units), ADMIT only
+    float thsad;               // thSAD_nl: admission of the non-local members, SAD of an 8x8 member against the
+                               // reference (float sample units), ADMIT only
 };
 
 groupshared float b2_u[B2_UNION];             // phase 1-2: tile, 2-3: team lists, 5: group data
@@ -552,8 +553,12 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
     }
     GroupMemoryBarrierWithGroupSync(); // also: the tile and the team lists are dead from here
 
-    // 4b. group admission (ADMIT): members with SAD >= thsad against the reference leave the group (list order kept,
-    // the reference first), the group is cut to the largest power of two; empty list entries are never admitted
+    // 4b. group admission (ADMIT, thSAD_nl): the reference's own temporal matches always stay: members of a neighbour
+    // frame at most |frame distance| * ps_range from the reference position (the temporal search walks +-ps_range per
+    // frame from the previous frame's best positions, so the reference's trajectory stays inside that range; with
+    // ps_range = 0 the reference position itself). Every other member (same-frame matches, and neighbour-frame matches
+    // that come from them) is non-local and leaves the group with SAD >= thsad against the reference. List order kept,
+    // the reference first, the group is cut to the largest power of two; empty list entries are never admitted
     if (ADMIT)
     {
         for (int j = lane; j < K; j += 8)
@@ -562,15 +567,22 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
             if (b2_gd[gl + j] < B2_INF)
             {
                 const uint p = b2_gp[gl + j];
-                const int sp = b2_pz(p) * plane + b2_py(p) * stride + b2_px(p);
-                float sad = 0.0f;
-                for (int i = 0; i < 8; ++i)
+                const int dz = abs(b2_pz(p) - radius);
+                const int dd = max(abs(b2_px(p) - rx), abs(b2_py(p) - ry));
+                if (dz > 0 && dd <= dz * a.ps_range)
+                    adm = 1.0f; // a temporal match of the reference
+                else
                 {
-                    [ForceUnroll]
-                    for (int k = 0; k < 8; ++k)
-                        sad += abs(rp[i * 8 + k] - src[sp + i * stride + k]);
+                    const int sp = b2_pz(p) * plane + b2_py(p) * stride + b2_px(p);
+                    float sad = 0.0f;
+                    for (int i = 0; i < 8; ++i)
+                    {
+                        [ForceUnroll]
+                        for (int k = 0; k < 8; ++k)
+                            sad += abs(rp[i * 8 + k] - src[sp + i * stride + k]);
+                    }
+                    adm = sad < a.thsad ? 1.0f : 0.0f;
                 }
-                adm = sad < a.thsad ? 1.0f : 0.0f;
             }
             b2_u[team * K + j] = adm;
         }

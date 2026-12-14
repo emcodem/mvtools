@@ -16,7 +16,7 @@ local reference build now, so the DTL build has to switch it on.
 
 Post numbers as in the copy on branch mdegrain4d, docs/dev/mdegrain4d/DTL_SPEC.md (post 0 = the opening post).
 
-1. thSAD_group scope bug (post 9): the check removes every member with SAD >= thSAD_group, also the co-located
+1. DONE 2026-12-14 (see history): thSAD_group scope bug (post 9): the check removes every member with SAD >= thSAD_group, also the co-located
    temporal copies of the reference (bm3d2.slang step 4b: every entry of the group list is tested). With noise both
    blocks carry noise, so at low values (DTL: about 12) the temporal copies fail, the group falls to 1 and the frame
    blurs. Fix: test only non-local members (centre-frame matches away from the reference, and the neighbour-frame
@@ -147,6 +147,16 @@ Then a new pre-release for DTL (CUDA arch 61).
   and smaller weights; general N = 1 rule for future filters. (post 12) per-frame statistics output. Checked in the
   code: posts 9 and issue #7 describe the kernel correctly (step 4b tests all list entries; steps e / f use the
   reference position for every member). Sorted into the priority list of 2026-12-14 (top of this file).
+- 2026-12-14: priority 1 done: `thSAD_nl` (was thSAD_group). Neighbour-frame members within |frame distance| x
+  ps_range of the reference position always stay (the reference's own trajectory: the temporal search moves
+  +-ps_range per frame); all other members are non-local and need SAD < thSAD_nl. Only the `_a` kernels change (SPIR-V of
+  the off kernels byte-identical); Vulkan deterministic; 100000 == off. DTL's clip + MC chain (profile\bm3d\thsadnl\
+  RESULTS.md; measures: band-pass gain against the source = detail kept, unexplained band-pass energy = artifacts):
+  old code at 12 lost low-texture gain 0.81 -> 0.72 with more artifacts (his blur); fixed r3 / ps_num 5 / group 16 is
+  at or above off at every value (50: low 0.821 vs 0.808, medium 0.933 vs 0.917); r1 / ps_num 4 at <= 25 still
+  0.789 -> 0.761: group = reference + 2 temporal = 3, cut to 2 and thresholded as a full group (priority 3). The plain
+  hf ratio of the 12-12 tests cannot show this blur (lone blocks add block structure = more hf). Vulkan build only;
+  CUDA gates before the next pre-release.
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
   codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc

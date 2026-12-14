@@ -21,7 +21,7 @@ GPU, AviSynth+ x64 3.6 or newer. Engine 1 (the default) runs with the CUDA libra
 ```
 CudaBM3D(clip, clip "ref", float[] "sigma", int[] "block_step", int[] "bm_range", int "radius",
          int[] "ps_num", int[] "ps_range", bool "chroma", int "extractor_exp", bool "mc_interleaved",
-         bool "mc_centre_only", int "engine", int "group", int "kremap", int "thSAD_group")
+         bool "mc_centre_only", int "engine", int "group", int "kremap", int "thSAD_nl")
 ```
 
 | Parameter | Default | Meaning |
@@ -40,9 +40,9 @@ CudaBM3D(clip, clip "ref", float[] "sigma", int[] "block_step", int[] "bm_range"
 | engine | 1 | 1: the original CUDA kernel (CUDA build only; basic and final step, chroma=true). 2: the portable kernel, runs on CUDA and Vulkan; basic step only: no `ref` (final / Wiener step) and no `chroma=true` yet (the planes are filtered separately). Its 3rd-dimension transform is Haar, the 2-D transform DCT-8; sigma keeps the strength of engine 1. The output is deterministic on both backends (Vulkan and CUDA results are close but not bit-identical) |
 | group | 8 | 8 or 16, engine 2 only: members per group |
 | kremap | 0 | 0 or 1, engine 2 only. 1: every member's estimate goes into the centre frame at the reference block's position (instead of the member's own position) |
-| thSAD_group | 0 | Engine 2 only, 0 = off. Admission threshold for group members. Each member found by block matching (same frame and neighbour frames) is compared with the reference block by SAD over the 8x8 block, on the 8-bit scale like thSAD in MDegrainN (the same value for every bit depth). Members with SAD >= thSAD_group leave the group; the reference block always stays; the remaining members keep their order and the group is cut to the largest power of two (1, 2, 4, 8, 16). With few similar blocks the group gets smaller and filters less, instead of averaging in blocks that differ (texture blur). The SAD includes the noise of both blocks, so the useful value depends on the noise level: on a clip that is already denoised by MDegrainN (film, 16 bit) 50 .. 100 lifted the texture of radius 1 / ps_num 4 close to radius 3 / ps_num 2 and still denoised flat areas; 200 and above changed nothing there, 25 over-filtered. On a noisier source start near the MDegrainN thSAD and lower it until textures stop blurring. |
+| thSAD_nl | 0 | Engine 2 only, 0 = off. Admission threshold for the non-local members of a group (nl = non-local). Non-local members are the blocks that block matching finds in the centre frame away from the reference block, and the neighbour-frame blocks found from them. The reference block's own temporal matches always stay: the neighbour-frame blocks at most (frame distance) x ps_range from the reference position (with ps_range=0, e.g. with `mc_interleaved`, the reference position itself). Each non-local member is compared with the reference block by SAD over the 8x8 block, on the 8-bit scale like thSAD in MDegrainN (the same value for every bit depth). Members with SAD >= thSAD_nl leave the group; the reference block and its temporal matches always stay; the remaining members keep their order and the group is cut to the largest power of two (1, 2, 4, 8, 16). With few similar blocks the group gets smaller and filters less, instead of averaging in blocks that differ (texture blur). The SAD includes the noise of both blocks, so the useful value depends on the noise level: on a clip that is already denoised by MDegrainN (film, 16 bit) 50 .. 100 lifted the texture of radius 1 / ps_num 4 close to radius 3 / ps_num 2 and still denoised flat areas; 200 and above changed nothing there, 25 over-filtered. On a noisier source start near the MDegrainN thSAD and lower it until textures stop blurring. |
 
-Missing per-plane values repeat the previous one. `group`, `kremap` and `thSAD_group` with `engine=1` stop with an error.
+Missing per-plane values repeat the previous one. `group`, `kremap` and `thSAD_nl` with `engine=1` stop with an error. (`thSAD_nl` was `thSAD_group` in the 2026-12-12 test build, where it also tested the reference's temporal matches.)
 Engine 2 searches from a tile in group-shared memory, which limits bm_range by block_step: up to 26 / 24 / 22 / 21 /
 19 / 17 / 16 / 14 for block_step 1 .. 8 (a larger value stops with an error).
 
@@ -77,10 +77,10 @@ d.CudaBM3D(ref=b, sigma=2, radius=1)    # final estimate (optional)
 CudaDownload()
 ```
 
-With engine 2 and thSAD_group (motion-compensated input):
+With engine 2 and thSAD_nl (motion-compensated input):
 
 ```
-CudaBM3D(mc, sigma=2.5, radius=1, ps_num=4, ps_range=0, bm_range=24, block_step=2, mc_interleaved=true, engine=2, thSAD_group=75)
+CudaBM3D(mc, sigma=2.5, radius=1, ps_num=4, ps_range=0, bm_range=24, block_step=2, mc_interleaved=true, engine=2, thSAD_nl=75)
 ```
 
 ## Motion-compensated neighbours (mc_interleaved)
