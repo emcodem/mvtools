@@ -130,7 +130,8 @@ and would help CudaMDegrain3D as well.
 4. GPU kernel in Slang (Vulkan and CUDA from the first commit): basic pass luma, numpy match, then chroma, then
    `ref` pass, docs, pre-release for DTL from this branch.
 5. KLT transforms (discussion #6 addendum): own gate, only if KLT beats the fixed transforms in numpy on the same
-   test set.
+   test set. In the same numpy comparison: the faster alternative transforms that newer BM3DCUDA versions try
+   (discussion #6, post of 2026-12-12 10:30). Not looked at yet: first find out which transforms they use.
 
 ## 3. Validation
 
