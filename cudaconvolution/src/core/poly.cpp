@@ -76,14 +76,14 @@ void v_pass(const Buf& src, Buf& dst, const design::Program& pr, int threads, bo
   dst.resize(src.w, n_out);
   const int taps = pr.taps, h = src.h, w = src.w;
   parallel_rows(n_out, threads, [&](int j0, int j1) {
+    std::vector<const float*> rows(avx2 ? taps : 0);
     for (int j = j0; j < j1; ++j) {
       const int f = pr.first[j];
       const float* c = &pr.c[static_cast<size_t>(pr.phase[j]) * taps];
       float* o = dst.row(j);
       if (avx2) {
-        const float* rows[64];
         for (int t = 0; t < taps; ++t) rows[t] = src.row(std::clamp(f + t, 0, h - 1));
-        poly_rows::v_avx2(rows, taps, c, o, w, -kInf, kInf);
+        poly_rows::v_avx2(rows.data(), taps, c, o, w, -kInf, kInf);
         continue;
       }
       for (int x = 0; x < w; ++x) o[x] = 0.0f;

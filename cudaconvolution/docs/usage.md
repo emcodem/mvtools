@@ -121,7 +121,7 @@ Without it nothing changes, except that a token frame CudaConvolution cannot rea
 
 Sizes without an integer table in the preset (non-integer ratios, upscaling, factors above 8) use the preset's
 `design`: per axis a Kaiser-windowed sinc low-pass computed for the two sizes. Its cut-off follows the ratio (just
-below the Nyquist frequency of the coarser grid), its length follows the cut-off (8..30 taps); sample positions are
+below the Nyquist frequency of the coarser grid), its length follows the cut-off (at least 8 taps, no fixed cap); sample positions are
 exact rationals (e.g. 8 filter phases for 1080 -> 576 lines), frame centres stay aligned, 4:2:2 / 4:2:0 chroma is
 resampled on its own grid. Interlaced output: each field gets one vertical filter that scales and does the interlace
 low-pass together (`aperture`: -6 dB at about 0.70 / 0.60 / 0.45 of the frame Nyquist frequency for sharp / normal /
@@ -129,10 +129,9 @@ soft). Progressive output: `aperture` sets the vertical sharpness. Horizontally 
 sinc (all detail up to the output Nyquist frequency, about 7 % step overshoot); `soft` is a short, strongly windowed
 sinc with little ringing (2:1: -6 dB at 0.68 of the output Nyquist frequency, 3 % overshoot) for material where halos
 matter more than the finest detail (downscales only: upscales always use the long sinc, whose gain stays the same
-at every output position). The filter length is capped at `max_taps` (30): above a downscale factor of about 15 per
-axis the window gets shorter than the low-pass needs and fine detail starts to alias (above about 30, input samples
-between the windows get almost no weight); for such factors raise `max_taps` in the preset's `design` (up to 64) or
-scale down in two steps. The plugin never changes the aspect on its own:
+at every output position). The filter gets longer as the downscale grows (horizontal 2:1 34 taps, 8:1 130 taps)
+while the output gets smaller by the same factor, so the work per input sample stays about the same at any ratio and
+large downscales do not alias (up to 4096 taps, about 250:1). The plugin never changes the aspect on its own:
 crop or pad first when the shape should change. A preset without `design` keeps the integer rules and names the valid
 sizes, e.g. `width 4096 -> 1920 is not an integer ratio (2.133); use width=2048 (factor 2), or crop the input width to
 3840 (factor 2)`.
@@ -241,7 +240,8 @@ A preset contains:
 - `h`: per factor (`"1"`..`"8"`) a `profile` and the kernels `luma` and `chroma`;
 - `v`: per factor a `profile` and the `kernel`;
 - `design` (optional): enables any ratio for sizes without an `h` / `v` entry. `{}` uses the defaults; every key is
-  optional: `phases` (most filter phases per table, 64), `min_taps` / `max_taps` (even, 8 / 30), `k_full` (cut-off for
+  optional: `phases` (most filter phases per table, 64), `min_taps` (even, 8) / `max_taps` (0 = no cap, else even up to 4096; a cap shortens long filters for speed
+  and makes large downscales alias), `k_full` (cut-off for
   upscales and the same size, 0.99), `alias_shift` (cut-off shift of `h_alias` / `v_alias` = +-1, 0.25), `cap_beta`
   (window increase when `max_taps` cuts a filter, 0), and per filter role `horizontal`, `progressive` (vertical,
   progressive output) and `field` (vertical, per field of interlaced output) the apertures `sharp` / `normal` / `soft`,

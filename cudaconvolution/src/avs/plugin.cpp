@@ -214,6 +214,8 @@ MvCudaConvPolyProgram poly_program(const cudaconvolution::design::Program& g) {
 
 // an any-ratio plan as the GPU library's description; eight: 8-bit frames with output limits lo8..hi8
 MvCudaConvPolyParams poly_params(const cudaconvolution::PolyPlan& p, bool eight, int lo8, int hi8) {
+  static_assert(cudaconvolution::design::kMaxPolyTaps == MVCUDA_CONV_POLY_MAX_TAPS,
+                "CudaConvolution: designed filter length and the GPU library's");
   MvCudaConvPolyParams c{};
   c.interlaced = p.interlaced;
   c.tff = p.tff;

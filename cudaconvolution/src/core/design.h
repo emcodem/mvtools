@@ -6,7 +6,9 @@
 // Per axis, with r = output size / input size (output FRAME lines / input lines for field filters) and the cut-off
 // fc relative to the input Nyquist frequency:
 //   fc   = min(k(r) * r, k_full) * (1 - alias_shift * alias), at most 1;  k(r) = k - slope * (1 - min(r, 1))
-//   taps = 2 * ceil(zeros / fc), within min_taps..max_taps (zeros = zero crossings of the sinc per side)
+//   taps = 2 * ceil(zeros / fc), at least min_taps, at most max_taps if set (zeros = zero crossings of the sinc per
+//   side); the length grows with the downscale while the output samples shrink by the same factor, so the work per
+//   input sample stays the same at any ratio
 //   h(x) = fc * sinc(fc * x) * I0(beta * sqrt(1 - (x / R)^2)) / I0(beta),  R = taps / 2,  x in input samples
 // A windowed sinc passes exactly half the amplitude (-6 dB) at fc. When max_taps cuts the length, beta grows with
 // the missing share (cap_beta) so the shorter window keeps a clean stop-band. k, zeros and beta are set per role:
@@ -28,6 +30,9 @@
 
 namespace cudaconvolution::design {
 
+// longest designed filter (a downscale of about 250:1 per axis with the default roles)
+constexpr int kMaxPolyTaps = 4096;
+
 struct Role {
   double k = 0.99;      // cut-off factor at r = 1 (relative to the coarser grid's Nyquist)
   double slope = 0.0;   // change of the cut-off factor per unit of downscale (k(r) = k - slope * (1 - r))
@@ -37,8 +42,8 @@ struct Role {
 
 struct Params {
   int phases = 64;           // most phases per table (grid for ratios with more distinct positions)
-  int min_taps = 8;          // even, 2..max_taps
-  int max_taps = 30;         // even, 2..64
+  int min_taps = 8;          // even, 2..max_taps (when set)
+  int max_taps = 0;          // 0: no cap (up to kMaxPolyTaps), else even, 2..kMaxPolyTaps
   double k_full = 0.99;      // highest cut-off (upscales and same size)
   double alias_shift = 0.25; // alias = +-1 moves fc by -+ this share
   double cap_beta = 0.0;     // beta increase per missing share of the length when max_taps cuts the filter

@@ -826,7 +826,7 @@ MVCUDA_API int mvcuda_conv_run(unsigned long long conv, const unsigned long long
 // (first field parity) xor f with the vertical program v[set][parity]. Plane set 0: luma (and all planes of 4:4:4 /
 // RGB), 1: the chroma planes of 4:2:2 / 4:2:0. The handle is run and freed with mvcuda_conv_run / mvcuda_conv_free;
 // out_fmt there gives the output size. The arrays are copied by create.
-#define MVCUDA_CONV_POLY_MAX_TAPS 64
+#define MVCUDA_CONV_POLY_MAX_TAPS 4096
 typedef struct
 {
   int n;          // output samples

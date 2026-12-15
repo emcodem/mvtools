@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Any ratio: the designed filters are no longer capped at 30 taps; their length follows the downscale (`design.max_taps`
+  default 0 = no cap, up to 4096). Before, downscales of 8:1 and more aliased (about -23 dB at 8:1, almost no
+  low-pass at 30:1) and 3:1 / 4:1 were softer than designed near the output Nyquist frequency (-3.3 dB instead of
+  -1.2 dB at 90 % of it, 4:1). Output changes where a filter wants more than 30 taps: horizontal downscales from
+  about 1.9:1, progressive vertical from about 1.7:1 (e.g. 1080 -> 576 lines), interlaced output from about 4:1.
+  Integer factors with tables are unchanged; work per input sample stays about the same.
+
 - Chroma siting: `_ChromaLocation` of frame 0 is read (default `left`). The designed filters place the chroma for
   every siting. The integer tables are made for chroma co-sited with the even luma samples (4:2:2 `left`, 4:2:0
   `top_left`); at factors above 1 other sitings now use the designed filters. Output changes for 4:2:0 `left`
