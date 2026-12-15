@@ -16,6 +16,16 @@ NVIDIA-only hardware paths (NVOFA / NVENC) are in mvtools_nvhw. Cleaned up 2026-
 
 ## Next
 
+- **GPU driver resets (top priority, user 2026-12-15; release gpu-2026-12-15 on hold for it)**: the desktop (RTX 5090,
+  Windows, TdrDelay default 2 s) logged nvlddmkm event 153 ("Error occurred on GPUID: 200", Vulkan: "the device was
+  lost") 8 times in two weeks under heavy Vulkan load: 02.12 (3x), 11.12 (2x), 15.12 02:58 (NVENC / NVOF tests of
+  another session running), 07:40 (UConvert md5 case 092 with default settings: no NVENC / NVOF, no other GPU job seen),
+  20:55 (first smoke run, QTGMC Fast on the bundle; a CudaBM3D job of another session likely running). Never reproduced
+  on a rerun. Not bound to NVENC / NVOF (07:40). Suspect: a single GPU submission that sometimes runs past the Windows
+  GPU timeout, more likely with a second process on the GPU and on slow cards (GT 1030, iGPU, laptops). Steps: longest
+  single submission / dispatch per filter of the QTGMC and UConvert chains (5090, GT 1030, Intel iGPU); stress repro
+  (smoke chain in a loop + a second GPU process) with the System log watched; split work that comes near the limit;
+  then rerun the release gates.
 - **Vulkan default: remaining open points** (the 2026-12-11 top-priority item is done: since 2026-12-13 Vulkan is the
   default backend for every GPU, mvtools_cuda is a local reference build only, NVOFA / NVENC run through mvtools_nvhw,
   see DECISIONS.md D20; the history of the Vulkan speed work is in git, e.g. the version of this file at ef56e92):
