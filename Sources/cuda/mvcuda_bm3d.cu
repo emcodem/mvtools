@@ -13,9 +13,12 @@
 #include "mvcuda_bm3d_slang.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 
 namespace
 {
@@ -501,7 +504,8 @@ extern "C" int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsi
 // then goes through the same buffers (smaller or equal to luma's) with k_md3d_chroma; planes not filtered are copied
 // from the source frame. The context's buffers are used by one pipeline op after the other (stream order), so one set
 // serves every frame. The final (Wiener) pass converts the basic estimate's frames the same way into rpic / rsub (laid
-// out as pic / sub) and runs k_md3d_wiener / k_md3d_wiener_chroma instead.
+// out as pic / sub) and runs k_md3d_wiener / k_md3d_wiener_chroma instead. With statistics on, every frame's launches
+// add to one zeroed counter buffer (the _s kernels), which is copied to a host block kept per output frame number.
 namespace
 {
   class Md3dCtx
@@ -510,11 +514,12 @@ namespace
     Md3dCtx(const MvCudaMd3dParams &p, const MvCudaFrameFormat &f) : p_(p), f_(f) {}
     ~Md3dCtx()
     {
-      if (buf_)
-      {
+      if (buf_ || stats_)
         mvc::pipe_flush(); // nothing queued may still use the buffers
+      if (buf_)
         mvc::dev_free(buf_, bytes_);
-      }
+      if (stats_)
+        mvc::dev_free(stats_, stats_bytes);
     }
     Md3dCtx(const Md3dCtx &) = delete;
     Md3dCtx &operator=(const Md3dCtx &) = delete;
@@ -568,13 +573,44 @@ namespace
     int ew() const { return ew_; }
     int eh() const { return eh_; }
 
+    // statistics: on from now on (call before the first frame)
+    bool stats_on()
+    {
+      if (!stats_)
+        stats_ = static_cast<unsigned *>(mvc::dev_alloc(stats_bytes));
+      return stats_ != nullptr;
+    }
+    bool stats_collect() const { return stats_ != nullptr; }
+    // the counters of output frame `frame` (its last run; out[plane * MVCUDA_BM3D_NSTAT + i]) once the pipeline has
+    // passed it; -4 when there are none
+    int stats_take(int frame, unsigned long long *out) const
+    {
+      std::lock_guard<std::mutex> lk(stats_m_);
+      auto it = stats_by_frame_.find(frame);
+      if (it == stats_by_frame_.end())
+        return -4;
+      const bool luma = filters(0);
+      for (int q = 0; q < 3; ++q)
+        for (int i = 0; i < MVCUDA_BM3D_NSTAT; ++i)
+        {
+          const unsigned *c = it->second->data() + q * stats_plane + 2 * i;
+          // luma groups only (chroma filtered, luma copied): not a processed plane
+          out[q * MVCUDA_BM3D_NSTAT + i] = (q == 0 && !luma) ? 0
+            : (c[0] | (static_cast<unsigned long long>(c[1]) << 32));
+        }
+      stats_by_frame_.erase(it);
+      return 0;
+    }
+
     // the work of one frame on the pipeline stream st; sp[k]: the sub-pel planes of slot k (pel 2); final pass: wr[0]
     // the basic estimate's centre frame, wr[1 + k] / wsp[k] its frame / sub-pel planes of slot k
     void issue(cudaStream_t st, const mvc::DevFrame &src, const mvc::DevFrame *const *refs,
       const mvc::DevSubpel *const *sp, const mvc::DevFrame *const *wr, const mvc::DevSubpel *const *wsp, const int *tab,
-      const mvc::DevFrame &dst) const
+      const mvc::DevFrame &dst, int frame) const
     {
       const int ns = 2 * p_.tr, bps = f_.bytes_per_sample;
+      if (stats_)
+        cudaMemsetAsync(stats_, 0, stats_bytes, st);
       const float scale = 255.0f * static_cast<float>(1 << (f_.bits_per_sample - 8));
       const float maxv = static_cast<float>((1 << f_.bits_per_sample) - 1);
       const bool luma = filters(0);
@@ -649,14 +685,15 @@ namespace
         l.vpad = vp;
         l.pic_floats = static_cast<int>(picf);
         l.sub_floats = static_cast<int>(subf);
+        unsigned *sq = stats_ ? stats_ + q * stats_plane : nullptr;
         if (q == 0)
         {
           l.mode = chroma_ ? (luma ? 1 : 2) : 0;
           if (p_.wiener)
             mvc_slang_bm3d::md3d_wiener(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, rpic_,
-              p_.pel == 2 ? rsub_ : nullptr, tab, grp_, l);
+              p_.pel == 2 ? rsub_ : nullptr, tab, grp_, l, sq);
           else
-            mvc_slang_bm3d::md3d(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, tab, grp_, l);
+            mvc_slang_bm3d::md3d(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, tab, grp_, l, sq);
           if (!luma)
           {
             cudaMemcpy2DAsync(dst.plane[0], dst.pitch[0], src.plane[0], src.pitch[0],
@@ -666,13 +703,23 @@ namespace
         }
         else if (p_.wiener)
           mvc_slang_bm3d::md3d_wiener_chroma(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, rpic_,
-            p_.pel == 2 ? rsub_ : nullptr, grp_, l, f_.width, f_.height, xl, yl);
+            p_.pel == 2 ? rsub_ : nullptr, grp_, l, f_.width, f_.height, xl, yl, sq);
         else
           mvc_slang_bm3d::md3d_chroma(st, hi_, lo_, pic_, p_.pel == 2 ? sub_ : nullptr, grp_, l, f_.width, f_.height,
-            xl, yl);
+            xl, yl, sq);
         mvc_slang_bm3d::bm3d2_acc(st, acc_, hi_, lo_, 0, w, h, stride);
         mvc_slang_bm3d::from_float(st, bps, acc_, stride, h, dst.plane[q], static_cast<int>(dst.pitch[q] / bps), w, h,
           0, 0.0f, scale, 0.5f, maxv);
+      }
+      if (stats_)
+      {
+        // the host block is filled when the stream passes the copy (stats_take is called after a pipeline flush)
+        auto blk = std::make_shared<std::array<unsigned, 3 * stats_plane>>();
+        cudaMemcpyAsync(blk->data(), stats_, stats_bytes, cudaMemcpyDeviceToHost, st);
+        std::lock_guard<std::mutex> lk(stats_m_);
+        stats_by_frame_[frame] = blk;
+        while (stats_by_frame_.size() > 64) // frames never asked for (made again for the frame registry)
+          stats_by_frame_.erase(stats_by_frame_.begin());
       }
     }
 
@@ -687,6 +734,11 @@ namespace
     float *pic_ = nullptr, *sub_ = nullptr, *hi_ = nullptr, *lo_ = nullptr, *acc_ = nullptr;
     float *rpic_ = nullptr, *rsub_ = nullptr;
     int *grp_ = nullptr;
+    static constexpr int stats_plane = 64; // uints per plane (256 bytes: buffer offsets stay aligned)
+    static constexpr size_t stats_bytes = 3 * stats_plane * sizeof(unsigned);
+    unsigned *stats_ = nullptr;
+    mutable std::mutex stats_m_;
+    mutable std::map<int, std::shared_ptr<std::array<unsigned, 3 * stats_plane>>> stats_by_frame_;
   };
 }
 
@@ -727,6 +779,21 @@ extern "C" void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrame
   if (bytes)
     *bytes = c->bytes();
   return c.release();
+}
+
+extern "C" int mvcuda_md3d_stats(void *ctx, int frame, unsigned long long *out)
+{
+  if (!ctx)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  Md3dCtx &c = *static_cast<Md3dCtx *>(ctx);
+  if (!out)
+    return c.stats_on() ? 0 : -4;
+  if (!c.stats_collect())
+    return -4;
+  mvc::pipe_flush(); // the frame's work and its counter copy have finished
+  return c.stats_take(frame, out);
 }
 
 extern "C" void mvcuda_md3d_free(void *ctx)
@@ -810,7 +877,7 @@ extern "C" int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned
   for (int k = 0; k <= ns; ++k)
     hold->wf[k] = wf[k];
   const Md3dCtx *cp = &c;
-  mvc::pipe_submit([cp, hold, d_tab, ns](cudaStream_t s) {
+  mvc::pipe_submit([cp, hold, d_tab, ns, frame](cudaStream_t s) {
     const mvc::DevFrame *r[2 * MVCUDA_MD3D_MAX_TR] = {};
     const mvc::DevSubpel *q[2 * MVCUDA_MD3D_MAX_TR] = {}, *wq[2 * MVCUDA_MD3D_MAX_TR] = {};
     const mvc::DevFrame *wr[2 * MVCUDA_MD3D_MAX_TR + 1] = {};
@@ -822,7 +889,7 @@ extern "C" int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned
     }
     for (int k = 0; k <= ns; ++k)
       wr[k] = hold->wf[k].get();
-    cp->issue(s, *hold->fs, r, q, wr, wq, d_tab, *hold->dst);
+    cp->issue(s, *hold->fs, r, q, wr, wq, d_tab, *hold->dst, frame);
   });
   mvc::up_free(d_tab, c.tab_bytes()); // reused once the pipeline stream has passed this point
   mvc::frame_put(dst, producer, frame, *out);

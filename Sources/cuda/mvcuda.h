@@ -831,6 +831,15 @@ MVCUDA_API void mvcuda_md3d_free(void *ctx);
 // the groups are found on them, the gains come from them
 MVCUDA_API int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned long long *refs,
   const unsigned long long *wref, const int *table, unsigned long long producer, int frame, MvCudaTokenHeader *out);
+// Statistics of the groups (optional export, absent in older libraries). out null: from now on every run collects them
+// (call before the first run). out given: waits for the queued work, then gives the counters of the last run of output
+// frame `frame` once (out[plane * MVCUDA_BM3D_NSTAT + i], 0 for planes not processed); -4 when there are none or
+// collection is off. Per plane, over the reference blocks: MVCUDA_BM3D_ST_REFS; LISTED = candidates (luma: the block
+// itself + the vector slots with guard weight > 0; chroma: the members of the luma group); ADMITTED = candidates
+// admitted (luma: SAD below thSAD, before the cut to 16 and to a power of two; chroma: the members that pass the chroma
+// check); MEMBERS; N1.. = groups of 1, 2, 4, 8, 16 members; KEPT = 3-D coefficients kept by the hard threshold (basic
+// pass; 0 in the final pass); REFT, NLS, NLT = 0.
+MVCUDA_API int mvcuda_md3d_stats(void *ctx, int frame, unsigned long long *out);
 
 #ifdef __cplusplus
 }

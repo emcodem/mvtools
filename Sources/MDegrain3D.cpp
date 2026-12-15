@@ -26,6 +26,14 @@
 //            pass. The groups are found on ref (candidates, SAD admission and SSD ranking on its samples, through the
 //            same vectors), the 3-D spectrum of each ref group gives the gains r^2 / (r^2 + sigma^2) applied to the
 //            source group at the same positions; sigma is then the true noise sigma of the source
+//   stats    true: every output frame gets the statistics of its groups as frame properties, per processed plane P (Y,
+//            U, V), counted over the reference blocks: MD3D_P_refs (references), MD3D_P_listed (candidates: luma the
+//            block itself + the vector slots with a usable vector; chroma the members of the luma group), MD3D_P_admitted
+//            (luma: candidates with SAD below thSAD, before the cut to 16 and to a power of two; chroma: members that
+//            pass the thSADC check), MD3D_P_members (members filtered), MD3D_P_groups (array: groups of 1, 2, 4, 8, 16
+//            members), MD3D_P_kept (basic pass only: 3-D coefficients kept by the hard threshold, of members * 64).
+//            The picture is the same as with stats = false. With the environment variable CUDAMD3D_LOG set, one line
+//            per frame and plane goes to stderr as well.
 // Optional environment variable MVTOOLS_MD3D_DUMP=<folder>: writes the inputs of every frame (vector slots, reference
 // frame numbers, the uploaded block table) to <folder>\md3d_<n>.bin for test models.
 
@@ -41,6 +49,7 @@
 #include "SuperParams.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -79,9 +88,10 @@ namespace
   {
   public:
     CudaMDegrain3D(PClip child, PClip super, PClip mvmulti, int tr, const float *sigma, int thsad, const int *thsadc,
-      int thsadw, int nscd1, int nscd2, int block_step, int refine, int planes, PClip ref, IScriptEnvironment *env)
+      int thsadw, int nscd1, int nscd2, int block_step, int refine, int planes, PClip ref, bool stats,
+      IScriptEnvironment *env)
       : GenericVideoFilter(child), MVFilter(mvmulti, "CudaMDegrain3D", env, 1, 0, false), super_(super), ref_(ref),
-        tr_(tr)
+        tr_(tr), stats_(stats)
     {
       has_v8_ = true;
       try { env->CheckVersion(8); }
@@ -162,6 +172,8 @@ namespace
       if (!ctx_)
         env->ThrowError("CudaMDegrain3D: the GPU context could not be made (device memory, or parameters the GPU "
           "library does not take).");
+      if (stats_ && g.md3d_stats(ctx_, 0, nullptr) != 0)
+        env->ThrowError("CudaMDegrain3D: the statistics (\"stats\") could not be set up on the GPU.");
       producer_ = g.producer_register(&CudaMDegrain3D::regen, this);
       g.add_user();
       if (const char *d = std::getenv("MVTOOLS_MD3D_DUMP"))
@@ -207,12 +219,72 @@ namespace
         env->ThrowError("CudaMDegrain3D: frame %d failed on the GPU (code %d).", n, rc);
       PVideoFrame dst = has_v8_ ? env->NewVideoFrameP(vi, &props) : env->NewVideoFrame(vi);
       GpuBackend::write_token(dst, h);
+      if (stats_)
+        set_stats(n, dst, env);
       return dst;
     }
 
     int __stdcall SetCacheHints(int hints, int) override { return hints == CACHE_GET_MTMODE ? MT_SERIALIZED : 0; }
 
   private:
+    bool processed(int q) const
+    {
+      if (q >= (vi.IsY() ? 1 : 3) || !(p_.planes & (1 << q)))
+        return false;
+      return q == 0 || p_.sigma_uv[q - 1] > 0.0f;
+    }
+
+    // stats: the counters of frame n's run as frame properties of dst (and the log line)
+    void set_stats(int n, PVideoFrame &dst, IScriptEnvironment *env)
+    {
+      std::array<unsigned long long, 3 * MVCUDA_BM3D_NSTAT> s = {};
+      const int rc = GpuBackend::instance().md3d_stats(ctx_, n, s.data());
+      if (rc != 0)
+        env->ThrowError("CudaMDegrain3D: the statistics of frame %d could not be read (code %d).", n, rc);
+      static const bool log = std::getenv("CUDAMD3D_LOG") != nullptr;
+      AVSMap *props = has_v8_ ? env->getFramePropsRW(dst) : nullptr;
+      static const char *kNames[] = { "refs", "listed", "admitted", "members" };
+      for (int q = 0; q < 3; ++q)
+      {
+        if (!processed(q))
+          continue;
+        const unsigned long long *c = s.data() + q * MVCUDA_BM3D_NSTAT;
+        if (props)
+        {
+          char key[64];
+          for (int i = 0; i < 4; ++i)
+          {
+            std::snprintf(key, sizeof(key), "MD3D_%c_%s", "YUV"[q], kNames[i]);
+            env->propSetInt(props, key, static_cast<int64_t>(c[i]), PROPAPPENDMODE_REPLACE);
+          }
+          if (!ref_)
+          {
+            std::snprintf(key, sizeof(key), "MD3D_%c_kept", "YUV"[q]);
+            env->propSetInt(props, key, static_cast<int64_t>(c[MVCUDA_BM3D_ST_KEPT]), PROPAPPENDMODE_REPLACE);
+          }
+          int64_t groups[5];
+          for (int i = 0; i < 5; ++i)
+            groups[i] = static_cast<int64_t>(c[MVCUDA_BM3D_ST_N1 + i]);
+          std::snprintf(key, sizeof(key), "MD3D_%c_groups", "YUV"[q]);
+          env->propSetIntArray(props, key, groups, 5);
+        }
+        if (log)
+        {
+          const double refs = c[MVCUDA_BM3D_ST_REFS] ? double(c[MVCUDA_BM3D_ST_REFS]) : 1.0;
+          const double mem = c[MVCUDA_BM3D_ST_MEMBERS] ? double(c[MVCUDA_BM3D_ST_MEMBERS]) : 1.0;
+          char kept[32] = "-";
+          if (!ref_)
+            std::snprintf(kept, sizeof(kept), "%.2f %%", 100.0 * c[MVCUDA_BM3D_ST_KEPT] / (64.0 * mem));
+          std::fprintf(stderr, "CudaMDegrain3D stats frame %d plane %c: refs %llu, per ref listed %.2f admitted %.2f "
+            "members %.2f, groups 1/2/4/8/16 %.1f/%.1f/%.1f/%.1f/%.1f %%, kept %s\n", n, "YUV"[q],
+            c[MVCUDA_BM3D_ST_REFS], c[MVCUDA_BM3D_ST_LISTED] / refs, c[MVCUDA_BM3D_ST_ADMITTED] / refs,
+            c[MVCUDA_BM3D_ST_MEMBERS] / refs, 100.0 * c[MVCUDA_BM3D_ST_N1] / refs,
+            100.0 * c[MVCUDA_BM3D_ST_N1 + 1] / refs, 100.0 * c[MVCUDA_BM3D_ST_N1 + 2] / refs,
+            100.0 * c[MVCUDA_BM3D_ST_N1 + 3] / refs, 100.0 * c[MVCUDA_BM3D_ST_N1 + 4] / refs, kept);
+        }
+      }
+    }
+
     static int regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
     {
       CudaMDegrain3D *self = static_cast<CudaMDegrain3D *>(user);
@@ -326,6 +398,7 @@ namespace
     PClip super_;
     PClip ref_;
     int tr_;
+    bool stats_;
     std::vector<std::unique_ptr<MVClip>> clips_;
     int thsadw_ = 0;
     double thsadw_sq_ = 0.0;
@@ -395,6 +468,10 @@ AVSValue __cdecl Create_CudaMDegrain3D(AVSValue args, void *, IScriptEnvironment
     thsadc[i] = args[13].AsInt((int)std::lround(cadm * sigma[1 + i]));
   if (thsadc[0] < 0)
     env->ThrowError("CudaMDegrain3D: thSADC must be 0 (no chroma check) or above.");
+  const bool stats = args[14].AsBool(false);
+  if (stats && !g.md3d_stats)
+    env->ThrowError("CudaMDegrain3D: the GPU library loaded has no statistics (\"stats\"); it is of another release.");
   return new CudaMDegrain3D(args[0].AsClip(), args[1].AsClip(), args[2].AsClip(), tr, sigma, thsad, thsadc,
-    thsadw, nscd1, nscd2, block_step, refine, plane_mask[plane], args[12].Defined() ? args[12].AsClip() : PClip(), env);
+    thsadw, nscd1, nscd2, block_step, refine, plane_mask[plane], args[12].Defined() ? args[12].AsClip() : PClip(), stats,
+    env);
 }

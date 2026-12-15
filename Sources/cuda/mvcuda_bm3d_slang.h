@@ -51,19 +51,21 @@ namespace mvc_slang_bm3d
     int pic_floats, sub_floats;
     int mode;                    // 0 filter, 1 filter + write the groups (grp), 2 write the groups only
   };
+  // stats (or null), every md3d launcher: bm3d2_nstat 64-bit counters as for bm3d2 (the _s kernels; the estimates are the
+  // same), with the meaning of bm3d2.slang md_stat_group
   int md3d(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub, const int *tab, int *grp,
-    const Md3dLaunch &l);
+    const Md3dLaunch &l, unsigned *stats = nullptr);
   // k_md3d_chroma: one chroma plane (l: its geometry, threshold and padding) from the groups of md3d mode 1 / 2 on a luma
   // plane of lwidth x lheight; xlog / ylog: the chroma subsampling
   int md3d_chroma(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub, const int *grp,
-    const Md3dLaunch &l, int lwidth, int lheight, int xlog, int ylog);
+    const Md3dLaunch &l, int lwidth, int lheight, int xlog, int ylog, unsigned *stats = nullptr);
   // the final (Wiener) pass: as md3d / md3d_chroma with the groups found on rpic / rsub (the basic estimate, laid out
   // as pic / sub) and l.thr = the noise sigma (float sample units) of the gains
   int md3d_wiener(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub, const float *rpic,
-    const float *rsub, const int *tab, int *grp, const Md3dLaunch &l);
+    const float *rsub, const int *tab, int *grp, const Md3dLaunch &l, unsigned *stats = nullptr);
   int md3d_wiener_chroma(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub,
     const float *rpic, const float *rsub, const int *grp, const Md3dLaunch &l, int lwidth, int lheight, int xlog,
-    int ylog);
+    int ylog, unsigned *stats = nullptr);
 
   // plane of 8..16-bit samples (bytes 1 / 2, pitch in samples) -> float rows of `stride`
   int to_float(cudaStream_t st, int bytes, const void *src, int src_pitch, float *dst, int stride, int w, int h, int off_i,

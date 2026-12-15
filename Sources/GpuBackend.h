@@ -87,6 +87,7 @@ public:
   void (*md3d_free)(void *);
   int (*md3d_run)(void *, unsigned long long, const unsigned long long *, const unsigned long long *, const int *,
     unsigned long long, int, MvCudaTokenHeader *);
+  int (*md3d_stats)(void *, int, unsigned long long *); // null in libraries without it
 
   // A picture that is a token frame (cudafilters output: a MvCudaTokenHeader in its first bytes instead of pixels).
   // p: first byte of the picture's luma plane, row_bytes: its row size.

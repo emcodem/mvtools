@@ -34,7 +34,8 @@
 //           centre frame (slice radius): the reference's temporal matches at the reference position, the other
 //           members at their own position (b2_out).
 //   stats:  (the _s variants) [B2_NSTAT][2] uints, zeroed by the caller: 64-bit counters (low word, high word) over the
-//           references of the launch, see B2_ST_*. Every other result equals the variant without _s.
+//           references of the launch, see B2_ST_*. Every other result equals the variant without _s. The CudaMDegrain3D
+//           kernels (k_md3d_*_s) use them as described at md_stat_group.
 
 import mvc_common;
 
@@ -1138,6 +1139,33 @@ groupshared float md_cg[B2_REFS * MD_CMAX]; // guard weight
 groupshared int md_gi[B2_REFS * B2_KMAX];   // group members (candidate indices)
 groupshared int md_n[B2_REFS];              // group size
 
+// CudaMDegrain3D statistics (the _s kernels) of one reference's group, counted by the lane 0 of its team: B2_ST_REFS,
+// B2_ST_LISTED = candidates (luma: the reference + the vector slots with guard weight > 0; chroma: the members of the
+// luma group), B2_ST_ADMITTED = candidates admitted (luma: SAD below thSAD, before the cut to B2_KMAX and to a power of
+// two; chroma: the members that pass the chroma check), B2_ST_MEMBERS, the group sizes B2_ST_N1 + log2(n) (no entry
+// for n = 0), and B2_ST_KEPT (basic pass: coefficients kept by the hard threshold; the Wiener pass counts none);
+// B2_ST_REFT / NLS / NLT stay 0
+void md_stat_group(int listed, int admitted, int n)
+{
+    InterlockedAdd(b2_st[B2_ST_REFS], 1u);
+    InterlockedAdd(b2_st[B2_ST_LISTED], uint(listed));
+    InterlockedAdd(b2_st[B2_ST_ADMITTED], uint(admitted));
+    InterlockedAdd(b2_st[B2_ST_MEMBERS], uint(n));
+    if (n > 0)
+        InterlockedAdd(b2_st[B2_ST_N1 + int(firstbithigh(uint(n)))], 1u);
+}
+
+// the workgroup's counters into the stats buffer (after every count of the launch)
+void md_stat_flush<let STATS : bool, S : IB2Stats>(int tid, S st)
+{
+    if (STATS)
+    {
+        GroupMemoryBarrierWithGroupSync();
+        if (tid < B2_NSTAT && b2_st[tid] != 0u)
+            st.add(tid, b2_st[tid]);
+    }
+}
+
 // row `row` of candidate c (0: the centre picture, else vector slot c - 1) at (px, py) in pel units; coordinates
 // clamped to the plane (full-pel picture: edge replication as the super clip's padding; sub-pel planes: their padding)
 void md_row(StructuredBuffer<float> pic, StructuredBuffer<float> sub, Md3dArgs a, int c, int px, int py, int row,
@@ -1190,9 +1218,11 @@ int md_haar_thr<let K : int, let LOGK : int>(int rl, int pos, float thr)
 // and the vector table, admission and ranking into md_n / md_gi / md_cx / md_cy / md_cg (inlined: shared by the
 // basic and the final pass, the basic kernel's code stays as it was)
 [ForceInline]
-void md3d_match(int tid, int bx, int by, StructuredBuffer<float> pic, StructuredBuffer<float> sub,
+void md3d_match<let STATS : bool>(int tid, int bx, int by, StructuredBuffer<float> pic, StructuredBuffer<float> sub,
     StructuredBuffer<int> tab, Md3dArgs a)
 {
+    if (STATS && tid < B2_NSTAT)
+        b2_st[tid] = 0u;
     const int s = a.block_step, pel = a.pel;
     const int team = tid >> 3, lane = tid & 7;
     const int kx = bx * 8 + (team & 7), ky = by * 2 + (team >> 3);
@@ -1271,10 +1301,15 @@ void md3d_match(int tid, int bx, int by, StructuredBuffer<float> pic, Structured
         if (active)
         {
             const int gb = team * B2_KMAX;
+            int listed = 0, admitted = 0;
             for (int c = 0; c <= a.nslots; ++c)
             {
+                if (STATS && md_cg[cb + c] > 0.0f)
+                    ++listed;
                 if (c > 0 && !(md_cs[cb + c] < a.thsad))
                     continue;
+                if (STATS)
+                    ++admitted;
                 const float d = md_cd[cb + c];
                 int j = min(n, B2_KMAX);
                 while (j > 0 && d < md_cd[cb + md_gi[gb + j - 1]])
@@ -1291,6 +1326,8 @@ void md3d_match(int tid, int bx, int by, StructuredBuffer<float> pic, Structured
             while (p * 2 <= n)
                 p *= 2;
             n = p;
+            if (STATS)
+                md_stat_group(listed, admitted, n);
         }
         md_n[team] = n;
     }
@@ -1322,18 +1359,22 @@ void md3d_groups(int tid, int bx, int by, RWStructuredBuffer<int> grp, Md3dArgs 
     }
 }
 
-void md3d_body(int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo,
-    StructuredBuffer<float> pic, StructuredBuffer<float> sub, StructuredBuffer<int> tab, RWStructuredBuffer<int> grp,
-    Md3dArgs a)
+void md3d_body<let STATS : bool, S : IB2Stats>(int tid, int bx, int by, RWStructuredBuffer<float> res_hi,
+    RWStructuredBuffer<float> res_lo, StructuredBuffer<float> pic, StructuredBuffer<float> sub, StructuredBuffer<int> tab,
+    RWStructuredBuffer<int> grp, Md3dArgs a, S st)
 {
-    md3d_match(tid, bx, by, pic, sub, tab, a);
+    md3d_match<STATS>(tid, bx, by, pic, sub, tab, a);
     if (a.mode != 0)
     {
         md3d_groups(tid, bx, by, grp, a);
         if (a.mode == 2)
+        {
+            md_stat_flush<STATS, S>(tid, st);
             return;
+        }
     }
-    md3d_filter(tid, bx, by, res_hi, res_lo, pic, sub, a);
+    md3d_filter<STATS>(tid, bx, by, res_hi, res_lo, pic, sub, a);
+    md_stat_flush<STATS, S>(tid, st);
 }
 
 // the group of every chroma reference of the workgroup from the luma groups in grp into md_n / md_gi / md_cx / md_cy /
@@ -1341,13 +1382,15 @@ void md3d_body(int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStru
 // chroma reference block on pic / sub (the source, or the basic estimate in the final pass) into md_cs, members at or
 // above a.thsad leave the group (order kept), the size is cut to the largest power of two <= the members left
 [ForceInline]
-void md3d_chroma_load(int tid, int bx, int by, StructuredBuffer<float> pic, StructuredBuffer<float> sub,
+void md3d_chroma_load<let STATS : bool>(int tid, int bx, int by, StructuredBuffer<float> pic, StructuredBuffer<float> sub,
     StructuredBuffer<int> grp, Md3dArgs a)
 {
     const int s = a.block_step, pel = a.pel;
     const int team = tid >> 3, lane = tid & 7;
     const int kx = bx * 8 + (team & 7), ky = by * 2 + (team >> 3);
     const bool active = kx < a.nx && ky < a.ny;
+    if (STATS && tid < B2_NSTAT)
+        b2_st[tid] = 0u;
     if (active)
     {
         const int rx = min(kx * s, a.width - 8), ry = min(ky * s, a.height - 8);
@@ -1374,6 +1417,8 @@ void md3d_chroma_load(int tid, int bx, int by, StructuredBuffer<float> pic, Stru
     else if (lane == 0)
         md_n[team] = 0;
     GroupMemoryBarrierWithGroupSync();
+    if (STATS && !(a.thsad > 0.0f) && active && lane == 0)
+        md_stat_group(md_n[team], md_n[team], md_n[team]);
     if (a.thsad > 0.0f)
     {
         const int cb = team * MD_CMAX, gb = team * B2_KMAX;
@@ -1415,6 +1460,8 @@ void md3d_chroma_load(int tid, int bx, int by, StructuredBuffer<float> pic, Stru
             while (p * 2 <= k)
                 p *= 2;
             md_n[team] = k > 0 ? p : 0;
+            if (STATS)
+                md_stat_group(n, k, k > 0 ? p : 0);
         }
         GroupMemoryBarrierWithGroupSync();
     }
@@ -1424,18 +1471,20 @@ void md3d_chroma_load(int tid, int bx, int by, StructuredBuffer<float> pic, Stru
 // samples), the members' displacements from that luma reference converted to chroma as MDegrainN converts vectors
 // (rounded to the chroma pel grid), same order and guard weights, the chroma check of md3d_chroma_load; then
 // filtering and aggregation as luma with the plane's own threshold. pic / sub / res_hi / res_lo as k_md3d_basic with the chroma plane's geometry.
-void md3d_chroma_body(int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo,
-    StructuredBuffer<float> pic, StructuredBuffer<float> sub, StructuredBuffer<int> grp, Md3dArgs a)
+void md3d_chroma_body<let STATS : bool, S : IB2Stats>(int tid, int bx, int by, RWStructuredBuffer<float> res_hi,
+    RWStructuredBuffer<float> res_lo, StructuredBuffer<float> pic, StructuredBuffer<float> sub, StructuredBuffer<int> grp,
+    Md3dArgs a, S st)
 {
-    md3d_chroma_load(tid, bx, by, pic, sub, grp, a);
-    md3d_filter(tid, bx, by, res_hi, res_lo, pic, sub, a);
+    md3d_chroma_load<STATS>(tid, bx, by, pic, sub, grp, a);
+    md3d_filter<STATS>(tid, bx, by, res_hi, res_lo, pic, sub, a);
+    md_stat_flush<STATS, S>(tid, st);
 }
 
 // 3. + 4. of k_md3d_basic: filtering and aggregation of the groups in md_n / md_gi / md_cx / md_cy / md_cg (inlined, so
 // that the luma kernel's code stays as it was before the chroma kernel shared it)
 [ForceInline]
-void md3d_filter(int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo,
-    StructuredBuffer<float> pic, StructuredBuffer<float> sub, Md3dArgs a)
+void md3d_filter<let STATS : bool>(int tid, int bx, int by, RWStructuredBuffer<float> res_hi,
+    RWStructuredBuffer<float> res_lo, StructuredBuffer<float> pic, StructuredBuffer<float> sub, Md3dArgs a)
 {
     const int s = a.block_step;
     const int plane = a.height * a.stride;
@@ -1502,6 +1551,8 @@ void md3d_filter(int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWSt
                 kept = md_haar_thr<1, 0>(rl, pos, a.thr);
             if (n > 0)
                 InterlockedAdd(b2_cnt[rl], kept);
+            if (STATS && n > 0)
+                InterlockedAdd(b2_st[B2_ST_KEPT], uint(kept));
         }
         GroupMemoryBarrierWithGroupSync();
         // d. inverse columns
@@ -1578,7 +1629,7 @@ void k_md3d_basic(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform R
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> pic, uniform StructuredBuffer<float> sub,
     uniform StructuredBuffer<int> tab, uniform RWStructuredBuffer<int> grp, uniform Md3dArgs a)
 {
-    md3d_body(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, tab, grp, a);
+    md3d_body<false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, tab, grp, a, B2NoStats());
 }
 
 // grid ((nx + 7) / 8, (ny + 1) / 2) of the chroma plane's reference grid
@@ -1587,7 +1638,29 @@ void k_md3d_chroma(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> pic, uniform StructuredBuffer<float> sub,
     uniform StructuredBuffer<int> grp, uniform Md3dArgs a)
 {
-    md3d_chroma_body(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, grp, a);
+    md3d_chroma_body<false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, grp, a,
+        B2NoStats());
+}
+
+// statistics variants (_s) of k_md3d_basic / k_md3d_chroma (stats, see md_stat_group)
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_md3d_basic_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> pic, uniform StructuredBuffer<float> sub,
+    uniform StructuredBuffer<int> tab, uniform RWStructuredBuffer<int> grp, uniform Md3dArgs a,
+    uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    md3d_body<true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, tab, grp, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_md3d_chroma_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> pic, uniform StructuredBuffer<float> sub,
+    uniform StructuredBuffer<int> grp, uniform Md3dArgs a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    md3d_chroma_body<true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, grp, a, st);
 }
 
 // ---- CudaMDegrain3D final pass (Wiener) ----------------------------------------------------------------------------
@@ -1778,6 +1851,34 @@ void md3d_wiener_filter(int tid, int bx, int by, RWStructuredBuffer<float> res_h
     }
 }
 
+// the final pass on luma (k_md3d_wiener) and on one chroma plane (k_md3d_wiener_chroma)
+void md3d_wiener_body<let STATS : bool, S : IB2Stats>(int tid, int bx, int by, RWStructuredBuffer<float> res_hi,
+    RWStructuredBuffer<float> res_lo, StructuredBuffer<float> pic, StructuredBuffer<float> sub,
+    StructuredBuffer<float> rpic, StructuredBuffer<float> rsub, StructuredBuffer<int> tab, RWStructuredBuffer<int> grp,
+    Md3dArgs a, S st)
+{
+    md3d_match<STATS>(tid, bx, by, rpic, rsub, tab, a);
+    if (a.mode != 0)
+    {
+        md3d_groups(tid, bx, by, grp, a);
+        if (a.mode == 2)
+        {
+            md_stat_flush<STATS, S>(tid, st);
+            return;
+        }
+    }
+    md3d_wiener_filter(tid, bx, by, res_hi, res_lo, pic, sub, rpic, rsub, a);
+    md_stat_flush<STATS, S>(tid, st);
+}
+void md3d_wiener_chroma_body<let STATS : bool, S : IB2Stats>(int tid, int bx, int by, RWStructuredBuffer<float> res_hi,
+    RWStructuredBuffer<float> res_lo, StructuredBuffer<float> pic, StructuredBuffer<float> sub,
+    StructuredBuffer<float> rpic, StructuredBuffer<float> rsub, StructuredBuffer<int> grp, Md3dArgs a, S st)
+{
+    md3d_chroma_load<STATS>(tid, bx, by, rpic, rsub, grp, a);
+    md3d_wiener_filter(tid, bx, by, res_hi, res_lo, pic, sub, rpic, rsub, a);
+    md_stat_flush<STATS, S>(tid, st);
+}
+
 // k_md3d_wiener: the final pass on luma; groups found on rpic / rsub (the basic estimate's pictures and sub-pel planes,
 // laid out as pic / sub), filtered from pic / sub; mode as k_md3d_basic (the groups written for the chroma planes)
 // grid ((nx + 7) / 8, (ny + 1) / 2)
@@ -1787,15 +1888,8 @@ void k_md3d_wiener(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
     uniform StructuredBuffer<float> rpic, uniform StructuredBuffer<float> rsub, uniform StructuredBuffer<int> tab,
     uniform RWStructuredBuffer<int> grp, uniform Md3dArgs a)
 {
-    const int tid = int(gt.x), bx = int(gid.x), by = int(gid.y);
-    md3d_match(tid, bx, by, rpic, rsub, tab, a);
-    if (a.mode != 0)
-    {
-        md3d_groups(tid, bx, by, grp, a);
-        if (a.mode == 2)
-            return;
-    }
-    md3d_wiener_filter(tid, bx, by, res_hi, res_lo, pic, sub, rpic, rsub, a);
+    md3d_wiener_body<false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, rpic, rsub, tab,
+        grp, a, B2NoStats());
 }
 
 // k_md3d_wiener_chroma: the final pass on one chroma plane from the luma groups (as k_md3d_chroma)
@@ -1806,7 +1900,31 @@ void k_md3d_wiener_chroma(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform StructuredBuffer<float> pic, uniform StructuredBuffer<float> sub, uniform StructuredBuffer<float> rpic,
     uniform StructuredBuffer<float> rsub, uniform StructuredBuffer<int> grp, uniform Md3dArgs a)
 {
-    const int tid = int(gt.x), bx = int(gid.x), by = int(gid.y);
-    md3d_chroma_load(tid, bx, by, rpic, rsub, grp, a);
-    md3d_wiener_filter(tid, bx, by, res_hi, res_lo, pic, sub, rpic, rsub, a);
+    md3d_wiener_chroma_body<false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, rpic, rsub,
+        grp, a, B2NoStats());
+}
+
+// statistics variants (_s) of k_md3d_wiener / k_md3d_wiener_chroma (stats, see md_stat_group)
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_md3d_wiener_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> pic, uniform StructuredBuffer<float> sub,
+    uniform StructuredBuffer<float> rpic, uniform StructuredBuffer<float> rsub, uniform StructuredBuffer<int> tab,
+    uniform RWStructuredBuffer<int> grp, uniform Md3dArgs a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    md3d_wiener_body<true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, rpic, rsub, tab, grp,
+        a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_md3d_wiener_chroma_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi, uniform RWStructuredBuffer<float> res_lo,
+    uniform StructuredBuffer<float> pic, uniform StructuredBuffer<float> sub, uniform StructuredBuffer<float> rpic,
+    uniform StructuredBuffer<float> rsub, uniform StructuredBuffer<int> grp, uniform Md3dArgs a,
+    uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    md3d_wiener_chroma_body<true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, pic, sub, rpic, rsub,
+        grp, a, st);
 }

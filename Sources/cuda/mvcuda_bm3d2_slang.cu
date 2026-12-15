@@ -86,7 +86,7 @@ namespace mvc_slang_bm3d
   }
 
   int md3d(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub, const int *tab, int *grp,
-    const Md3dLaunch &l)
+    const Md3dLaunch &l, unsigned *stats)
   {
     const int s = l.block_step;
     const int nx = (l.width - 8 + 2 * s - 1) / s, ny = (l.height - 8 + 2 * s - 1) / s;
@@ -96,12 +96,14 @@ namespace mvc_slang_bm3d
     mvg::Args a;
     a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("pic", pic).ro("sub", sub ? sub : pic).ro("tab", tab)
       .rw("grp", grp ? grp : reinterpret_cast<int *>(res_hi)).val("a", ma);
-    return mvg::dispatch(MVG_KERNEL(k_md3d_basic), dim3((nx + 7) / 8, (ny + 1) / 2), dim3(128), st, a) == cudaSuccess
-      ? 0 : -2;
+    if (stats)
+      a.rw("stats", stats);
+    return mvg::dispatch(stats ? MVG_KERNEL(k_md3d_basic_s) : MVG_KERNEL(k_md3d_basic), dim3((nx + 7) / 8, (ny + 1) / 2),
+      dim3(128), st, a) == cudaSuccess ? 0 : -2;
   }
 
   int md3d_chroma(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub, const int *grp,
-    const Md3dLaunch &l, int lwidth, int lheight, int xlog, int ylog)
+    const Md3dLaunch &l, int lwidth, int lheight, int xlog, int ylog, unsigned *stats)
   {
     const int s = l.block_step;
     const int nx = (l.width - 8 + 2 * s - 1) / s, ny = (l.height - 8 + 2 * s - 1) / s;
@@ -111,12 +113,14 @@ namespace mvc_slang_bm3d
       lwidth, lheight, xlog, ylog };
     mvg::Args a;
     a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("pic", pic).ro("sub", sub ? sub : pic).ro("grp", grp).val("a", ma);
-    return mvg::dispatch(MVG_KERNEL(k_md3d_chroma), dim3((nx + 7) / 8, (ny + 1) / 2), dim3(128), st, a) == cudaSuccess
-      ? 0 : -2;
+    if (stats)
+      a.rw("stats", stats);
+    return mvg::dispatch(stats ? MVG_KERNEL(k_md3d_chroma_s) : MVG_KERNEL(k_md3d_chroma), dim3((nx + 7) / 8,
+      (ny + 1) / 2), dim3(128), st, a) == cudaSuccess ? 0 : -2;
   }
 
   int md3d_wiener(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub, const float *rpic,
-    const float *rsub, const int *tab, int *grp, const Md3dLaunch &l)
+    const float *rsub, const int *tab, int *grp, const Md3dLaunch &l, unsigned *stats)
   {
     const int s = l.block_step;
     const int nx = (l.width - 8 + 2 * s - 1) / s, ny = (l.height - 8 + 2 * s - 1) / s;
@@ -126,13 +130,15 @@ namespace mvc_slang_bm3d
     mvg::Args a;
     a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("pic", pic).ro("sub", sub ? sub : pic).ro("rpic", rpic)
       .ro("rsub", rsub ? rsub : rpic).ro("tab", tab).rw("grp", grp ? grp : reinterpret_cast<int *>(res_hi)).val("a", ma);
-    return mvg::dispatch(MVG_KERNEL(k_md3d_wiener), dim3((nx + 7) / 8, (ny + 1) / 2), dim3(128), st, a) == cudaSuccess
-      ? 0 : -2;
+    if (stats)
+      a.rw("stats", stats);
+    return mvg::dispatch(stats ? MVG_KERNEL(k_md3d_wiener_s) : MVG_KERNEL(k_md3d_wiener), dim3((nx + 7) / 8,
+      (ny + 1) / 2), dim3(128), st, a) == cudaSuccess ? 0 : -2;
   }
 
   int md3d_wiener_chroma(cudaStream_t st, float *res_hi, float *res_lo, const float *pic, const float *sub,
     const float *rpic, const float *rsub, const int *grp, const Md3dLaunch &l, int lwidth, int lheight, int xlog,
-    int ylog)
+    int ylog, unsigned *stats)
   {
     const int s = l.block_step;
     const int nx = (l.width - 8 + 2 * s - 1) / s, ny = (l.height - 8 + 2 * s - 1) / s;
@@ -143,7 +149,9 @@ namespace mvc_slang_bm3d
     mvg::Args a;
     a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("pic", pic).ro("sub", sub ? sub : pic).ro("rpic", rpic)
       .ro("rsub", rsub ? rsub : rpic).ro("grp", grp).val("a", ma);
-    return mvg::dispatch(MVG_KERNEL(k_md3d_wiener_chroma), dim3((nx + 7) / 8, (ny + 1) / 2), dim3(128), st, a)
-        == cudaSuccess ? 0 : -2;
+    if (stats)
+      a.rw("stats", stats);
+    return mvg::dispatch(stats ? MVG_KERNEL(k_md3d_wiener_chroma_s) : MVG_KERNEL(k_md3d_wiener_chroma),
+      dim3((nx + 7) / 8, (ny + 1) / 2), dim3(128), st, a) == cudaSuccess ? 0 : -2;
   }
 }

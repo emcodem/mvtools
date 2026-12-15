@@ -187,6 +187,11 @@ Then a new pre-release for DTL (CUDA arch 61).
 
 # DTL post #40: BM3D_CUDA on token frames (doom9 t=187172, 2026-11-30)
 
+- 2026-12-15: stats=true for CudaMDegrain3D too (post 12 names both filters): MD3D_<P>_refs / listed (luma: the block
+  + slots with a usable vector; chroma: luma members) / admitted / members / groups / kept (basic pass only); log
+  CUDAMD3D_LOG. Kernels k_md3d_*_s; md5 stats off == on in 5 cases (basic, refine 1, plane 0, plane 3, final pass,
+  Dancers 960x540 tr 2, Vulkan); properties consistent on every frame (profile\bm3d\stats, gate.py md3d / md3dprops).
+
 ## His request (summary)
 
 - tr=12 MDegrain of FullHD YUV420P16 (35 mm UHD scan, downsized) runs on an i5-9600K + GTX 1060 6 GB with all Cuda*
