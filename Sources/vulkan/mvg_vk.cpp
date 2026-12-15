@@ -533,10 +533,21 @@ namespace
         if (vkGetDeviceFaultInfoEXT(d.dev, &fc, &fi) >= 0)
         {
           std::fprintf(stderr, "mvtools_gpu: device fault: %s\n", fi.description);
+          bool data_addr = false;
           for (const auto &a : ai)
           {
             std::fprintf(stderr, "mvtools_gpu:   address type %d at 0x%llx (precision %llu)", (int)a.addressType,
               (unsigned long long)a.reportedAddress, (unsigned long long)a.addressPrecision);
+            // only read / write / execute faults carry a data address; the other types are shader instruction
+            // pointers, which never lie in a buffer
+            if (a.addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT &&
+              a.addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT &&
+              a.addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT)
+            {
+              std::fprintf(stderr, " shader instruction pointer, not a data address\n");
+              continue;
+            }
+            data_addr = true;
             std::lock_guard<std::mutex> lk(d.amu);
             auto it = d.by_addr.upper_bound(a.reportedAddress);
             if (it != d.by_addr.begin())
@@ -551,6 +562,8 @@ namespace
             }
             std::fprintf(stderr, "\n");
           }
+          if (!data_addr)
+            std::fprintf(stderr, "mvtools_gpu:   no faulting data address reported (an engine timeout / reset looks like this)\n");
           for (const auto &v : vi)
             std::fprintf(stderr, "mvtools_gpu:   vendor: %s code 0x%llx data 0x%llx\n", v.description,
               (unsigned long long)v.vendorFaultCode, (unsigned long long)v.vendorFaultData);
