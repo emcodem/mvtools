@@ -193,7 +193,7 @@ namespace
         const double refs = c[MVCUDA_BM3D_ST_REFS] ? double(c[MVCUDA_BM3D_ST_REFS]) : 1.0;
         const double mem = c[MVCUDA_BM3D_ST_MEMBERS] ? double(c[MVCUDA_BM3D_ST_MEMBERS]) : 1.0;
         std::fprintf(stderr, "CudaBM3D stats frame %d plane %c: refs %llu, per ref listed %.2f admitted %.2f members "
-          "%.2f, groups 1/2/4/8/16 %.1f/%.1f/%.1f/%.1f/%.1f %%, kept %.2f %%, members ref-temporal %.1f %% "
+          "%.2f, groups 1/2-3/4-7/8-15/16 %.1f/%.1f/%.1f/%.1f/%.1f %%, kept %.2f %%, members ref-temporal %.1f %% "
           "nl-same %.1f %% nl-other %.1f %%\n", o, "YUV"[q], c[MVCUDA_BM3D_ST_REFS], c[MVCUDA_BM3D_ST_LISTED] / refs,
           c[MVCUDA_BM3D_ST_ADMITTED] / refs, c[MVCUDA_BM3D_ST_MEMBERS] / refs, 100.0 * c[MVCUDA_BM3D_ST_N1] / refs,
           100.0 * c[MVCUDA_BM3D_ST_N1 + 1] / refs, 100.0 * c[MVCUDA_BM3D_ST_N1 + 2] / refs,
@@ -681,6 +681,9 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   if (thsad_nl > 0 && p.engine != 2)
     env->ThrowError("CudaBM3D: \"thSAD_nl\" needs engine=2.");
   p.thsad_nl = static_cast<float>(thsad_nl);
+  p.pow2 = args[17].AsBool(false) ? 1 : 0;
+  if (p.pow2 && p.engine != 2)
+    env->ThrowError("CudaBM3D: \"pow2\" needs engine=2.");
   const bool stats = args[16].AsBool(false);
   if (stats && (p.engine != 2 || !g.bm3d_stats))
     env->ThrowError(p.engine != 2 ? "CudaBM3D: \"stats\" needs engine=2."

@@ -20,6 +20,7 @@ namespace mvc_slang_bm3d
       int nx, ny;
       int tw, th;
       float thsad;
+      int pow2;
     };
   }
 
@@ -30,12 +31,12 @@ namespace mvc_slang_bm3d
 
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
     float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap, float thsad,
-    unsigned *stats)
+    unsigned *stats, bool pow2)
   {
     const int s = block_step;
     const int nx = (width - 8 + 2 * s - 1) / s, ny = (height - 8 + 2 * s - 1) / s;
     const Bm3d2Args ba = { width, height, stride, thr, s, bm_range, radius, ps_num, ps_range, remap ? 1 : 0, nx, ny,
-      7 * s + 8 + 2 * bm_range, s + 8 + 2 * bm_range, thsad };
+      7 * s + 8 + 2 * bm_range, s + 8 + 2 * bm_range, thsad, pow2 ? 1 : 0 };
     mvg::Kernel k;
     const bool adm = thsad > 0.0f; // the variants with group admission
     if (group == 8 && !stats)
@@ -82,6 +83,7 @@ namespace mvc_slang_bm3d
       int ew, eh, estride, hpad, vpad;
       int pic_floats, sub_floats;
       int mode, lnx, lny, lwidth, lheight, xlog, ylog;
+      int pow2;
     };
   }
 
@@ -92,7 +94,7 @@ namespace mvc_slang_bm3d
     const int nx = (l.width - 8 + 2 * s - 1) / s, ny = (l.height - 8 + 2 * s - 1) / s;
     const Md3dArgs ma = { l.width, l.height, l.stride, l.thr, l.thsad, s, l.refine, l.pel, l.nslots, nx, ny, l.nbx,
       l.nby, l.bsx, l.bsy, l.bw, l.bh, l.ew, l.eh, l.estride, l.hpad, l.vpad, l.pic_floats, l.sub_floats, l.mode, 0, 0,
-      0, 0, 0, 0 };
+      0, 0, 0, 0, l.pow2 };
     mvg::Args a;
     a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("pic", pic).ro("sub", sub ? sub : pic).ro("tab", tab)
       .rw("grp", grp ? grp : reinterpret_cast<int *>(res_hi)).val("a", ma);
@@ -110,7 +112,7 @@ namespace mvc_slang_bm3d
     const int lnx = (lwidth - 8 + 2 * s - 1) / s, lny = (lheight - 8 + 2 * s - 1) / s;
     const Md3dArgs ma = { l.width, l.height, l.stride, l.thr, l.thsad, s, l.refine, l.pel, l.nslots, nx, ny, l.nbx,
       l.nby, l.bsx, l.bsy, l.bw, l.bh, l.ew, l.eh, l.estride, l.hpad, l.vpad, l.pic_floats, l.sub_floats, 0, lnx, lny,
-      lwidth, lheight, xlog, ylog };
+      lwidth, lheight, xlog, ylog, l.pow2 };
     mvg::Args a;
     a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("pic", pic).ro("sub", sub ? sub : pic).ro("grp", grp).val("a", ma);
     if (stats)
@@ -126,7 +128,7 @@ namespace mvc_slang_bm3d
     const int nx = (l.width - 8 + 2 * s - 1) / s, ny = (l.height - 8 + 2 * s - 1) / s;
     const Md3dArgs ma = { l.width, l.height, l.stride, l.thr, l.thsad, s, l.refine, l.pel, l.nslots, nx, ny, l.nbx,
       l.nby, l.bsx, l.bsy, l.bw, l.bh, l.ew, l.eh, l.estride, l.hpad, l.vpad, l.pic_floats, l.sub_floats, l.mode, 0, 0,
-      0, 0, 0, 0 };
+      0, 0, 0, 0, l.pow2 };
     mvg::Args a;
     a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("pic", pic).ro("sub", sub ? sub : pic).ro("rpic", rpic)
       .ro("rsub", rsub ? rsub : rpic).ro("tab", tab).rw("grp", grp ? grp : reinterpret_cast<int *>(res_hi)).val("a", ma);
@@ -145,7 +147,7 @@ namespace mvc_slang_bm3d
     const int lnx = (lwidth - 8 + 2 * s - 1) / s, lny = (lheight - 8 + 2 * s - 1) / s;
     const Md3dArgs ma = { l.width, l.height, l.stride, l.thr, l.thsad, s, l.refine, l.pel, l.nslots, nx, ny, l.nbx,
       l.nby, l.bsx, l.bsy, l.bw, l.bh, l.ew, l.eh, l.estride, l.hpad, l.vpad, l.pic_floats, l.sub_floats, 0, lnx, lny,
-      lwidth, lheight, xlog, ylog };
+      lwidth, lheight, xlog, ylog, l.pow2 };
     mvg::Args a;
     a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("pic", pic).ro("sub", sub ? sub : pic).ro("rpic", rpic)
       .ro("rsub", rsub ? rsub : rpic).ro("grp", grp).val("a", ma);

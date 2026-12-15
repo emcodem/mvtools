@@ -22,7 +22,8 @@ namespace mvc_slang_bm3d
   // top-left sample: bm3d2_acc adds a frame slice into an accumulator. remap: every
   // member into the centre frame at its reference block's position. thr: hard threshold on the orthonormal 3-D
   // coefficients in float sample units. thsad > 0: group admission (variants _a), SAD of a member's 8x8 block against the
-  // reference below thsad (float sample units, list order kept, group cut to a power of two). The search tile must fit: bm3d2_tile_floats() <= bm3d2_tile_cap.
+  // reference below thsad (float sample units, list order kept; pow2: the group cut to the largest power of two, else
+  // every admitted member). The search tile must fit: bm3d2_tile_floats() <= bm3d2_tile_cap.
   // stats (or null): bm3d2_nstat 64-bit counters (two uints each, low word first), zeroed by the caller, that the
   // launch adds to (the _s variants; the estimates are the same): references, listed, admitted, members, groups of
   // 1 / 2 / 4 / 8 / 16 members, kept coefficients, temporal matches of the reference, non-local members of the
@@ -32,7 +33,7 @@ namespace mvc_slang_bm3d
   int bm3d2_tile_floats(int block_step, int bm_range);
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
     float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap,
-    float thsad = 0.0f, unsigned *stats = nullptr);
+    float thsad = 0.0f, unsigned *stats = nullptr, bool pow2 = false);
   // acc ([2][height][stride]) += the frame slice at element offset off of res_hi / res_lo (estimates hi + lo; the
   // weights spread from the patch positions over their 8x8 samples)
   int bm3d2_acc(cudaStream_t st, float *acc, const float *res_hi, const float *res_lo, int off, int width, int height,
@@ -50,6 +51,7 @@ namespace mvc_slang_bm3d
     int ew, eh, estride, hpad, vpad;
     int pic_floats, sub_floats;
     int mode;                    // 0 filter, 1 filter + write the groups (grp), 2 write the groups only
+    int pow2;                    // 1: groups cut to the largest power of two (before 2026-12-15), 0: every member
   };
   // stats (or null), every md3d launcher: bm3d2_nstat 64-bit counters as for bm3d2 (the _s kernels; the estimates are the
   // same), with the meaning of bm3d2.slang md_stat_group

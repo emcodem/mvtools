@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 39
+#define MVCUDA_API_VERSION 40
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -785,6 +785,8 @@ typedef struct
   int group;          // engine 2: members per group, 8 or 16
   int remap;          // engine 2: every member into the centre frame at the reference position
   float thsad_nl;     // engine 2: admission of non-local members, SAD of an 8x8 member against the reference (8-bit scale, any depth); 0: off
+  int pow2;           // engine 2 with thsad_nl: 1 = the admitted members cut to the largest power of two (before
+                      // 2026-12-15), 0 = every admitted member
 } MvCudaBm3dParams;
 // a new context for frames of format f (device memory allocated here); nullptr on failure. bytes (or null): its size
 MVCUDA_API void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);
@@ -841,7 +843,9 @@ typedef struct
                       // noise sigma of the gains r^2 / (r^2 + sigma^2)
   int thsad_uv[2];    // chroma admission of U and V: a member of the luma group stays in the chroma group when its chroma
                       // SAD over 8x8 at 8 bit against the chroma reference block (on the source; final pass: on the
-                      // basic estimate) is below this; the group is then cut to a power of two; 0: no chroma check
+                      // basic estimate) is below this; 0: no chroma check
+  int pow2;           // 1: every group (luma, chroma check) cut to the largest power of two (before 2026-12-15),
+                      // 0: every admitted member
 } MvCudaMd3dParams;
 MVCUDA_API void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);
 MVCUDA_API void mvcuda_md3d_free(void *ctx);

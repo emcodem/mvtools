@@ -88,7 +88,7 @@ namespace
   {
   public:
     CudaMDegrain3D(PClip child, PClip super, PClip mvmulti, int tr, const float *sigma, int thsad, const int *thsadc,
-      int thsadw, int nscd1, int nscd2, int block_step, int refine, int planes, PClip ref, bool stats,
+      int thsadw, int nscd1, int nscd2, int block_step, int refine, int planes, PClip ref, bool stats, bool pow2,
       IScriptEnvironment *env)
       : GenericVideoFilter(child), MVFilter(mvmulti, "CudaMDegrain3D", env, 1, 0, false), super_(super), ref_(ref),
         tr_(tr), stats_(stats)
@@ -153,6 +153,7 @@ namespace
       p_.thsad = thsad;
       p_.thsad_uv[0] = thsadc[0];
       p_.thsad_uv[1] = thsadc[1];
+      p_.pow2 = pow2 ? 1 : 0;
       p_.tr = tr_;
       p_.block_step = block_step;
       p_.refine = refine;
@@ -276,7 +277,7 @@ namespace
           if (!ref_)
             std::snprintf(kept, sizeof(kept), "%.2f %%", 100.0 * c[MVCUDA_BM3D_ST_KEPT] / (64.0 * mem));
           std::fprintf(stderr, "CudaMDegrain3D stats frame %d plane %c: refs %llu, per ref listed %.2f admitted %.2f "
-            "members %.2f, groups 1/2/4/8/16 %.1f/%.1f/%.1f/%.1f/%.1f %%, kept %s\n", n, "YUV"[q],
+            "members %.2f, groups 1/2-3/4-7/8-15/16 %.1f/%.1f/%.1f/%.1f/%.1f %%, kept %s\n", n, "YUV"[q],
             c[MVCUDA_BM3D_ST_REFS], c[MVCUDA_BM3D_ST_LISTED] / refs, c[MVCUDA_BM3D_ST_ADMITTED] / refs,
             c[MVCUDA_BM3D_ST_MEMBERS] / refs, 100.0 * c[MVCUDA_BM3D_ST_N1] / refs,
             100.0 * c[MVCUDA_BM3D_ST_N1 + 1] / refs, 100.0 * c[MVCUDA_BM3D_ST_N1 + 2] / refs,
@@ -473,5 +474,5 @@ AVSValue __cdecl Create_CudaMDegrain3D(AVSValue args, void *, IScriptEnvironment
     env->ThrowError("CudaMDegrain3D: the GPU library loaded has no statistics (\"stats\"); it is of another release.");
   return new CudaMDegrain3D(args[0].AsClip(), args[1].AsClip(), args[2].AsClip(), tr, sigma, thsad, thsadc,
     thsadw, nscd1, nscd2, block_step, refine, plane_mask[plane], args[12].Defined() ? args[12].AsClip() : PClip(), stats,
-    env);
+    args[15].AsBool(false), env);
 }

@@ -63,6 +63,8 @@ struct Bm3d2Args
     int tw, th;                // tile size: 7 * block_step + 8 + 2 * bm_range, block_step + 8 + 2 * bm_range
     float thsad;               // thSAD_nl: admission of the non-local members, SAD of an 8x8 member against the
                                // reference (float sample units), ADMIT only
+    int pow2;                  // ADMIT: 1 = the admitted members cut to the largest power of two (before 2026-12-15),
+                               // 0 = every admitted member (b2_haar_any_thr for the other sizes)
 };
 
 groupshared float b2_u[B2_UNION];             // phase 1-2: tile, 2-3: team lists, 5: group data
@@ -83,9 +85,9 @@ int b2_px(uint p) { return int(p & 0x1fffu); }
 // ---- statistics (the _s variants): counters over the references of a launch ----------------------------------------
 static const int B2_ST_REFS = 0;     // references
 static const int B2_ST_LISTED = 1;   // valid entries of the group lists (after the reference was forced in)
-static const int B2_ST_ADMITTED = 2; // entries admitted by thSAD_nl (else = listed), before the power-of-two cut
+static const int B2_ST_ADMITTED = 2; // entries admitted by thSAD_nl (else = listed), before a power-of-two cut (pow2)
 static const int B2_ST_MEMBERS = 3;  // members filtered (group sizes summed)
-static const int B2_ST_N1 = 4;       // groups of 1, 2, 4, 8, 16 members: B2_ST_N1 + log2(size)
+static const int B2_ST_N1 = 4;       // groups of 1, 2-3, 4-7, 8-15, 16 members: B2_ST_N1 + floor(log2(size))
 static const int B2_ST_KEPT = 9;     // coefficients kept by the hard threshold (of members * 64)
 static const int B2_ST_REFT = 10;    // members that are temporal matches of the reference (the b2_out rule)
 static const int B2_ST_NLS = 11;     // members from the reference's frame other than the reference (non-local)
@@ -257,6 +259,98 @@ int b2_haar_thr<let N : int, let LOGN : int, let KS : int>(int rl, int pos, floa
         b2_u[(rl * KS + m) * B2_GSTR + pos] = v[m];
     return kept;
 }
+
+// ---- orthonormal Haar of any length n <= K (2^LOGK), in place ----------------------------------------------------------
+// Bottom-up as b2_haar_fwd: at level l the values sit at j * 2^l (j < m), the first ones stand for 2^l members each,
+// the last one for c members; neighbours (2i, 2i + 1) combine, standing for a and b members (b != a only for the last
+// pair), into s = (sqrt(a) x + sqrt(b) y) / sqrt(a + b) at the left position and d = (sqrt(b) x - sqrt(a) y) /
+// sqrt(a + b) at the right one; an odd last value passes to the next level unchanged. Orthonormal; the coefficients
+// stay in v[0 .. n - 1], the DC (mean * sqrt(n)) in v[0]. Same transform as b2_haar_fwd up to the coefficient order
+// for a power of two; used for the other sizes, which the power-of-two code does not cover. Fixed positions per
+// (level, pair), so the arrays stay in registers.
+void b2_haar_any_fwd<let K : int, let LOGK : int>(inout float v[K], int n)
+{
+    int m = n, c = 1;
+    [ForceUnroll]
+    for (int l = 0; l < LOGK; ++l)
+    {
+        const int a = 1 << l;
+        [ForceUnroll]
+        for (int i = 0; i < K / 2; ++i)
+        {
+            if ((2 * i + 1) * a < K && 2 * i + 1 < m)
+            {
+                const float b = 2 * i + 2 == m ? float(c) : float(a);
+                const float r = rsqrt(float(a) + b), sa = sqrt(float(a)), sb = sqrt(b);
+                const float x = v[2 * i * a], y = v[(2 * i + 1) * a];
+                v[2 * i * a] = (sa * x + sb * y) * r;
+                v[(2 * i + 1) * a] = (sb * x - sa * y) * r;
+            }
+        }
+        if ((m & 1) == 0)
+            c += a;
+        m = (m + 1) >> 1;
+    }
+}
+
+void b2_haar_any_inv<let K : int, let LOGK : int>(inout float v[K], int n)
+{
+    int ml[LOGK + 1], cl[LOGK + 1];
+    ml[0] = n;
+    cl[0] = 1;
+    [ForceUnroll]
+    for (int l = 0; l < LOGK; ++l)
+    {
+        cl[l + 1] = (ml[l] & 1) == 0 ? cl[l] + (1 << l) : cl[l];
+        ml[l + 1] = (ml[l] + 1) >> 1;
+    }
+    [ForceUnroll]
+    for (int l = LOGK - 1; l >= 0; --l)
+    {
+        const int a = 1 << l, m = ml[l], c = cl[l];
+        [ForceUnroll]
+        for (int i = 0; i < K / 2; ++i)
+        {
+            if ((2 * i + 1) * a < K && 2 * i + 1 < m)
+            {
+                const float b = 2 * i + 2 == m ? float(c) : float(a);
+                const float r = rsqrt(float(a) + b), sa = sqrt(float(a)), sb = sqrt(b);
+                const float s = v[2 * i * a], d = v[(2 * i + 1) * a];
+                v[2 * i * a] = (sa * s + sb * d) * r;
+                v[(2 * i + 1) * a] = (sb * s - sa * d) * r;
+            }
+        }
+    }
+}
+
+// b2_haar_thr for a group of any size n <= K (members stored with stride KS)
+int b2_haar_any_thr<let K : int, let LOGK : int, let KS : int>(int rl, int pos, float thr, int n)
+{
+    float v[K];
+    [ForceUnroll]
+    for (int m = 0; m < K; ++m)
+        v[m] = m < n ? b2_u[(rl * KS + m) * B2_GSTR + pos] : 0.0f;
+    b2_haar_any_fwd<K, LOGK>(v, n);
+    int kept = 0;
+    [ForceUnroll]
+    for (int m = 0; m < K; ++m)
+    {
+        const bool keep = m < n && (abs(v[m]) >= thr || (m == 0 && pos == 0));
+        v[m] = keep ? v[m] : 0.0f;
+        kept += keep ? 1 : 0;
+    }
+    b2_haar_any_inv<K, LOGK>(v, n);
+    [ForceUnroll]
+    for (int m = 0; m < K; ++m)
+    {
+        if (m < n)
+            b2_u[(rl * KS + m) * B2_GSTR + pos] = v[m];
+    }
+    return kept;
+}
+
+// n is a power of two (1, 2, 4, ...)
+bool b2_is_pow2(int n) { return (n & (n - 1)) == 0; }
 
 // ---- sorted top-K lists ---------------------------------------------------------------------------------------------
 // insert (d, i) into the list sorted by (distance, index); candidates arrive in increasing index order, so an equal
@@ -700,9 +794,13 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
                     ++c;
                 }
             }
-            int n = 1;
-            while (n * 2 <= c)
-                n *= 2;
+            int n = c;
+            if (a.pow2 != 0)
+            {
+                n = 1;
+                while (n * 2 <= c)
+                    n *= 2;
+            }
             for (int j = 0; j < n; ++j)
                 b2_gp[gl + j] = b2_fp[gb + j];
             b2_gn[team] = n;
@@ -775,7 +873,9 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
             {
                 const int n = b2_gn[b0 + r];
                 int kept = 1;
-                if (K > 8 && n == 16)
+                if (!b2_is_pow2(n))
+                    kept = b2_haar_any_thr<K, LOGK, K>(r, pos, thr, n);
+                else if (K > 8 && n == 16)
                     kept = b2_haar_thr<16, 4, K>(r, pos, thr);
                 else if (n == 8)
                     kept = b2_haar_thr<8, 3, K>(r, pos, thr);
@@ -1129,6 +1229,8 @@ struct Md3dArgs
     int mode;                        // k_md3d_basic: 0 filter, 1 filter + write the groups, 2 write the groups only
     int lnx, lny, lwidth, lheight;   // k_md3d_chroma: the luma reference grid and luma size
     int xlog, ylog;                  // k_md3d_chroma: chroma subsampling (log2)
+    int pow2;                        // 1: groups cut to the largest power of two (before 2026-12-15), 0: every
+                                     // admitted member (md_haar_any_thr / md_wiener_any for the other sizes)
 };
 
 groupshared float md_cd[B2_REFS * MD_CMAX]; // candidates: SSD
@@ -1322,10 +1424,13 @@ void md3d_match<let STATS : bool>(int tid, int bx, int by, StructuredBuffer<floa
                     md_gi[gb + j] = c;
                 n = min(n + 1, B2_KMAX);
             }
-            int p = 1;
-            while (p * 2 <= n)
-                p *= 2;
-            n = p;
+            if (a.pow2 != 0)
+            {
+                int p = 1;
+                while (p * 2 <= n)
+                    p *= 2;
+                n = p;
+            }
             if (STATS)
                 md_stat_group(listed, admitted, n);
         }
@@ -1456,9 +1561,13 @@ void md3d_chroma_load<let STATS : bool>(int tid, int bx, int by, StructuredBuffe
                 if (md_cs[cb + c] < a.thsad)
                     md_gi[gb + k++] = c;
             }
-            int p = 1;
-            while (p * 2 <= k)
-                p *= 2;
+            int p = k;
+            if (a.pow2 != 0)
+            {
+                p = 1;
+                while (p * 2 <= k)
+                    p *= 2;
+            }
             md_n[team] = k > 0 ? p : 0;
             if (STATS)
                 md_stat_group(n, k, k > 0 ? p : 0);
@@ -1539,7 +1648,9 @@ void md3d_filter<let STATS : bool>(int tid, int bx, int by, RWStructuredBuffer<f
             const int rl = task >> 6, pos = task & 63;
             const int n = md_n[b0 + rl];
             int kept = 0;
-            if (n == 16)
+            if (n > 0 && !b2_is_pow2(n))
+                kept = b2_haar_any_thr<B2_KMAX, 4, B2_KMAX>(rl, pos, a.thr, n);
+            else if (n == 16)
                 kept = md_haar_thr<16, 4>(rl, pos, a.thr);
             else if (n == 8)
                 kept = md_haar_thr<8, 3>(rl, pos, a.thr);
@@ -1703,6 +1814,41 @@ float md_wiener<let K : int, let LOGK : int>(int rl, int pos, float sig)
     return gs;
 }
 
+// md_wiener for a group of any size n <= B2_KMAX (b2_haar_any_fwd)
+float md_wiener_any(int rl, int pos, float sig, int n)
+{
+    float r[B2_KMAX], v[B2_KMAX];
+    [ForceUnroll]
+    for (int m = 0; m < B2_KMAX; ++m)
+    {
+        r[m] = m < n ? b2_u[(rl * B2_KMAX + m) * B2_GSTR + pos] : 0.0f;
+        v[m] = m < n ? b2_u[(MD_WNS + rl * B2_KMAX + m) * B2_GSTR + pos] : 0.0f;
+    }
+    b2_haar_any_fwd<B2_KMAX, 4>(r, n);
+    b2_haar_any_fwd<B2_KMAX, 4>(v, n);
+    const float s2 = sig * sig;
+    float gs = 0.0f;
+    [ForceUnroll]
+    for (int m = 0; m < B2_KMAX; ++m)
+    {
+        if (m < n)
+        {
+            const float e = r[m] * r[m];
+            const float g = e / (e + s2);
+            v[m] *= g;
+            gs += g * g;
+        }
+    }
+    b2_haar_any_inv<B2_KMAX, 4>(v, n);
+    [ForceUnroll]
+    for (int m = 0; m < B2_KMAX; ++m)
+    {
+        if (m < n)
+            b2_u[(MD_WNS + rl * B2_KMAX + m) * B2_GSTR + pos] = v[m];
+    }
+    return gs;
+}
+
 // Wiener filtering and aggregation of the groups in md_n / md_gi / md_cx / md_cy / md_cg: ref samples from rpic /
 // rsub, noisy samples from pic / sub
 [ForceInline]
@@ -1763,7 +1909,9 @@ void md3d_wiener_filter(int tid, int bx, int by, RWStructuredBuffer<float> res_h
             const int rl = tid >> 6, pos = tid & 63;
             const int n = md_n[b0 + rl];
             float gs = 0.0f;
-            if (n == 16)
+            if (n > 0 && !b2_is_pow2(n))
+                gs = md_wiener_any(rl, pos, a.thr, n);
+            else if (n == 16)
                 gs = md_wiener<16, 4>(rl, pos, a.thr);
             else if (n == 8)
                 gs = md_wiener<8, 3>(rl, pos, a.thr);

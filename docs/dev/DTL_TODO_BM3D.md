@@ -48,7 +48,7 @@ docs/dev/DTL_POSTS_AND_RESULTS.md (keep it up to date with every step).
    and in CudaMDegrain3D (md_n also varies), on Gaussian noise and DTL's clip; after 1, because 1 removes most
    N = 1 groups.
    2026-12-15 DTL added to this item:
-   a) Issue #8: the cut of the admitted count to a power of two (1/2/4/8/16) drops valid members (radius 1,
+   a) DONE 2026-12-15 (see history; default no cut, pow2=true = old). Issue #8: the cut of the admitted count to a power of two (1/2/4/8/16) drops valid members (radius 1,
       thSAD_nl 12: 3 good blocks -> 2 in 86 % of groups; group 16: 9..15 -> 8, the non-local tail). Options: third-axis
       transform of any length (DCT-II, or orthonormal unbalanced Haar), or pad with mirrored neighbours and do not
       aggregate the copies (his "quick method 3"). He wants it default in engine 2 with a switch for the old cut; then
@@ -211,6 +211,16 @@ Then a new pre-release for DTL (CUDA arch 61).
   det identical except d_k16_r1_remap (the kremap fix). Bundle from the 12-14 AviSynth+ bundle without
   mvtools_gpu / mvtools_nvhw / nvencmv; smoke from the zip without the variable: CUDA chosen, CudaBM3D engine 1,
   CudaMDegrain3D two passes + stats, thSAD_nl + kremap 1 + stats, QTGMC Fast OK. Scripts profile\bm3d\rel1215.
+
+- 2026-12-15: item 3a (issue #8) done in the kernels: no power-of-two cut by default; every admitted member is
+  filtered, groups of other sizes with an orthonormal Haar of that length (bm3d2.slang b2_haar_any_*, bottom-up like
+  b2_haar_fwd, in place, fixed positions per level / pair); 1 / 2 / 4 / 8 / 16 keep the old code. CudaBM3D engine 2
+  (with thSAD_nl) and CudaMDegrain3D (luma, chroma check, Wiener pass). pow2=true (both filters) = old cut. Stats
+  group buckets now ranges 1 / 2-3 / 4-7 / 8-15 / 16. API 40 (launch structs + 1 field). Numpy test first
+  (profile\bm3d\s3small\RESULTS.md): DTL's case (ref + temporal matches only, 3 -> 2, 7 -> 4) +0.04 .. +0.38 dB in
+  all 24 settings; mirror padding (his option 3) -0.59 .. +0.44; DCT-N worse; full-search groups neutral. Vulkan gate
+  (s3small\gate_pow2.py): pow2=true == old md5 in all 11 cases (CudaBM3D 6, CudaMDegrain3D 5), pow2=false
+  deterministic, unchanged without admission, stats consistent (members == admitted). CUDA build not yet run.
 
 ## His request (summary)
 
