@@ -2,7 +2,7 @@
 
 DTL2020's posts in GitHub discussion emcodem/mvtools#6 ("CudaBM3D non-local members issue") and issue #7, text fetched 2026-12-14. The words are as posted; for reading, the formatting was edited: headings, list markup, code blocks and paragraph breaks added where the post had plain lines or one long paragraph (the link above each post leads to the original). Below each post: what we did and the result. Post 6 is our own reply and is not copied.
 
-Status 2026-12-14: the work of 2026-12-14 (`thSAD_nl`, the kremap fix, `stats`) is committed on branch bm3d-dtl2 but not pushed and not yet in a build for DTL. It was tested with the Vulkan build only. Before the next pre-release: merge slang-port, CUDA build for arch 61, all md5 gates. The MDegrain4D work is planning only (branch mdegrain4d, docs/dev/mdegrain4d). Details: docs/dev/DTL_TODO_BM3D.md (history), test notes under profile\bm3d (thsadgroup, thsadnl, stats).
+Status 2026-12-15: `thSAD_nl`, the kremap fix and `stats` (CudaBM3D engine 2 and CudaMDegrain3D) are in the pre-release bm3d-dtl-2026-12-15 (CUDA, arch 6.1 + PTX), built after merging slang-port; all md5 gates pass (CudaMDegrain3D and CudaBM3D identical to 12-12 except the intended kremap change). The MDegrain4D work is planning only (branch mdegrain4d, docs/dev/mdegrain4d). Details: docs/dev/DTL_TODO_BM3D.md (history), test notes under profile\bm3d (thsadgroup, thsadnl, stats).
 
 | Post | Date | Subject | State |
 |---|---|---|---|
@@ -585,7 +585,7 @@ The group size addition to 16 really helps a bit as expected: calls with ps_num=
   luma groups are size 2 at thSAD_nl 12.
 - thSAD_nl 100000 gives the same md5 as off.
 - Your group 16 vs 8 numbers (3474 -> 3386 kb/s, 0.66 -> 0.59 fps) are recorded in the TODO and in the 4-D plan.
-- Not in a build for you yet (see the status at the top).
+- In the pre-release bm3d-dtl-2026-12-15.
 
 ---
 
@@ -806,7 +806,7 @@ For `CudaBM3D`, `CudaMDegrain3D`, and future filters of the same kind, it would 
   | 4 | spatial vs temporal members | yes, split in three: the reference's own temporal matches, non-local from the same frame, non-local from other frames |
   | 5 | distances / overlap | not yet (TODO item 4) |
   | 6 | power-of-two truncation loss | yes (admitted - members) |
-  | 7 | CudaMDegrain3D guard / refine counters | not yet (TODO item 4) |
+  | 7 | CudaMDegrain3D guard / refine counters | not yet (TODO item 4); the vector slots with a usable vector are in MD3D_P_listed |
   | 8 | removed-noise statistics | not yet (TODO item 4) |
 
 - Results on your clip with your MC chain, luma, per reference block:
@@ -819,6 +819,12 @@ For `CudaBM3D`, `CudaMDegrain3D`, and future filters of the same kind, it would 
   | radius 1, group 8, thSAD_nl 12 | 8 | 2.87 | 2.18 | 9/86/0.7/4/- | 3.87 | 46 / 41 / 11 / 2 |
   | radius 1, group 8, thSAD_nl 50 | 8 | 5.93 | 5.33 | 0.1/34/15/51/- | 1.84 | 19 / 22 / 42 / 17 |
 
+- 2026-12-15, CudaMDegrain3D too (commit a71e555): `stats=true` gives `MD3D_P_refs`, `listed` (luma: the block
+  itself + the vector slots with a usable vector; chroma: the members of the luma group), `admitted` (luma: SAD below
+  thSAD, before the cut to 16 and to a power of two; chroma: members that pass thSADC), `members`, `groups`, `kept`
+  (basic pass only); log with CUDAMD3D_LOG. Picture identical with stats on and off (md5 in 5 settings: basic,
+  refine 1, luma only, chroma only, final pass). Example, Dancers 960x540, tr 2, sigma 3, luma per block: listed
+  4.44 of 5, admitted 4.32, members 3.50 (groups of 4: 79 %), kept 10.7 %.
 - Readings:
   - Without thSAD_nl, 28-41 % of the members are neighbour-frame blocks found from same-frame matches, not the
     reference's own trajectory.

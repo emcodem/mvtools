@@ -192,6 +192,16 @@ Then a new pre-release for DTL (CUDA arch 61).
   CUDAMD3D_LOG. Kernels k_md3d_*_s; md5 stats off == on in 5 cases (basic, refine 1, plane 0, plane 3, final pass,
   Dancers 960x540 tr 2, Vulkan); properties consistent on every frame (profile\bm3d\stats, gate.py md3d / md3dprops).
 
+- 2026-12-15: pre-release bm3d-dtl-2026-12-15. origin/slang-port ed89a0f merged (22a5661; conflicts plumbing only,
+  Vulkan md5 of CudaBM3D / CudaMDegrain3D unchanged in 11 cases). Since that merge the plugins load mvtools_gpu by
+  default; a7c571d: a folder with mvtools_cuda but no mvtools_gpu loads mvtools_cuda (the CUDA-only DTL bundle needs
+  no variable). f3a8a99: slang-port's CUDA build did not link (the gnsearch1g units also held every fixed kernel,
+  LNK2005); fixed here, slang-port still has it. Build build_rel, CUDA arch 61 (SASS + PTX), 712 s. Gates
+  (MVTOOLS_GPU_BACKEND=cuda, 5090 via PTX JIT): det / wdet / detc identical to 12-12, s1 ALL PASS, p1 PASS, engine 2
+  det identical except d_k16_r1_remap (the kremap fix). Bundle from the 12-14 AviSynth+ bundle without
+  mvtools_gpu / mvtools_nvhw / nvencmv; smoke from the zip without the variable: CUDA chosen, CudaBM3D engine 1,
+  CudaMDegrain3D two passes + stats, thSAD_nl + kremap 1 + stats, QTGMC Fast OK. Scripts profile\bm3d\rel1215.
+
 ## His request (summary)
 
 - tr=12 MDegrain of FullHD YUV420P16 (35 mm UHD scan, downsized) runs on an i5-9600K + GTX 1060 6 GB with all Cuda*
