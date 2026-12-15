@@ -123,8 +123,13 @@ EXACT = {
                            's.SelectEven()'),
     "exact_repeat_25p_75p": (SRC_BC("YV12"), 's.UConvertClip(720, 1280, out_rate_nom=75, out_rate_den=1)',
                              's.SelectEvery(1, 0, 0, 0)'),
-    "exact_pairs_24p_50p": (SRC_BC("YV16", fps="24"), 's.UConvertClip(720, 1280, out_rate_nom=50, out_rate_den=1)',
-                            's.UConvertClip(720, 1280, out_rate_nom=50, out_rate_den=1).SelectEven().SelectEvery(1, 0, 0)'),
+    # 24p -> 50p is a 25p motion-compensated conversion with every picture shown twice. The motion-compensated pictures vary
+    # from run to run (SplatFps float atomics in any order), so two separate runs cannot be compared: each side is one
+    # run that subtracts the two pictures of every pair (flat grey where they are identical; the reference subtracts the
+    # even pictures from themselves)
+    "exact_pairs_24p_50p": (SRC_BC("YV16", fps="24"),
+                            'o = s.UConvertClip(720, 1280, out_rate_nom=50, out_rate_den=1)\no.SelectEven().mt_makediff(o.SelectOdd(), U=3, V=3)',
+                            'o = s.UConvertClip(720, 1280, out_rate_nom=50, out_rate_den=1)\no.SelectEven().mt_makediff(o.SelectEven(), U=3, V=3)'),
     "exact_psf_25p_25i": (SRC_BC("YV16"), 's.UConvertClip(720, 1280, "tff", 25, 1, gpu=false)',
                           's.mt_convolution(horizontal="1", vertical=uc_interlace_kernel, total=uc_interlace_divisor, Y=3, U=3, V=3)'),
     # GPU interlace (CudaConvolution, built-in balanced) = mt_convolution from 10 bit up. 8 bit: +-1 where the 10-bit
