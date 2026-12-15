@@ -95,8 +95,43 @@ is about 2.0 ms and the output chain (compensation, degrain, sharpen, limit) 1.4
   4060 Ti) if that is ever worth the work.
 
 **Where.**
-- Branch `fixed-deint` (worktree `wt_fdi`, local, tag `archive/fixed-deint`): plan `docs/dev/FIXED_DEINT_PLAN.md`;
+- Branch `fixed-deint` (worktree `wt_fdi`, local, tag `archive/fixed-deint`): plan `docs/dev/FIXED_DEINT_PLAN.md` (on that branch only);
   kernels `Sources/slang/fdi.slang`, `fdis.slang`; test `Sources/vulkan/tests/vk_fdi_test.cpp` (modes time, chain,
   gcheck, qcheck, qchain, qctime).
 - Data and reports: `profile\fdi\` (s2 search prototype `s2.py`, eye files and the chain port `eye\fdq.py`, task
   plans and results `s3\*.md`, especially `s3\KNEE_ROUNDS.md` and `s3\OPT2_PLAN.md`).
+
+## E3. NVENC motion estimator as a MAnalyse replacement (2026-10-31, negative; became a research plugin)
+
+Goal: vectors from the video encoder's ME-only mode, for cards without an optical flow engine. A throwaway filter put
+the NVENC vectors into the FRC chain in place of MAnalyse (MRecalculate 16/8 + MFlowFps unchanged). Judged by eye:
+"extremely bad", also after every fix. Outlier score against NVOFA medium 0.009 and the exact search 0.038: NVENC SDK
+H.264 ME-only 0.096-0.108 (intra off 0.086, hinted pyramid 0.12, colour mixed into luma worse); the D3D12 video motion
+estimator (DTL's DX12_ME API, own reimplementation) 8x8 0.059, about 10x NVOFA. The engine ignores chroma through both
+APIs; AV1 has no ME-only mode and HEVC ME-only output is broken; NVENC SDK sessions keep state between calls (output
+depends on the thread order under Prefetch), the D3D12 estimator does not. Cause: the encoder picks the cheapest match
+per block (low SAD, incoherent fields), not the true motion, and neither API has a smoothness control. DTL's own DX12_ME
+build gave the same vectors. On the 5090 slower than the exact search in the whole chain and -0.1..-0.5 dB against
+ground truth; it only matters for cards without OFA. Outcome: the research plugin nvencmv.dll / `CudaNVENCAnalyse`
+([Documentation/nvencmv.md](../../Documentation/nvencmv.md)); the planned standalone `NVENCMEAnalyse` was dropped.
+Experiment folders: `compare/nvencme_frc`, `compare/nvencme_colour`, `compare/dtl_dx12_frc`.
+
+## E4. GPU-native motion search: first plan and the pass-based engine (2026-11-30 .. 12-05, replaced)
+
+The plan proposed a search built for the GPU from the start (candidate lists, shared 8x8 cell SADs, wide search only
+where the cheap one fails, a target of about 50 us per HD search against 337 us for the exact search). A CPU prototype
+(`MAnalyseP`, C++) and a pass-based GPU engine ("engine 0") were built first; the quality gate showed the C++ version
+was not needed and the pass-based engine lost to the tile search, so both were removed (2026-12-05) and the tile search
+became `CudaMAnalyseP` (design: ARCHITECTURE.md, "CudaMAnalyseP"). Lessons that stay: the search must be deterministic
+run to run; quality is judged against MAnalyse at the same settings, never forced candidates; one motion engine can serve
+QTGMC and SplatFps (QTGMC's delta-1 search at double rate measures the pairs SplatFps interpolates; open idea, a short
+candidate list per 4x4 cell instead of 25); several independent searches in one dispatch and branch-free Vulkan helpers
+speed up the exact search without changing its md5. DTL's overlap-interpolation and data-source proposals are items
+32 and 33 of DTL_COMMENTS_TODO.md. The analysis of QTGMC's Fast / Slow search settings stays in `docs/dev/gns/`.
+
+## E5. Finished merge and predictor-clip plans (history)
+
+Upstream mvtools-pfmod 2.7.49 was merged into the GPU branch as 3360915 (2026-11-25). DTL's predictor clips
+(`super_przero`, `super_prglobal`, `przero_radius`, `pglobal_coarse`, MDegrainN `SkipFrame`) landed on CPU and GPU on
+2026-11-26 (wavefront trymany 54f7bcf, przero_radius 966c821); rule kept: the CPU filter is the reference and the GPU
+matches it bit for bit. The built-in global predictor clip was not built (user decision, DTL_COMMENTS_TODO.md item 29).

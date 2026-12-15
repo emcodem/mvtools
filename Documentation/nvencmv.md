@@ -12,7 +12,7 @@ optional candidate selection of our own. It is meant for experiments: every engi
   with NVENC ME-only mode: Pascal (GTX 10xx) or newer. Driver with NVENC API 13.0 or newer (R570+). Tested only on an
   RTX 5090 so far.
 - **Not bit-exact with anything.** With `session="reset"` or `"fresh"` (default `"reset"`) the output does not depend
-  on thread order (stable md5 under Prefetch).
+  on thread order (stable md5 under Prefetch), except with `temporal=true` (see Known problems).
 
 ## Known problems
 
@@ -24,6 +24,12 @@ optional candidate selection of our own. It is meant for experiments: every engi
   (luma / red) run, so motion that is only in the chroma is pulled back to the luma's vectors.
 - **`session="kept"` is not deterministic** under Prefetch (the encoder uses the previous call's field as predictors,
   and the calls come in thread order). Use `"reset"` (default) or `"fresh"`.
+- **`temporal=true` is slow and not deterministic under Prefetch.** Its hint-less pre-pass and the main call use two
+  encoder configurations, which compete for the 4 pooled sessions: idle encoders of the other configuration are closed
+  and opened again. Measured (RTX 5090 + Core Ultra 9 285K, Vulkan library, 300 frames of a 1080i25 XDCAM clip as 8 bit
+  4:2:2, ffmpeg framemd5 pull, default SetMemoryMax, release 2026-12-14):
+  Prefetch(8) 8.2 s against 7.0 s with Prefetch(1) and 2.1 s for `temporal=false` with Prefetch(8); the md5 differs
+  from run to run under Prefetch(8), Prefetch(1) is stable.
 - **NVENC ignores chroma** in its own search (H.264 SDK and D3D12 alike): colour reaches it only through `channels`.
 - Tested on an RTX 5090 only; Pascal / Turing, Linux and VapourSynth (through the bridge) are untested.
 
@@ -57,7 +63,7 @@ How a frame is made:
 |---|---|---|
 | `isb` | false | backward vectors (reference n + delta) |
 | `delta` | 1 | frame distance |
-| `blksize`, `blksizeV` | 16, = blksize | MAnalyse's block sizes up to 64 |
+| `blksize`, `blksizeV` | 16, = blksize | MAnalyse's block sizes up to 64; with `chroma=true` a multiple of the chroma subsampling (as MAnalyse) |
 | `overlap`, `overlapV` | 0, = overlap | at most half the block size |
 | `pel` | 2 | 1 or 2 |
 | `hpad`, `vpad` | 8 | MSuper's defaults; **must be those of the MSuper used downstream**: the MVTools filters do not check it, and a mismatch makes MCompensate / MDegrain read outside the frame and crash |
@@ -119,7 +125,7 @@ reason, unless `global cuda_cpu_fallback = true` (or the environment variable `C
 
 - Replaced as a whole at load time (`cuda_cpu_fallback`): one line with the reason.
 - Every frame that falls back to MAnalyse: one line with the frame number and the reason (no session could be opened,
-  NVENC failed, CUDA error, input evicted); the library adds the driver's message.
+  NVENC failed, GPU error or out of memory, input evicted); the library adds the driver's message.
 - When the filter closes, if any frame fell back: `N of M frames used MAnalyse instead of NVENC` with the reasons. With
   `stats`, the file line ends with `frames=M manalyse_frames=N`.
 

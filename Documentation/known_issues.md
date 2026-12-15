@@ -41,3 +41,17 @@ the CPU cases above.
 Workaround: `meander=true` (the default) runs on the GPU in these cases (checked 2026-12-11 for 4:2:0 / 4:2:2 at
 pel 4 and 4:4:4 at pel 1 / 2 / 4, 8 and 10 bit), or `CudaMAnalyseP`. With a local CUDA reference build (`MVTOOLS_GPU_BACKEND=cuda`) `meander=false` runs on
 the GPU in all cases.
+
+
+### CudaSplatFps `exact=true` is not bit-identical with SplatFps
+
+With the Vulkan backend `CudaSplatFps(exact = true)` differs from the CPU `SplatFps(exact = true)` on every built frame:
+about 0.1-0.3 % of the samples differ by one code (never more), spread over the picture; copied source frames are
+identical. That is about half as many differences as with `exact = false`. No motion decision changed in the tests.
+
+Reason: the exact kernels run the same operations in the same order without contraction, but on Vulkan exp, division
+and square root are the driver's approximations (the Vulkan specification allows them), where CUDA computes them
+correctly rounded.
+
+Workaround: for bit-exact checks against the CPU filter use a local CUDA reference build (`MVTOOLS_GPU_BACKEND=cuda`),
+or `SplatFps(exact = true)` itself. A fix (correctly rounded helpers in the exact kernels) is planned.

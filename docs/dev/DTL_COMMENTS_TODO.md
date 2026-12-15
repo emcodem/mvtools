@@ -81,7 +81,8 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
    that searches all deltas in parallel inside the filter (one script call, the fast path); answer his question in
    the docs meanwhile.
 29. Shorter scripts for MDegrainN `SkipFrame` and the per-delta predictor clips (#56 item 1). The built-in zero
-   clip (`przero_radius`) already replaces one script chain; check what is left for the global clip.
+   clip (`przero_radius`) already replaces one script chain; check what is left for the global clip (a built-in global clip, like `przero_radius` for the zero clip, does
+   not exist: user decision).
    The built-in zero clip cannot fully replace the external MDegrainN-based chain yet (DTL's comment of 2026-12-12):
    MDegrainN's thSAD weighting skips blocks with too high SAD in moving areas (otherwise the predictor clip passes
    the reference object view and causes false low SAD / search errors). So `przero_radius` needs a thSAD-like
@@ -104,6 +105,18 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
    #61 also proposes a per-plane mode as in Asd-g's vsTTempSmooth (`y` / `u` / `v`: 1 = return garbage, 2 = copy,
    3 = process; https://github.com/Asd-g/AviSynth-vsTTempSmooth), so planes nobody reads cost no work or copies.
    Not looked at yet.
+
+32. Overlap by interpolation instead of search (DTL 2026-12-01): search without overlap (or 2x diagonal overlap only)
+   and derive the missing overlap vectors by interpolation, with or without a real SAD check of the new vectors (D / E:
+   no overlap search, 4x overlap interpolated, MC filters unchanged; A-C: fewer vectors, needs a new overlap mode in the
+   MC filters). About 4x less search work estimated. Risk: MDegrain weights by SAD, so an interpolated SAD can mislead
+   it; the SAD check costs one SAD per new vector. Not started; D / E first, A-C only after.
+33. Search data sources (DTL 2026-12-03): extra src clips that replace the source block in a check (S2), for dedicated
+   predictors such as a zero or global clip (S3), or carrying per-block vectors per delta (S4, compact list of block
+   index, valid flag, picture, vectors). Such clips must leave the current reference frame out and drop blocks that
+   another object covers (MDegrain-style per-block thSAD near the real noise level), else the averaged block wins on
+   a too-low SAD. S3 exists as the predictor clips (items 17, 18); S2 / S4 are not built. Candidates must win on cost,
+   never forced.
 
 ## C. Sub-pel, chroma, area mode (#2, #3)
 
@@ -159,7 +172,7 @@ file: item 30 (auto thSAD, also for CudaBM3D / MDegrain3D) and item 15 (tests wi
 - 14 (a): NVENC research plugin nvencmv.dll / CudaNVENCAnalyse, cf1cf6a.
 - 17, 18, 22-24: zero and global predictor clips (`super_przero`, `Nframes_*`, `SADadj_*`, `super_prglobal`,
   `pglobal_coarse` instead of his `pglobal < -256`), MDegrainN `SkipFrame`, built-in zero clip `przero_radius`, on
-  CPU and GPU (PREDICTOR_CLIPS_PLAN.md; released 2026-11-26). Eye test with his a.32 DLL (2026-11-25): no visible gain
+  CPU and GPU (released 2026-11-26; the CPU is the reference, the GPU matches it bit for bit). Eye test with his a.32 DLL (2026-11-25): no visible gain
   on our clips nor on his DV clip; built anyway for him to test.
 - #16 QTGMC base 3.393 (2026-11-10 release); QTGMC's GPU search: meander=false only (2026-11-26), CudaMAnalyseP
   by default since 2026-12-08.

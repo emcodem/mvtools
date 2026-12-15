@@ -102,6 +102,9 @@ reference .md files (links to online resources are fine).
 - Regeneration: an evicted token is made again by its producer (process-wide producer table); pins keep regenerated
   inputs alive; the registry redirects an evicted token to the newest live token of the same (producer, frame).
 - Uploads keyed by content (`mvcuda_frame_upload_keyed`, `GpuBackend::frame_key(clip, n)`): one upload per picture.
+  The key includes a generation that moves on when a filter is created after frames flowed (a freed clip's address
+  can be reused); while a script only loads it stays 0, so cudafilters / nvencmv, which compute the key themselves
+  without it, share those uploads.
 - Super pyramids (`DevSuper`) and sub-pel planes hang off the `DevFrame`, count in the budget and are dropped on eviction.
 - Plugins outside this repo (API 31): they check `mvcuda_token_abi()` (the token interface only), not the API version.
   `mvcuda_frame_run` runs their GPU work on device frames without copies: inputs held, a leased stream ordered after
@@ -187,7 +190,7 @@ slice search with trymany = `k_stm_*`, with exhaustive radius > 3 = `k_sgx_*`; k
   imports cached by memory id with a byte budget, and timeline semaphores (create, export, import, host wait / signal,
   stream wait / signal). Handles are Win32 opaque handles or file descriptors; every export makes a new handle and the
   receiver owns it. The device and driver UUID let a foreign driver pick the same physical GPU.
-- `mvtools_nvhw` (NVIDIA driver API loaded at run time through `cuGetProcAddress`, driver R525+, no toolkit): imports the
+- `mvtools_nvhw` (NVIDIA driver API loaded at run time through `cuGetProcAddress`, driver R525+, R570+ for NVENC, no toolkit): imports the
   frame buffers and the timeline, copies the pictures into the optical flow accelerator / NVENC sessions' own buffers
   (the SDK owns them), runs the hardware, and hands the result back in an exported buffer. Data flow of one frame: the
   Vulkan side converts the picture with the Slang helper kernels (`nvhw.slang`) and signals the timeline; nvhw waits on
@@ -216,7 +219,7 @@ slice search with trymany = `k_stm_*`, with exhaustive radius > 3 = `k_sgx_*`; k
   4. Vector clips travel as Gray8 carriers; super clips need nothing.
   5. The bridge is its own library (`mvtools_vsbridge`, core mode; ODR); plugins get `VapourSynthEntry.cpp` ->
      `mvbridge_register`. Bridge missing: empty namespace and a reason on stderr, never a crash.
-  6. VS functions keep AviSynth names and parameter names; unnamed positionals from a table, else `c1, c2`.
+  6. VS functions keep AviSynth names and parameter names; unnamed positionals from a table, else `arg1, arg2`.
 - MT modes: NICE -> fmParallel, MULTI_INSTANCE -> instance pool, SERIALIZED -> fmParallelRequests.
 - cudafilters' CPU fallbacks under VS: stand-ins with the AviSynth VideoInfo; `MVBRIDGE_FALLBACK=strict` (default,
   error) or `nearest`. Exact masktools port `mt_port.cpp` (mt_lut / mt_lutxy / mt_adddiff, `-ffp-contract=off`).

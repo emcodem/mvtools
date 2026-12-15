@@ -1,10 +1,40 @@
 Change log
+- Unreleased (GPU, review fixes)
+  - Fix: CudaMFlowFps with a token child clip (CudaUpload or another Cuda* filter) blended the frame headers instead of
+    the pictures at scene changes (wrong frame or garbage); debug text frames use the pictures too.
+  - Fix: MAnalyse / MRecalculate with divide=1 or 2 and a single block row wrote past the end of the vector data.
+  - Fix: MAnalyse with a 1-frame clip, delta=0 and przero_radius crashed.
+  - Fix: MAnalyse rejected a super_przero / super_prglobal from CudaMSuper next to a super clip from MSuper (or the
+    other way round).
+  - Mod: CudaMAnalyse / CudaMRecalculate on a 4:1:1 / 4:1:0 super clip with chroma and chroma=false ran silently on the
+    CPU; now a creation error (or the CPU with cuda_cpu_fallback).
+  - Fix: CudaMAnalyseP accepts blksize=12, blksizeV=3; with debug=true it prints the pair statistics once.
+  - Fix: CudaTemporalSoften / CudaQtgmcBinomial0 thresholds above 255 now work as on the CPU (cut to a byte); a nonzero
+    multiple of 256 has no GPU path (creation error, or the CPU with cuda_cpu_fallback).
+  - Fix: CudaLogic / CudaClamp and the other masktools filters read a second clip of another format with the first
+    clip's format; now a creation error (or the CPU with cuda_cpu_fallback).
+  - Mod: CudaNVOFAnalyse checks at creation that mvtools2.dll is loaded; an unsupported format goes to MAnalyse with
+    cuda_cpu_fallback (was a creation error even with it).
+  - Mod: the cudafilters arguments gpu.md names can be given by name (CudaTemporalSoften, CudaQtgmcSharpLimit,
+    CudaQtgmcBackBlend, CudaQtgmcAddNoise, all Cuda*Resize); missing required ones stop with "... required".
+  - Mod: VapourSynth: the Cuda* functions, MAnalyseP, MSplatVectors, cudafilters, CudaNVENCAnalyse, CudaConvolution
+    and SplatFps take their AviSynth argument names instead of arg1, arg2, ... (CudaLutxy: clipx / clipy).
+  - Fix: SplatFps / CudaSplatFps: errors name the calling filter; frame rates too large for the schedule and an empty
+    clip are errors instead of overflow / a crash; vector_length_cost, fallback_edge and fallback_edge_margin are range
+    checked.
+  - Fix: CudaNVENCAnalyse: a failed encoder is reopened instead of reused; the session pool no longer churns with
+    temporal=true under Prefetch (it was slower than Prefetch(1)); sessions still running at shutdown are destroyed
+    when they finish; blksize is checked against the chroma subsampling as in MAnalyse.
+  - Fix: CudaNVOFAnalyse / CudaNVENCAnalyse wait for a free session at the driver's session limit instead of computing
+    those frames on the CPU; the NVIDIA driver libraries are loaded from System32 only.
+  - Known: CudaSplatFps(exact=true) on Vulkan differs from SplatFps(exact=true) by one code on about 0.1-0.3 % of the
+    samples; bit-identical only in the CUDA reference build (Documentation/known_issues.md).
 - Unreleased (GPU, 2026-12-13)
   - Mod: Vulkan (mvtools_gpu) is now the default GPU backend for every GPU, NVIDIA included. mvtools_cuda (the full CUDA
     library) is no longer shipped in releases; a local reference build is made with MVTOOLS_CUDA=ON (build_windows.ps1
     -CudaReference, CUDA_REFERENCE=1 ./build_linux.sh) and forced with MVTOOLS_GPU_BACKEND=cuda.
   - New: mvtools_nvhw (.dll / .so), needed only for CudaNVOFAnalyse (NVIDIA optical flow, Turing or newer, not TU117) and
-    nvencmv's CudaNVENCAnalyse (Pascal or newer). It talks to the NVIDIA driver directly (driver R525 or newer), the
+    nvencmv's CudaNVENCAnalyse (Pascal or newer). It talks to the NVIDIA driver directly (driver R525 or newer, R570 or newer for NVENC), the
     frames stay on the GPU. Without it, or on a non-NVIDIA GPU, CudaNVOFAvailable / CudaNVENCAvailable return false and
     the scripts use their built-in searches. The function names stay Cuda*.
   - Known: classic CudaMAnalyse with meander=false is about half the former CUDA speed on Vulkan (McDegrainSharp 1080p
