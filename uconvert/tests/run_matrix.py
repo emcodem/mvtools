@@ -2,7 +2,7 @@
 
 1. input sanity (ffprobe): the generated file is what the manifest says (scan, size, audio layout), so a failure
    below is UConvert's, not the generator's;
-2. chain: the stages in _uc_plan against an independent model of the decision tables in DESIGN.md
+2. chain: the stages in _uc_plan against an independent model of the decision tables
    (deint / scale / frc none-drop-repeat-mc / pictures x2 / interlace / passthrough), and the scaled picture keeps
    the input's display aspect inside the output raster;
 3. output: size, scan / field order, frame rate, frame count, pixel format = input's, SAR;

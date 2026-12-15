@@ -35,6 +35,9 @@ REPO_DOCS = {
 # where each component comes from (written to licences/<name>/SOURCE.txt): public download locations only
 MVTOOLS_URL = "https://github.com/emcodem/mvtools (branch slang-port)"
 AVS_STUFF = "https://github.com/realfinder/AVS-Stuff/blob/master/avs%202.6%20and%20up/"
+# QTGMC for QTGMC_gpu: the luma-only search clip of realfinder/AVS-Stuff PR #222 (QTGMC 3.395s mod), pinned to a commit of
+# the emcodem fork; move it back to realfinder master (AVS_STUFF) once PR #222 is merged.
+QTGMC_PR222 = "https://github.com/emcodem/AVS-Stuff/blob/d11d9d1eb112cf0871bdc6365bad90342af2cd1f/avs%202.6%20and%20up/"
 SOURCES = {
     "mvtools2": MVTOOLS_URL,
     "cudafilters": MVTOOLS_URL,
@@ -42,7 +45,7 @@ SOURCES = {
     "CudaConvolution": MVTOOLS_URL + ", folder cudaconvolution",
     "MovingPattern": MVTOOLS_URL + ", folder movingpattern",
     "nvencmv": MVTOOLS_URL + ", folder nvencmv",
-    "QTGMC_gpu": AVS_STUFF + "QTGMC.avsi (QTGMC 3.393s), patched by qtgmc/make_qtgmc_gpu.py of " + MVTOOLS_URL,
+    "QTGMC_gpu": QTGMC_PR222 + "QTGMC.avsi (QTGMC 3.395s mod, PR #222), patched by qtgmc/make_qtgmc_gpu.py of " + MVTOOLS_URL,
     "Zs_RF_Shared": AVS_STUFF + "Zs_RF_Shared.avsi",
     "mxfsource": "https://github.com/emcodem/avisynth_mxfsource",
     "ffms2": "https://github.com/FFMS/ffms2 (release 5.0)",

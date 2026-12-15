@@ -95,6 +95,10 @@ CASES = {
     "fmt_y8_odd_size": bc("Y8", 719, 433, "15") + '.UConvertClip(1080, 1920, out_rate_nom=50, out_rate_den=1)',
     "fmt_float_frc_keepbits": bc("YUV444PS", 1280, 720, "24") + '.UConvertClip(720, 1280, out_rate_nom=50, out_rate_den=1, frc_8bit=false)',
     "fmt_420p10_keepbits_i": bc("YUV420P10", 1920, 1080, "50") + '.UConvertClip(1080, 1920, "tff", 25, 1, frc_8bit=false)',
+    # 14 bit (CudaConvolution takes 8/10/12/16): the separate scale and interlace steps, not the one-step path
+    "fmt_422p14_50p_to_half_i25": bc("YUV422P14", 1920, 1080, "50", 20) + '.UConvertClip(540, 960, "tff", 25, 1)',
+    # full range (_ColorRange 0) through the 8-bit deinterlacer and back
+    "fmt_full_range_i_to_p_8bit": bc("YUV422P10", 1280, 720, "25", 20, props='.propSet("_ColorRange", 0)') + '.UConvertClip(720, 1280, out_rate_nom=50, out_rate_den=1, scan_in="tff", frc_8bit=true)',
     "fmt_hlg_props_passthrough": bc("YUV422P10", 3840, 2160, "50", 20, props='.propSet("_Matrix", 9).propSet("_Primaries", 9).propSet("_Transfer", 18).propSet("_ColorRange", 1)') + '.UConvertClip(1080, 1920, out_rate_nom=50, out_rate_den=1)',
     "rate_49p_to_100p": bc("YV12", 1280, 720, "49") + '.UConvertClip(720, 1280, out_rate_nom=100, out_rate_den=1)',
     "rate_40p_to_50p": bc("YV12", 1280, 720, "40") + '.UConvertClip(720, 1280, out_rate_nom=50, out_rate_den=1)',
@@ -133,6 +137,11 @@ EXACT = {
     "exact_deint_gpu_eq_cpu": (SRC_BC("YUV422P10", 1920, 1080, n=30) + "s = s.AssumeTFF()\n",
                                's.UConvertClip(1080, 1920, out_rate_nom=50, out_rate_den=1, scan_in="tff", frc_8bit=false, gpu=true)',
                                's.UConvertClip(1080, 1920, out_rate_nom=50, out_rate_den=1, scan_in="tff", frc_8bit=false, gpu=false)'),
+    # uc_interlace_kernel = "" (fields without filtering) also on the GPU chain with interlaced input at the output's
+    # field rate (no one-step scale + interlace, which would filter)
+    "exact_i_in_nofilter_no_onestep": (SRC_BC("YUV422P10", 1920, 1080, n=20) + 's = s.AssumeTFF()\nglobal uc_interlace_kernel = ""\n',
+                                       's.UConvertClip(540, 960, "tff", 25, 1, scan_in="tff", gpu=true)',
+                                       'global uc_cc_onestep = false\ns.UConvertClip(540, 960, "tff", 25, 1, scan_in="tff", gpu=true)'),
     # first output picture (time 0) is the first input picture: colours / channel order survive the MC path
     "exact_rgb32_mc_frame0": (SRC_BC("RGB32", fps="30"), 's.UConvertClip(720, 1280, out_rate_nom=50, out_rate_den=1).Trim(0, -1)',
                               's.Trim(0, -1)'),

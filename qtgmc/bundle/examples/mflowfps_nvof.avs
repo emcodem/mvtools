@@ -1,6 +1,6 @@
 # Frame-rate conversion with the coarse motion search done by NVIDIA's optical flow accelerator (CudaNVOFAnalyse of
 # cudafilters.dll) instead of MSuper + MAnalyse; CudaMRecalculate refines those vectors and CudaMFlowFps interpolates,
-# both on the GPU. This is uConvert's uc_frc_nvof option.
+# both on the GPU.
 # NOT bit-exact with anything: NVOFA is another algorithm. It follows true motion better on fast pans and is faster
 # than the exhaustive search, but finds vectors with a lower SAD less often; judge the result by eye.
 # Needs an NVIDIA GPU with NVOFA (Turing / RTX 20xx or newer). Without it
@@ -11,7 +11,7 @@ fps_num   = 60000
 fps_den   = 1001
 pel       = 2      # CudaNVOFAnalyse: 1 or 2
 preset    = 2      # NVOFA preset: 1 fast, 2 medium, 3 slow
-blk       = 32     # coarse block size (uc_FRC uses 32 at UHD, 16 at HD)
+blk       = 32     # coarse block size (e.g. 32 at UHD, 16 at HD)
 
 Import(ScriptDir() + "..\QTGMC_gpu_load.avsi")
 

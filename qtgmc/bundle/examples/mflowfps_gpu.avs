@@ -1,5 +1,5 @@
-# Frame-rate conversion with MVTools on the GPU (CudaMSuper / CudaMAnalyse / CudaMRecalculate / CudaMFlowFps), the chain
-# of uConvert's uc_FRC: a coarse search, then a refine pass with smaller blocks. The Cuda* filters take the same
+# Frame-rate conversion with MVTools on the GPU (CudaMSuper / CudaMAnalyse / CudaMRecalculate / CudaMFlowFps): a coarse
+# search, then a refine pass with smaller blocks. The Cuda* filters take the same
 # arguments as MSuper / MAnalyse / ... and give the same result as those CPU filters.
 # Their output stays on the GPU (token frames): CudaDownload at the end turns it into a normal clip.
 # A setting without a GPU version stops the script with an error that names it; with global cuda_cpu_fallback = true

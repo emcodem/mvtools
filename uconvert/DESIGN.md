@@ -77,7 +77,9 @@ and `_uc_plan` (the chosen chain), e.g.
   display rectangle (D-10 PAL 16:9: 64:45, 4:3: 16:15; at 720 lines and more only 16:9 is taken).
 - Display window: MxfSource's `MxfDisplayLeft` / `Top` / `Width` / `Height` (set only when the descriptor's display
   rectangle is smaller than the frame, e.g. the 32 VBI lines of D-10 720x608) are cropped first, so the SAR applies to
-  the picture alone (plan: `crop=720x576+0+32`). Not when the output has the full frame's size (D-10 -> D-10).
+  the picture alone (plan: `crop=720x576+0+32`). Not when the output has the full frame's size (D-10 -> D-10). The
+  window is rounded inward to the chroma subsampling and, for interlaced input, to line pairs (4:2:0: 4 lines), so the
+  crop works on every format and keeps the field order.
 - Output SAR: the input SAR if the frame size is unchanged, else 1:1. Override: `out_sar_num` / `out_sar_den`.
 
 ### 3. Plan
@@ -150,9 +152,11 @@ SD -> HD after it). Repetition runs after the scaling, so identical frames are s
 | scale | `Cuda*Resize` (cudafilters, bit-identical with the CPU resizer); borders on the CPU | the AviSynth+ core resizer (`uc_scale_*`) |
 | interlace | `CudaConvolution`, built-in preset `balanced` | `mt_convolution` with the same taps |
 
-One-step scale + interlace (GPU chain, `uc_cc_onestep`): progressive input at the output's field rate (no frame-rate
-conversion), interlaced output, no crop or borders, an integer ratio of 1..8 per axis (e.g. UHD 50p -> 1080i25), 4:2:2 /
-4:4:4 / planar RGB without alpha, up to 16 bit. The scale step and the interlace step are replaced by one
+One-step scale + interlace (GPU chain, `uc_cc_onestep`): pictures at the output's field rate (progressive input, or
+interlaced input after deinterlacing; no frame-rate conversion), interlaced output, no crop or borders, an integer ratio
+of 1..8 per axis (e.g. UHD 50p -> 1080i25), 4:2:2 / 4:4:4 / planar RGB without alpha, 8 / 10 / 12 / 16 bit, and the
+default interlace filter (`uc_interlace_kernel` / `uc_interlace_preset` unchanged; otherwise the separate steps run with
+those settings). The scale step and the interlace step are replaced by one
 `CudaConvolution(width, height, preset=balanced_halfup.json)`; `_uc_plan` shows `scale+interlace=cc`. The preset is
 CudaConvolution's `balanced` with `round_half_up` in the measured profile: the stock `f32_fma_trunc` rounding adds +1 code
 to every sample below mid-grey (flat areas, 10 bit). Against the original (UHD 50p scaled to HD, Carmen clip, PSNR Y/U/V):
@@ -165,15 +169,15 @@ halfup 42.7 / 49.0 / 46.5 dB, stock 42.6 / 48.6 / 46.5 dB, alch 37.6 / 40.8 / 43
   (e.g. greyscale or alpha in QTGMC) run on the CPU with the same result (`cuda_cpu_fallback`).
 - Deinterlacing and MC frame-rate conversion keep the source bit depth by default (`frc_8bit=false`; 32-bit float:
   16 bit); `frc_8bit=true` runs them in 8 bit and converts back to the input bit depth afterwards (faster, coarser).
-- Interlace step: CudaConvolution's built-in preset `balanced`. The preset holds one filter set per scale factor
-  (input size / output size): factor 1 (same size) is a 9-tap vertical low-pass filter and no horizontal filter;
-  factors 2..8 downscale and filter in one step (e.g. factor 2: 31 taps horizontal, 17 vertical). UConvert scales
-  first (scale step) and runs the interlace step at the output size, so it always uses factor 1, also for
-  UHD -> HD: taps `43 -195 -765 4211 9796 4211 -765 -195 43` / 16384 (`uc_interlace_kernel` /
-  `uc_interlace_divisor`; `""` takes the fields without filtering) on the progressive picture, then each output
-  frame's fields from two consecutive progressive frames. 4:2:0 is filtered at 4:2:2 and subsampled per field, so
-  each field's chroma comes from that field's lines. Other taps: a CudaConvolution preset file with the same taps in
-  `uc_interlace_preset` and the taps in `uc_interlace_preset_kernel`.
+- Interlace step: CudaConvolution's built-in preset `balanced`. The preset holds one filter set per scale factor (input
+  size / output size): factor 1 (same size) is a 9-tap vertical low-pass filter and no horizontal filter; factors 2..8
+  downscale and filter in one step (e.g. factor 2: 31 taps horizontal, 17 vertical). Except on the one-step path above
+  (which uses the factor 2..8 sets of `uc_cc_preset`), UConvert scales first (scale step) and runs the interlace step at
+  the output size, so it uses factor 1, also for UHD -> HD: taps `43 -195 -765 4211 9796 4211 -765 -195 43` / 16384
+  (`uc_interlace_kernel` / `uc_interlace_divisor`; `""` takes the fields without filtering) on the progressive picture,
+  then each output frame's fields from two consecutive progressive frames. 4:2:0 is filtered at 4:2:2 and subsampled per
+  field, so each field's chroma comes from that field's lines. Other taps: a CudaConvolution preset file with the same
+  taps in `uc_interlace_preset` and the taps in `uc_interlace_preset_kernel`.
 
 ### 5. Output
 
