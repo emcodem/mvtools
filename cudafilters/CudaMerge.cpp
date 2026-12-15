@@ -1,5 +1,5 @@
 // CudaMerge / CudaMergeLuma / CudaMergeChroma(clip, clip2, weight): AviSynth+ Merge, MergeLuma, MergeChroma on the GPU
-// bit for bit with what AviSynth+ 3.7.5 runs on SSE2 / AVX2 CPUs. The per-plane
+// bit for bit with what AviSynth+ 3.7.3 .. 3.7.5 (no Merge change between them) run on SSE2 / AVX2 CPUs. The per-plane
 // decisions follow the GetFrame functions of merge.cpp; the arithmetic is in mvcuda_merge.cu. Returns token frames (or a
 // source frame unchanged where the CPU filter returns it unchanged). The CPU filter is built too (VideoInfo, fallback).
 
@@ -16,6 +16,7 @@ namespace
     PClip _clip, _cpu;
     Kind _kind;
     float _weight;
+    const char *_who = ""; // the filter's name
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _mode[3] = {}, _tail[3] = {}, _weight_i = 0, _invweight_i = 0;
@@ -78,6 +79,7 @@ namespace
       static const char *const gpu_names[3] = { "CudaMerge", "CudaMergeLuma", "CudaMergeChroma" };
       static const char *const cpu_names[3] = { "Merge", "MergeLuma", "MergeChroma" };
       const int ki = kind == MERGE_ALL ? 0 : kind == MERGE_LUMA ? 1 : 2;
+      _who = gpu_names[ki];
       _ok = gpu_decide(gpu_names[ki], cpu_names[ki], _ok,
         "only planar Y / YUV 8 to 16 bit, both clips in the same format (CudaMergeChroma: YUV)", env);
       if (_ok)
@@ -99,13 +101,8 @@ namespace
         return child->GetFrame(n, env);
       if (_kind == MERGE_ALL && _weight > 0.9961f)
         return _clip->GetFrame(n, env);
-      MvCudaTokenHeader h;
-      if (make(n, env, h) != 0)
-        return cpu_token(_cpu->GetFrame(n, env), vi, _fmt, _producer, n, env); // exact CPU result, uploaded
-      PVideoFrame src = child->GetFrame(n, env);
-      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-      write_token(dst, h);
-      return dst;
+      return token_or_cpu(_who, _ok, _cpu, child, vi, _fmt, _producer, n, env,
+        [&](MvCudaTokenHeader &h) { return make(n, env, h); });
     }
 
     int __stdcall SetCacheHints(int cachehints, int frame_range) override

@@ -21,6 +21,7 @@ namespace
     int _op[3] = { MVCUDA_MT_COPY_A, MVCUDA_MT_COPY_A, MVCUDA_MT_COPY_A };
     unsigned long long _lut = 0, _producer = 0;
     int _p1 = 0, _p2 = 0;
+    const char *_who; // the filter's name
 
     int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
@@ -42,11 +43,15 @@ namespace
     // op: the operation of a processed plane; modes: masktools Y / U / V; cpu: the CPU filter (same arguments)
     CudaMtOp(PClip a, PClip b, PClip c, int op, const int modes[3], PClip cpu, unsigned long long lut, int p1, int p2, const char *who,
       const char *cpu_name, IScriptEnvironment *env)
-      : GenericVideoFilter(a), _b(b), _c(c), _cpu(cpu), _lut(lut), _p1(p1), _p2(p2)
+      : GenericVideoFilter(a), _b(b), _c(c), _cpu(cpu), _lut(lut), _p1(p1), _p2(p2), _who(who)
     {
       vi = _cpu->GetVideoInfo();
       CudaLib &lib = CudaLib::get();
+      MvCudaFrameFormat f2;
       _ok = lib.ok && make_format(vi, _fmt) && (op != MVCUDA_MT_LUT || lut != 0);
+      // the other clips are uploaded in this format: masktools takes clips of another size or depth
+      for (const PClip &x : { b, c })
+        _ok = _ok && make_format(x->GetVideoInfo(), f2) && same_format(_fmt, f2);
       for (int p = 0; p < _fmt.planes && _ok; p++)
       {
         if (modes[p] == 3)
@@ -58,7 +63,8 @@ namespace
       }
       _ok = gpu_decide(who, cpu_name, _ok,
         make_format(vi, _fmt) ? "these settings are not supported (Y / U / V only 2 or 3; CudaLogic only mode min / max; "
-                                "CudaExpand / CudaInpand only mode vertical; CudaClamp over- / undershoot 0..255; CudaLutxy 8 or 10 bit)"
+                                "CudaExpand / CudaInpand only mode vertical; CudaClamp over- / undershoot 0..255; CudaLutxy 8 or 10 bit; "
+                                "all clips in one format)"
                               : "only planar Y / YUV 8 to 16 bit", env);
       if (_ok)
         _producer = lib.producer_register(&CudaMtOp::regen, this);
@@ -74,15 +80,8 @@ namespace
 
     PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
     {
-      if (!_ok)
-        return _cpu->GetFrame(n, env);
-      MvCudaTokenHeader h;
-      if (make(n, env, h) != 0)
-        return cpu_token(_cpu->GetFrame(n, env), vi, _fmt, _producer, n, env); // exact CPU result, uploaded
-      PVideoFrame src = child->GetFrame(n, env);
-      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-      write_token(dst, h);
-      return dst;
+      return token_or_cpu(_who, _ok, _cpu, child, vi, _fmt, _producer, n, env,
+        [&](MvCudaTokenHeader &h) { return make(n, env, h); });
     }
 
     int __stdcall SetCacheHints(int cachehints, int frame_range) override
@@ -183,6 +182,6 @@ AVSValue __cdecl Create_CudaLutxy(AVSValue args, void *, IScriptEnvironment *env
   int m[3];
   plane_modes(args[4], args[5], args[6], m);
   const int bits = cpu->GetVideoInfo().BitsPerComponent();
-  const unsigned long long lut = CudaLib::get().ok && bits <= 10 ? lut_from_cpu(args[2].AsString("x"), args[3].AsInt(0), env, bits) : 0;
+  const unsigned long long lut = CudaLib::get().ok && bits <= 10 ? lut_from_cpu("CudaLutxy", args[2].AsString("x"), args[3].AsInt(0), env, bits) : 0;
   return new CudaMtOp(args[0].AsClip(), args[1].AsClip(), args[1].AsClip(), MVCUDA_MT_LUT, m, cpu, lut, 0, 0, "CudaLutxy", "mt_lutxy", env);
 }

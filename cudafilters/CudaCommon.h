@@ -48,6 +48,7 @@ namespace cf
     decltype(&mvcuda_nvof_available) nvof_available = nullptr;
 
     const char *why = "the GPU library was not loaded"; // why ok is false ("" when ok)
+    std::string why_text; // own copy of a reason that is not a literal (why points into it)
 
     static CudaLib &get();
 
@@ -92,8 +93,28 @@ namespace cf
     const char *const *names = nullptr);
 
   // the table of mt_lutxy(x, y, expr, use_expr=...) as the installed masktools computes it for bits 8 or 10 (an n x n
-  // pattern through the CPU filter, n = 1 << bits), uploaded; 0 on failure or for other bit depths
-  unsigned long long lut_from_cpu(const char *expr, int use_expr, IScriptEnvironment *env, int bits = 8);
+  // pattern through the CPU filter, n = 1 << bits), uploaded; 0 on failure or for other bit depths. filter: the Cuda*
+  // filter that needs the table (named in the error when masktools2 is missing)
+  unsigned long long lut_from_cpu(const char *filter, const char *expr, int use_expr, IScriptEnvironment *env, int bits = 8);
+
+  // A TemporalSoften threshold as the CPU filter uses it: the plane is processed when the argument is not 0, with the
+  // argument cut to a byte (accumulate_line takes a BYTE: 300 works as 44, 255 is the plain average). thr: what the GPU
+  // library takes (0 = plane not processed). False when the GPU cannot do it: an argument that is a multiple of 256
+  // processes the plane with threshold 0 on the CPU.
+  inline bool ts_threshold(int arg, int &thr)
+  {
+    thr = arg & 255;
+    return arg == 0 || thr != 0;
+  }
+
+  // Arguments that have a name in the signature (so that they can be passed by name), which makes them optional for
+  // AviSynth, but which the filter needs: args[first] .. args[end - 1] must be given.
+  inline void require_args(const AVSValue &args, int first, int end, const char *filter, const char *what, IScriptEnvironment *env)
+  {
+    for (int i = first; i < end; i++)
+      if (!args[i].Defined())
+        env->ThrowError("%s: %s required", filter, what);
+  }
 
   // n x n 4:4:4 8 / 10-bit clip (one frame, n = 1 << bits) whose samples in every plane are their column (by_row = false:
   // the x of a table) or their row (true: y)
@@ -116,6 +137,29 @@ namespace cf
   // The token of src (a frame of format f): src's own token if it is a token frame, else src uploaded now (a
   // transient device frame without producer). 0 on success.
   int input_token(const PVideoFrame &src, const VideoInfo &vi, const MvCudaFrameFormat &f, unsigned long long &token);
+
+  // GetFrame of a token-producing filter: without the GPU path (ok false) the CPU filter's frame; else make(h) and a
+  // token frame carrying h (frame properties from frame src_n of child, -1: n), or, when make fails, the CPU result
+  // uploaded as producer / n, so the output stays a token clip
+  template <class Make>
+  PVideoFrame token_or_cpu(const char *who, bool ok, const PClip &cpu, const PClip &child, const VideoInfo &vi,
+    const MvCudaFrameFormat &fmt, unsigned long long producer, int n, IScriptEnvironment *env, Make make, int src_n = -1)
+  {
+    if (!ok)
+      return cpu->GetFrame(n, env);
+    MvCudaTokenHeader h;
+    if (const int rc = make(h))
+    {
+      if (log_enabled())
+        std::fprintf(stderr, "%s: frame %d rc=%d -> CPU filters\n", who, n, rc);
+      // exact CPU result (its inputs go through CudaDownload), uploaded: the output stays a token clip
+      return cpu_token(cpu->GetFrame(n, env), vi, fmt, producer, n, env);
+    }
+    PVideoFrame src = child->GetFrame(src_n < 0 ? n : src_n, env);
+    PVideoFrame dst = env->NewVideoFrameP(vi, &src);
+    write_token(dst, h);
+    return dst;
+  }
 
   // Runs op(tokens) on the device frames of the input frames: frames that are not tokens are uploaded; when op reports
   // MVCUDA_TOKEN_GONE (an input was evicted from the registry), the token inputs are made again by their producers, the

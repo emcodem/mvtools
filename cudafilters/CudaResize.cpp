@@ -1,4 +1,4 @@
-// The AviSynth+ 3.7.5 core resizers on the GPU, bit for bit, with the same arguments as the CPU filter plus the Cuda
+// The AviSynth+ 3.7.4 / 3.7.5 core resizers on the GPU, bit for bit, with the same arguments as the CPU filter plus the Cuda
 // prefix: CudaPointResize, CudaBilinearResize, CudaBicubicResize, CudaLanczosResize, CudaLanczos4Resize,
 // CudaBlackmanResize, CudaSpline16Resize, CudaSpline36Resize, CudaSpline64Resize, CudaGaussResize, CudaSincResize,
 // CudaSinPowerResize, CudaSincLin2Resize, CudaUserDefined2Resize (QTGMC blurs the search clip with
@@ -6,6 +6,8 @@
 // their order and the programs follow FilteredResize::CreateResize / CreateResizeH / CreateResizeV and the
 // FilteredResizeH / V constructors of AviSynth+ 3.7.5 (resample.cpp, GPL v2 or later); the kernels are in Resample.cpp,
 // the arithmetic in mvcuda_resample.cu. The CPU filter with the same arguments is built too (VideoInfo, exact fallback).
+// Chroma placement (_ChromaLocation, placement) is that of 3.7.4 and later; 3.7.3 always centres the chroma, so its
+// resizers give other chroma for 4:2:0 / 4:2:2 sources that carry _ChromaLocation (e.g. left).
 
 #include "CudaCommon.h"
 #include "Resample.h"
@@ -72,42 +74,42 @@ namespace
 #define CF_WINDOW "[src_left]f[src_top]f[src_width]f[src_height]f"
 #define CF_TAIL "[force]i[keep_center]b[placement]s"
   const ResizeKind kResizeKinds[] = {
-    { "PointResize", "CudaPointResize", "cii" CF_WINDOW CF_TAIL, 3, 7, 8, 9,
+    { "PointResize", "CudaPointResize", "c[width]i[height]i" CF_WINDOW CF_TAIL, 3, 7, 8, 9,
       [](const AVSValue &) -> std::unique_ptr<ResampleKernel> { return std::make_unique<PointKernel>(); } },
-    { "BilinearResize", "CudaBilinearResize", "cii" CF_WINDOW CF_TAIL, 3, 7, 8, 9,
+    { "BilinearResize", "CudaBilinearResize", "c[width]i[height]i" CF_WINDOW CF_TAIL, 3, 7, 8, 9,
       [](const AVSValue &) -> std::unique_ptr<ResampleKernel> { return std::make_unique<TriangleKernel>(); } },
-    { "BicubicResize", "CudaBicubicResize", "cii[b]f[c]f" CF_WINDOW CF_TAIL, 5, 9, 10, 11,
+    { "BicubicResize", "CudaBicubicResize", "c[width]i[height]i[b]f[c]f" CF_WINDOW CF_TAIL, 5, 9, 10, 11,
       [](const AVSValue &a) -> std::unique_ptr<ResampleKernel> {
         return std::make_unique<MitchellNetravaliKernel>(a[3].AsDblDef(1. / 3.), a[4].AsDblDef(1. / 3.)); } },
-    { "LanczosResize", "CudaLanczosResize", "cii" CF_WINDOW "[taps]i" CF_TAIL, 3, 8, 9, 10,
+    { "LanczosResize", "CudaLanczosResize", "c[width]i[height]i" CF_WINDOW "[taps]i" CF_TAIL, 3, 8, 9, 10,
       [](const AVSValue &a) -> std::unique_ptr<ResampleKernel> { return std::make_unique<LanczosKernel>(a[7].AsInt(3)); } },
-    { "Lanczos4Resize", "CudaLanczos4Resize", "cii" CF_WINDOW CF_TAIL, 3, 7, 8, 9,
+    { "Lanczos4Resize", "CudaLanczos4Resize", "c[width]i[height]i" CF_WINDOW CF_TAIL, 3, 7, 8, 9,
       [](const AVSValue &) -> std::unique_ptr<ResampleKernel> { return std::make_unique<LanczosKernel>(4); } },
-    { "BlackmanResize", "CudaBlackmanResize", "cii" CF_WINDOW "[taps]i" CF_TAIL, 3, 8, 8, 9,
+    { "BlackmanResize", "CudaBlackmanResize", "c[width]i[height]i" CF_WINDOW "[taps]i" CF_TAIL, 3, 8, 8, 9,
       [](const AVSValue &a) -> std::unique_ptr<ResampleKernel> { return std::make_unique<BlackmanKernel>(a[7].AsInt(4)); } },
-    { "Spline16Resize", "CudaSpline16Resize", "cii" CF_WINDOW CF_TAIL, 3, 7, 8, 9,
+    { "Spline16Resize", "CudaSpline16Resize", "c[width]i[height]i" CF_WINDOW CF_TAIL, 3, 7, 8, 9,
       [](const AVSValue &) -> std::unique_ptr<ResampleKernel> { return std::make_unique<Spline16Kernel>(); } },
-    { "Spline36Resize", "CudaSpline36Resize", "cii" CF_WINDOW CF_TAIL, 3, 7, 8, 9,
+    { "Spline36Resize", "CudaSpline36Resize", "c[width]i[height]i" CF_WINDOW CF_TAIL, 3, 7, 8, 9,
       [](const AVSValue &) -> std::unique_ptr<ResampleKernel> { return std::make_unique<Spline36Kernel>(); } },
-    { "Spline64Resize", "CudaSpline64Resize", "cii" CF_WINDOW CF_TAIL, 3, 7, 8, 9,
+    { "Spline64Resize", "CudaSpline64Resize", "c[width]i[height]i" CF_WINDOW CF_TAIL, 3, 7, 8, 9,
       [](const AVSValue &) -> std::unique_ptr<ResampleKernel> { return std::make_unique<Spline64Kernel>(); } },
-    { "GaussResize", "CudaGaussResize", "cii" CF_WINDOW "[p]f[b]f[s]f" CF_TAIL, 3, 10, 11, 12,
+    { "GaussResize", "CudaGaussResize", "c[width]i[height]i" CF_WINDOW "[p]f[b]f[s]f" CF_TAIL, 3, 10, 11, 12,
       [](const AVSValue &a) -> std::unique_ptr<ResampleKernel> {
         return std::make_unique<GaussianKernel>(a[7].AsFloat(30.0f), a[8].AsFloat(2.0f), a[9].AsFloat(4.0f)); } },
-    { "SincResize", "CudaSincResize", "cii" CF_WINDOW "[taps]i" CF_TAIL, 3, 8, 9, 10,
+    { "SincResize", "CudaSincResize", "c[width]i[height]i" CF_WINDOW "[taps]i" CF_TAIL, 3, 8, 9, 10,
       [](const AVSValue &a) -> std::unique_ptr<ResampleKernel> { return std::make_unique<SincKernel>(a[7].AsInt(4)); } },
-    { "SinPowerResize", "CudaSinPowerResize", "cii" CF_WINDOW "[p]f" CF_TAIL, 3, 8, 9, 10,
+    { "SinPowerResize", "CudaSinPowerResize", "c[width]i[height]i" CF_WINDOW "[p]f" CF_TAIL, 3, 8, 9, 10,
       [](const AVSValue &a) -> std::unique_ptr<ResampleKernel> { return std::make_unique<SinPowerKernel>(a[7].AsFloat(2.5f)); } },
-    { "SincLin2Resize", "CudaSincLin2Resize", "cii" CF_WINDOW "[taps]i" CF_TAIL, 3, 8, 9, 10,
+    { "SincLin2Resize", "CudaSincLin2Resize", "c[width]i[height]i" CF_WINDOW "[taps]i" CF_TAIL, 3, 8, 9, 10,
       [](const AVSValue &a) -> std::unique_ptr<ResampleKernel> { return std::make_unique<SincLin2Kernel>(a[7].AsInt(15)); } },
-    { "UserDefined2Resize", "CudaUserDefined2Resize", "cii[b]f[c]f[s]f" CF_WINDOW CF_TAIL, 6, 10, 11, 12,
+    { "UserDefined2Resize", "CudaUserDefined2Resize", "c[width]i[height]i[b]f[c]f[s]f" CF_WINDOW CF_TAIL, 6, 10, 11, 12,
       [](const AVSValue &a) -> std::unique_ptr<ResampleKernel> {
         return std::make_unique<UserDefined2Kernel>(a[3].AsFloat(121.0f), a[4].AsFloat(19.0f), a[5].AsFloat(2.3f)); } },
   };
 #undef CF_WINDOW
 #undef CF_TAIL
 
-  // the argument names of a signature ("cii[src_left]f..."): null for the unnamed ones
+  // the argument names of a signature ("c[width]i[height]i[src_left]f..."): null for the unnamed ones
   std::vector<std::string> param_names(const char *params)
   {
     std::vector<std::string> names;
@@ -132,6 +134,7 @@ namespace
   {
     PClip _cpu;
     VideoInfo _src_vi;
+    const char *_who; // the filter's name
     MvCudaFrameFormat _src_fmt = {}, _out_fmt = {};
     bool _ok = false, _h_first = true;
     unsigned long long _ph[3] = {}, _pv[3] = {}, _producer = 0;
@@ -154,9 +157,11 @@ namespace
 
   public:
     CudaResize(const AVSValue &args, const ResizeKind &kind, IScriptEnvironment *env)
-      : GenericVideoFilter(args[0].AsClip()), _src_vi(args[0].AsClip()->GetVideoInfo())
+      : GenericVideoFilter(args[0].AsClip()), _src_vi(args[0].AsClip()->GetVideoInfo()), _who(kind.gpu_name)
     {
-      // the CPU filter reads pixels: token inputs go through CudaDownload (cpu_input); undefined optional arguments left out
+      require_args(args, 1, 3, kind.gpu_name, "width and height are", env);
+      // the CPU filter reads pixels: token inputs go through CudaDownload (cpu_input); undefined optional arguments left out;
+      // width and height positional (unnamed in the CPU filter)
       const std::vector<std::string> names = param_names(kind.params);
       const int nmax = (int)names.size();
       std::vector<AVSValue> cargs(nmax);
@@ -166,7 +171,7 @@ namespace
         if (i < 3 || args[i].Defined())
         {
           cargs[na] = i == 0 ? AVSValue(cpu_input(args[0].AsClip(), env)) : args[i];
-          cnames[na++] = names[i].empty() ? nullptr : names[i].c_str();
+          cnames[na++] = i < 3 ? nullptr : names[i].c_str();
         }
       _cpu = env->Invoke(kind.cpu_name, AVSValue(cargs.data(), na), cnames.data()).AsClip();
       vi = _cpu->GetVideoInfo();
@@ -257,15 +262,8 @@ namespace
 
     PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
     {
-      if (!_ok)
-        return _cpu->GetFrame(n, env);
-      MvCudaTokenHeader h;
-      if (make(n, env, h) != 0)
-        return cpu_token(_cpu->GetFrame(n, env), vi, _out_fmt, _producer, n, env); // exact CPU result, uploaded
-      PVideoFrame src = child->GetFrame(n, env);
-      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-      write_token(dst, h);
-      return dst;
+      return token_or_cpu(_who, _ok, _cpu, child, vi, _out_fmt, _producer, n, env,
+        [&](MvCudaTokenHeader &h) { return make(n, env, h); });
     }
 
     int __stdcall SetCacheHints(int cachehints, int frame_range) override

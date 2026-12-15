@@ -32,7 +32,7 @@ namespace
     IScriptEnvironment *env)
   {
     if (!env->FunctionExists("MSuper") || !env->FunctionExists("MAnalyse"))
-      env->ThrowError("CudaNVOFAnalyse: NVOFA is not available and its fallback needs mvtools2.dll (MSuper / MAnalyse): load it");
+      env->ThrowError("CudaNVOFAnalyse: its CPU fallback needs mvtools2.dll (MSuper / MAnalyse): load it");
     AVSValue sargs[5] = { cpu_input(c, env), pel, hpad, vpad, chroma };
     const char *snames[5] = { nullptr, "pel", "hpad", "vpad", "chroma" };
     PClip sup = env->Invoke("MSuper", AVSValue(sargs, 5), snames).AsClip();
@@ -292,12 +292,19 @@ AVSValue __cdecl Create_CudaNVOFAnalyse(AVSValue args, void *, IScriptEnvironmen
     if (ox % xr || oy % yr)
       env->ThrowError("CudaNVOFAnalyse: wrong overlap for the colorspace subsampling");
   }
-  if (!nvof_usable())
+  MvCudaFrameFormat fmt;
+  const bool fmt_ok = make_format(svi, fmt);
+  if (!fmt_ok || !nvof_usable())
   {
     // with cuda_cpu_fallback: MAnalyse with the same block layout
-    gpu_decide("CudaNVOFAnalyse", "MAnalyse", false, "no NVIDIA optical flow accelerator (Turing or newer GPU and its driver)", env);
+    gpu_decide("CudaNVOFAnalyse", "MAnalyse", false,
+      fmt_ok ? "no NVIDIA optical flow accelerator (Turing or newer GPU and its driver)"
+             : "only planar YUV or Y, 8..16 bit, chroma subsampling 1 or 2, at least 68 bytes wide", env);
     return make_manalyse(c, isb, delta, bx, by, ox, oy, pel, hpad, vpad, chroma, env);
   }
+  // frames where NVOFA fails are made by MAnalyse (built on first use): its plugin must be there from the start
+  if (!env->FunctionExists("MSuper") || !env->FunctionExists("MAnalyse"))
+    env->ThrowError("CudaNVOFAnalyse: needs mvtools2.dll (MSuper / MAnalyse, for frames where NVOFA fails): load it");
   return new CudaNVOFAnalyse(c, isb, delta, bx, by, ox, oy, pel, hpad, vpad, chroma, preset, env);
 }
 
