@@ -182,7 +182,8 @@ namespace dynlib
 
   // The GPU library in folder dir (same C API, mvcuda.h): mvtools_gpu (Vulkan, every vendor) by default.
   // MVTOOLS_GPU_BACKEND=cuda loads the CUDA reference library mvtools_cuda instead (developer builds with
-  // MVTOOLS_CUDA=ON; releases do not ship it), and fails with gpu_open_error() set when the file is not there.
+  // MVTOOLS_CUDA=ON; releases do not ship it), and fails with gpu_open_error() set when the file is not there. Without
+  // the variable, a folder with mvtools_cuda but no mvtools_gpu (the CUDA-only BM3D test bundles) loads mvtools_cuda.
   // *name (optional): the file name of the library chosen (also when it is null). Every caller gets the same choice, so
   // all plugins of a process use one library (one frame registry).
   inline void *open_gpu(const std::filesystem::path &dir, const char **name = nullptr)
@@ -200,6 +201,13 @@ namespace dynlib
         gpu_open_error() = "MVTOOLS_GPU_BACKEND=cuda: mvtools_cuda is not shipped in releases; build it with MVTOOLS_CUDA=ON";
         return nullptr;
       }
+      return open(dir / cuda_lib_name);
+    }
+    std::error_code ec;
+    if (force.empty() && !std::filesystem::exists(dir / gpu_lib_name, ec) && std::filesystem::exists(dir / cuda_lib_name, ec))
+    {
+      if (name)
+        *name = cuda_lib_name;
       return open(dir / cuda_lib_name);
     }
     if (name)
