@@ -110,6 +110,12 @@ DTL_COMMENTS_TODO.md.
 - pel 4 for CudaMCompensate / CudaMDegrain (CudaMSuper is lite at pel 4, the CPU MCompensate / MDegrain complete it).
 - Lookup tables above 10 bit and at 9 bit; SharpLimit at 16 bit (Merge rounds differently); CudaNNEDI3 above 10 bit
   (other float order) and at 9 bit.
+- **Rebase our QTGMC on the luma-search version** (user 2026-12-15): `qtgmc/make_qtgmc_gpu.py` and the bundle are
+  made from QTGMC 3.393s; move them to the version of realfinder/AVS-Stuff PR #222
+  (https://github.com/realfinder/AVS-Stuff/pull/222/commits, branch qtgmc-luma-search on emcodem/AVS-Stuff, base
+  Community 3.394s): the search clip is built from luma only when ChromaMotion=false and recombined to YUV before
+  MSuper. Rebuild the GPU variant the same way (Cuda* filters on Y, recombine before CudaMSuper), not with per-filter
+  luma-only switches; then rerun the QTGMC md5 gates.
 - QTGMC 4:2:0 + ChromaMotion: the GPU search clip differs from the CPU (Slower, Very Slow, Placebo); stage not found
   (suspects: CudaBob / GaussResize chroma placement, a chroma lut). Excluded in `qtgmc/make_qtgmc_gpu.py`.
 - QTGMC options not on the GPU: SLMode 1 / 3 / 4, Sbb with SVThin, Rep1 > 0, source match, lossless, lsb / n16,
