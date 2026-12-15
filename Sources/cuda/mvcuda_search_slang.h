@@ -80,9 +80,9 @@ namespace mvc_slang_search
   // the coarser level's vectors (pay at a.coarse_off, a.c_blk_x x a.c_blk_y blocks); freq: the estimate's scratch
   void glob_interp(cudaStream_t st, const FixArgs &a, int *pay, int *freq, int *glob);
 
-  // k_sfix_e<ev>_u8 / _u16: the slice search (meander=true) of the instances ev = 0, 2, 3, 4, 5 of k_search_fix (block
+  // k_sfix_e<ev>_u8 / _u16: the slice search (meander=true) of the block evaluators ev = 0, 2, 3, 4, 5 (block
   // geometries other than luma-only 16x16). src: the source planes Y, U, V; refs[16 * plane + sub]: the sub-pel planes.
-  // gen: k_sgen_e<ev>_*, the same with the general plans (PlaneOfBlocks::Refine, k_search without trymany), ev 0 .. 5
+  // gen: k_sgen_e<ev>_*, the same with the general plans (PlaneOfBlocks::Refine, no trymany), ev 0 .. 5
   // (the packed 32x32 geometries with chroma of ev 0 run as instances 7 / 8, blocks of more than 512 source words as
   // the large-buffer instance 0); gen 2: k_stm_e<ev>_*, the general plans with trymany (the 7 Refines one per wave,
   // the levels with tm_par; not the exhaustive radii > 3); gen 3: k_sgx_e<ev>_*, the general plans with the

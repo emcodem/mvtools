@@ -1,7 +1,7 @@
 // SplatFps picture build on the GPU: Laplacian-pyramid forward splatting, i.e. motion-compensated
 // projection of both source pictures to the output time, band by band, with a normalised weighted sum, an in-place
 // fallback blend and a cross-fade in holes. The host driver of the kernels (written in Slang, see below) and the
-// host-memory entries. Included twice, by mvcuda_splat_exact.cu (SPLAT_EXACT, compiled with -fmad=false) and
+// host-memory entries. Included twice, by mvcuda_splat_exact.cu (SPLAT_EXACT) and
 // mvcuda_splat_fast.cu, inside namespace SPLAT_NS; mvcuda_splat.cu exports the C entry and picks one.
 //
 // The algorithm and its exact CPU path: splatfps/core/splat_core.cpp. The exact path is the deterministic scalar

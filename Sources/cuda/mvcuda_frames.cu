@@ -1287,8 +1287,13 @@ extern "C" int mvcuda_frame_upload_keyed(const MvCudaFrameFormat *f, const void 
     if (it != mvc::g_frames.end())
     {
       const MvCudaFrameFormat &g = it->second.fr->f;
-      if (g.width == f->width && g.height == f->height && g.planes == f->planes && g.bytes_per_sample == f->bytes_per_sample
-        && g.bits_per_sample == f->bits_per_sample && (g.planes == 1 || (g.x_ratio_uv == f->x_ratio_uv && g.y_ratio_uv == f->y_ratio_uv)))
+      // a luma-only request is also served by the full picture held under the key (its plane 0 is that luma): the
+      // searches on a chroma=false super read plane 0 only (super_fits takes 3-plane frames), while MDegrain and the
+      // other chroma readers of the same super ask for all three planes. The header then names the frame as it is.
+      const bool luma_of_full = f->planes == 1 && g.planes == 3;
+      if (g.width == f->width && g.height == f->height && (g.planes == f->planes || luma_of_full)
+        && g.bytes_per_sample == f->bytes_per_sample && g.bits_per_sample == f->bits_per_sample
+        && (f->planes == 1 || (g.x_ratio_uv == f->x_ratio_uv && g.y_ratio_uv == f->y_ratio_uv)))
       {
         // a hit counts as a use of the frame (LRU order, budget growth) and stays reachable for this thread
         mvc::g_lru.splice(mvc::g_lru.begin(), mvc::g_lru, it->second.lru);
@@ -1477,19 +1482,42 @@ extern "C" int mvcuda_token_regenerate(unsigned long long producer, int frame, v
     mvc::g_prod_running[producer]++;
   }
   // called outside the lock: the producer makes the frame through the normal upload / kernel paths. The running count
-  // keeps mvcuda_producer_unregister (the filter's destructor) waiting until the call has returned.
-  mvc::t_regen_depth++; // lookups inside a regeneration do not count for the budget (budget_on_miss)
-  mvc::t_regen_producers.push_back(producer);
-  const int rc = pr.fn(pr.user, frame, env, out);
-  mvc::t_regen_producers.pop_back();
-  mvc::t_regen_depth--;
+  // keeps mvcuda_producer_unregister (the filter's destructor) waiting until the call has returned. The guard restores
+  // the counters on every way out: a C++ exception from the callback (e.g. a host filter error while the producer
+  // fetches its input) must not leave the count raised (the destructor would wait forever) nor cross this C interface,
+  // so it becomes an error return (-2, the producer could not make the frame).
+  int rc = -2;
   {
-    std::lock_guard<std::mutex> lk(mvc::g_prod_mutex);
-    auto it = mvc::g_prod_running.find(producer);
-    if (--it->second == 0)
+    struct Running
     {
-      mvc::g_prod_running.erase(it);
-      mvc::g_prod_cv.notify_all();
+      unsigned long long producer;
+      bool on_thread; // t_regen_depth / t_regen_producers raised
+      ~Running()
+      {
+        if (on_thread)
+        {
+          mvc::t_regen_producers.pop_back();
+          mvc::t_regen_depth--;
+        }
+        std::lock_guard<std::mutex> lk(mvc::g_prod_mutex);
+        auto it = mvc::g_prod_running.find(producer);
+        if (it != mvc::g_prod_running.end() && --it->second == 0)
+        {
+          mvc::g_prod_running.erase(it);
+          mvc::g_prod_cv.notify_all();
+        }
+      }
+    } running{ producer, false };
+    try
+    {
+      mvc::t_regen_producers.push_back(producer);
+      mvc::t_regen_depth++; // lookups inside a regeneration do not count for the budget (budget_on_miss)
+      running.on_thread = true;
+      rc = pr.fn(pr.user, frame, env, out);
+    }
+    catch (...)
+    {
+      rc = -2;
     }
   }
   if (rc == 0)

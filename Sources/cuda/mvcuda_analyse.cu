@@ -265,7 +265,7 @@ static mvc_slang_search::FixArgs slang_fix_args(const LevelArgs &a, const int *p
   return fa;
 }
 
-// the wavefront call as the Slang kernels of search_wave.slang (MVC_SLANG=search): k_wave (fixed plans) or, with gen,
+// the wavefront call as the Slang kernels of search_wave.slang: k_wave (fixed plans) or, with gen,
 // k_wavg (general plans, trymany, temporal predictor clips); the levels as offsets into the payload buffer pay, the planes
 // as tables (mvcuda_wave_slang.h)
 static void slang_wave(const WaveCall &wc, int gw, bool gen, const int *pay, cudaStream_t st)
@@ -422,11 +422,11 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   if (use_pr && !wave)
     return MVCUDA_NEEDS_CPU;
   // meander=false with fixed-batch plans on every level (no trymany, no predictor clips, no field shift, exhaustive radius
-  // <= 3): the slice kernel as a wavefront (k_search_fix<EV, true>, one launch per level), whose per-block chain is much
+  // <= 3): the slice kernel as a wavefront (k_sfix16w, one launch per level), whose per-block chain is much
   // shorter than k_wave's (also the wide "bad vector" search, as k_wave). MVCUDA_WAVE_FIX=0: always k_wave.
   static const bool wf_allowed = [] { const char *e = getenv("MVCUDA_WAVE_FIX"); return !(e && e[0] == '0'); }();
   static const bool fix_allowed0 = [] { const char *e = getenv("MVCUDA_SEARCH_FIX"); return !(e && e[0] == '0'); }();
-  // only for luma-only 16x16 blocks (k_search_fix<1, true>, the QTGMC search without ChromaMotion): the other block
+  // only for luma-only 16x16 blocks (k_sfix16w, the QTGMC search without ChromaMotion): the other block
   // evaluators of this kernel need a stack frame on 12.0 and run slower than k_wave there (QTGMC Slower, ChromaMotion:
   // HD 1.9 s with k_wave against 3.1 s), so they keep k_wave (same vectors)
   // The wavefront kernels (k_sfix16w, k_wfix16, k_wave, k_wavg) let groups wait for other groups. That is only
@@ -458,6 +458,12 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   // cooperative launch: the CPU search (exact). MVCUDA_WAVE_DIAG=0 runs them anyway (comparisons only).
   if (wave && !wf && diag_allowed && !coop)
     return MVCUDA_NEEDS_CPU;
+#ifdef MVG_VULKAN
+  // the built-in zero predictor clip's average (k_prz_average below) has no Vulkan kernel: the CPU search (only reached
+  // with MVCUDA_WAVE_DIAG=0, the line above returns first otherwise)
+  if (use_prz)
+    return MVCUDA_NEEDS_CPU;
+#endif
   const bool diag = wf && diag_allowed;
   if (wf)
     wave = false; // the slice path's launches and buffers
@@ -505,8 +511,8 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   // (per-level launches), and for k_wfix the ticket, finished rows and ready flag per level, the global estimate per level
   const size_t f_prog = 2, f_rt = f_prog + rows_total, f_ticket = f_rt + nl, f_done = f_ticket + 1, f_ready = f_done + nl;
   const size_t f_glob = f_ready + nl, f_rowbad = f_glob + 2 * (size_t)nl, f_words = f_rowbad + rows_total;
-  // k_wfix (7.0+: the call as a kernel parameter) for the levels from wf_lo up (at most 48 block rows each); the finer
-  // levels as k_search_fix<EV, true> launches
+  // k_wfix16 (one launch) for the levels from wf_lo up (at most 48 block rows each); the finer levels as k_sfix16w
+  // launches
   int wf_lo = nl;
   if (wf && !diag)
     while (wf_lo > 0 && nby[wf_lo - 1] <= 48)
@@ -647,7 +653,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       AN_CHECK(cudaGetLastError());
     }
     bool wave_gen = false;
-    bool prev_fix = false; // slice path: the coarser level ran k_search_fix (with glob_tail)
+    bool prev_fix = false; // slice path: the coarser level ran a fixed-plan slice kernel (k_sfix*, with glob_tail)
     CollectOff collect_off; // (also on the early returns)
     if (merge)
       mvg::collecting() = &chain;
@@ -832,8 +838,8 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         // exhaustive radius > 3 in one parallel pass (k_sgx_e*) unless MVCUDA_EXH_FAST=0 (the general k_sgen_e*)
         static const bool exh_allowed = [] { const char *e = getenv("MVCUDA_EXH_FAST"); return !(e && e[0] == '0'); }();
         a.exh_fast = (exh_allowed && a.search_type == mvc_refine::S_EXHAUSTIVE && a.radius > 3) ? 1 : 0;
-        // the global vector and the interpolated predictions of this level: from the coarser level's k_search_fix (glob_tail)
-        // and this kernel's CTAs (interp_head) when both levels use k_search_fix, else k_glob_interp
+        // the global vector and the interpolated predictions of this level: from the coarser level's fixed-plan kernel
+        // (k_sfix*, glob_tail) and this kernel's CTAs (interp_head) when both levels use one, else k_glob_interp
         static const bool fix_allowed = [] { const char *e = getenv("MVCUDA_SEARCH_FIX"); return !(e && e[0] == '0'); }();
         const bool fix_level = !a.try_many && fix_allowed && !a.exh_fast && a.fshift == 0
           && ((a.search_type == mvc_refine::S_EXHAUSTIVE && a.radius <= 3) || wave_plan(a.search_type, a.radius) != WP_GEN);

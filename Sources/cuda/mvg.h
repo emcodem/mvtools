@@ -21,8 +21,6 @@
 //   a.tab<16>("refs", ref_ptrs, n_refs);   // const T *ref_ptrs[]: Slang `uniform BufTab<T, 16> refs`
 //   a.block("w", levels);                  // plain struct over 256 bytes: Slang `uniform ValBlock<Levels> w`
 //
-// MVC_SLANG (environment, temporary while modules move from hand-written CUDA to Slang): comma-separated module names
-// whose Slang kernels are used, or "all"; mvg::slang_on("<module>") reads it.
 // MVC_SLANG_DUMP=<folder> with MVC_SLANG_DUMP_FROM / MVC_SLANG_DUMP_N: writes the launches in that range (counted over
 // all mvg launches) for a standalone replay: call_<seq>.txt (kernel, grid, block, the arguments) and one
 // call_<seq>_<name>.bin per buffer (the whole device allocation from the pointer on, after the stream has finished the
@@ -203,9 +201,6 @@ namespace mvg
     int n_ = 0;
     bool ok_ = true;
   };
-
-  // true when MVC_SLANG names the module (or is "all")
-  bool slang_on(const char *module);
 
   // the launch dump (MVC_SLANG_DUMP); a no-op unless the variable is set
   void dump(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a);

@@ -1,8 +1,7 @@
-// MAnalyse slice search with fixed candidate plans (meander=true; ring / Hex2 / UMH plans, no trymany): the Slang form of
-// the hand-written CUDA kernel k_search_fix<EV, false> for its instance EV = 1 (luma-only 16x16 blocks, packed SADs: the
-// QTGMC search). Bit-exact against the CPU's PlaneOfBlocks::search_mv_slice with the same slice count; same arithmetic,
-// shared-memory protocol and launch shape as the hand kernel (one group of 8 waves per slice, the blocks of a slice
-// one after the other, the candidates of a block in parallel).
+// MAnalyse slice search with fixed candidate plans (meander=true; ring / Hex2 / UMH plans, no trymany), first for the
+// block evaluator EV = 1 (luma-only 16x16 blocks, packed SADs: the QTGMC search). Bit-exact against the CPU's
+// PlaneOfBlocks::search_mv_slice with the same slice count; one group of 8 waves per slice, the blocks of a slice one
+// after the other, the candidates of a block in parallel.
 //
 // Per block: phase A (7 predictor candidates, one wave each), the fold of phase A, the fixed Hex2 / UMH batches, the
 // ring around the best vector (phase B) and its fold. The next block's source is loaded into registers at the start
@@ -450,7 +449,7 @@ int eval16<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR
     return wave_add_r(int(sum));
 }
 
-// ---- the other block geometries (instances EV of the slice search, as the hand-written k_search_fix<EV>): 2 = 16x16
+// ---- the other block geometries (block evaluators EV of the slice search): 2 = 16x16
 // with 8x8 chroma, 3 = 16x16 with 8x16 chroma, 5 = 32x32 luma (packed SADs), 4 = luma blocks of 8 rows, 0 = any
 // geometry. Their source block is in a buffer B (ISrcBuf): the luma samples, then U, then V, packed into words (4 / PB
 // samples each).
@@ -3408,7 +3407,7 @@ void k_sdiag_e3_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, unifo
     fix_kernel<uint, 2, 2, 3, SrcN>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
 }
 
-// the slice search (meander=true) of the other block geometries (EV as k_search_fix<EV>: 0 any, 2 / 3 16x16 with 8x8 /
+// the slice search (meander=true) of the other block geometries (EV: 0 any, 2 / 3 16x16 with 8x8 /
 // 8x16 chroma, 4 luma blocks of 8 rows, 5 32x32 luma); srcw: the source planes as words; rw32 / rw64: the 16
 // sub-pel planes of Y, U, V (index 16 * plane + sub, unused entries null)
 [shader("compute")]

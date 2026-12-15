@@ -28,11 +28,6 @@ struct SplatCtx
     bool bwd_toward, bool refine, const float *bias) = 0;
   virtual int frame_start(int p, double d, double strength, double *d_adj) = 0;
   virtual int frame_finish(void *const out[3], const int out_pitch_bytes[3]) = 0;
-  int frame(int p, double d, double strength, void *const out[3], const int out_pitch_bytes[3], double *d_adj)
-  {
-    const int rc = frame_start(p, d, strength, d_adj);
-    return rc ? rc : frame_finish(out, out_pitch_bytes);
-  }
 };
 
 namespace splat_exact { SplatCtx *ctx_new(const MvCudaSplatParams &p); }

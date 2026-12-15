@@ -202,16 +202,6 @@ extern "C" int mvcuda_splat_ctx_source(void *ctx, int q, const void *const plane
   return static_cast<SplatCtx *>(ctx)->source(q, planes, pitch_bytes);
 }
 
-extern "C" int mvcuda_splat_ctx_frame(void *ctx, int p, double d, double strength, void *const out[3],
-  const int out_pitch_bytes[3], double *d_adj)
-{
-  if (!ctx || !out || !out_pitch_bytes)
-    return -4;
-  if (!mvc::use_device())
-    return -1;
-  return static_cast<SplatCtx *>(ctx)->frame(p, d, strength, out, out_pitch_bytes, d_adj);
-}
-
 extern "C" int mvcuda_splat_ctx_frame_start(void *ctx, int p, double d, double strength, double *d_adj)
 {
   if (!ctx)

@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cstdint>
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "mvc_slang_prelude_search.h"
 #include "search_wave_slang.cu"
@@ -83,10 +82,3 @@ namespace mvc_slang_wave
     mvg::dispatch_coop(k, dim3(c.grid), dim3(128), st, a);
   }
 }
-#else
-namespace mvc_slang_wave
-{
-  void wave(int, int, int, int, bool, cudaStream_t, const WaveCallArg &, const void *const *, const void *const[W_REFS], int *,
-    int *, int *) {}
-}
-#endif

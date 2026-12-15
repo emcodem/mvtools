@@ -1,7 +1,6 @@
 // Host launchers of the Slang MAnalyse helper kernels (Sources/slang/search_aux.slang), see mvcuda_search_slang.h
 #include "mvcuda_search_slang.h"
 
-#ifdef MVC_SLANG
 #include "mvg.h"
 #include "mvc_slang_prelude_search.h"
 #include "search_aux_slang.cu"
@@ -22,10 +21,3 @@ namespace mvc_slang_search
     mvg::dispatch(MVG_KERNEL(k_pay_out_s), dim3(groups), dim3(256), st, a);
   }
 }
-#else
-namespace mvc_slang_search
-{
-  void pay_init(cudaStream_t, int, int *, int, const PayHeaderArg &, int *) {}
-  void pay_out(cudaStream_t, int, int *, int *, int) {}
-}
-#endif
