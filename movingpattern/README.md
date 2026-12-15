@@ -18,17 +18,17 @@ MovingPattern(int "width" = 1920, int "height" = 1080, string "pixel_type" = "YU
 
 | argument | default | what it does |
 | --- | --- | --- |
-| `width`, `height` | 1920, 1080 | picture size; a multiple of the chroma subsampling (interlaced: height a multiple of twice the vertical subsampling) |
+| `width`, `height` | 1920, 1080 | picture size, at least 16 x 16; a multiple of the chroma subsampling (interlaced: height a multiple of twice the vertical subsampling) |
 | `pixel_type` | `"YUV422P10"` | planar YUV 4:2:0 / 4:2:2 / 4:4:4 or Y, 8, 10, 12 or 16 bit (`"YUV420P8"` / `"YV12"`, `"YUV422P10"`, `"YUV444P16"`, `"Y10"`, ...) |
 | `fps_num`, `fps_den` | 25, 1 | frame rate (frames, not fields) |
 | `scan` | `"tff"` | `"tff"` / `"bff"`: interlaced, each field at its own instant (top or bottom field first); `"p"`: progressive |
-| `frames` | `period` | length of the clip; the content repeats every `period` frames |
+| `frames` | `period` | length of the clip; the content repeats every `period` frames. A shorter clip still generates the whole period (the cut is at half the period): for short test clips give a short `period` too |
 | `period` | 4 s of frames | frames generated (and kept, see `storage`); at least 2 |
 | `pattern` | `"motion"` | the content, see below |
 | `storage` | `"memory"` | `"memory"`: the whole period is generated when the clip is created (on all threads) and kept in RAM; frames are returned without copying. `"disk"`: generated into a file in the OS temp folder and read back per frame; the file is removed when the clip is destroyed, and by the OS if the process ends without that (Windows: delete-on-close; Linux: unlinked right after creation). `"none"`: every frame is rendered when it is requested |
 | `matrix`, `primaries`, `transfer` | 1, 1, 1 | frame properties `_Matrix`, `_Primaries`, `_Transfer` (ITU-T H.273 codes; 1 = BT.709). They label the clip; the content is the same |
-| `range` | 1 | `_ColorRange`: 1 limited (luma 16-235, chroma 16-240 at 8 bit, scaled for higher depths), 0 full |
-| `chroma_location` | 0 | `_ChromaLocation` of subsampled formats (0 left, 1 centre, 2 top left, 3 top, 4 bottom left, 5 bottom); horizontal centre siting (1, 3, 5) moves the chroma samples half a luma sample to the right |
+| `range` | 1 | `_ColorRange` (0 or 1): 1 limited (luma 16-235, chroma 16-240 at 8 bit, scaled for higher depths), 0 full |
+| `chroma_location` | 0 | `_ChromaLocation` of subsampled formats, 0..5 (0 left, 1 centre, 2 top left, 3 top, 4 bottom left, 5 bottom); horizontal centre siting (1, 3, 5) moves the chroma samples half a luma sample to the right |
 | `sar_num`, `sar_den` | 1, 1 | `_SARNum`, `_SARDen` |
 | `seed` | 1 | other textures and block patterns |
 | `threads` | 0 | threads for generating the period (0: all) |

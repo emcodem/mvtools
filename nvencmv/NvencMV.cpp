@@ -7,8 +7,9 @@
 // The output is a one-level vector clip in MAnalyse's format (as CudaNVOFAnalyse's): MRecalculate, MFlowFps, MDegrain,
 // MCompensate of any MVTools2 build accept it. It takes the plain clip, not a super clip. Input frames may be ordinary
 // frames (uploaded once per picture) or token frames of the Cuda* filters. The device work runs in the process's GPU
-// library (next to this plugin, the one mvtools2 / cudafilters load): mvtools_cuda, or mvtools_gpu (Vulkan) with
-// mvtools_nvhw beside it for the encoder; NVENC needs Pascal (GTX 10xx) or newer. Token frames are used in place.
+// library (next to this plugin, the one mvtools2 / cudafilters load): mvtools_gpu (Vulkan) with mvtools_nvhw beside
+// it for the encoder (the CUDA reference library has no encoder entry and reports NVENC as unavailable); NVENC needs
+// Pascal (GTX 10xx) or newer. Token frames are used in place.
 // NOT MAnalyse's search and not bit-exact with anything: an encoder's block matching plus our candidate selection, made
 // for experiments with every engine option (see the parameter list in AvisynthPluginInit3).
 
@@ -216,7 +217,7 @@ namespace
     static const char *reason_text(int r)
     {
       static const char *t[REASONS] = { "NVENC failed or no session could be opened (see the mvcuda nvenc line)",
-        "an input frame was evicted and could not be made again", "CUDA error", "bad arguments", "other error" };
+        "an input frame was evicted and could not be made again", "GPU error or out of GPU / host memory", "bad arguments", "other error" };
       return t[r];
     }
     static const int HEADER = 256;
@@ -348,8 +349,13 @@ namespace
       std::memcpy(&hs, base, sizeof(int));
       MVAnalysisData ad;
       std::memcpy(&ad, base + sizeof(int), sizeof(ad));
+      const long long words = f->GetRowSize() / 4, nb = (long long)ad.nBlkX * ad.nBlkY;
+      if (hs < 4 || hs % 4 || hs / 4 + 2 > words || nb < 1)
+        env->ThrowError("CudaNVENCAnalyse: hintclip frame %d is not an MVTools vector frame", n);
       const int *p = reinterpret_cast<const int *>(base + hs);
-      const int total = p[0], nb = ad.nBlkX * ad.nBlkY;
+      const int total = p[0];
+      if (total < 3 * nb + 2 || hs / 4 + (long long)total > words)
+        env->ThrowError("CudaNVENCAnalyse: hintclip frame %d is not an MVTools vector frame", n);
       const int *v = p + total - 3 * nb; // finest level: the last one
       const bool valid = p[1] != 0;
       const int sx = ad.nBlkSizeX - ad.nOverlapX, sy = ad.nBlkSizeY - ad.nOverlapY;
@@ -389,9 +395,16 @@ namespace
       PVideoFrame f = fallback(env)->GetFrame(n, env);
       const int *src = reinterpret_cast<const int *>(f->GetReadPtr());
       const int hs = src[0];
-      const int *p = src + hs / 4;
-      const int total = p[0];
       const int lvl0 = 3 * _ad.nBlkX * _ad.nBlkY + 1;
+      // the finest level is the last one and starts with its own size word: MAnalyse must have made the block count
+      // this filter reports (another mvtools2 build could count blocks differently)
+      const long long words = f->GetRowSize() / 4;
+      const bool head_ok = hs >= 4 && hs % 4 == 0 && hs / 4 + 2 <= words;
+      const int *p = src + (head_ok ? hs / 4 : 0);
+      const int total = head_ok ? p[0] : 0;
+      if (!head_ok || total < lvl0 + 2 || hs / 4 + (long long)total > words || p[total - lvl0] != lvl0)
+        env->ThrowError("CudaNVENCAnalyse: the MAnalyse fallback made another vector layout (%d x %d blocks expected); "
+                        "use the mvtools2 of this release", _ad.nBlkX, _ad.nBlkY);
       payload[0] = _words;
       payload[1] = p[1];
       std::memcpy(payload + 2, p + total - lvl0, (size_t)lvl0 * sizeof(int));
@@ -475,11 +488,10 @@ namespace
       }
       _scale = _ep.half ? 2 : 1;
       CudaLib::get().nvenc_grid(svi.width, svi.height, _ep.codec, _ep.half, &_gw, &_gh);
-      {
-        const int W = ((((svi.width + _scale - 1) / _scale) + 1) & ~1), H = ((((svi.height + _scale - 1) / _scale) + 1) & ~1);
-        _mbw = (W + 15) / 16;
-        _mbh = (H + 15) / 16;
-      }
+      // the H.264 grid has two 8x8 cells per 16x16 macroblock, so the macroblock count (the hint array the library
+      // sizes) comes from the library's grid; hints are refused for HEVC below
+      _mbw = _gw / 2;
+      _mbh = _gh / 2;
       _ep.hints = (_temporal ? 2 : 0) + (_hintclip ? 2 : 0);
       if (_ep.hints && _ep.codec)
         env->ThrowError("CudaNVENCAnalyse: hints (temporal, hintclip) work with codec=\"h264\" only");
@@ -488,12 +500,15 @@ namespace
         const VideoInfo &hv = _hintclip->GetVideoInfo();
         if (hv.num_frames < svi.num_frames)
           env->ThrowError("CudaNVENCAnalyse: hintclip is shorter than the clip");
+        // a vector clip is one RGB row of header + payload: test the size before reading the header
+        if (!hv.IsRGB() || hv.BytesFromPixels(hv.width) < (int)(sizeof(int) + sizeof(MVAnalysisData)))
+          env->ThrowError("CudaNVENCAnalyse: hintclip is not an MVTools vector clip");
         PVideoFrame f = _hintclip->GetFrame(0, env);
         int hs = 0;
         MVAnalysisData ad;
         std::memcpy(&hs, f->GetReadPtr(), sizeof(int));
         std::memcpy(&ad, f->GetReadPtr() + sizeof(int), sizeof(ad));
-        if (hv.IsRGB() == false || hs < (int)(sizeof(int) + sizeof(ad)) || ad.nMagicKey != MVAnalysisData::MOTION_MAGIC_KEY)
+        if (hs < (int)(sizeof(int) + sizeof(ad)) || ad.nMagicKey != MVAnalysisData::MOTION_MAGIC_KEY)
           env->ThrowError("CudaNVENCAnalyse: hintclip is not an MVTools vector clip");
         if (ad.nWidth != svi.width || ad.nHeight != svi.height)
           env->ThrowError("CudaNVENCAnalyse: hintclip was made for another picture size");
@@ -714,6 +729,10 @@ namespace
       const int xr = 1 << svi.GetPlaneWidthSubsampling(PLANAR_U), yr = 1 << svi.GetPlaneHeightSubsampling(PLANAR_U);
       if (ox % xr || oy % yr)
         env->ThrowError("CudaNVENCAnalyse: wrong overlap for the colorspace subsampling");
+      // as MAnalyse: the chroma block (block size / subsampling) of the chroma SADs must be whole
+      if (chroma && (bx % xr || by % yr))
+        env->ThrowError("CudaNVENCAnalyse: block size %dx%d is not a multiple of the chroma subsampling (%dx%d), use chroma=false or "
+                        "another block size", bx, by, xr, yr);
     }
     std::string why;
     if (!usable(ep.codec, why))

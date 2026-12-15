@@ -347,6 +347,19 @@ namespace
 #endif
     }
 
+    void close_temp()
+    {
+#ifdef _WIN32
+      if (file_ != INVALID_HANDLE_VALUE)
+        CloseHandle(file_);
+      file_ = INVALID_HANDLE_VALUE;
+#else
+      if (file_ >= 0)
+        close(file_);
+      file_ = -1;
+#endif
+    }
+
     bool file_io(bool write, void *data, size_t bytes, uint64_t offset) const
     {
 #ifdef _WIN32
@@ -444,8 +457,13 @@ namespace
       matrix_ = args[10].AsInt(1);
       primaries_ = args[11].AsInt(1);
       transfer_ = args[12].AsInt(1);
-      full_ = args[13].AsInt(1) == 0;
-      chroma_loc_ = args[14].AsInt(sub_h_ ? 0 : 0);
+      const int range = args[13].AsInt(1);
+      if (range != 0 && range != 1)
+        env->ThrowError("MovingPattern: range must be 0 (full) or 1 (limited)");
+      full_ = range == 0;
+      chroma_loc_ = args[14].AsInt(0);
+      if (chroma_loc_ < 0 || chroma_loc_ > 5)
+        env->ThrowError("MovingPattern: chroma_location must be 0..5");
       sar_n_ = args[15].AsInt(1);
       sar_d_ = args[16].AsInt(1);
       seed_ = (uint32_t)args[17].AsInt(1);
@@ -498,20 +516,15 @@ namespace
             fail = true;
         });
         if (fail)
+        {
+          // a constructor that throws gets no destructor call: close (and so delete) the temp file here
+          close_temp();
           env->ThrowError("MovingPattern: writing the temp file failed (disk full?)");
+        }
       }
     }
 
-    ~MovingPattern()
-    {
-#ifdef _WIN32
-      if (file_ != INVALID_HANDLE_VALUE)
-        CloseHandle(file_);
-#else
-      if (file_ >= 0)
-        close(file_);
-#endif
-    }
+    ~MovingPattern() { close_temp(); }
 
     PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
     {
