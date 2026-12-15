@@ -249,12 +249,18 @@ namespace SPLAT_NS
 #endif
       return B.failed ? -2 : 0;
     }
-    // a picture's own pyramid (bands 0 .. L - 1 and the coarsest low-pass level L) in one buffer of pyr_floats()
+    // a picture's own pyramid (bands 0 .. L - 1 and the coarsest low-pass level L) in one buffer of pyr_floats();
+    // each level starts on a 256-byte boundary (an odd 3 x width x height of a level, e.g. at 719x433, would leave the next level
+    // misaligned for vector loads and for storage-buffer offsets, which devices may require up to 256 bytes)
+    static size_t pyr_level_floats(int w, int h)
+    {
+      return ((size_t)3 * w * h + 63) & ~(size_t)63;
+    }
     size_t pyr_floats() const
     {
       size_t n = 0;
       for (int i = 0; i <= L; i++)
-        n += (size_t)3 * lw[i] * lh[i];
+        n += pyr_level_floats(lw[i], lh[i]);
       return n;
     }
     void pyr_ptrs(float *base, float **band) const
@@ -262,7 +268,7 @@ namespace SPLAT_NS
       for (int i = 0; i <= L; i++)
       {
         band[i] = base;
-        base += (size_t)3 * lw[i] * lh[i];
+        base += pyr_level_floats(lw[i], lh[i]);
       }
     }
   };
