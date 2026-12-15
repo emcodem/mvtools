@@ -98,8 +98,10 @@ namespace dynlib
   constexpr const char *nvhw_lib_name = "libmvtools_nvhw.so";
 #endif
 
-  // nullptr when the library cannot be loaded. A bare file name searches the system's library path. Libraries are never
-  // unloaded: their functions stay in use until the process ends.
+  // nullptr when the library cannot be loaded. A bare file name (the driver's libraries) searches the system's library
+  // path: on Windows only the system folder (System32), never the host application's folder or the current directory,
+  // where a file of that name would be loaded in place of the driver's. Libraries are never unloaded: their functions
+  // stay in use until the process ends.
   //
   // Contract for every lazily loaded dependency (mvtools_cuda, NVOFA, NVENC, ...): a missing or broken library must never
   // hang or crash the host, only switch the caller to its fallback. Hence:
@@ -113,7 +115,8 @@ namespace dynlib
 #ifdef _WIN32
     DWORD old_mode = 0;
     const BOOL mode_set = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
-    HMODULE m = LoadLibraryW(path.c_str());
+    HMODULE m = path.has_parent_path() ? LoadLibraryW(path.c_str())
+                                       : LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     const DWORD err = GetLastError();
     if (mode_set)
       SetThreadErrorMode(old_mode, nullptr);

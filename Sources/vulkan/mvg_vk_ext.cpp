@@ -51,9 +51,10 @@ namespace mvg
 #ifdef _WIN32
         // Win32 exports: a driver may keep one handle per memory object / semaphore and return it on every export call
         // (seen on NVIDIA: the same value each time); a receiver closing it would break the later exports. So every
-        // export hands out a duplicate the receiver owns. The driver's handle is kept per object (key) and never
-        // closed by us, unless the driver makes a new handle per call (found out once per kind: two calls, two values),
-        // then that one is handed out as it is.
+        // export hands out a duplicate the receiver owns. The driver's handle is kept per object (key) and closed when
+        // the object goes (it is the application's NT handle: it stays open after vkFreeMemory / vkDestroySemaphore
+        // and would leak one handle per freed object), unless the driver makes a new handle per call (found out once
+        // per kind: two calls, two values), then that one is handed out as it is.
         struct DrvHandles
         {
           std::mutex m;
@@ -97,7 +98,11 @@ namespace mvg
         void forget_handle(uint64_t key)
         {
           std::lock_guard<std::mutex> lk(DH().m);
-          DH().h.erase(key);
+          auto it = DH().h.find(key);
+          if (it == DH().h.end())
+            return;
+          CloseHandle(it->second);
+          DH().h.erase(it);
         }
         constexpr uint64_t SEM_KEY = 1ull << 63;
 #endif
@@ -108,7 +113,7 @@ namespace mvg
         {
           uint64_t foreign_id;
           uint64_t addr;
-          size_t bytes;
+          size_t bytes; // the foreign allocation size (a hit with another size is another allocation)
         };
         struct Cache
         {
@@ -233,32 +238,17 @@ namespace mvg
         out.handle_type = OUR_TYPE;
         out.mem_id = b.mem_id;
         out.alloc_size = b.mem_size;
+        out.dedicated = b.dedicated ? 1 : 0;
         out.offset = off;
         out.size = size;
         return true;
       }
 
-      void *import_buffer(const MvgExtBuf &b)
+      namespace
       {
-        Cache &c = C();
-        size_t total = 0;
-        void *res = nullptr;
+        // (lock held) imports a foreign allocation into the cache; takes b.handle; nullptr on failure
+        void *import_locked(Cache &c, const MvgExtBuf &b)
         {
-          std::lock_guard<std::mutex> lk(c.m);
-          auto it = c.by_id.find(b.mem_id);
-          if (it != c.by_id.end())
-          {
-            // imported already: the new handle is surplus
-            close_handle(b.handle_type, b.handle);
-            c.lru.splice(c.lru.begin(), c.lru, it->second);
-            c.stats.hits++;
-            return b.offset + b.size <= it->second->bytes ? (void *)(uintptr_t)(it->second->addr + b.offset) : nullptr;
-          }
-          if (b.handle_type != OUR_TYPE || !device() || b.offset + b.size > b.alloc_size)
-          {
-            close_handle(b.handle_type, b.handle);
-            return nullptr;
-          }
           core::ExtMem em;
           em.vk_handle_type = MEM_TYPE;
           em.import_size = (size_t)b.alloc_size;
@@ -292,17 +282,54 @@ namespace mvg
             drop(c, std::prev(c.lru.end()));
             c.stats.evictions++;
           }
-          total = c.bytes;
-          res = (void *)(uintptr_t)(nb.addr + b.offset);
+          return (void *)(uintptr_t)(nb.addr + b.offset);
         }
-        if (c.hook)
-          c.hook(total);
+      }
+
+      void *import_buffer(const MvgExtBuf &b)
+      {
+        Cache &c = C();
+        std::function<void(size_t)> hook; // a copy taken under the lock, called after it when the bytes changed
+        size_t total = 0;
+        void *res = nullptr;
+        {
+          std::lock_guard<std::mutex> lk(c.m);
+          bool changed = false;
+          auto it = c.by_id.find(b.mem_id);
+          if (it != c.by_id.end() && it->second->bytes != (size_t)b.alloc_size)
+          {
+            // the id names another allocation now (the exporter freed the old one and reused the id): stale import
+            drop(c, it->second);
+            changed = true;
+            it = c.by_id.end();
+          }
+          if (it != c.by_id.end())
+          {
+            // imported already: the new handle is surplus
+            close_handle(b.handle_type, b.handle);
+            c.lru.splice(c.lru.begin(), c.lru, it->second);
+            c.stats.hits++;
+            res = b.offset + b.size <= it->second->bytes ? (void *)(uintptr_t)(it->second->addr + b.offset) : nullptr;
+          }
+          else if (b.handle_type != OUR_TYPE || !device() || b.offset + b.size > b.alloc_size)
+            close_handle(b.handle_type, b.handle);
+          else if ((res = import_locked(c, b)) != nullptr)
+            changed = true;
+          if (changed)
+          {
+            total = c.bytes;
+            hook = c.hook;
+          }
+        }
+        if (hook)
+          hook(total);
         return res;
       }
 
       bool release_import(uint64_t foreign_mem_id)
       {
         Cache &c = C();
+        std::function<void(size_t)> hook;
         size_t total;
         {
           std::lock_guard<std::mutex> lk(c.m);
@@ -311,24 +338,27 @@ namespace mvg
             return false;
           drop(c, it->second);
           total = c.bytes;
+          hook = c.hook;
         }
-        if (c.hook)
-          c.hook(total);
+        if (hook)
+          hook(total);
         return true;
       }
 
       void clear_imports()
       {
         Cache &c = C();
+        std::function<void(size_t)> hook;
         {
           std::lock_guard<std::mutex> lk(c.m);
           if (c.lru.empty())
             return;
           while (!c.lru.empty())
             drop(c, c.lru.begin());
+          hook = c.hook;
         }
-        if (c.hook)
-          c.hook(0);
+        if (hook)
+          hook(0);
       }
 
       void set_import_budget(size_t bytes)

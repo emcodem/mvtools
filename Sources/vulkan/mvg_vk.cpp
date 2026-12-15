@@ -44,10 +44,17 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <new>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#include <process.h> // _getpid
+#else
+#include <unistd.h> // getpid
+#endif
 
 extern const mvg::vk::KernelTable *const mvg_vk_tables[];
 extern const int mvg_vk_ntables;
@@ -75,6 +82,7 @@ namespace
     bool sys = false;     // in system memory (not device-local): the device reaches it over the bus
     uint64_t mem_id = 0;  // stable id of the allocation (unique in the process)
     size_t mem_size = 0;  // size of the device memory allocation
+    bool dedicated = false; // the memory is a dedicated allocation of buf (VkMemoryDedicatedAllocateInfo)
   };
 
   struct Staging : Alloc
@@ -95,6 +103,8 @@ namespace
     bool ok = false;
     bool gen = false;   // k is a general entry point run with the specialization constants sc (see g1_general)
     uint32_t sc[4] = {};
+    std::mutex mk;     // held while the pipeline is made (pipe_for: one thread compiles it, the others wait for it)
+    bool made = false; // (mk) k, ok and the pipeline are set
   };
 
   struct Dev
@@ -132,24 +142,29 @@ namespace
     bool pc_ubo = false;   // kernels that index push-constant arrays at run time read them from a uniform buffer
     uint32_t mt_dev = 0, mt_host = 0;
     uint32_t max_push = 128, max_push_desc = 32;
+    VkDeviceSize max_buffer = 0; // VkPhysicalDeviceVulkan13Properties::maxBufferSize (0: not known)
+    uint32_t min_sg = 0, max_sg = 0, max_wg_sg = 0; // min/maxSubgroupSize, maxComputeWorkgroupSubgroups (sub_ctl)
     std::mutex qmu[8]; // queue submissions
     std::mutex amu; // allocation maps
     std::map<uint64_t, Alloc *> by_addr;    // device buffers by device address
     std::map<uintptr_t, Alloc *> by_host;   // page-locked host buffers by host address
-    std::mutex kmu; // pipelines
+    std::shared_mutex kmu; // the pipeline maps (not held while a pipeline compiles: Pipe::mk)
     std::unordered_map<std::string, Pipe *> pipes;
     std::unordered_map<const char *, Pipe *> pipes_by_ptr;
     VkPipelineCache pcache = VK_NULL_HANDLE;
     std::string pcache_path;
     std::atomic<bool> pcache_dirty{ false };
-    std::chrono::steady_clock::time_point pcache_saved;
+    std::mutex pcmu; // writing the pipeline cache file
+    std::chrono::steady_clock::time_point pcache_saved; // (pcmu)
     std::mutex smu; // staging pool
     std::vector<Staging *> stage_free[2]; // [up]
     std::mutex qsmu; // query slots
     VkQueryPool qpool = VK_NULL_HANDLE;
     std::vector<uint32_t> qfree;
-    std::mutex stmu; // all streams
+    std::mutex stmu; // all streams, and their pin counts (MvgVkStream::pins)
     std::set<MvgVkStream *> streams;
+    std::condition_variable stcv; // a pin count fell to 0
+    std::atomic<uint64_t> next_sid{ 1 };
     Alloc dummy;     // bound for null buffer arguments
     std::atomic<bool> lost{ false };
   };
@@ -186,7 +201,18 @@ namespace
   bool ready()
   {
     static std::once_flag once;
-    std::call_once(once, [] { D().ok = init_device(); });
+    // an exception (out of memory) must not leave through the C entry points that call this
+    std::call_once(once, [] {
+      try
+      {
+        D().ok = init_device();
+      }
+      catch (...)
+      {
+        D().ok = false;
+        D().why = "Vulkan initialisation failed (exception)";
+      }
+    });
     return D().ok && !D().lost;
   }
 
@@ -235,7 +261,16 @@ namespace
     const auto limit = fs::file_time_type::clock::now() - std::chrono::hours(24 * 30);
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
     {
-      const std::string nm = it->path().filename().string();
+      // (string() throws for a name the ANSI code page cannot hold; such a name is not one of ours)
+      std::string nm;
+      try
+      {
+        nm = it->path().filename().string();
+      }
+      catch (...)
+      {
+        continue;
+      }
       if (nm.size() != want || nm.compare(0, pre.size(), pre) != 0 || nm.compare(want - 4, 4, ".bin") != 0 ||
           nm[pre.size() + 8] != '_' || it->path() == fs::path(keep))
         continue;
@@ -268,11 +303,19 @@ namespace
   {
     Dev &d = D();
     a = Alloc();
+    // a size near SIZE_MAX (a negative size cast by the caller) fails instead of wrapping to a small buffer
+    if (bytes > SIZE_MAX - 255)
+      return false;
     a.size = (bytes + 255) / 256 * 256;
     if (!a.size)
       a.size = 256;
     if (ext && ext->import_info)
       a.size = ext->import_size;
+    if (d.max_buffer && a.size > d.max_buffer)
+    {
+      a = Alloc();
+      return false;
+    }
     VkBufferCreateInfo bi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     VkExternalMemoryBufferCreateInfo ebi{ VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
     bool dedicated = false;
@@ -292,8 +335,27 @@ namespace
       bi.queueFamilyIndexCount = 2;
       bi.pQueueFamilyIndices = fams;
     }
+    VkExternalBufferProperties ep{ VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES };
+    if (ext)
+    {
+      // the handle type must be exportable (or importable) for this buffer usage, else the allocation is refused
+      VkPhysicalDeviceExternalBufferInfo q{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO };
+      q.usage = bi.usage;
+      q.handleType = (VkExternalMemoryHandleTypeFlagBits)ext->vk_handle_type;
+      vkGetPhysicalDeviceExternalBufferProperties(d.pd, &q, &ep);
+      const VkExternalMemoryFeatureFlags f = ep.externalMemoryProperties.externalMemoryFeatures;
+      if (!(f & (ext->import_info ? VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT : VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)))
+      {
+        a = Alloc();
+        return false;
+      }
+      dedicated = (f & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
+    }
     if (vkCreateBuffer(d.dev, &bi, nullptr, &a.buf) != VK_SUCCESS)
+    {
+      a = Alloc();
       return false;
+    }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(d.dev, a.buf, &req);
     VkMemoryAllocateFlagsInfo fi{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO };
@@ -305,13 +367,6 @@ namespace
     VkMemoryDedicatedAllocateInfo mdi{ VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
     if (ext)
     {
-      VkPhysicalDeviceExternalBufferInfo q{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO };
-      q.usage = bi.usage;
-      q.handleType = (VkExternalMemoryHandleTypeFlagBits)ext->vk_handle_type;
-      VkExternalBufferProperties ep{ VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES };
-      vkGetPhysicalDeviceExternalBufferProperties(d.pd, &q, &ep);
-      dedicated = (ep.externalMemoryProperties.externalMemoryFeatures &
-        VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
       const void *chain = &fi;
       if (dedicated)
       {
@@ -364,6 +419,7 @@ namespace
     a.sys = !(d.mp.memoryTypes[ai.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     a.mem_id = ++g_mem_ids;
     a.mem_size = (size_t)ai.allocationSize;
+    a.dedicated = dedicated;
     return true;
   }
 
@@ -447,12 +503,13 @@ namespace
     off = a - it->first;
     return it->second;
   }
-  // the last dispatches (kernel, queue, stream timeline value it will signal), for the device-loss report
+  // the last dispatches (kernel, queue, stream timeline value it will signal), for the device-loss report (written by
+  // every launching thread: each field on its own, relaxed; a line may mix two dispatches)
   struct RecentDispatch
   {
-    const char *name;
-    int queue;
-    uint64_t value;
+    std::atomic<const char *> name{ nullptr };
+    std::atomic<int> queue{ 0 };
+    std::atomic<uint64_t> value{ 0 };
   };
   RecentDispatch g_recent[64];
   std::atomic<uint32_t> g_recent_n{ 0 };
@@ -506,8 +563,9 @@ namespace
     for (uint32_t i = n > 64 ? n - 64 : 0; i < n; i++)
     {
       const RecentDispatch &r = g_recent[i % 64];
-      std::fprintf(stderr, "mvtools_gpu:   recent dispatch %u: %s queue %d value %llu\n", i, r.name ? r.name : "?", r.queue,
-        (unsigned long long)r.value);
+      const char *nm = r.name.load(std::memory_order_relaxed);
+      std::fprintf(stderr, "mvtools_gpu:   recent dispatch %u: %s queue %d value %llu\n", i, nm ? nm : "?",
+        r.queue.load(std::memory_order_relaxed), (unsigned long long)r.value.load(std::memory_order_relaxed));
     }
     std::fflush(stderr);
   }
@@ -589,12 +647,16 @@ static std::atomic<bool> g_merge_lane{ false };
 struct MvgVkStream
 {
   std::mutex m;
-  int qi = 0; // its queue (Dev::q); with MVG_VK_QROLES chosen per submission
-  bool analysis = false; // leased analysis stream (long submissions); the others are short-work streams
+  uint64_t id = 0; // distinct per stream of the process (events name their stream by it)
+  int pins = 0;    // (Dev::stmu) users outside the stream set (sync_all, the event calls): destroy waits for 0
+  bool bad = false; // a submission failed: the stream records and submits nothing more (every call on it fails)
+  // qi, analysis and submitted are written under m and also read by other streams' submissions (pick_queue)
+  std::atomic<int> qi{ 0 }; // its queue (Dev::q); with MVG_VK_QROLES chosen per submission
+  std::atomic<bool> analysis{ false }; // leased analysis stream (long submissions); the others are short-work streams
   bool merge_lane = false; // the chain merger's stream: the last queue
   VkCommandPool pool = VK_NULL_HANDLE;
   VkSemaphore tl = VK_NULL_HANDLE;
-  uint64_t submitted = 0; // value signalled by the last submission
+  std::atomic<uint64_t> submitted{ 0 }; // value signalled by the last submission
   VkCommandBuffer cb = VK_NULL_HANDLE; // recording
   int ncmd = 0;
   bool need_barrier = false;       // a command was recorded since the command buffer began
@@ -666,7 +728,12 @@ struct MvgVkStream
     if (inflight.empty())
       return;
     uint64_t done = 0;
-    vkGetSemaphoreCounterValue(D().dev, tl, &done);
+    const VkResult r = vkGetSemaphoreCounterValue(D().dev, tl, &done);
+    if (r != VK_SUCCESS)
+    {
+      vkfail(r); // (a lost device is noted here too)
+      return;
+    }
     while (!inflight.empty() && inflight.front().value <= done)
     {
       prof_collect(inflight.front().prof);
@@ -680,6 +747,8 @@ struct MvgVkStream
   // (lock held) the command buffer being recorded, begun if needed; null on failure
   VkCommandBuffer rec()
   {
+    if (bad)
+      return VK_NULL_HANDLE;
     if (cb)
       return cb;
     if (!xpend.empty() && !xfer_flush()) // queued copies go first
@@ -696,15 +765,23 @@ struct MvgVkStream
       VkCommandBufferAllocateInfo ai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
       ai.commandPool = pool;
       ai.commandBufferCount = 1;
-      if (vkAllocateCommandBuffers(d.dev, &ai, &cb) != VK_SUCCESS)
+      if (const VkResult r = vkAllocateCommandBuffers(d.dev, &ai, &cb); r != VK_SUCCESS)
       {
+        vkfail(r);
         cb = VK_NULL_HANDLE;
         return cb;
       }
     }
     VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cb, &bi);
+    if (const VkResult r = vkBeginCommandBuffer(cb, &bi); r != VK_SUCCESS)
+    {
+      // nothing recorded yet: the command buffer goes back, the stream stays usable
+      vkfail(r);
+      spare.push_back(cb);
+      cb = VK_NULL_HANDLE;
+      return cb;
+    }
     // stream 0 (CUDA's legacy default stream, ordered with everything) and MVG_VK_CB_BARRIER=1: everything submitted
     // before on this queue is done and visible first. Other streams are ordered only after their own previous
     // submission (a wait on the stream's timeline in submit) and after the events they wait for, so streams sharing a
@@ -800,7 +877,7 @@ struct MvgVkStream
     if (roles && d.nq >= 2 && merge_lane)
       return d.nq - 1;
     if (!roles || d.nq < 2 || !analysis)
-      return roles && d.nq >= 2 ? 0 : qi;
+      return roles && d.nq >= 2 ? 0 : qi.load();
     // with the merger: queues 1 .. nq - 2 (none with 2 queues: queue 0, next to the short work)
     const int last = g_merge_lane.load() ? d.nq - 2 : d.nq - 1;
     if (last < 1)
@@ -812,9 +889,8 @@ struct MvgVkStream
         if (o != this && o->analysis && o->submitted)
         {
           uint64_t done = 0;
-          vkGetSemaphoreCounterValue(d.dev, o->tl, &done);
-          if (done < o->submitted)
-            busy[o->qi]++;
+          if (vkGetSemaphoreCounterValue(d.dev, o->tl, &done) == VK_SUCCESS && done < o->submitted)
+            busy[o->qi.load()]++;
         }
     }
     int best = 1;
@@ -823,10 +899,36 @@ struct MvgVkStream
         best = q;
     return (busy[best] > 0 && busy[0] == 0) ? 0 : best;
   }
+  // (lock held) after a failed submission (vkQueueSubmit or what it needs): the recording and the queued copies can no
+  // longer go out in stream order, so they are dropped and the stream fails from now on (no later command may run
+  // without them). The ended command buffer goes back reset (recording into it again would be invalid); its staging
+  // memory is free again, as nothing of it was submitted
+  void poison(const char *what)
+  {
+    if (!bad)
+      std::fprintf(stderr, "mvtools_gpu: a stream failed (%s): its work is dropped and its later calls fail\n", what);
+    bad = true;
+    if (cb)
+    {
+      vkResetCommandBuffer(cb, 0);
+      spare.push_back(cb);
+      cb = VK_NULL_HANDLE;
+    }
+    for (Staging *s : rec_stage)
+      stage_put(s);
+    rec_stage.clear();
+    rec_prof.clear();
+    cur = nullptr;
+    xpend.clear();
+    waits.clear();
+    sigs.clear();
+  }
   // (lock held) submits the recording; false on failure
   bool submit()
   {
     Dev &d = D();
+    if (bad)
+      return false;
     // copies queued for a copy engine are the submission (nothing is recorded behind them: rec flushes them first)
     if (!xpend.empty())
       return xfer_flush();
@@ -837,14 +939,19 @@ struct MvgVkStream
     // results are visible to the host once the timeline value is reached
     barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
       VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT);
-    vkEndCommandBuffer(cb);
+    if (const VkResult r = vkEndCommandBuffer(cb); r != VK_SUCCESS)
+    {
+      vkfail(r);
+      poison("vkEndCommandBuffer");
+      return false;
+    }
     const uint64_t value = submitted + 1;
     std::vector<VkSemaphore> ws;
     std::vector<uint64_t> wv;
     std::vector<VkPipelineStageFlags> wst;
     // MVG_VK_SYNC_ALL=N (diagnostics): the first N submissions of the process also wait for the latest submission of
     // every other stream (a full cross-queue order at start-up, to bisect a missing dependency); the other streams'
-    // submitted values are read without their locks (8-byte aligned reads; a value read stale only waits for less)
+    // submitted values are read without their locks (atomic; a value read stale only waits for less)
     static const long sync_all_n = std::getenv("MVG_VK_SYNC_ALL") ? std::atol(std::getenv("MVG_VK_SYNC_ALL")) : 0;
     static std::atomic<long> sync_all_done{ 0 };
     if (sync_all_n > 0 && sync_all_done.fetch_add(1) < sync_all_n)
@@ -854,21 +961,18 @@ struct MvgVkStream
         if (o != this && o->submitted)
         {
           ws.push_back(o->tl);
-          wv.push_back(o->submitted);
+          wv.push_back(o->submitted.load());
           wst.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         }
     }
-    // in-stream order: after this stream's previous submission (unless it has finished already)
+    // in-stream order: after this stream's previous submission, also when it has finished already: the wait is what
+    // makes its writes visible to this submission (which may run on another queue); a host read of the timeline value
+    // does not (a wait on a reached value costs next to nothing)
     if (submitted)
     {
-      uint64_t done = 0;
-      vkGetSemaphoreCounterValue(d.dev, tl, &done);
-      if (done < submitted)
-      {
-        ws.push_back(tl);
-        wv.push_back(submitted);
-        wst.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-      }
+      ws.push_back(tl);
+      wv.push_back(submitted.load());
+      wst.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     }
     for (auto &w : waits)
     {
@@ -904,17 +1008,19 @@ struct MvgVkStream
     si.signalSemaphoreCount = sigs.empty() ? 1 : (uint32_t)ss.size();
     si.pSignalSemaphores = sigs.empty() ? &tl : ss.data();
     VkResult r;
-    qi = pick_queue();
+    const int q = pick_queue();
+    qi = q;
     {
       // one lock around every vkQueueSubmit of all queues (workaround for a driver problem with concurrent submits to
       // several queues); MVG_VK_SUBMIT_LOCK=0: one lock per queue
       static const bool one_lock = !std::getenv("MVG_VK_SUBMIT_LOCK") || std::atoi(std::getenv("MVG_VK_SUBMIT_LOCK")) != 0;
-      std::lock_guard<std::mutex> lk(d.qmu[one_lock ? 0 : qi]);
-      r = vkQueueSubmit(d.q[qi], 1, &si, VK_NULL_HANDLE);
+      std::lock_guard<std::mutex> lk(d.qmu[one_lock ? 0 : q]);
+      r = vkQueueSubmit(d.q[q], 1, &si, VK_NULL_HANDLE);
     }
     if (r != VK_SUCCESS)
     {
       vkfail(r);
+      poison("vkQueueSubmit");
       return false;
     }
     waits.clear();
@@ -927,11 +1033,13 @@ struct MvgVkStream
     cb = VK_NULL_HANDLE;
     return true;
   }
-  // (lock held) after a command: submit every FLUSH_CMDS commands so the device starts early
-  void counted()
+  // (lock held) after a command: submit every FLUSH_CMDS commands so the device starts early; false when that
+  // submission failed (the command is lost: see poison)
+  bool counted()
   {
     if (++ncmd >= FLUSH_CMDS || env_on("MVG_VK_SYNC"))
-      submit();
+      return submit();
+    return true;
   }
   // (lock held) a copy over the bus on a copy engine (Dev::xq, Dev::nxq > 0): queued, then submitted with the copies
   // that follow it directly as one copy-engine submission (xfer_flush) after what this stream submitted and waits for,
@@ -939,15 +1047,18 @@ struct MvgVkStream
   // dst once that value is reached. false on failure
   bool xfer_copy(VkBuffer src, VkBuffer dst, const VkBufferCopy *rg, uint32_t n, bool host_read)
   {
-    if (cb && !submit()) // what is recorded goes first
+    if (bad || (cb && !submit())) // what is recorded goes first
       return false;
     xpend.push_back({ src, dst, std::vector<VkBufferCopy>(rg, rg + n), host_read });
     return true;
   }
-  // (lock held, nothing recorded) submits the queued copies (xpend) to a copy engine, in order, with the pending waits
+  // (lock held, nothing recorded) submits the queued copies (xpend) to a copy engine, in order, with the pending waits.
+  // On failure the stream fails from now on (poison): the copies cannot go out in order any more
   bool xfer_flush()
   {
     Dev &d = D();
+    if (bad)
+      return false;
     std::vector<XCopy> xs;
     xs.swap(xpend);
     recycle();
@@ -959,6 +1070,7 @@ struct MvgVkStream
       if (vkCreateCommandPool(d.dev, &pci, nullptr, &xpool) != VK_SUCCESS)
       {
         xpool = VK_NULL_HANDLE;
+        poison("copy-engine command pool");
         return false;
       }
     }
@@ -974,11 +1086,20 @@ struct MvgVkStream
       ai.commandPool = xpool;
       ai.commandBufferCount = 1;
       if (vkAllocateCommandBuffers(d.dev, &ai, &x) != VK_SUCCESS)
+      {
+        poison("copy-engine command buffer");
         return false;
+      }
     }
     VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(x, &bi);
+    if (const VkResult r = vkBeginCommandBuffer(x, &bi); r != VK_SUCCESS)
+    {
+      vkfail(r);
+      xspare.push_back(x);
+      poison("vkBeginCommandBuffer (copy engine)");
+      return false;
+    }
     bool host_read = false;
     for (size_t c = 0; c < xs.size(); c++)
     {
@@ -992,19 +1113,21 @@ struct MvgVkStream
     if (host_read)
       barrier(x, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
         VK_ACCESS_HOST_READ_BIT);
-    vkEndCommandBuffer(x);
+    if (const VkResult r = vkEndCommandBuffer(x); r != VK_SUCCESS)
+    {
+      vkfail(r);
+      vkResetCommandBuffer(x, 0);
+      xspare.push_back(x);
+      poison("vkEndCommandBuffer (copy engine)");
+      return false;
+    }
     const uint64_t value = submitted + 1;
     std::vector<VkSemaphore> ws;
     std::vector<uint64_t> wv;
-    if (submitted)
+    if (submitted) // (also when reached: see submit)
     {
-      uint64_t done = 0;
-      vkGetSemaphoreCounterValue(d.dev, tl, &done);
-      if (done < submitted)
-      {
-        ws.push_back(tl);
-        wv.push_back(submitted);
-      }
+      ws.push_back(tl);
+      wv.push_back(submitted.load());
     }
     for (auto &w : waits)
     {
@@ -1037,6 +1160,9 @@ struct MvgVkStream
     if (r != VK_SUCCESS)
     {
       vkfail(r);
+      vkResetCommandBuffer(x, 0); // ended, not submitted
+      xspare.push_back(x);
+      poison("vkQueueSubmit (copy engine)");
       return false;
     }
     waits.clear();
@@ -1048,8 +1174,10 @@ struct MvgVkStream
 
 struct MvgVkEvent
 {
-  MvgVkStream *s = nullptr;
-  uint64_t value = 0;
+  // the stream it was last recorded on (MvgVkStream::id, 0: none) and that stream's timeline value then. The stream may
+  // be destroyed before the event: pin_stream then finds none, and its work has finished (cudaStreamDestroy waits)
+  std::atomic<uint64_t> sid{ 0 };
+  std::atomic<uint64_t> value{ 0 };
   int slot = -1; // timestamp query slot (timing events)
 };
 
@@ -1067,7 +1195,21 @@ namespace
     wi.semaphoreCount = 1;
     wi.pSemaphores = &tl;
     wi.pValues = &v;
-    const VkResult r = vkWaitSemaphores(D().dev, &wi, UINT64_MAX);
+    // in slices: where no watchdog turns a hung GPU into a lost device (Linux), a wait that does not end says so once
+    // (with the last dispatch) and goes on waiting
+    VkResult r;
+    for (int slice = 0; (r = vkWaitSemaphores(D().dev, &wi, 20000000000ull)) == VK_TIMEOUT; slice++)
+    {
+      static std::atomic<bool> told{ false };
+      if (!slice && !told.exchange(true))
+      {
+        const uint32_t n = g_recent_n.load();
+        const char *nm = n ? g_recent[(n - 1) % 64].name.load(std::memory_order_relaxed) : nullptr;
+        std::fprintf(stderr, "mvtools_gpu: still waiting for the GPU after 20 s (timeline value %llu; last dispatch %s)\n",
+          (unsigned long long)v, nm ? nm : "none");
+        std::fflush(stderr);
+      }
+    }
     if (r != VK_SUCCESS)
     {
       vkfail(r);
@@ -1076,31 +1218,54 @@ namespace
     return true;
   }
 
+  // writes the pipeline cache file when pipelines were compiled since the last write; at most every 2 s unless force.
+  // Pipelines may compile meanwhile (the cache is internally synchronized): one compiled after the read sets the dirty
+  // flag again. One writer at a time: a save that is not forced skips while another one is in progress
   void save_pipeline_cache(bool force)
   {
     Dev &d = D();
     if (!d.pcache || d.pcache_path.empty() || !d.pcache_dirty)
       return;
-    const auto now = std::chrono::steady_clock::now();
-    if (!force && now - d.pcache_saved < std::chrono::seconds(2))
+    std::unique_lock<std::mutex> lk(d.pcmu, std::defer_lock);
+    if (force)
+      lk.lock();
+    else if (!lk.try_lock())
       return;
-    std::lock_guard<std::mutex> lk(d.kmu);
+    const auto now = std::chrono::steady_clock::now();
+    if (!d.pcache_dirty || (!force && now - d.pcache_saved < std::chrono::seconds(2)))
+      return;
     d.pcache_dirty = false;
     d.pcache_saved = now;
-    size_t n = 0;
-    if (vkGetPipelineCacheData(d.dev, d.pcache, &n, nullptr) != VK_SUCCESS || !n)
-      return;
-    std::vector<char> buf(n);
-    if (vkGetPipelineCacheData(d.dev, d.pcache, &n, buf.data()) != VK_SUCCESS)
-      return;
-    const std::string tmp = d.pcache_path + ".tmp";
-    if (FILE *f = std::fopen(tmp.c_str(), "wb"))
+    try // (called from cudaFree and other C entry points: out of memory skips the save)
     {
-      const bool ok = std::fwrite(buf.data(), 1, n, f) == n;
-      std::fclose(f);
-      std::remove(d.pcache_path.c_str());
-      if (!ok || std::rename(tmp.c_str(), d.pcache_path.c_str()) != 0)
-        std::remove(tmp.c_str());
+      size_t n = 0;
+      if (vkGetPipelineCacheData(d.dev, d.pcache, &n, nullptr) != VK_SUCCESS || !n)
+        return;
+      std::vector<char> buf(n);
+      if (vkGetPipelineCacheData(d.dev, d.pcache, &n, buf.data()) != VK_SUCCESS)
+        return;
+      // a temporary file of this process (several processes may save the same cache file at once), then put in place
+      // in one step: std::filesystem::rename replaces the file (MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows,
+      // rename on POSIX), so a reader always finds a complete file
+#ifdef _WIN32
+      const long pid = (long)_getpid();
+#else
+      const long pid = (long)getpid();
+#endif
+      const std::string tmp = d.pcache_path + "." + std::to_string(pid) + ".tmp";
+      if (FILE *f = std::fopen(tmp.c_str(), "wb"))
+      {
+        const bool ok = std::fwrite(buf.data(), 1, n, f) == n;
+        const bool closed = std::fclose(f) == 0;
+        std::error_code ec;
+        if (ok && closed)
+          std::filesystem::rename(tmp, d.pcache_path, ec);
+        if (!ok || !closed || ec)
+          std::remove(tmp.c_str());
+      }
+    }
+    catch (...)
+    {
     }
   }
 
@@ -1123,16 +1288,65 @@ namespace
     return 0;
   }
 
-  void sync_all()
+  // pinned streams: used outside the stream lock while another thread may destroy them (cudaStreamDestroy takes a
+  // stream out of the set, then waits until no pin is left before it deletes it)
+  std::vector<MvgVkStream *> pin_all()
   {
     Dev &d = D();
-    std::vector<MvgVkStream *> all;
+    std::lock_guard<std::mutex> lk(d.stmu);
+    std::vector<MvgVkStream *> all(d.streams.begin(), d.streams.end());
+    for (MvgVkStream *s : all)
+      s->pins++;
+    return all;
+  }
+  // the live stream with id sid, pinned; null when there is none (destroyed: its work has finished)
+  MvgVkStream *pin_stream(uint64_t sid)
+  {
+    if (!sid)
+      return nullptr;
+    Dev &d = D();
+    std::lock_guard<std::mutex> lk(d.stmu);
+    for (MvgVkStream *s : d.streams)
+      if (s->id == sid)
+      {
+        s->pins++;
+        return s;
+      }
+    return nullptr;
+  }
+  void unpin(MvgVkStream *const *v, size_t n)
+  {
+    Dev &d = D();
+    bool zero = false;
     {
       std::lock_guard<std::mutex> lk(d.stmu);
-      all.assign(d.streams.begin(), d.streams.end());
+      for (size_t i = 0; i < n; i++)
+        if (v[i] && --v[i]->pins == 0)
+          zero = true;
     }
+    if (zero)
+      d.stcv.notify_all();
+  }
+  // the stream an event was recorded on, pinned while this lives (s null: none, or destroyed)
+  struct EventStream
+  {
+    MvgVkStream *s;
+    explicit EventStream(const MvgVkEvent *e) : s(e ? pin_stream(e->sid.load()) : nullptr) {}
+    ~EventStream() { unpin(&s, 1); }
+    EventStream(const EventStream &) = delete;
+    EventStream &operator=(const EventStream &) = delete;
+  };
+
+  void sync_all()
+  {
+    std::vector<MvgVkStream *> all = pin_all();
     for (MvgVkStream *s : all)
       stream_sync(s);
+    unpin(all.data(), all.size());
+    // the calls that drain the device (cudaFree, cudaFreeHost, cudaDeviceSynchronize; also every filter's clean-up at
+    // the end of a run) write what was compiled since the last save without the 2 s spacing: there is no exit hook
+    // that could write it later (pipelines compiled shortly before the end would be compiled again by the next run)
+    save_pipeline_cache(true);
   }
 
   MvgVkStream *new_stream()
@@ -1144,6 +1358,7 @@ namespace
       delete s;
       return nullptr;
     }
+    s->id = D().next_sid++;
     std::lock_guard<std::mutex> lk(D().stmu);
     D().streams.insert(s);
     return s;
@@ -1412,10 +1627,25 @@ namespace
       std::atoi(std::getenv("MVG_VK_COOP")) == 0);
     if (coop_ext)
     {
+      // the extension being listed is not enough: the feature bit and the compute stage must be reported too
+      VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+      VkPhysicalDeviceFeatures2 cf2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+      cf2.pNext = &cmf;
+      vkGetPhysicalDeviceFeatures2(d.pd, &cf2);
+      VkPhysicalDeviceCooperativeMatrixPropertiesKHR cmp{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR };
+      VkPhysicalDeviceProperties2 cp2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+      cp2.pNext = &cmp;
+      vkGetPhysicalDeviceProperties2(d.pd, &cp2);
       uint32_t nc = 0;
-      vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(d.pd, &nc, nullptr);
-      std::vector<VkCooperativeMatrixPropertiesKHR> cp(nc, { VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR });
-      vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(d.pd, &nc, cp.data());
+      std::vector<VkCooperativeMatrixPropertiesKHR> cp;
+      if (cmf.cooperativeMatrix && (cmp.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+          vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(d.pd, &nc, nullptr) == VK_SUCCESS)
+      {
+        cp.assign(nc, { VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR });
+        const VkResult r = vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(d.pd, &nc, cp.data());
+        cp.resize(r == VK_SUCCESS || r == VK_INCOMPLETE ? std::min<size_t>(nc, cp.size()) : 0);
+      }
       for (auto &c : cp)
         d.coop |= c.MSize == 16 && c.NSize == 8 && c.KSize == 32 && c.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
           c.BType == VK_COMPONENT_TYPE_SINT8_KHR && c.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
@@ -1449,6 +1679,10 @@ namespace
     d.sub_ctl = f13.subgroupSizeControl && f13.computeFullSubgroups && p13.minSubgroupSize <= 32 &&
       p13.maxSubgroupSize >= 32 && (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
     d.max_push_desc = pdp.maxPushDescriptors;
+    d.max_buffer = p13.maxBufferSize;
+    d.min_sg = p13.minSubgroupSize;
+    d.max_sg = p13.maxSubgroupSize;
+    d.max_wg_sg = p13.maxComputeWorkgroupSubgroups;
     // Intel's compiler reads push-constant arrays indexed at run time wrongly (the phase-correlation FFT plan read as
     // zeros or run-to-run different values, measured 2026-11-28 on the Core Ultra 9 285K iGPU): such kernels get their plain values from a uniform
     // buffer there (same std430 layout; needs uniformBufferStandardLayout). MVG_VK_PC_UBO=0 / 1 overrides.
@@ -1519,6 +1753,8 @@ namespace
     e12.hostQueryReset = f12.hostQueryReset;
     e12.vulkanMemoryModel = f12.vulkanMemoryModel;
     e12.vulkanMemoryModelDeviceScope = f12.vulkanMemoryModelDeviceScope;
+    // wave operations on 8 / 16 / 64-bit types need it (not a SPIR-V capability: enabled where the device has it)
+    e12.shaderSubgroupExtendedTypes = f12.shaderSubgroupExtendedTypes;
     // MVG_VK_F16=0 (tests): as if the device had no 16-bit floats (the kernels' builds without them run)
     const char *f16 = std::getenv("MVG_VK_F16");
     e12.shaderFloat16 = f12.shaderFloat16 && !(f16 && std::strcmp(f16, "0") == 0);
@@ -2133,7 +2369,7 @@ namespace
     return nullptr;
   }
 
-  // (kmu held) the pipeline of kernel k, made on first use
+  // (P.mk held) the pipeline of kernel k, made on first use
   bool make_pipe(Pipe &P)
   {
     Dev &d = D();
@@ -2157,6 +2393,21 @@ namespace
     {
       std::fprintf(stderr, "mvtools_gpu: kernel %s needs 32-lane subgroups\n", k.name);
       return false;
+    }
+    // the group size against the device's limits (with required subgroup size 32: also the subgroups per group)
+    {
+      const VkPhysicalDeviceLimits &lm = d.props.limits;
+      const uint64_t inv = (uint64_t)k.group[0] * k.group[1] * k.group[2];
+      const bool sg_over = k.waves && d.sub_ctl && d.max_wg_sg && inv > 32ull * d.max_wg_sg;
+      if (k.group[0] > lm.maxComputeWorkGroupSize[0] || k.group[1] > lm.maxComputeWorkGroupSize[1] ||
+          k.group[2] > lm.maxComputeWorkGroupSize[2] || inv > lm.maxComputeWorkGroupInvocations || sg_over)
+      {
+        std::fprintf(stderr, "mvtools_gpu: kernel %s has groups of %ux%ux%u (device: at most %ux%ux%u, %u threads%s)\n",
+          k.name, k.group[0], k.group[1], k.group[2], lm.maxComputeWorkGroupSize[0], lm.maxComputeWorkGroupSize[1],
+          lm.maxComputeWorkGroupSize[2], lm.maxComputeWorkGroupInvocations,
+          sg_over ? ", too many 32-lane subgroups" : "");
+        return false;
+      }
     }
     std::vector<uint32_t> unpacked;
     const uint32_t *words = mvg::vk::kernel_spv(k, unpacked); // (inflated when the table stores it compressed)
@@ -2264,7 +2515,8 @@ namespace
     else if (const char *fs = std::getenv("MVG_VK_SUBGROUP"))
     {
       // (tests) every kernel without wave operations at this subgroup size
-      if (d.sub_ctl && std::atoi(fs) > 0)
+      const uint32_t want = (uint32_t)std::max(0, std::atoi(fs));
+      if (d.sub_ctl && want >= d.min_sg && want <= d.max_sg && (want & (want - 1)) == 0)
       {
         rs.requiredSubgroupSize = (uint32_t)std::atoi(fs);
         cpi.stage.pNext = &rs;
@@ -2349,17 +2601,29 @@ namespace
     return true;
   }
 
+  // the pipeline of a kernel name, made on first use. Every launch looks it up (shared lock); a compile (tens to hundreds
+  // of ms on a cold cache) holds only its own Pipe's lock: launches of other kernels go on, launches of the same kernel
+  // wait for it. A name maps to its Pipe by pointer only once the Pipe is made
   Pipe *pipe_for(const char *name)
   {
     Dev &d = D();
-    std::lock_guard<std::mutex> lk(d.kmu);
-    auto ip = d.pipes_by_ptr.find(name);
-    if (ip != d.pipes_by_ptr.end())
-      return ip->second;
-    Pipe *&P = d.pipes[name];
-    if (!P)
     {
-      P = new Pipe;
+      std::shared_lock<std::shared_mutex> lk(d.kmu);
+      auto ip = d.pipes_by_ptr.find(name);
+      if (ip != d.pipes_by_ptr.end())
+        return ip->second;
+    }
+    Pipe *P;
+    {
+      std::unique_lock<std::shared_mutex> lk(d.kmu);
+      Pipe *&slot = d.pipes[name];
+      if (!slot)
+        slot = new Pipe;
+      P = slot;
+    }
+    std::lock_guard<std::mutex> mk(P->mk);
+    if (!P->made)
+    {
       uint32_t miss = 0; // features the device lacks for the closest entry of a kernel it cannot run
       // (tests) MVG_VK_G1_GENERAL=1: the general entry points also for the names that have a fixed kernel
       std::string gen;
@@ -2389,9 +2653,23 @@ namespace
         if (env_on("MVG_VK_LOG") && P->k != find_kernel(P->k->name, ~0u))
           std::fprintf(stderr, "mvtools_gpu: kernel %s: the build without 16-bit floats\n", P->k->name);
         P->ok = make_pipe(*P);
+        if (!P->ok)
+        {
+          // (the failed Pipe stays, so this happens once per kernel name)
+          if (P->pl)
+            vkDestroyPipelineLayout(d.dev, P->pl, nullptr);
+          if (P->dsl)
+            vkDestroyDescriptorSetLayout(d.dev, P->dsl, nullptr);
+          P->pl = VK_NULL_HANDLE;
+          P->dsl = VK_NULL_HANDLE;
+        }
       }
+      P->made = true;
     }
-    d.pipes_by_ptr[name] = P;
+    {
+      std::unique_lock<std::shared_mutex> lk(d.kmu);
+      d.pipes_by_ptr[name] = P;
+    }
     return P;
   }
 
@@ -2412,6 +2690,7 @@ namespace
     VkDeviceSize off = 0;
     bool host = false; // pageable host memory (buf null)
     bool sys = false;  // buf is in system memory
+    VkDeviceSize avail = 0; // bytes of buf from off to its end
   };
   bool locate(const void *p, bool dev_side, Loc &l)
   {
@@ -2422,12 +2701,22 @@ namespace
       l.buf = a->buf;
       l.off = off;
       l.sys = a->sys;
+      l.avail = a->size - off;
       return true;
     }
     if (dev_side)
       return false;
     l.host = true;
     return true;
+  }
+  // rows of width bytes, pitch apart, lie inside the located buffer (pageable host memory: not known, true)
+  bool fits(const Loc &l, size_t pitch, size_t width, size_t height)
+  {
+    if (l.host)
+      return true;
+    if (width > l.avail)
+      return false;
+    return height <= 1 || !pitch || (VkDeviceSize)(height - 1) <= (l.avail - width) / pitch;
   }
   void kind_sides(cudaMemcpyKind k, const void *dst, const void *src, bool &dst_dev, bool &src_dev)
   {
@@ -2457,6 +2746,12 @@ namespace
     Loc ld, ls;
     if (!locate(dst, dd, ld) || !locate(src, sd, ls))
       return fail(cudaErrorInvalidValue);
+    if (!fits(ld, dpitch, width, height) || !fits(ls, spitch, width, height))
+    {
+      // an out-of-range buffer copy is invalid usage (a device fault, not an error code): refused here
+      warn_once("copy range", "a copy reaches past the end of its buffer (refused, cudaErrorInvalidValue)");
+      return fail(cudaErrorInvalidValue);
+    }
     if (ld.host && ls.host)
     {
       for (size_t y = 0; y < height; y++)
@@ -2555,7 +2850,8 @@ namespace
       if (!dd)
         barrier(s->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
           VK_ACCESS_HOST_READ_BIT);
-      s->counted();
+      if (!s->counted())
+        return fail(cudaErrorLaunchFailure);
     }
     lk.unlock();
     return sync && stream_sync(s) ? fail(cudaErrorLaunchFailure) : cudaSuccess;
@@ -2571,6 +2867,11 @@ namespace
     Alloc *a = find_dev(p, off);
     if (!a)
       return fail(cudaErrorInvalidValue);
+    if (bytes > a->size - off)
+    {
+      warn_once("memset range", "a memset reaches past the end of its buffer (refused, cudaErrorInvalidValue)");
+      return fail(cudaErrorInvalidValue);
+    }
     MvgVkStream *s = S(st);
     {
       std::lock_guard<std::mutex> lk(s->m);
@@ -2583,7 +2884,9 @@ namespace
       s->order(nullptr, 0, &a->buf, 1);
       if (a1 > a0)
         vkCmdFillBuffer(s->cb, a->buf, a0, a1 - a0, pattern);
-      const VkDeviceSize head = std::min<VkDeviceSize>(a0, off + bytes) - off, tail = off + bytes - std::max(a1, off + head);
+      // (start and end inside the same 4-byte word: all of it is head, no tail)
+      const VkDeviceSize end = off + bytes, head = std::min<VkDeviceSize>(a0, end) - off,
+                         mid = std::max(a1, off + head), tail = end > mid ? end - mid : 0;
       if (head || tail)
       {
         char *h;
@@ -2601,7 +2904,8 @@ namespace
           rg[nr++] = { so, off + bytes - tail, tail };
         vkCmdCopyBuffer(s->cb, sb, a->buf, nr, rg);
       }
-      s->counted();
+      if (!s->counted())
+        return fail(cudaErrorLaunchFailure);
     }
     return sync && stream_sync(s) ? fail(cudaErrorLaunchFailure) : cudaSuccess;
   }
@@ -2665,14 +2969,14 @@ namespace
 // ---- mvg ---------------------------------------------------------------------------------------------------------------
 namespace mvg
 {
-  bool slang_on(const char *) { return true; } // every kernel of this library is a Slang kernel
   bool dump_enabled = false;
   void dump(const Kernel &, dim3, dim3, Stream, const Args &) {}
 
   int hand_kernel_missing(const char *kernel)
   {
     warn_once(std::string("hand:") + kernel,
-      std::string("no Vulkan kernel for the launch of ") + kernel + " (CUDA-only path); the result is wrong");
+      std::string("no Vulkan kernel for the launch of ") + kernel +
+        " (CUDA-only path); the launch fails (no output written)");
     fail(cudaErrorLaunchFailure);
     return 0;
   }
@@ -2759,6 +3063,23 @@ namespace mvg
     VkBuffer *rdb = pr.rdb, *wrb = pr.wrb;
     int &nrd = pr.nrd, &nwr = pr.nwr;
     bool &host_wr = pr.host_wr;
+    // a buffer joins the read or written set of the launch (once); false when the set is full: the launch fails rather
+    // than run without the barriers it may need
+    const int nset = (int)(sizeof pr.rdb / sizeof pr.rdb[0]);
+    auto track = [&](bool w, VkBuffer b) {
+      VkBuffer *set = w ? wrb : rdb;
+      int &cnt = w ? nwr : nrd;
+      if (std::find(set, set + cnt, b) != set + cnt)
+        return true;
+      if (cnt == nset)
+      {
+        warn_once(std::string("h:") + k.name, std::string("kernel ") + k.name + ": more than " + std::to_string(nset) +
+          " buffers read or written (hazard tracking)");
+        return false;
+      }
+      set[cnt++] = b;
+      return true;
+    };
     for (int i = 0; i < K.nparam; i++)
     {
       const vk::KParam &kp = K.param[i];
@@ -2787,11 +3108,11 @@ namespace mvg
             std::to_string((unsigned long long)align));
           return fail(cudaErrorInvalidValue);
         }
-        bi[kp.a] = { al->buf, off, VK_WHOLE_SIZE };
-        if (kp.b)
-          wrb[nwr++] = al->buf;
-        else
-          rdb[nrd++] = al->buf;
+        // the bound range may not exceed maxStorageBufferRange (some devices report 2^27 or 2^30 there)
+        const VkDeviceSize lim = d.props.limits.maxStorageBufferRange;
+        bi[kp.a] = { al->buf, off, al->size - off > lim ? lim : VK_WHOLE_SIZE };
+        if (!track(kp.b != 0, al->buf))
+          return fail(cudaErrorInvalidValue);
         VkWriteDescriptorSet &w = wr[kp.a];
         w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
         w.dstBinding = kp.a;
@@ -2831,10 +3152,8 @@ namespace mvg
           const bool w = kp.kind == vk::KParam::ADDRW;
           if (hb && w)
             host_wr = true;
-          VkBuffer *set = w ? wrb : rdb;
-          int &cnt = w ? nwr : nrd;
-          if (cnt < 160 && std::find(set, set + cnt, al->buf) == set + cnt)
-            set[cnt++] = al->buf;
+          if (!track(w, al->buf))
+            return fail(cudaErrorInvalidValue);
         }
         std::memcpy(push + kp.a, &v, sizeof v);
       }
@@ -2868,7 +3187,7 @@ namespace mvg
         std::memcpy(&n, a.data(i), sizeof n);
         std::memcpy(push + kp.a, &n, sizeof n);
         tab_i[ntab++] = i;
-        for (int e = 0; e < a.tab_size(i) && e < 64; e++)
+        for (int e = 0; e < a.tab_size(i); e++)
         {
           VkDeviceSize off = 0;
           bool hb = false;
@@ -2877,10 +3196,8 @@ namespace mvg
             continue;
           if (hb && kp.kind == vk::KParam::TABW)
             host_wr = true;
-          VkBuffer *set = kp.kind == vk::KParam::TABW ? wrb : rdb;
-          int &cnt = kp.kind == vk::KParam::TABW ? nwr : nrd;
-          if (cnt < 160 && std::find(set, set + cnt, al->buf) == set + cnt)
-            set[cnt++] = al->buf;
+          if (!track(kp.kind == vk::KParam::TABW, al->buf))
+            return fail(cudaErrorInvalidValue);
         }
       }
     }
@@ -3005,7 +3322,10 @@ namespace mvg
     vkCmdDispatch(cb, g.x, g.y, g.z);
     {
       const uint32_t ri = g_recent_n.fetch_add(1);
-      g_recent[ri % 64] = { K.name, s->qi, s->submitted + 1 };
+      RecentDispatch &rd = g_recent[ri % 64];
+      rd.name.store(K.name, std::memory_order_relaxed);
+      rd.queue.store(s->qi.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      rd.value.store(s->submitted.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     }
     if (pr.host_wr)
       barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -3015,7 +3335,8 @@ namespace mvg
       vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, prof().pool, ps + 1);
       s->rec_prof.push_back({ K.name, ps });
     }
-    s->counted();
+    if (!s->counted())
+      return fail(cudaErrorLaunchFailure);
     if (dump_on())
       dump_dispatch(k, a, st, push, K.push_bytes);
     return cudaSuccess;
@@ -3461,15 +3782,22 @@ cudaError_t cudaMalloc(void **p, size_t bytes)
   *p = nullptr;
   if (!ready())
     return fail(cudaErrorNoDevice);
-  Alloc *a = new Alloc;
-  if (!make_buffer(*a, bytes, false))
+  Alloc *a = new (std::nothrow) Alloc;
+  if (!a || !make_buffer(*a, bytes, false))
   {
     delete a;
     return fail(cudaErrorMemoryAllocation);
   }
+  try
   {
     std::lock_guard<std::mutex> lk(D().amu);
     D().by_addr[a->addr] = a;
+  }
+  catch (...) // (out of host memory: no exception leaves a C entry point)
+  {
+    free_buffer(*a);
+    delete a;
+    return fail(cudaErrorMemoryAllocation);
   }
   *p = (void *)(uintptr_t)a->addr;
   return cudaSuccess;
@@ -3479,7 +3807,9 @@ cudaError_t cudaFree(void *p)
 {
   if (!p)
     return cudaSuccess;
-  if (!ready())
+  // also after a device loss (ready() false): the buffer and its memory are freed, not leaked
+  ready();
+  if (D().dev == VK_NULL_HANDLE)
     return fail(cudaErrorNoDevice);
   Alloc *a = nullptr;
   {
@@ -3493,7 +3823,8 @@ cudaError_t cudaFree(void *p)
   }
   if (!a)
     return fail(cudaErrorInvalidDevicePointer);
-  sync_all(); // like cudaFree: no queued work may still use it
+  if (!D().lost)
+    sync_all(); // like cudaFree: no queued work may still use it
   free_buffer(*a);
   delete a;
   return cudaSuccess;
@@ -3504,15 +3835,22 @@ cudaError_t cudaHostAlloc(void **p, size_t bytes, unsigned)
   *p = nullptr;
   if (!ready())
     return fail(cudaErrorNoDevice);
-  Alloc *a = new Alloc;
-  if (!make_buffer(*a, bytes, true))
+  Alloc *a = new (std::nothrow) Alloc;
+  if (!a || !make_buffer(*a, bytes, true))
   {
     delete a;
     return fail(cudaErrorMemoryAllocation);
   }
+  try
   {
     std::lock_guard<std::mutex> lk(D().amu);
     D().by_host[(uintptr_t)a->host] = a;
+  }
+  catch (...) // (out of host memory: no exception leaves a C entry point)
+  {
+    free_buffer(*a);
+    delete a;
+    return fail(cudaErrorMemoryAllocation);
   }
   *p = a->host;
   return cudaSuccess;
@@ -3535,7 +3873,8 @@ cudaError_t cudaFreeHost(void *p)
   }
   if (!a)
     return fail(cudaErrorInvalidValue);
-  sync_all();
+  if (!D().lost)
+    sync_all();
   free_buffer(*a);
   delete a;
   return cudaSuccess;
@@ -3580,12 +3919,26 @@ cudaError_t cudaStreamDestroy(cudaStream_t s)
 {
   if (!s || s == g_default)
     return cudaSuccess;
+  Dev &d = D();
   stream_sync(s);
   {
-    std::lock_guard<std::mutex> lk(D().stmu);
-    D().streams.erase(s);
+    // out of the set; sync_all or an event call that pinned it before may still use it
+    std::unique_lock<std::mutex> lk(d.stmu);
+    d.streams.erase(s);
+    d.stcv.wait(lk, [s] { return s->pins == 0; });
   }
   wait_value(s->tl, s->submitted);
+  // its timeline has reached every value an event of it named: waits other streams still hold for it (from
+  // cudaStreamWaitEvent, not submitted yet) are met and go, so no later submission names the destroyed semaphore
+  std::vector<MvgVkStream *> all = pin_all();
+  for (MvgVkStream *o : all)
+  {
+    std::lock_guard<std::mutex> lk(o->m);
+    o->waits.erase(std::remove_if(o->waits.begin(), o->waits.end(),
+                     [s](const std::pair<VkSemaphore, uint64_t> &w) { return w.first == s->tl; }),
+      o->waits.end());
+  }
+  unpin(all.data(), all.size());
   s->destroy();
   delete s;
   return cudaSuccess;
@@ -3608,7 +3961,9 @@ cudaError_t cudaStreamQuery(cudaStream_t st)
       return cudaErrorLaunchFailure;
     v = s->submitted;
   }
-  vkGetSemaphoreCounterValue(D().dev, s->tl, &done);
+  // (a lost device: an error, not "not ready" for ever)
+  if (const VkResult r = vkGetSemaphoreCounterValue(D().dev, s->tl, &done); r != VK_SUCCESS)
+    return vkfail(r);
   return done >= v ? cudaSuccess : cudaErrorNotReady;
 }
 
@@ -3617,20 +3972,26 @@ cudaError_t cudaStreamWaitEvent(cudaStream_t st, cudaEvent_t e, unsigned)
   if (!ready())
     return fail(cudaErrorNoDevice);
   MvgVkStream *s = S(st);
-  if (!e || !e->s || e->s == s || !e->value)
+  if (!e)
+    return cudaSuccess;
+  const uint64_t value = e->value.load();
+  const EventStream es(e); // (none: never recorded, or its stream is destroyed and its work finished)
+  if (!es.s || es.s == s || !value)
     return cudaSuccess;
   // e's value is submitted already (recording an event submits); the wait applies to s's next submission
   std::lock_guard<std::mutex> lk(s->m);
+  if (s->bad)
+    return fail(cudaErrorLaunchFailure);
   // copies queued for a copy engine come before the wait: they go out now
   if (!s->xpend.empty() && !s->submit())
     return fail(cudaErrorLaunchFailure);
   for (auto &w : s->waits)
-    if (w.first == e->s->tl)
+    if (w.first == es.s->tl)
     {
-      w.second = std::max(w.second, e->value);
+      w.second = std::max(w.second, value);
       return cudaSuccess;
     }
-  s->waits.push_back({ e->s->tl, e->value });
+  s->waits.push_back({ es.s->tl, value });
   return cudaSuccess;
 }
 
@@ -3655,8 +4016,11 @@ cudaError_t cudaEventDestroy(cudaEvent_t e)
     return cudaSuccess;
   if (e->slot >= 0)
   {
-    if (e->s)
-      wait_value(e->s->tl, e->value); // the timestamp write may still be queued
+    {
+      const EventStream es(e);
+      if (es.s)
+        wait_value(es.s->tl, e->value.load()); // the timestamp write may still be queued
+    }
     std::lock_guard<std::mutex> lk(D().qsmu);
     D().qfree.push_back((uint32_t)e->slot);
   }
@@ -3681,34 +4045,48 @@ cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t st)
   // submit what is recorded: the device starts on it, and the event names a submitted value
   if (!s->submit())
     return cudaErrorLaunchFailure;
-  e->s = s;
-  e->value = s->submitted;
+  e->value = s->submitted.load();
+  e->sid = s->id;
   return cudaSuccess;
 }
 cudaError_t cudaEventSynchronize(cudaEvent_t e)
 {
-  if (!e || !e->s)
+  if (!e)
     return cudaSuccess;
-  if (!wait_value(e->s->tl, e->value))
-    return cudaErrorLaunchFailure;
+  {
+    const EventStream es(e);
+    if (!es.s)
+      return cudaSuccess;
+    if (!wait_value(es.s->tl, e->value.load()))
+      return cudaErrorLaunchFailure;
+  }
   save_pipeline_cache(false);
   return cudaSuccess;
 }
 cudaError_t cudaEventQuery(cudaEvent_t e)
 {
-  if (!e || !e->s)
+  const EventStream es(e);
+  if (!es.s)
     return cudaSuccess;
+  // (a lost device: an error, not "not ready" for ever)
+  if (D().lost)
+    return cudaErrorLaunchFailure;
   uint64_t done = 0;
-  vkGetSemaphoreCounterValue(D().dev, e->s->tl, &done);
-  return done >= e->value ? cudaSuccess : cudaErrorNotReady;
+  if (const VkResult r = vkGetSemaphoreCounterValue(D().dev, es.s->tl, &done); r != VK_SUCCESS)
+    return vkfail(r);
+  return done >= e->value.load() ? cudaSuccess : cudaErrorNotReady;
 }
 cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t a, cudaEvent_t b)
 {
   *ms = 0;
-  if (!a || !b || a->slot < 0 || b->slot < 0 || !a->s || !b->s)
+  if (!a || !b || a->slot < 0 || b->slot < 0 || !a->sid.load() || !b->sid.load())
     return fail(cudaErrorInvalidResourceHandle);
-  if (!wait_value(a->s->tl, a->value) || !wait_value(b->s->tl, b->value))
-    return cudaErrorLaunchFailure;
+  {
+    // (a destroyed stream has finished its work: nothing to wait for)
+    const EventStream ea(a), eb(b);
+    if ((ea.s && !wait_value(ea.s->tl, a->value.load())) || (eb.s && !wait_value(eb.s->tl, b->value.load())))
+      return cudaErrorLaunchFailure;
+  }
   uint64_t ta = 0, tb = 0;
   if (vkGetQueryPoolResults(D().dev, D().qpool, (uint32_t)a->slot, 1, 8, &ta, 8,
         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS ||
@@ -3770,6 +4148,7 @@ namespace mvg
         out.mem_id = a->mem_id;
         out.mem_size = a->mem_size;
         out.mem = (void *)a->mem;
+        out.dedicated = a->dedicated;
         return true;
       }
 
@@ -3792,6 +4171,7 @@ namespace mvg
         out.mem_id = a->mem_id;
         out.mem_size = a->mem_size;
         out.mem = (void *)a->mem;
+        out.dedicated = a->dedicated;
         offset = (size_t)off;
         return true;
       }

@@ -239,28 +239,31 @@ namespace nvhw
       if (it == g_mem.end())
         return NVHW_UNKNOWN_ID;
       CtxGuard g;
-      if (g.ok)
-      {
-        g_cu.MemFree(it->second.p);
-        g_cu.DestroyExternalMemory(it->second.em);
-      }
+      if (!g.ok)
+        return NVHW_FAILED; // kept: close frees it (dropping it here would leak the mapping and the import)
+      g_cu.MemFree(it->second.p);
+      g_cu.DestroyExternalMemory(it->second.em);
       g_mem.erase(it);
       return NVHW_OK;
     }
 
     int api_import_sem(uint64_t, const NvhwSemDesc *) { return NVHW_UNAVAILABLE; }
     int api_release_sem(uint64_t) { return NVHW_UNAVAILABLE; }
-    // base device pointer of a plane (imported memory + offset), false for an unknown id / out of range
-    bool plane_ptr(const NvhwPlane &pl, int w, int h, CUdeviceptr &out)
+    // base device pointer of a plane (imported memory + offset): NVHW_OK, NVHW_UNKNOWN_ID for an id that is not
+    // imported (the caller may import it and call again), NVHW_BAD_ARGS for a plane outside the imported memory
+    int plane_ptr(const NvhwPlane &pl, int w, int h, CUdeviceptr &out, char *err, int err_len)
     {
       std::lock_guard<std::mutex> lk(g_mu);
       auto it = g_mem.find(pl.mem_id);
       if (it == g_mem.end())
-        return false;
+        return NVHW_UNKNOWN_ID;
       if (pl.pitch < (uint32_t)w || pl.offset + (uint64_t)pl.pitch * (uint64_t)(h - 1) + (uint64_t)w > it->second.size)
-        return false;
+      {
+        put(err, err_len, "a picture plane lies outside the imported memory (pitch or offset too large)");
+        return NVHW_BAD_ARGS;
+      }
       out = it->second.p + pl.offset;
-      return true;
+      return NVHW_OK;
     }
 
     int api_nvof_run(const NvhwNvofCall *c, char *err, int err_len)
@@ -270,10 +273,10 @@ namespace nvhw
       const int gw = (c->width + 3) / 4, gh = (c->height + 3) / 4;
       CUdeviceptr src[2] = {}, flow = 0;
       for (int i = 0; i < 2; i++)
-        if (!plane_ptr(c->in[i], c->width, c->height, src[i]))
-          return NVHW_UNKNOWN_ID;
-      if (!plane_ptr(c->flow, gw * 4, gh, flow))
-        return NVHW_UNKNOWN_ID;
+        if (const int pr = plane_ptr(c->in[i], c->width, c->height, src[i], err, err_len))
+          return pr;
+      if (const int pr = plane_ptr(c->flow, gw * 4, gh, flow, err, err_len))
+        return pr;
       CtxGuard g;
       if (!g.ok)
       {
@@ -341,8 +344,8 @@ namespace nvhw
 
     int api_nvenc_run(const NvhwNvencCall *c, int *grid_w, int *grid_h, char *err, int err_len)
     {
-      if (!c || !c->fields || c->width < 2 || c->height < 2 || (c->channels != 1 && c->channels != 3) || c->hints < 0
-        || c->hints > 4)
+      if (!c || !c->fields || c->width < 2 || c->height < 2 || (c->width & 1) || (c->height & 1)
+        || (c->channels != 1 && c->channels != 3) || c->hints < 0 || c->hints > 4)
         return NVHW_BAD_ARGS;
       const int nch = c->channels;
       nvhw_enc::Config cfg;
@@ -366,8 +369,8 @@ namespace nvhw
         return NVHW_BAD_ARGS;
       CUdeviceptr src[6] = {};
       for (int i = 0; i < 2 * nch; i++)
-        if (!plane_ptr(c->pic[i], cfg.width, cfg.height, src[i]))
-          return NVHW_UNKNOWN_ID;
+        if (const int pr = plane_ptr(c->pic[i], cfg.width, cfg.height, src[i], err, err_len))
+          return pr;
       CtxGuard g;
       if (!g.ok)
       {
@@ -450,6 +453,12 @@ namespace nvhw
           g_cu.PrimaryCtxRelease(g_dev);
         g_ctx = nullptr;
         g_opened = false;
+        // a later open answers availability anew
+        for (int k = 0; k < 3; k++)
+        {
+          g_avail[k] = -1;
+          g_why[k].clear();
+        }
       }
     }
 

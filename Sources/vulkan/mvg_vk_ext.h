@@ -25,16 +25,19 @@ enum MvgExtHandleType : uint32_t
   MVG_EXT_HANDLE_OPAQUE_WIN32 = 1, // NT handle (HANDLE as an integer)
   MVG_EXT_HANDLE_OPAQUE_FD = 2,    // file descriptor
 };
+// No handle: handle_type MVG_EXT_HANDLE_NONE (nothing is closed). With MVG_EXT_HANDLE_OPAQUE_FD every value >= 0 is a
+// file descriptor that the calls taking a handle close, 0 included.
 
 // a range of an exported allocation
 struct MvgExtBuf
 {
   uint32_t handle_type; // MvgExtHandleType
   uint64_t handle;      // HANDLE or fd
-  uint64_t mem_id;      // the exporter's stable id of the allocation (import cache key)
+  uint64_t mem_id;      // the exporter's stable id of the allocation (import cache key, with alloc_size)
   uint64_t alloc_size;  // size of the whole allocation (needed to import it)
   uint64_t offset;      // the range in the allocation
   uint64_t size;
+  uint32_t dedicated;   // 1: a dedicated allocation (VkMemoryDedicatedAllocateInfo); importers must say so too
 };
 
 struct MvgExtPlane
@@ -85,8 +88,11 @@ namespace mvg
       // a new handle to the allocation of an exportable buffer, and the range [p, p + size) in it
       bool export_buffer(const void *p, size_t size, MvgExtBuf &out);
 
-      // foreign memory: the device address of b's range (cached by b.mem_id); takes b.handle in every case; nullptr on
-      // failure
+      // foreign memory: the device address of b's range (cached by b.mem_id; a cached import of another alloc_size is
+      // stale and imported again); takes b.handle in every case; nullptr on failure.
+      // The address holds no reference: it stays valid until that import is dropped, which any later import_buffer
+      // (budget eviction, stale id), release_import or clear_imports on any thread can do. Callers on several threads
+      // submit their work on it before the next of those calls, or use no budget (0) and release only what is idle.
       void *import_buffer(const MvgExtBuf &b);
       // drops the import of a foreign allocation (waits for the device); false: not imported
       bool release_import(uint64_t foreign_mem_id);
@@ -152,6 +158,7 @@ namespace mvg
         uint64_t mem_id = 0;
         size_t mem_size = 0; // allocation size
         void *mem = nullptr; // VkDeviceMemory
+        bool dedicated = false; // allocated with VkMemoryDedicatedAllocateInfo
       };
       // a registered device buffer with external memory
       bool alloc_ext(size_t bytes, const ExtMem &ext, Buf &out);

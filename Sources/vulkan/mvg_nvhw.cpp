@@ -43,7 +43,8 @@ namespace mvc_hw
     std::vector<Slot *> g_slots;
     uint64_t g_stamp = 0;
     const size_t kClass = (size_t)1 << 20;
-    const size_t kMaxIdle = 16;
+    const size_t kMaxIdle = 16;                       // idle slots kept for reuse, at most this many
+    const size_t kMaxIdleBytes = (size_t)512 << 20;   // and at most this much device memory
 
     int ready_locked(std::string &why)
     {
@@ -88,7 +89,7 @@ namespace mvc_hw
       d.fd = (int)b.handle;
       d.alloc_size = b.alloc_size;
       d.size = s.bytes;
-      d.dedicated = 0;
+      d.dedicated = b.dedicated ? 1 : 0;
       return g_api->import_mem(s.mem_id, &d) == NVHW_OK;
     }
 
@@ -112,10 +113,15 @@ namespace mvc_hw
           s->used = ++g_stamp;
           return s;
         }
-      size_t idle = 0;
+      // no idle slot of this size: idle slots of other sizes go first while too many / too large are kept
+      size_t idle = 0, idle_bytes = 0;
       for (Slot *s : g_slots)
-        idle += s->busy ? 0 : 1;
-      while (idle >= kMaxIdle)
+        if (!s->busy)
+        {
+          idle++;
+          idle_bytes += s->bytes;
+        }
+      while (idle >= kMaxIdle || (idle && idle_bytes + bytes > kMaxIdleBytes))
       {
         auto oldest = g_slots.end();
         for (auto it = g_slots.begin(); it != g_slots.end(); ++it)
@@ -123,6 +129,7 @@ namespace mvc_hw
             oldest = it;
         if (oldest == g_slots.end())
           break;
+        idle_bytes -= (*oldest)->bytes;
         free_slot(*oldest);
         g_slots.erase(oldest);
         idle--;
@@ -168,9 +175,10 @@ namespace mvc_hw
   int nvenc_run(EncLease &l, NvhwNvencCall &c, int &gw, int &gh, std::string &err)
   {
     Slot *s = (Slot *)l.priv;
-    if (!s)
-      return NVHW_BAD_ARGS;
     const size_t region = l.pitch * (size_t)c.height;
+    // pic[] has room for 3 channels; the planes must lie inside the leased slot
+    if (!s || (c.channels != 1 && c.channels != 3) || c.height < 1 || region * 2 * (size_t)c.channels > s->bytes)
+      return NVHW_BAD_ARGS;
     for (int i = 0; i < 2 * c.channels; i++)
     {
       c.pic[i].mem_id = s->mem_id;

@@ -1,14 +1,14 @@
 # Host-only copy of a CUDA source for the Vulkan build of the GPU library (mvtools_gpu).
 #
-# The SplatFps host code (Sources/cuda/mvcuda_splat*.cuh) launches the Slang kernels through mvg; the same files still
-# hold the hand-written CUDA kernels of the CUDA build, behind the run-time switch of each launch site
-# ("SPL_TRY(slang launch) hand<<<...>>>(...);"). This tool makes a copy that a plain C++ compiler accepts:
+# The shared host sources of Sources/cuda launch the Slang kernels through mvg; a few of them still hold CUDA device code
+# (device helpers, and the last hand-written kernel with its "name<<<cfg>>>(args)" launch, behind a check that keeps
+# the Vulkan build from reaching it). This tool makes a copy that a plain C++ compiler accepts:
 #   - __global__ functions keep their declaration with an empty body (host code may take their address);
 #   - __device__ functions without __host__ are removed (only device code calls them);
 #   - each launch "name<<<cfg>>>(args)" becomes the expression mvg::hand_kernel_missing("name"), which reports the
-#     missing kernel as a launch error if it is ever reached (it never is while every launch site has a Slang kernel);
+#     missing kernel as a launch error if it is ever reached;
 #   - everything else is copied unchanged (positions of comments, strings and preprocessor lines are respected).
-# Once the hand-written kernels are gone the copy equals the source.
+# A source without device code is copied unchanged.
 #
 # usage: cuda_host_only.py <input> <output>
 import re

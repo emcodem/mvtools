@@ -35,6 +35,7 @@ namespace nvhw_enc
       NV_ENC_OUTPUT_PTR mv = nullptr;
       bool used = false; // the encoder has run since it was opened
       bool busy = false;
+      bool orphan = false; // shutdown() ran while the session was busy: release() destroys it
       CUstream stream = nullptr; // copies into the pictures; created with the session
       std::vector<NVENC_EXTERNAL_ME_HINT> hints;
     };
@@ -46,6 +47,8 @@ namespace nvhw_enc
     std::string g_load_err;
     std::vector<Session *> g_pool;
     int g_open = 0; // sessions with an open encoder or being opened
+    int g_avail[2] = { -1, -1 }; // available() per codec (under g_mutex; reset by shutdown)
+    std::string g_avail_why[2];
 
     int pool_cap()
     {
@@ -383,17 +386,37 @@ namespace nvhw_enc
       }
       if (g_open < pool_cap())
         break;
-      // the cap is reached: free an idle session of another configuration, else wait for one
+      // The cap is reached. Free an idle session of another configuration only while this configuration has no session
+      // or clearly fewer than that one; else wait for a session to come free. Two configurations used in turn by many
+      // threads (CudaNVENCAnalyse temporal=true: a pass without hints, then one with hints) then settle on a share of
+      // the pool each instead of destroying and opening encoders on every call.
+      auto count = [](const Config &k) {
+        int n = 0;
+        for (Session *o : g_pool)
+          n += o->cfg == k ? 1 : 0;
+        return n;
+      };
+      const int mine = count(c);
+      size_t victim = g_pool.size();
+      int victim_n = 0;
       for (size_t i = 0; i < g_pool.size(); i++)
       {
         Session *s = g_pool[i];
-        if (!((Priv *)s->priv)->busy)
+        if (((Priv *)s->priv)->busy)
+          continue;
+        const int n = count(s->cfg);
+        if ((mine == 0 || n > mine + 1) && n > victim_n)
         {
-          g_pool.erase(g_pool.begin() + (std::ptrdiff_t)i);
-          g_open--;
-          destroy(s);
-          break;
+          victim = i;
+          victim_n = n;
         }
+      }
+      if (victim < g_pool.size())
+      {
+        Session *s = g_pool[victim];
+        g_pool.erase(g_pool.begin() + (std::ptrdiff_t)victim);
+        g_open--;
+        destroy(s);
       }
       if (g_open < pool_cap())
         break;
@@ -407,7 +430,27 @@ namespace nvhw_enc
     {
       g_open--;
       g_cv.notify_all();
-      return nullptr;
+      // the driver refused one more session (its session limit, sessions of other applications, memory) while
+      // sessions of this configuration are open: this call waits for one of them instead of failing (a failed call
+      // takes the CPU search, whose vectors differ from those of the neighbouring frames)
+      for (;;)
+      {
+        bool any = false;
+        for (Session *o : g_pool)
+          if (o->cfg == c)
+          {
+            any = true;
+            if (!((Priv *)o->priv)->busy)
+            {
+              ((Priv *)o->priv)->busy = true;
+              err.clear();
+              return o;
+            }
+          }
+        if (!any)
+          return nullptr;
+        g_cv.wait(lk);
+      }
     }
     ((Priv *)s->priv)->busy = true;
     g_pool.push_back(s);
@@ -525,19 +568,33 @@ namespace nvhw_enc
     }
     for (int i = 0; i < mapped; i++)
       g_f.nvEncUnmapInputResource(p->enc, mi[i].mappedResource);
+    // an encoder that failed is not used again: its state is unknown; the next run on this session opens a new one
+    if (rc)
+      close_enc(s);
     return rc;
   }
 
   void shutdown()
   {
     std::lock_guard<std::mutex> lk(g_mutex);
+    for (int k = 0; k < 2; k++)
+    {
+      g_avail[k] = -1;
+      g_avail_why[k].clear();
+    }
     if (g_pool.empty())
       return;
     nvhw::CtxGuard cg;
+    // a busy session is still in use by its owner: it leaves the pool now and release() destroys it
     for (Session *s : g_pool)
-      destroy(s);
+      if (((Priv *)s->priv)->busy)
+        ((Priv *)s->priv)->orphan = true;
+      else
+      {
+        destroy(s);
+        g_open--;
+      }
     g_pool.clear();
-    g_open = 0;
     g_cv.notify_all();
   }
 
@@ -551,14 +608,21 @@ namespace nvhw_enc
     if (!s)
       return;
     std::lock_guard<std::mutex> lk(g_mutex);
-    ((Priv *)s->priv)->busy = false;
+    if (((Priv *)s->priv)->orphan)
+    {
+      // shutdown() ran while it was busy (the caller still has the CUDA context current)
+      g_open--;
+      destroy(s);
+    }
+    else
+      ((Priv *)s->priv)->busy = false;
     g_cv.notify_all();
   }
 
   int available(int hevc, std::string &err)
   {
-    static int result[2] = { -1, -1 }; // under g_mutex
-    static std::string why[2];
+    int *result = g_avail;
+    std::string *why = g_avail_why;
     hevc = hevc ? 1 : 0;
     {
       std::lock_guard<std::mutex> lk(g_mutex);
