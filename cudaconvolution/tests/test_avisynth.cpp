@@ -274,6 +274,16 @@ TEST_CASE("parameter errors are reported with the reason", "[avs]") {
       "v": { "1": { "profile": "p", "kernel": { "first": 0, "taps": [1] } } } }""", )";
   CHECK(avs.error_of(in + tables + "width=300)").find("width 512 -> 300 is not an integer ratio") != std::string::npos);
   CHECK(avs.error_of(in + tables + "width=1024)").find("upscaling is not supported") != std::string::npos);
+  // the any-ratio options need a design: never ignored silently
+  CHECK(avs.error_of(in + tables + "aperture=\"soft\")").find("need a preset with a \"design\" object") != std::string::npos);
+  CHECK(avs.error_of(in + tables + "h_alias=0.5)").find("need a preset with a \"design\" object") != std::string::npos);
+  // the preset target is checked the same way at integer and any ratios
+  const std::string bad_scan = R"(preset="""{ "target": { "scan": "Interlaced" }, "design": {} }""", )";
+  CHECK(avs.error_of(in + bad_scan + "width=300, cpu=true)").find("target.scan") != std::string::npos);
+  const std::string bad_order = R"(preset="""{ "target": { "field_order": "BFF" }, "design": {} }""", )";
+  CHECK(avs.error_of(in + bad_order + "width=300, cpu=true)").find("target.field_order") != std::string::npos);
+  CHECK(avs.error_of("src8.ConvertToYUV422().Trim(0, -1).DeleteFrame(0).CudaConvolution(scan=\"progressive\", cpu=true)")
+            .find("has no frames") != std::string::npos);
   CHECK(avs.error_of(in + "field_order=\"top\")").find("field_order must be") != std::string::npos);
   CHECK(avs.error_of(in + "preset=\"no_such_preset\")").find("neither a readable preset file") != std::string::npos);
   // GPU token frames are optional: the CPU engine cannot return them
@@ -355,6 +365,8 @@ TEST_CASE("any ratio: sizes, GPU == CPU for formats, scans, ratios up and down",
   CHECK(avs.clip("src16.ConvertToYUV422().CudaConvolution(width=300, cpu=true)")->GetVideoInfo().height == 168);
   CHECK(avs.error_of("src16.ConvertToYUV422().CudaConvolution(width=300, kernel=[1], cpu=true)").find("kernel parameters need an integer ratio") != std::string::npos);
   CHECK(avs.error_of("src16.ConvertToYUV422().CudaConvolution(width=300, aperture=\"wide\", cpu=true)").find("aperture must be") != std::string::npos);
+  CHECK(avs.error_of("src16.ConvertToYUV422().CudaConvolution(kernel=[1, 2, 1], divisor=4, aperture=\"soft\", cpu=true)")
+            .find("cannot be combined with aperture") != std::string::npos);
 }
 
 // GPU token frames of the companion GPU plugins. Needs CUDACONVOLUTION_TOKEN_TEST_DIR = a folder with cudafilters.dll and

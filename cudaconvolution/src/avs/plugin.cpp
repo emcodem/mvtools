@@ -330,6 +330,7 @@ class CudaConvolution : public GenericVideoFilter {
     }
     if (vi.IsFieldBased())
       env->ThrowError("CudaConvolution: input is field-based (after SeparateFields?); progressive frames are needed.");
+    if (vi.num_frames < 1) env->ThrowError("CudaConvolution: the input clip has no frames.");
     if (p_.interlaced && vi.num_frames < 2)
       env->ThrowError("CudaConvolution: interlaced output needs at least 2 input frames, got %d.", vi.num_frames);
     const int out_w = poly_ ? poly_->out_w : vi.width / p_.factor_h, out_h = poly_ ? poly_->out_h : vi.height / p_.factor_v;
@@ -446,8 +447,12 @@ class CudaConvolution : public GenericVideoFilter {
   void set_props(PVideoFrame& dst, IScriptEnvironment* env) const {
     AVSMap* props = env->getFramePropsRW(dst);
     env->propSetInt(props, "_FieldBased", p_.interlaced ? (p_.tff ? 2 : 1) : 0, PROPAPPENDMODE_REPLACE);
-    env->propDeleteKey(props, "_DurationNum");  // the source frame duration no longer applies
-    env->propDeleteKey(props, "_DurationDen");
+    if (p_.interlaced) {
+      // one output frame holds two source frames: the source frame duration no longer applies (progressive output
+      // keeps the frame rate and the durations)
+      env->propDeleteKey(props, "_DurationNum");
+      env->propDeleteKey(props, "_DurationDen");
+    }
   }
 
   // The device frame of input frame f (frame nf of the child): its token when it is a token frame of the input format,
@@ -669,6 +674,9 @@ std::optional<PolyRequest> poly_request(const nlohmann::json& pj, const cudaconv
                                                                            : even(static_cast<double>(in.width) * out_h / in.height);
   const bool ratio_args = args[17].Defined() || args[18].Defined() || args[19].Defined();
   if (!ratio_args && table_factor(pj, "h", in.width, out_w) && table_factor(pj, "v", in.height, out_h)) return std::nullopt;
+  if (ov.any_kernel() && ratio_args)
+    throw std::runtime_error("kernel parameters (kernel, kernel_h, kernel_v, kernel_chroma) cannot be combined with aperture "
+                             "/ h_alias / v_alias");
   if (ov.any_kernel())
     throw std::runtime_error("kernel parameters need an integer ratio with a table of the preset (" + std::to_string(in.width) +
                              "x" + std::to_string(in.height) + " -> " + std::to_string(out_w) + "x" + std::to_string(out_h) + ")");
@@ -710,43 +718,34 @@ AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment
   Preset p;
   std::optional<PolyRequest> poly;
   try {
+    // the preset and the shortcuts are read once and used by both modes
     const nlohmann::json pj = load_preset_arg(preset);
     const cudaconvolution::PresetOverrides ov = overrides_from(args, 11);
     if (pj.contains("design")) poly = poly_request(pj, ov, args, in, width, height);
-  } catch (const std::exception& e) {
-    env->ThrowError("CudaConvolution: %s", e.what());
-  }
-  if (poly) {
-    // any-ratio mode: scan and field order from the preset and the arguments
-    try {
-      const nlohmann::json pj = cudaconvolution::apply_overrides(load_preset_arg(preset), overrides_from(args, 11), 1, 1);
-      p.name = pj.value("name", std::string("design"));
-      p.interlaced = true;
-      p.tff = true;
-      if (pj.contains("target")) {
-        const nlohmann::json& t = pj.at("target");
-        if (t.contains("scan")) p.interlaced = t.at("scan").get<std::string>() == "interlaced";
-        if (t.contains("field_order")) p.tff = t.at("field_order").get<std::string>() != "bff";
-      }
+    else if (args[17].Defined() || args[18].Defined() || args[19].Defined())
+      throw std::runtime_error("aperture / h_alias / v_alias need a preset with a \"design\" object (the any-ratio filters); "
+                               "preset '" + pj.value("name", std::string("(preset file)")) + "' has none");
+    if (poly) {
+      // any-ratio mode: scan and field order from the preset and the arguments
+      const nlohmann::json j = cudaconvolution::apply_overrides(pj, ov, 1, 1);
+      p.name = j.value("name", std::string("design"));
+      cudaconvolution::parse_target(j, p.interlaced, p.tff);
       p.arith = cudaconvolution::Arith::RoundHalfUp;
-    } catch (const std::exception& e) {
-      env->ThrowError("CudaConvolution: %s", e.what());
+    } else {
+      int fh = 1, fv = 1;
+      if (args[1].Defined()) fh = axis_factor(in.width, width, "width");
+      if (args[2].Defined()) fv = axis_factor(in.height, height, "height");
+      if (args[1].Defined() && !args[2].Defined()) {
+        if (in.height % fh) throw std::runtime_error("height " + std::to_string(in.height) + " is not divisible by the width "
+                                                     "factor " + std::to_string(fh) + "; give height= explicitly");
+        fv = fh;
+      } else if (args[2].Defined() && !args[1].Defined()) {
+        if (in.width % fv) throw std::runtime_error("width " + std::to_string(in.width) + " is not divisible by the height "
+                                                    "factor " + std::to_string(fv) + "; give width= explicitly");
+        fh = fv;
+      }
+      p = cudaconvolution::parse_preset(cudaconvolution::apply_overrides(pj, ov, fh, fv), fh, fv);
     }
-  } else try {
-    int fh = 1, fv = 1;
-    if (args[1].Defined()) fh = axis_factor(in.width, width, "width");
-    if (args[2].Defined()) fv = axis_factor(in.height, height, "height");
-    if (args[1].Defined() && !args[2].Defined()) {
-      if (in.height % fh) throw std::runtime_error("height " + std::to_string(in.height) + " is not divisible by the width "
-                                                   "factor " + std::to_string(fh) + "; give height= explicitly");
-      fv = fh;
-    } else if (args[2].Defined() && !args[1].Defined()) {
-      if (in.width % fv) throw std::runtime_error("width " + std::to_string(in.width) + " is not divisible by the height "
-                                                  "factor " + std::to_string(fv) + "; give width= explicitly");
-      fh = fv;
-    }
-    p = cudaconvolution::parse_preset(cudaconvolution::apply_overrides(load_preset_arg(preset), overrides_from(args, 11), fh, fv),
-                                      fh, fv);
   } catch (const std::exception& e) {
     env->ThrowError("CudaConvolution: %s", e.what());
   }
@@ -879,5 +878,5 @@ extern "C" __declspec(dllexport) const char* __stdcall AvisynthPluginInit3(IScri
   env->AddFunction("CudaConvolution_Version", "", cudaconvolution_version, nullptr);
   env->AddFunction("CudaConvolution_SelfTest", "", cudaconvolution_selftest, nullptr);
   gpudev::register_functions(env);  // GpuDevice, GpuDeviceList (as the other mvtools GPU plugins: the GPU of the process)
-  return "CudaConvolution: progressive UHD/HD -> interlaced 1080i resampler";
+  return "CudaConvolution: convolution resampler (integer or any ratio, interlaced or progressive output, sharpen / blur)";
 }

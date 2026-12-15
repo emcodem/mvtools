@@ -116,6 +116,16 @@ std::vector<int> preset_factors(const json& j, const char* axis) {
   return out;
 }
 
+void parse_target(const json& j, bool& interlaced, bool& tff) {
+  const json target = j.value("target", json::object());
+  const std::string scan = target.value("scan", std::string("interlaced"));
+  if (scan != "interlaced" && scan != "progressive") fail("target.scan", "must be 'interlaced' or 'progressive'");
+  interlaced = scan == "interlaced";
+  const std::string order = target.value("field_order", std::string("tff"));
+  if (order != "tff" && order != "bff") fail("target.field_order", "must be 'tff' or 'bff'");
+  tff = order == "tff";
+}
+
 Preset parse_preset(const json& j, int factor_h, int factor_v) {
   if (factor_h < 1 || factor_v < 1 || factor_h > kMaxFactor || factor_v > kMaxFactor)
     throw std::runtime_error("scale factors must be 1.." + std::to_string(kMaxFactor) + " per axis, got " +
@@ -125,13 +135,7 @@ Preset parse_preset(const json& j, int factor_h, int factor_v) {
   p.factor_h = factor_h;
   p.factor_v = factor_v;
 
-  const json target = j.value("target", json::object());
-  const std::string scan = target.value("scan", std::string("interlaced"));
-  if (scan != "interlaced" && scan != "progressive") fail("target.scan", "must be 'interlaced' or 'progressive'");
-  p.interlaced = scan == "interlaced";
-  const std::string order = target.value("field_order", std::string("tff"));
-  if (order != "tff" && order != "bff") fail("target.field_order", "must be 'tff' or 'bff'");
-  p.tff = order == "tff";
+  parse_target(j, p.interlaced, p.tff);
 
   const std::string hk = "h." + std::to_string(factor_h), vk = "v." + std::to_string(factor_v);
   const json& h = factor_entry(j, "h", factor_h);

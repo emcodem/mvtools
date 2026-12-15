@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Stricter checks: a preset's `target.scan` / `target.field_order` is validated at any ratio too (before, e.g.
+  `"Interlaced"` silently gave progressive output there); `aperture` / `h_alias` / `v_alias` with a preset without
+  `design` is an error (before: ignored); kernel parameters together with `aperture` / `h_alias` / `v_alias` get
+  their own error message; an input clip without frames is an error. Progressive output keeps `_DurationNum` /
+  `_DurationDen` (only interlaced output removes them).
+
 - Any ratio, up and down: sizes without an integer table (e.g. 1080p -> 576i, 720p -> 1080i, UHD -> 1440x1080)
   use Kaiser-windowed sinc filters designed for the two sizes (preset object `design`, now part of `balanced`); for
   interlaced output one vertical filter per field scales and low-passes together. Options `aperture`

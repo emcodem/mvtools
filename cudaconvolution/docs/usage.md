@@ -62,7 +62,7 @@ float[] "kernel_v", float[] "kernel_chroma", int "divisor", string "aperture", f
 
 | parameter | default | meaning |
 |---|---|---|
-| `width`, `height` | input size | output size, any size up or down. If only one is given, the other axis uses the same integer factor when it fits, else keeps the aspect ratio (rounded to even) |
+| `width`, `height` | input size | output size, any size up or down. If only one is given, the other axis uses the same integer factor when it fits, else keeps the aspect ratio (rounded to even); the aspect-ratio fallback needs a preset with `design` (otherwise an error asks for the other size) |
 | `preset` | built-in `balanced` | a built-in preset name, preset JSON text in the script, or the path of a preset JSON file (see "Own presets") |
 | `field_order` | `"tff"` | `"tff"` or `"bff"` |
 | `clip_min`, `clip_max` | none | output limits for all planes, in the input's bit depth (e.g. 10 bit: `clip_min=64, clip_max=940`). Without them only the storage range applies (0..1023 at 10 bit) |
@@ -72,7 +72,7 @@ float[] "kernel_v", float[] "kernel_chroma", int "divisor", string "aperture", f
 | `token_out` | false | true: return GPU token frames (see "GPU token frames" below); needs the GPU engine (not `cpu=true`) |
 | `scan` | from the preset | `"interlaced"` or `"progressive"`: replaces the preset's `target.scan` |
 | `kernel`, `kernel_h`, `kernel_v`, `kernel_chroma`, `divisor` | none | own filter kernel without a preset file, see "Own presets" and "Sharpen and blur" (integer ratios only) |
-| `aperture` | `"normal"` | any ratio: `"sharp"`, `"normal"` or `"soft"` (see "Any ratio"); giving `aperture`, `h_alias` or `v_alias` uses the designed filters for integer ratios too |
+| `aperture` | `"normal"` | any ratio: `"sharp"`, `"normal"` or `"soft"` (see "Any ratio"); giving `aperture`, `h_alias` or `v_alias` uses the designed filters for integer ratios too; they need a preset with `design` and cannot be combined with the kernel parameters (both: an error) |
 | `h_alias`, `v_alias` | 0 | any ratio: -1..1, moves the cut-off of the horizontal / vertical filter down (+, less alias, softer) or up (-, sharper, more alias) by up to 25 % |
 
 The GPU is the one of the whole process: to use another than the automatic choice, put `GpuDevice(N)` (number,
@@ -92,7 +92,7 @@ Without it nothing changes, except that a token frame CudaConvolution cannot rea
   `CudaDownload()` chain. Every frame is checked (clips may mix token and ordinary frames), also before the automatic
   format conversion.
 - **Output:** `token_out=true` returns token frames; put `CudaDownload()` after the last GPU stage that follows it.
-- **Zero-copy:** with a library that offers it (token interface 1, `mvcuda_frame_run`), token input frames of 8, 10,
+- **Zero-copy:** with a library that offers it (token interface 1, `mvcuda_conv_run` with token inputs), token input frames of 8, 10,
   12 or 16 bit on CudaConvolution's GPU are read in place, and with `token_out=true` the result stays on the GPU: no copies
   between GPU and CPU for CudaConvolution at all. Otherwise (older library, RGB, another GPU, an input evicted meanwhile)
   the frames are copied as above; the output is identical either way.
@@ -119,7 +119,10 @@ soft). Progressive output: `aperture` sets the vertical sharpness. Horizontally 
 sinc (all detail up to the output Nyquist frequency, about 7 % step overshoot); `soft` is a short, strongly windowed
 sinc with little ringing (2:1: -6 dB at 0.68 of the output Nyquist frequency, 3 % overshoot) for material where halos
 matter more than the finest detail (downscales only: upscales always use the long sinc, whose gain stays the same
-at every output position). The plugin never changes the aspect on its own:
+at every output position). The filter length is capped at `max_taps` (30): above a downscale factor of about 15 per
+axis the window gets shorter than the low-pass needs and fine detail starts to alias (above about 30, input samples
+between the windows get almost no weight); for such factors raise `max_taps` in the preset's `design` (up to 64) or
+scale down in two steps. The plugin never changes the aspect on its own:
 crop or pad first when the shape should change. A preset without `design` keeps the integer rules and names the valid
 sizes, e.g. `width 4096 -> 1920 is not an integer ratio (2.133); use width=2048 (factor 2), or crop the input width to
 3840 (factor 2)`.
@@ -148,8 +151,10 @@ CudaConvolution(width=1920, height=1080, clip_min=1, clip_max=1020)
 
   RGB stays RGB and YUV stays YUV: no colour matrix is guessed. For other targets (e.g. 4:2:0 -> 4:4:4, or a
   specific chroma resampler) convert explicitly before CudaConvolution.
-- 8-bit input gives 8-bit output computed with the 10-bit arithmetic: identical to
-  `ConvertBits(10).CudaConvolution(...).ConvertBits(8)` (rounded, no dither). The GPU engine reads and writes the 8-bit frames as they are
+- 8-bit input gives 8-bit output computed with the 10-bit arithmetic (8-bit code x 4 in, rounded / 4 out): for
+  limited-range YUV identical to `ConvertBits(10).CudaConvolution(...).ConvertBits(8)` (rounded, no dither). RGB and
+  full-range YUV take the same x 4 route, while AviSynth+ `ConvertBits` scales them by 1023 / 255, so there the
+  results of that chain differ slightly. The GPU engine reads and writes the 8-bit frames as they are
   (half the transfer of 10 bit; no conversion on the CPU). `clip_min` / `clip_max` are then
   8-bit codes. If the source is 10-bit, feed it to CudaConvolution before any reduction to 8 bit (e.g. a `ConvertBits(8)`
   added by a workflow tool): reducing UHD with error-diffusion dither is slow, and the dither noise then goes
@@ -161,7 +166,15 @@ CudaConvolution(width=1920, height=1080, clip_min=1, clip_max=1020)
   handled).
 - Output: same format, size from `width` / `height`, frame rate halved, frame count halved (a trailing odd frame is
   dropped), audio unchanged. Output frame k = top field from input frame 2k, bottom field from input frame 2k+1 (TFF; BFF swapped).
-- Frame properties: `_FieldBased` = 2 (TFF) / 1 (BFF); others passed through.
+- Frame properties: `_FieldBased` = 2 (TFF) / 1 (BFF), 0 for progressive output; `_DurationNum` / `_DurationDen` are
+  removed for interlaced output (one output frame holds two source frames); others passed through, `_ChromaLocation`
+  included.
+- Chroma siting: 4:2:2 / 4:2:0 chroma is taken as MPEG-2 siting (horizontally co-sited with the even luma samples,
+  4:2:0 vertically centred between two luma rows), whatever `_ChromaLocation` says. Sources with another siting (e.g.
+  4:2:0 `top_left`, common for UHD BT.2020) get their chroma shifted by up to half a luma row when scaled; convert
+  such sources to 4:2:2 / 4:4:4 with the right siting first.
+- Interlaced input: frames are taken as progressive pictures (only field-separated clips are refused). Deinterlace
+  interlaced sources first.
 - Errors are never silent: if the GPU engine cannot run, `CudaConvolution()` stops with the reason and suggests `cpu=true`.
 - `CudaConvolution_Version()` returns the version and the detected GPU / driver; `CudaConvolution_SelfTest()` runs the 51 built-in
   test vectors (factors 1..8 and any-ratio sizes, all formats) on all engines.
@@ -176,6 +189,11 @@ Three ways, from simple to complete:
    `kernel_v` (vertical) set the parts separately, and a part without a list keeps the preset's kernel. Parts with own
    kernels round half up with the level offset 0 (a kernel whose sum is not 1 scales the levels from black), without
    an intermediate clip. Examples (sharpen / blur at the input size): see "Sharpen and blur".
+   At a horizontal downscale factor of 2 or more on 4:2:2 / 4:2:0, a chroma kernel taken over from `kernel` /
+   `kernel_h` is centred like the luma kernel, but co-sited chroma needs its own centre: the chroma moves by up to half
+   an output luma sample. For such scaling give a `kernel_chroma` whose weights are centred (factor - 1) / 4 input
+   chroma samples left of the luma kernel's centre (factor 2: a quarter chroma sample); at factor 1 (sharpen / blur)
+   the shared kernel is right.
 
 2. **Preset JSON text in the script.** `preset` takes the JSON itself when it starts with `{` (after blanks and
    comments). AviSynth's triple-quoted strings take the quotes of JSON as they are; `//` and `/* */` comments are
@@ -205,7 +223,7 @@ A preset contains:
 
 - `target`: `scan` (`interlaced` / `progressive`) and `field_order`;
 - `profiles`: arithmetic sets (`arith` = `f32_fma_trunc` or `round_half_up`, `offset_code`, `intermediate_clip`,
-  `output_clip`, `border`), e.g. `measured` and `designed`;
+  `border`), e.g. `measured` and `designed`; output clipping is not a preset key (`clip_min` / `clip_max` parameters);
 - `h`: per factor (`"1"`..`"8"`) a `profile` and the kernels `luma` and `chroma`;
 - `v`: per factor a `profile` and the `kernel`;
 - `design` (optional): enables any ratio for sizes without an `h` / `v` entry. `{}` uses the defaults; every key is
