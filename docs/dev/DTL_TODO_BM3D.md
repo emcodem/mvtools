@@ -220,7 +220,10 @@ Then a new pre-release for DTL (CUDA arch 61).
   (profile\bm3d\s3small\RESULTS.md): DTL's case (ref + temporal matches only, 3 -> 2, 7 -> 4) +0.04 .. +0.38 dB in
   all 24 settings; mirror padding (his option 3) -0.59 .. +0.44; DCT-N worse; full-search groups neutral. Vulkan gate
   (s3small\gate_pow2.py): pow2=true == old md5 in all 11 cases (CudaBM3D 6, CudaMDegrain3D 5), pow2=false
-  deterministic, unchanged without admission, stats consistent (members == admitted). CUDA build not yet run.
+  deterministic, unchanged without admission, stats consistent (members == admitted). CUDA build (arch 61) OK.
+  DTL's clip + MC chain: more low / medium texture kept at every thSAD_nl (r1 t12 low 0.761 -> 0.781, off 0.789;
+  medium 0.906 -> 0.917), artifacts about the same, flat areas a little more noise at strict values (r3 t12 hf vs
+  off 1.06 -> 1.10, none at t25+ on r3).
 
 ## His request (summary)
 
