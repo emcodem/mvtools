@@ -47,6 +47,16 @@ docs/dev/DTL_POSTS_AND_RESULTS.md (keep it up to date with every step).
    the issue is real for N = 1 / 2. Measure variants (fixed / scaled / identity at N = 1 / weight cap) in engine 2
    and in CudaMDegrain3D (md_n also varies), on Gaussian noise and DTL's clip; after 1, because 1 removes most
    N = 1 groups.
+   2026-12-15 DTL added to this item:
+   a) Issue #8: the cut of the admitted count to a power of two (1/2/4/8/16) drops valid members (radius 1,
+      thSAD_nl 12: 3 good blocks -> 2 in 86 % of groups; group 16: 9..15 -> 8, the non-local tail). Options: third-axis
+      transform of any length (DCT-II, or orthonormal unbalanced Haar), or pad with mirrored neighbours and do not
+      aggregate the copies (his "quick method 3"). He wants it default in engine 2 with a switch for the old cut; then
+      admitted == members in the stats. Our plan: numpy test of unbalanced Haar (same result as today when N is a
+      power of two) vs mirror padding on his clip, then both filters.
+   b) adaptive_thr 0..2 (discussion #6 top-level post + reply, 2026-12-15): 0 = fixed thr (today), 1 = thr * sqrt(N / K)
+      (K = group), 2 = thr * sqrt(N) (sigma tuned on a single block); in 1 and 2 a smaller aggregation weight for
+      N = 1. Physics right (detail grows with sqrt(N), noise does not). After a), because a) changes N much more.
 4. Per-frame statistics, full set (post 12; first version is 2a): compile-time statistics variant of the engine 2 and CudaMDegrain3D kernels (off =
    same kernels and md5 as now): admitted members before / after the power-of-two cut, group size histogram, kept
    coefficient share, spatial / temporal member share, member distances / overlap, guard / thSAD rejects
