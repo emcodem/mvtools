@@ -1,7 +1,7 @@
 # splatfps (in development)
 
 Motion-compensated frame-rate conversion, any progressive rate to any other: `SplatFps` (CPU) and `CudaSplatFps`
-(GPU). Its own plugin DLL, `splatfps.dll`; the device code goes into `mvtools_cuda.dll`, which the plugin opens at
+(GPU). Its own plugin DLL, `splatfps.dll`; the device code goes into `mvtools_gpu.dll` (or the local `mvtools_cuda.dll` reference build), which the plugin opens at
 run time, as cudafilters does. User documentation: `Documentation/splatfps.md`. Vector sources: the built-in phase
 correlation, or any candidate clip (`vectors=`, layout in `cand_clip.h`): `SplatAnalyse` (the built-in one as a clip),
 `MSplatVectors` of mvtools2 (MAnalyse / CudaMAnalyse / CudaNVOFAnalyse vector clips).
@@ -76,7 +76,7 @@ twice); fields 126 -> 8.2 (assignment 49 -> 1.5, local fallback 12 -> 1.7); buil
 
 ## CUDA
 
-`CudaSplatFps(clip, num, den, exact=false)`: a device context in mvtools_cuda (`mvcuda_splat_ctx_*`: source pictures
+`CudaSplatFps(clip, num, den, exact=false)`: a device context in the GPU library (`mvcuda_splat_ctx_*`: source pictures
 uploaded and analysed once, fields kept per picture). exact=true gives the frames of the exact CPU path; exact=false
 (FMA, single-precision exp, atomic splats) differs by a few dozen codes +-1 per frame. Kernels: written in Slang
 (`Sources/slang/splat_exact.slang`, `splat_fast.slang`, `splat_hot.slang`, phase correlation in `splat_pcorr.slang`,
@@ -100,7 +100,7 @@ yet). Speed at 1080p 50 -> 59.94 (RTX 5090, High priority): about 200 fps, host-
 
 `python -I test/run_suite.py <dll dir> <source clip> [--quick] [--lsmash <LSMASHSource.dll>] [--rate num/den]` runs
 every check and prints pass / fail per case. `<dll dir>` holds the plugin set (`splatfps.dll`, `mvtools2.dll`,
-`mvtools_cuda.dll`, `cudafilters.dll`) and `splatcore_test.dll` (or the file the environment variable
+`mvtools_gpu.dll`, `cudafilters.dll`) and `splatcore_test.dll` (or the file the environment variable
 `SPLATCORE_TEST` names). The source clip is a 10-bit 4:2:2 clip (1080p for the default settings), read through
 L-SMASH Works: the environment variable `SPLATFPS_LSMASH` (or `--lsmash`) points at `LSMASHSource.dll`. Needs numpy,
 ffmpeg and ffprobe on PATH; every child process runs hidden. The stage inputs are derived from the first pictures of

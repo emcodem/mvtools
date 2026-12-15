@@ -7,7 +7,7 @@ Measures how fast UConvert's stages run on this machine, in about a minute, and 
 Double-click `bench_uconvert.cmd` (in `UConvert\bench\`), or from a command prompt:
 
 ```
-bench_uconvert.cmd [-FFmpeg C:\path\ffmpeg.exe] [-Seconds 5] [-NoCpu] [-Stages deint,frc] [-Threads n]
+bench_uconvert.cmd [-FFmpeg C:\path\ffmpeg.exe] [-Seconds 5] [-NoCpu] [-Stages deint,frc] [-Threads n] [-Backend vulkan|cuda|both]
 ```
 
 Needs:
@@ -57,6 +57,12 @@ estimation (Pascal or newer) with the built-in motion searches. Both run on thei
 so the whole stage is timed, not the search alone. Where the hardware (or `nvencmv.dll`) is missing they are listed
 as skipped.
 
+Every GPU stage runs on Vulkan (`mvtools_gpu.dll`, the default). `-Backend cuda` runs it on the local CUDA reference
+build instead (`mvtools_cuda.dll`, not shipped; `MVTOOLS_GPU_BACKEND=cuda`), `-Backend both` runs both when that DLL is
+present in the UConvert folder. The `_nvof` and `_nvenc` stages use NVIDIA hardware units through `mvtools_nvhw.dll`;
+`chain_cpu` runs once. Before the stages, the benchmark asks each library which device it would use (`GpuDeviceList`) and lists
+a library that cannot run here (no driver, no usable GPU) with the reason; its stages are then skipped.
+
 Every stage runs with UConvert's default number of frames in flight (GPU chain: `uc_gpu_threads`, 10; CPU chain: 3);
 `-Threads n` sets another one for all stages, to find the best value for a GPU.
 
@@ -65,8 +71,9 @@ windows (the first second is skipped); the result also lists the slowest and fas
 
 ## Results
 
-`results\uconvert_bench_<date>.json` (to post) and `.txt` (to read). They contain the speeds, the chain UConvert
-chose for each stage (`plan`), and the machine: CPU with cores (performance / efficiency cores on hybrid CPUs),
+`results\uconvert_bench_<date>.json` (to post) and `.txt` (to read). They contain the speeds, the GPU library each
+stage ran on (`backend`) with the library versions and device (`host.gpu_backends`), the chain UConvert chose for each
+stage (`plan`), and the machine: CPU with cores (performance / efficiency cores on hybrid CPUs),
 clock, caches and instruction sets (SSE4, AVX2, AVX-512), RAM, GPUs with driver, CUDA version, compute capability,
 clocks, VRAM, PCIe link maximum and power limit, whether hardware-accelerated GPU scheduling is on, Windows version,
 AviSynth+ and ffmpeg versions, power plan, whether a laptop ran on battery. No paths, user names or computer names.

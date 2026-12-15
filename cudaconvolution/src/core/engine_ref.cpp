@@ -135,6 +135,9 @@ bool detect_avx2_fma() {
   if (!(fma && osxsave && avx) || (_xgetbv(0) & 6) != 6) return false;  // OS saves YMM state
   __cpuidex(r, 7, 0);
   return r[1] & (1 << 5);  // AVX2
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #else
   return false;
 #endif
@@ -253,6 +256,10 @@ void process_frame(const ConstFrame& first, const ConstFrame& second, const Fram
     resample_plane(first.plane[i], out.plane[i], first_parity, 2, h, p.v, p, scratch, path, threads);
     resample_plane(second.plane[i], out.plane[i], 1 - first_parity, 2, h, p.v, p, scratch, path, threads);
   }
+}
+
+void parallel_rows(int n, int threads, const std::function<void(int, int)>& fn) {
+  parallel_for(n, threads, [&](int b, int e, int) { fn(b, e); });
 }
 
 }  // namespace cudaconvolution

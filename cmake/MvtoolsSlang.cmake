@@ -62,7 +62,7 @@ function(mvtools_find_slangc)
     message(FATAL_ERROR "slangc (the Slang compiler, release ${MVTOOLS_SLANG_VERSION}) is needed to build the GPU kernels "
       "of mvtools_cuda / CudaConvolution / mvtools_gpu. Install it from https://github.com/shader-slang/slang/releases and "
       "set SLANG_DIR (or put slangc on the PATH, or pass -DSLANGC_EXECUTABLE=...), or allow the automatic download "
-      "(-DMVTOOLS_SLANG_DOWNLOAD=ON). Without CUDA: -DMVTOOLS_CUDA=OFF.")
+      "(-DMVTOOLS_SLANG_DOWNLOAD=ON).")
   endif()
   _mvtools_check_slangc()
 endfunction()

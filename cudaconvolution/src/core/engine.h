@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "core/preset.h"
@@ -51,5 +52,9 @@ using Frame8 = BasicFrame<uint8_t>;
 // the other one from `second`. Progressive: all rows from `first` (`second` unused).
 void process_frame(const ConstFrame& first, const ConstFrame& second, const Frame& out, const Preset& p,
                    std::vector<float>& scratch, CpuPath path = CpuPath::Auto, int threads = 1);
+
+// Runs fn(begin, end) on contiguous chunks of [0, n) on the engine's persistent worker pool (up to `threads`
+// workers including the caller).
+void parallel_rows(int n, int threads, const std::function<void(int, int)>& fn);
 
 }  // namespace cudaconvolution

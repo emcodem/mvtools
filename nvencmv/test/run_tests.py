@@ -1,6 +1,6 @@
 """Tests of nvencmv (CudaNVENCAnalyse): engine sanity, determinism, token input, formats, every option, fallback.
 
-python run_tests.py <bin folder with nvencmv.dll, mvtools2.dll, cudafilters.dll, mvtools_cuda.dll> <clip> [--only regex]
+python run_tests.py <bin folder with nvencmv.dll, mvtools2.dll, cudafilters.dll, mvtools_gpu.dll, mvtools_nvhw.dll> <clip> [--only regex]
 
 <clip>: any progressive video with detail that L-SMASH can open (the pictures for the synthetic shifts are cut from it),
 e.g. seg1_wires_pole.mp4. Needs ffmpeg with AviSynth+ input, numpy, and LSMASHSource.dll (path in NVENCMV_LSMASH, else

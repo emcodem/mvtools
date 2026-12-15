@@ -223,6 +223,29 @@ void MVClip::Update (PVideoFrame &fn, IScriptEnvironment *env)
   }
 }
 
+const int *MVClip::Level0 (PVideoFrame &fn, IScriptEnvironment *env, bool &usable) const
+{
+  // the header checks of Update
+  const int		bytes_per_pix = vi.BitsPerPixel () >> 3;
+  const int		line_size = vi.width * bytes_per_pix;	// in bytes
+  int				data_size = vi.height * line_size / sizeof(int);	// in 32-bit words
+  const int *pMv = reinterpret_cast<const int*>(fn->GetReadPtr());
+  if (vi.height > 1 && fn->GetPitch () != line_size)
+    env->ThrowError("MVTools: width and pitch are not equal in this multi-line vector clip");
+  const int header_size = pMv[0];
+  if (pMv[1] != MVAnalysisData::MOTION_MAGIC_KEY)
+    env->ThrowError("MVTools: invalid vector stream");
+  if (pMv[2] != MVAnalysisData::VERSION)
+    env->ThrowError("MVTools: incompatible version of vector stream");
+  const int		hs_i32 = header_size / sizeof(int);
+  pMv       += hs_i32;
+  data_size -= hs_i32;
+  const int *level0 = FakeGroupOfPlanes::Level0(pMv, data_size, nSCD1, nSCD2, usable);
+  if (!level0)
+    env->ThrowError("MVTools: vector clip is too small (corrupted?)");
+  return level0;
+}
+
 
 
 // usable_flag is an input and output variable, it must be initialised

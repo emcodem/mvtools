@@ -48,9 +48,11 @@ SOURCES = {
     "ffms2": "https://github.com/FFMS/ffms2 (release 5.0)",
 }
 # DLLs a plugin loads at run time from its own folder (not in its import table): copied next to it
+# (mvtools_gpu.dll: the Vulkan GPU library; mvtools_nvhw.dll: the NVIDIA optical flow / NVENC helper; the CUDA reference
+# library mvtools_cuda.dll is not shipped)
 RUNTIME_DLLS = {
-    "mvtools2": ["mvtools_cuda.dll", "avstp.dll"],
-    "nvencmv": ["mvtools_cuda.dll"],
+    "mvtools2": ["mvtools_gpu.dll", "mvtools_nvhw.dll", "avstp.dll"],
+    "nvencmv": ["mvtools_gpu.dll", "mvtools_nvhw.dll"],
 }
 # files uconvert.avsi reads from its own folder
 SIDE_FILES = ["balanced_halfup.json"]

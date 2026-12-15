@@ -88,6 +88,9 @@ public:
   int (*md3d_run)(void *, unsigned long long, const unsigned long long *, const unsigned long long *, const int *,
     unsigned long long, int, MvCudaTokenHeader *);
   int (*md3d_stats)(void *, int, unsigned long long *); // null in libraries without it
+  // the block table made on the device from the vector data (nullptr: a library without it, use degrain)
+  int (*degrain_vec)(const MvCudaBlockGeom *, int, unsigned long long, const unsigned long long *, const unsigned long long *,
+    const MvCudaDegrainVectors *, int, unsigned long long, int, MvCudaTokenHeader *);
 
   // A picture that is a token frame (cudafilters output: a MvCudaTokenHeader in its first bytes instead of pixels).
   // p: first byte of the picture's luma plane, row_bytes: its row size.
@@ -104,8 +107,8 @@ public:
   // f itself, or when it is a token frame its picture downloaded into a new frame (for CPU code); throws when the device
   // frame cannot be made again
   PVideoFrame resolve_frame(const PVideoFrame &f, const VideoInfo &vi, IScriptEnvironment *env);
-  // writes a token header into the start of the luma plane of a new frame, and black rows every 8 rows below it (as
-  // cudafilters does: a filter that does not understand tokens shows obvious stripes, not a plausible picture)
+  // writes a token header into the start of the luma plane of a new frame; the rest of the frame is left untouched
+  // (not even cleared: a token frame costs no memory traffic beyond the header)
   static void write_token(PVideoFrame &dst, const MvCudaTokenHeader &h);
 
   // One input picture of a GPU call (usage rule: token frames in -> token frames out,

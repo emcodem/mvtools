@@ -1,6 +1,7 @@
 # nvencmv: CudaNVENCAnalyse, motion vectors from NVIDIA's video encoder (NVENC ME-only) as an MVTools vector clip; its
-# own plugin, plain C++. The device code (grey pictures, NVENC sessions, candidate selection, block vectors) is in
-# mvtools_cuda, which the plugin opens at run time (as cudafilters and splatfps do).
+# own plugin, plain C++. The device code (grey pictures, NVENC sessions, candidate selection, block vectors) is in the
+# GPU library, which the plugin opens at run time (as cudafilters and splatfps do): mvtools_cuda, or mvtools_gpu with
+# mvtools_nvhw beside it.
 add_library(nvencmv SHARED "${CMAKE_CURRENT_SOURCE_DIR}/NvencMV.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/VapourSynthEntry.cpp")
 target_include_directories(nvencmv PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../Sources/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../Sources/cuda")

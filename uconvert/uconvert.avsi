@@ -15,7 +15,7 @@
 # runs the CPU chain (QTGMC, MVTools MBlockFps, mt_convolution). Inside the GPU chain, single stages that have no GPU
 # path for a format (e.g. greyscale or alpha in QTGMC) run on the CPU with the same result (cuda_cpu_fallback).
 #
-# Required plugins: MxfSource, LSMASHSource, ffms2, MVTools fork slang-port (mvtools2 + mvtools_cuda + avstp, cudafilters,
+# Required plugins: MxfSource, LSMASHSource, ffms2, MVTools fork slang-port (mvtools2 + mvtools_gpu + mvtools_nvhw + avstp, cudafilters,
 # splatfps; one build, one folder), CudaConvolution 0.10+, masktools2, RgTools, plugins_JPSDR, NNEDI3CL, avsresize,
 # QTGMC_gpu.avsi + Zs_RF_Shared.avsi. In the redistributable folder (build_dist.py) they sit in dlls\ next to this
 # file and are loaded from there; otherwise the caller loads them (load_plugins.avs).
@@ -103,9 +103,12 @@ function UConvert(string file, int out_h, int out_w, string "out_interlace", int
 
 
 # threads < 0: automatic (GPU chain: uc_gpu_threads with deinterlacing, else 1 with frame-rate conversion / 0; CPU chain 3; UConvert's default). threads = 0: no thread pool.
-# threads > 0: UConvertClip places the thread pool itself - Prefetch(threads) on the progressive chain before the
-# interlace step and Prefetch(3) at the end. Do not add a large Prefetch after it: with the pool behind the
-# interlace step, threads compute the same deint/FRC frames twice (measured: 25i output at half speed).
+# threads > 0: UConvertClip places the thread pool itself - interlaced output: Prefetch(threads) on the progressive
+# chain before the interlace step and Prefetch(3) at the end; progressive output: one Prefetch(threads) at the end,
+# no second pool (a Prefetch behind the pool of the deinterlacer made some runs compute every frame twice or four
+# times, decided at start-up: HD 1080i -> 1080p 392 or 181 or 100 fps). Do not add a large Prefetch after it: with
+# the pool behind the interlace step, threads compute the same deint/FRC frames twice (measured: 25i output at half
+# speed).
 # GPU frame-rate conversion: CudaSplatFps takes one frame at a time and wants its frames in order, so the pool sits
 # in front of it instead, with Prefetch(1) after it and at the end (each stage in its own thread).
 function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int "out_rate_nom", int "out_rate_den",
@@ -122,7 +125,7 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
     aspect_mode = LCase(Default(aspect_mode, "pillar"))
     Assert(aspect_mode == "pillar" || aspect_mode == "crop" || aspect_mode == "stretch",
     \      "UConvert: aspect_mode must be 'pillar', 'crop' or 'stretch'")
-    frc_8bit = Default(frc_8bit, true)
+    frc_8bit = Default(frc_8bit, false)
 
     # ---- display window (MxfSource: MxfDisplayLeft/Top/Width/Height, set only when the MXF picture descriptor's
     # display rectangle is smaller than the frame, e.g. the 32 VBI lines of D-10 720x608): cropped to it, so the
@@ -203,6 +206,7 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
     \             float(out_rate_nom) / out_rate_den) && scan == (i_out ? oi : "p")
     threads = threads_auto ? (gpu ? (i_in ? uc_gpu_threads : frc == "mc" ? 1 : 0) : 3) : threads
     wbits = frc_8bit ? 8 : bits == 32 ? 16 : bits   # bit depth for deinterlacing and MC frame-rate conversion
+    uc_MemNeed(c, out_w, out_h, threads)
 
     # ---- execute
     gpu = gpu && !passthrough && (i_in || frc == "mc" || (i_out && uc_interlace_kernel != ""))
@@ -260,7 +264,7 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
             c = c.SelectEvery(1, 0, 0).AssumeFPS(m_n, m_d)
             plan = plan + " | pictures x2"
         }
-        c = threads > 0 && !mc_gpu ? c.Prefetch(threads) : c
+        c = threads > 0 && !mc_gpu && i_out ? c.Prefetch(threads) : c
         if (i_out) {
             c = onestep ? uc_Order(c.CudaConvolution(width=out_w, height=out_h, preset=uc_cc_preset, field_order=oi, convert=false), oi == "tff")
             \          : uc_Interlace(c, oi == "tff", gpu)
@@ -287,7 +291,7 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
     \      string(out_rate_nom) + "/" + string(out_rate_den) + " " + c.PixelType
     c = c.propSet("_uc_plan", plan)
     c = src.HasAudio ? AudioDub(c, src).Trim(0, 0) : c
-    return threads > 0 ? c.Prefetch(mc_gpu ? 1 : 3) : c
+    return threads > 0 ? c.Prefetch(mc_gpu ? 1 : i_out ? 3 : threads) : c
 }
 
 
@@ -514,8 +518,11 @@ function uc_Deint(clip c, bool tff, bool "gpu")
     # alpha the planes are joined on the CPU
     global QTGMC_gpu_out_tokens = gpu && !c.HasAlpha
     m = c.HasAlpha ? c.RemoveAlphaPlane() : c
+    # the frame memory of the whole chain is already counted (uc_MemNeed): QTGMC must not add its own
+    global QTGMC_gpu_mem_counted = true
     d = uc_Order(m, tff).QTGMC(Preset=uc_qtgmc_preset)
     d = c.HasAlpha ? d.AddAlphaPlane(uc_Order(c.ExtractA(), tff).QTGMC(Preset=uc_qtgmc_preset)) : d
+    global QTGMC_gpu_mem_counted = false
     return d.AssumeFrameBased()
 }
 
@@ -554,7 +561,7 @@ function uc_FRCGpu(clip c, int num, int den)
     return c.HasAlpha ? out.AddAlphaPlane(av) : out
 }
 
-# true when the NVIDIA optical flow accelerator can be used (cudafilters loaded, a GPU with NVOFA)
+# true when the NVIDIA optical flow accelerator can be used (cudafilters loaded, mvtools_nvhw.dll present, an NVIDIA GPU with NVOFA)
 function uc_NvofOk()
 {
     return FunctionExists("CudaNVOFAvailable") ? CudaNVOFAvailable() : false
@@ -668,6 +675,16 @@ function uc_Repeat(clip c, int n)
 # ---------------------------------------------------------------------------------------------------------------
 # Lossless format detour. Work format: planar; RGB relabelled as YUV 4:4:4 (G in Y, B in U, R in V) so QTGMC
 # and MVTools take it. Values are never converted.
+
+# AviSynth's frame cache (SetMemoryMax; default a quarter of the RAM, at most 4096 MB) must hold the frames in flight,
+# else frames are freed and allocated again all the time (page faults; UHD deinterlacing 38 instead of 256 fps at 4096 MB).
+# 40 frames of the largest frame size per in-flight thread: measured 28-37 at SD, HD and UHD for the whole chain
+# (deinterlacing included). Each UConvertClip call adds its need (two chains in one script need both) through
+# FrameMemNeed of QTGMC_gpu.avsi, one total with direct GPU QTGMC calls; a larger value set by the user stays.
+function uc_MemNeed(clip c, int w, int h, int threads)
+{
+    return FrameMemNeed(c, w, h, 40.0 * Max(threads, 1))
+}
 
 function uc_ToWork(clip c)
 {

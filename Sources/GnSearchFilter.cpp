@@ -117,7 +117,8 @@ namespace
 MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew,
   int pzero, int pglobal, bool global, int plevel, bool chroma, bool debug, int search, int searchparam, int pelsearch,
   int search_coarse, int badSAD, int badrange, bool meander, bool batch, int scaleCSAD, int levels, int divide,
-  int blksizeV, int overlapV, bool temporal, int dct, IScriptEnvironment *env)
+  int blksizeV, int overlapV, bool temporal, int dct, bool trymany, bool trymanyall, int finepasses,
+  IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _temporal(temporal)
   , _debug(debug)
@@ -125,12 +126,14 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   const char *me = "CudaMAnalyseP";
   if ((vi.ComponentSize() != 1 && vi.ComponentSize() != 2) || !vi.IsPlanar() || !ClipFnc::is_yuv_any(vi))
     env->ThrowError("%s: only 8..16 bit planar YUV or Y super clips for now", me);
-  // chroma=true as MAnalyse (a Y-only clip: luma, as MAnalyse's silent fallback); 4:2:0, 4:2:2 and 4:4:4
+  // chroma=true as MAnalyse (a Y-only clip: luma, as MAnalyse's silent fallback); 4:2:0, 4:2:2 and 4:4:4 (the device
+  // frames and the GPU super take chroma subsampled by 1 or 2 per axis, the search kernels these three layouts)
   if (chroma && ClipFnc::is_grey(vi))
     chroma = false;
   if (chroma && !(vi.GetPlaneWidthSubsampling(PLANAR_U) == 1 && vi.GetPlaneHeightSubsampling(PLANAR_U) <= 1)
     && !(vi.GetPlaneWidthSubsampling(PLANAR_U) == 0 && vi.GetPlaneHeightSubsampling(PLANAR_U) == 0))
-    env->ThrowError("%s: chroma=true supports 4:2:0, 4:2:2 and 4:4:4 clips (use chroma=false, or CudaMAnalyse)", me);
+    env->ThrowError("%s: chroma=true supports 4:2:0, 4:2:2 and 4:4:4 clips (4:1:1 / 4:1:0: no GPU frame "
+      "or super format; 4:4:0: no chroma search kernels); use chroma=false, or MAnalyse", me);
   if (scaleCSAD < -2 || scaleCSAD > 2)
     env->ThrowError("%s: scaleCSAD must be -2..2", me);
   if (delta < 1)
@@ -143,14 +146,24 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     env->ThrowError("%s: wrong super clip (pseudoaudio) parameters", me);
   if (sp.nPel != 1 && sp.nPel != 2 && sp.nPel != 4)
     env->ThrowError("%s: pel must be 1, 2 or 4", me);
+  // the search packs a vector into 31 bits (vx -32768..32767, vy -16384..16383 in 1 / pel samples); the search limits
+  // (the padded frame) stay within them up to (width + 2 hpad) x pel 32767 and (height + 2 vpad) x pel 16383, e.g. pel 4
+  // up to 8191 x 4095 padded, pel 2 up to 16383 x 8191
+  if ((sp.nWidth + 2 * sp.nHPad) * sp.nPel > 32767 || (sp.nHeight + 2 * sp.nVPad) * sp.nPel > 16383)
+    env->ThrowError("%s: frame %dx%d (padding %d / %d) too large for pel %d: (width + 2 hpad) x pel must be at most 32767, "
+      "(height + 2 vpad) x pel at most 16383", me, sp.nWidth, sp.nHeight, sp.nHPad, sp.nVPad, sp.nPel);
   if (chroma && (sp.nModeYUV & UPLANE) == 0)
     env->ThrowError("%s: chroma=true needs a super clip with chroma (MSuper chroma=true)", me);
-  // block geometry: MAnalyse's sizes within 32x32 (blksize x blksizeV: 8x8, 8x4, 8x2, 8x1, 8x16, 8x32, 16x16, 16x12,
-  // 16x8, 16x4, 16x2, 16x32, 32x32, 32x24, 32x16, 32x8), overlap / overlapV 0, a quarter or half of the size
+  // block geometry: MAnalyse's sizes except the widths 2, 3 and 6 (blksize x blksizeV: 4x8, 4x4, 4x2, 8x32, 8x16, 8x8,
+  // 8x4, 8x2, 8x1, 12x48, 12x24, 12x16, 12x12, 12x6, 12x3, 16x64, 16x32, 16x16, 16x12, 16x8, 16x4, 16x2, 24x48, 24x32,
+  // 24x24, 24x12, 24x6, 32x64, 32x32, 32x24, 32x16, 32x8, 48x64, 48x48, 48x24, 48x12, 64x64, 64x48, 64x32, 64x16),
+  // overlap / overlapV 0, a quarter or half of the size
   if (!mvcuda_gn_geometry_ok(blksize, blksizeV, overlap, overlapV))
-    env->ThrowError("%s: block %dx%d with overlap %d / overlapV %d is not supported: blksize x blksizeV 8x8, 8x4, 8x2, 8x1, "
-      "8x16, 8x32, 16x16, 16x12, 16x8, 16x4, 16x2, 16x32, 32x32, 32x24, 32x16 or 32x8, overlap / overlapV 0, a quarter "
-      "or a half of blksize / blksizeV", me, blksize, blksizeV, overlap, overlapV);
+    env->ThrowError("%s: block %dx%d with overlap %d / overlapV %d is not supported: blksize x blksizeV 4x8, 4x4, 4x2, "
+      "8x32, 8x16, 8x8, 8x4, 8x2, 8x1, 12x48, 12x24, 12x16, 12x12, 12x6, 12x3, 16x64, 16x32, 16x16, 16x12, 16x8, 16x4, "
+      "16x2, 24x48, 24x32, 24x24, 24x12, 24x6, 32x64, 32x32, 32x24, 32x16, 32x8, 48x64, 48x48, 48x24, 48x12, 64x64, "
+      "64x48, 64x32 or 64x16, overlap / overlapV 0, a quarter or a half of blksize / blksizeV", me, blksize, blksizeV,
+      overlap, overlapV);
   // search parameters as MAnalyse
   if (search < 0 || search > 7)
     env->ThrowError("%s: search must be between 0 and 7", me);
@@ -277,14 +290,25 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   gp.scale_csad = scaleCSAD;
   gp.chroma_shift = chroma ? (2 - (vi.GetPlaneWidthSubsampling(PLANAR_U) + vi.GetPlaneHeightSubsampling(PLANAR_U)))
     - scaleCSAD : 0;
-  // dct as MAnalyse: 0 SAD, 5 SATD (sums of 4x4 transforms: block sides multiples of 4, as MAnalyse requires)
+  // dct as MAnalyse: 0 SAD, 5 SATD, 6 .. 10 SAD and SATD mixed (sums of 4x4 transforms: block sides multiples of 4, as
+  // MAnalyse requires). 1 .. 4 compare floating-point DCT coefficients: a GPU transform cannot round them the same way,
+  // so those stay errors.
   if (dct < 0 || dct > 10)
     env->ThrowError("%s: dct must be between 0 and 10", me);
-  if (dct != 0 && dct != 5)
-    env->ThrowError("%s: dct=%d is not supported yet (dct 0 SAD, 5 SATD)", me, dct);
+  if (dct >= 1 && dct <= 4)
+    env->ThrowError("%s: dct=%d is not supported (dct 1 .. 4 use a floating-point DCT whose rounding a GPU transform "
+      "cannot match; use dct 0, 5 .. 10, or MAnalyse)", me, dct);
   if (dct >= 5 && (blksize % 4 != 0 || blksizeV % 4 != 0))
     env->ThrowError("%s: dct=%d (SATD) needs a block size divisible by 4, not %d x %d", me, dct, blksize, blksizeV);
   gp.dct = dct;
+  // trymany as MAnalyse: on every level above level 0, with trymanyall on level 0 too, with 2 or more levels
+  gp.trymany = trymany;
+  gp.trymanyall = trymanyall;
+  // refinement passes on the levels below the coarsest (with 2 or more levels): each pass gives every block its same
+  // level neighbours' vectors of the pass before as candidates, so that coherent vectors spread one block per pass
+  if (finepasses < 0 || finepasses > 64)
+    env->ThrowError("%s: finepasses must be between 0 and 64", me);
+  gp.finepasses = finepasses;
   _gp = gp;
 
   // the GPU search reproduces its configurations bit for bit; anything else is an error (there is no CPU search)
@@ -443,6 +467,9 @@ void MVAnalyseP::gpu_params(MvCudaSuperParams &sp, MvCudaGnParams &gp) const
   gp.meander = _gp.meander ? 1 : 0;
   gp.chroma_sad_scale = _gp.chroma_shift;
   gp.dct = _gp.dct;
+  gp.try_many = _gp.trymany ? 1 : 0;
+  gp.try_many_all = _gp.trymanyall ? 1 : 0;
+  gp.fine_passes = _gp.finepasses;
 }
 
 // The search of one frame on the GPU (source / reference: their level-0 pictures as device frames, or host pictures
@@ -468,7 +495,7 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   if (prev)
   {
     // temporal: the GPU call reads the previous frame's payload from the payload before it writes the result there
-    gp.temporal = 1;
+    gp.temporal |= 1;
     std::memcpy(payload, prev, (size_t)words * sizeof(int));
   }
 
@@ -775,7 +802,10 @@ PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
       // temporal=true: the vectors of frame n - 1 (searched again here, without a temporal candidate; a frame n - 1
       // without a reference gives its zero vectors) are one more candidate per block. The result depends only on the
       // frames, not on the order they are asked for (Prefetch, seeking, several threads).
-      std::vector<int> prev(_out_words);
+      // reused per thread: a fresh multi-MB vector is mapped and page-faulted in again every call at UHD
+      static thread_local std::vector<int> prev_buf;
+      prev_buf.assign(_out_words, 0);
+      std::vector<int> &prev = prev_buf;
       done = search_plain(n - 1, prev.data(), env) && gpu_search(src, ref, n, nref, payload, env, prev.data());
     }
     else
@@ -802,17 +832,14 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
 {
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
   // [debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b[scaleCSAD]i
-  // [truemotion]b[levels]i[divide]i[dct]i[temporal]b[trymany]b[blksizeV]i[overlapV]i
+  // [truemotion]b[levels]i[divide]i[dct]i[temporal]b[trymany]b[blksizeV]i[overlapV]i[trymanyall]b[finepasses]i
   // (threads: ignored, kept so that old scripts load)
   // defaults as MAnalyse, except blksize 16 / overlap 8 (blksizeV / overlapV default to blksize / overlap as MAnalyse;
   // geometries: see mvcuda_gn_geometry_ok)
   // and chroma=false; truemotion=false changes the defaults of lambda, lsad, pnew (and so pzero), plevel and global as
   // MAnalyse
-  // dct: 0 and 5 (the other values are errors, see the constructor); [trymany]b: not supported yet, accepted only at
-  // its MAnalyse default so that a caller passing MAnalyse's arguments gets an error instead of a silently different
-  // search
-  if (args[29].AsBool(false))
-    env->ThrowError("CudaMAnalyseP: trymany=true is not supported yet");
+  // dct: 0 and 5 .. 10 (1 .. 4 are errors, see the constructor); trymany, trymanyall as MAnalyse; finepasses: refinement
+  // passes on the finer levels (default 0: none)
   const int blksize = args[3].AsInt(16);
   const int blksizeV = args[30].AsInt(blksize);
   const bool tm = args[24].AsBool(true);
@@ -846,6 +873,9 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     blksizeV,
     args[31].AsInt(args[4].AsInt(8)),            // overlapV (as MAnalyse: overlap)
     args[28].AsBool(false),                      // temporal (see MVAnalyseP::GetFrame)
-    args[27].AsInt(0),                           // dct (0 SAD, 5 SATD)
+    args[27].AsInt(0),                           // dct (0 SAD, 5 SATD, 6 .. 10 mixed)
+    args[29].AsBool(false),                      // trymany
+    args[32].AsBool(false),                      // trymanyall
+    args[33].AsInt(0),                           // finepasses
     env);
 }

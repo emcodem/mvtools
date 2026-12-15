@@ -1,7 +1,16 @@
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS  // std::getenv, as in the rest of the plugin
+#endif
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#else
+#include <link.h>
+#include <strings.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -9,77 +18,89 @@
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
+#include <string>
 #include <mutex>
 #include <vector>
 
 #include "avs/token_interop.h"
+#include "dyn_lib.h"
 
 namespace cudaconvolution::token {
 
 namespace {
-
-constexpr const wchar_t* kLibName = L"mvtools_cuda.dll";
 
 bool logging() {
   static const bool on = std::getenv("CUDACONVOLUTION_LOG") != nullptr;
   return on;
 }
 
-std::filesystem::path module_dir() {
-  HMODULE self = nullptr;
-  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                          reinterpret_cast<LPCWSTR>(&module_dir), &self))
-    return {};
-  wchar_t buf[MAX_PATH * 4];
-  const DWORD n = GetModuleFileNameW(self, buf, static_cast<DWORD>(std::size(buf)));
-  if (n == 0 || n >= std::size(buf)) return {};
-  return std::filesystem::path(buf).parent_path();
-}
-
 template <class F>
-F symbol(HMODULE lib, const char* name) {
-  return reinterpret_cast<F>(GetProcAddress(lib, name));
+F symbol(void* lib, const char* name) {
+  return reinterpret_cast<F>(dynlib::symbol(lib, name));
 }
 
-// the library the GPU plugins of this process use: an instance already loaded (pinned: never unloaded under us), else
-// the copy in this plugin's folder (loaded without error dialog boxes: an unattended encode must not hang on one)
-HMODULE find_library(std::string& why) {
-  HMODULE lib = nullptr;
-  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, kLibName, &lib) && lib) return lib;
-  const std::filesystem::path dir = module_dir();
-  if (dir.empty()) {
-    why = "the plugin folder could not be determined";
-    return nullptr;
-  }
-  DWORD old_mode = 0;
-  SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
-  lib = LoadLibraryExW((dir / kLibName).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-  SetThreadErrorMode(old_mode, nullptr);
-  if (!lib) why = "no GPU plugin has loaded mvtools_cuda.dll and there is none in CudaConvolution's folder";
-  return lib;
-}
-
-// number of distinct loaded modules named mvtools_cuda.dll
-int library_instances() {
+#ifdef _WIN32
+// number of distinct loaded modules with this file name
+int library_instances(const char* lib_name) {
   HMODULE mods[1024];
   DWORD bytes = 0;
   if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &bytes)) return 1;  // cannot tell: assume one
   const DWORD count = std::min<DWORD>(bytes / sizeof(HMODULE), static_cast<DWORD>(std::size(mods)));
   int found = 0;
-  wchar_t name[MAX_PATH];
+  char name[MAX_PATH];
   for (DWORD i = 0; i < count; ++i)
-    if (K32GetModuleBaseNameW(GetCurrentProcess(), mods[i], name, MAX_PATH) && _wcsicmp(name, kLibName) == 0) ++found;
+    if (K32GetModuleBaseNameA(GetCurrentProcess(), mods[i], name, MAX_PATH) && _stricmp(name, lib_name) == 0) ++found;
   return found;
 }
+
+// changes whenever a module is loaded or unloaded
+unsigned long long module_generation() {
+  HMODULE probe[1];
+  DWORD bytes = 0;
+  K32EnumProcessModules(GetCurrentProcess(), probe, sizeof(probe), &bytes);
+  return bytes;
+}
+#else
+// number of distinct loaded shared objects with this file name
+int library_instances(const char* lib_name) {
+  struct Ctx {
+    const char* name;
+    int found;
+  } ctx{lib_name, 0};
+  dl_iterate_phdr(
+      [](dl_phdr_info* info, size_t, void* p) {
+        Ctx& c = *static_cast<Ctx*>(p);
+        const char* path = info->dlpi_name ? info->dlpi_name : "";
+        const char* slash = std::strrchr(path, '/');
+        if (strcasecmp(slash ? slash + 1 : path, c.name) == 0) ++c.found;
+        return 0;
+      },
+      &ctx);
+  return ctx.found;
+}
+
+// changes whenever a shared object is loaded or unloaded
+unsigned long long module_generation() {
+  unsigned long long g = 0;
+  dl_iterate_phdr(
+      [](dl_phdr_info* info, size_t, void* p) {
+        *static_cast<unsigned long long*>(p) = info->dlpi_adds + info->dlpi_subs;
+        return 1;  // the counters are the same in every entry
+      },
+      &g);
+  return g;
+}
+#endif
 
 }  // namespace
 
 Registry& Registry::get() {
   static Registry r;
-  if (!r.available()) {
+  static std::once_flag once;
+  std::call_once(once, [] {
     std::lock_guard<std::mutex> lock(r.m_);
-    if (!r.available() && r.not_found_) r.init();
-  }
+    r.init();
+  });
   return r;
 }
 
@@ -88,19 +109,41 @@ std::string Registry::why() const {
   return why_;
 }
 
+std::string Registry::why_no_conv() const {
+  return std::string(lib_name_) + " has no CudaConvolution engine (mvcuda_conv_*): use the DLLs of one release together";
+}
+
+std::string Registry::device_name() const {
+  char name[256] = {};
+  if (!device_info_ || device_info_(0, name, static_cast<int>(sizeof(name)), nullptr, nullptr, nullptr) != 0 || !name[0])
+    return "unknown GPU";
+  return name;
+}
+
 void Registry::init() {
   if (std::getenv("CUDACONVOLUTION_NO_TOKENS")) {
     why_ = "disabled by the environment variable CUDACONVOLUTION_NO_TOKENS";
-    not_found_ = false;
     return;
   }
-  std::string why;
-  HMODULE lib = find_library(why);
+  if (std::getenv("MVTOOLS_GPU_DISABLE")) {
+    why_ = "disabled by the environment variable MVTOOLS_GPU_DISABLE";
+    return;
+  }
+  const std::filesystem::path dir = dynlib::module_dir(reinterpret_cast<const void*>(&library_instances));
+  if (dir.empty()) {
+    why_ = "the plugin folder could not be determined";
+    return;
+  }
+  // the same choice as every GPU plugin of this package (one library, one registry per process)
+  void* lib = dynlib::open_gpu(dir, &lib_name_);
+  vulkan_ = std::strcmp(lib_name_, dynlib::gpu_lib_name) == 0;
   if (!lib) {
-    why_ = why;
+    why_ = !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error()
+      : std::string(lib_name_) + " was not found in CudaConvolution's folder or could not be loaded (" +
+        dynlib::last_error() + ")";
     return;
   }
-  not_found_ = false;  // found: decided once, below
+  const std::string ln = lib_name_;
   auto version = symbol<int (*)()>(lib, "mvcuda_api_version");
   auto count = symbol<int (*)()>(lib, "mvcuda_device_count");
   auto token_abi = symbol<int (*)()>(lib, "mvcuda_token_abi");
@@ -111,64 +154,66 @@ void Registry::init() {
   regenerate_ = symbol<decltype(regenerate_)>(lib, "mvcuda_token_regenerate");
   pin_ = symbol<decltype(pin_)>(lib, "mvcuda_token_pin");
   unpin_ = symbol<decltype(unpin_)>(lib, "mvcuda_token_unpin");
+  device_info_ = symbol<decltype(device_info_)>(lib, "mvcuda_device_info");
   if (!version || !count || !download_ || !upload_ || !producer_register_ || !producer_unregister_ || !regenerate_ ||
       !pin_ || !unpin_) {
-    why_ = "mvtools_cuda.dll does not export the device-frame functions (too old?)";
+    why_ = ln + " does not export the device-frame functions (too old?)";
     return;
   }
   api_ = version();
   // never call through function signatures this file does not know
   if (token_abi) {
     if (const int abi = token_abi(); abi != kTokenAbi) {
-      why_ = "mvtools_cuda.dll has token API " + std::to_string(abi) + ", this CudaConvolution knows " +
-             std::to_string(kTokenAbi) + ": update CudaConvolution";
+      why_ = ln + " has token API " + std::to_string(abi) + ", this CudaConvolution knows " + std::to_string(kTokenAbi) +
+             ": update CudaConvolution";
       return;
     }
-    // part of token ABI 1 (optional all the same: without them, the copy path)
+    // part of token ABI 1 (optional all the same)
     download_checked_ = symbol<decltype(download_checked_)>(lib, "mvcuda_frame_download_checked");
-    run_ = symbol<decltype(run_)>(lib, "mvcuda_frame_run");
   } else if (api_ < kMinApiVersion || api_ > kMaxApiVersion) {
-    why_ = "mvtools_cuda.dll API version " + std::to_string(api_) + " is not one this CudaConvolution knows (" +
+    why_ = ln + " API version " + std::to_string(api_) + " is not one this CudaConvolution knows (" +
            std::to_string(kMinApiVersion) + ".." + std::to_string(kMaxApiVersion) + "): update CudaConvolution";
     return;
   }
+  // the GPU engine: all three or none
+  conv_create_ = symbol<decltype(conv_create_)>(lib, "mvcuda_conv_create");
+  conv_free_ = symbol<decltype(conv_free_)>(lib, "mvcuda_conv_free");
+  conv_run_ = symbol<decltype(conv_run_)>(lib, "mvcuda_conv_run");
+  if (!conv_create_ || !conv_free_ || !conv_run_) conv_create_ = nullptr, conv_free_ = nullptr, conv_run_ = nullptr;
+  if (conv_create_) conv_poly_create_ = symbol<decltype(conv_poly_create_)>(lib, "mvcuda_conv_poly_create");
   if (count() <= 0) {
-    why_ = "mvtools_cuda.dll found no usable NVIDIA GPU";
+    why_ = vulkan_ ? ln + " found no usable GPU (a Vulkan 1.3 device with the needed features)"
+                   : ln + " found no usable NVIDIA GPU (compute capability 6.0 or newer and a current driver)";
     return;
   }
   ok_.store(true, std::memory_order_release);
-  if (logging()) std::fprintf(stderr, "CudaConvolution: token interop available (mvtools_cuda API %d)\n", api_);
+  if (logging()) std::fprintf(stderr, "CudaConvolution: %s loaded (API %d, GPU engine %s)\n", lib_name_, api_,
+                              has_conv() ? "yes" : "no");
 }
 
 void Registry::require_single_instance(IScriptEnvironment* env) const {
   // re-checked only when the number of loaded modules changes (a plugin loaded later could bring a second copy)
   static std::mutex m;
-  static DWORD checked_modules = 0;
+  static unsigned long long checked_modules = 0;
   static int instances = 1;
-  HMODULE probe[1];
-  DWORD bytes = 0;
-  K32EnumProcessModules(GetCurrentProcess(), probe, sizeof(probe), &bytes);
+  const unsigned long long bytes = module_generation();
   {
     std::lock_guard<std::mutex> lock(m);
     if (bytes != checked_modules) {
-      instances = library_instances();
+      instances = library_instances(lib_name_);
       checked_modules = bytes;
-      if (logging()) std::fprintf(stderr, "CudaConvolution: %d loaded copies of mvtools_cuda.dll\n", instances);
+      if (logging()) std::fprintf(stderr, "CudaConvolution: %d loaded copies of %s\n", instances, lib_name_);
     }
     if (instances <= 1) return;
   }
-  env->ThrowError("CudaConvolution: %d different copies of mvtools_cuda.dll are loaded in this process; GPU token frames of "
-                  "one cannot be read through another. Load all GPU plugins (and CudaConvolution.dll) from one folder.",
-                  instances);
+  env->ThrowError("CudaConvolution: %d different copies of %s are loaded in this process; GPU token frames of one cannot be "
+                  "read through another. Load all GPU plugins (and CudaConvolution.dll) from one folder.",
+                  instances, lib_name_);
 }
 
 int Registry::download(unsigned long long token, const FrameFormat& expect, void* const dst[3],
                        const int pitch[3]) const {
   return download_checked_ ? download_checked_(token, &expect, dst, pitch) : download_(token, dst, pitch);
-}
-int Registry::run(const unsigned long long* in_tokens, int n_in, const FrameFormat* out_fmt,
-                  unsigned long long producer, int frame, RunFn fn, void* user, Header* out) const {
-  return run_ ? run_(in_tokens, n_in, out_fmt, producer, frame, fn, user, out) : -4;
 }
 int Registry::upload(const FrameFormat& f, const void* const src[3], const int pitch[3], unsigned long long producer,
                      int frame, Header& out) const {
@@ -216,9 +261,7 @@ Kind classify(const PVideoFrame& f, const VideoInfo& vi, Header& h) {
 
 void write_token(PVideoFrame& dst, const Header& h) {
   BYTE* y = dst->GetWritePtr(PLANAR_Y);
-  const int pitch = dst->GetPitch(PLANAR_Y), row = dst->GetRowSize(PLANAR_Y), height = dst->GetHeight(PLANAR_Y);
   std::memcpy(y, &h, sizeof(h));
-  for (int r = 8; r < height; r += 8) std::memset(y + static_cast<size_t>(r) * pitch, 0, row);
 }
 
 PVideoFrame materialize(const PVideoFrame& f, const VideoInfo& vi, int n, IScriptEnvironment* env) {

@@ -22,10 +22,11 @@ namespace mvc_slang_search
     return t;
   }
 
-  int search_band16(int bytes, cudaStream_t st, const FixArgs &fa, const void *src0, const void *const refs[16], int *pay,
-    int *glob, int *freq, int R, int W)
+  // search_band16 (ev 1: src = the luma plane, refs = 16 luma sub-planes) and search_band_any (ev 2 / 3, R 1: src = Y, U,
+  // V, refs = 48 sub-planes)
+  static int search_band_impl(int bytes, int ev, cudaStream_t st, const FixArgs &fa, const void *const *src,
+    const void *const *refs, int *pay, int *glob, int *freq, int R, int W)
   {
-    const void *const s0[1] = { src0 };
     FixArgs d = fa;
     d.meander = 0;
     d.interp_head = 0;
@@ -37,7 +38,11 @@ namespace mvc_slang_search
     const int diags = nbx - 1 + k * (nby - 1) + bshift + 1;
     const int nW = (diags + W - 1) / W, nB = (nby + R - 1) / R;
     mvg::Kernel kern;
-    if (bytes == 1)
+    if (ev == 2)
+      kern = bytes == 1 ? MVG_KERNEL(k_sband_e2_u8_r1) : MVG_KERNEL(k_sband_e2_u16_r1);
+    else if (ev == 3)
+      kern = bytes == 1 ? MVG_KERNEL(k_sband_e3_u8_r1) : MVG_KERNEL(k_sband_e3_u16_r1);
+    else if (bytes == 1)
       kern = R == 1 ? MVG_KERNEL(k_sband16_u8_r1) : R == 2 ? MVG_KERNEL(k_sband16_u8_r2) : MVG_KERNEL(k_sband16_u8_r4);
     else
       kern = R == 1 ? MVG_KERNEL(k_sband16_u16_r1) : R == 2 ? MVG_KERNEL(k_sband16_u16_r2) : MVG_KERNEL(k_sband16_u16_r4);
@@ -95,10 +100,29 @@ namespace mvc_slang_search
       }
     }
     mvg::Args a;
-    a.val("a", d).tab("src0w", band_table<unsigned, 1>(s0, 1)).tab("rw32", band_table<unsigned, 16>(refs, 16))
-      .tab("rw64", band_table<uint2, 16>(refs, 16)).rw("pay", pay).rw("glob", glob).rw("freq", freq);
+    a.val("a", d);
+    if (ev == 1)
+      a.tab("src0w", band_table<unsigned, 1>(src, 1)).tab("rw32", band_table<unsigned, 16>(refs, 16))
+        .tab("rw64", band_table<uint2, 16>(refs, 16));
+    else
+      a.tab("srcw", band_table<unsigned, 3>(src, 3)).tab("rw32", band_table<unsigned, 48>(refs, 48))
+        .tab("rw64", band_table<uint2, 48>(refs, 48));
+    a.rw("pay", pay).rw("glob", glob).rw("freq", freq);
     const mvg::Seq q = { "a", offsetof(FixArgs, prog_off), offsetof(FixArgs, rticket_off), steps.data(), (int)steps.size() };
     mvg::dispatch_seq(kern, dim3(256 * R), st, a, q);
     return (int)steps.size();
+  }
+
+  int search_band16(int bytes, cudaStream_t st, const FixArgs &fa, const void *src0, const void *const refs[16], int *pay,
+    int *glob, int *freq, int R, int W)
+  {
+    const void *const s0[1] = { src0 };
+    return search_band_impl(bytes, 1, st, fa, s0, refs, pay, glob, freq, R, W);
+  }
+
+  int search_band_any(int bytes, int ev, cudaStream_t st, const FixArgs &fa, const void *const src[3],
+    const void *const refs[48], int *pay, int *glob, int *freq, int W)
+  {
+    return search_band_impl(bytes, ev, st, fa, src, refs, pay, glob, freq, 1, W);
   }
 }

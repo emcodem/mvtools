@@ -4,8 +4,9 @@
 
 .DESCRIPTION
   Output (-Out, default <repo>\build\win-x64\bin): mvtools2.dll, DePan.dll, DePanEstimate.dll, mvtools_vsbridge.dll,
-  cudafilters.dll, splatfps.dll, CudaConvolution.dll, mvtools_cuda.dll (when a CUDA 12 toolkit and the MSVC 14.4x
-  toolset are found; without it CudaConvolution.dll is the CPU-only build).
+  cudafilters.dll, splatfps.dll, CudaConvolution.dll, mvtools_gpu.dll (the GPU library, Vulkan, every vendor),
+  mvtools_nvhw.dll (NVIDIA hardware engines, no CUDA toolkit needed). With -CudaReference also mvtools_cuda.dll, the CUDA
+  reference library for developers (needs a CUDA 12 toolkit and the MSVC 14.4x toolset; MVTOOLS_GPU_BACKEND=cuda loads it).
 
   Tools are taken from the parameters, else from the environment, else from the usual install locations:
     MSVC     newest Visual Studio / Build Tools with the C++ workload (vswhere); vcvars64.bat is run here. With CUDA the
@@ -15,18 +16,28 @@
     NASM     -Nasm, %NASMPATH%, the PATH, Visual Studio's VC folder, %ProgramFiles%\NASM
     nvcc     CUDA 12.8 .. 12.x only (12.9 recommended; CUDA 13 has no Pascal / Volta targets): -Nvcc, %CUDA_PATH_V12_9%,
              %CUDA_PATH_V12_8%, the newest 12.x under "NVIDIA GPU Computing Toolkit", %CUDA_PATH%, the PATH;
-             -NoCuda skips mvtools_cuda
-    slangc   with CUDA: the GPU kernels are compiled from Slang at build time (nothing of Slang is needed at run time):
+             only used with -CudaReference
+    slangc   the GPU kernels are compiled from Slang at build time (nothing of Slang is needed at run time):
              %SLANG_DIR%\bin, the PATH, else CMake downloads the pinned release into the build folder
              (cmake/MvtoolsSlang.cmake; -CMakeArgs -DMVTOOLS_SLANG_DOWNLOAD=OFF disables, -DSLANGC_EXECUTABLE=... sets it)
 
 .EXAMPLE
   .\build_windows.ps1
-  .\build_windows.ps1 -BuildDir C:\tmp\b -CudaArch 120-real           # mvtools_cuda for the local RTX 50xx only, faster
-  .\build_windows.ps1 -CudaArchSet full       # releases: machine code for every architecture (default nightly:
-                                                # one per GPU generation, ~30 % less build time)
-  .\build_windows.ps1 -CudaArch 61-virtual      # Pascal code only, JIT-compiled for the local GPU (tests those paths)
-  .\build_windows.ps1 -NoCuda                    # CPU plugins + bridge + cudafilters only, about 1 minute
+  .\build_windows.ps1 -CudaReference -BuildDir C:\tmp\b -CudaArch 120-real   # + mvtools_cuda for the local RTX 50xx only
+  .\build_windows.ps1 -CudaReference -CudaArchSet full   # mvtools_cuda with machine code for every architecture
+                                                # (default nightly: one per GPU generation, ~30 % less build time)
+  .\build_windows.ps1 -CudaReference -CudaArch 61-virtual   # Pascal code only, JIT-compiled for the local GPU
+  .\build_windows.ps1 -Fresh                     # wipe the build folder first (-Clean is the old name of it)
+  .\build_windows.ps1 -CudaReference -CudaArchSet full -Target mvtools_cuda   # only these CMake targets (their DLLs are
+                                                # copied to -Out); split builds: one PC builds mvtools_cuda, another
+                                                # the rest without -CudaReference (-VcvarsVer 14.44 = the CUDA toolset)
+
+  The build folder is reused: only changed sources rebuild. It holds build_stamp.txt (source tree, arguments, versions
+  of cl / MSVC toolset, nvcc, slangc, CMake, Ninja, NASM), written after a successful build. When the stamp is missing
+  or differs, the folder's contents are wiped and the build starts fresh; one output line says which:
+  "build folder: incremental" or "build folder: fresh (<reason>)". -Fresh wipes anyway (after a toolchain update in
+  place that keeps every version string, or a folder that keeps failing). A -BuildDir that is a drive root, holds the
+  source tree, contains .git, or is not empty without being a build folder is never wiped (the script stops).
 #>
 [CmdletBinding()]
 param(
@@ -38,9 +49,12 @@ param(
   [string]$CudaArch = '',
   [ValidateSet('nightly', 'full')][string]$CudaArchSet = 'nightly',
   [string]$VcvarsVer = '',
-  [switch]$NoCuda,
+  # also build the CUDA reference library mvtools_cuda (developer builds; not part of releases)
+  [switch]$CudaReference,
+  [switch]$NoCuda, # no effect: the default build has no CUDA library any more (kept so that old command lines work)
   [switch]$NoVapourSynth,
-  [switch]$Clean,
+  [Alias('Clean')][switch]$Fresh,
+  [string[]]$Target = @(),
   [string[]]$CMakeArgs = @()
 )
 $ErrorActionPreference = 'Stop'
@@ -70,7 +84,7 @@ if (-not $vsPath) { throw 'No Visual Studio / Build Tools with the C++ x64 tools
 
 # --- CUDA 12 (before MSVC: it decides the toolset) --------------------------------------------------------------------
 $cudaArgs = @()
-if ($NoCuda) {
+if (-not $CudaReference) {
   $cudaArgs += '-DMVTOOLS_CUDA=OFF'
 } else {
   if ($Nvcc) {
@@ -145,9 +159,81 @@ if (-not $Nasm) { throw 'nasm.exe not found (-Nasm or NASMPATH); mvtools2 needs 
 
 $vsArgs = @()
 $vsArgs += $(if ($NoVapourSynth) { '-DMVTOOLS_VAPOURSYNTH=OFF' } else { '-DMVTOOLS_VAPOURSYNTH=ON' })
+$BuildDir = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDir))
+if ($BuildDir.Length -gt [IO.Path]::GetPathRoot($BuildDir).Length) { $BuildDir = $BuildDir.TrimEnd('\') }
 if (-not $Out) { $Out = Join-Path $BuildDir 'bin' }
 
-if ($Clean -and (Test-Path (Join-Path $BuildDir 'CMakeCache.txt'))) { Remove-Item (Join-Path $BuildDir 'CMakeCache.txt') }
+# --- build folder: incremental or fresh -----------------------------------------------------------------------------
+# The folder is reused (incremental build) only when its stamp file says it was built successfully from the same source
+# tree, with the same arguments and the same tools. CMake and Ninja do not follow every such change (another compiler,
+# CUDA toolkit or slangc, a cache variable that a later configure keeps): a missing or differing stamp wipes the
+# folder's contents first. The stamp is written after a successful build only, so an interrupted or failed first build
+# is retried fresh; a failed incremental build keeps its stamp (Ninja resumes it).
+function Get-ToolLine([string]$exe, [string[]]$toolArgs) {
+  if (-not $exe) { return 'none' }
+  $ErrorActionPreference = 'Continue'
+  $o = try { & $exe @toolArgs 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ } } catch { @('(no version output)') }
+  return "$exe | " + (@($o) -join ' | ')
+}
+$slangc = if ($env:SLANG_DIR -and (Test-Path -LiteralPath (Join-Path $env:SLANG_DIR 'bin\slangc.exe'))) {
+  Join-Path $env:SLANG_DIR 'bin\slangc.exe' } else { Find-OnPath 'slangc' }
+$stamp = [ordered]@{
+  src         = $PSScriptRoot
+  builddir    = $BuildDir
+  out         = $Out
+  config      = $Config
+  cudareference = "$([bool]$CudaReference)"
+  cuda        = ($cudaArgs -join ' ')
+  vapoursynth = ($vsArgs -join ' ')
+  cmakeargs   = ($CMakeArgs -join ' ')
+  cmake       = (Get-ToolLine $cmake @('--version') | Select-Object -First 1)
+  ninja       = (Get-ToolLine $ninja @('--version'))
+  nasm        = (Get-ToolLine $Nasm @('-v'))
+  cl          = $(if ($cl = Find-OnPath 'cl') { "$cl | " + (& cmd.exe /d /c "`"$cl`" 2>&1" | Select-String 'Version' | Select-Object -First 1) } else { 'none' })
+  msvc        = "$env:VCToolsInstallDir"
+  nvcc        = $(if ($Nvcc) { Get-ToolLine $Nvcc @('--version') } else { 'none' })
+  slangc      = $(if ($slangc) { Get-ToolLine $slangc @('-version') } else { 'none: the pinned release is downloaded into the build folder' })
+}
+$stampFile = Join-Path $BuildDir 'build_stamp.txt'
+$old = [ordered]@{}
+if (Test-Path -LiteralPath $stampFile) {
+  foreach ($line in [IO.File]::ReadAllLines($stampFile)) {
+    $i = $line.IndexOf('=')
+    if ($i -gt 0 -and -not $line.StartsWith('#')) { $old[$line.Substring(0, $i)] = $line.Substring($i + 1) }
+  }
+}
+$hasContent = (Test-Path -LiteralPath $BuildDir) -and (Get-ChildItem -LiteralPath $BuildDir -Force | Select-Object -First 1)
+$reason = $null
+$changed = @()
+if ($Fresh) {
+  $reason = '-Fresh'
+} elseif (-not $hasContent) {
+  $reason = 'new folder'
+} elseif ($old.Count -eq 0) {
+  $reason = 'no build stamp (folder of an older build script, or an interrupted / failed first build): one-time full build'
+} else {
+  $changed = @($stamp.Keys | Where-Object { $old[$_] -ne $stamp[$_] })
+  if ($changed.Count) { $reason = "changed: $($changed -join ', ')" }
+}
+if ($reason) {
+  Write-Host "build folder: fresh ($reason)"
+  foreach ($k in $changed) { Write-Host "  $k`n    was: $($old[$k])`n    now: $($stamp[$k])" }
+  if ($hasContent) {
+    $src = $PSScriptRoot.TrimEnd('\')
+    if ($BuildDir.TrimEnd('\') -eq [IO.Path]::GetPathRoot($BuildDir).TrimEnd('\')) { throw "refusing to wipe -BuildDir $BuildDir`: a drive root" }
+    if ($src -eq $BuildDir -or $src.StartsWith($BuildDir + '\', [StringComparison]::OrdinalIgnoreCase)) {
+      throw "refusing to wipe -BuildDir $BuildDir`: it holds the source tree"
+    }
+    if (Test-Path -LiteralPath (Join-Path $BuildDir '.git')) { throw "refusing to wipe -BuildDir $BuildDir`: it contains .git" }
+    if (-not (Test-Path -LiteralPath $stampFile) -and -not (Test-Path -LiteralPath (Join-Path $BuildDir 'CMakeCache.txt'))) {
+      throw "refusing to wipe -BuildDir $BuildDir`: not empty and not a build folder (no build_stamp.txt, no CMakeCache.txt)"
+    }
+    Get-ChildItem -LiteralPath $BuildDir -Force | Remove-Item -Recurse -Force
+  }
+} else {
+  Write-Host 'build folder: incremental'
+}
+New-Item -ItemType Directory -Force $BuildDir | Out-Null
 
 $configure = @('-G', 'Ninja', '-S', $PSScriptRoot, '-B', $BuildDir,
   "-DCMAKE_MAKE_PROGRAM=$($ninja -replace '\\','/')",
@@ -160,7 +246,23 @@ Write-Host "cmake $($configure -join ' ')"
 & $cmake @configure
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
 $sw = [Diagnostics.Stopwatch]::StartNew()
-& $cmake --build $BuildDir --config $Config
+$targetArgs = @()
+if ($Target.Count) { $targetArgs = @('--target') + $Target }
+& $cmake --build $BuildDir --config $Config @targetArgs
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
+if ($Target.Count) {
+  # the dist target (collects into -Out) is not part of a target build: copy the built DLLs there here
+  New-Item -ItemType Directory -Force $Out | Out-Null
+  foreach ($t in $Target) {
+    $dll = Get-ChildItem -LiteralPath $BuildDir -Recurse -File -Filter "$t.dll" |
+      Where-Object { $_.DirectoryName -ne $Out } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($dll) { Copy-Item -LiteralPath $dll.FullName -Destination $Out -Force }
+  }
+}
+if ($reason) {
+  $lines = @('# build_windows.ps1: the build this folder was last built with successfully; a differing one wipes it') +
+    @($stamp.Keys | ForEach-Object { "$_=$($stamp[$_])" })
+  [IO.File]::WriteAllLines($stampFile, [string[]]$lines)
+}
 Write-Host ("Built in {0:N0} s. Plugins in {1}:" -f $sw.Elapsed.TotalSeconds, $Out)
 Get-ChildItem $Out -Filter *.dll | ForEach-Object { Write-Host ("  {0,-24} {1,12:N0} bytes" -f $_.Name, $_.Length) }

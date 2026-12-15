@@ -3,12 +3,13 @@
 // and the plugin entry point.
 //
 // Token frames: a GPU filter keeps its result in device memory and returns an ordinary frame of the declared format
-// whose first bytes (row 0 of the Y plane) hold a MvCudaTokenHeader. Every 8th luma row of a token frame is black, so
-// a filter that does not understand tokens shows obvious stripes instead of a plausible picture. CudaDownload turns
+// whose first bytes (row 0 of the Y plane) hold a MvCudaTokenHeader. The rest of the frame is left untouched (its
+// pixels are meaningless), so a token frame must always go through CudaDownload before a CPU filter. CudaDownload turns
 // tokens back into normal frames; a normal frame passes through both filters unchanged.
 
 #include "CudaCommon.h"
 #include "dyn_lib.h"
+#include "gpu_device_avs.h"
 
 #include <atomic>
 #include <cctype>
@@ -37,18 +38,18 @@ namespace cf
       return;
     }
     // the same file mvtools2 loads: one process-wide instance, so both plugins share one frame registry
-    // (mvtools_cuda, or mvtools_gpu when CUDA has no device: dyn_lib.h open_gpu)
-    const char *lib_name = dynlib::cuda_lib_name;
+    // (mvtools_gpu, or mvtools_cuda with MVTOOLS_GPU_BACKEND=cuda: dyn_lib.h open_gpu)
+    const char *lib_name = dynlib::gpu_lib_name;
     void *lib = dynlib::open_gpu(dir, &lib_name);
     if (!lib)
     {
-#ifdef _WIN32
-      why = "mvtools_cuda.dll was not found or could not be loaded from the plugin folder";
-#else
-      why = "libmvtools_cuda.so was not found or could not be loaded from the plugin folder";
-#endif
+      why = !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error().c_str()
+        : std::strcmp(lib_name, dynlib::gpu_lib_name) == 0
+          ? "mvtools_gpu was not found or could not be loaded from the plugin folder"
+          : "mvtools_cuda was not found or could not be loaded from the plugin folder";
       if (log_enabled())
-        std::fprintf(stderr, "cudafilters: %s not loaded (%s)\n", dynlib::cuda_lib_name, dynlib::last_error().c_str());
+        std::fprintf(stderr, "cudafilters: %s not loaded (%s)\n", lib_name,
+          !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error().c_str() : dynlib::last_error().c_str());
       return;
     }
     auto version = reinterpret_cast<int (*)()>(dynlib::symbol(lib, "mvcuda_api_version"));
@@ -246,10 +247,8 @@ namespace cf
   void write_token(PVideoFrame &dst, const MvCudaTokenHeader &h)
   {
     BYTE *y = dst->GetWritePtr(PLANAR_Y);
-    const int pitch = dst->GetPitch(PLANAR_Y), row = dst->GetRowSize(PLANAR_Y), height = dst->GetHeight(PLANAR_Y);
+    // only the header is written; the rest of the frame is left untouched (no memory traffic beyond the header)
     std::memcpy(y, &h, sizeof(h));
-    for (int r = 8; r < height; r += 8)
-      std::memset(y + (size_t)r * pitch, 0, row);
   }
 
   bool same_format(const MvCudaFrameFormat &a, const MvCudaFrameFormat &b)
@@ -516,5 +515,6 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   env->AddFunction("CudaQtgmcBinomial0", "c[luma_threshold]i[chroma_threshold]i[scenechange]i[chroma]b", Create_CudaQtgmcBinomial0, 0);
   env->AddFunction("CudaNVOFAnalyse", "c[isb]b[delta]i[blksize]i[blksizeV]i[overlap]i[overlapV]i[pel]i[hpad]i[vpad]i[chroma]b[preset]i", Create_CudaNVOFAnalyse, 0);
   env->AddFunction("CudaNVOFAvailable", "", Create_CudaNVOFAvailable, 0);
+  gpudev::register_functions(env); // GpuDevice, GpuDeviceList (as mvtools2: the GPU of the process)
   return "cudafilters: GPU filters for AviSynth+ (token frames through mvtools_cuda.dll)";
 }

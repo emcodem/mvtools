@@ -3,7 +3,8 @@
 //
 // Device: the first discrete GPU with the needed features (Vulkan 1.3, buffer device addresses, timeline semaphores,
 // 8 / 16-bit storage, float32 buffer atomics, push descriptors, 32-lane subgroups), else an integrated one.
-// MVG_VK_DEVICE=<index or part of the name> picks another; MVG_VK_LOG=1 prints the choice and the kernels' pipelines.
+// GpuDevice() (mvcuda_device_select) or MVG_VK_DEVICE=<number, part of the name or PCI address> picks another
+// (mvcuda_devsel.h); the device is made at the first real use. MVG_VK_LOG=1 prints the devices and the kernels' pipelines.
 //
 // Memory: every buffer has a device address, which is the "device pointer" the host code passes around; a kernel
 // argument is bound as the buffer containing the address (push descriptor, offset = address - buffer start, which
@@ -19,13 +20,17 @@
 //
 // Kernels: SPIR-V per entry point, embedded (mvg_vk_kernels.h); the pipeline (push-descriptor set layout, push
 // constants, required subgroup size 32 for kernels with wave operations) is made at the first launch and kept; a
-// pipeline cache is kept on disk (%LOCALAPPDATA%\mvtools or $XDG_CACHE_HOME/mvtools).
+// pipeline cache is kept on disk (%LOCALAPPDATA%\mvtools or $XDG_CACHE_HOME/mvtools), one file per device, driver and
+// set of embedded kernels (a hash of the SPIR-V), written only after a pipeline was really compiled (not a cache hit).
 #include "volk.h"
 
 #include <cuda_runtime.h>
 
 #include "mvg.h"
 #include "mvg_vk_kernels.h"
+#include "mvg_vk_ext.h"
+#include "mvg_g1name.h"
+#include "mvcuda_devsel.h"
 
 #include <algorithm>
 #include <atomic>
@@ -51,6 +56,7 @@ namespace
 {
   constexpr int FLUSH_CMDS = 256;           // commands per submission at most
   constexpr size_t STAGE_CHUNK = 4u << 20;  // staging chunk size
+  constexpr size_t XFER_MIN = 1u << 20;     // bytes from which a copy over the bus runs on a copy engine (see copy2d)
   constexpr uint32_t QUERY_SLOTS = 1024;    // timestamp slots of timing events
 
   bool env_on(const char *n)
@@ -66,6 +72,9 @@ namespace
     uint64_t addr = 0;
     size_t size = 0;
     char *host = nullptr; // mapped (host-visible memory)
+    bool sys = false;     // in system memory (not device-local): the device reaches it over the bus
+    uint64_t mem_id = 0;  // stable id of the allocation (unique in the process)
+    size_t mem_size = 0;  // size of the device memory allocation
   };
 
   struct Staging : Alloc
@@ -84,6 +93,8 @@ namespace
     std::vector<VkDescriptorType> type; // per binding
     bool ubo = false; // plain values in a uniform buffer at binding nbuf instead of push constants (see pc_to_ubo)
     bool ok = false;
+    bool gen = false;   // k is a general entry point run with the specialization constants sc (see g1_general)
+    uint32_t sc[4] = {};
   };
 
   struct Dev
@@ -97,6 +108,13 @@ namespace
     int nq = 1;
     std::atomic<int> next_q{ 0 };
     uint32_t qf = 0;
+    // a transfer-only queue family (the copy engines): copies over the bus run there, next to the kernels, as CUDA's
+    // memory copies do (MVG_VK_XFER=0: none, the copies stay on the compute queues)
+    VkQueue xq[2] = {};
+    int nxq = 0;
+    uint32_t xf = 0;
+    std::atomic<int> next_xq{ 0 };
+    std::mutex xmu[2];
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties mp{};
     bool sub_ctl = false;  // required subgroup size 32 can be set per pipeline
@@ -105,7 +123,11 @@ namespace
     bool pstats = false;   // MVG_VK_PIPESTATS: VK_KHR_pipeline_executable_properties enabled (diagnostics)
     bool fault = false;    // VK_EXT_device_fault enabled: what the device reports when it is lost
     bool host_import = false; // VK_EXT_external_memory_host (detected; uploads use staging copies)
+    bool ext_mem = false;     // VK_KHR_external_memory_win32 / _fd enabled (exchange layer, mvg_vk_ext.cpp)
+    bool ext_sem = false;     // VK_KHR_external_semaphore_win32 / _fd enabled
+    uint8_t dev_uuid[16] = {}, drv_uuid[16] = {}; // VkPhysicalDeviceIDProperties
     bool coop = false;        // VK_KHR_cooperative_matrix with int8 16 x 8 x 32 (subgroup): <kernel>_cm entry points
+    uint32_t feats = 0;       // the optional features enabled on the device (mvg::vk::Need bits): what kernels may need
     bool uma = false;      // integrated GPU
     bool pc_ubo = false;   // kernels that index push-constant arrays at run time read them from a uniform buffer
     uint32_t mt_dev = 0, mt_host = 0;
@@ -168,6 +190,62 @@ namespace
     return D().ok && !D().lost;
   }
 
+  // 64-bit hash of every embedded kernel (name, SPIR-V or its deflate bytes): names this build's pipeline cache file
+  uint64_t kernels_hash()
+  {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](const void *p, size_t n) {
+      const unsigned char *b = (const unsigned char *)p;
+      size_t i = 0;
+      for (; i + 8 <= n; i += 8)
+      {
+        uint64_t v;
+        std::memcpy(&v, b + i, 8);
+        h = (h ^ v) * 1099511628211ull;
+      }
+      for (; i < n; i++)
+        h = (h ^ b[i]) * 1099511628211ull;
+      h = (h ^ n) * 1099511628211ull;
+    };
+    for (int t = 0; t < mvg_vk_ntables; t++)
+      for (int i = 0; i < mvg_vk_tables[t]->n; i++)
+      {
+        const mvg::vk::KernelInfo &k = mvg_vk_tables[t]->k[i];
+        mix(k.name, std::strlen(k.name));
+        if (k.spv)
+          mix(k.spv, k.words * 4);
+        else if (k.z)
+          mix(k.z, k.zbytes);
+        mix(k.group, sizeof k.group);
+      }
+    return h;
+  }
+
+  // removes per-build cache files (prefix + driver + "_" + 16 hex digits + ".bin") of this device not written for 30
+  // days, except keep; files of the older one-file-per-driver naming are left alone (older versions still use them).
+  // keep's time is renewed, so a build in use (cache hits only, nothing to write) keeps its file
+  void remove_old_caches(const std::string &dir, const char *prefix, const std::string &keep)
+  {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::exists(keep, ec))
+      fs::last_write_time(keep, fs::file_time_type::clock::now(), ec);
+    const std::string pre = prefix;
+    const size_t want = pre.size() + 8 + 1 + 16 + 4;
+    const auto limit = fs::file_time_type::clock::now() - std::chrono::hours(24 * 30);
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+    {
+      const std::string nm = it->path().filename().string();
+      if (nm.size() != want || nm.compare(0, pre.size(), pre) != 0 || nm.compare(want - 4, 4, ".bin") != 0 ||
+          nm[pre.size() + 8] != '_' || it->path() == fs::path(keep))
+        continue;
+      std::error_code e2;
+      const auto t = fs::last_write_time(it->path(), e2);
+      if (!e2 && t < limit)
+        fs::remove(it->path(), e2);
+    }
+  }
+
   uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags nice)
   {
     const Dev &d = D();
@@ -181,19 +259,39 @@ namespace
     return UINT32_MAX;
   }
 
+  std::atomic<uint64_t> g_mem_ids{ 0 };
+
   // a buffer with a device address; host: host-visible and mapped; dev_near (with host): device-local memory the host
-  // can write when there is such (resizable BAR, integrated GPUs), else as host
-  bool make_buffer(Alloc &a, size_t bytes, bool host, bool dev_near = false)
+  // can write when there is such (resizable BAR, integrated GPUs), else as host. ext (device memory only): exportable
+  // or imported memory of the exchange layer (a dedicated allocation where the handle type needs one)
+  bool make_buffer(Alloc &a, size_t bytes, bool host, bool dev_near = false, const mvg::vk::core::ExtMem *ext = nullptr)
   {
     Dev &d = D();
     a = Alloc();
     a.size = (bytes + 255) / 256 * 256;
     if (!a.size)
       a.size = 256;
+    if (ext && ext->import_info)
+      a.size = ext->import_size;
     VkBufferCreateInfo bi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkExternalMemoryBufferCreateInfo ebi{ VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
+    bool dedicated = false;
+    if (ext)
+    {
+      ebi.handleTypes = ext->vk_handle_type;
+      bi.pNext = &ebi;
+    }
     bi.size = a.size;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    // used by the compute queues and the copy engines (no ownership transfers)
+    const uint32_t fams[2] = { d.qf, d.xf };
+    if (d.nxq)
+    {
+      bi.sharingMode = VK_SHARING_MODE_CONCURRENT;
+      bi.queueFamilyIndexCount = 2;
+      bi.pQueueFamilyIndices = fams;
+    }
     if (vkCreateBuffer(d.dev, &bi, nullptr, &a.buf) != VK_SUCCESS)
       return false;
     VkMemoryRequirements req;
@@ -203,6 +301,39 @@ namespace
     VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     ai.pNext = &fi;
     ai.allocationSize = req.size;
+    VkExportMemoryAllocateInfo emi{ VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO };
+    VkMemoryDedicatedAllocateInfo mdi{ VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+    if (ext)
+    {
+      VkPhysicalDeviceExternalBufferInfo q{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO };
+      q.usage = bi.usage;
+      q.handleType = (VkExternalMemoryHandleTypeFlagBits)ext->vk_handle_type;
+      VkExternalBufferProperties ep{ VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES };
+      vkGetPhysicalDeviceExternalBufferProperties(d.pd, &q, &ep);
+      dedicated = (ep.externalMemoryProperties.externalMemoryFeatures &
+        VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
+      const void *chain = &fi;
+      if (dedicated)
+      {
+        mdi.buffer = a.buf;
+        mdi.pNext = chain;
+        chain = &mdi;
+      }
+      if (ext->import_info)
+      {
+        // the platform's VkImportMemory*Info (sType, pNext first); the foreign allocation's size
+        ((VkBaseOutStructure *)ext->import_info)->pNext = (VkBaseOutStructure *)chain;
+        chain = ext->import_info;
+        ai.allocationSize = ext->import_size;
+      }
+      else
+      {
+        emi.handleTypes = ext->vk_handle_type;
+        emi.pNext = chain;
+        chain = &emi;
+      }
+      ai.pNext = chain;
+    }
     const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const uint32_t near_type = host && dev_near
       ? mem_type(req.memoryTypeBits, hv | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0) : UINT32_MAX;
@@ -230,6 +361,9 @@ namespace
     VkBufferDeviceAddressInfo dai{ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
     dai.buffer = a.buf;
     a.addr = vkGetBufferDeviceAddress(d.dev, &dai);
+    a.sys = !(d.mp.memoryTypes[ai.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    a.mem_id = ++g_mem_ids;
+    a.mem_size = (size_t)ai.allocationSize;
     return true;
   }
 
@@ -469,6 +603,7 @@ struct MvgVkStream
   VkPipeline bound = VK_NULL_HANDLE;
   uint64_t bound_prep = 0; // the prepared launch whose descriptors are pushed (vk_record)
   std::vector<std::pair<VkSemaphore, uint64_t>> waits; // for the next submission
+  std::vector<std::pair<VkSemaphore, uint64_t>> sigs;  // more semaphores the next submission signals (exchange layer)
   bool legacy = false; // stream 0
   struct Pending
   {
@@ -476,10 +611,22 @@ struct MvgVkStream
     uint64_t value;
     std::vector<Staging *> stage;
     std::vector<std::pair<const char *, uint32_t>> prof; // MVG_VK_PROFILE: kernel, first of its two timestamp slots
+    bool xfer = false; // from xpool (a copy-engine submission)
   };
   std::vector<std::pair<const char *, uint32_t>> rec_prof;
   std::deque<Pending> inflight;
   std::vector<VkCommandBuffer> spare;
+  VkCommandPool xpool = VK_NULL_HANDLE; // copy-engine command buffers (made on first use)
+  std::vector<VkCommandBuffer> xspare;
+  // copies queued for a copy engine (xfer_copy): consecutive ones go out as one submission (xfer_flush), before the
+  // next command is recorded or when the stream submits
+  struct XCopy
+  {
+    VkBuffer src, dst;
+    std::vector<VkBufferCopy> rg;
+    bool host_read;
+  };
+  std::vector<XCopy> xpend;
   Staging *cur = nullptr;
   std::vector<Staging *> rec_stage;
 
@@ -508,6 +655,8 @@ struct MvgVkStream
       stage_put(s);
     if (pool)
       vkDestroyCommandPool(d.dev, pool, nullptr);
+    if (xpool)
+      vkDestroyCommandPool(d.dev, xpool, nullptr);
     if (tl)
       vkDestroySemaphore(d.dev, tl, nullptr);
   }
@@ -522,7 +671,7 @@ struct MvgVkStream
     {
       prof_collect(inflight.front().prof);
       vkResetCommandBuffer(inflight.front().cb, 0);
-      spare.push_back(inflight.front().cb);
+      (inflight.front().xfer ? xspare : spare).push_back(inflight.front().cb);
       for (Staging *s : inflight.front().stage)
         stage_put(s);
       inflight.pop_front();
@@ -533,6 +682,8 @@ struct MvgVkStream
   {
     if (cb)
       return cb;
+    if (!xpend.empty() && !xfer_flush()) // queued copies go first
+      return VK_NULL_HANDLE;
     Dev &d = D();
     recycle();
     if (!spare.empty())
@@ -676,10 +827,13 @@ struct MvgVkStream
   bool submit()
   {
     Dev &d = D();
+    // copies queued for a copy engine are the submission (nothing is recorded behind them: rec flushes them first)
+    if (!xpend.empty())
+      return xfer_flush();
     // nothing recorded: no submission, unless waits are pending (cudaStreamWaitEvent): an event recorded or a host wait
     // now must include them (the stream's next value then completes only after what it waits for, as on CUDA)
-    if (!cb && (waits.empty() || !rec()))
-      return waits.empty();
+    if (!cb && ((waits.empty() && sigs.empty()) || !rec()))
+      return waits.empty() && sigs.empty();
     // results are visible to the host once the timeline value is reached
     barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
       VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT);
@@ -725,8 +879,21 @@ struct MvgVkStream
     VkTimelineSemaphoreSubmitInfo ti{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
     ti.waitSemaphoreValueCount = (uint32_t)wv.size();
     ti.pWaitSemaphoreValues = wv.data();
-    ti.signalSemaphoreValueCount = 1;
-    ti.pSignalSemaphoreValues = &value;
+    // the stream's timeline, and the exchange layer's semaphores when there are (no allocation otherwise)
+    std::vector<VkSemaphore> ss;
+    std::vector<uint64_t> sv;
+    if (!sigs.empty())
+    {
+      ss.push_back(tl);
+      sv.push_back(value);
+      for (auto &g : sigs)
+      {
+        ss.push_back(g.first);
+        sv.push_back(g.second);
+      }
+    }
+    ti.signalSemaphoreValueCount = sigs.empty() ? 1 : (uint32_t)sv.size();
+    ti.pSignalSemaphoreValues = sigs.empty() ? &value : sv.data();
     VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.pNext = &ti;
     si.waitSemaphoreCount = (uint32_t)ws.size();
@@ -734,8 +901,8 @@ struct MvgVkStream
     si.pWaitDstStageMask = wst.data();
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
-    si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &tl;
+    si.signalSemaphoreCount = sigs.empty() ? 1 : (uint32_t)ss.size();
+    si.pSignalSemaphores = sigs.empty() ? &tl : ss.data();
     VkResult r;
     qi = pick_queue();
     {
@@ -751,6 +918,7 @@ struct MvgVkStream
       return false;
     }
     waits.clear();
+    sigs.clear();
     submitted = value;
     inflight.push_back({ cb, value, std::move(rec_stage), std::move(rec_prof) });
     rec_stage.clear();
@@ -764,6 +932,117 @@ struct MvgVkStream
   {
     if (++ncmd >= FLUSH_CMDS || env_on("MVG_VK_SYNC"))
       submit();
+  }
+  // (lock held) a copy over the bus on a copy engine (Dev::xq, Dev::nxq > 0): queued, then submitted with the copies
+  // that follow it directly as one copy-engine submission (xfer_flush) after what this stream submitted and waits for,
+  // before what follows (the next value of the stream's timeline, whichever queue runs it). host_read: the host reads
+  // dst once that value is reached. false on failure
+  bool xfer_copy(VkBuffer src, VkBuffer dst, const VkBufferCopy *rg, uint32_t n, bool host_read)
+  {
+    if (cb && !submit()) // what is recorded goes first
+      return false;
+    xpend.push_back({ src, dst, std::vector<VkBufferCopy>(rg, rg + n), host_read });
+    return true;
+  }
+  // (lock held, nothing recorded) submits the queued copies (xpend) to a copy engine, in order, with the pending waits
+  bool xfer_flush()
+  {
+    Dev &d = D();
+    std::vector<XCopy> xs;
+    xs.swap(xpend);
+    recycle();
+    if (!xpool)
+    {
+      VkCommandPoolCreateInfo pci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+      pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+      pci.queueFamilyIndex = d.xf;
+      if (vkCreateCommandPool(d.dev, &pci, nullptr, &xpool) != VK_SUCCESS)
+      {
+        xpool = VK_NULL_HANDLE;
+        return false;
+      }
+    }
+    VkCommandBuffer x = VK_NULL_HANDLE;
+    if (!xspare.empty())
+    {
+      x = xspare.back();
+      xspare.pop_back();
+    }
+    else
+    {
+      VkCommandBufferAllocateInfo ai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+      ai.commandPool = xpool;
+      ai.commandBufferCount = 1;
+      if (vkAllocateCommandBuffers(d.dev, &ai, &x) != VK_SUCCESS)
+        return false;
+    }
+    VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(x, &bi);
+    bool host_read = false;
+    for (size_t c = 0; c < xs.size(); c++)
+    {
+      // in stream order: each copy after the one before (a flag copied after a payload reaches the host after it)
+      if (c)
+        barrier(x, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+      vkCmdCopyBuffer(x, xs[c].src, xs[c].dst, (uint32_t)xs[c].rg.size(), xs[c].rg.data());
+      host_read = host_read || xs[c].host_read;
+    }
+    if (host_read)
+      barrier(x, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        VK_ACCESS_HOST_READ_BIT);
+    vkEndCommandBuffer(x);
+    const uint64_t value = submitted + 1;
+    std::vector<VkSemaphore> ws;
+    std::vector<uint64_t> wv;
+    if (submitted)
+    {
+      uint64_t done = 0;
+      vkGetSemaphoreCounterValue(d.dev, tl, &done);
+      if (done < submitted)
+      {
+        ws.push_back(tl);
+        wv.push_back(submitted);
+      }
+    }
+    for (auto &w : waits)
+    {
+      ws.push_back(w.first);
+      wv.push_back(w.second);
+    }
+    const std::vector<VkPipelineStageFlags> wst(ws.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    VkTimelineSemaphoreSubmitInfo ti{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+    ti.waitSemaphoreValueCount = (uint32_t)wv.size();
+    ti.pWaitSemaphoreValues = wv.data();
+    ti.signalSemaphoreValueCount = 1;
+    ti.pSignalSemaphoreValues = &value;
+    VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.pNext = &ti;
+    si.waitSemaphoreCount = (uint32_t)ws.size();
+    si.pWaitSemaphores = ws.data();
+    si.pWaitDstStageMask = wst.data();
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &x;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &tl;
+    const int i = d.next_xq++ % d.nxq;
+    VkResult r;
+    {
+      // the same lock rule as submit (one lock for all queues unless MVG_VK_SUBMIT_LOCK=0)
+      static const bool one_lock = !std::getenv("MVG_VK_SUBMIT_LOCK") || std::atoi(std::getenv("MVG_VK_SUBMIT_LOCK")) != 0;
+      std::lock_guard<std::mutex> lk(one_lock ? d.qmu[0] : d.xmu[i]);
+      r = vkQueueSubmit(d.xq[i], 1, &si, VK_NULL_HANDLE);
+    }
+    if (r != VK_SUCCESS)
+    {
+      vkfail(r);
+      return false;
+    }
+    waits.clear();
+    submitted = value;
+    inflight.push_back({ x, value, {}, {}, true });
+    return true;
   }
 };
 
@@ -878,12 +1157,6 @@ namespace
     return false;
   }
 
-  std::string lower(std::string s)
-  {
-    for (auto &c : s)
-      c = (char)std::tolower((unsigned char)c);
-    return s;
-  }
 
   // why device pd cannot run the kernels ("" = it can)
   std::string unsuitable(VkPhysicalDevice pd)
@@ -930,73 +1203,177 @@ namespace
     return "";
   }
 
+  // ---- device choice (mvcuda_devsel.h): GpuDevice() > MVG_VK_DEVICE > the first suitable discrete GPU > any suitable
+  std::atomic<bool> g_init_started{ false }; // ready() ran (the choice is fixed)
+
+  mvdevsel::Chooser &chooser()
+  {
+    static mvdevsel::Chooser *c = [] {
+      mvdevsel::Chooser *r = new mvdevsel::Chooser;
+      r->env_name = "MVG_VK_DEVICE";
+      r->backend = "Vulkan";
+      return r;
+    }();
+    return *c;
+  }
+
+  int auto_pick(const std::vector<mvdevsel::Dev> &d, std::string &text)
+  {
+    for (int i = 0; i < (int)d.size(); i++)
+      if (d[i].why.empty() && d[i].type == MVCUDA_DEVTYPE_DISCRETE)
+      {
+        text = "first discrete GPU";
+        return i;
+      }
+    for (int i = 0; i < (int)d.size(); i++)
+      if (d[i].why.empty())
+      {
+        text = "first suitable GPU (no suitable discrete one)";
+        return i;
+      }
+    return -1;
+  }
+
+  // the Vulkan instance (once; the device is made later by init_device): false with D().why
+  bool init_instance()
+  {
+    static std::once_flag once;
+    static bool ok = false;
+    std::call_once(once, [] {
+      Dev &d = D();
+      if (volkInitialize() != VK_SUCCESS)
+      {
+        d.why = "no Vulkan loader (vulkan-1) found";
+        return;
+      }
+      if (volkGetInstanceVersion() < VK_API_VERSION_1_3)
+      {
+        d.why = "the Vulkan loader is older than 1.3";
+        return;
+      }
+      VkApplicationInfo ai{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
+      ai.pApplicationName = "mvtools_gpu";
+      ai.apiVersion = VK_API_VERSION_1_3;
+      VkInstanceCreateInfo ci{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+      ci.pApplicationInfo = &ai;
+      const char *layer = "VK_LAYER_KHRONOS_validation";
+      if (env_on("MVG_VK_VALIDATION"))
+      {
+        ci.enabledLayerCount = 1;
+        ci.ppEnabledLayerNames = &layer;
+      }
+      if (vkCreateInstance(&ci, nullptr, &d.inst) != VK_SUCCESS)
+      {
+        d.why = "no Vulkan instance could be created";
+        return;
+      }
+      volkLoadInstanceOnly(d.inst);
+      ok = true;
+    });
+    return ok;
+  }
+
+  // the physical devices (pds) and what the choice needs of them; with_free: the free memory too
+  std::vector<mvdevsel::Dev> vk_devices(std::vector<VkPhysicalDevice> &pds, bool with_free)
+  {
+    std::vector<mvdevsel::Dev> r;
+    pds.clear();
+    if (!init_instance())
+      return r;
+    uint32_t n = 0;
+    vkEnumeratePhysicalDevices(D().inst, &n, nullptr);
+    pds.resize(n);
+    vkEnumeratePhysicalDevices(D().inst, &n, pds.data());
+    pds.resize(n);
+    for (uint32_t i = 0; i < n; i++)
+    {
+      mvdevsel::Dev x;
+      VkPhysicalDeviceProperties p;
+      vkGetPhysicalDeviceProperties(pds[i], &p);
+      x.name = p.deviceName;
+      x.type = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? MVCUDA_DEVTYPE_DISCRETE
+        : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU   ? MVCUDA_DEVTYPE_INTEGRATED
+        : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU      ? MVCUDA_DEVTYPE_VIRTUAL
+        : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU              ? MVCUDA_DEVTYPE_CPU
+                                                                   : MVCUDA_DEVTYPE_OTHER;
+      x.why = unsuitable(pds[i]);
+      uint32_t ne = 0;
+      vkEnumerateDeviceExtensionProperties(pds[i], nullptr, &ne, nullptr);
+      std::vector<VkExtensionProperties> ext(ne);
+      vkEnumerateDeviceExtensionProperties(pds[i], nullptr, &ne, ext.data());
+      if (p.apiVersion >= VK_API_VERSION_1_2)
+      {
+        VkPhysicalDeviceDriverProperties dp{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+        VkPhysicalDevicePCIBusInfoPropertiesEXT pci{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT };
+        const bool has_pci = has_ext(ext, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+        if (has_pci)
+          dp.pNext = &pci;
+        VkPhysicalDeviceProperties2 pp{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+        pp.pNext = &dp;
+        vkGetPhysicalDeviceProperties2(pds[i], &pp);
+        x.driver = dp.driverInfo;
+        if (has_pci)
+        {
+          char b[16];
+          std::snprintf(b, sizeof b, "%02x:%02x.%x", pci.pciBus & 0xff, pci.pciDevice & 0x1f, pci.pciFunction & 7);
+          x.pci = b;
+        }
+      }
+      if (x.driver.empty())
+        x.driver = std::to_string(p.driverVersion);
+      // memory: the largest device-local heap; free = budget - usage (VK_EXT_memory_budget)
+      const bool budget = with_free && p.apiVersion >= VK_API_VERSION_1_1 &&
+        has_ext(ext, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+      VkPhysicalDeviceMemoryBudgetPropertiesEXT bp{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+      VkPhysicalDeviceMemoryProperties2 mp2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 };
+      if (budget)
+      {
+        mp2.pNext = &bp;
+        vkGetPhysicalDeviceMemoryProperties2(pds[i], &mp2);
+      }
+      else
+        vkGetPhysicalDeviceMemoryProperties(pds[i], &mp2.memoryProperties);
+      for (uint32_t h = 0; h < mp2.memoryProperties.memoryHeapCount; h++)
+        if ((mp2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+            mp2.memoryProperties.memoryHeaps[h].size > x.total)
+        {
+          x.total = mp2.memoryProperties.memoryHeaps[h].size;
+          // (integrated GPUs may report a budget above the heap size: at most the heap)
+          x.free = budget ? std::min<unsigned long long>(x.total,
+                              bp.heapBudget[h] > bp.heapUsage[h] ? bp.heapBudget[h] - bp.heapUsage[h] : 0)
+                          : MVCUDA_VRAM_UNKNOWN;
+        }
+      r.push_back(x);
+    }
+    return r;
+  }
+
   bool init_device()
   {
     Dev &d = D();
     const bool log = env_on("MVG_VK_LOG");
-    if (volkInitialize() != VK_SUCCESS)
+    g_init_started = true;
+    std::vector<VkPhysicalDevice> pds;
+    const std::vector<mvdevsel::Dev> devs = vk_devices(pds, false);
+    if (d.inst == VK_NULL_HANDLE)
+      return false; // d.why: no loader / instance
+    const uint32_t n = (uint32_t)pds.size();
+    if (log)
+      for (uint32_t i = 0; i < n; i++)
+        std::fprintf(stderr, "mvtools_gpu: Vulkan device %u: %s%s%s\n", i, devs[i].name.c_str(),
+          devs[i].why.empty() ? "" : ": ", devs[i].why.c_str());
+    // the choice (fixed now, also when the device cannot be made below)
+    int pick;
+    std::string by, err;
     {
-      d.why = "no Vulkan loader (vulkan-1) found";
-      return false;
+      std::lock_guard<std::mutex> lk(chooser().m);
+      pick = chooser().resolve(devs, by, err, auto_pick);
+      if (pick >= 0)
+        chooser().take(pick, by);
     }
-    if (volkGetInstanceVersion() < VK_API_VERSION_1_3)
-    {
-      d.why = "the Vulkan loader is older than 1.3";
-      return false;
-    }
-    VkApplicationInfo ai{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
-    ai.pApplicationName = "mvtools_gpu";
-    ai.apiVersion = VK_API_VERSION_1_3;
-    VkInstanceCreateInfo ci{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
-    ci.pApplicationInfo = &ai;
-    const char *layer = "VK_LAYER_KHRONOS_validation";
-    if (env_on("MVG_VK_VALIDATION"))
-    {
-      ci.enabledLayerCount = 1;
-      ci.ppEnabledLayerNames = &layer;
-    }
-    if (vkCreateInstance(&ci, nullptr, &d.inst) != VK_SUCCESS)
-    {
-      d.why = "no Vulkan instance could be created";
-      return false;
-    }
-    volkLoadInstanceOnly(d.inst);
-    uint32_t n = 0;
-    vkEnumeratePhysicalDevices(d.inst, &n, nullptr);
-    std::vector<VkPhysicalDevice> pds(n);
-    vkEnumeratePhysicalDevices(d.inst, &n, pds.data());
-    // the choice: MVG_VK_DEVICE (index or part of the name), else the first suitable discrete GPU, else any suitable
-    const char *want = std::getenv("MVG_VK_DEVICE");
-    int pick = -1;
-    std::string reasons;
-    for (int pass = 0; pass < 2 && pick < 0; pass++)
-      for (uint32_t i = 0; i < n && pick < 0; i++)
-      {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(pds[i], &p);
-        if (want && *want)
-        {
-          char *end = nullptr;
-          const long idx = std::strtol(want, &end, 10);
-          const bool by_idx = end && *end == 0;
-          if (by_idx ? (long)i != idx : lower(p.deviceName).find(lower(want)) == std::string::npos)
-            continue;
-        }
-        else if (pass == 0 && p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
-          continue;
-        const std::string why = unsuitable(pds[i]);
-        if (log)
-          std::fprintf(stderr, "mvtools_gpu: Vulkan device %u: %s%s%s\n", i, p.deviceName, why.empty() ? "" : ": ",
-            why.c_str());
-        if (why.empty())
-          pick = (int)i;
-        else if (pass == 1 || (want && *want))
-          reasons += std::string(reasons.empty() ? "" : "; ") + p.deviceName + ": " + why;
-      }
     if (pick < 0)
     {
-      d.why = n == 0 ? "no Vulkan device" : (want && *want) ? "MVG_VK_DEVICE names no suitable device (" + reasons + ")"
-                                                             : "no suitable Vulkan device (" + reasons + ")";
+      d.why = n == 0 ? "no Vulkan device" : err;
       return false;
     }
     d.pd = pds[pick];
@@ -1010,6 +1387,25 @@ namespace
     vkEnumerateDeviceExtensionProperties(d.pd, nullptr, &ne, ext.data());
     d.budget = has_ext(ext, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     d.host_import = has_ext(ext, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    // exchange layer (mvg_vk_ext.cpp): memory and timeline semaphores shared with other APIs by OS handles, where the
+    // device has the extensions; the device's UUIDs identify it to them
+#ifdef _WIN32
+    const char *ext_mem_name = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
+    const char *ext_sem_name = VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
+#else
+    const char *ext_mem_name = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+    const char *ext_sem_name = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
+#endif
+    d.ext_mem = has_ext(ext, ext_mem_name);
+    d.ext_sem = has_ext(ext, ext_sem_name);
+    {
+      VkPhysicalDeviceIDProperties idp{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+      VkPhysicalDeviceProperties2 p2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+      p2.pNext = &idp;
+      vkGetPhysicalDeviceProperties2(d.pd, &p2);
+      std::memcpy(d.dev_uuid, idp.deviceUUID, 16);
+      std::memcpy(d.drv_uuid, idp.driverUUID, 16);
+    }
     // cooperative matrices: kernels with a <name>_cm variant (int8 16 x 8 x 32 products, e.g. the NNEDI3 predictor)
     // run that one where the device has the shape (MVG_VK_COOP=0: never)
     const bool coop_ext = has_ext(ext, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) && !(std::getenv("MVG_VK_COOP") &&
@@ -1110,6 +1506,7 @@ namespace
     e13.subgroupSizeControl = f13.subgroupSizeControl;
     e13.computeFullSubgroups = f13.computeFullSubgroups;
     e13.maintenance4 = f13.maintenance4;
+    e13.shaderIntegerDotProduct = f13.shaderIntegerDotProduct; // (required by 1.3) the packed byte dot products
     VkPhysicalDeviceVulkan12Features e12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     e12.pNext = &e13;
     e12.bufferDeviceAddress = VK_TRUE;
@@ -1122,7 +1519,9 @@ namespace
     e12.hostQueryReset = f12.hostQueryReset;
     e12.vulkanMemoryModel = f12.vulkanMemoryModel;
     e12.vulkanMemoryModelDeviceScope = f12.vulkanMemoryModelDeviceScope;
-    e12.shaderFloat16 = f12.shaderFloat16;
+    // MVG_VK_F16=0 (tests): as if the device had no 16-bit floats (the kernels' builds without them run)
+    const char *f16 = std::getenv("MVG_VK_F16");
+    e12.shaderFloat16 = f12.shaderFloat16 && !(f16 && std::strcmp(f16, "0") == 0);
     VkPhysicalDeviceVulkan11Features e11{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
     e11.pNext = &e12;
     e11.storageBuffer16BitAccess = VK_TRUE;
@@ -1134,6 +1533,22 @@ namespace
     e2.features.shaderInt16 = VK_TRUE;
     e2.features.shaderInt64 = f2.features.shaderInt64;
     e2.features.shaderFloat64 = f2.features.shaderFloat64;
+    // what of the above kernels may use: a kernel whose module needs more runs its build without 16-bit floats where
+    // it has one, else it does not run (pipe_for); the backend never runs SPIR-V outside the device's features
+    {
+      using namespace mvg::vk;
+      const VkSubgroupFeatureFlags so = (sp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ? sp.supportedOperations : 0;
+      d.feats = (e12.shaderFloat16 ? NEED_FLOAT16 : 0) | (e2.features.shaderInt64 ? NEED_INT64 : 0) |
+        (e2.features.shaderFloat64 ? NEED_FLOAT64 : 0) | (d.coop ? NEED_COOP_MATRIX : 0) |
+        (e12.vulkanMemoryModel ? NEED_VMM : 0) | (e12.vulkanMemoryModelDeviceScope ? NEED_VMM_DEVICE : 0) |
+        (sclock ? NEED_CLOCK : 0) | ((so & VK_SUBGROUP_FEATURE_VOTE_BIT) ? NEED_SG_VOTE : 0) |
+        ((so & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) ? NEED_SG_ARITH : 0) |
+        ((so & VK_SUBGROUP_FEATURE_BALLOT_BIT) ? NEED_SG_BALLOT : 0) |
+        ((so & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) ? NEED_SG_SHUFFLE : 0) |
+        ((so & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) ? NEED_SG_SHUFFLE_REL : 0) |
+        ((so & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) ? NEED_SG_CLUSTERED : 0) |
+        ((so & VK_SUBGROUP_FEATURE_QUAD_BIT) ? NEED_SG_QUAD : 0);
+    }
 
     // queue: a compute-only family when there is one, else the first with compute; timestamps needed
     uint32_t qn = 0;
@@ -1167,6 +1582,19 @@ namespace
     const float prios[8] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
     qi.queueCount = (uint32_t)d.nq;
     qi.pQueuePriorities = prios;
+    // copy engines: a family with transfer and neither compute nor graphics (discrete GPUs; up to 2 queues)
+    VkDeviceQueueCreateInfo qis[2] = { qi, { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO } };
+    if (!d.uma && !(std::getenv("MVG_VK_XFER") && std::atoi(std::getenv("MVG_VK_XFER")) == 0))
+      for (uint32_t i = 0; i < qn && !d.nxq; i++)
+        if ((qp[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qp[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) &&
+            qp[i].queueCount > 0)
+        {
+          d.xf = i;
+          d.nxq = (int)std::min<uint32_t>(qp[i].queueCount, 2);
+          qis[1].queueFamilyIndex = i;
+          qis[1].queueCount = (uint32_t)d.nxq;
+          qis[1].pQueuePriorities = prios;
+        }
     std::vector<const char *> en = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME };
     if (d.budget)
       en.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -1178,10 +1606,14 @@ namespace
       en.push_back(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
     if (d.fault)
       en.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    if (d.ext_mem)
+      en.push_back(ext_mem_name);
+    if (d.ext_sem)
+      en.push_back(ext_sem_name);
     VkDeviceCreateInfo di{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     di.pNext = &e2;
-    di.queueCreateInfoCount = 1;
-    di.pQueueCreateInfos = &qi;
+    di.queueCreateInfoCount = d.nxq ? 2 : 1;
+    di.pQueueCreateInfos = qis;
     di.enabledExtensionCount = (uint32_t)en.size();
     di.ppEnabledExtensionNames = en.data();
     const VkResult r = vkCreateDevice(d.pd, &di, nullptr, &d.dev);
@@ -1193,6 +1625,8 @@ namespace
     volkLoadDevice(d.dev);
     for (int i = 0; i < d.nq; i++)
       vkGetDeviceQueue(d.dev, d.qf, (uint32_t)i, &d.q[i]);
+    for (int i = 0; i < d.nxq; i++)
+      vkGetDeviceQueue(d.dev, d.xf, (uint32_t)i, &d.xq[i]);
 
     VkQueryPoolCreateInfo qpi{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
     qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -1232,10 +1666,14 @@ namespace
 #else
         const char sep = '/';
 #endif
-        char nm[128];
-        std::snprintf(nm, sizeof nm, "%cvk_pipelines_%04x_%04x_%08x.bin", sep, d.props.vendorID, d.props.deviceID,
-          d.props.driverVersion);
+        // one file per build: the kernels of other builds (other versions, test builds) neither grow this file nor
+        // replace its entries; per-build files of this device unused for 30 days are removed
+        char pre[64], nm[128];
+        std::snprintf(pre, sizeof pre, "vk_pipelines_%04x_%04x_", d.props.vendorID, d.props.deviceID);
+        std::snprintf(nm, sizeof nm, "%c%s%08x_%016llx.bin", sep, pre, d.props.driverVersion,
+          (unsigned long long)kernels_hash());
         d.pcache_path = dir + nm;
+        remove_old_caches(dir, pre, d.pcache_path);
         if (FILE *f = std::fopen(d.pcache_path.c_str(), "rb"))
         {
           std::fseek(f, 0, SEEK_END);
@@ -1279,11 +1717,12 @@ namespace
       std::fprintf(stderr,
         "mvtools_gpu: using Vulkan device %d: %s (%s, api %u.%u.%u, subgroup %u, size control %d, push constants %u B, "
         "push descriptors %u, shared %u B, external host memory %d, queue family %u x %d, cooperative matrix int8 %d, "
-        "run-time indexed push constants from uniform buffers %d)\n",
+        "run-time indexed push constants from uniform buffers %d, kernel features 0x%x)\n",
         pick, d.props.deviceName, d.uma ? "integrated" : "discrete", VK_API_VERSION_MAJOR(d.props.apiVersion),
         VK_API_VERSION_MINOR(d.props.apiVersion), VK_API_VERSION_PATCH(d.props.apiVersion), d.subgroup, d.sub_ctl,
-        d.max_push, d.max_push_desc, d.props.limits.maxComputeSharedMemorySize, d.host_import, d.qf, d.nq, d.coop, d.pc_ubo);
+        d.max_push, d.max_push_desc, d.props.limits.maxComputeSharedMemorySize, d.host_import, d.qf, d.nq, d.coop, d.pc_ubo, d.feats);
     d.why.clear();
+    chooser().announce(devs, pick, by);
     return true;
   }
 
@@ -1638,7 +2077,23 @@ namespace
     }
   }
 
-  const mvg::vk::KernelInfo *find_kernel(const char *name)
+  // names of the mvg::vk::Need bits, for messages
+  std::string need_names(uint32_t needs)
+  {
+    static const char *const names[] = { "shaderFloat16", "shaderInt64", "shaderFloat64", "subgroup vote",
+      "subgroup arithmetic", "subgroup ballot", "subgroup shuffle", "subgroup shuffle relative", "subgroup clustered",
+      "subgroup quad", "cooperative matrix", "vulkanMemoryModel", "vulkanMemoryModelDeviceScope", "shaderSubgroupClock" };
+    std::string s;
+    for (int i = 0; i < 32; i++)
+      if (needs >> i & 1)
+        s += (s.empty() ? "" : ", ") + std::string(i < int(sizeof(names) / sizeof(names[0])) ? names[i] : "?");
+    return s;
+  }
+
+  // the kernel named name: of its entries (a kernel that uses 16-bit floats has a second one built without them) the
+  // first whose needs the features feats cover; null if none does. missing (not null): when the name exists but no
+  // entry fits, set to the features the closest entry (fewest missing) lacks
+  const mvg::vk::KernelInfo *find_kernel(const char *name, uint32_t feats, uint32_t *missing = nullptr)
   {
     for (int t = 0; t < mvg_vk_ntables; t++)
     {
@@ -1646,10 +2101,29 @@ namespace
       int lo = 0, hi = T->n - 1;
       while (lo <= hi)
       {
-        const int m = (lo + hi) / 2;
+        int m = (lo + hi) / 2;
         const int c = std::strcmp(T->k[m].name, name);
         if (!c)
-          return &T->k[m];
+        {
+          while (m > 0 && !std::strcmp(T->k[m - 1].name, name))
+            m--;
+          uint32_t best = ~0u;
+          int nbest = 33;
+          for (int j = m; j < T->n && !std::strcmp(T->k[j].name, name); j++)
+          {
+            const uint32_t miss = T->k[j].needs & ~feats;
+            if (!miss)
+              return &T->k[j];
+            int n = 0;
+            for (uint32_t b = miss; b; b &= b - 1)
+              n++;
+            if (n < nbest)
+              best = miss, nbest = n;
+          }
+          if (missing)
+            *missing = best;
+          return nullptr;
+        }
         if (c < 0)
           lo = m + 1;
         else
@@ -1814,6 +2288,31 @@ namespace
     VkSpecializationInfo sc_info{ 2, sc_entries, sizeof sc, sc };
     if (std::strncmp(k.name, "k_sfix16_u8", 11) == 0 || std::strncmp(k.name, "k_sfix16w_u8", 12) == 0)
       cpi.stage.pSpecializationInfo = &sc_info;
+    // general entry points (g1_general): the constants of the launched name, ids 2..5
+    const VkSpecializationMapEntry g_entries[4] = { { 2, 0, 4 }, { 3, 4, 4 }, { 4, 8, 4 }, { 5, 12, 4 } };
+    VkSpecializationInfo g_info{ 4, g_entries, sizeof P.sc, P.sc };
+    if (P.gen)
+      cpi.stage.pSpecializationInfo = &g_info;
+    // (tests) MVG_VK_SPEC_SALT=n: one more constant (id 99, used by no kernel) with value n in every pipeline, so the
+    // driver's own shader cache misses and the creation time is the compile time
+    VkSpecializationMapEntry s_entries[8];
+    uint32_t s_data[8];
+    VkSpecializationInfo s_info{};
+    if (const char *salt = std::getenv("MVG_VK_SPEC_SALT"))
+    {
+      const VkSpecializationInfo *o = cpi.stage.pSpecializationInfo;
+      const uint32_t n = o ? std::min<uint32_t>(o->mapEntryCount, 7) : 0;
+      for (uint32_t i = 0; i < n; i++)
+      {
+        s_entries[i] = o->pMapEntries[i];
+        s_entries[i].offset = 4 * i;
+        std::memcpy(&s_data[i], (const char *)o->pData + o->pMapEntries[i].offset, 4);
+      }
+      s_entries[n] = { 99, 4 * n, 4 };
+      s_data[n] = (uint32_t)std::strtoul(salt, nullptr, 10);
+      s_info = { n + 1, s_entries, 4 * (n + 1), s_data };
+      cpi.stage.pSpecializationInfo = &s_info;
+    }
     cpi.layout = P.pl;
     const auto t0 = std::chrono::steady_clock::now();
     if (env_on("MVG_VK_LOG"))
@@ -1824,6 +2323,12 @@ namespace
     const bool stats = d.pstats && std::strstr(k.name, std::getenv("MVG_VK_PIPESTATS"));
     if (stats)
       cpi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR | VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+    // creation feedback (Vulkan 1.3): a pipeline found in the cache leaves the cache file as it is
+    VkPipelineCreationFeedback fb{};
+    VkPipelineCreationFeedbackCreateInfo fbi{ VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO };
+    fbi.pPipelineCreationFeedback = &fb;
+    fbi.pNext = cpi.pNext;
+    cpi.pNext = &fbi;
     const VkResult r = vkCreateComputePipelines(d.dev, stats ? VK_NULL_HANDLE : d.pcache, 1, &cpi, nullptr, &P.p);
     vkDestroyShaderModule(d.dev, sm, nullptr);
     if (stats && r == VK_SUCCESS)
@@ -1837,7 +2342,10 @@ namespace
       std::fprintf(stderr, "mvtools_gpu: kernel %s: pipeline creation failed (%d)\n", k.name, (int)r);
       return false;
     }
-    d.pcache_dirty = true;
+    const bool hit = (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) &&
+      (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
+    if (!hit && !stats)
+      d.pcache_dirty = true;
     return true;
   }
 
@@ -1852,20 +2360,36 @@ namespace
     if (!P)
     {
       P = new Pipe;
-      P->k = find_kernel(name);
+      uint32_t miss = 0; // features the device lacks for the closest entry of a kernel it cannot run
+      // (tests) MVG_VK_G1_GENERAL=1: the general entry points also for the names that have a fixed kernel
+      std::string gen;
+      P->k = env_on("MVG_VK_G1_GENERAL") && mvg::g1_general(name, gen, P->sc) ? nullptr :
+        find_kernel(name, d.feats, &miss);
+      if (!P->k && mvg::g1_general(name, gen, P->sc))
+      {
+        P->k = find_kernel(gen.c_str(), d.feats, miss ? nullptr : &miss);
+        P->gen = P->k != nullptr;
+      }
       if (P->k && d.coop)
       {
         // the cooperative-matrix variant of the kernel, when it has one (same parameters, same results)
-        const mvg::vk::KernelInfo *c = find_kernel((std::string(name) + "_cm").c_str());
+        const mvg::vk::KernelInfo *c = find_kernel((std::string(name) + "_cm").c_str(), d.feats);
         if (c && !c->why)
           P->k = c;
       }
-      if (!P->k)
+      if (!P->k && miss)
+        std::fprintf(stderr, "mvtools_gpu: kernel %s needs device features this device does not have: %s\n", name,
+          need_names(miss).c_str());
+      else if (!P->k)
         std::fprintf(stderr, "mvtools_gpu: kernel %s is not part of this library\n", name);
       else if (P->k->why)
         std::fprintf(stderr, "mvtools_gpu: kernel %s is not available on Vulkan: %s\n", name, P->k->why);
       else
+      {
+        if (env_on("MVG_VK_LOG") && P->k != find_kernel(P->k->name, ~0u))
+          std::fprintf(stderr, "mvtools_gpu: kernel %s: the build without 16-bit floats\n", P->k->name);
         P->ok = make_pipe(*P);
+      }
     }
     d.pipes_by_ptr[name] = P;
     return P;
@@ -1887,6 +2411,7 @@ namespace
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceSize off = 0;
     bool host = false; // pageable host memory (buf null)
+    bool sys = false;  // buf is in system memory
   };
   bool locate(const void *p, bool dev_side, Loc &l)
   {
@@ -1896,6 +2421,7 @@ namespace
     {
       l.buf = a->buf;
       l.off = off;
+      l.sys = a->sys;
       return true;
     }
     if (dev_side)
@@ -1938,6 +2464,16 @@ namespace
       return cudaSuccess;
     }
     MvgVkStream *s = S(st);
+    // copies over the bus (one side in system memory) run on a copy engine when there is one (not on stream 0, which
+    // is ordered with every other stream by barriers on its queue), where they leave the compute queues to the kernels
+    // while the bus limits them. Large copies always. A smaller one only when it needs no submission of its own between
+    // the stream's kernels: when nothing is recorded on the stream (the copy starts a submission, e.g. on an upload
+    // stream, or joins the copies queued for the copy engine just before it). Splitting the work around a small copy
+    // costs more than the overlap gains (RTX 4060 Ti, PCIe 4 x8, 4:2:2 10-bit QTGMC, against all copies below 1 MiB on
+    // the compute queues: the vector table uploads on a copy engine +4 % HD, +3 % SD; the vector payload copies behind
+    // the search kernels there as well -2 % HD, -12 % SD). (lock held)
+    const bool big = width * height >= XFER_MIN;
+    auto on_xfer = [&]() { return D().nxq > 0 && !s->legacy && (big || !s->cb); };
     if (ld.host)
     {
       // device -> pageable host: through a staging buffer of our own, then the host copy after the wait
@@ -1947,20 +2483,26 @@ namespace
       uint64_t v;
       {
         std::lock_guard<std::mutex> lk(s->m);
-        if (!s->rec())
-        {
-          stage_put(tmp);
-          return fail(cudaErrorLaunchFailure);
-        }
-        s->order(&ls.buf, 1, &tmp->buf, 1);
         std::vector<VkBufferCopy> rg(height);
         for (size_t y = 0; y < height; y++)
           rg[y] = { ls.off + y * spitch, y * width, width };
-        vkCmdCopyBuffer(s->cb, ls.buf, tmp->buf, (uint32_t)height, rg.data());
-        if (!s->submit())
+        bool ok;
+        if (tmp->sys && on_xfer())
+          ok = s->xfer_copy(ls.buf, tmp->buf, rg.data(), (uint32_t)height, true) && s->submit();
+        else
+        {
+          ok = s->rec() != VK_NULL_HANDLE;
+          if (ok)
+          {
+            s->order(&ls.buf, 1, &tmp->buf, 1);
+            vkCmdCopyBuffer(s->cb, ls.buf, tmp->buf, (uint32_t)height, rg.data());
+            ok = s->submit();
+          }
+        }
+        if (!ok)
         {
           stage_put(tmp);
-          return cudaErrorLaunchFailure;
+          return fail(cudaErrorLaunchFailure);
         }
         v = s->submitted;
       }
@@ -1971,8 +2513,18 @@ namespace
       stage_put(tmp);
       return ok ? cudaSuccess : cudaErrorLaunchFailure;
     }
+    std::unique_lock<std::mutex> lk(s->m);
+    if (!ls.host && (ls.sys || ld.sys) && on_xfer())
     {
-      std::lock_guard<std::mutex> lk(s->m);
+      // page-locked host memory <-> device on a copy engine
+      std::vector<VkBufferCopy> rg(height);
+      for (size_t y = 0; y < height; y++)
+        rg[y] = { ls.off + y * spitch, ld.off + y * dpitch, width };
+      if (!s->xfer_copy(ls.buf, ld.buf, rg.data(), (uint32_t)height, !dd))
+        return fail(cudaErrorLaunchFailure);
+    }
+    else
+    {
       if (!s->rec())
         return fail(cudaErrorLaunchFailure);
       if (ls.host)
@@ -2005,6 +2557,7 @@ namespace
           VK_ACCESS_HOST_READ_BIT);
       s->counted();
     }
+    lk.unlock();
     return sync && stream_sync(s) ? fail(cudaErrorLaunchFailure) : cudaSuccess;
   }
 
@@ -2245,6 +2798,45 @@ namespace mvg
         w.descriptorCount = 1;
         w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         w.pBufferInfo = &bi[kp.a];
+      }
+      else if (kp.kind == vk::KParam::ADDR || kp.kind == vk::KParam::ADDRW)
+      {
+        // a buffer by device address (RoBuf / RwBuf): the address in the push constants, no descriptor; the buffer
+        // joins the read / written sets like a bound one
+        if (ak != Args::RO && ak != Args::RW)
+          return fail(cudaErrorInvalidValue);
+        const void *p;
+        std::memcpy(&p, a.data(i), sizeof p);
+        uint64_t v = 0;
+        if (p)
+        {
+          VkDeviceSize off = 0;
+          bool hb = false;
+          Alloc *al = find_any(p, off, hb);
+          if (!al)
+          {
+            warn_once(std::string("p:") + k.name + a.name(i), std::string("kernel ") + k.name + ", argument " +
+              a.name(i) + ": not a device address of this library");
+            return fail(cudaErrorInvalidDevicePointer);
+          }
+          if (off % align)
+          {
+            // (as for a bound buffer: elements up to 16 bytes are accessed with their natural alignment)
+            warn_once(std::string("a:") + k.name + a.name(i), std::string("kernel ") + k.name + ", argument " +
+              a.name(i) + ": buffer offset " + std::to_string((unsigned long long)off) + " is not a multiple of " +
+              std::to_string((unsigned long long)align));
+            return fail(cudaErrorInvalidValue);
+          }
+          v = al->addr + off;
+          const bool w = kp.kind == vk::KParam::ADDRW;
+          if (hb && w)
+            host_wr = true;
+          VkBuffer *set = w ? wrb : rdb;
+          int &cnt = w ? nwr : nrd;
+          if (cnt < 160 && std::find(set, set + cnt, al->buf) == set + cnt)
+            set[cnt++] = al->buf;
+        }
+        std::memcpy(push + kp.a, &v, sizeof v);
       }
       else if (kp.kind == vk::KParam::VAL)
       {
@@ -2682,6 +3274,63 @@ namespace mvg
     ok = ready();
     return ok ? D().props.deviceName : D().why.c_str();
   }
+
+  // mvcuda_device_count: 1 when there is a device to use. Before the device is made, what the choice would give now
+  // (no device is made, so GpuDevice() can still choose).
+  int vk_device_count()
+  {
+    if (g_init_started)
+      return ready() ? 1 : 0;
+    std::vector<VkPhysicalDevice> pds;
+    const std::vector<mvdevsel::Dev> d = vk_devices(pds, false);
+    std::string by, err;
+    int i;
+    {
+      std::lock_guard<std::mutex> lk(chooser().m);
+      i = chooser().resolve(d, by, err, auto_pick);
+    }
+    if (i < 0 && std::getenv("MVG_VK_DEVICE") && *std::getenv("MVG_VK_DEVICE") && !d.empty())
+      chooser().report_env_error(err);
+    return i >= 0 ? 1 : 0;
+  }
+
+  int vk_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max)
+  {
+    std::vector<VkPhysicalDevice> pds;
+    const std::vector<mvdevsel::Dev> d = vk_devices(pds, true);
+    if (info)
+    {
+      std::memset(info, 0, sizeof *info);
+      std::snprintf(info->backend, sizeof info->backend, "Vulkan");
+#ifdef _WIN32
+      std::snprintf(info->library, sizeof info->library, "mvtools_gpu.dll");
+#else
+      std::snprintf(info->library, sizeof info->library, "libmvtools_gpu.so");
+#endif
+      const uint32_t v = D().inst != VK_NULL_HANDLE ? volkGetInstanceVersion() : 0;
+      if (v)
+        std::snprintf(info->version, sizeof info->version, "Vulkan loader %u.%u.%u", VK_API_VERSION_MAJOR(v),
+          VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v));
+      else
+        std::snprintf(info->version, sizeof info->version, "%s", D().why.c_str());
+    }
+    const int n = chooser().list(d, info, out, max, auto_pick);
+    if (info && n == 0 && !info->error[0])
+      std::snprintf(info->error, sizeof info->error, "%s", D().inst == VK_NULL_HANDLE ? D().why.c_str() : "no Vulkan device");
+    return n;
+  }
+
+  int vk_device_select(const char *spec, int flags, const char *who, char *err, int err_len)
+  {
+    std::vector<VkPhysicalDevice> pds;
+    const std::vector<mvdevsel::Dev> d = vk_devices(pds, false);
+    std::string e;
+    const int r = chooser().select(d, spec, flags, who, e);
+    if (r != 0 && d.empty() && D().inst == VK_NULL_HANDLE)
+      e = std::string(who && *who ? who : "GpuDevice") + ": " + D().why;
+    mvdevsel::copy_str(err, err_len > 0 ? (size_t)err_len : 0, e);
+    return r;
+  }
 }
 
 // ---- the CUDA-runtime names ----------------------------------------------------------------------------------------
@@ -2972,6 +3621,9 @@ cudaError_t cudaStreamWaitEvent(cudaStream_t st, cudaEvent_t e, unsigned)
     return cudaSuccess;
   // e's value is submitted already (recording an event submits); the wait applies to s's next submission
   std::lock_guard<std::mutex> lk(s->m);
+  // copies queued for a copy engine come before the wait: they go out now
+  if (!s->xpend.empty() && !s->submit())
+    return fail(cudaErrorLaunchFailure);
   for (auto &w : s->waits)
     if (w.first == e->s->tl)
     {
@@ -3070,4 +3722,114 @@ cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t a, cudaEvent_t b)
 cudaError_t cudaLaunchKernel(const void *, dim3, dim3, void **, size_t, cudaStream_t)
 {
   return fail(cudaErrorNotSupported);
+}
+
+// ---- exchange layer internals (mvg_vk_ext.cpp) -------------------------------------------------------------------------
+namespace mvg
+{
+  namespace vk
+  {
+    namespace core
+    {
+      bool dev_info(DevInfo &out, std::string *why)
+      {
+        out = DevInfo();
+        if (!ready())
+        {
+          if (why)
+            *why = D().lost ? "the Vulkan device was lost" : D().why;
+          return false;
+        }
+        const Dev &d = D();
+        out.inst = (void *)d.inst;
+        out.pd = (void *)d.pd;
+        out.dev = (void *)d.dev;
+        out.ext_mem = d.ext_mem;
+        out.ext_sem = d.ext_sem;
+        std::memcpy(out.device_uuid, d.dev_uuid, 16);
+        std::memcpy(out.driver_uuid, d.drv_uuid, 16);
+        return true;
+      }
+
+      bool alloc_ext(size_t bytes, const ExtMem &ext, Buf &out)
+      {
+        out = Buf();
+        if (!ready() || !D().ext_mem)
+          return false;
+        Alloc *a = new Alloc;
+        if (!make_buffer(*a, bytes, false, false, &ext))
+        {
+          delete a;
+          return false;
+        }
+        {
+          std::lock_guard<std::mutex> lk(D().amu);
+          D().by_addr[a->addr] = a;
+        }
+        out.addr = a->addr;
+        out.mem_id = a->mem_id;
+        out.mem_size = a->mem_size;
+        out.mem = (void *)a->mem;
+        return true;
+      }
+
+      bool free_ext(uint64_t addr)
+      {
+        return cudaFree((void *)(uintptr_t)addr) == cudaSuccess;
+      }
+
+      bool find(const void *p, Buf &out, size_t &offset)
+      {
+        out = Buf();
+        offset = 0;
+        if (!p || !ready())
+          return false;
+        VkDeviceSize off = 0;
+        Alloc *a = find_dev(p, off);
+        if (!a)
+          return false;
+        out.addr = a->addr;
+        out.mem_id = a->mem_id;
+        out.mem_size = a->mem_size;
+        out.mem = (void *)a->mem;
+        offset = (size_t)off;
+        return true;
+      }
+
+      bool stream_wait(cudaStream_t st, void *sem, uint64_t value)
+      {
+        if (!ready() || !sem)
+          return false;
+        MvgVkStream *s = S(st);
+        std::lock_guard<std::mutex> lk(s->m);
+        // copies queued for a copy engine come before the wait
+        if (!s->xpend.empty() && !s->submit())
+          return false;
+        for (auto &w : s->waits)
+          if (w.first == (VkSemaphore)sem)
+          {
+            w.second = std::max(w.second, value);
+            return true;
+          }
+        s->waits.push_back({ (VkSemaphore)sem, value });
+        return true;
+      }
+
+      bool stream_signal(cudaStream_t st, void *sem, uint64_t value)
+      {
+        if (!ready() || !sem)
+          return false;
+        MvgVkStream *s = S(st);
+        std::lock_guard<std::mutex> lk(s->m);
+        // what is recorded or queued goes out first; then a submission (ordered after it on the stream's timeline)
+        // that also signals sem
+        if (!s->submit())
+          return false;
+        s->sigs.push_back({ (VkSemaphore)sem, value });
+        const bool ok = s->submit();
+        s->sigs.clear();
+        return ok;
+      }
+    }
+  }
 }

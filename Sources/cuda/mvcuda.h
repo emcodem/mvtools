@@ -207,21 +207,42 @@ typedef struct
   // field-based clips, as MAnalyse: the vertical shift of the zero and global vectors at level 0 (+-pel / 2 between fields
   // of different parity, pel 2 / 4; else 0). Pair calls: the first direction's (the second one is the opposite).
   int field_shift;
-  // 1 (single calls only): the payload holds on input the previous frame's payload (the same layout); each block's
-  // vector there is one more candidate of the block on every level (MAnalyse temporal=true)
+  // bit 0 (single calls only): the payload holds on input the previous frame's payload (the same layout); each block's
+  // vector there is one more candidate of the block on every level (MAnalyse temporal=true).
+  // Other bits: -4.
   int temporal;
-  // MAnalyse dct: 0 SAD, 5 SATD (the luma cost of every position; block sides multiples of 4)
+  // MAnalyse dct: 0 SAD, 5 SATD, 6 .. 10 SAD and SATD mixed (the luma cost of every position; block sides multiples of 4)
   int dct;
+  // MAnalyse trymany=true (API 36): with 2 or more levels, the levels above level 0 search around every candidate of a
+  // block and keep the best result; try_many_all (MAnalyse trymanyall=true, with try_many): level 0 too
+  int try_many, try_many_all;
+  // refinement passes after the search of every level below the coarsest (API 36; 0 none, at most 64, else -4): each
+  // pass measures every block's same-level neighbour vectors of the pass before and searches around the best of them
+  int fine_passes;
 } MvCudaGnParams;
 
-// The block geometries of the parallel search: MAnalyse's sizes that fit an 8x8, 16x16 or 32x32 layout (8x8, 8x4, 8x2,
-// 8x1, 16x16, 16x12, 16x8, 16x4, 16x2, 8x16, 32x32, 32x24, 32x16, 32x8, 16x32, 8x32), overlaps per axis 0, size / 4
-// or size / 2.
-static inline int mvcuda_gn_geometry_ok(int bx, int by, int ox, int oy)
+// The block sizes of the parallel search with a fixed lane layout: MAnalyse's sizes that fit an 8x8, 16x16 or 32x32
+// layout (8x8, 8x4, 8x2, 8x1, 16x16, 16x12, 16x8, 16x4, 16x2, 8x16, 32x32, 32x24, 32x16, 32x8, 16x32, 8x32).
+static inline int mvcuda_gn_layout_fixed(int bx, int by)
 {
-  const int size_ok = (bx == 8 && (by == 8 || by == 4 || by == 2 || by == 1 || by == 16 || by == 32))
+  return (bx == 8 && (by == 8 || by == 4 || by == 2 || by == 1 || by == 16 || by == 32))
     || (bx == 16 && (by == 16 || by == 12 || by == 8 || by == 4 || by == 2 || by == 32))
     || (bx == 32 && (by == 32 || by == 24 || by == 16 || by == 8));
+}
+
+// The block geometries of the parallel search: the fixed-layout sizes and MAnalyse's sizes of the widths 4, 12, 24, 48
+// and 64 plus 16x64 / 32x64 (the any-geometry kernels: 64x64, 64x48, 64x32, 64x16, 48x64, 48x48, 48x24, 48x12, 32x64,
+// 24x48, 24x32, 24x24, 24x12, 24x6, 16x64, 12x48, 12x24, 12x16, 12x12, 12x6, 12x3, 4x8, 4x4, 4x2), overlaps per axis
+// 0, size / 4 or size / 2.
+static inline int mvcuda_gn_geometry_ok(int bx, int by, int ox, int oy)
+{
+  const int size_ok = mvcuda_gn_layout_fixed(bx, by)
+    || (bx == 64 && (by == 64 || by == 48 || by == 32 || by == 16))
+    || (bx == 48 && (by == 64 || by == 48 || by == 24 || by == 12))
+    || ((bx == 32 || bx == 16) && by == 64)
+    || (bx == 24 && (by == 48 || by == 32 || by == 24 || by == 12 || by == 6))
+    || (bx == 12 && (by == 48 || by == 24 || by == 16 || by == 12 || by == 6 || by == 3))
+    || (bx == 4 && (by == 8 || by == 4 || by == 2));
   const int ox_ok = ox == 0 || (bx % 2 == 0 && ox == bx / 2) || (bx % 4 == 0 && ox == bx / 4);
   const int oy_ok = oy == 0 || (by % 2 == 0 && oy == by / 2) || (by % 4 == 0 && oy == by / 4);
   return size_ok && ox_ok && oy_ok;
@@ -840,6 +861,157 @@ MVCUDA_API int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned
 // check); MEMBERS; N1.. = groups of 1, 2, 4, 8, 16 members; KEPT = 3-D coefficients kept by the hard threshold (basic
 // pass; 0 in the final pass); REFT, NLS, NLT = 0.
 MVCUDA_API int mvcuda_md3d_stats(void *ctx, int frame, unsigned long long *out);
+
+// ---- CudaConvolution resampler (integer downscale per axis, progressive or interlaced output), see mvcuda_conv.cu ------
+// Output sample (y, x) of a plane is centred on source (y * factor_v, x * factor_h): a horizontal pass with the plane's H
+// kernel (luma_h for plane 0, chroma_h for planes 1 and 2) into a float intermediate, the optional intermediate clip, a
+// vertical pass with v, the output rule (offset + trunc / floor of the sum + 0.5) and the output limits. Every tap is one
+// float FMA in ascending tap order, nothing else is contracted: bit-identical with the plugin's CPU engine.
+// Callers zero-initialise both structs ({}) and fill what they use.
+#define MVCUDA_CONV_MAX_FACTOR 8
+#define MVCUDA_CONV_MAX_TAPS 128
+#define MVCUDA_CONV_MAX_EDGE_COLS 8
+#define MVCUDA_CONV_MAX_EDGE_TAPS 32
+
+typedef struct
+{
+  int first;                                    // taps[i] applies to source offset first + i
+  int ntaps;                                    // 1..MVCUDA_CONV_MAX_TAPS
+  float taps[MVCUDA_CONV_MAX_TAPS];
+  // H kernels only: edge kernel i of side s (0 left: output column i, 1 right: output column width - 1 - i) has
+  // edge_ntaps[s][i] taps on the source columns from edge_first[s][i] (left: absolute; right: relative to the width)
+  int nedge[2];                                 // 0..MVCUDA_CONV_MAX_EDGE_COLS per side
+  int edge_first[2][MVCUDA_CONV_MAX_EDGE_COLS];
+  int edge_ntaps[2][MVCUDA_CONV_MAX_EDGE_COLS]; // 1..MVCUDA_CONV_MAX_EDGE_TAPS
+  float edge_taps[2][MVCUDA_CONV_MAX_EDGE_COLS][MVCUDA_CONV_MAX_EDGE_TAPS];
+} MvCudaConvKernel;
+
+typedef struct
+{
+  int factor_h, factor_v;      // 1..MVCUDA_CONV_MAX_FACTOR
+  int interlaced;              // 0: progressive (one source frame per output frame); 1: two source frames per output frame
+  int tff;                     // interlaced: 1 the first source frame makes the top field, 0 the bottom field
+  int trunc_rule;              // 1: output = offset + trunc(o + 0.5), 0: offset + floor(o + 0.5)
+  int mirror;                  // border: 0 edge sample repeated, 1 mirrored without repeating the edge sample
+  int offset;                  // levels in codes of the arithmetic bit depth (8-bit frames: 10 bit)
+  int has_intermediate_clip, intermediate_lo, intermediate_hi;
+  int output_lo, output_hi;
+  int eight_bit;               // 1: 8-bit frames: samples x 4 into the 10-bit arithmetic, outputs rounded to 8 bit and
+  int lo8, hi8;                //    limited to lo8..hi8 (8-bit codes); 0: 16-bit containers (9..16 bit)
+  MvCudaConvKernel luma_h, chroma_h, v;
+} MvCudaConvParams;
+
+// Checks the description and uploads the kernels; 0 on failure (bad description, no device).
+MVCUDA_API unsigned long long mvcuda_conv_create(const MvCudaConvParams *p);
+// Frees it (filter teardown: waits for the queued work first).
+MVCUDA_API void mvcuda_conv_free(unsigned long long conv);
+// One output frame from the source token(s): src[0] (progressive), or src[0] / src[1] for the first / second field
+// (interlaced). Sources: 3 planes, 1 byte per sample with eight_bit, else 2; out_fmt: the sources' format with
+// width / factor_h, height / factor_v. out receives the new token (producer / frame for regeneration). Returns 0,
+// -1 no device, -2 GPU error, -4 bad arguments, MVCUDA_TOKEN_GONE when a source was evicted.
+MVCUDA_API int mvcuda_conv_run(unsigned long long conv, const unsigned long long src[2], const MvCudaFrameFormat *out_fmt,
+  unsigned long long producer, int frame, MvCudaTokenHeader *out);
+
+// Any-ratio (polyphase) variant of the resampler: per axis and plane set a program maps output sample i to the source
+// samples first[i] .. first[i] + taps - 1 (clamped to the plane) with coefficient row phase[i] (c: phases x taps
+// floats). Levels are samples - offset; each output is a float32 FMA per tap in ascending tap order; outputs
+// offset + floor(o + 0.5) within output_lo..output_hi (8-bit frames: the 10-bit arithmetic, rounded to 8 bit within
+// lo8..hi8, as the integer resampler). Passes: horizontal first if h_first, a program with identity = 1 may be
+// skipped (its table is a valid one-to-one copy too). Interlaced: source frame f gives the rows of parity
+// (first field parity) xor f with the vertical program v[set][parity]. Plane set 0: luma (and all planes of 4:4:4 /
+// RGB), 1: the chroma planes of 4:2:2 / 4:2:0. The handle is run and freed with mvcuda_conv_run / mvcuda_conv_free;
+// out_fmt there gives the output size. The arrays are copied by create.
+#define MVCUDA_CONV_POLY_MAX_TAPS 64
+typedef struct
+{
+  int n;          // output samples
+  int taps;       // 1..MVCUDA_CONV_POLY_MAX_TAPS
+  int phases;     // >= 1
+  int identity;   // 1: output i = source i (the pass may be skipped)
+  const int *first, *phase;  // n entries each (phase < phases)
+  const float *c;            // phases * taps
+} MvCudaConvPolyProgram;
+
+typedef struct
+{
+  int interlaced, tff, h_first;
+  int offset, output_lo, output_hi;
+  int eight_bit, lo8, hi8;
+  MvCudaConvPolyProgram h[2];     // [plane set]
+  MvCudaConvPolyProgram v[2][2];  // [plane set][parity]; progressive: parity 0
+} MvCudaConvPolyParams;
+
+MVCUDA_API unsigned long long mvcuda_conv_poly_create(const MvCudaConvPolyParams *p);
+
+// ---- MDegrain with the per-block table made on the device ------------------------------------------------------------
+// The vector data of one MDegrain call: vec_b[k] / vec_f[k] = the finest level of the backward / forward vector clip of
+// radius k + 1 as the vector stream holds it (n_blk_x * n_blk_y blocks of 3 ints: x, y, SAD), NULL when that direction is
+// not usable (weight 0, vector 0). thsad_* / thsadc_*: the luma / chroma SAD thresholds of each clip, each below
+// MVCUDA_DEGRAIN_TH_MAX (in that range the integer weight below is exactly DegrainWeight's double expression).
+#define MVCUDA_DEGRAIN_TH_MAX (1 << 22)
+typedef struct
+{
+  const int *vec_b[MVCUDA_MAX_DEGRAIN];
+  const int *vec_f[MVCUDA_MAX_DEGRAIN];
+  int thsad_b[MVCUDA_MAX_DEGRAIN], thsad_f[MVCUDA_MAX_DEGRAIN];
+  int thsadc_b[MVCUDA_MAX_DEGRAIN], thsadc_f[MVCUDA_MAX_DEGRAIN];
+} MvCudaDegrainVectors;
+
+// mvcuda_degrain with the block table of mvcuda_degrain made on the device from v: per clip the weight
+// w = SAD < th ? (256 * (th^2 - SAD^2)) / (th^2 + SAD^2) : 0 (integer division), then normalised as MVDegrainX's
+// norm_weights: sum = 257 + all w, each w = w * 256 / sum, WSrc = 256 - their sum (luma with thsad, chroma with thsadc).
+// The vector data goes up in one copy with the overlap windows. Same returns as mvcuda_degrain.
+MVCUDA_API int mvcuda_degrain_vec(const MvCudaBlockGeom *g, int level, unsigned long long src, const unsigned long long *ref_b,
+  const unsigned long long *ref_f, const MvCudaDegrainVectors *v, int plane_mask, unsigned long long producer, int frame,
+  MvCudaTokenHeader *out);
+
+// ---- Device choice (API 38; optional for the plugins) -----------------------------------------------------------------
+// The library uses one device per process. It is chosen, in this order, by mvcuda_device_select (the script function
+// GpuDevice), the environment variable (MVCUDA_DEVICE for CUDA, MVG_VK_DEVICE for Vulkan), else automatically (CUDA: the
+// first device with compute capability 6.0 or newer; Vulkan: the first suitable discrete GPU, else any suitable one). A
+// device is named by its number in the backend's list, a part of its name (case-insensitive, must match one device) or
+// its PCI address ("01:00.0"); mvcuda_device_select says which (flags), the environment variable counts all digits as
+// a number. The choice is fixed when the device is created (the first real use of the GPU). The line
+// "mvtools gpu: using device ..." on stderr is printed only when asked for: MVCUDA_DEVSEL_LOG, MVTOOLS_GPU_LOG or
+// MVG_VK_LOG.
+#define MVCUDA_DEVTYPE_OTHER 0
+#define MVCUDA_DEVTYPE_DISCRETE 1
+#define MVCUDA_DEVTYPE_INTEGRATED 2
+#define MVCUDA_DEVTYPE_VIRTUAL 3
+#define MVCUDA_DEVTYPE_CPU 4
+#define MVCUDA_VRAM_UNKNOWN (~0ull)
+typedef struct
+{
+  char name[256];
+  char pci[16];       // "bb:dd.f" (hex), "" when the driver does not say
+  char driver[64];    // driver version
+  char unusable[192]; // why this library cannot use the device, "" = it can
+  int type;           // MVCUDA_DEVTYPE_*
+  unsigned long long vram_total, vram_free; // bytes; MVCUDA_VRAM_UNKNOWN when not known
+} MvCudaDeviceEntry;
+typedef struct
+{
+  char backend[16];    // "CUDA" or "Vulkan"
+  char library[64];    // file name of the library
+  char version[128];   // API / driver versions of the backend
+  int chosen;          // the device in use, or the one that would be used now; -1 when there is none (see error)
+  int in_use;          // 1: the device is created and the choice fixed
+  char chosen_by[160]; // "chosen by GpuDevice(0)", "chosen by MVG_VK_DEVICE=1", "automatic choice: first discrete GPU"
+  char error[512];     // chosen -1: why
+} MvCudaDeviceListInfo;
+
+// The backend's devices, numbered as the choice takes them: fills info (optional) and at most max entries of out
+// (optional); returns the number of devices (0 = none, e.g. no driver). Does not create the device or fix the choice.
+MVCUDA_API int mvcuda_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max);
+
+// Chooses the device named by spec for this process: with MVCUDA_DEVSEL_NUMBER a device number (decimal), else a part
+// of the name or a PCI address; spec nullptr = no device, only the flags. MVCUDA_DEVSEL_LOG: print the "using device"
+// line on stderr (when the device is created; at once when it is in use already). who names the caller in the messages
+// (e.g. "GpuDevice(1)"). 0 = done (also when the same device was chosen before); -1 = not possible (no such device,
+// more than one matches, the device cannot be used, another device is in use or was chosen): message in err.
+#define MVCUDA_DEVSEL_NUMBER 1
+#define MVCUDA_DEVSEL_LOG 2
+MVCUDA_API int mvcuda_device_select(const char *spec, int flags, const char *who, char *err, int err_len);
 
 #ifdef __cplusplus
 }

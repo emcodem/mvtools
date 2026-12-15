@@ -1,10 +1,11 @@
 {
   "name": "balanced",
-  "description": "Progressive -> interlaced (R p -> R/2 i) with optional integer downscale. Factor 2 is the measured reference filter, factor 1 the hd interlace filter, factors 3..8 designed with the same look (tools/design_taps.py).",
+  "description": "Progressive -> interlaced (R p -> R/2 i) with scaling: tables for the integer downscale factors 1..8 per axis, any other ratio (up or down) with the filters of \"design\" computed for the sizes. Factor 2 is the measured reference filter, factor 1 the hd interlace filter, factors 3..8 designed with the same look (tools/design_taps.py).",
   "target": {
     "scan": "interlaced",
     "field_order": "tff"
   },
+  "design": {},
   "profiles": {
     "measured": {
       "arith": "f32_fma_trunc",

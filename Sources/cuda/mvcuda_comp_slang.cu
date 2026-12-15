@@ -82,6 +82,32 @@ namespace mvc_slang_comp
     return mvg::dispatch(k, g, b, st, a) == cudaSuccess;
   }
 
+  // the Slang struct DtabArgs
+  struct DtabArgsArg
+  {
+    int nb;
+    int voff[12], th[12], thc[12];
+  };
+
+  bool dtab(dim3 g, dim3 b, cudaStream_t st, const DtabLaunch &l)
+  {
+    if (l.L < 1 || l.L > 6)
+      return false;
+    DtabArgsArg da;
+    da.nb = l.nb;
+    for (int i = 0; i < 12; i++)
+    {
+      da.voff[i] = l.voff[i];
+      da.th[i] = l.th[i];
+      da.thc[i] = l.thc[i];
+    }
+    mvg::Args a;
+    a.val("a", da).rw("up", (uint32_t *)l.up);
+    static const mvg::Kernel k[6] = { MVG_KERNEL(k_cb_dtab1), MVG_KERNEL(k_cb_dtab2), MVG_KERNEL(k_cb_dtab3),
+      MVG_KERNEL(k_cb_dtab4), MVG_KERNEL(k_cb_dtab5), MVG_KERNEL(k_cb_dtab6) };
+    return mvg::dispatch(k[l.L - 1], g, b, st, a) == cudaSuccess;
+  }
+
   bool subpel(dim3 g, dim3 b, cudaStream_t st, const SubpelLaunch &l)
   {
     if (l.esize != 1 && l.esize != 2)

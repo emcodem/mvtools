@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- Any ratio, up and down: sizes without an integer table (e.g. 1080p -> 576i, 720p -> 1080i, UHD -> 1440x1080)
+  use Kaiser-windowed sinc filters designed for the two sizes (preset object `design`, now part of `balanced`); for
+  interlaced output one vertical filter per field scales and low-passes together. Options `aperture`
+  (sharp / normal / soft), `h_alias`, `v_alias`. CPU engine (reference, AVX2) and GPU engine (CUDA and Vulkan,
+  `mvcuda_conv_poly_create` in the GPU library) give identical output. Integer factors keep their tables.
+
+- Own presets without a file: `preset` also takes preset JSON text (starting with `{`; comments allowed, also in
+  preset files); `scan`, `kernel`, `kernel_h`, `kernel_v`, `kernel_chroma` and `divisor` set a filter kernel
+  directly; `CudaConvolution_PresetJson()` returns a preset (built-in or with these parameters applied) as JSON text.
+
+- `CudaConvolution_vk.dll` removed: it was the same plugin as `CudaConvolution.dll` under another name.
+  `CudaConvolution.dll` runs on CUDA and Vulkan; scripts that load `CudaConvolution_vk.dll` load `CudaConvolution.dll`.
+
+- `device` parameter removed (CudaConvolution and CudaConvolution_SelfTest); use `GpuDevice()`.
+- GPU choice: `GpuDevice(N)` (number, part of the name or PCI address) and `GpuDeviceList()` (clip, or a string with
+  `text=true`) are registered by CudaConvolution as by the other mvtools GPU plugins; the GPU of the process is chosen
+  with `GpuDevice` before the first GPU filter.
+
+- 4:2:0 input (YUV420P8/10/12/16) stays 4:2:0 for progressive output (preset `target.scan` = `progressive`, e.g.
+  `CudaFocus`): the chroma planes get the chroma H kernel and the normal V kernel on their half height; the output
+  height must be even with a chroma height that divides the input chroma height. 4:2:0 with interlaced output is
+  still converted to 4:2:2 (`convert=false`: an error). Self-test: 40 vectors (10 new 4:2:0).
+
+- The GPU engine moved into the shared GPU library of the mvtools plugins (conv module of `mvtools_cuda.dll` /
+  `mvtools_gpu.dll`, C API `mvcuda_conv_create` / `mvcuda_conv_run` / `mvcuda_conv_free`). The plugin has no GPU code
+  any more and opens the library from its folder with the backend choice of the other GPU plugins
+  (`MVTOOLS_GPU_BACKEND`, else CUDA when it has a device, else Vulkan): one device and one frame registry per process,
+  so GPU token frames work on the Vulkan backend too (token inputs read in place, `token_out=true` returns the
+  library's frame). Host frames are uploaded, processed and downloaded through the library. `CudaConvolution_vk.dll`
+  is the same plugin under its former name. Output unchanged (bit-identical on both backends). `device` must be 0:
+  the library's device is chosen with `MVCUDA_DEVICE` (CUDA) or `MVG_VK_DEVICE` (Vulkan). The CUDA unit tests of the
+  former built-in engine are gone; `CudaConvolution_SelfTest()` runs the vectors through the library.
+
 - 8-bit input on the GPU: the GPU engine reads and writes the 8-bit frames itself (samples x 4 into the 10-bit
   arithmetic and the rounding to 8 bit, `clip_min` / `clip_max` included, now happen in the kernels) instead of
   widening them to 10-bit buffers on the CPU and narrowing the result there. Half the PCIe transfer, no CPU passes;

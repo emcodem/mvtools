@@ -30,6 +30,7 @@
 #include "avisynth.h"
 #include "dyn_lib.h"
 #include "mvcuda.h"
+#include "gpu_device_avs.h"
 #include "core/splat_core.h"
 #include "core/splat_me.h"
 #include "core/splat_motion.h"
@@ -459,12 +460,13 @@ namespace
         return;
       }
       const std::filesystem::path dir = dynlib::module_dir(reinterpret_cast<const void *>(&CudaLib::get));
-      // mvtools_cuda, or mvtools_gpu (Vulkan) when CUDA has no device (dyn_lib.h open_gpu)
-      const char *name = dynlib::cuda_lib_name;
+      // mvtools_gpu (Vulkan), or mvtools_cuda with MVTOOLS_GPU_BACKEND=cuda (dyn_lib.h open_gpu)
+      const char *name = dynlib::gpu_lib_name;
       void *lib = dir.empty() ? nullptr : dynlib::open_gpu(dir, &name);
       if (!lib)
       {
-        why = std::string(name) + " was not found or could not be loaded from the plugin folder";
+        why = !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error()
+          : std::string(name) + " was not found or could not be loaded from the plugin folder";
         return;
       }
       auto version = reinterpret_cast<int (*)()>(dynlib::symbol(lib, "mvcuda_api_version"));
@@ -667,5 +669,6 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   env->AddFunction("SplatFps", sig_cpu.c_str(), Create_SplatFps, 0);
   env->AddFunction("CudaSplatFps", sig_gpu.c_str(), Create_CudaSplatFps, 0);
   splat_register_analyse(env);
+  gpudev::register_functions(env); // GpuDevice, GpuDeviceList (as mvtools2: the GPU of the process)
   return "splatfps: motion-compensated frame-rate conversion (SplatFps, CudaSplatFps, SplatAnalyse)";
 }

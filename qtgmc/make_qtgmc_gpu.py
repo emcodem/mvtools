@@ -90,6 +90,7 @@ def main():
         '\t               && TR1 <= 2 && TR2 <= 3 && Rep1 == 0 && SourceMatch == 0 && Lossless == 0 && SMode <= 2 && SVThin <= 0.0 && Sbb <= 3 \\\n'
         '\t               && (SLMode == 0 || SLMode == 2) && !lsb && !n16 && SubPel <= 2 && SubPelInterp == 2 && ProgSADMask <= 0.0 \\\n'
         '\t               && !(xflateMaTo && Rep2 > 0)\n'
+        '\tQTGMC_gpuMem = QTGMC_gpu && !QTGMC_gpu_mem_counted ? FrameMemNeed( Input, 0, 0, 80.0 * QTGMC_gpu_mem_threads ) : 0\n'
         '\tglobal QTGMC_gpu_edi_token = QTGMC_gpuOut && QTGMC_gpu_use_edi() && EdiMode == "NNEDI3"' + m.group(1), 1)
     sub('gpu_out_addnoise2', r'(\n\taddNoise2 = \(NoiseRestore <= 0\.0\) \? lossed2 : \\\n[^\n]*\n)',
         lambda m: m.group(1) + '\tglobal QTGMC_gpu_edi_token = false\n'
@@ -110,12 +111,20 @@ def main():
             'global QTGMC_gpu_nvof_preset = 2 # with QTGMC_gpu_nvof: 1 fast, 2 medium, 3 slow\n'
             'global QTGMC_gpu_nvenc = false # with QTGMC_gpu: MAnalyse vectors from the video encoder (CudaNVENCAnalyse of nvencmv.dll, not bit-exact); pel 4 and GPUs without NVENC ME use the exact search; QTGMC_gpu_nvof wins when both are set\n'
             'global QTGMC_gpu_nvenc_args = "" # with QTGMC_gpu_nvenc: further CudaNVENCAnalyse arguments, e.g. """, channels="yuv", qp=20"""\n'
-            'global QTGMC_searchp = false # true = MAnalyse vectors from the hierarchical tile search CudaMAnalyseP (GPU only: needs QTGMC_gpu = true, else an error); blksize 16 / overlap 8 or blksize 32 / overlap 16 or 8, pel 1, 2 or 4, DCT 0 or 5 (SATD; other DCT values: an error), every search and search_coarse type (0..7), ChromaMotion with 4:2:0 / 4:2:2 clips (every QTGMC preset: Placebo .. Draft)\n'
+            '# QTGMC_searchp (not declared here): the motion search. Unset it follows QTGMC_gpu: with the GPU the vectors come from the hierarchical tile search CudaMAnalyseP, else from MAnalyse. global QTGMC_searchp = false after Import makes the GPU use the classic CudaMAnalyse; true needs QTGMC_gpu = true (the tile search has no CPU version, else an error). CudaMAnalyseP: blksize 16 / overlap 8 or blksize 32 / overlap 16 or 8, pel 1, 2 or 4, DCT 0 or 5 .. 10 (5 SATD, 6 .. 10 SAD and SATD mixed; DCT 1 .. 4: an error), every search and search_coarse type (0..7), ChromaMotion with 4:2:0 / 4:2:2 clips (every QTGMC preset: Placebo .. Draft)\n'
             '# QTGMC_gpu_search, QTGMC_gpu_edi, QTGMC_gpu_out (not declared here): each part follows QTGMC_gpu unless the script sets it to false after Import\n'
             '#   _search: the search clip by cudafilters.dll (needs LoadPlugin of it); _edi: NNEDI3 by CudaNNEDI3; _out: the output side (MCompensate, MDegrain, resharp, limits, back blend, repair, noise restore)\n'
             'global QTGMC_gpu_tokens = true # with the GPU search clip: it stays on the device, MSuper / MAnalyse read it there\n'
             'global QTGMC_gpu_out_tokens = false # with the GPU output side: QTGMC returns token frames (device frames for the Cuda* filters; CudaDownload makes normal frames) where the output side ran on the GPU and nothing after it reads pixels (no ShutterBlur, Border, ShowNoise, keep_tv_range, ShowSettings); else normal frames, as always without it\n'
             'global QTGMC_gpu_edi_token = false # internal: the interpolated clip stays on the device (set by QTGMC for the GPU output side)\n'
+            '# AviSynth\'s frame cache (SetMemoryMax; default a quarter of the RAM, at most 4096 MB) must hold the frames in flight of a\n'
+            '# GPU chain, else frames are freed and allocated again all the time (thousands of page faults per frame; two HD QTGMC\n'
+            '# chains 32 instead of 670 fps). With QTGMC_gpu each QTGMC call adds 80 frames of its frame size per thread (measured:\n'
+            '# about 74 for Preset Slow at HD) to one total for the whole script; a larger value set by the script stays.\n'
+            '# QTGMC does not know the Prefetch of the script that follows it: QTGMC_gpu_mem_threads is the assumed thread count.\n'
+            'global QTGMC_gpu_mem_threads = 10\n'
+            'global QTGMC_gpu_mem_counted = false # internal: set by a caller that already added the need of its whole chain (UConvertClip)\n'
+            'global frame_mem_need_mb = VarExist("frame_mem_need_mb") ? frame_mem_need_mb : 0 # the total of every FrameMemNeed call\n'
             + text)
     # the analysis wrappers: every parameter of the mvtools2 filter, passed on by name (an argument the caller leaves out
     # stays undefined and the filter takes its default)
@@ -151,8 +160,9 @@ def main():
                 '\t       && FunctionExists("CudaNVOFAvailable") && CudaNVOFAvailable()\n'
                 '\tnvenc = !nvof && QTGMC_gpu && QTGMC_gpu_nvenc && IsClip(nv_clip) && nv_pel <= 2 \\\n'
                 '\t       && FunctionExists("CudaNVENCAvailable") && CudaNVENCAvailable()\n'
-                '\tAssert(!QTGMC_searchp || QTGMC_gpu, \\\n\t       "QTGMC: QTGMC_searchp = true needs the GPU (QTGMC_gpu = true): the new search has no CPU version")\n'
-                '\treturn nvof ? %s \\\n\t     : nvenc ? %s \\\n\t             : QTGMC_searchp ? %s \\\n'
+                '\tsp = VarExist("QTGMC_searchp") ? QTGMC_searchp : QTGMC_gpu\n'
+                '\tAssert(!sp || QTGMC_gpu, \\\n\t       "QTGMC: QTGMC_searchp = true needs the GPU (QTGMC_gpu = true): the new search has no CPU version")\n'
+                '\treturn nvof ? %s \\\n\t     : nvenc ? %s \\\n\t             : sp ? %s \\\n'
                 '\t             : QTGMC_gpu ? %s \\\n\t                       : %s\n}\n'
                 % (decl, nv, ne, pcall('CudaMAnalyseP'),
                    call('CudaMAnalyse', {'meander': 'QTGMC_gpu_wave_only()'}), call('MAnalyse', {})))
@@ -172,7 +182,14 @@ def main():
              'function QTGMC_gpu_use_edi()\n{\n\ton = QTGMC_gpu && (VarExist("QTGMC_gpu_edi") ? QTGMC_gpu_edi : true)\n'
              '\tAssert(!on || FunctionExists("CudaNNEDI3"), "QTGMC: the GPU NNEDI3 (QTGMC_gpu = true) needs cudafilters.dll (LoadPlugin it); set global QTGMC_gpu_edi = false to run NNEDI3 on the CPU")\n'
              '\treturn on\n}\n'
-             'function QTGMC_gpu_use_out()\n{\n\treturn QTGMC_gpu && (VarExist("QTGMC_gpu_out") ? QTGMC_gpu_out : true)\n}\n')
+             'function QTGMC_gpu_use_out()\n{\n\treturn QTGMC_gpu && (VarExist("QTGMC_gpu_out") ? QTGMC_gpu_out : true)\n}\n'
+             '\n# Adds the frame memory of a chain (frames x the larger of the clip\'s and w x h\'s frame size) to frame_mem_need_mb and\n'
+             '# raises SetMemoryMax to the total; never lowers it (AviSynth+ caps the value at the physical RAM minus 1 GB). Also\n'
+             '# used by UConvertClip, so both share one total.\n'
+             'function FrameMemNeed( clip c, int w, int h, float frames )\n{\n'
+             '\tplanes = (c.IsY ? 1.0 : c.Is420 ? 1.5 : c.Is422 ? 2.0 : 3.0) + (c.HasAlpha ? 1 : 0)\n'
+             '\tglobal frame_mem_need_mb = frame_mem_need_mb + Ceil( frames * Max( c.Width * c.Height, w * h ) * c.ComponentSize * planes / 1048576 )\n'
+             '\treturn SetMemoryMax( Max( SetMemoryMax( 0 ), frame_mem_need_mb ) )\n}\n')
     text += ('\n\n# The motion analysis of QTGMC: the Cuda* filters of mvtools2 with QTGMC_gpu, else the CPU filters (same arguments).\n'
              '# With the GPU, MAnalyse always uses the wavefront search (meander=false; the CPU reference is MAnalyse with\n'
              '# meander=false, mt=false). The slice search (meander=true, the stock result) is not supported for QTGMC: the old\n'

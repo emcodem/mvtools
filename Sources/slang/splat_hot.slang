@@ -90,7 +90,9 @@ groupshared int2 sp_offs[SPLAT_BH];
 groupshared float4 sp_bot[SPLAT_BH][33];
 
 // vector-accumulation splat (accumulator cells of 4 interleaved floats); block 32 x SPLAT_BH, a block row is one
-// 32-lane wave; blockIdx.z: 0 = P side, 1 = N side
+// 32-lane wave; blockIdx.x: 2 x the block column + the side (0 = P, 1 = N), so the two sides of a picture area run
+// next to each other and add into the same accumulator lines while those are in L2 (side as blockIdx.z, the whole P
+// side before the N side, measured 33 % slower on a 4060 Ti at HD: the accumulator does not fit L2 there)
 [shader("compute")]
 [numthreads(32, SPLAT_BH, 1)]
 void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
@@ -99,7 +101,7 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform LevelField fn, uniform RWStructuredBuffer<float> acc)
 {
     const int lane = int(gtid.x), wy = int(gtid.y);
-    const int x = int(gid.x) * 32 + lane, y = int(gid.y) * SPLAT_BH + wy, side = int(gid.z);
+    const int x = int(gid.x >> 1) * 32 + lane, y = int(gid.y) * SPLAT_BH + wy, side = int(gid.x & 1u);
     const bool inr = x < w && y < h;
     const int aw = w + 1, an = aw * (h + 1);
     const int n = w * h, i = y * w + x;

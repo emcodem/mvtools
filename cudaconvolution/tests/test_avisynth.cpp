@@ -56,7 +56,12 @@ class Avs {
     env_ = create(AVISYNTH_INTERFACE_VERSION);
     if (!env_) FAIL("AviSynth.dll is too old: interface version " << AVISYNTH_INTERFACE_VERSION << " needed");
     AVS_linkage = env_->GetAVSLinkage();
-    eval(std::string("LoadPlugin(\"") + CUDACONVOLUTION_DLL + "\")");
+    // CUDACONVOLUTION_DLL (environment): the DLL to test when the build folder is not on this machine
+    const char* dll = std::getenv("CUDACONVOLUTION_DLL");
+    std::string path = dll && *dll ? dll : CUDACONVOLUTION_DLL;
+    for (char& ch : path)
+      if (ch == '\\') ch = '/';
+    eval("LoadPlugin(\"" + path + "\")");
     // Test material: colour bars plus a texture (8 bit) or fine detail (16 bit), 4 different frames, all limited
     // range YUV 4:4:4. 512x288: factor-2 output 256x144.
     eval(R"(
@@ -160,7 +165,11 @@ TEST_CASE("automatic conversion: same output as the explicit conversion; convert
     CHECK(pixel_type(a->GetVideoInfo()) == c.output);
     CHECK(compare(a, b) == "");
     const std::string err = avs.error_of(std::string(c.make) + ".CudaConvolution(convert=false" + conv);
-    CHECK(err.find(std::string("input format ") + c.format + " is not supported") != std::string::npos);
+    // 4:2:0 is a supported input for progressive output; the default preset is interlaced, so convert=false names that
+    if (std::string(c.format).rfind("YUV420", 0) == 0)
+      CHECK(err.find("interlaced output from 4:2:0 input is not supported") != std::string::npos);
+    else
+      CHECK(err.find(std::string("input format ") + c.format + " is not supported") != std::string::npos);
   }
 }
 
@@ -258,17 +267,99 @@ TEST_CASE("output clip: size, interlaced TFF / BFF, frame rate and count halved"
 TEST_CASE("parameter errors are reported with the reason", "[avs]") {
   Avs& avs = Avs::get();
   const std::string in = "src8.ConvertToYUV422().CudaConvolution(";
-  CHECK(avs.error_of(in + "width=300)").find("width 512 -> 300 is not an integer ratio") != std::string::npos);
-  CHECK(avs.error_of(in + "width=1024)").find("upscaling is not supported") != std::string::npos);
+  // a preset without "design" keeps the integer-ratio rules
+  const std::string tables = R"(preset="""{ "profiles": { "p": { "arith": "round_half_up", "offset_code": 512,
+      "intermediate_clip": null, "border": "replicate" } },
+      "h": { "1": { "profile": "p", "luma": { "first": 0, "taps": [1] }, "chroma": { "first": 0, "taps": [1] } } },
+      "v": { "1": { "profile": "p", "kernel": { "first": 0, "taps": [1] } } } }""", )";
+  CHECK(avs.error_of(in + tables + "width=300)").find("width 512 -> 300 is not an integer ratio") != std::string::npos);
+  CHECK(avs.error_of(in + tables + "width=1024)").find("upscaling is not supported") != std::string::npos);
   CHECK(avs.error_of(in + "field_order=\"top\")").find("field_order must be") != std::string::npos);
   CHECK(avs.error_of(in + "preset=\"no_such_preset\")").find("neither a readable preset file") != std::string::npos);
   // GPU token frames are optional: the CPU engine cannot return them
   CHECK(avs.error_of(in + "cpu=true, token_out=true)").find("token_out=true needs the GPU engine") != std::string::npos);
 }
 
+// Inline presets: JSON text in the script (AviSynth's """ strings, comments allowed), the named kernel shortcuts and
+// CudaConvolution_PresetJson give the same filter as the equivalent preset.
+TEST_CASE("inline presets: JSON text, named kernels, CudaConvolution_PresetJson", "[avs]") {
+  Avs& avs = Avs::get();
+  const std::string e = avs.engine();
+  const std::string text = R"("""
+    // 1-2-1 both ways, progressive
+    { "target": { "scan": "progressive" },
+      "profiles": { "p": { "arith": "round_half_up", "offset_code": 0, "intermediate_clip": null, "border": "replicate" } },
+      "h": { "1": { "profile": "p", "luma": { "first": -1, "taps": [8192, 16384, 8192], "divisor": 32768 },
+                    "chroma": { "first": -1, "taps": [8192, 16384, 8192], "divisor": 32768 } } },
+      "v": { "1": { "profile": "p", "kernel": { "first": -1, "taps": [8192, 16384, 8192], "divisor": 32768 } } } }
+    """)";
+  const std::string named = "scan=\"progressive\", kernel=[8192, 16384, 8192], divisor=32768";
+  for (const char* in : {"src8.ConvertToYUV422()", "src16.ConvertToYUV422()", "src8.ConvertToYUV420()"}) {
+    INFO(in);
+    const std::string s = in;
+    CHECK(compare(avs.clip(s + ".CudaConvolution(preset=" + text + e + ")"), avs.clip(s + ".CudaConvolution(" + named + e + ")")) == "");
+    // read back: the effective preset as text gives the same output
+    CHECK(compare(avs.clip(s + ".CudaConvolution(preset=CudaConvolution_PresetJson(" + named + ")" + e + ")"),
+                  avs.clip(s + ".CudaConvolution(" + named + e + ")")) == "");
+  }
+  // the built-in preset written out and read back as text: identical output (factor 2, interlaced)
+  const std::string in = "src16.ConvertToYUV422().CudaConvolution(width=256, height=144";
+  CHECK(compare(avs.clip(in + ", preset=CudaConvolution_PresetJson(\"balanced\", factor_h=2, factor_v=2)" + e + ")"),
+                avs.clip(in + e + ")")) == "");
+  // a named kernel changes only its part: kernel_v alone keeps the preset's H kernels
+  CHECK(compare(avs.clip(in + ", kernel_v=[1], scan=\"progressive\"" + e + ")"),
+                avs.clip(in + ", preset=CudaConvolution_PresetJson(\"balanced\", kernel_v=[1], scan=\"progressive\", factor_h=2, factor_v=2)" + e + ")")) == "");
+  const std::string c = "src8.ConvertToYUV422().CudaConvolution(";
+  CHECK(avs.error_of(c + "divisor=4" + e + ")").find("divisor needs kernel") != std::string::npos);
+  CHECK(avs.error_of(c + "scan=\"top\"" + e + ")").find("scan must be") != std::string::npos);
+  CHECK(avs.error_of(c + R"(preset="""{ "h": """)" + e + ")").find("preset text") != std::string::npos);
+  CHECK(avs.error_of(c + "kernel=[1, 2, 1], divisor=0" + e + ")").find("divisor must be > 0") != std::string::npos);
+}
+
+// Any ratio (the "design" of the built-in preset): output sizes, CPU engine == GPU engine for every format, scan and
+// ratio up and down; integer ratios keep using the tables unless an any-ratio option is given.
+TEST_CASE("any ratio: sizes, GPU == CPU for formats, scans, ratios up and down", "[avs][anyratio]") {
+  Avs& avs = Avs::get();
+  struct Case {
+    const char* in;
+    const char* args;
+    int w, h;
+  };
+  const Case cases[] = {
+      {"src16.ConvertToYUV422()", "width=300, height=170", 300, 170},                          // down, interlaced
+      {"src16.ConvertToYUV422()", "width=720, height=400", 720, 400},                          // up, interlaced
+      {"src8.ConvertToYUV422()", "width=300, height=170", 300, 170},                           // 8 bit
+      {"src8.ConvertToYUV422().ConvertBits(10)", "width=384, height=216, field_order=\"bff\"", 384, 216},
+      {"src16.ConvertToYUV444()", "width=333, height=222", 333, 222},                          // 4:4:4, odd width
+      {"src8.ConvertToRGB48().ConvertToPlanarRGB()", "width=640, height=360", 640, 360},       // RGB
+      {"src8.ConvertToYUV420()", "width=300, height=170, scan=\"progressive\"", 300, 170},     // 4:2:0 progressive
+      {"src16.ConvertToYUV422()", "width=700, height=288, scan=\"progressive\"", 700, 288},    // H only (V identity)
+      {"src16.ConvertToYUV422()", "width=512, height=200, scan=\"progressive\"", 512, 200},    // V only (H identity)
+      {"src16.ConvertToYUV422()", "width=256, height=144, aperture=\"soft\"", 256, 144},       // factor 2, forced design
+      {"src16.ConvertToYUV422()", "width=300, height=170, h_alias=0.5, v_alias=-0.5, aperture=\"sharp\"", 300, 170},
+  };
+  for (const Case& c : cases) {
+    INFO(c.in << " " << c.args);
+    const std::string base = std::string(c.in) + ".CudaConvolution(" + c.args;
+    PClip cpu = avs.clip(base + ", cpu=true)");
+    CHECK(cpu->GetVideoInfo().width == c.w);
+    CHECK(cpu->GetVideoInfo().height == c.h);
+    if (avs.gpu()) CHECK(compare(avs.clip(base + ")"), cpu) == "");
+  }
+  // integer ratio without options: the table (factor 2) path, not the design
+  const std::string in = "src16.ConvertToYUV422().CudaConvolution(width=256, height=144";
+  CHECK(compare(avs.clip(in + ", cpu=true)"), avs.clip(in + ", preset=CudaConvolution_PresetJson(\"balanced\", factor_h=2, factor_v=2), cpu=true)")) == "");
+  CHECK(compare(avs.clip(in + ", cpu=true)"), avs.clip(in + ", aperture=\"normal\", cpu=true)")) != "");
+  // only one side given: same factor when it fits, else the aspect ratio (even)
+  CHECK(avs.clip("src16.ConvertToYUV422().CudaConvolution(width=256, cpu=true)")->GetVideoInfo().height == 144);
+  CHECK(avs.clip("src16.ConvertToYUV422().CudaConvolution(width=300, cpu=true)")->GetVideoInfo().height == 168);
+  CHECK(avs.error_of("src16.ConvertToYUV422().CudaConvolution(width=300, kernel=[1], cpu=true)").find("kernel parameters need an integer ratio") != std::string::npos);
+  CHECK(avs.error_of("src16.ConvertToYUV422().CudaConvolution(width=300, aperture=\"wide\", cpu=true)").find("aperture must be") != std::string::npos);
+}
+
 // GPU token frames of the companion GPU plugins. Needs CUDACONVOLUTION_TOKEN_TEST_DIR = a folder with cudafilters.dll and
-// mvtools_cuda.dll (skipped otherwise). CudaConvolution.dll stays in the build folder: it must use the library instance
-// cudafilters loaded, not look for one next to itself.
+// the GPU library (mvtools_cuda.dll / mvtools_gpu.dll; skipped otherwise). CudaConvolution.dll opens the library from its
+// own folder, so for a GPU run that folder is the build folder of the DLL with the libraries copied next to it.
 TEST_CASE("GPU token frames: identical to ordinary frames, every frame checked", "[avs][tokens]") {
   const char* dir = std::getenv("CUDACONVOLUTION_TOKEN_TEST_DIR");
   if (!dir) SKIP("CUDACONVOLUTION_TOKEN_TEST_DIR not set");
@@ -306,13 +397,18 @@ TEST_CASE("GPU token frames: identical to ordinary frames, every frame checked",
   GetTempPathW(MAX_PATH, tmp);
   const std::wstring copy_dir = std::wstring(tmp) + L"cudaconvolution_token_test_copy";
   CreateDirectoryW(copy_dir.c_str(), nullptr);
-  const std::wstring src_lib = std::wstring(d.begin(), d.end()) + L"/mvtools_cuda.dll", copy = copy_dir + L"\\mvtools_cuda.dll";
+  // the copy of the library of the backend in use (MVTOOLS_GPU_BACKEND=vulkan: mvtools_gpu.dll)
+  const char* be = std::getenv("MVTOOLS_GPU_BACKEND");
+  const bool vk = be && std::string(be) == "vulkan";
+  const std::string lib = vk ? "mvtools_gpu.dll" : "mvtools_cuda.dll";
+  const std::wstring wlib(lib.begin(), lib.end());
+  const std::wstring src_lib = std::wstring(d.begin(), d.end()) + L"/" + wlib, copy = copy_dir + L"\\" + wlib;
   // a real copy: Windows maps a hard link of an already loaded file to the loaded module
   if (GetFileAttributesW(copy.c_str()) == INVALID_FILE_ATTRIBUTES) REQUIRE(CopyFileW(src_lib.c_str(), copy.c_str(), FALSE));
   REQUIRE(LoadLibraryW(copy.c_str()) != nullptr);
   const std::string err = avs.error_of("src8.ConvertToYUV422().ConvertBits(10).CudaUpload().CudaConvolution()");
   INFO(err);
-  CHECK(err.find("different copies of mvtools_cuda.dll") != std::string::npos);
+  CHECK(err.find("different copies of " + lib) != std::string::npos);
 }
 
 TEST_CASE("CudaConvolution_SelfTest() through the DLL: PASS on every engine of this machine", "[avs]") {

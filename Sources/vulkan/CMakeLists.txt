@@ -1,6 +1,5 @@
 # mvtools_gpu: the GPU library with the same C API as mvtools_cuda (Sources/cuda/mvcuda.h) on Vulkan, for GPUs without
-# CUDA (AMD, Intel incl. iGPUs) and for NVIDIA GPUs when selected (MVTOOLS_GPU_BACKEND=vulkan). The plugins open
-# mvtools_cuda first and take mvtools_gpu when that has no device (Sources/cuda/dyn_lib.h).
+# CUDA (AMD, Intel incl. iGPUs) and NVIDIA GPUs alike: the default backend of every plugin (Sources/cuda/dyn_lib.h).
 #
 # - Kernels: the Slang sources (Sources/slang), compiled by slangc to SPIR-V at build time, one module per entry point,
 #   with MVG_TAB_INDIRECT (buffer tables as one address list), embedded in the library with their parameter layout
@@ -48,9 +47,9 @@ set(_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/spv")
 file(MAKE_DIRECTORY "${_host_dir}" "${_stub_dir}" "${_spv_dir}")
 
 # ---- kernels: SPIR-V per entry point ------------------------------------------------------------------------------------
-set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_band;search_aux;search_recalc;search_wave;comp;flow;gnsearch1;bm3d2;bm3d_io" CACHE STRING
+set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_band;search_aux;search_recalc;search_wave;comp;flow;gnsearch1;conv;nvhw;bm3d2;bm3d_io" CACHE STRING
   "Slang kernel files (Sources/slang/<name>.slang) compiled into mvtools_gpu")
-set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample;bm3d_io;bm3d2" CACHE STRING
+set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample;nvhw;bm3d_io;bm3d2" CACHE STRING
   "kernel files compiled with -fp-mode precise (exact variants)")
 file(GLOB _slang_modules CONFIGURE_DEPENDS "${_slang_dir}/mvc_*.slang")
 
@@ -67,15 +66,17 @@ endforeach()
 # headers with hand-written kernels (host-only copies next to the units that include them)
 set(_host_headers mvcuda_splat.cuh mvcuda_splat_me.cuh mvcuda_splat_mo.cuh mvcuda_splat_ctx.cuh
   mvcuda_analyse.cu mvcuda_super.cu mvcuda_recalc.cu mvcuda_flow.cu mvcuda_refine.cuh mvcuda_vec4.cuh
-  mvc_slang_prelude_search.h mvc_slang_prelude_nnedi3.h mvc_slang_prelude_bm3d.h)
+  mvc_slang_prelude_search.h mvc_slang_prelude_nnedi3.h mvcuda_nvenc_vec.cu mvcuda_nvof_vec.cu mvc_slang_prelude_bm3d.h)
 # units: device frames and pools, SplatFps (both variants) and the Slang launchers of SplatFps
-# + the frame pipeline and the search (QTGMC chain) + CudaBM3D (engine 2; the engine 1 kernel is CUDA-only);
-# NVIDIA hardware-engine units (nvofa, nvenc) stay CUDA-only
+# + the frame pipeline and the search (QTGMC chain) + the encoder motion estimation and the optical flow accelerator (the
+# pictures reach the hardware through mvtools_nvhw, mvg_nvhw.cpp) + CudaBM3D (engine 2; the engine 1 kernel is
+# CUDA-only)
 file(GLOB _launchers RELATIVE "${_cuda_dir}" CONFIGURE_DEPENDS "${_cuda_dir}/mvcuda_*_slang.cu")
 set(_host_units mvcuda.cu mvcuda_core.cu mvcuda_frames.cu mvcuda_splat.cu mvcuda_splat_fast.cu mvcuda_splat_exact.cu
-  mvcuda_resample.cu mvcuda_temporal.cu mvcuda_merge.cu mvcuda_kobs.cu mvcuda_nnedi3.cu mvcuda_comp.cu
+  mvcuda_resample.cu mvcuda_conv.cu mvcuda_temporal.cu mvcuda_merge.cu mvcuda_kobs.cu mvcuda_nnedi3.cu mvcuda_comp.cu
   mvcuda_analyse_16.cu mvcuda_analyse_8.cu mvcuda_super_8.cu mvcuda_super_16.cu
-  mvcuda_recalc_8.cu mvcuda_recalc_16.cu mvcuda_flow_8.cu mvcuda_flow_16.cu mvcuda_bm3d.cu ${_launchers})
+  mvcuda_recalc_8.cu mvcuda_recalc_16.cu mvcuda_flow_8.cu mvcuda_flow_16.cu mvcuda_nvenc_vec_8.cu mvcuda_nvenc_vec_16.cu
+  mvcuda_nvof_vec_8.cu mvcuda_nvof_vec_16.cu mvcuda_bm3d.cu ${_launchers})
 set(_host_srcs)
 set(_host_deps)
 foreach(_f IN LISTS _host_headers)
@@ -99,27 +100,40 @@ foreach(_f IN LISTS _host_units)
 endforeach()
 set_source_files_properties(${_host_srcs} PROPERTIES OBJECT_DEPENDS "${_host_deps}")
 
-add_library(mvtools_gpu SHARED mvgpu_api.cpp ${_host_srcs})
+add_library(mvtools_gpu SHARED mvgpu_api.cpp mvg_nvhw.cpp ${_host_srcs})
 # the kernels, then the backend (compat first in the include path: <cuda_runtime.h> and <cub/...> resolve to the Vulkan
 # backend's versions)
 set(_tables)
 foreach(_name IN LISTS MVTOOLS_VULKAN_SLANG)
   set(_p)
-  if(_name IN_LIST MVTOOLS_VULKAN_PRECISE)
+  # conv (CudaConvolution) is always exact: its output is bit-identical with the plugin's CPU engine
+  if(_name IN_LIST MVTOOLS_VULKAN_PRECISE OR _name STREQUAL "conv")
     set(_p PRECISE)
   endif()
-  # gnsearch1 (several hundred large entry points): the whole file as one SPIR-V module takes hours, the entry point
-  # list comes from a CUDA-target reflection (seconds)
+  set(_f)
   if(_name STREQUAL "gnsearch1")
-    list(APPEND _p LIST_CUDA)
+    # the one-wave-per-block kernels k_g1_<family>[_p2|_p4][_<layout>][_d][_x2][_16] (families plain, bres, fnbr, nbr,
+    # top, pgrp, pgrp4) come from the general entry points of the table gnsearch1g below, except a fixed set by one
+    # rule for every family: pel 1 / 2, layouts none / c / b / bc / e / ec (16x16 / 32x32 / 8x8, luma or 4:2:x chroma),
+    # no SATD (_d), single and pair, 8 / 16 bit. 4:4:4, pel 4, SATD and other geometries (w / wc) run the general entries.
+    set(_f FLAGS "--exclude=k_g1_(plain|bres|fnbr|nbr|top|pgrp4?)(?![0-9a-z])(?!(_p2)?(_(c|b|bc|e|ec))?(_x2)?(_16)?$)")
   endif()
-  mvg_vk_kernels(mvtools_gpu ${_name} "${_slang_dir}/${_name}.slang" "${_slang_dir}" ${_p} DEPENDS ${_slang_all})
+  # DEPENDS: for generators without depfile support only (Ninja / Makefiles track the files slangc reads)
+  mvg_vk_kernels(mvtools_gpu ${_name} "${_slang_dir}/${_name}.slang" "${_slang_dir}" ${_p} DEPENDS ${_slang_all} ${_f})
   list(APPEND _tables ${_name})
+  if(_name STREQUAL "gnsearch1")
+    # general entry points with specialization constants (MVG_G1_SPEC; the backend maps the fixed-parameter names to
+    # them when the table above does not have the name; the CUDA build has the same set). -O3; -O0 would be smaller
+    # still, but the NVIDIA driver then takes 8..20x longer to make the pipeline (minutes).
+    mvg_vk_kernels(mvtools_gpu gnsearch1g "${_slang_dir}/gnsearch1.slang" "${_slang_dir}" DEPENDS ${_slang_all}
+      FLAGS "--define=MVG_G1_SPEC" "--entries=k_g1_(plain|bres|fnbr|nbr|top|pgrp4?)_g_")
+    list(APPEND _tables gnsearch1g)
+  endif()
 endforeach()
 # the self-test kernel of the library (mvcuda_selftest)
 mvg_vk_kernels(mvtools_gpu vk_selftest "${CMAKE_CURRENT_SOURCE_DIR}/vk_selftest.slang" "${_slang_dir}" DEPENDS ${_slang_all})
 mvg_vk_backend(mvtools_gpu ${_tables} vk_selftest)
-target_include_directories(mvtools_gpu PRIVATE "${_stub_dir}")
+target_include_directories(mvtools_gpu PRIVATE "${_stub_dir}" "${CMAKE_CURRENT_SOURCE_DIR}/../nvhw")
 target_compile_definitions(mvtools_gpu PRIVATE MVC_SLANG MVCUDA_EXPORTS)
 set_target_properties(mvtools_gpu PROPERTIES
   CXX_STANDARD 17
@@ -186,4 +200,33 @@ if(WIN32)
   set_target_properties(vk_super_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
 else()
   target_link_libraries(vk_super_test PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+# vk_ext_test: the exchange layer (mvg_vk_ext.h) against a second Vulkan device of the same GPU in the role of a foreign
+# host (pooled block, sub-range exports, shared timeline): imports, import cache, copies both ways, exports round trip.
+# Built with the backend itself (only the self-test kernel table)
+add_executable(vk_ext_test tests/vk_ext_test.cpp)
+mvg_vk_kernels(vk_ext_test vk_ext_selftest "${CMAKE_CURRENT_SOURCE_DIR}/vk_selftest.slang" "${_slang_dir}" DEPENDS ${_slang_all})
+mvg_vk_backend(vk_ext_test vk_ext_selftest)
+set_target_properties(vk_ext_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+# with cuda.h (types only; no toolkit library is linked): the CUDA driver API import part of the test
+find_path(MVG_EXT_TEST_CUDA_INCLUDE cuda.h HINTS "$ENV{CUDA_PATH}/include" /usr/local/cuda/include)
+if(MVG_EXT_TEST_CUDA_INCLUDE)
+  target_include_directories(vk_ext_test PRIVATE "${MVG_EXT_TEST_CUDA_INCLUDE}")
+  target_compile_definitions(vk_ext_test PRIVATE MVG_EXT_TEST_CUDA)
+endif()
+if(WIN32)
+  set_target_properties(vk_ext_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+
+# vk_nvhw_test <library>: the hardware-engine helper kernels (nvhw.slang) through mvcuda_nvhw_test_host against a CPU
+# transcription of the kernels, on random inputs (8 / 16 bit, odd sizes, every parameter branch)
+add_executable(vk_nvhw_test tests/vk_nvhw_test.cpp)
+target_include_directories(vk_nvhw_test PRIVATE "${_cuda_dir}")
+set_target_properties(vk_nvhw_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+if(WIN32)
+  target_compile_definitions(vk_nvhw_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  set_target_properties(vk_nvhw_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+else()
+  target_link_libraries(vk_nvhw_test PRIVATE ${CMAKE_DL_LIBS})
 endif()

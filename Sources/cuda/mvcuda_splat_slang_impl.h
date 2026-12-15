@@ -15,26 +15,16 @@ void pad(dim3 g, dim3 b, cudaStream_t st, const float *src, int W, int H, float 
   mvg::dispatch(SPLK(k_pad), g, b, st, a);
 }
 
-void reduce_v(dim3 g, dim3 b, cudaStream_t st, const float *src, int w, int h, float *dst, int oh, mvc_slang::RTaps D)
+// tiles of 32 x 16 outputs (RD_TW x RD_TH in mvc_splat_kernels.slang), 256 threads; dst2 null: one pyramid; band
+// (fast variant only) not null: also the band src - up(dst) (band2: src - up(dst2))
+void reduce(int planes, cudaStream_t st, const float *src, int w, int h, float *dst, int ow, int oh, mvc_slang::RTaps D,
+  float *dst2, mvc_slang::RTaps D2, float *band, float *band2)
 {
   mvg::Args a;
-  a.ro("src", src).val("w", w).val("h", h).rw("dst", dst).val("oh", oh).val("D", D);
-  mvg::dispatch(SPLK(k_reduce_v), g, b, st, a);
-}
-
-void reduce_v2(dim3 g, dim3 b, cudaStream_t st, const float *src, int w, int h, float *dst, float *dst2, int oh,
-  mvc_slang::RTaps D, mvc_slang::RTaps D2)
-{
-  mvg::Args a;
-  a.ro("src", src).val("w", w).val("h", h).rw("dst", dst).rw("dst2", dst2).val("oh", oh).val("D", D).val("D2", D2);
-  mvg::dispatch(SPLK(k_reduce_v2), g, b, st, a);
-}
-
-void reduce_h(dim3 g, dim3 b, cudaStream_t st, const float *src, int w, int oh, float *dst, int ow, mvc_slang::RTaps D)
-{
-  mvg::Args a;
-  a.ro("src", src).val("w", w).val("oh", oh).rw("dst", dst).val("ow", ow).val("D", D);
-  mvg::dispatch(SPLK(k_reduce_h), g, b, st, a);
+  a.ro("src", src).val("w", w).val("h", h).rw("dst", dst).rw("dst2", dst2 ? dst2 : dst).val("ow", ow).val("oh", oh)
+    .val("D", D).val("D2", D2).val("two", dst2 ? 1 : 0).rw("band", band ? band : dst)
+    .rw("band2", band2 ? band2 : band ? band : dst).val("bands", band ? 1 : 0);
+  mvg::dispatch(SPLK(k_reduce), dim3((ow + 31) / 32, (oh + 15) / 16, planes), dim3(256), st, a);
 }
 
 void band(dim3 g, dim3 b, cudaStream_t st, const float *low, int w, int h, const float *low1, int lw, int lh, float *band)
@@ -203,13 +193,18 @@ void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, int vec, const floa
 #if !SPLAT_SL_EXACT
 void norm_mix(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *P, const float *N, const float *coarser,
   const float *acc2, const float *P2, const float *N2, const float *coarser2, int vec, int w, int h, float d, int cw,
-  int ch, float hole, float *out, int ow, int oh, int ox, int oy, const float *e, int mw, int mh, mvc_slang::BlendArgs ba)
+  int ch, float hole, float *out, int ow, int oh, int ox, int oy, const float *e, int mw, int mh, mvc_slang::BlendArgs ba,
+  void *codes, mvc_slang::CodeFmt f, int code_planes)
 {
+  // without code planes the code buffers are never written (bound to out, which is there)
+  unsigned char *cb = code_planes ? (unsigned char *)codes : (unsigned char *)out;
+  float *fo = out ? out : (float *)cb;
   mvg::Args a;
   a.ro("acc", acc).ro("P", P).ro("N", N).ro("coarser", coarser).ro("acc2", acc2).ro("P2", P2).ro("N2", N2)
     .ro("coarser2", coarser2).val("w", w).val("h", h).val("d", d).val("cw", cw).val("ch", ch)
-    .val("hole", hole).rw("out", out).val("ow", ow).val("oh", oh).val("ox", ox).val("oy", oy).ro("e", e).val("mw", mw)
-    .val("mh", mh).val("a", ba);
+    .val("hole", hole).rw("out", fo).val("ow", ow).val("oh", oh).val("ox", ox).val("oy", oy).ro("e", e).val("mw", mw)
+    .val("mh", mh).val("a", ba).rw("c8", (uint8_t *)cb).rw("c16", (uint16_t *)cb).val("f", f)
+    .val("code_planes", code_planes);
   mvg::dispatch(vec ? SPLK(k_norm_mix_v) : SPLK(k_norm_mix), g, b, st, a);
 }
 #endif
@@ -264,6 +259,24 @@ bool me_h(dim3 g, dim3 b, cudaStream_t st, const float *y, int W, int H, const f
   return true;
 }
 
+// k_me_h from the luma codes (8-bit: bytes, else 16-bit words), the taps always from the device table
+bool me_h_codes(dim3 g, dim3 b, cudaStream_t st, const void *codes, int bits, int W, int H, const float *taps, int tn,
+  float *out, int mw, int px, int sc)
+{
+  const float *d = tn >= 1 && tn <= ME_MAX_TAPS ? (const float *)mvc_slang::dev_table(taps, sizeof(float) * tn) : nullptr;
+  if (!d)
+    return false;
+  mvg::Args a;
+  if (bits != 8)
+    a.ro("codes", (const uint16_t *)codes);
+  else
+    a.ro("codes", (const uint8_t *)codes);
+  a.val("bits", bits).val("W", W).val("H", H).ro("taps", d).val("tn", tn).rw("out", out).val("mw", mw).val("px", px)
+    .val("sc", sc);
+  mvg::dispatch(bits != 8 ? SPLK(k_me_hc_u16) : SPLK(k_me_hc_u8), g, b, st, a);
+  return true;
+}
+
 bool me_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int mw, int H, const float *taps, int tn, float *out, int mh,
   int py, int sc)
 {
@@ -287,10 +300,10 @@ void absdfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *othe
 }
 
 #if SPLAT_SL_EXACT
-void box_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, float *out)
+void box_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out)
 {
   mvg::Args a;
-  a.ro("in", in).val("w", w).val("h", h).val("size", size).rw("out", out);
+  a.ro("in", in).val("w", w).val("h", h).val("size", size).val("take_abs", take_abs).rw("out", out);
   mvg::dispatch(SPLK(k_box_v), g, b, st, a);
 }
 
@@ -303,10 +316,10 @@ void box_h(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int s
   mvg::dispatch(SPLK(k_box_h), g, b, st, a);
 }
 #else
-void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, float *out)
+void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out)
 {
   mvg::Args a;
-  a.ro("in", in).val("w", w).val("h", h).val("size", size).rw("out", out);
+  a.ro("in", in).val("w", w).val("h", h).val("size", size).val("take_abs", take_abs).rw("out", out);
   mvg::dispatch(SPLK(k_boxs_v), g, b, st, a);
 }
 #endif
@@ -336,12 +349,13 @@ void lf_d(dim3 g, dim3 b, cudaStream_t st, const float *v, const float *sm, int 
   mvg::dispatch(SPLK(k_lf_d), g, b, st, a);
 }
 
-void dfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h, const float *vecs, int n,
-  float s, float *d, float *ad)
+void dfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h, mvc_slang::Cands vecs,
+  int n, float s, float *d, float *vout)
 {
   mvg::Args a;
-  a.ro("cur", cur).ro("other", other).val("w", w).val("h", h).ro("vecs", vecs).val("n", n).val("s", s).rw("d", d)
-    .rw("ad", ad);
+  a.ro("cur", cur).ro("other", other).val("w", w).val("h", h).ro("vecs", vecs.v)
+    .ro("gtab", vecs.tab ? vecs.tab : (const int *)vecs.v).val("nbc", vecs.tab ? vecs.nbc : -1).val("n", n).val("s", s)
+    .rw("d", d).rw("vout", vecs.tab ? vout : d);
   mvg::dispatch(SPLK(k_dfd), g, b, st, a);
 }
 
@@ -416,16 +430,15 @@ void neg(dim3 g, dim3 b, cudaStream_t st, const float *in, size_t n, float *out)
   mvg::dispatch(SPLK(k_neg), g, b, st, a);
 }
 
-void s0(dim3 g, dim3 b, cudaStream_t st, bool u16, const void *codes, mvc_slang::CodeFmt f, float *out, float *pad,
-  int GW, int GH, int px, int py)
+void s0(dim3 g, dim3 b, cudaStream_t st, bool u16, const void *codes, mvc_slang::CodeFmt f, float *pad, int GW, int GH,
+  int px, int py)
 {
   mvg::Args a;
   if (u16)
     a.ro("codes", (const uint16_t *)codes);
   else
     a.ro("codes", (const uint8_t *)codes);
-  a.val("f", f).rw("out", out).rw("pad", pad ? pad : out).val("has_pad", pad ? 1 : 0)
-    .val("po", PadArg{ GW, GH, px, py });
+  a.val("f", f).rw("pad", pad).val("po", PadArg{ GW, GH, px, py });
   mvg::dispatch(u16 ? SPLK(k_s0_u16) : SPLK(k_s0_u8), g, b, st, a);
 }
 
@@ -436,10 +449,10 @@ void pad_border(dim3 g, dim3 b, cudaStream_t st, float *pad, int GW, int GH, int
   mvg::dispatch(SPLK(k_pad_border), g, b, st, a);
 }
 
-void s11(dim3 g, dim3 b, cudaStream_t st, bool u16, const float *in, mvc_slang::CodeFmt f, void *codes)
+void s11(dim3 g, dim3 b, cudaStream_t st, bool u16, const float *in, mvc_slang::CodeFmt f, int c0, void *codes)
 {
   mvg::Args a;
-  a.ro("in", in).val("f", f);
+  a.ro("in", in).val("f", f).val("c0", c0);
   if (u16)
     a.rw("codes", (uint16_t *)codes);
   else

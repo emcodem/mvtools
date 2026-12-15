@@ -8,7 +8,7 @@ optional candidate selection of our own. It is meant for experiments: every engi
   MFlowFps, MDegrain*, MCompensate etc. of any MVTools2 build accept it.
 - **Input**: the plain clip, not a super clip (no MSuper pyramid is searched). Ordinary frames are uploaded once per
   picture; token frames of the `Cuda*` filters are used where they are, without a copy.
-- **Needs**: `mvtools_cuda.dll` (Linux: `libmvtools_cuda.so`) from the same build next to the plugin, and an NVIDIA GPU
+- **Needs**: `mvtools_gpu.dll` and `mvtools_nvhw.dll` (Linux: `libmvtools_gpu.so`, `libmvtools_nvhw.so`) from the same build next to the plugin (no `mvtools_cuda` any more; `mvtools_nvhw` talks to the NVIDIA driver directly and the frames stay on the GPU), and an NVIDIA GPU
   with NVENC ME-only mode: Pascal (GTX 10xx) or newer. Driver with NVENC API 13.0 or newer (R570+). Tested only on an
   RTX 5090 so far.
 - **Not bit-exact with anything.** With `session="reset"` or `"fresh"` (default `"reset"`) the output does not depend

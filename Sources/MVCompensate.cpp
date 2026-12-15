@@ -415,7 +415,9 @@ int MVCompensate::gpu_make(int n, IScriptEnvironment* env, MvCudaTokenHeader &h,
   if (!GpuBackend::super_input(ref, svi, sclip, nref, in[1]))
     return -1;
   const int nb = nBlkX * nBlkY;
-  std::vector<int> blocks((size_t)3 * nb);
+  // kept per filter (used under _gpu_mutex): a fresh multi-MB vector per call is mapped and page-faulted in again at UHD
+  _gpu_blocks.resize((size_t)3 * nb); // fully overwritten below
+  std::vector<int> &blocks = _gpu_blocks;
   for (int i = 0; i < nb; i++)
   {
     const FakeBlockData &block = clip->GetBlock(0, i);

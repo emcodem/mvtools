@@ -9,8 +9,8 @@ This branch (slang-port): NVIDIA GPU paths for AviSynth+ on Windows x64 and Linu
 `CudaMAnalyse`, the `cudafilters` plugin and
 QTGMC on the GPU, see "GPU" below); VapourSynth support for mvtools2 and cudafilters through `mvtools_vsbridge`
 (namespaces `mvpf` and `cuda`, output bit-identical with AviSynth+; Linux and Windows; see "VapourSynth" below). It is
-built with CMake only (see "Build Instructions"). The GPU kernels are written in Slang and compiled to CUDA at build
-time. Development continues on this branch (slang-port, the default branch); the branch gpu_work stays at the state of
+built with CMake only (see "Build Instructions"). The GPU kernels are written in Slang and compiled to SPIR-V (Vulkan, the default GPU
+backend since 2026-12-13) at build time. Development continues on this branch (slang-port, the default branch); the branch gpu_work stays at the state of
 the 2026-11-27 release (hand-written CUDA kernels).
 
 Files: mvtools2.dll, and the DePan plugins depan.dll, depanestimate.dll (see README_depans.txt)
@@ -53,11 +53,12 @@ This is the only build this branch maintains and tests.
 | `mvtools_vsbridge.dll` / `libmvtools_vsbridge.so` | VapourSynth host for the plugins (`-DMVTOOLS_VAPOURSYNTH=OFF` skips it) | nothing extra (headers vendored) |
 | `cudafilters.dll` / `libcudafilters.so` | GPU filters (AviSynth+; VapourSynth `cuda`) | nothing extra (`-DMVTOOLS_GPU=OFF` skips it) |
 | `MovingPattern.dll` / `libmovingpattern.so` | synthetic moving test clips (AviSynth+ source filter; `-DMVTOOLS_MOVINGPATTERN=OFF` skips it) | C++17 compiler |
-| `mvtools_cuda.dll` / `libmvtools_cuda.so` | CUDA backend, loaded at run time | CUDA 12.8 .. 12.x, 12.9 recommended (`CMAKE_CUDA_COMPILER`); Windows: MSVC 14.4x (v143) as host compiler; slangc (see below); `-DMVTOOLS_CUDA=OFF` skips it |
-| `mvtools_gpu.dll` / `libmvtools_gpu.so`, `CudaConvolution_vk.dll` | experimental Vulkan GPU library (used when no NVIDIA GPU is found) and CudaConvolution on Vulkan (`-DMVTOOLS_VULKAN=ON`, default off) | slangc, Python 3; Vulkan headers and volk are fetched (`MVTOOLS_VULKAN_ROOT`), no Vulkan SDK |
-| `CudaConvolution.dll` | GPU interlacing downscaler (AviSynth+, Windows) | with its CUDA engine: the same as mvtools_cuda |
+| `mvtools_gpu.dll` / `libmvtools_gpu.so` | the GPU library, Vulkan (default for every GPU, CudaConvolution included) (`-DMVTOOLS_VULKAN=ON`) | slangc, Python 3; Vulkan headers and volk are fetched (`MVTOOLS_VULKAN_ROOT`), no Vulkan SDK |
+| `mvtools_nvhw.dll` / `libmvtools_nvhw.so` | optional NVIDIA hardware helper for `CudaNVOFAnalyse` and nvencmv's `CudaNVENCAnalyse`; talks to the NVIDIA driver directly (R525+), no CUDA toolkit | nothing extra |
+| `mvtools_cuda.dll` / `libmvtools_cuda.so` | local CUDA reference build, not shipped in releases (`-DMVTOOLS_CUDA=ON`; `build_windows.ps1 -CudaReference`, `CUDA_REFERENCE=1 ./build_linux.sh`); `MVTOOLS_GPU_BACKEND=cuda` forces it | CUDA 12.8 .. 12.x, 12.9 recommended (`CMAKE_CUDA_COMPILER`); Windows: MSVC 14.4x (v143) as host compiler; slangc (see below) |
+| `CudaConvolution.dll` | interlacing scaler, any ratio, CPU or GPU (AviSynth+, VapourSynth via mvtools_vsbridge) | none of its own: its GPU engine is in mvtools_gpu (and the local mvtools_cuda reference build) |
 
-The GPU kernels are written in Slang (`Sources/slang`, `cudaconvolution/src/slang`) and compiled to CUDA C++ by
+The GPU kernels are written in Slang (`Sources/slang`, CudaConvolution's in `Sources/slang/conv.slang`) and compiled to CUDA C++ by
 `slangc` at build time; nothing of Slang is needed at run time (no extra DLL). CMake takes slangc from
 `-DSLANGC_EXECUTABLE=...`, `SLANG_DIR` (CMake variable or environment variable: the release folder with `bin/slangc`) or
 the PATH; when none has it, it downloads the pinned release (`MVTOOLS_SLANG_VERSION`, 2026.23, Windows x64 / Linux x64,
@@ -97,8 +98,20 @@ installer the component "MSVC v143 - VS 2022 C++ x64/x86 build tools". CUDA 12 d
 newest installed 12.x toolkit / `CUDA_PATH` / the PATH (the first CUDA 12.8+ one), loads `vcvars64.bat` into the session
 (with CUDA: the newest MSVC 14.4x toolset, or `-VcvarsVer`), takes CMake and Ninja from Visual Studio, NASM from `-Nasm` /
 `NASMPATH` / the PATH, and passes further arguments with `-CMakeArgs '-DX=Y'`. Other switches: `-Out <dir>` (collect
-folder), `-Config Release|RelWithDebInfo|Debug`, `-NoVapourSynth`, `-Clean`. With CUDA the whole build uses the 14.4x
-toolset. By hand, from a prompt with that toolset (`vcvars64.bat -vcvars_ver=14.44`):
+folder), `-Config Release|RelWithDebInfo|Debug`, `-NoVapourSynth`, `-Fresh`. With CUDA the whole build uses the 14.4x
+toolset.
+
+The build folder (`-BuildDir`) is reused: a second build rebuilds only the changed sources. After each successful build
+the script writes `build_stamp.txt` into the folder: source tree, arguments (`-Config`, `-CudaArch`, `-CudaArchSet`,
+`-NoCuda`, `-NoVapourSynth`, `-Out`, `-CMakeArgs`) and the versions of cl / the MSVC toolset, nvcc, slangc, CMake, Ninja
+and NASM. When the stamp is missing (a new folder, a folder of an older script, an interrupted first build) or anything
+in it differs, the folder's contents are wiped and the build starts fresh; the output says which with one line
+`build folder: incremental` or `build folder: fresh (<reason>)`, listing the changed entries. `-Fresh` (old name
+`-Clean`) wipes it anyway, e.g. after a toolchain update in place that keeps every version string. A `-BuildDir` that
+is a drive root, holds the source tree, contains `.git`, or is not empty without being a build folder is never wiped
+(the script stops).
+
+By hand, from a prompt with that toolset (`vcvars64.bat -vcvars_ver=14.44`):
 
     cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_ASM_NASM_COMPILER=C:/tools/nasm/nasm.exe ^
           -DCMAKE_CUDA_COMPILER="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9/bin/nvcc.exe"
@@ -129,7 +142,13 @@ or by hand:
   x86-64 the SSE/AVX ones (ENABLE_INTEL_SIMD). GCC and Clang (upstream tested aarch64 with GCC 11, 12 and Clang 15; this
   branch is tested on x86-64). A C-only build for testing: `-DENABLE_INTEL_SIMD=OFF -DENABLE_NEON_SIMD=OFF`.
 * `build_linux.sh` reads `NVCC`, `CUDA_HOST_CXX`, `CUDA_ARCH`, `BUILD_TYPE`, `CMAKE_EXTRA` from the environment
-  (`NVCC=none` skips libmvtools_cuda.so); CMake and Ninja can come from `pip install cmake ninja`.
+  (`CUDA_REFERENCE=1` also builds the local libmvtools_cuda.so reference library); CMake and Ninja can come from `pip install cmake ninja`.
+* `build_linux.sh` reuses the build folder (only changed sources rebuild). After each successful build it writes
+  `build_stamp.txt` there (source tree, all CMake arguments, versions of the C / C++ compilers, nvcc, slangc, CMake,
+  Ninja); when the stamp is missing or differs, the folder's contents are wiped and the build starts fresh, and the
+  output says which (`build folder: incremental` / `build folder: fresh (<reason>)`). `FRESH=1 ./build_linux.sh`
+  wipes it anyway. A folder that is `/`, holds the source tree, contains `.git`, or is not empty without being a build
+  folder is never wiped.
 * GPU part: `libmvtools_cuda.so` is built when a CUDA 12.8 .. 12.x compiler is found (CUDA 12.9 recommended; CUDA 13 is
   not used, it has no Pascal / Volta targets), `libcudafilters.so` always. CUDA 12.9 accepts GCC 14 and older as host
   compiler: with a newer default g++ pass `-DCMAKE_CUDA_HOST_COMPILER=g++-14` (build_linux.sh: `CUDA_HOST_CXX=g++-14`).
@@ -140,8 +159,8 @@ or by hand:
         cmake -B build -S . -DMVTOOLS_GPU=OFF                      # CPU plugins only
         cmake -B build -S . -DMVTOOLS_CUDA_ARCH=120-real           # development: local RTX 50xx only, faster
 
-  `libmvtools_cuda.so` must sit in the same folder as `libmvtools2.so` / `libcudafilters.so`; it needs only the NVIDIA
-  driver at run time (static CUDA runtime). Without the library, the driver or a usable GPU, the `Cuda*` functions stop
+  `libmvtools_gpu.so` must sit in the same folder as `libmvtools2.so` / `libcudafilters.so`; it needs only a Vulkan
+  driver at run time. Without the library, the driver or a usable GPU, the `Cuda*` functions stop
   with an error at creation, or run on the CPU with `cuda_cpu_fallback` (`Documentation/gpu.md`).
   CudaNNEDI3 reads `nnedi3_weights.bin` from the folder of `libcudafilters.so`. Without avstp (Windows only) the CPU
   search runs single-sliced and CudaMAnalyse follows it, which is slow on the GPU: use `meander=false` for the fast
@@ -237,13 +256,16 @@ of `cudafilters`. Vector clips are normal clips.
 
 A `Cuda*` function that cannot run on the GPU (no device or library, settings or format not covered) stops with an error
 that names the reason; with `global cuda_cpu_fallback = true` (or the environment variable `CUDA_CPU_FALLBACK=1`) it runs
-the CPU filter instead, with the same output. Needs an NVIDIA GPU with compute capability 6.0+ (GTX 10xx and newer) and `mvtools_cuda.dll` next to
-`mvtools2.dll` (built with CUDA 12.9, "Build Instructions"). Pascal / Volta are verified only as PTX 6.1 on an RTX 50xx,
-not yet on real 6.x / 7.0 hardware. On Windows, turn on hardware-accelerated GPU scheduling (Settings > System >
-Display > Graphics): with it off, the GPU work of parallel frames runs one after another and is several times slower.
-Experimental: `mvtools_gpu.dll` runs the same kernels on Vulkan 1.3 for GPUs without CUDA (AMD, Intel; same output,
-tested on an RTX 5090 and an Intel integrated GPU, not yet on AMD). The plugins load it only when `mvtools_cuda` finds
-no NVIDIA GPU (`MVTOOLS_GPU_BACKEND=vulkan` / `cuda` forces one); see `Documentation/gpu.md` "Vulkan".
+the CPU filter instead, with the same output. Needs a GPU with a Vulkan 1.3 driver (NVIDIA, AMD, Intel) and `mvtools_gpu.dll` next to
+`mvtools2.dll`. Vulkan is the default backend for every GPU since 2026-12-13 (same output as the CPU, tested on an
+RTX 5090 and an Intel integrated GPU, not yet on AMD); `mvtools_cuda` is no longer shipped and exists only as a local
+reference build (`MVTOOLS_GPU_BACKEND=cuda` forces it). `CudaNVOFAnalyse` and nvencmv need the optional
+`mvtools_nvhw.dll` and an NVIDIA driver R525 or newer. Classic `CudaMAnalyse` with `meander=false` is slower on Vulkan
+than it was with CUDA (about half; use `CudaMAnalyseP`), see `Documentation/known_issues.md`. On Windows, turn on hardware-accelerated GPU scheduling (Settings > System >
+Display > Graphics): with it off, the GPU work of parallel frames runs one after another and is several times slower. See `Documentation/gpu.md` "Vulkan".
+The GPU is chosen automatically (the first suitable discrete GPU); `GpuDeviceList()` shows the devices with their free
+memory, `GpuDevice(N)` (number, part of the name or PCI address) before the first GPU filter picks another; see
+`Documentation/gpu.md` "Choosing the GPU".
 
 * Reference of every `Cuda*` function, the `cudafilters` plugin, the CPU fallback and the environment variables:
   `Documentation/gpu.md`.
@@ -253,7 +275,7 @@ no NVIDIA GPU (`MVTOOLS_GPU_BACKEND=vulkan` / `cuda` forces one); see `Documenta
   and the example scripts of the Windows release bundle.
 * Windows release bundles (AviSynth+ x64, DLLs, patched QTGMC, examples, docs): GitHub releases `gpu-<date>` of
   github.com/emcodem/mvtools (also VapourSynth Windows and Linux bundles, and UConvert with its benchmark).
-* Developer notes: `docs/dev/` (`ARCHITECTURE.md` design and lessons, `DECISIONS.md`, `TODO.md` open work).
+* Developer notes: `docs/dev/` (`ARCHITECTURE.md` design and lessons, `DECISIONS.md`, `EXPERIMENTS.md` what was tried, `TODO.md` open work).
 
 ## SplatFps (this branch, in development)
 
@@ -268,11 +290,13 @@ progressive, SD to UHD (per-size default settings).
 * Reference: `Documentation/splatfps.md`. Sources: `splatfps/` (CPU stages in `splatfps/core/`, GPU stages in
   `Sources/cuda/mvcuda_splat*`).
 
-## CudaConvolution (this branch; Windows x64)
+## CudaConvolution (this branch; x64)
 
-`CudaConvolution.dll`: progressive -> interlaced (R p -> R/2 i) for any size, with optional integer downscale 1..8 per
-axis (e.g. UHD 50p -> 1080i25), CPU and GPU engines with bit-identical output. Its own CUDA engine (GPUs from Pascal,
-compute capability 6.0); reads and writes the GPU token frames of `mvtools_cuda.dll` when that is loaded.
+`CudaConvolution.dll`: progressive -> interlaced (R p -> R/2 i) for any size, with optional scaling at any ratio, up or
+down (e.g. UHD 50p -> 1080i25, 1080p50 -> 576i25, 720p50 -> 1080i25), own kernels (sharpen / blur), CPU and GPU engines
+with bit-identical output. The GPU engine is the conv module of `mvtools_cuda.dll` / `mvtools_gpu.dll` (CUDA or
+Vulkan, same backend choice as the other GPU plugins), so GPU token frames pass in and out without copies.
+AviSynth+ and VapourSynth (namespace `cconv`); Linux builds, not yet run inside a host there.
 
     CudaConvolution(width=1920, height=1080)
 

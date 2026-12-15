@@ -112,10 +112,22 @@ namespace mvc_slang_search
       mvg::dispatch(k, dim3(fa.n_slices), dim3(256), st, a);
   }
 
-  int search_diag16(int bytes, cudaStream_t st, const FixArgs &fa, const void *src0, const void *const refs[16], int *pay,
-    int *glob, int *freq)
+  // search_diag16 (ev 1: src = the luma plane, refs = 16 luma sub-planes) and search_diag_any (ev 2 / 3: src = Y, U, V,
+  // refs = 48 sub-planes)
+  static int search_diag_impl(int bytes, int ev, cudaStream_t st, const FixArgs &fa, const void *const *src,
+    const void *const *refs, int *pay, int *glob, int *freq)
   {
-    const void *const s0[1] = { src0 };
+    // the kernel's tables and buffers
+    auto fill = [&](mvg::Args &a, const FixArgs &x, int *p, int *g, int *f) {
+      a.val("a", x);
+      if (ev == 1)
+        a.tab("src0w", table<unsigned, 1>(src, 1)).tab("rw32", table<unsigned, 16>(refs, 16))
+          .tab("rw64", table<uint2, 16>(refs, 16));
+      else
+        a.tab("srcw", table<unsigned, 3>(src, 3)).tab("rw32", table<unsigned, 48>(refs, 48))
+          .tab("rw64", table<uint2, 48>(refs, 48));
+      a.rw("pay", p).rw("glob", g).rw("freq", f);
+    };
     FixArgs d = fa;
     d.meander = 0;
     d.interp_head = 0;
@@ -135,7 +147,9 @@ namespace mvc_slang_search
     }();
     const int tail_span = nbx + (d.smallest ? 3 : 2) * (nby - 1) + bshift;
     const bool tail = tail_blocks >= 0 ? nbx * nby <= tail_blocks : nbx * nby <= 2 * tail_span;
-    const mvg::Kernel kern = bytes == 1 ? MVG_KERNEL(k_sdiag16_u8) : MVG_KERNEL(k_sdiag16_u16);
+    const mvg::Kernel kern = ev == 2 ? (bytes == 1 ? MVG_KERNEL(k_sdiag_e2_u8) : MVG_KERNEL(k_sdiag_e2_u16))
+      : ev == 3 ? (bytes == 1 ? MVG_KERNEL(k_sdiag_e3_u8) : MVG_KERNEL(k_sdiag_e3_u16))
+                : (bytes == 1 ? MVG_KERNEL(k_sdiag16_u8) : MVG_KERNEL(k_sdiag16_u16));
     // MVG_SDIAG_O1=0: one Args build per dispatch (the first form), to compare the host cost
     static const bool once = [] {
       const char *e = getenv("MVG_SDIAG_O1");
@@ -144,8 +158,7 @@ namespace mvc_slang_search
     const auto t0 = std::chrono::steady_clock::now();
     auto launch = [&](const FixArgs &x, int groups) {
       mvg::Args a;
-      a.val("a", x).tab("src0w", table<unsigned, 1>(s0, 1)).tab("rw32", table<unsigned, 16>(refs, 16))
-        .tab("rw64", table<uint2, 16>(refs, 16)).rw("pay", pay).rw("glob", glob).rw("freq", freq);
+      fill(a, x, pay, glob, freq);
       mvg::dispatch(kern, dim3(groups), dim3(256), st, a);
     };
     if (tail)
@@ -172,9 +185,11 @@ namespace mvc_slang_search
       const char *e = getenv("MVG_SDIAG_W");
       return e && e[0] ? std::max(1, atoi(e)) : def_w;
     }();
-    if (band_r > 1 || (band_r == 1 && band_w > 1))
+    // (ev 2 / 3: band walker kernels for R 1 only, else one block per group)
+    if (ev == 1 ? band_r > 1 || (band_r == 1 && band_w > 1) : band_r == 1 && band_w > 1)
     {
-      const int n = search_band16(bytes, st, d, src0, refs, pay, glob, freq, band_r, band_w);
+      const int n = ev == 1 ? search_band16(bytes, st, d, src[0], refs, pay, glob, freq, band_r, band_w)
+                            : search_band_any(bytes, ev, st, d, src, refs, pay, glob, freq, band_w);
       diag_stats_search(false, n, t0);
       return n;
     }
@@ -219,8 +234,7 @@ namespace mvc_slang_search
     {
       // the Args once; each dispatch patches the first block row (prog_off) and the diagonal (rticket_off)
       mvg::Args a;
-      a.val("a", d).tab("src0w", table<unsigned, 1>(s0, 1)).tab("rw32", table<unsigned, 16>(refs, 16))
-        .tab("rw64", table<uint2, 16>(refs, 16)).rw("pay", pay).rw("glob", glob).rw("freq", freq);
+      fill(a, d, pay, glob, freq);
       const mvg::Seq q = { "a", offsetof(FixArgs, prog_off), offsetof(FixArgs, rticket_off), steps.data(), (int)steps.size() };
       if (g_dup.k > 1)
       {
@@ -233,8 +247,7 @@ namespace mvc_slang_search
         {
           cudaMemcpyAsync(g_dup.pay[i], pay, g_dup.bytes, cudaMemcpyDeviceToDevice, st);
           cudaMemcpyAsync(g_dup.glob[i], glob, 2 * sizeof(int), cudaMemcpyDeviceToDevice, st);
-          sa[i].val("a", d).tab("src0w", table<unsigned, 1>(s0, 1)).tab("rw32", table<unsigned, 16>(refs, 16))
-            .tab("rw64", table<uint2, 16>(refs, 16)).rw("pay", g_dup.pay[i]).rw("glob", g_dup.glob[i]).rw("freq", g_dup.freq[i]);
+          fill(sa[i], d, g_dup.pay[i], g_dup.glob[i], g_dup.freq[i]);
           ap[i + 1] = &sa[i];
           kp[i + 1] = &kern;
           qp[i + 1] = &q;
@@ -246,6 +259,21 @@ namespace mvc_slang_search
     }
     diag_stats_search(false, (int)steps.size(), t0);
     return (int)steps.size();
+  }
+
+  int search_diag16(int bytes, cudaStream_t st, const FixArgs &fa, const void *src0, const void *const refs[16], int *pay,
+    int *glob, int *freq)
+  {
+    const void *const s0[1] = { src0 };
+    return search_diag_impl(bytes, 1, st, fa, s0, refs, pay, glob, freq);
+  }
+
+  int search_diag_any(int bytes, int ev, cudaStream_t st, const FixArgs &fa, const void *const src[3],
+    const void *const refs[48], int *pay, int *glob, int *freq)
+  {
+    // the source planes Y, U, V as one table of word views (as search_fix_any)
+    const void *const s3[3] = { src[0], src[1] ? src[1] : src[0], src[2] ? src[2] : src[0] };
+    return search_diag_impl(bytes, ev, st, fa, s3, refs, pay, glob, freq);
   }
 
   void glob_interp(cudaStream_t st, const FixArgs &fa, int *pay, int *freq, int *glob)

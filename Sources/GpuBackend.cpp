@@ -219,10 +219,7 @@ PVideoFrame GpuBackend::resolve_frame(const PVideoFrame &f, const VideoInfo &vi,
 void GpuBackend::write_token(PVideoFrame &dst, const MvCudaTokenHeader &h)
 {
   BYTE *y = dst->GetWritePtr(PLANAR_Y);
-  const int pitch = dst->GetPitch(PLANAR_Y), row = dst->GetRowSize(PLANAR_Y), height = dst->GetHeight(PLANAR_Y);
   std::memcpy(y, &h, sizeof(h));
-  for (int r = 8; r < height; r += 8)
-    std::memset(y + (size_t)r * pitch, 0, row);
 }
 
 namespace
@@ -375,6 +372,7 @@ GpuBackend::GpuBackend()
   , md3d_free(nullptr)
   , md3d_run(nullptr)
   , md3d_stats(nullptr)
+  , degrain_vec(nullptr)
   , _usable(false)
   , _why("the GPU library was not loaded")
   , _users(0)
@@ -396,19 +394,18 @@ GpuBackend::GpuBackend()
     return;
   }
 
-  // mvtools_cuda, or mvtools_gpu (Vulkan) when CUDA has no device (dyn_lib.h open_gpu)
-  const char *lib_name = dynlib::cuda_lib_name;
+  // mvtools_gpu (Vulkan), or mvtools_cuda with MVTOOLS_GPU_BACKEND=cuda (dyn_lib.h open_gpu)
+  const char *lib_name = dynlib::gpu_lib_name;
   void *lib = dynlib::open_gpu(dir, &lib_name);
   if (lib == nullptr)
   {
-#ifdef _WIN32
-    _why = "mvtools_cuda.dll was not found or could not be loaded from the plugin folder";
-#else
-    _why = "libmvtools_cuda.so was not found or could not be loaded from the plugin folder";
-#endif
+    _why = !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error().c_str()
+      : std::strcmp(lib_name, dynlib::gpu_lib_name) == 0
+        ? "mvtools_gpu was not found or could not be loaded from the plugin folder"
+        : "mvtools_cuda was not found or could not be loaded from the plugin folder";
     if (log_enabled())
-      std::fprintf(stderr, "mvtools gpu: %s not loaded from the plugin folder (%s), using the CPU\n", dynlib::cuda_lib_name,
-        dynlib::last_error().c_str());
+      std::fprintf(stderr, "mvtools gpu: %s not loaded from the plugin folder (%s), using the CPU\n", lib_name,
+        !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error().c_str() : dynlib::last_error().c_str());
     return;
   }
   auto version = reinterpret_cast<int (*)()>(dynlib::symbol(lib, "mvcuda_api_version"));
@@ -441,6 +438,7 @@ GpuBackend::GpuBackend()
   md3d_free = reinterpret_cast<decltype(md3d_free)>(dynlib::symbol(lib, "mvcuda_md3d_free"));
   md3d_run = reinterpret_cast<decltype(md3d_run)>(dynlib::symbol(lib, "mvcuda_md3d_run"));
   md3d_stats = reinterpret_cast<decltype(md3d_stats)>(dynlib::symbol(lib, "mvcuda_md3d_stats"));
+  degrain_vec = reinterpret_cast<decltype(degrain_vec)>(dynlib::symbol(lib, "mvcuda_degrain_vec")); // optional
   const bool exports_ok = version != nullptr && count != nullptr && cache_clear != nullptr && recalc_token != nullptr && flow_token != nullptr
     && frame_upload_keyed != nullptr && frame_upload != nullptr && flow_token_host != nullptr && analyse_token != nullptr && frame_download != nullptr
     && token_regenerate != nullptr && token_pin != nullptr && token_unpin != nullptr && producer_register != nullptr && producer_unregister != nullptr

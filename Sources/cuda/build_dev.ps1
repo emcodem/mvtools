@@ -1,4 +1,5 @@
-# Development build of mvtools_cuda.dll (sm_120 only by default), with per-unit object caching and the units
+# Development build of the CUDA reference library mvtools_cuda.dll (not part of the default build; the default is the
+# Vulkan library, see build_windows.ps1) (sm_120 only by default), with per-unit object caching and the units
 # compiled in parallel. A unit is recompiled when one of its sources is newer than its object or the flags changed.
 #   .\build_dev.ps1 -Out ..\..\build\dev_cuda [-Flags '-DMVC_PHASE_PROF']
 param(
@@ -25,12 +26,10 @@ $common = "-DMVCUDA_EXPORTS -O3 --std=c++17 $Flags $Arch -Xcompiler `"/MT /O2`""
 $hdr = @('mvcuda.h', 'mvcuda_internal.h')
 # unit -> extra sources it includes
 $units = [ordered]@{
-  'mvcuda.cu' = @('mvcuda_nvofa.h'); 'mvcuda_core.cu' = @(); 'mvcuda_frames.cu' = @(); 'mvcuda_resample.cu' = @(); 'mvcuda_temporal.cu' = @(); 'mvcuda_merge.cu' = @(); 'mvcuda_kobs.cu' = @(); 'mvcuda_nnedi3.cu' = @(); 'mvcuda_comp.cu' = @(); 'mvcuda_nvofa.cu' = @('mvcuda_nvofa.h')
+  'mvcuda.cu' = @(); 'mvcuda_core.cu' = @(); 'mvcuda_frames.cu' = @(); 'mvcuda_resample.cu' = @(); 'mvcuda_temporal.cu' = @(); 'mvcuda_merge.cu' = @(); 'mvcuda_kobs.cu' = @(); 'mvcuda_nnedi3.cu' = @(); 'mvcuda_comp.cu' = @()
   'mvcuda_super_8.cu' = @('mvcuda_super.cu'); 'mvcuda_super_16.cu' = @('mvcuda_super.cu')
   'mvcuda_recalc_8.cu' = @('mvcuda_recalc.cu', 'mvcuda_refine.cuh'); 'mvcuda_recalc_16.cu' = @('mvcuda_recalc.cu', 'mvcuda_refine.cuh')
   'mvcuda_analyse_8.cu' = @('mvcuda_analyse.cu', 'mvcuda_refine.cuh'); 'mvcuda_analyse_16.cu' = @('mvcuda_analyse.cu', 'mvcuda_refine.cuh')
-  'mvcuda_nvof_vec_8.cu' = @('mvcuda_nvof_vec.cu', 'mvcuda_nvofa.h'); 'mvcuda_nvof_vec_16.cu' = @('mvcuda_nvof_vec.cu', 'mvcuda_nvofa.h')
-'mvcuda_nvenc.cu' = @(); 'mvcuda_nvenc_vec_8.cu' = @('mvcuda_nvenc_vec.cu'); 'mvcuda_nvenc_vec_16.cu' = @('mvcuda_nvenc_vec.cu')
   'mvcuda_flow_8.cu' = @('mvcuda_flow.cu'); 'mvcuda_flow_16.cu' = @('mvcuda_flow.cu')
   'mvcuda_splat.cu' = @('mvcuda_splat_ctx.h'); 'mvcuda_splat_exact.cu' = @('mvcuda_splat.cuh', 'mvcuda_splat_ctx.cuh', 'mvcuda_splat_ctx.h', 'mvcuda_splat_me.cuh', 'mvcuda_splat_mo.cuh', '..\..\splatfps\core\splat_const.h', '..\..\splatfps\core\splat_phase_pull.h', '..\..\splatfps\third_party\pocketfft\fftp_pow2.h'); 'mvcuda_splat_fast.cu' = @('mvcuda_splat.cuh', 'mvcuda_splat_ctx.cuh', 'mvcuda_splat_ctx.h', 'mvcuda_splat_me.cuh', 'mvcuda_splat_mo.cuh', '..\..\splatfps\core\splat_const.h', '..\..\splatfps\core\splat_phase_pull.h', '..\..\splatfps\third_party\pocketfft\fftp_pow2.h')
 }

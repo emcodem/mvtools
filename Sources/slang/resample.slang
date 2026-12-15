@@ -27,8 +27,8 @@ struct RsPlane
 // 4 take rs_sum per sample.
 static const int RSV_NT = 128;
 
-void resample_v4_8<let TAPS : int>(int z, int bx, int tx, int y, StructuredBuffer<uint8_t> s, StructuredBuffer<uint> sw,
-    RWStructuredBuffer<uint8_t> d, RWStructuredBuffer<uint> dw, StructuredBuffer<int> off, StructuredBuffer<int16_t> co,
+void resample_v4_8<let TAPS : int>(int z, int bx, int tx, int y, RoBuf<uint8_t> s, RoBuf<uint> sw,
+    RwBuf<uint8_t> d, RwBuf<uint> dw, RoBuf<int> off, RoBuf<int16_t> co,
     RsPlane q, int bits)
 {
     const int x = (bx * RSV_NT + tx) * 4;
@@ -91,9 +91,9 @@ void resample_v4_8<let TAPS : int>(int z, int bx, int tx, int y, StructuredBuffe
     dw[db >> 2] = o;
 }
 
-void resample_v4_16<let TAPS : int>(int z, int bx, int tx, int y, StructuredBuffer<uint16_t> s,
-    StructuredBuffer<uint2> sw, RWStructuredBuffer<uint16_t> d, RWStructuredBuffer<uint2> dw, StructuredBuffer<int> off,
-    StructuredBuffer<int16_t> co, RsPlane q, int bits)
+void resample_v4_16<let TAPS : int>(int z, int bx, int tx, int y, RoBuf<uint16_t> s,
+    RoBuf<uint2> sw, RwBuf<uint16_t> d, RwBuf<uint2> dw, RoBuf<int> off,
+    RoBuf<int16_t> co, RsPlane q, int bits)
 {
     const int x = (bx * RSV_NT + tx) * 4;
     if (x >= q.width || y >= q.height)
@@ -166,15 +166,15 @@ void resample_v4_16<let TAPS : int>(int z, int bx, int tx, int y, StructuredBuff
 // the plane of group z: plain values indexed by the plane, the plane's program buffers selected once
 #define RSV_ENTRY(NAME, T, W, BODY, TAPS) \
 [shader("compute")] [numthreads(RSV_NT, 1, 1)] \
-void NAME(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> s, \
-    uniform StructuredBuffer<W> sw, uniform RWStructuredBuffer<T> d, uniform RWStructuredBuffer<W> dw, \
-    uniform StructuredBuffer<int> o0, uniform StructuredBuffer<int> o1, uniform StructuredBuffer<int> o2, \
-    uniform StructuredBuffer<int16_t> c0, uniform StructuredBuffer<int16_t> c1, uniform StructuredBuffer<int16_t> c2, \
+void NAME(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> s, \
+    uniform RoBuf<W> sw, uniform RwBuf<T> d, uniform RwBuf<W> dw, \
+    uniform RoBuf<int> o0, uniform RoBuf<int> o1, uniform RoBuf<int> o2, \
+    uniform RoBuf<int16_t> c0, uniform RoBuf<int16_t> c1, uniform RoBuf<int16_t> c2, \
     uniform RsPlane p[3], uniform int bits) \
 { \
     const int z = int(gid.z); \
-    const StructuredBuffer<int> o = z == 0 ? o0 : (z == 1 ? o1 : o2); \
-    const StructuredBuffer<int16_t> c = z == 0 ? c0 : (z == 1 ? c1 : c2); \
+    const RoBuf<int> o = z == 0 ? o0 : (z == 1 ? o1 : o2); \
+    const RoBuf<int16_t> c = z == 0 ? c0 : (z == 1 ? c1 : c2); \
     BODY<TAPS>(z, int(gid.x), int(tid.x), int(gid.y), s, sw, d, dw, o, c, p[z], bits); \
 }
 #define RSV_ENTRY8(NAME, TAPS) RSV_ENTRY(NAME, uint8_t, uint, resample_v4_8, TAPS)
@@ -189,8 +189,8 @@ RSV_ENTRY16(k_rs_v4_u16_t8, 8)
 
 // ---- horizontal pass -----------------------------------------------------------------------------------------------
 // the program runs over the columns; one output sample per thread, block 128
-void resample_h<T : IPix>(int x, int y, StructuredBuffer<T> s, RWStructuredBuffer<T> d, StructuredBuffer<int> off,
-    StructuredBuffer<int16_t> co, RsPlane q, int bits)
+void resample_h<T : IPix>(int x, int y, RoBuf<T> s, RwBuf<T> d, RoBuf<int> off,
+    RoBuf<int16_t> co, RsPlane q, int bits)
 {
     if (x >= q.width || y >= q.height)
         return;
@@ -200,15 +200,15 @@ void resample_h<T : IPix>(int x, int y, StructuredBuffer<T> s, RWStructuredBuffe
 
 #define RSH_ENTRY(NAME, T) \
 [shader("compute")] [numthreads(128, 1, 1)] \
-void NAME(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> s, \
-    uniform RWStructuredBuffer<T> d, \
-    uniform StructuredBuffer<int> o0, uniform StructuredBuffer<int> o1, uniform StructuredBuffer<int> o2, \
-    uniform StructuredBuffer<int16_t> c0, uniform StructuredBuffer<int16_t> c1, uniform StructuredBuffer<int16_t> c2, \
+void NAME(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> s, \
+    uniform RwBuf<T> d, \
+    uniform RoBuf<int> o0, uniform RoBuf<int> o1, uniform RoBuf<int> o2, \
+    uniform RoBuf<int16_t> c0, uniform RoBuf<int16_t> c1, uniform RoBuf<int16_t> c2, \
     uniform RsPlane p[3], uniform int bits) \
 { \
     const int z = int(gid.z); \
-    const StructuredBuffer<int> o = z == 0 ? o0 : (z == 1 ? o1 : o2); \
-    const StructuredBuffer<int16_t> c = z == 0 ? c0 : (z == 1 ? c1 : c2); \
+    const RoBuf<int> o = z == 0 ? o0 : (z == 1 ? o1 : o2); \
+    const RoBuf<int16_t> c = z == 0 ? c0 : (z == 1 ? c1 : c2); \
     resample_h<T>(int(gid.x) * 128 + int(tid.x), int(gid.y), s, d, o, c, p[z], bits); \
 }
 
@@ -229,7 +229,7 @@ struct BbParams
     int pad[16];        // 144 bytes: see PARAM_ARRAY_MIN in mvc_pipe.slang
 };
 
-int bb_d<T : IPix>(StructuredBuffer<T> thin, StructuredBuffer<T> lossed, BbParams b, int x, int y)
+int bb_d<T : IPix>(RoBuf<T> thin, RoBuf<T> lossed, BbParams b, int x, int y)
 {
     const int o = b.off[0] + y * b.pitch[0] + x;
     return clampi(T.get(thin[o]) - T.get(lossed[o]) + b.half, 0, b.maxv);
@@ -238,7 +238,7 @@ int bb_d<T : IPix>(StructuredBuffer<T> thin, StructuredBuffer<T> lossed, BbParam
 int bb_avg(int a, int c) { return (a + c + 1) >> 1; }
 
 // mt_makediff(thin, lossed) (luma), then RemoveGrain 12 (borders copied)
-void bb_diff<T : IPix>(int x, int y, StructuredBuffer<T> thin, StructuredBuffer<T> lossed, RWStructuredBuffer<T> diff,
+void bb_diff<T : IPix>(int x, int y, RoBuf<T> thin, RoBuf<T> lossed, RwBuf<T> diff,
     BbParams b)
 {
     const int w = b.w[0], h = b.h[0];
@@ -263,8 +263,8 @@ void bb_diff<T : IPix>(int x, int y, StructuredBuffer<T> thin, StructuredBuffer<
 }
 
 // first resize pass, diff -> mid
-void bb_pass1<T : IPix>(int x, int y, StructuredBuffer<T> diff, RWStructuredBuffer<T> mid, StructuredBuffer<int> off1,
-    StructuredBuffer<int16_t> c1, BbParams b)
+void bb_pass1<T : IPix>(int x, int y, RoBuf<T> diff, RwBuf<T> mid, RoBuf<int> off1,
+    RoBuf<int16_t> c1, BbParams b)
 {
     const int w = b.w[0], h = b.h[0];
     if (x >= w || y >= h)
@@ -275,9 +275,9 @@ void bb_pass1<T : IPix>(int x, int y, StructuredBuffer<T> diff, RWStructuredBuff
 }
 
 // second pass (luma) and mt_makediff(thin, G); chroma is thin's; then the optional clamp to the references
-void bb_final<T : IPix>(int p, int x, int y, StructuredBuffer<T> thin, StructuredBuffer<T> mid, StructuredBuffer<int> off2,
-    StructuredBuffer<int16_t> c2, StructuredBuffer<T> r0, StructuredBuffer<T> r1, StructuredBuffer<T> r2,
-    StructuredBuffer<T> r3, StructuredBuffer<T> r4, RWStructuredBuffer<T> dst, BbParams b)
+void bb_final<T : IPix>(int p, int x, int y, RoBuf<T> thin, RoBuf<T> mid, RoBuf<int> off2,
+    RoBuf<int16_t> c2, RoBuf<T> r0, RoBuf<T> r1, RoBuf<T> r2,
+    RoBuf<T> r3, RoBuf<T> r4, RwBuf<T> dst, BbParams b)
 {
     if (x >= b.w[p] || y >= b.h[p])
         return;
@@ -308,23 +308,23 @@ void bb_final<T : IPix>(int p, int x, int y, StructuredBuffer<T> thin, Structure
 
 #define BB_ENTRIES(SUF, T) \
 [shader("compute")] [numthreads(128, 1, 1)] \
-void k_bb_diff_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> thin, \
-    uniform StructuredBuffer<T> lossed, uniform RWStructuredBuffer<T> diff, uniform BbParams b) \
+void k_bb_diff_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> thin, \
+    uniform RoBuf<T> lossed, uniform RwBuf<T> diff, uniform BbParams b) \
 { \
     bb_diff<T>(int(gid.x) * 128 + int(tid.x), int(gid.y), thin, lossed, diff, b); \
 } \
 [shader("compute")] [numthreads(128, 1, 1)] \
-void k_bb_pass1_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> diff, \
-    uniform RWStructuredBuffer<T> mid, uniform StructuredBuffer<int> off1, uniform StructuredBuffer<int16_t> c1, \
+void k_bb_pass1_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> diff, \
+    uniform RwBuf<T> mid, uniform RoBuf<int> off1, uniform RoBuf<int16_t> c1, \
     uniform BbParams b) \
 { \
     bb_pass1<T>(int(gid.x) * 128 + int(tid.x), int(gid.y), diff, mid, off1, c1, b); \
 } \
 [shader("compute")] [numthreads(128, 1, 1)] \
-void k_bb_final_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<T> thin, \
-    uniform StructuredBuffer<T> mid, uniform StructuredBuffer<int> off2, uniform StructuredBuffer<int16_t> c2, \
-    uniform StructuredBuffer<T> r0, uniform StructuredBuffer<T> r1, uniform StructuredBuffer<T> r2, \
-    uniform StructuredBuffer<T> r3, uniform StructuredBuffer<T> r4, uniform RWStructuredBuffer<T> dst, uniform BbParams b) \
+void k_bb_final_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> thin, \
+    uniform RoBuf<T> mid, uniform RoBuf<int> off2, uniform RoBuf<int16_t> c2, \
+    uniform RoBuf<T> r0, uniform RoBuf<T> r1, uniform RoBuf<T> r2, \
+    uniform RoBuf<T> r3, uniform RoBuf<T> r4, uniform RwBuf<T> dst, uniform BbParams b) \
 { \
     bb_final<T>(int(gid.z), int(gid.x) * 128 + int(tid.x), int(gid.y), thin, mid, off2, c2, r0, r1, r2, r3, r4, dst, b); \
 }

@@ -18,18 +18,20 @@ namespace SPLAT_NS
   constexpr int BOX_SEG_V = 4;
 #endif
 
-  // separable zero-padded box over `planes` planes: in -> tmp (vertical) -> out (horizontal); out may be in
+  // separable zero-padded box over `planes` planes: in -> tmp (vertical) -> out (horizontal); out may be in;
+  // take_abs: sum |in| (abs on load, in stays signed)
   static void box_sum(cudaStream_t st, const float *in, float *tmp, float *out, int w, int h, int planes, int size,
-    int average, float max_val)
+    int average, float max_val, bool take_abs = false)
   {
 #ifdef SPLAT_EXACT
     const dim3 blk(32, 8);
-    mvc_sl::box_v(grid(w, h, planes, blk), blk, st, in, w, h, size, tmp);
+    mvc_sl::box_v(grid(w, h, planes, blk), blk, st, in, w, h, size, take_abs ? 1 : 0, tmp);
     mvc_sl::box_h(grid(w, h, planes, blk), blk, st, tmp, w, h, size, average, max_val, out);
 #else
     const dim3 bv(32, 4);
     const int segs = (h + BOX_SEG_V - 1) / BOX_SEG_V;
-    mvc_sl::boxs_v(dim3((w + bv.x - 1) / bv.x, (segs + bv.y - 1) / bv.y, planes), bv, st, in, w, h, size, tmp);
+    mvc_sl::boxs_v(dim3((w + bv.x - 1) / bv.x, (segs + bv.y - 1) / bv.y, planes), bv, st, in, w, h, size,
+      take_abs ? 1 : 0, tmp);
     SPL_MUST(mvc_slang::boxs_h(st, tmp, w, h, planes, size, average, max_val, out));
 #endif
   }

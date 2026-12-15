@@ -61,6 +61,15 @@ namespace mvc_slang_search
   int search_band16(int bytes, cudaStream_t st, const FixArgs &a, const void *src0, const void *const refs[16], int *pay,
     int *glob, int *freq, int R, int W);
 
+  // k_sdiag_e2_* / k_sdiag_e3_*: search_diag16 for 16x16 blocks with chroma (ev 2: 8x8 chroma, ev 3: 8x16 chroma), the
+  // tables of search_fix_any (src: the source planes Y, U, V; refs[16 * plane + sub]: the sub-pel planes). The band walker
+  // form (k_sband_e*_r1, search_band_any) only for R = 1; other R values take one block per group. Returns the dispatch
+  // count.
+  int search_diag_any(int bytes, int ev, cudaStream_t st, const FixArgs &a, const void *const src[3],
+    const void *const refs[48], int *pay, int *glob, int *freq);
+  int search_band_any(int bytes, int ev, cudaStream_t st, const FixArgs &a, const void *const src[3],
+    const void *const refs[48], int *pay, int *glob, int *freq, int W);
+
   // MVG_SDIAG_STATS=1: counts one finished analyse call that used the anti-diagonal search (bad: it asks for the CPU)
   void diag_stats_call(bool bad);
   // experiment (MVG_SDIAG_DUP): k - 1 shadow searches recorded interleaved with every diag level search of the calls that

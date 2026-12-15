@@ -10,8 +10,10 @@ reference .md files (links to online resources are fine).
 
 - `mvtools2.dll` / `libmvtools2.so`: the mvtools filters; the GPU versions are separate names (CudaMSuper, CudaMAnalyse,
   CudaMRecalculate, CudaMCompensate, CudaMDegrain1..6 / N, CudaMFlowFps; same parameters, D8); M* are pure CPU.
-- `mvtools_cuda.dll` / `libmvtools_cuda.so`: every GPU kernel (written in Slang, compiled to CUDA at build time; see
-  "Kernels in Slang"), the device frame registry, NVOFA. C API in
+- `mvtools_gpu.dll` / `libmvtools_gpu.so`: the default GPU library (Vulkan 1.3): every GPU kernel (written in Slang,
+  compiled to SPIR-V at build time; see "Kernels in Slang"), the device frame registry. `mvtools_cuda.dll` is the same
+  kernels compiled to CUDA, a local reference build (`MVTOOLS_CUDA=ON`), not shipped. The text below says "mvtools_cuda"
+  where it describes the shared C API and the CUDA build; `mvtools_nvhw` carries NVOFA / NVENC (section below). C API in
   `Sources/cuda/mvcuda.h` (no CUDA types in the plugins), static CUDA runtime (only the driver is needed). Loaded at run
   time; missing library, no device (cc < 6) or an API mismatch = the Cuda* filters cannot run (creation error, or the
   CPU path with `cuda_cpu_fallback`).
@@ -21,7 +23,7 @@ reference .md files (links to online resources are fine).
 - `avstp.dll`: thread pool. With it the CPU search runs in `min(threads, 64, blkY / 4)` slices, which changes vectors at
   slice borders; the GPU uses the same count. Without a pool (VapourSynth, Linux) CPU and GPU use 1 slice.
 - `mvtools_vsbridge`: AviSynth+ API shim for VapourSynth (below).
-- **Library API version** (`MVCUDA_API_VERSION`, now 34) is checked at load; every bump needs all DLLs from one build.
+- **Library API version** (`MVCUDA_API_VERSION`, now 38) is checked at load; every bump needs all DLLs from one build.
 
 ## Kernels in Slang (`Sources/slang`, `cudaconvolution/src/slang`; DECISIONS.md D13)
 
@@ -38,6 +40,15 @@ reference .md files (links to online resources are fine).
   64-bit sums, tensor-core NNEDI3); other targets get portable forms with the same results.
 - `slangc` is needed at build time only (`cmake/MvtoolsSlang.cmake`: `SLANGC_EXECUTABLE`, `SLANG_DIR`, the PATH, else the
   pinned release is downloaded and hash-checked); the kernels are tested with the pinned version.
+- Build dependencies: every slangc step writes a depfile (`-depfile`; CMake `DEPFILE` with Ninja / Makefiles), so a
+  change to a `.slang` file rebuilds only the modules that import or include it. Split CUDA units are rewritten only
+  when their text changes. An empty file `token paste` in the build folder stops nvcc's depfile (slangc writes
+  `#line 1 "token paste"`) from recompiling the launchers on every build.
+- Vulkan: the entry-point list of a module comes from `slangc -no-codegen -reflection-json` (about 1 s; a whole-module
+  compile took up to 30 min for search_fix); `slang_spv.py` then compiles one SPIR-V per entry point in parallel,
+  longest first (times kept in `times.json` in the module's work folder); `MVG_VK_SPV_JOBS` sets the parallel slangc count per
+  module (default: CPU count). Several entry points in one slangc call are not possible for SPIR-V (one output per
+  target).
 
 ## Groups that wait for each other (cooperative launch; DECISIONS.md D14)
 
@@ -79,7 +90,7 @@ reference .md files (links to online resources are fine).
 ## Token frames and the device frame registry (`mvcuda_frames.cu`)
 
 - A GPU filter with token output returns an ordinary frame whose luma row 0 holds `MvCudaTokenHeader` (magic `MVCUDATK`,
-  version, token, producer, frame number, format) and every 8th luma row black (a CPU filter shows stripes). Consumers
+  version, token, producer, frame number, format); the rest of the frame is left untouched. Consumers
   detect the magic; there is no `cuda_in` parameter.
 - **Usage rule (D8):** every Cuda* filter takes token or normal frames (normal ones uploaded inside) and returns token
   frames; the last GPU stage before a CPU filter is `CudaDownload` (passes normal frames through). Vector clips stay
@@ -170,6 +181,22 @@ slice search with trymany = `k_stm_*`, with exhaustive radius > 3 = `k_sgx_*`; k
   our marker (valid only with bit 7 set); use the `super_*` helpers.
 - CPU quirks the GPU reproduces: rfilter only for the first reduction (bilinear below); level 0 reduced before padding.
 
+## Exchange layer and mvtools_nvhw (`Sources/vulkan/mvg_vk_ext.*`, `Sources/nvhw`)
+
+- `mvg_vk_ext` (inside mvtools_gpu): buffers allocated exportable, sub-range exports (handle + memory id + offset + size),
+  imports cached by memory id with a byte budget, and timeline semaphores (create, export, import, host wait / signal,
+  stream wait / signal). Handles are Win32 opaque handles or file descriptors; every export makes a new handle and the
+  receiver owns it. The device and driver UUID let a foreign driver pick the same physical GPU.
+- `mvtools_nvhw` (NVIDIA driver API loaded at run time through `cuGetProcAddress`, driver R525+, no toolkit): imports the
+  frame buffers and the timeline, copies the pictures into the optical flow accelerator / NVENC sessions' own buffers
+  (the SDK owns them), runs the hardware, and hands the result back in an exported buffer. Data flow of one frame: the
+  Vulkan side converts the picture with the Slang helper kernels (`nvhw.slang`) and signals the timeline; nvhw waits on
+  it, copies, runs NVOFA or NVENC, signals; the Vulkan side continues with the vectors (block statistics kernels). No
+  picture goes through the host. v1 orders the steps from the host (the call is split in three so the submitting thread
+  never host-waits); timeline semaphores per pooled slot are the open v2 (TODO.md).
+- Without the DLL, on another vendor or on a card without the unit, `CudaNVOFAvailable()` / `CudaNVENCAvailable()` return
+  false (the reason is logged) and the scripts take their built-in searches.
+
 ## CudaNVOFAnalyse (`cudafilters/CudaNvof.cpp`, `mvcuda_nvof_vec.cu`, `mvcuda_nvofa.*`)
 
 - NVIDIA optical flow accelerator vectors as a MAnalyse-format vector clip (one level), accepted by MRecalculate,
@@ -201,6 +228,12 @@ slice search with trymany = `k_stm_*`, with exhaustive radius > 3 = `k_sgx_*`; k
   Arch sets: `-CudaArchSet full` (releases: SASS 6.1-12.0 plus PTX 6.0 / 8.0) and `nightly` (default: one SASS per
   generation, faster build). The fatbinary stays uncompressed (compressed ones need R550+ drivers). slangc runs before
   nvcc (see "Kernels in Slang").
+- Build folders are reused (incremental). Both build scripts write `build_stamp.txt` into the folder after a successful
+  build (source tree, arguments, cl / MSVC toolset, gcc, nvcc, slangc, CMake, Ninja, NASM versions) and wipe the
+  folder's contents when the stamp is missing or differs, because CMake / Ninja do not follow a new toolchain or a kept
+  cache variable; `-Fresh` / `FRESH=1` forces it. The wipe refuses drive roots, the source tree, folders with `.git`
+  and non-empty folders that are not build folders. A failed incremental build keeps its stamp; an interrupted first
+  build has none and starts fresh again.
 - Linux: export only the entry points (`cmake/plugin_exports.map`; exporting everything makes `AVS_linkage` resolve to
   libavisynth's copy and crash). `dynlib::open` refuses truncated ELF files (glibc dlopen SIGBUS). Release builds in
   docker ubuntu:22.04 with dynamic libstdc++: static libstdc++ aborts when AviSynth errors cross .so boundaries.

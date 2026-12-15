@@ -57,7 +57,7 @@ namespace SPLAT_NS
   }
 
 #ifndef SPLAT_EXACT
-  // The fast variant's up-sampling (k_band / k_norm, a 32 x 8 thread block covering 32 x 16 outputs) relies on a
+  // The fast variant's up-sampling (k_reduce's bands, k_norm: 32 x 16 outputs per 32 x 8 thread block) relies on a
   // separable expand kernel: taps (1/8, 3/4, 1/8) around an even output sample and (1/2, 1/2) at an odd one. The exact
   // variant keeps the full evaluation order.
   constexpr int UP_BW = 32, UP_BH = 16;
@@ -159,7 +159,7 @@ namespace SPLAT_NS
   };
 
   static dim3 grid(int w, int h, int z, dim3 b) { return dim3((w + b.x - 1) / b.x, (h + b.y - 1) / b.y, z); }
-  // the samples one 32 x 8 block of k_band / k_norm covers (for grid())
+  // the samples one 32 x 8 block of k_band (exact) / k_norm covers (for grid())
   static dim3 up_cover()
   {
 #ifdef SPLAT_EXACT
@@ -177,7 +177,7 @@ namespace SPLAT_NS
     splat::Config cfg;
     int W = 0, H = 0, L = 0, GW = 0, GH = 0, MW = 0, MH = 0;
     int lw[MAXL + 1], lh[MAXL + 1];
-    float *proj[2], *low[2][MAXL + 1], *band[2][MAXL + 1], *tmp, *acc, *rec[2];
+    float *proj[2], *low[2][MAXL + 1], *band[2][MAXL + 1], *acc, *rec[2];
     std::vector<float *> red[2]; // coarse fields made by repeated reduction, in the order build_run uses them
 #ifdef SPLAT_EXACT
     unsigned *keys[2], *idxs[2];
@@ -213,7 +213,6 @@ namespace SPLAT_NS
           band[s][i] = i < L ? B.get((size_t)3 * lw[i] * lh[i]) : low[s][i];
         }
       }
-      tmp = B.get((size_t)3 * GW * ((GH + 1) / 2));
       acc = B.get((size_t)4 * (GW + 1) * (GH + 1));
       // reconstruction of the levels above 0 (level 0 goes straight to the output): rec[i & 1], largest i = 2 / 1
       rec[0] = B.get((size_t)3 * (L >= 2 ? lw[2] * lh[2] : 1));
@@ -283,30 +282,32 @@ namespace SPLAT_NS
   }
 
   // pad P (3 planes W x H) and decompose it into a Laplacian pyramid: low[0 .. L] the low-pass levels (low[L] is
-  // band[L], the coarsest level), band[0 .. L - 1] the bands; S.tmp is the reduce scratch. padded: low[0] already
-  // holds P padded with S's border (another pyramid of the same picture made it), so P is not read. v0: the vertical
-  // pass of level 0 is already there (k_reduce_v2, made together with another pyramid of the picture).
-  // band0 false: the level-0 band is left out (k_band2 makes it together with another pyramid's).
+  // band[L], the coarsest level), band[0 .. L - 1] the bands. padded: low[0] already holds P padded with S's border
+  // (another pyramid of the same picture made it), so P is not read. low1: low[1] is already there (k_reduce with two
+  // tap sets, made together with another pyramid of the picture).
+  // band0 false: the level-0 band is left out (made together with another pyramid's: k_reduce with two tap sets in
+  // the fast variant, k_band2 in the exact one).
   static void pyramid_run(cudaStream_t st, const BuildScratch &S, const float *P, float *const *low, float *const *band,
-    bool padded = false, const float *v0 = nullptr, bool band0 = true)
+    bool padded = false, bool low1 = false, bool band0 = true)
   {
     const splat::Config &cfg = S.cfg;
     const int L = S.L;
     const int *lw = S.lw, *lh = S.lh;
     const RTaps rt = { cfg.pyr_reduce[0], cfg.pyr_reduce[1], cfg.pyr_reduce[2], cfg.pyr_reduce[3] };
-    const dim3 blk(32, 8), blk_up = up_cover();
+    const dim3 blk(32, 8);
     if (!padded)
       mvc_sl::pad(grid(S.GW, S.GH, 3, blk), blk, st, P, S.W, S.H, low[0], S.GW, S.GH, cfg.pad_x, cfg.pad_y);
-    for (int i = 0; i < L; i++)
-    {
-      const bool have = i == 0 && v0;
-      const float *v = have ? v0 : S.tmp;
-      if (!have)
-        mvc_sl::reduce_v(grid(lw[i], lh[i + 1], 3, blk), blk, st, low[i], lw[i], lh[i], S.tmp, lh[i + 1], rt);
-      mvc_sl::reduce_h(grid(lw[i + 1], lh[i + 1], 3, blk), blk, st, v, lw[i], lh[i + 1], low[i + 1], lw[i + 1], rt);
-    }
+#ifndef SPLAT_EXACT
+    // the fast variant makes each band in the reduce of its level (low1 always comes with band0 false there)
+    for (int i = low1 ? 1 : 0; i < L; i++)
+      mvc_sl::reduce(3, st, low[i], lw[i], lh[i], low[i + 1], lw[i + 1], lh[i + 1], rt, nullptr, rt, band[i]);
+#else
+    const dim3 blk_up = up_cover();
+    for (int i = low1 ? 1 : 0; i < L; i++)
+      mvc_sl::reduce(3, st, low[i], lw[i], lh[i], low[i + 1], lw[i + 1], lh[i + 1], rt, nullptr, rt);
     for (int i = band0 ? 0 : 1; i < L; i++)
       mvc_sl::band(grid(lw[i], lh[i], 3, blk_up), blk, st, low[i], lw[i], lh[i], low[i + 1], lw[i + 1], lh[i + 1], band[i]);
+#endif
   }
 
 #ifndef SPLAT_EXACT
@@ -474,10 +475,12 @@ namespace SPLAT_NS
   // Both builds of the two-build blend and the mix (fast variant): the fields once (S's scratch), per level a splat
   // pass per build, the coarser levels normalised per build, the finest level of both normalised and mixed straight
   // into dout. pyr / pyr2: the pictures' pyramids of the two builds (null: made here,
-  // the second from the first one's padded picture). e: the error map (S.MW x S.MH).
+  // the second from the first one's padded picture). e: the error map (S.MW x S.MH). code_planes > 0: planes
+  // 0 .. code_planes - 1 go straight into the output code planes codes (format cf, as k_s11 writes them), only the
+  // others into dout.
   static int build_run_blend(cudaStream_t st, BuildScratch &S, BuildScratch &S2, const float *P, const float *N,
     const float *fwdP, const float *bwdN, float d, float *dout, float *e, float *const *pyrP, float *const *pyrN,
-    float *const *pyr2P, float *const *pyr2N)
+    float *const *pyr2P, float *const *pyr2N, void *codes = nullptr, mvc_slang::CodeFmt cf = {}, int code_planes = 0)
   {
     const splat::Config &cfg = S.cfg;
     const int W = S.W, H = S.H, L = S.L;
@@ -523,7 +526,7 @@ namespace SPLAT_NS
       cudaMemsetAsync(S2.acc, 0, abytes, st);
       run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc);
       if (i == 0)
-        mvc_sl::norm_mix(grid(w, h, 1, blk_up), blk, st, S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc, band[1][0][i], band[1][1][i], prev[1], SPL_VEC, w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e, S.MW, S.MH, ba);
+        mvc_sl::norm_mix(grid(w, h, 1, blk_up), blk, st, S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc, band[1][0][i], band[1][1][i], prev[1], SPL_VEC, w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e, S.MW, S.MH, ba, codes, cf, code_planes);
       else
       {
         float *o = S.rec[i & 1], *o2 = S2.rec[i & 1];
@@ -640,12 +643,10 @@ namespace SPLAT_NS
     const RTaps rt = { t[0], t[1], t[2], t[3] };
     const int oh = (h + 1) / 2, ow = (w + 1) / 2;
     HostRun R;
-    float *s = R.up(src, (size_t)w * h), *tmp = R.B.get((size_t)w * oh), *o = R.B.get((size_t)ow * oh);
+    float *s = R.up(src, (size_t)w * h), *o = R.B.get((size_t)ow * oh);
     if (R.B.failed)
       return -2;
-    const dim3 blk(32, 8);
-    mvc_sl::reduce_v(grid(w, oh, 1, blk), blk, R.lease.s, s, w, h, tmp, oh, rt);
-    mvc_sl::reduce_h(grid(ow, oh, 1, blk), blk, R.lease.s, tmp, w, oh, o, ow, rt);
+    mvc_sl::reduce(1, R.lease.s, s, w, h, o, ow, oh, rt, nullptr, rt);
     return R.down(dst, o, (size_t)ow * oh);
   }
 

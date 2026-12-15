@@ -930,7 +930,7 @@ struct BadState
 };
 struct BadCtx
 {
-    int x0, y0, dx_min, dx_max, dy_min, dy_max, pred_x, pred_y, nlambda, sbase;
+    int x0, y0, x1, y1, dx_min, dx_max, dy_min, dy_max, pred_x, pred_y, nlambda, sbase;
     int tm; // team (shared lists)
 };
 
@@ -940,7 +940,7 @@ bool bad_ok(BadCtx c, int x, int y) { return x >= c.dx_min && y >= c.dy_min && x
 // the semantics of CheckMV / CheckMVdir (direction = vbase + index). Barriers before the evaluation (the list, written
 // by thread 0) and after the fold (the next batch overwrites the tables).
 [ForceInline]
-void bad_run<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR> rw64, int rb, BadCtx c, inout BadState st, int tid, int mode,
+void bad_run<let PB : int, let NR : int, let EV : int, B : ISrcBuf>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR> rw64, int rb, BadCtx c, inout BadState st, int tid, int mode,
     int n, int vbase, inout int dir)
 {
     const int warp = tid >> 5, lane = tid & 31;
@@ -950,9 +950,23 @@ void bad_run<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<
         const int cx = s_bxs[c.tm][k], cy = s_bys[c.tm][k];
         if (bad_ok(c, cx, cy))
         {
-            const int sl = eval16<PB>(a, rw32, rw64, rb, c.sbase, c.x0, c.y0, cx, cy, lane);
-            if (lane == 0)
-                s_bsl[c.tm][k] = sl;
+            if (EV == 1)
+            {
+                const int sl = eval16<PB>(a, rw32, rw64, rb, c.sbase, c.x0, c.y0, cx, cy, lane);
+                if (lane == 0)
+                    s_bsl[c.tm][k] = sl;
+            }
+            else
+            {
+                // the other instances (one team only): luma SAD and chroma SAD (s_bsc) of the source in B
+                int sc;
+                const int sl = eval_ev<EV, PB, B>(a, rw32, rw64, rb, c.sbase, c.x0, c.y0, c.x1, c.y1, cx, cy, lane, sc);
+                if (lane == 0)
+                {
+                    s_bsl[c.tm][k] = sl;
+                    s_bsc[k] = sc;
+                }
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -970,13 +984,22 @@ void bad_run<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<
         cost += sl + mul_shr8(a.pnew, sl);
         if (cost >= st.min_cost)
             continue;
+        int sc = 0;
+        if (EV != 1)
+        {
+            // CheckMV: the chroma SAD and its penalty after the luma part
+            sc = s_bsc[k];
+            cost += sc + mul_shr8(a.pnew, sc);
+            if (cost >= st.min_cost)
+                continue;
+        }
         if (mode != M_CHECKDIR)
         {
             st.bx = cx;
             st.by = cy;
         }
         st.min_cost = cost;
-        st.best_sad = sl;
+        st.best_sad = sl + sc;
         if (mode != M_CHECK)
             dir = vbase + k;
     }
@@ -984,18 +1007,18 @@ void bad_run<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<
 }
 
 [ForceInline]
-void bad_flush<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR> rw64, int rb, BadCtx c, inout BadState st, int tid)
+void bad_flush<let PB : int, let NR : int, let EV : int, B : ISrcBuf>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR> rw64, int rb, BadCtx c, inout BadState st, int tid)
 {
     if (st.n != 0)
     {
         int dummy = 0;
-        bad_run<PB>(a, rw32, rw64, rb, c, st, tid, M_CHECK, st.n, 0, dummy);
+        bad_run<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, M_CHECK, st.n, 0, dummy);
     }
     st.n = 0;
 }
 
 [ForceInline]
-void bad_add<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR> rw64, int rb, BadCtx c, inout BadState st, int tid, int x, int y)
+void bad_add<let PB : int, let NR : int, let EV : int, B : ISrcBuf>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR> rw64, int rb, BadCtx c, inout BadState st, int tid, int x, int y)
 {
     if ((tid & 255) == 0) // published by bad_run's first barrier
     {
@@ -1004,29 +1027,29 @@ void bad_add<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<
     }
     st.n++;
     if (st.n == BAD_MAX)
-        bad_flush<PB>(a, rw32, rw64, rb, c, st, tid);
+        bad_flush<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid);
 }
 
 // ExpandingSearch(r, s, mvx, mvy) in the CPU order, one batch
 [ForceInline]
-void bad_ring<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR> rw64, int rb, BadCtx c, inout BadState st, int tid, int r,
+void bad_ring<let PB : int, let NR : int, let EV : int, B : ISrcBuf>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR> rw64, int rb, BadCtx c, inout BadState st, int tid, int r,
     int s, int mvx, int mvy)
 {
     for (int i = -r + s; i < r; i += s)
     {
-        bad_add<PB>(a, rw32, rw64, rb, c, st, tid, mvx + i, mvy - r);
-        bad_add<PB>(a, rw32, rw64, rb, c, st, tid, mvx + i, mvy + r);
+        bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, mvx + i, mvy - r);
+        bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, mvx + i, mvy + r);
     }
     for (int j = -r + s; j < r; j += s)
     {
-        bad_add<PB>(a, rw32, rw64, rb, c, st, tid, mvx - r, mvy + j);
-        bad_add<PB>(a, rw32, rw64, rb, c, st, tid, mvx + r, mvy + j);
+        bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, mvx - r, mvy + j);
+        bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, mvx + r, mvy + j);
     }
-    bad_add<PB>(a, rw32, rw64, rb, c, st, tid, mvx - r, mvy - r);
-    bad_add<PB>(a, rw32, rw64, rb, c, st, tid, mvx - r, mvy + r);
-    bad_add<PB>(a, rw32, rw64, rb, c, st, tid, mvx + r, mvy - r);
-    bad_add<PB>(a, rw32, rw64, rb, c, st, tid, mvx + r, mvy + r);
-    bad_flush<PB>(a, rw32, rw64, rb, c, st, tid);
+    bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, mvx - r, mvy - r);
+    bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, mvx - r, mvy + r);
+    bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, mvx + r, mvy - r);
+    bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, mvx + r, mvy + r);
+    bad_flush<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid);
 }
 
 // band walker (BR > 0): true when c holds in any team of the group (the teams must reach every barrier together, so a
@@ -1051,7 +1074,7 @@ bool bad_any<let BR : int>(bool c, int tm, int tid, inout int u)
 // (CrossSearch, the hex grid rings, Hex2Search with its closing ExpandingSearch(1, 1)), ExpandingSearch rings around
 // (0, 0) until a good vector is found for badrange < 0, then the small sub-pel rings around the result
 [ForceInline]
-void fix_bad_search<let PB : int, let NR : int, let BR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR> rw64, int rb, BadCtx c,
+void fix_bad_search<let PB : int, let NR : int, let BR : int, let EV : int, B : ISrcBuf>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR> rw64, int rb, BadCtx c,
     inout BadState st, int tid, inout int gu)
 {
     const int found = st.best_sad;
@@ -1061,33 +1084,33 @@ void fix_bad_search<let PB : int, let NR : int, let BR : int>(FixArgs a, RefTab3
     {
         for (int i = 1; i < range; i += 2)
         {
-            bad_add<PB>(a, rw32, rw64, rb, c, st, tid, -i, 0);
-            bad_add<PB>(a, rw32, rw64, rb, c, st, tid, i, 0);
+            bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, -i, 0);
+            bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, i, 0);
         }
         for (int j = 1; j < range; j += 2)
         {
-            bad_add<PB>(a, rw32, rw64, rb, c, st, tid, 0, j);
-            bad_add<PB>(a, rw32, rw64, rb, c, st, tid, 0, -j);
+            bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, 0, j);
+            bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, 0, -j);
         }
         int i = 1;
         do
         {
             for (int j = 0; j < 16; j++)
-                bad_add<PB>(a, rw32, rw64, rb, c, st, tid, BH4X[j] * i, BH4Y[j] * i);
+                bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, BH4X[j] * i, BH4Y[j] * i);
         } while (++i <= range / 4);
-        bad_flush<PB>(a, rw32, rw64, rb, c, st, tid);
+        bad_flush<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid);
         // Hex2Search(range)
         int bmx = st.bx, bmy = st.by;
         if (range > 1)
         {
             int dir = -2;
-            bad_add<PB>(a, rw32, rw64, rb, c, st, tid, bmx - 2, bmy);
-            bad_add<PB>(a, rw32, rw64, rb, c, st, tid, bmx - 1, bmy + 2);
-            bad_add<PB>(a, rw32, rw64, rb, c, st, tid, bmx + 1, bmy + 2);
-            bad_add<PB>(a, rw32, rw64, rb, c, st, tid, bmx + 2, bmy);
-            bad_add<PB>(a, rw32, rw64, rb, c, st, tid, bmx + 1, bmy - 2);
-            bad_add<PB>(a, rw32, rw64, rb, c, st, tid, bmx - 1, bmy - 2);
-            bad_run<PB>(a, rw32, rw64, rb, c, st, tid, M_CHECKDIR, 6, 0, dir);
+            bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, bmx - 2, bmy);
+            bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, bmx - 1, bmy + 2);
+            bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, bmx + 1, bmy + 2);
+            bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, bmx + 2, bmy);
+            bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, bmx + 1, bmy - 2);
+            bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, bmx - 1, bmy - 2);
+            bad_run<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, M_CHECKDIR, 6, 0, dir);
             st.n = 0;
             // alive: this team goes on walking (the others only follow the barriers)
             bool alive = live0 && dir != -2;
@@ -1106,9 +1129,9 @@ void fix_bad_search<let PB : int, let NR : int, let BR : int>(FixArgs a, RefTab3
                     const int odir = alive ? BM6[dir + 1] : 0;
                     int d2 = -2;
                     for (int q = 0; q < 3; q++)
-                        bad_add<PB>(a, rw32, rw64, rb, c, st, tid, bmx + BHX[odir + q], bmy + BHY[odir + q]);
+                        bad_add<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, bmx + BHX[odir + q], bmy + BHY[odir + q]);
                     st.live = alive;
-                    bad_run<PB>(a, rw32, rw64, rb, c, st, tid, M_CHECKDIR, 3, odir - 1, d2);
+                    bad_run<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, M_CHECKDIR, 3, odir - 1, d2);
                     st.live = live0;
                     st.n = 0;
                     alive = alive && d2 != -2;
@@ -1123,7 +1146,7 @@ void fix_bad_search<let PB : int, let NR : int, let BR : int>(FixArgs a, RefTab3
             st.bx = bmx;
             st.by = bmy;
         }
-        bad_ring<PB>(a, rw32, rw64, rb, c, st, tid, 1, 1, bmx, bmy);
+        bad_ring<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, 1, 1, bmx, bmy);
     }
     else if (a.bad_range < 0)
     {
@@ -1133,14 +1156,14 @@ void fix_bad_search<let PB : int, let NR : int, let BR : int>(FixArgs a, RefTab3
             if (!bad_any<BR>(go, c.tm, tid, gu))
                 break;
             st.live = go;
-            bad_ring<PB>(a, rw32, rw64, rb, c, st, tid, i, a.pel, 0, 0);
+            bad_ring<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, i, a.pel, 0, 0);
             st.live = live0;
             go = go && !(st.best_sad < found / 4); // a rather good vector is found
         }
     }
     const int mvx = st.bx, mvy = st.by; // refine in a small area
     for (int i = 1; i < a.pel; i++)
-        bad_ring<PB>(a, rw32, rw64, rb, c, st, tid, i, 1, mvx, mvy);
+        bad_ring<PB, NR, EV, B>(a, rw32, rw64, rb, c, st, tid, i, 1, mvx, mvy);
 }
 
 // ---- general plans (PlaneOfBlocks::Refine for the search types and radii without a fixed plan): the refine routines of
@@ -1433,51 +1456,57 @@ struct TmChecker<let PB : int, let EV : int, B : ISrcBuf, let NR : int> : ISearc
         }
     }
 
-    // The batch in chunks of 32: lane j checks candidate b0 + j (in range, motion cost below the minimum at the start of
-    // the chunk: the minimum only falls, so a candidate failing this is never taken); the candidates that can still be
-    // taken are evaluated in order, TG at a time (a short group repeats its first candidate, never folded twice), the
-    // last one or two alone, then folded with the cost chain. Out of line: one copy per batch size, lists by reference.
+    // The batch in chunks of 32: lane j checks candidate b0 + j (run_chunk). Out of line: one copy per batch size, lists
+    // by reference; the evaluation itself is in run_chunk, one copy for all batch sizes.
     [noinline] [mutating] void run_batch<let N : int>(int mode, int n, inout int xs[N], inout int ys[N], inout int vals[N],
         inout int dir)
     {
         for (int b0 = 0; b0 < n; b0 += 32)
         {
             const int j = min(min(b0 + lane, n - 1), N - 1);
-            const int lx = xs[j], ly = ys[j], lv = vals[j];
-            uint live = wave_ballot(b0 + lane < n && ok(lx, ly) && motion_cost(lx, ly) < min_cost);
-            while (live != 0)
+            run_chunk(mode, b0 + lane < n, xs[j], ys[j], vals[j], dir);
+        }
+    }
+
+    // One chunk of a batch, lane j holding candidate (lx, ly) with value lv (in: inside the batch). The candidates in
+    // range with a motion cost below the minimum at the start of the chunk (the minimum only falls, so a candidate
+    // failing this is never taken) are evaluated in order, TG at a time (a short group repeats its first candidate,
+    // never folded twice), the last one or two alone, then folded with the cost chain.
+    [noinline] [mutating] void run_chunk(int mode, bool in_n, int lx, int ly, int lv, inout int dir)
+    {
+        uint live = wave_ballot(in_n && ok(lx, ly) && motion_cost(lx, ly) < min_cost);
+        while (live != 0)
+        {
+            const int left = int(countbits(live));
+            if (left >= (TG > 4 ? 3 : 2))
             {
-                const int left = int(countbits(live));
-                if (left >= (TG > 4 ? 3 : 2))
+                int cx[TG], cy[TG], dv[TG], ci[TG];
+                const int first = int(firstbitlow(live));
+                [ForceUnroll]
+                for (int k = 0; k < TG; k++)
                 {
-                    int cx[TG], cy[TG], dv[TG], ci[TG];
-                    const int first = int(firstbitlow(live));
-                    [ForceUnroll]
-                    for (int k = 0; k < TG; k++)
-                    {
-                        const int c = live != 0 ? int(firstbitlow(live)) : first;
-                        live = live != 0 ? live & (live - 1u) : 0u;
-                        ci[k] = k < left ? 1 : 0;
-                        cx[k] = wave_read(lx, c);
-                        cy[k] = wave_read(ly, c);
-                        dv[k] = wave_read(lv, c);
-                    }
-                    int sl[TG], sc[TG];
-                    eval_group<TG>(cx, cy, sl, sc);
-                    [ForceUnroll]
-                    for (int k = 0; k < TG; k++)
-                        if (ci[k] != 0)
-                            fold_one(mode, cx[k], cy[k], sl[k], sc[k], dv[k], dir);
+                    const int c = live != 0 ? int(firstbitlow(live)) : first;
+                    live = live != 0 ? live & (live - 1u) : 0u;
+                    ci[k] = k < left ? 1 : 0;
+                    cx[k] = wave_read(lx, c);
+                    cy[k] = wave_read(ly, c);
+                    dv[k] = wave_read(lv, c);
                 }
-                else
-                {
-                    const int c = int(firstbitlow(live));
-                    live &= live - 1u;
-                    const int cx = wave_read(lx, c), cy = wave_read(ly, c);
-                    int sc;
-                    const int sl = eval_ev<EV, PB, B>(s_lv, rw32, rw64, 0, sbase, x0, y0, x1, y1, cx, cy, lane, sc);
-                    fold_one(mode, cx, cy, sl, sc, wave_read(lv, c), dir);
-                }
+                int sl[TG], sc[TG];
+                eval_group<TG>(cx, cy, sl, sc);
+                [ForceUnroll]
+                for (int k = 0; k < TG; k++)
+                    if (ci[k] != 0)
+                        fold_one(mode, cx[k], cy[k], sl[k], sc[k], dv[k], dir);
+            }
+            else
+            {
+                const int c = int(firstbitlow(live));
+                live &= live - 1u;
+                const int cx = wave_read(lx, c), cy = wave_read(ly, c);
+                int sc;
+                const int sl = eval_ev<EV, PB, B>(s_lv, rw32, rw64, 0, sbase, x0, y0, x1, y1, cx, cy, lane, sc);
+                fold_one(mode, cx, cy, sl, sc, wave_read(lv, c), dir);
             }
         }
     }
@@ -1716,53 +1745,67 @@ void tm_search<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(TmChecker<
             }
         }
     }
-    // the independent Refines, one per wave (constant indices into the start arrays: a run-time index would put them
-    // in local memory)
-    else if (warp < 7 && ((dep >> uint(warp)) & 1u) == 0)
+    // The Refines in one loop with a single refine call: the first pass runs the independent Refines, one per wave (not
+    // after the exhaustive table above, which made them); then wave 0 runs the dependent ones in order, each from the
+    // result of the Refine before it. (Constant indices into the start arrays: a run-time index would put them in local
+    // memory.)
+    const bool exh3 = s_lv.search_type == S_EXHAUSTIVE && s_lv.radius <= 3;
+    int m = (!exh3 && warp < 7 && ((dep >> uint(warp)) & 1u) == 0) ? warp : -1;
+    int mn = 3;
+    bool first = true;
+    while (true)
     {
-        [ForceUnroll]
-        for (int m = 0; m < 7; m++)
-            if (m == warp)
-            {
-                ck.bx = st_x[m];
-                ck.by = st_y[m];
-                ck.best_sad = st_s[m];
-                ck.min_cost = st_c[m];
-            }
-        refine(ck, s_lv.search_type, s_lv.radius);
-        if (ck.lane == 0)
+        if (m >= 0)
         {
-            s_tm[4 * warp + 0] = ck.bx;
-            s_tm[4 * warp + 1] = ck.by;
-            s_tm[4 * warp + 2] = ck.best_sad;
-            s_tm[4 * warp + 3] = ck.min_cost;
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (dep != 0)
-    {
-        if (warp == 0)
-            for (int m = 3; m < 7; m++)
+            if (first)
             {
-                if (((dep >> uint(m)) & 1u) == 0)
-                    continue;
+                [ForceUnroll]
+                for (int j = 0; j < 7; j++)
+                    if (j == warp)
+                    {
+                        ck.bx = st_x[j];
+                        ck.by = st_y[j];
+                        ck.best_sad = st_s[j];
+                        ck.min_cost = st_c[j];
+                    }
+            }
+            else
+            {
                 ck.bx = s_tm[4 * (m - 1) + 0];
                 ck.by = s_tm[4 * (m - 1) + 1];
                 ck.best_sad = s_tm[4 * (m - 1) + 2];
                 ck.min_cost = verybig + 1;
-                refine(ck, s_lv.search_type, s_lv.radius);
-                wave_sync();
-                if (ck.lane == 0)
-                {
-                    s_tm[4 * m + 0] = ck.bx;
-                    s_tm[4 * m + 1] = ck.by;
-                    s_tm[4 * m + 2] = ck.best_sad;
-                    s_tm[4 * m + 3] = ck.min_cost;
-                }
-                wave_sync();
             }
-        GroupMemoryBarrierWithGroupSync();
+            refine(ck, s_lv.search_type, s_lv.radius);
+            if (!first)
+                wave_sync();
+            if (ck.lane == 0)
+            {
+                s_tm[4 * m + 0] = ck.bx;
+                s_tm[4 * m + 1] = ck.by;
+                s_tm[4 * m + 2] = ck.best_sad;
+                s_tm[4 * m + 3] = ck.min_cost;
+            }
+            if (!first)
+                wave_sync();
+        }
+        if (first)
+        {
+            // (every thread of the group is here in the first pass)
+            GroupMemoryBarrierWithGroupSync();
+            first = false;
+            if (dep == 0 || warp != 0)
+                break;
+        }
+        while (mn < 7 && ((dep >> uint(mn)) & 1u) == 0)
+            mn++;
+        if (mn >= 7)
+            break;
+        m = mn;
+        mn++;
     }
+    if (dep != 0)
+        GroupMemoryBarrierWithGroupSync();
     // no saved cost below verybigSAD + 1: the CPU keeps workarea.bestMV, the last Refine's result
     bx = s_tm[4 * 6 + 0];
     by = s_tm[4 * 6 + 1];
@@ -2952,6 +2995,8 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                     BadCtx bc;
                     bc.x0 = x0;
                     bc.y0 = y0;
+                    bc.x1 = x1;
+                    bc.y1 = y1;
                     bc.dx_min = dx_min;
                     bc.dx_max = dx_max;
                     bc.dy_min = dy_min;
@@ -2961,7 +3006,7 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                     bc.nlambda = nlambda;
                     bc.sbase = sbase;
                     bc.tm = tm;
-                    fix_bad_search<PB, NR, BR>(a, rw32, rw64, rb, bc, st, tid, gu);
+                    fix_bad_search<PB, NR, BR, EV, B>(a, rw32, rw64, rb, bc, st, tid, gu);
                     best_x = st.bx;
                     best_y = st.by;
                     min_cost = st.min_cost;
@@ -3319,6 +3364,48 @@ void k_sdiag16_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, unifor
 {
     fix_kernel<uint, 2, 2, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
         freq);
+}
+
+// the anti-diagonal form for 16x16 blocks with chroma (EV 2: 8x8 chroma, EV 3: 8x16 chroma), the table layout of
+// k_sfix_e* below
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sdiag_e2_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 1, 2, 2, SrcS>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sdiag_e2_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 2, 2, 2, SrcN>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sdiag_e3_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 1, 2, 3, SrcS>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sdiag_e3_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw,
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    fix_kernel<uint, 2, 2, 3, SrcN>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
 }
 
 // the slice search (meander=true) of the other block geometries (EV as k_search_fix<EV>: 0 any, 2 / 3 16x16 with 8x8 /
@@ -4159,5 +4246,50 @@ void k_sband16_u16_r4(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uni
     uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
 {
     band_kernel<2, 4>(int(gtid.x), int(gid.x), a, src0w, rw32, rw64, pay, glob);
+}
+
+// the band walker (BR 1) for 16x16 blocks with chroma (EV 2: 8x8 chroma, EV 3: 8x16 chroma), the table layout of
+// k_sfix_e*
+[ForceInline]
+void band_kernel_ev<let PB : int, let EV : int, B : ISrcBuf>(int gtid, int slice, FixArgs a, BufTab<uint, 3> srcw,
+    RefTab32<48> rw32, RefTab64<48> rw64, RWStructuredBuffer<int> pay, RWStructuredBuffer<int> glob)
+{
+    if (gtid < 3)
+        s_gany[gtid] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    fix_body<uint, PB, 2, EV, B, 48, 0, 3, 1>(a, gtid, 0, slice, srcw, srcw, 0, rw32, rw64, 0, pay, glob, 0);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sband_e2_u8_r1(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw, uniform RefTab32<48> rw32, uniform RefTab64<48> rw64,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    band_kernel_ev<1, 2, SrcN>(int(gtid.x), int(gid.x), a, srcw, rw32, rw64, pay, glob);
+}
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sband_e2_u16_r1(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw, uniform RefTab32<48> rw32, uniform RefTab64<48> rw64,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    band_kernel_ev<2, 2, SrcN>(int(gtid.x), int(gid.x), a, srcw, rw32, rw64, pay, glob);
+}
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sband_e3_u8_r1(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw, uniform RefTab32<48> rw32, uniform RefTab64<48> rw64,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    band_kernel_ev<1, 3, SrcN>(int(gtid.x), int(gid.x), a, srcw, rw32, rw64, pay, glob);
+}
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void k_sband_e3_u16_r1(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
+    uniform BufTab<uint, 3> srcw, uniform RefTab32<48> rw32, uniform RefTab64<48> rw64,
+    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
+{
+    band_kernel_ev<2, 3, SrcN>(int(gtid.x), int(gid.x), a, srcw, rw32, rw64, pay, glob);
 }
 #endif

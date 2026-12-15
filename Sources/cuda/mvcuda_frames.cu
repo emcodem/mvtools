@@ -15,6 +15,9 @@
 #include <algorithm>
 #include <map>
 #include <mutex>
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <unordered_map>
 #include <vector>
 
@@ -119,6 +122,8 @@ namespace mvc
     // needs grow the budget as above).
     const unsigned BUDGET_WINDOW = 64, BUDGET_MISSES = 8, BUDGET_START_FRAMES = 128;
     const size_t BUDGET_START_MAX = (size_t)1024 << 20;
+    const unsigned BUDGET_CAP_FRAMES = 256; // budget_cap()
+    std::atomic<size_t> g_max_frame_bytes{ 0 }; // largest frame put so far (bytes, without sub-pel extras)
     unsigned long long g_put_bytes = 0;                       // bytes of all frames put so far
     unsigned g_window_puts = 0;
     std::vector<unsigned long long> *g_window_dist = new std::vector<unsigned long long>; // miss distances of the window
@@ -182,6 +187,8 @@ namespace mvc
 
     void budget_on_put(size_t frame_bytes)
     {
+      if (frame_bytes > g_max_frame_bytes.load(std::memory_order_relaxed))
+        g_max_frame_bytes.store(frame_bytes, std::memory_order_relaxed);
       if (budget_fixed_mb())
         return;
       if (g_put_bytes == frame_bytes) // the first frame
@@ -221,17 +228,24 @@ namespace mvc
         // 100 us per launch instead of 13 us in QTGMC Fast). Frames evicted too early are made again by their producers.
         // The budget grows only as far as a chain needs it (budget_count_put), so the cap is the limit for the largest
         // chains: QTGMC Placebo HD 4:2:2 needs a little more than 2 GB (35 regenerations at 2 GB, sometimes a lasting
-        // regeneration storm; none at 3 GB). A third of the free memory at first use, at most 4 GB.
+        // regeneration storm; none at 3 GB). A third of the free memory at first use is the hard limit.
         size_t free_b = 0, total_b = 0;
         if (use_device() && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
-        {
-          const size_t q = free_b / 3;
-          const size_t cap = (size_t)4096 << 20;
-          return q < cap ? q : cap;
-        }
+          return free_b / 3;
         return (size_t)256 << 20;
       }();
-      return b;
+      if (budget_fixed_mb())
+        return b;
+      // Below that limit the cap is 4 GB, or BUDGET_CAP_FRAMES times the largest frame put so far if that is more: the
+      // working set grows with the frame size, and a flat 4 GB made UHD QTGMC Slow (TR2 1, SubPel 2: pel-2 sub-pel planes
+      // of two super clips, 5-6 GB of device frames) evict and make frames again all the time (105 instead of 200 fps).
+      // Largest frames: UHD 10 bit 4:2:2 picture 33 MB, its super frame about 45 MB -> 8.4-11.5 GB; HD super frames about
+      // 12 MB -> 3 GB, so HD keeps 4 GB. Evaluated on every use, so the cap follows the first large frame.
+      const size_t floor_cap = (size_t)4096 << 20;
+      size_t cap = (size_t)BUDGET_CAP_FRAMES * g_max_frame_bytes.load(std::memory_order_relaxed);
+      if (cap < floor_cap)
+        cap = floor_cap;
+      return b < cap ? b : cap;
     }
 
     int current_device()
@@ -1095,6 +1109,32 @@ namespace mvc
 
 namespace
 {
+  // one row from the staging buffer into the caller's frame with non-temporal stores: the frame's lines are not read
+  // into the cache before they are overwritten, which saves a third of the memory traffic of the copy (the frame is
+  // larger than the caches, so its consumer reads it from memory either way). Same bytes as memcpy.
+  inline void copy_row_stream(unsigned char *d, const unsigned char *s, size_t n)
+  {
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+    size_t head = (16 - ((uintptr_t)d & 15)) & 15;
+    if (head > n)
+      head = n;
+    std::memcpy(d, s, head);
+    d += head;
+    s += head;
+    n -= head;
+    for (; n >= 64; n -= 64, d += 64, s += 64)
+    {
+      const __m128i a0 = _mm_loadu_si128((const __m128i *)s), a1 = _mm_loadu_si128((const __m128i *)(s + 16));
+      const __m128i a2 = _mm_loadu_si128((const __m128i *)(s + 32)), a3 = _mm_loadu_si128((const __m128i *)(s + 48));
+      _mm_stream_si128((__m128i *)d, a0);
+      _mm_stream_si128((__m128i *)(d + 16), a1);
+      _mm_stream_si128((__m128i *)(d + 32), a2);
+      _mm_stream_si128((__m128i *)(d + 48), a3);
+    }
+#endif
+    std::memcpy(d, s, n);
+  }
+
   // host <-> device copy of all planes through one pinned staging buffer, issued by the pipeline submitter. Upload: the
   // copy is queued in submission order (after the queued work that may still use the frame's buffer, before the work
   // queued later), no host wait; the staging buffer returns to its pool once the copy has run. Download: queued, then the
@@ -1166,8 +1206,11 @@ namespace
       {
         unsigned char *d = (unsigned char *)host_dst[p];
         for (size_t y = 0; y < pl.h[p]; y++)
-          std::memcpy(d + y * pitch_bytes[p], pin + pl.off[p] + y * pl.pitch[p], pl.pitch[p]);
+          copy_row_stream(d + y * pitch_bytes[p], pin + pl.off[p] + y * pl.pitch[p], pl.pitch[p]);
       }
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+      _mm_sfence(); // the streamed stores are globally visible before the frame is handed on
+#endif
     }
     else
       cudaGetLastError();

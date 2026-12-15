@@ -7,7 +7,7 @@
 # A GPU stage that cannot run on this machine or with these settings stops with an error naming the reason; set
 # global cuda_cpu_fallback = true before QTGMC to run such stages on the CPU instead (same result, slower).
 #
-# All DLLs come from .\plugins (mvtools2.dll, mvtools_cuda.dll, cudafilters.dll and avstp.dll must stay together and come
+# All DLLs come from .\plugins (mvtools2.dll, mvtools_gpu.dll, cudafilters.dll and avstp.dll must stay together and come
 # from one build). FFT3DFilter (QTGMC Very Slow / Placebo noise processing) needs the FFTW library: it is loaded here with
 # LoadDLL, so nothing has to be added to PATH.
 

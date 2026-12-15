@@ -7,6 +7,7 @@
 
 #include "core/engine.h"
 #include "core/preset.h"
+#include "core/preset_source.h"
 #include "core/presets.h"
 #include "test_frame.h"
 
@@ -105,3 +106,55 @@ TEST_CASE("output_clip in a preset file is rejected with a pointer to the parame
 }
 
 TEST_CASE("unknown preset throws") { CHECK_THROWS(load_preset("nope")); }
+
+TEST_CASE("preset source: built-in name, JSON text with comments, errors") {
+  CHECK(load_preset_source("balanced") == load_preset("balanced"));
+  const auto j = load_preset_source(R"(  // own preset
+    {"target": {"scan": "progressive"}, /* one profile */
+     "profiles": {"p": {"arith": "round_half_up", "offset_code": 0, "intermediate_clip": null, "border": "replicate"}},
+     "h": {"1": {"profile": "p", "luma": {"first": 0, "taps": [1]}, "chroma": {"first": 0, "taps": [1]}}},
+     "v": {"1": {"profile": "p", "kernel": {"first": -1, "taps": [1, 2, 1], "divisor": 4}}}})");
+  CHECK(j["name"] == "inline");
+  const Preset p = parse_preset(j, 1, 1);
+  CHECK_FALSE(p.interlaced);
+  CHECK(p.v.taps == std::vector<float>{0.25f, 0.5f, 0.25f});
+  CHECK_THROWS_WITH(load_preset_source("{\"h\": "), Catch::Matchers::ContainsSubstring("preset text"));
+  CHECK_THROWS_WITH(load_preset_source("no_such_preset"), Catch::Matchers::ContainsSubstring("neither a readable preset file"));
+}
+
+TEST_CASE("preset shortcuts: kernel lists, centring, fallbacks, errors") {
+  const auto base = load_preset("balanced");
+  PresetOverrides o;
+  o.kernel = std::vector<double>{1, 2, 1};
+  o.divisor = 4;
+  o.scan = "progressive";
+  const Preset p = parse_preset(apply_overrides(base, o, 1, 1), 1, 1);
+  CHECK_FALSE(p.interlaced);
+  CHECK(p.arith == Arith::RoundHalfUp);
+  CHECK(p.offset == 0);
+  CHECK_FALSE(p.has_intermediate_clip);
+  for (const Kernel* k : {&p.luma_h, &p.chroma_h, &p.v}) {
+    CHECK(k->first == -1);
+    CHECK(k->taps == std::vector<float>{0.25f, 0.5f, 0.25f});
+  }
+  // even count: extra tap on the right; kernel_chroma only replaces the chroma kernel, kernel_v only V
+  PresetOverrides e;
+  e.kernel_h = std::vector<double>{1, 1, 1, 1};
+  e.kernel_chroma = std::vector<double>{1};
+  e.divisor = 4;
+  const Preset q = parse_preset(apply_overrides(base, e, 2, 2), 2, 2);
+  CHECK(q.luma_h.first == -1);
+  CHECK(q.chroma_h.taps == std::vector<float>{0.25f});
+  CHECK(q.v.taps == parse_preset(base, 2, 2).v.taps);  // V of the preset kept
+  // errors
+  PresetOverrides d;
+  d.divisor = 4;
+  CHECK_THROWS_WITH(apply_overrides(base, d, 1, 1), Catch::Matchers::ContainsSubstring("divisor needs kernel"));
+  PresetOverrides s;
+  s.scan = "top";
+  CHECK_THROWS_WITH(apply_overrides(base, s, 1, 1), Catch::Matchers::ContainsSubstring("scan must be"));
+  PresetOverrides z;
+  z.kernel = std::vector<double>{1};
+  z.divisor = 0;
+  CHECK_THROWS_WITH(apply_overrides(base, z, 1, 1), Catch::Matchers::ContainsSubstring("divisor must be > 0"));
+}

@@ -62,72 +62,97 @@ float dn_tap(RTaps D, float g0, float gm1, float gp1, float gm2, float gp2, floa
     return r;
 }
 
-// vertical pass: src w x h -> dst w x oh (even rows)
-[shader("compute")]
-[numthreads(32, 8, 1)]
-void KN(k_reduce_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> src, uniform int w, uniform int h,
-    uniform RWStructuredBuffer<float> dst, uniform int oh, uniform RTaps D)
-{
-    const int x = int(t.x), j = int(t.y), c = int(gz.z);
-    if (x >= w || j >= oh)
-        return;
-    const int s = c * w * h, y = 2 * j, o = c * w * oh + j * w + x;
-    if (y >= 3 && y + 3 <= h - 1)
-    {
-        const int p = s + y * w + x; // all taps inside: no clamps
-        dst[o] = dn_tap(D, src[p], src[p - w], src[p + w], src[p - 2 * w], src[p + 2 * w], src[p - 3 * w], src[p + 3 * w]);
-        return;
-    }
-    dst[o] = dn_tap(D, ldc(src, s, w, h, x, y), ldc(src, s, w, h, x, y - 1), ldc(src, s, w, h, x, y + 1),
-        ldc(src, s, w, h, x, y - 2), ldc(src, s, w, h, x, y + 2), ldc(src, s, w, h, x, y - 3), ldc(src, s, w, h, x, y + 3));
-}
+// one reduce step, src w x h -> dst ow x oh (even columns and rows), in one pass: block = tile of RD_TW x RD_TH outputs
+// of one plane (group z). The vertical pass (dn_tap over rows y - 3 .. y + 3, edge clamp) of the tile's source columns
+// goes to group-shared memory, then the horizontal pass (columns x - 3 .. x + 3 of those sums, edge clamp) reads it:
+// every output is the same arithmetic as a vertical pass over the whole plane followed by a horizontal one. two: also
+// dst2 with the taps D2 from the same source reads (two pyramids of the same picture). bands (fast variant): the tile
+// also makes the Laplacian band src - up(dst) of its 2 RD_TW x 2 RD_TH source samples (and src - up(dst2) with two),
+// the arithmetic of k_band: the outputs get a one-sample ring (edge clamp: the clamped output's value), the up-sampling
+// reads them from group-shared memory and src is read again while the cache still holds it.
+static const int RD_TW = 32, RD_TH = 16, RD_THREADS = 256;
+static const int RD_OW = RD_TW + 2, RD_OH = RD_TH + 2; // outputs of a tile with the ring
+static const int RD_SW = 2 * RD_OW + 5;                 // source columns: 2 i - 3 .. 2 i + 3 for its outputs i
+groupshared float rd_v[2 * RD_OH * RD_SW];
+groupshared float rd_l[2 * RD_OW * RD_OH];
 
-// the vertical pass of two pyramids with different taps from the same level: each source sample read once
 [shader("compute")]
-[numthreads(32, 8, 1)]
-void KN(k_reduce_v2)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> src, uniform int w, uniform int h,
-    uniform RWStructuredBuffer<float> dst, uniform RWStructuredBuffer<float> dst2, uniform int oh, uniform RTaps D,
-    uniform RTaps D2)
+[numthreads(RD_THREADS, 1, 1)]
+void KN(k_reduce)(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> src, uniform int w,
+    uniform int h, uniform RWStructuredBuffer<float> dst, uniform RWStructuredBuffer<float> dst2, uniform int ow,
+    uniform int oh, uniform RTaps D, uniform RTaps D2, uniform int two, uniform RWStructuredBuffer<float> band,
+    uniform RWStructuredBuffer<float> band2, uniform int bands)
 {
-    const int x = int(t.x), j = int(t.y), c = int(gz.z);
-    if (x >= w || j >= oh)
-        return;
-    const int s = c * w * h, y = 2 * j, oi = c * w * oh + j * w + x;
-    float g0, gm1, gp1, gm2, gp2, gm3, gp3;
-    if (y >= 3 && y + 3 <= h - 1)
+    const int tid = int(gtid.x), c = int(gid.z);
+    const int r = bands != 0 && !EX ? 1 : 0; // ring width
+    const int tw = RD_TW + 2 * r, th = RD_TH + 2 * r, sw = 2 * tw + 5;
+    const int i0 = int(gid.x) * RD_TW, j0 = int(gid.y) * RD_TH, xs = 2 * (i0 - r) - 3;
+    const int s = c * w * h;
+    // vertical: shared column k is source column xs + k (edge clamp), row t is output row j0 - r + t (edge clamp)
+    for (int it = tid; it < th * sw; it += RD_THREADS)
     {
-        const int p = s + y * w + x;
-        g0 = src[p]; gm1 = src[p - w]; gp1 = src[p + w]; gm2 = src[p - 2 * w]; gp2 = src[p + 2 * w];
-        gm3 = src[p - 3 * w]; gp3 = src[p + 3 * w];
+        const int t = it / sw, k = it - t * sw, j = min(max(j0 - r + t, 0), oh - 1);
+        if (j0 - r + t >= oh + r)
+            continue;
+        const int x = clampi(xs + k, 0, w - 1), y = 2 * j;
+        float g0, gm1, gp1, gm2, gp2, gm3, gp3;
+        if (y >= 3 && y + 3 <= h - 1)
+        {
+            const int p = s + y * w + x; // all taps inside: no clamps
+            g0 = src[p]; gm1 = src[p - w]; gp1 = src[p + w]; gm2 = src[p - 2 * w]; gp2 = src[p + 2 * w];
+            gm3 = src[p - 3 * w]; gp3 = src[p + 3 * w];
+        }
+        else
+        {
+            g0 = ldc(src, s, w, h, x, y); gm1 = ldc(src, s, w, h, x, y - 1); gp1 = ldc(src, s, w, h, x, y + 1);
+            gm2 = ldc(src, s, w, h, x, y - 2); gp2 = ldc(src, s, w, h, x, y + 2); gm3 = ldc(src, s, w, h, x, y - 3);
+            gp3 = ldc(src, s, w, h, x, y + 3);
+        }
+        rd_v[it] = dn_tap(D, g0, gm1, gp1, gm2, gp2, gm3, gp3);
+        if (two != 0)
+            rd_v[RD_OH * RD_SW + it] = dn_tap(D2, g0, gm1, gp1, gm2, gp2, gm3, gp3);
     }
-    else
+    GroupMemoryBarrierWithGroupSync();
+    // horizontal: output i reads shared columns 2 (i - i0 + r) .. 2 (i - i0 + r) + 6 (centre + 3); columns past the
+    // source's last one hold its clamped copy, so they are the horizontal pass's edge clamp
+    for (int it = tid; it < th * tw; it += RD_THREADS)
     {
-        g0 = ldc(src, s, w, h, x, y); gm1 = ldc(src, s, w, h, x, y - 1); gp1 = ldc(src, s, w, h, x, y + 1);
-        gm2 = ldc(src, s, w, h, x, y - 2); gp2 = ldc(src, s, w, h, x, y + 2); gm3 = ldc(src, s, w, h, x, y - 3);
-        gp3 = ldc(src, s, w, h, x, y + 3);
+        const int t = it / tw, u = it - t * tw, i = i0 - r + u, j = j0 - r + t;
+        if (i >= ow + r || j >= oh + r)
+            continue;
+        const int ic = min(max(i, 0), ow - 1), o = c * ow * oh + j * ow + i;
+        const bool own = i >= i0 && i < i0 + RD_TW && i < ow && j >= j0 && j < j0 + RD_TH && j < oh;
+        for (int q = 0; q < 1 + two; q++)
+        {
+            const int b = q * RD_OH * RD_SW + t * sw + 2 * (ic - i0 + r) + 3;
+            const RTaps T = q == 0 ? D : D2;
+            const float v = dn_tap(T, rd_v[b], rd_v[b - 1], rd_v[b + 1], rd_v[b - 2], rd_v[b + 2], rd_v[b - 3], rd_v[b + 3]);
+            if (r != 0)
+                rd_l[q * RD_OW * RD_OH + it] = v;
+            if (own)
+            {
+                if (q == 0)
+                    dst[o] = v;
+                else
+                    dst2[o] = v;
+            }
+        }
     }
-    dst[oi] = dn_tap(D, g0, gm1, gp1, gm2, gp2, gm3, gp3);
-    dst2[oi] = dn_tap(D2, g0, gm1, gp1, gm2, gp2, gm3, gp3);
-}
-
-// horizontal pass: src w x oh -> dst ow x oh (even columns)
-[shader("compute")]
-[numthreads(32, 8, 1)]
-void KN(k_reduce_h)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> src, uniform int w, uniform int oh,
-    uniform RWStructuredBuffer<float> dst, uniform int ow, uniform RTaps D)
-{
-    const int i = int(t.x), y = int(t.y), c = int(gz.z);
-    if (i >= ow || y >= oh)
+    if (r == 0)
         return;
-    const int s = c * w * oh, x = 2 * i, o = c * ow * oh + y * ow + i;
-    if (x >= 3 && x + 3 <= w - 1)
+    GroupMemoryBarrierWithGroupSync();
+    // the bands of the tile's source samples; ring column / row 0 is output i0 - 1 / j0 - 1
+    for (int it = tid; it < 4 * RD_TW * RD_TH; it += RD_THREADS)
     {
-        const int p = s + y * w + x;
-        dst[o] = dn_tap(D, src[p], src[p - 1], src[p + 1], src[p - 2], src[p + 2], src[p - 3], src[p + 3]);
-        return;
+        const int ty = it / (2 * RD_TW), tx = it - ty * (2 * RD_TW), X = 2 * i0 + tx, Y = 2 * j0 + ty;
+        if (X >= w || Y >= h)
+            continue;
+        const int p = s + Y * w + X;
+        const float v = src[p];
+        band[p] = v - up_tile_at_s(rd_l, 0, RD_OW, tx, ty, 0);
+        if (two != 0)
+            band2[p] = v - up_tile_at_s(rd_l, RD_OW * RD_OH, RD_OW, tx, ty, 0);
     }
-    dst[o] = dn_tap(D, ldc(src, s, w, oh, x, y), ldc(src, s, w, oh, x - 1, y), ldc(src, s, w, oh, x + 1, y),
-        ldc(src, s, w, oh, x - 2, y), ldc(src, s, w, oh, x + 2, y), ldc(src, s, w, oh, x - 3, y), ldc(src, s, w, oh, x + 3, y));
 }
 
 // sample (X, Y) of the 2x up-sampling of the lw x lh plane at offset o (edge clamp): pyramid expand, one 2-D kernel per
@@ -192,88 +217,51 @@ void up_tile_load<let N : int>(__ref groupshared float tl[N], int tb, Structured
 
 float up_tile_at<let N : int>(__ref groupshared float tl[N], int tb, int tx, int ty, int u)
 {
+    return up_tile_at_s(tl, tb, UPT_W, tx, ty, u);
+}
+
+// up_tile_at for a tile of row stride tw
+float up_tile_at_s<let N : int>(__ref groupshared float tl[N], int tb, int tw, int tx, int ty, int u)
+{
     const int cx = (tx >> 1) + 1, cy = (ty >> 1) + 1 + u * (UP_TH / 2);
     const bool ox = (tx & 1) != 0, oy = (ty & 1) != 0;
     const float x0 = ox ? 0.0f : UP_E1, x1 = ox ? UP_O : UP_E0, x2 = ox ? UP_O : UP_E1;
     const float y0 = oy ? 0.0f : UP_E1, y1 = oy ? UP_O : UP_E0, y2 = oy ? UP_O : UP_E1;
-    const int r0 = tb + (cy - 1) * UPT_W + cx, r1 = r0 + UPT_W, r2 = r1 + UPT_W;
+    const int r0 = tb + (cy - 1) * tw + cx, r1 = r0 + tw, r2 = r1 + tw;
     const float a = x0 * tl[r0 - 1] + x1 * tl[r0] + x2 * tl[r0 + 1];
     const float b = x0 * tl[r1 - 1] + x1 * tl[r1] + x2 * tl[r1 + 1];
     const float cc = x0 * tl[r2 - 1] + x1 * tl[r2] + x2 * tl[r2 + 1];
     return y0 * a + y1 * b + y2 * cc;
 }
 
-// Laplacian band = low - up(low1), low1 the next coarser low-pass level; fast: block 32 x 8 over 32 x 16 samples
-groupshared float bd_t[UPT_N];
+// Laplacian band = low - up(low1), low1 the next coarser low-pass level (exact variant; the fast variant makes the
+// bands in k_reduce)
 [shader("compute")]
 [numthreads(32, 8, 1)]
-void KN(k_band)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> low, uniform int w,
+void KN(k_band)(uint3 t : SV_DispatchThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> low, uniform int w,
     uniform int h, uniform StructuredBuffer<float> low1, uniform int lw, uniform int lh, uniform RWStructuredBuffer<float> band)
 {
-    const int c = int(gid.z), x = int(gid.x) * 32 + int(gt.x);
-    if (EX)
-    {
-        const int y = int(gid.y) * 8 + int(gt.y);
-        if (x >= w || y >= h)
-            return;
-        const int i = c * w * h + y * w + x;
-        band[i] = low[i] - up_at(low1, c * lw * lh, lw, lh, x, y);
+    const int c = int(gid.z), x = int(t.x), y = int(t.y);
+    if (x >= w || y >= h)
         return;
-    }
-    up_tile_load(bd_t, 0, low1, c * lw * lh, lw, lh, int(gid.x), int(gid.y), int(gt.y) * 32 + int(gt.x));
-    GroupMemoryBarrierWithGroupSync();
-    if (x >= w)
-        return;
-    [ForceUnroll]
-    for (int u = 0; u < 2; u++)
-    {
-        const int yy = int(gid.y) * UP_BH + int(gt.y) + u * UP_TH;
-        if (yy < h)
-        {
-            const int i = c * w * h + yy * w + x;
-            band[i] = low[i] - up_tile_at(bd_t, 0, int(gt.x), int(gt.y), u);
-        }
-    }
+    const int i = c * w * h + y * w + x;
+    band[i] = low[i] - up_at(low1, c * lw * lh, lw, lh, x, y);
 }
 
-// the bands of two pyramids of the same picture at the same level: each sample of low read once
-groupshared float bd2_t[2 * UPT_N];
+// the bands of two pyramids of the same picture at the same level: each sample of low read once (exact variant)
 [shader("compute")]
 [numthreads(32, 8, 1)]
-void KN(k_band2)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> low, uniform int w,
+void KN(k_band2)(uint3 t : SV_DispatchThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> low, uniform int w,
     uniform int h, uniform StructuredBuffer<float> low1, uniform StructuredBuffer<float> low1b, uniform int lw,
     uniform int lh, uniform RWStructuredBuffer<float> band, uniform RWStructuredBuffer<float> bandb)
 {
-    const int c = int(gid.z), x = int(gid.x) * 32 + int(gt.x), cl = c * lw * lh;
-    if (EX)
-    {
-        const int y = int(gid.y) * 8 + int(gt.y);
-        if (x >= w || y >= h)
-            return;
-        const int i = c * w * h + y * w + x;
-        const float v = low[i];
-        band[i] = v - up_at(low1, cl, lw, lh, x, y);
-        bandb[i] = v - up_at(low1b, cl, lw, lh, x, y);
+    const int c = int(gid.z), x = int(t.x), y = int(t.y), cl = c * lw * lh;
+    if (x >= w || y >= h)
         return;
-    }
-    const int tid = int(gt.y) * 32 + int(gt.x);
-    up_tile_load(bd2_t, 0, low1, cl, lw, lh, int(gid.x), int(gid.y), tid);
-    up_tile_load(bd2_t, UPT_N, low1b, cl, lw, lh, int(gid.x), int(gid.y), tid);
-    GroupMemoryBarrierWithGroupSync();
-    if (x >= w)
-        return;
-    [ForceUnroll]
-    for (int u = 0; u < 2; u++)
-    {
-        const int yy = int(gid.y) * UP_BH + int(gt.y) + u * UP_TH;
-        if (yy < h)
-        {
-            const int i = c * w * h + yy * w + x;
-            const float v = low[i];
-            band[i] = v - up_tile_at(bd2_t, 0, int(gt.x), int(gt.y), u);
-            bandb[i] = v - up_tile_at(bd2_t, UPT_N, int(gt.x), int(gt.y), u);
-        }
-    }
+    const int i = c * w * h + y * w + x;
+    const float v = low[i];
+    band[i] = v - up_at(low1, cl, lw, lh, x, y);
+    bandb[i] = v - up_at(low1b, cl, lw, lh, x, y);
 }
 
 // ---- fields --------------------------------------------------------------------------------------------------------
@@ -728,11 +716,18 @@ struct AccCells : IAcc
 // out: ow x oh planes holding sample (ox + x', oy + y') at (x', y')
 // (entry points k_norm: plane accumulator, k_norm_v: interleaved cells)
 groupshared float nm_t[3 * UPT_N];
+// the 32 x 16 sample blocks of a w x h level in reverse launch order: the splat pass before (blocks launched in row
+// order) leaves the last lines of its accumulator in L2, and a pass reading them first finds them there
+uint3 rev_up_blocks(uint3 gid, int w, int h)
+{
+    return uint3(uint((w + UP_BW - 1) / UP_BW) - 1u - gid.x, uint((h + UP_BH - 1) / UP_BH) - 1u - gid.y, gid.z);
+}
 // HASC: a coarser level exists (the body is instantiated for both)
-void norm_body2<A : IAcc, let HASC : bool>(uint3 gt, uint3 gid, A acc, StructuredBuffer<float> P,
+void norm_body2<A : IAcc, let HASC : bool>(uint3 gt, uint3 gid_in, A acc, StructuredBuffer<float> P,
     StructuredBuffer<float> N, int w, int h, float d, StructuredBuffer<float> coarser, int cw, int ch,
     int clamp, float hole, RWStructuredBuffer<float> outp, int ow, int oh, int ox, int oy)
 {
+    const uint3 gid = EX ? gid_in : rev_up_blocks(gid_in, w, h);
     const int x = int(gid.x) * 32 + int(gt.x), c = int(gid.z);
     const int aw = w + 1, ah = h + 1;
     const int an = aw * ah, n = w * h;
@@ -902,14 +897,47 @@ void KN(k_blend_mix)(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<f
 #if !SPLAT_EXACT
 // the finest level of both builds and the mix in one pass (fast variant): each build's normalisation plus
 // reconstruction (clamped), then w main + (1 - w) second. Block 32 x 8 over 32 x 16 samples; out W x H at (ox, oy).
+// Planes c < code_planes go out as output codes (the picture's code planes as k_s11 writes them, c8 or c16 by f.bits;
+// chroma only where k_s11 takes a sample through unfiltered: 4:4:4, left-sited horizontal subsampling without vertical),
+// the others as float samples into outp.
 // (entry points k_norm_mix: plane accumulators, k_norm_mix_v: interleaved cells)
 groupshared float nmx_t[6 * UPT_N];
-void norm_mix_body<A : IAcc>(uint3 gt, uint3 gid, A acc, StructuredBuffer<float> P,
+struct NmOut
+{
+    RWStructuredBuffer<float> outp;
+    RWStructuredBuffer<uint8_t> c8;
+    RWStructuredBuffer<uint16_t> c16;
+    CodeFmt f;
+    int code_planes;
+    // sample v of plane c at (x, y) of the W x H output (o = y ow + x, on = ow oh)
+    void put(int c, int x, int y, int o, int on, float v)
+    {
+        if (c >= code_planes)
+        {
+            outp[c * on + o] = v;
+            return;
+        }
+        int i = o;
+        if (c != 0)
+        {
+            const int j = x >> f.sub_w;
+            if ((j << f.sub_w) != x || j >= f.cw)
+                return;
+            i = on + (c - 1) * f.cw * f.ch + y * f.cw + j;
+        }
+        const int k = to_code(v, f.bits);
+        if (f.bits == 8)
+            c8[i] = uint8_t(k);
+        else
+            c16[i] = uint16_t(k);
+    }
+}
+void norm_mix_body<A : IAcc>(uint3 gt, A acc, StructuredBuffer<float> P,
     StructuredBuffer<float> N, StructuredBuffer<float> coarser, A acc2, StructuredBuffer<float> P2,
     StructuredBuffer<float> N2, StructuredBuffer<float> coarser2, int w, int h, float d, int cw, int ch, float hole,
-    RWStructuredBuffer<float> outp, int ow, int oh, int ox, int oy, StructuredBuffer<float> e, int mw, int mh,
-    BlendArgs a)
+    NmOut dst, int ow, int oh, int ox, int oy, StructuredBuffer<float> e, int mw, int mh, BlendArgs a, uint3 gid_in)
 {
+    const uint3 gid = rev_up_blocks(gid_in, w, h); // the second build's splat ran last: its accumulator lines first
     const int x = int(gid.x) * 32 + int(gt.x);
     const int aw = w + 1, ah = h + 1;
     const int an = aw * ah, n = w * h, cn = cw * ch, on = ow * oh;
@@ -952,7 +980,7 @@ void norm_mix_body<A : IAcc>(uint3 gt, uint3 gid, A acc, StructuredBuffer<float>
                 b = min(max(b + up_tile_at(nmx_t, c * UPT_N, int(gt.x), int(gt.y), u), VMIN), VMAX);
                 float b2 = A2.w < hole ? P2[c * n + i] * (1.0f - d) + N2[c * n + i] * d : fast_div(av2[c], A2.w);
                 b2 = min(max(b2 + up_tile_at(nmx_t, (3 + c) * UPT_N, int(gt.x), int(gt.y), u), VMIN), VMAX);
-                outp[c * on + o] = wm * b + (1.0f - wm) * b2;
+                dst.put(c, x - ox, y - oy, o, on, wm * b + (1.0f - wm) * b2);
             }
         }
     }
@@ -965,11 +993,14 @@ void KN(k_norm_mix)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
     uniform StructuredBuffer<float> acc2, uniform StructuredBuffer<float> P2, uniform StructuredBuffer<float> N2,
     uniform StructuredBuffer<float> coarser2, uniform int w, uniform int h, uniform float d, uniform int cw,
     uniform int ch, uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh,
-    uniform int ox, uniform int oy, uniform StructuredBuffer<float> e, uniform int mw, uniform int mh, uniform BlendArgs a)
+    uniform int ox, uniform int oy, uniform StructuredBuffer<float> e, uniform int mw, uniform int mh, uniform BlendArgs a,
+    uniform RWStructuredBuffer<uint8_t> c8, uniform RWStructuredBuffer<uint16_t> c16, uniform CodeFmt f,
+    uniform int code_planes)
 {
     AccPlanes ac = { acc }, ac2 = { acc2 };
-    norm_mix_body(gt, gid, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, outp, ow, oh, ox, oy, e, mw,
-        mh, a);
+    NmOut o = { outp, c8, c16, f, code_planes };
+    norm_mix_body(gt, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, o, ow, oh, ox, oy, e, mw,
+        mh, a, gid);
 }
 
 [shader("compute")]
@@ -979,11 +1010,14 @@ void KN(k_norm_mix_v)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, unifo
     uniform StructuredBuffer<float4> acc2, uniform StructuredBuffer<float> P2, uniform StructuredBuffer<float> N2,
     uniform StructuredBuffer<float> coarser2, uniform int w, uniform int h, uniform float d, uniform int cw,
     uniform int ch, uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh,
-    uniform int ox, uniform int oy, uniform StructuredBuffer<float> e, uniform int mw, uniform int mh, uniform BlendArgs a)
+    uniform int ox, uniform int oy, uniform StructuredBuffer<float> e, uniform int mw, uniform int mh, uniform BlendArgs a,
+    uniform RWStructuredBuffer<uint8_t> c8, uniform RWStructuredBuffer<uint16_t> c16, uniform CodeFmt f,
+    uniform int code_planes)
 {
     AccCells ac = { acc }, ac2 = { acc2 };
-    norm_mix_body(gt, gid, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, outp, ow, oh, ox, oy, e, mw,
-        mh, a);
+    NmOut o = { outp, c8, c16, f, code_planes };
+    norm_mix_body(gt, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, o, ow, oh, ox, oy, e, mw,
+        mh, a, gid);
 }
 #endif
 
@@ -1006,7 +1040,21 @@ void me_taps_load(StructuredBuffer<float> taps, int tn, uint3 gt)
     GroupMemoryBarrierWithGroupSync();
 }
 
-void me_h_body<T : ITaps>(uint3 t, StructuredBuffer<float> y, int W, int H, T tp, int tn, RWStructuredBuffer<float> outp,
+// luma samples of the horizontal pass: float samples, or the luma codes converted on load (to_val, as k_s0 does)
+interface ILuma { float ld(int i); }
+struct LumaF : ILuma
+{
+    StructuredBuffer<float> b;
+    float ld(int i) { return b[i]; }
+}
+struct LumaCodes<C : ICodes> : ILuma
+{
+    C c;
+    int bits;
+    float ld(int i) { return to_val(c.ld(i), bits); }
+}
+
+void me_h_body<T : ITaps, Y : ILuma>(uint3 t, Y y, int W, int H, T tp, int tn, RWStructuredBuffer<float> outp,
     int mw, int px, int sc)
 {
     const int j = int(t.x), row = int(t.y);
@@ -1018,15 +1066,15 @@ void me_h_body<T : ITaps>(uint3 t, StructuredBuffer<float> y, int W, int H, T tp
     if (pos - (tn - 1) >= 0 && pos + (tn - 1) <= W - 1)
     {
         const int c = s + pos;
-        acc = tp.at(0) * y[c];
+        acc = tp.at(0) * y.ld(c);
         for (int i = 1; i < tn; i++)
-            acc = acc + tp.at(i) * (y[c - i] + y[c + i]);
+            acc = acc + tp.at(i) * (y.ld(c - i) + y.ld(c + i));
     }
     else
     {
-        acc = tp.at(0) * y[s + clampi(pos, 0, W - 1)];
+        acc = tp.at(0) * y.ld(s + clampi(pos, 0, W - 1));
         for (int i = 1; i < tn; i++)
-            acc = acc + tp.at(i) * (y[s + clampi(pos - i, 0, W - 1)] + y[s + clampi(pos + i, 0, W - 1)]);
+            acc = acc + tp.at(i) * (y.ld(s + clampi(pos - i, 0, W - 1)) + y.ld(s + clampi(pos + i, 0, W - 1)));
     }
     outp[row * mw + j] = acc;
 }
@@ -1092,7 +1140,33 @@ void KN(k_me_hb)(uint3 t : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uni
 {
     me_taps_load(taps, tn, gt);
     TapsShared tp = {};
-    me_h_body(t, y, W, H, tp, tn, outp, mw, px, sc);
+    LumaF yl = { y };
+    me_h_body(t, yl, W, H, tp, tn, outp, mw, px, sc);
+}
+
+// the horizontal pass straight from a picture's luma codes (Y W x H at the start of the code planes), taps from a buffer
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_me_hc_u8)(uint3 t : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uniform StructuredBuffer<uint8_t> codes,
+    uniform int bits, uniform int W, uniform int H, uniform StructuredBuffer<float> taps, uniform int tn,
+    uniform RWStructuredBuffer<float> outp, uniform int mw, uniform int px, uniform int sc)
+{
+    me_taps_load(taps, tn, gt);
+    TapsShared tp = {};
+    LumaCodes<Codes8> yl = { { codes }, bits };
+    me_h_body(t, yl, W, H, tp, tn, outp, mw, px, sc);
+}
+
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_me_hc_u16)(uint3 t : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uniform StructuredBuffer<uint16_t> codes,
+    uniform int bits, uniform int W, uniform int H, uniform StructuredBuffer<float> taps, uniform int tn,
+    uniform RWStructuredBuffer<float> outp, uniform int mw, uniform int px, uniform int sc)
+{
+    me_taps_load(taps, tn, gt);
+    TapsShared tp = {};
+    LumaCodes<Codes16> yl = { { codes }, bits };
+    me_h_body(t, yl, W, H, tp, tn, outp, mw, px, sc);
 }
 
 [shader("compute")]
@@ -1181,12 +1255,19 @@ void KN(k_absdfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float>
     outp[n * np + i] = abs(cv - tex_bilinear(other, w, h, fx + 0.0f, fy + 0.0f));
 }
 
+// vertical box load: take_abs != 0 sums |in| (the box of the absolute differences reads the signed ones)
+float box_ld(StructuredBuffer<float> inp, int i, int take_abs)
+{
+    const float v = inp[i];
+    return take_abs != 0 ? abs(v) : v;
+}
+
 #if SPLAT_EXACT
 // zero-padded box: vertical sums (rows y - r .. y + r in order), then horizontal sums; planes along z
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_box_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp, uniform int w, uniform int h,
-    uniform int size, uniform RWStructuredBuffer<float> outp)
+    uniform int size, uniform int take_abs, uniform RWStructuredBuffer<float> outp)
 {
     const int x = int(t.x), y = int(t.y);
     if (x >= w || y >= h)
@@ -1194,11 +1275,11 @@ void KN(k_box_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform S
     const int off = int(gz.z) * w * h;
     const int r = (size - 1) / 2;
     const int y0 = y - r;
-    float s = (y0 < 0 || y0 >= h) ? 0.0f : inp[off + y0 * w + x];
+    float s = (y0 < 0 || y0 >= h) ? 0.0f : box_ld(inp, off + y0 * w + x, take_abs);
     for (int i = 1; i < size; i++)
     {
         const int yy = y0 + i;
-        s = s + ((yy < 0 || yy >= h) ? 0.0f : inp[off + yy * w + x]);
+        s = s + ((yy < 0 || yy >= h) ? 0.0f : box_ld(inp, off + yy * w + x, take_abs));
     }
     outp[off + y * w + x] = s;
 }
@@ -1233,7 +1314,7 @@ static const int BOX_SEG_V = 4;
 [shader("compute")]
 [numthreads(32, 4, 1)]
 void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp, uniform int w, uniform int h,
-    uniform int size, uniform RWStructuredBuffer<float> outp)
+    uniform int size, uniform int take_abs, uniform RWStructuredBuffer<float> outp)
 {
     const int x = int(t.x), y0 = int(t.y) * BOX_SEG_V;
     if (x >= w || y0 >= h)
@@ -1247,7 +1328,7 @@ void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform 
         int p = off + (y0 - r) * w;
         float s = 0.0f;
         for (int i = 0; i <= 2 * r; i++, p += w)
-            s += inp[p];
+            s += box_ld(inp, p, take_abs);
         outp[o] = s;
         int q = off + (y0 - r) * w; // the row that leaves
         [ForceUnroll]
@@ -1256,7 +1337,7 @@ void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform 
             if (y0 + k < y1)
             {
                 o += w;
-                s += inp[p] - inp[q];
+                s += box_ld(inp, p, take_abs) - box_ld(inp, q, take_abs);
                 outp[o] = s;
                 p += w;
                 q += w;
@@ -1268,14 +1349,15 @@ void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform 
     for (int i = -r; i <= r; i++)
     {
         const int yy = y0 + i;
-        s += (yy < 0 || yy >= h) ? 0.0f : inp[off + yy * w];
+        s += (yy < 0 || yy >= h) ? 0.0f : box_ld(inp, off + yy * w, take_abs);
     }
     outp[o] = s;
     for (int y = y0 + 1; y < y1; y++)
     {
         o += w;
         const int ya = y + r, yb = y - r - 1;
-        s += ((ya < 0 || ya >= h) ? 0.0f : inp[off + ya * w]) - ((yb < 0 || yb >= h) ? 0.0f : inp[off + yb * w]);
+        s += ((ya < 0 || ya >= h) ? 0.0f : box_ld(inp, off + ya * w, take_abs)) -
+            ((yb < 0 || yb >= h) ? 0.0f : box_ld(inp, off + yb * w, take_abs));
         outp[o] = s;
     }
 }
@@ -1348,23 +1430,49 @@ void KN(k_lf_d)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform St
 }
 
 // ---- refinement ----------------------------------------------------------------------------------------------------
-// signed difference d = cur - other(x + s v) of every candidate; ad = |d|
+#include "mvc_splat_cands.slang"
+
+// signed difference d = cur - other(x + s v) of every candidate (the box of |d| takes abs() on load). The candidates:
+// per-pixel planes (vecs, 2 per candidate; nbc < 0), or the phase-correlation set looked up through the
+// block-to-pixel map gtab (vecs: the looked-up vector buffer, nbc block candidates; see mvc_splat_cands.slang), then
+// also written as planes to vout for the refinement
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_dfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> other,
-    uniform int w, uniform int h, uniform StructuredBuffer<float> vecs, uniform int n, uniform float s,
-    uniform RWStructuredBuffer<float> d, uniform RWStructuredBuffer<float> ad)
+    uniform int w, uniform int h, uniform StructuredBuffer<float> vecs, uniform StructuredBuffer<int> gtab,
+    uniform int nbc, uniform int n, uniform float s, uniform RWStructuredBuffer<float> d,
+    uniform RWStructuredBuffer<float> vout)
 {
     const int x = int(t.x), y = int(t.y);
     if (x >= w || y >= h)
         return;
     const int np = w * h, i = y * w + x;
     const float cv = cur[i], fx = float(x), fy = float(y);
+    int2 cx = int2(0, 0), cy = int2(0, 0);
     for (int c = 0; c < n; c++)
     {
-        const float r = cv - tex_bilinear(other, w, h, fx + s * vecs[2 * c * np + i], fy + s * vecs[(2 * c + 1) * np + i]);
-        d[c * np + i] = r;
-        ad[c * np + i] = abs(r);
+        float vx, vy;
+        if (nbc >= 0)
+        {
+            // the covering blocks again only where the grid changes (the same for every pixel)
+            const CandMap m = cand_map(gtab, nbc, c);
+            if (m.redo)
+            {
+                cx = cand_cover_x(m, x);
+                cy = cand_cover_y(m, y);
+            }
+            const int o = cand_index(m, cx, cy);
+            vx = vecs[o];
+            vy = vecs[o + 1];
+            vout[2 * c * np + i] = vx;
+            vout[(2 * c + 1) * np + i] = vy;
+        }
+        else
+        {
+            vx = vecs[2 * c * np + i];
+            vy = vecs[(2 * c + 1) * np + i];
+        }
+        d[c * np + i] = cv - tex_bilinear(other, w, h, fx + s * vx, fy + s * vy);
     }
 }
 
@@ -1703,24 +1811,20 @@ float chroma422<C : ICodes>(C codes, int s, CodeFmt f, int j, int y)
     return acc;
 }
 
-// block 32 x 8; chroma with horizontal subsampling: thread x = input sample j makes outputs 2 j and 2 j + 1 from the
-// block's 4:2:2-stage samples, converted once into group-shared memory (edge clamp); has_pad: also into the padded grid
-// (GW x GH per plane, picture at px, py)
+// the 4:4:4 samples of a picture into the interior of the padded grid (GW x GH per plane, picture at px, py); block
+// 32 x 8; chroma with horizontal subsampling: thread x = input sample j makes outputs 2 j and 2 j + 1 from the block's
+// 4:2:2-stage samples, converted once into group-shared memory (edge clamp)
 static const int S0_BW = 32, S0_TH = 8, S0_L = 6, S0_R = 7;
 static const int S0_SPAN = S0_BW + S0_L + S0_R;
 struct PadArgs { int GW, GH, px, py; };
 
-void s0_put(RWStructuredBuffer<float> outp, RWStructuredBuffer<float> pad, int has_pad, PadArgs po, int c, int W, int NP,
-    int row, int xx, float v)
+void s0_put(RWStructuredBuffer<float> pad, PadArgs po, int c, int row, int xx, float v)
 {
-    outp[c * NP + row * W + xx] = v;
-    if (has_pad != 0)
-        pad[c * po.GW * po.GH + (row + po.py) * po.GW + xx + po.px] = v;
+    pad[c * po.GW * po.GH + (row + po.py) * po.GW + xx + po.px] = v;
 }
 
 groupshared float s0_cs[S0_TH * S0_SPAN];
-void s0_body<C : ICodes>(uint3 gt, uint3 gid, C codes, CodeFmt f,
-    RWStructuredBuffer<float> outp, RWStructuredBuffer<float> pad, int has_pad, PadArgs po)
+void s0_body<C : ICodes>(uint3 gt, uint3 gid, C codes, CodeFmt f, RWStructuredBuffer<float> pad, PadArgs po)
 {
     const int W = f.W, H = f.H;
     const int x = int(gid.x) * 32 + int(gt.x), row = int(gid.y) * 8 + int(gt.y), c = int(gid.z);
@@ -1728,14 +1832,14 @@ void s0_body<C : ICodes>(uint3 gt, uint3 gid, C codes, CodeFmt f,
     if (c == 0)
     {
         if (x < W && row < H)
-            s0_put(outp, pad, has_pad, po, c, W, NP, row, x, to_val(codes.ld(row * W + x), f.bits));
+            s0_put(pad, po, c, row, x, to_val(codes.ld(row * W + x), f.bits));
         return;
     }
     const int s = NP + (c - 1) * f.cw * f.ch;
     if (f.sub_w == 0)
     {
         if (x < W && row < H)
-            s0_put(outp, pad, has_pad, po, c, W, NP, row, x, chroma422(codes, s, f, x, row));
+            s0_put(pad, po, c, row, x, chroma422(codes, s, f, x, row));
         return;
     }
     const int w2 = f.cw, jb = int(gid.x) * S0_BW;
@@ -1757,17 +1861,17 @@ void s0_body<C : ICodes>(uint3 gt, uint3 gid, C codes, CodeFmt f,
         float a = C420_0 * c0;
         a = a + C420_1 * l;
         a = a + C420_2 * rr;
-        s0_put(outp, pad, has_pad, po, c, W, NP, row, 2 * j, a);
+        s0_put(pad, po, c, row, 2 * j, a);
         if (odd_out)
         {
             float b = C420_0 * c0;
             b = b + C420_1 * rr;
             b = b + C420_2 * l;
-            s0_put(outp, pad, has_pad, po, c, W, NP, row, 2 * j + 1, b);
+            s0_put(pad, po, c, row, 2 * j + 1, b);
         }
         return;
     }
-    s0_put(outp, pad, has_pad, po, c, W, NP, row, 2 * j, s0_cs[cr]);
+    s0_put(pad, po, c, row, 2 * j, s0_cs[cr]);
     if (!odd_out)
         return;
     const float HB[7] = { HB0, HB1, HB2, HB3, HB4, HB5, HB6 };
@@ -1778,27 +1882,25 @@ void s0_body<C : ICodes>(uint3 gt, uint3 gid, C codes, CodeFmt f,
         const float sum = s0_cs[cr - k] + s0_cs[cr + 1 + k];
         acc = acc + HB[k] * sum;
     }
-    s0_put(outp, pad, has_pad, po, c, W, NP, row, 2 * j + 1, acc);
+    s0_put(pad, po, c, row, 2 * j + 1, acc);
 }
 
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_s0_u8)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<uint8_t> codes,
-    uniform CodeFmt f, uniform RWStructuredBuffer<float> outp, uniform RWStructuredBuffer<float> pad, uniform int has_pad,
-    uniform PadArgs po)
+    uniform CodeFmt f, uniform RWStructuredBuffer<float> pad, uniform PadArgs po)
 {
     Codes8 cs = { codes };
-    s0_body(gt, gid, cs, f, outp, pad, has_pad, po);
+    s0_body(gt, gid, cs, f, pad, po);
 }
 
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_s0_u16)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<uint16_t> codes,
-    uniform CodeFmt f, uniform RWStructuredBuffer<float> outp, uniform RWStructuredBuffer<float> pad, uniform int has_pad,
-    uniform PadArgs po)
+    uniform CodeFmt f, uniform RWStructuredBuffer<float> pad, uniform PadArgs po)
 {
     Codes16 cs = { codes };
-    s0_body(gt, gid, cs, f, outp, pad, has_pad, po);
+    s0_body(gt, gid, cs, f, pad, po);
 }
 
 // the border of a padded grid whose interior k_s0 wrote: each border sample repeats the nearest picture sample; one
@@ -1882,9 +1984,10 @@ int s11_value<let CENTRE : bool>(uint3 t, int c, StructuredBuffer<float> inp, Co
     return to_code(v, f.bits);
 }
 
-void s11_body<let CENTRE : bool, C : ICodesOut>(uint3 t, uint3 gz, StructuredBuffer<float> inp, CodeFmt f, C codes)
+// planes c0 .. 2 (grid z = 3 - c0; the earlier planes k_norm_mix wrote as codes)
+void s11_body<let CENTRE : bool, C : ICodesOut>(uint3 t, uint3 gz, StructuredBuffer<float> inp, CodeFmt f, int c0, C codes)
 {
-    const int c = int(gz.z), w = c != 0 ? f.cw : f.W, h = c != 0 ? f.ch : f.H;
+    const int c = int(gz.z) + c0, w = c != 0 ? f.cw : f.W, h = c != 0 ? f.ch : f.H;
     if (int(t.x) >= w || int(t.y) >= h)
         return;
     int oi;
@@ -1907,37 +2010,37 @@ struct CodesOut16 : ICodesOut
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_s11_u8)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp,
-    uniform CodeFmt f, uniform RWStructuredBuffer<uint8_t> codes)
+    uniform CodeFmt f, uniform int c0, uniform RWStructuredBuffer<uint8_t> codes)
 {
     CodesOut8 o = { codes };
-    s11_body<false>(t, gz, inp, f, o);
+    s11_body<false>(t, gz, inp, f, c0, o);
 }
 
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_s11_u16)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp,
-    uniform CodeFmt f, uniform RWStructuredBuffer<uint16_t> codes)
+    uniform CodeFmt f, uniform int c0, uniform RWStructuredBuffer<uint16_t> codes)
 {
     CodesOut16 o = { codes };
-    s11_body<false>(t, gz, inp, f, o);
+    s11_body<false>(t, gz, inp, f, c0, o);
 }
 
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_s11c_u8)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp,
-    uniform CodeFmt f, uniform RWStructuredBuffer<uint8_t> codes)
+    uniform CodeFmt f, uniform int c0, uniform RWStructuredBuffer<uint8_t> codes)
 {
     CodesOut8 o = { codes };
-    s11_body<true>(t, gz, inp, f, o);
+    s11_body<true>(t, gz, inp, f, c0, o);
 }
 
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_s11c_u16)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp,
-    uniform CodeFmt f, uniform RWStructuredBuffer<uint16_t> codes)
+    uniform CodeFmt f, uniform int c0, uniform RWStructuredBuffer<uint16_t> codes)
 {
     CodesOut16 o = { codes };
-    s11_body<true>(t, gz, inp, f, o);
+    s11_body<true>(t, gz, inp, f, c0, o);
 }
 
 #if SPLAT_EXACT

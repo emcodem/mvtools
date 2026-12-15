@@ -22,6 +22,10 @@ namespace mvc_slang
 
   // the scalar part of a level field
   struct Field { const float *G; int gw, gh, stride, sh; float still; };
+  // a candidate set: per-pixel planes (v: 2 planes per candidate; tab null), or the phase-correlation set looked up
+  // through the block-to-pixel map tab (v: the global vectors, 2 floats each, then the block vectors; nbc block
+  // candidates)
+  struct Cands { const float *v; const int *tab; int nbc; };
 
   void splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, Field fp, Field fn,
     float *acc);
@@ -45,12 +49,8 @@ namespace mvc_slang
 #define MVC_SLANG_SPLAT_DECLS                                                                                          \
   void pad(dim3 g, dim3 b, cudaStream_t st, const float *src, int W, int H, float *dst, int GW, int GH, int px,      \
     int py);                                                                                                           \
-  void reduce_v(dim3 g, dim3 b, cudaStream_t st, const float *src, int w, int h, float *dst, int oh,                 \
-    mvc_slang::RTaps D);                                                                                               \
-  void reduce_v2(dim3 g, dim3 b, cudaStream_t st, const float *src, int w, int h, float *dst, float *dst2, int oh,   \
-    mvc_slang::RTaps D, mvc_slang::RTaps D2);                                                                          \
-  void reduce_h(dim3 g, dim3 b, cudaStream_t st, const float *src, int w, int oh, float *dst, int ow,                \
-    mvc_slang::RTaps D);                                                                                               \
+  void reduce(int planes, cudaStream_t st, const float *src, int w, int h, float *dst, int ow, int oh,              \
+    mvc_slang::RTaps D, float *dst2, mvc_slang::RTaps D2, float *band = nullptr, float *band2 = nullptr);            \
   void band(dim3 g, dim3 b, cudaStream_t st, const float *low, int w, int h, const float *low1, int lw, int lh,     \
     float *band);                                                                                                      \
   void band2(dim3 g, dim3 b, cudaStream_t st, const float *low, int w, int h, const float *low1, const float *low1b, \
@@ -78,28 +78,31 @@ namespace mvc_slang
   void norm_mix(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *P, const float *N,                  \
     const float *coarser, const float *acc2, const float *P2, const float *N2, const float *coarser2, int vec, int w, \
     int h, float d, int cw, int ch, float hole, float *out, int ow, int oh, int ox, int oy, const float *e, int mw,  \
-    int mh, mvc_slang::BlendArgs a);                                                                                   \
+    int mh, mvc_slang::BlendArgs a, void *codes, mvc_slang::CodeFmt f, int code_planes);                            \
   void blend_err(dim3 g, dim3 b, cudaStream_t st, const float *fP, const float *fN, int mw, int mh, float *e);     \
   void blend_mix(dim3 g, dim3 b, cudaStream_t st, float *main, const float *second, int W, int H, const float *e,   \
     int mw, int mh, mvc_slang::BlendArgs a);                                                                           \
   bool me_h(dim3 g, dim3 b, cudaStream_t st, const float *y, int W, int H, const float *taps, int tn, float *out,   \
     int mw, int px, int sc);                                                                                           \
+  bool me_h_codes(dim3 g, dim3 b, cudaStream_t st, const void *codes, int bits, int W, int H, const float *taps,     \
+    int tn, float *out, int mw, int px, int sc);                                                                       \
   bool me_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int mw, int H, const float *taps, int tn, float *out, \
     int mh, int py, int sc);                                                                                           \
   void absdfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h,                  \
     const float *vecs, int n, float *out);                                                                             \
-  void box_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, float *out);                \
+  void box_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out);  \
   void box_h(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int average, float max_val,  \
     float *out);                                                                                                       \
-  void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, float *out);               \
+  void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out); \
   void oppmin(dim3 g, dim3 b, cudaStream_t st, const float *e, int w, int h, int nplanes, float wq, int D, int mode, \
     float *out);                                                                                                       \
   void g3(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int horizontal, float h0, float h1,       \
     float *out);                                                                                                       \
   void lf_d(dim3 g, dim3 b, cudaStream_t st, const float *v, const float *sm, int w, int h, mvc_slang::LfArgs a,   \
     const float *e0, const float *e1, float *out);                                                                     \
-  void dfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h, const float *vecs,  \
-    int n, float s, float *d, float *ad);                                                                              \
+  /* vout: the candidates as planes when vecs is looked up (2 np n floats), else unused */                        \
+  void dfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h,                    \
+    mvc_slang::Cands vecs, int n, float s, float *d, float *vout);                                                     \
   void terms(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d, const float *err, \
     int w, int h, int neg, float eps, float wscale, float *T);                                                         \
   void solve(dim3 g, dim3 b, cudaStream_t st, const float *Bs, int w, int h, float *out);                          \
@@ -108,10 +111,10 @@ namespace mvc_slang
   bool refine_fused(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d,            \
     const float *err, int w, int h, int neg, float eps, float wscale, int r, float *out); /* fast variant only */      \
   void neg(dim3 g, dim3 b, cudaStream_t st, const float *in, size_t n, float *out);                                \
-  void s0(dim3 g, dim3 b, cudaStream_t st, bool u16, const void *codes, mvc_slang::CodeFmt f, float *out,            \
-    float *pad, int GW, int GH, int px, int py);                                                                       \
+  void s0(dim3 g, dim3 b, cudaStream_t st, bool u16, const void *codes, mvc_slang::CodeFmt f, float *pad, int GW,     \
+    int GH, int px, int py);                                                                                           \
   void pad_border(dim3 g, dim3 b, cudaStream_t st, float *pad, int GW, int GH, int px, int py, int W, int H);      \
-  void s11(dim3 g, dim3 b, cudaStream_t st, bool u16, const float *in, mvc_slang::CodeFmt f, void *codes);
+  void s11(dim3 g, dim3 b, cudaStream_t st, bool u16, const float *in, mvc_slang::CodeFmt f, int c0, void *codes);
 
 namespace mvc_slang_f
 {
@@ -144,6 +147,8 @@ namespace mvc_slang_pc
   bool peaks_part(dim3 g, dim3 b, cudaStream_t st, int K, const float *C, int S, void *part);
   bool peaks_merge(dim3 g, dim3 b, cudaStream_t st, int K, const void *part, int nchunk, int S, int npk, int nb,
     float ratio, float *vec, int vo, float *h0, int ho);
+  // the device copy of a block-to-pixel map (89 ints) with its flag word for nbc block candidates; null: refused
+  const int *cand_table(const void *b2p, size_t b2p_bytes, int nbc);
   bool cands(dim3 g, dim3 b, cudaStream_t st, const float *bv, const void *b2p, size_t b2p_bytes, int nbc,
     const float *glob, const float *glob2, int g2o, int w, int h, float *cands);
   bool wp_rows(dim3 g, dim3 b, cudaStream_t st, const float *x, const float *y, int W, int H, const float *wx,

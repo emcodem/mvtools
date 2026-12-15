@@ -183,6 +183,7 @@ private:
   int _gpu_hpad = 0, _gpu_vpad = 0;
   unsigned long long _producer = 0;
   std::mutex _gpu_mutex;
+  std::vector<int> _gpu_blocks; // block table of the last call, kept to avoid a fresh allocation per call
   int gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, ::PVideoFrame *props_src);
   static int gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader *out);
   ::PVideoFrame cpu_frame(int n, ::IScriptEnvironment *env);
