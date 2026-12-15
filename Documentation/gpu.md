@@ -533,7 +533,9 @@ nnedi3's: `field` -1, `dh` false, `Y`/`U`/`V` true, `nsize` 6, `nns` 1, `qual` 1
 `fapprox` 15. `threads` is passed to the CPU fallback only.
 
 The GPU reproduces the plugin's AVX2 + FMA code path (its `opt` 6 / 7; its AVX-512 path `opt` 8 gives the same
-result). It runs on the GPU when all of these hold:
+result). It is bit-exact only against nnedi3 from plugins_JPSDR 4.1.x. Other nnedi3 builds (older plugins_JPSDR
+versions, other forks, the VapourSynth ports) can give slightly different output; the loaded version is not checked.
+It runs on the GPU when all of these hold:
 
 - 8 or 10-bit planar YUV or Y (above 10 bit the plugin takes a different code path; 9 bit is not tested)
 - `dh=false`, `field` -2..3

@@ -1031,6 +1031,14 @@ MDegrain1(super, bv, fv, thSAD=400)</pre>
         Else, the reference frame is copied into the current one.
         Same for right and bottom padded area.
     </p>
+    <p>
+        Actual behaviour in this version: <var>scbehavior</var>=false gives the same output as true. On a scene change
+        the current frame is always left unchanged. The "copy the reference frame" case never worked reliably in earlier
+        versions: the reference frame number was read without being set (undefined behaviour), so the frame picked on
+        a scene change could differ from run to run, between builds and between the CPU and GPU paths. That number is
+        now treated as "no reference frame", so the CPU and GPU results are identical and repeatable. Frames without
+        a scene change are not affected by <var>scbehavior</var>.
+    </p>
     <p class="var">recursion</p>
     <p>
         This is percent weight of previously compensated frames used for new
