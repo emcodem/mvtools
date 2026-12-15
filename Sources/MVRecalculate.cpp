@@ -448,7 +448,9 @@ MVRecalculate::MVRecalculate(
       .need(nSuperPel == 1 || nSuperPel == 2 || nSuperPel == 4, "only pel 1, 2 or 4")
       .need(smooth >= 0 && smooth <= 1, "only smooth 0 or 1")
       .need(analysisData.nBlkSizeX <= 32, "block sizes above 32 are not supported")
-      .need(!chroma || ((xr == 1 || xr == 2) && (yr == 1 || yr == 2)), "chroma=true needs 4:2:0, 4:2:2, 4:4:0 or 4:4:4")
+      // the GPU reads the super's chroma planes whenever the super has them, also for a luma-only search
+      .need((!chroma && (params.nModeYUV & UPLANE) == 0) || ((xr == 1 || xr == 2) && (yr == 1 || yr == 2)),
+        "4:1:1 and 4:1:0 need chroma=false and a super clip made with chroma=false; chroma=true needs 4:2:0, 4:2:2, 4:4:0 or 4:4:4")
       .need(lstrlen(_outfilename) == 0, "outfile is not supported");
     _gpu_ok = c.decide(env);
     if (_gpu_ok)

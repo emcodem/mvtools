@@ -141,6 +141,7 @@ private:
   bool gpu_flow(int n, int nleft, int nright, int time256, PVideoFrame &dst, MvCudaTokenHeader *regen_out, IScriptEnvironment *env);
   static int gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader *out);
   PVideoFrame frame_inner(int n, IScriptEnvironment *env); // the GPU token or the CPU frame
+  PVideoFrame child_picture(const PVideoFrame &f, IScriptEnvironment *env); // a child token frame: its picture (downloaded)
 
   // Per-frame state read by process_slice()
   BYTE *_cpPDst[3];

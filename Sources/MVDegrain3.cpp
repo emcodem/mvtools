@@ -519,13 +519,14 @@ MVDegrainX::MVDegrainX(
     _gpu_vpad = nSuperVPad;
     GpuCheck c(names[ni], cpu_names[ni]);
     c.need(level >= 1 && level <= MVCUDA_DEGRAIN_TR_MAX, "only radius 1 to 6")
+      // as CudaMSuper (the super must have the clip's format), checked first so that the message names the format
+      .need(vi.IsPlanar() && vi.IsYUV() && !vi.IsY(), "only planar YUV formats (no Y-only, no alpha)")
       .need(_super_lite, "the super clip must come from CudaMSuper")
       .need(!_edge_blocks, "vectors of an MSuper with edgepad are not supported")
       .need(pixelsize_super == 1 || pixelsize_super == 2, "only 8 to 16 bit integer formats")
       .need(nPel == 1 || nPel == 2, "only pel 1 or 2")
       .need(!out16_flag, "out16 / lsb are not supported")
       .need(nLimit >= 255 && nLimitC >= 255, "limit / limitC below 255 are not supported")
-      .need(vi.IsPlanar() && !vi.IsRGB() && (vi.IsY() || vi.NumComponents() >= 3), "only planar Y or YUV formats")
       .need(vi.width >= (int)sizeof(MvCudaTokenHeader), "the clip is too narrow for a GPU frame header (68 pixels)");
     _gpu_ok = c.decide(env_ptr);
     if (_gpu_ok)
@@ -594,11 +595,12 @@ int MVDegrainX::gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader *o
   MVDegrainX *self = static_cast<MVDegrainX *>(user);
   IScriptEnvironment *e = static_cast<IScriptEnvironment *>(env);
   std::lock_guard<std::mutex> lk(self->_gpu_mutex);
-  if (self->gpu_make(frame, e, *out, nullptr) == 0)
-    return 0;
-  // a frame the GPU cannot make (as in GetFrame): the CPU result, uploaded
+  // inside the try: the library calls this through its C interface, which no exception may cross
   try
   {
+    if (self->gpu_make(frame, e, *out, nullptr) == 0)
+      return 0;
+    // a frame the GPU cannot make (as in GetFrame): the CPU result, uploaded
     return GpuBackend::instance().upload_cpu_result(self->cpu_frame(frame, e), self->vi, self->_producer, frame, *out);
   }
   catch (...)
@@ -677,10 +679,10 @@ int MVDegrainX::gpu_make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h, P
   {
     in[1 + j] = in[0];
     in[1 + L + j] = in[0];
-    if (usableB[j] && (!GpuBackend::super_input(refB[j], svi, sclip, nb_ref[j], in[1 + j])
+    if (usableB[j] && (!GpuBackend::super_input(refB[j], svi, sclip, nb_ref[j], in[1 + j], true)
       || (in[1 + j].host && in[1 + j].fmt.planes != in[0].fmt.planes)))
       return -1;
-    if (usableF[j] && (!GpuBackend::super_input(refF[j], svi, sclip, nf_ref[j], in[1 + L + j])
+    if (usableF[j] && (!GpuBackend::super_input(refF[j], svi, sclip, nf_ref[j], in[1 + L + j], true)
       || (in[1 + L + j].host && in[1 + L + j].fmt.planes != in[0].fmt.planes)))
       return -1;
   }

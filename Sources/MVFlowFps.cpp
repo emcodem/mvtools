@@ -572,8 +572,8 @@ bool MVFlowFps::gpu_flow(int n, int nleft, int nright, int time256, PVideoFrame 
       // the pictures: device frames, or host pictures uploaded once per super frame
       GpuBackend::Input in[2];
       const VideoInfo &svi = _super_clip->GetVideoInfo();
-      const bool in_ok = GpuBackend::super_input(sl, svi, (const void *)_super_clip.operator->(), nleft, in[0])
-        && GpuBackend::super_input(sr, svi, (const void *)_super_clip.operator->(), nright, in[1]) && in[0].fmt.planes == 3;
+      const bool in_ok = GpuBackend::super_input(sl, svi, (const void *)_super_clip.operator->(), nleft, in[0], true)
+        && GpuBackend::super_input(sr, svi, (const void *)_super_clip.operator->(), nright, in[1], true) && in[0].fmt.planes == 3;
 
       MvCudaSuperParams sp = {};
       sp.width = nWidth;
@@ -653,28 +653,29 @@ int MVFlowFps::gpu_regen(void *user, int frame, void *env_v, MvCudaTokenHeader *
 {
   MVFlowFps *self = static_cast<MVFlowFps *>(user);
   IScriptEnvironment *env = static_cast<IScriptEnvironment *>(env_v);
-  {
-    std::lock_guard<std::mutex> lk(self->_gpu_mutex);
-    const int nleft = (int)(int64_t(frame) * self->fa / self->fb);
-    int time256 = int((double(frame) * double(self->fa) / double(self->fb) - nleft) * 256 + 0.5);
-    const int off = self->mvClipB.GetDeltaFrame();
-    if (off > 1)
-      time256 = time256 / off;
-    if (off > 0 && time256 != 0 && time256 != 256)
-    {
-      const int nright = nleft + off;
-      PVideoFrame mvF = self->mvClipF.GetFrame(nright, env);
-      self->mvClipF.Update(mvF, env);
-      PVideoFrame mvB = self->mvClipB.GetFrame(nleft, env);
-      self->mvClipB.Update(mvB, env);
-      PVideoFrame unused;
-      if (self->mvClipB.IsUsable() && self->mvClipF.IsUsable() && self->gpu_flow(frame, nleft, nright, time256, unused, out, env))
-        return 0;
-    }
-  }
-  // a frame the GPU does not make (a source frame, unusable vectors, a failed call): as GetFrame, uploaded
+  // all inside the try: the library calls this through its C interface, which no exception may cross
   try
   {
+    {
+      std::lock_guard<std::mutex> lk(self->_gpu_mutex);
+      const int nleft = (int)(int64_t(frame) * self->fa / self->fb);
+      int time256 = int((double(frame) * double(self->fa) / double(self->fb) - nleft) * 256 + 0.5);
+      const int off = self->mvClipB.GetDeltaFrame();
+      if (off > 1)
+        time256 = time256 / off;
+      if (off > 0 && time256 != 0 && time256 != 256)
+      {
+        const int nright = nleft + off;
+        PVideoFrame mvF = self->mvClipF.GetFrame(nright, env);
+        self->mvClipF.Update(mvF, env);
+        PVideoFrame mvB = self->mvClipB.GetFrame(nleft, env);
+        self->mvClipB.Update(mvB, env);
+        PVideoFrame unused;
+        if (self->mvClipB.IsUsable() && self->mvClipF.IsUsable() && self->gpu_flow(frame, nleft, nright, time256, unused, out, env))
+          return 0;
+      }
+    }
+    // a frame the GPU does not make (a source frame, unusable vectors, a failed call): as GetFrame, uploaded
     return GpuBackend::instance().upload_cpu_result(self->frame_inner(frame, env), self->vi, self->_producer, frame, *out);
   }
   catch (...)
@@ -691,6 +692,16 @@ PVideoFrame __stdcall MVFlowFps::GetFrame(int n, IScriptEnvironment* env)
     return f;
   // CudaMFlowFps: the frames made on the CPU are uploaded (GPU results are token frames already and pass through)
   return GpuBackend::instance().cpu_result_token(f, vi, _producer, n, env);
+}
+
+PVideoFrame MVFlowFps::child_picture(const PVideoFrame &f, IScriptEnvironment* env)
+{
+  // The child of CudaMFlowFps may give token frames (a header in luma row 0, the picture on the device). The CPU code
+  // that reads or draws on child frames needs the picture; normal frames come back unchanged.
+  PVideoFrame pic = GpuBackend::instance().resolve_frame(f, child->GetVideoInfo(), env);
+  if ((void *)pic != (void *)f && has_at_least_v8)
+    env->copyFrameProps(f, pic); // frame property support
+  return pic;
 }
 
 PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
@@ -735,6 +746,8 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
   if (time256 == 0) {
     dst = child->GetFrame(nleft, env); // simply left
     if (optDebug != 0) {
+      if (_gpu_ok)
+        dst = child_picture(dst, env); // draw on the picture, not on a GPU frame header
       env->MakeWritable(&dst);
       char buf[2048];
       snprintf(buf, sizeof(buf), "FRAME %d time256=%d off=%d, nleft=%d, nright=%d, fa=%d, fb=%d, using left!", n, time256, off, nleft, nright, (int)fa, (int)fb);
@@ -746,6 +759,8 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
   else if (time256 == 256) {
     dst = child->GetFrame(nright, env); // simply right
     if (optDebug != 0) {
+      if (_gpu_ok)
+        dst = child_picture(dst, env); // draw on the picture, not on a GPU frame header
       env->MakeWritable(&dst);
       char buf[2048];
       snprintf(buf, sizeof(buf), "FRAME %d time256=%d off=%d, nleft=%d, nright=%d, fa=%d, fb=%d, using left!", n, time256, off, nleft, nright, (int)fa, (int)fb);
@@ -1124,6 +1139,12 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
     if (blend) //let's blend src with ref frames like ConvertFPS
     {
       PVideoFrame ref = child->GetFrame(nright, env);
+      if (_gpu_ok)
+      {
+        // CudaMFlowFps: the child may give GPU frames (token frames); blend their pictures
+        src = child_picture(src, env);
+        ref = child_picture(ref, env);
+      }
       PROFILE_START(MOTION_PROFILE_FLOWINTER);
       int planes_y[4] = { PLANAR_Y, PLANAR_U, PLANAR_V, PLANAR_A };
       int planes_r[4] = { PLANAR_G, PLANAR_B, PLANAR_R, PLANAR_A };
@@ -1195,6 +1216,8 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
     else
     {
       if (optDebug > 0) {
+        if (_gpu_ok)
+          src = child_picture(src, env); // draw on the picture, not on a GPU frame header
         env->MakeWritable(&src);
         char buf[2048];
         snprintf(buf, sizeof(buf), "POORNOBLEND %d time256=%d IsUsableB=%d IsUsableF=%d", n, time256, isUsableB ? 1 : 0, isUsableF ? 1 : 0);

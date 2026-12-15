@@ -284,14 +284,15 @@ MVCompensate::MVCompensate(
   if (gpu_flag)
   {
     GpuCheck c("CudaMCompensate", "MCompensate");
-    c.need(_super_lite, "the super clip must come from CudaMSuper")
+    // as CudaMSuper (the super must have the clip's format), checked first so that the message names the format
+    c.need(vi.IsPlanar() && vi.IsYUV() && !vi.IsY(), "only planar YUV formats (no Y-only, no alpha)")
+      .need(_super_lite, "the super clip must come from CudaMSuper")
       .need(!_edge_blocks, "vectors of an MSuper with edgepad are not supported")
       .need(pixelsize_super == 1 || pixelsize_super == 2, "only 8 to 16 bit integer formats")
       .need(nPel == 1 || nPel == 2, "only pel 1 or 2")
       .need(recursion == 0, "recursion is not supported")
       .need(!fields, "fields=true is not supported")
       .need(!_multi_flag, "multi-vector clips (tr > 0) are not supported")
-      .need(vi.IsPlanar() && !vi.IsYUY2() && !vi.IsRGB() && (vi.IsY() || planecount == 3), "only planar Y or YUV formats")
       .need(vi.width >= (int)sizeof(MvCudaTokenHeader), "the clip is too narrow for a GPU frame header (68 pixels)");
     _gpu_ok = c.decide(env_ptr);
     if (_gpu_ok)
@@ -352,11 +353,12 @@ int MVCompensate::gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader 
   MVCompensate *self = static_cast<MVCompensate *>(user);
   IScriptEnvironment *e = static_cast<IScriptEnvironment *>(env);
   std::lock_guard<std::mutex> lk(self->_gpu_mutex);
-  if (self->gpu_make(frame, e, *out, nullptr) == 0)
-    return 0;
-  // a frame the GPU cannot make (as in GetFrame): the CPU result, uploaded
+  // inside the try: the library calls this through its C interface, which no exception may cross
   try
   {
+    if (self->gpu_make(frame, e, *out, nullptr) == 0)
+      return 0;
+    // a frame the GPU cannot make (as in GetFrame): the CPU result, uploaded
     return GpuBackend::instance().upload_cpu_result(self->cpu_frame(frame, e), self->vi, self->_producer, frame, *out);
   }
   catch (...)
@@ -385,11 +387,13 @@ int MVCompensate::gpu_make(int n, IScriptEnvironment* env, MvCudaTokenHeader &h,
   const void *sclip = (const void *)super.operator->();
   PVideoFrame src = super->GetFrame(nsrc, env);
   bool usable = clip->IsUsable();
-  int nref;
+  // use_ref_frame sets nref only for usable vectors: -1 (no reference) on a scene change, so scbehavior=false copies
+  // the source frame there, as with scbehavior=true (the CPU and the GPU path alike)
+  int nref = -1;
   clip->use_ref_frame(nref, usable, super, nsrc, env);
   GpuBackend::Input in[3];
   // a host picture is uploaded with the super's planes: all of the output's planes must be there
-  if (!GpuBackend::super_input(src, svi, sclip, nsrc, in[0]) || (in[0].host && in[0].fmt.planes != (vi.IsY() ? 1 : 3)))
+  if (!GpuBackend::super_input(src, svi, sclip, nsrc, in[0], true) || (in[0].host && in[0].fmt.planes != (vi.IsY() ? 1 : 3)))
     return -1;
   if (props_src)
     *props_src = src;
@@ -400,7 +404,7 @@ int MVCompensate::gpu_make(int n, IScriptEnvironment* env, MvCudaTokenHeader &h,
     if (!scBehavior && nref < vi.num_frames && nref >= 0)
     {
       PVideoFrame r = super->GetFrame(nref, env);
-      if (!GpuBackend::super_input(r, svi, sclip, nref, in[0]) || (in[0].host && in[0].fmt.planes != (vi.IsY() ? 1 : 3)))
+      if (!GpuBackend::super_input(r, svi, sclip, nref, in[0], true) || (in[0].host && in[0].fmt.planes != (vi.IsY() ? 1 : 3)))
         return -1;
       if (props_src)
         *props_src = r;
@@ -412,7 +416,7 @@ int MVCompensate::gpu_make(int n, IScriptEnvironment* env, MvCudaTokenHeader &h,
     });
   }
   PVideoFrame ref = super->GetFrame(nref, env);
-  if (!GpuBackend::super_input(ref, svi, sclip, nref, in[1]))
+  if (!GpuBackend::super_input(ref, svi, sclip, nref, in[1], true))
     return -1;
   const int nb = nBlkX * nBlkY;
   // kept per filter (used under _gpu_mutex): a fresh multi-MB vector per call is mapped and page-faulted in again at UHD
@@ -505,7 +509,9 @@ PVideoFrame MVCompensate::cpu_frame(int n, IScriptEnvironment* env_ptr)
     src = MVSuper::CompleteLite(src, super->GetVideoInfo(), _mt_flag, env_ptr);
   PVideoFrame dst = env_ptr->NewVideoFrame(vi); // frame property support later
   bool usable_flag = _mv_clip_ptr->IsUsable();
-  int nref;
+  // use_ref_frame sets nref only for usable vectors: -1 (no reference) on a scene change, so scbehavior=false copies
+  // the source frame there, as with scbehavior=true (the CPU and the GPU path alike)
+  int nref = -1;
   _mv_clip_ptr->use_ref_frame(nref, usable_flag, super, nsrc, env_ptr);
 
   const int planes_y[4] = { PLANAR_Y, PLANAR_U, PLANAR_V, PLANAR_A };

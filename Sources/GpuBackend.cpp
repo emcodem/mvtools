@@ -145,16 +145,33 @@ int GpuBackend::slice_threads(bool mt_flag)
   return n > 1 ? n : 1;
 }
 
+namespace
+{
+  // frame_key's generation (see GpuBackend.h) and whether a key was made since it last moved
+  std::atomic<unsigned long long> g_key_generation{ 0 };
+  std::atomic<bool> g_keys_made{ false };
+}
+
 unsigned long long GpuBackend::frame_key(const void *clip, int n)
 {
+  // generation first, flag second: until an add_user clears the flag (and then moves the generation on) this key's
+  // generation is the current one or an older one, so no key made before add_user returns has the generation after it
+  const unsigned long long gen = g_key_generation.load();
+  if (!g_keys_made.load())
+    g_keys_made.store(true);
   unsigned long long k = (unsigned long long)(uintptr_t)clip * 0x9E3779B97F4A7C15ull;
   k ^= ((unsigned long long)(n + 1) * 0xC2B2AE3D27D4EB4Full) + (k << 6) + (k >> 2);
+  k ^= gen * 0xD6E8FEB86659FD93ull; // generation 0: the plain clip / frame hash
   return k | 1ull; // never 0 (0 = uncached)
 }
 
 void GpuBackend::add_user()
 {
   ++_users;
+  // keys handed out before this filter existed may name clips that are gone by now (a freed clip's address can be
+  // reused by a clip this filter reads): later keys use a new generation
+  if (g_keys_made.exchange(false))
+    ++g_key_generation;
 }
 
 bool GpuBackend::read_token(const void *p, int row_bytes, MvCudaTokenHeader &h)
@@ -181,17 +198,6 @@ bool GpuBackend::download_token(const MvCudaTokenHeader &h, void *const dst[3], 
   return rc == 0;
 }
 
-bool GpuBackend::lite_token(const PVideoFrame &f, const VideoInfo &super_vi, MvCudaTokenHeader &h)
-{
-  if (!super_vi.IsPlanar())
-    return false;
-  const SuperParams sp = GetSuperParams(super_vi);
-  const int hpad = sp.nHPad, vpad = sp.nVPad;
-  const int pixelsize = super_vi.ComponentSize();
-  const int pic_row = sp.nWidth * pixelsize;
-  return read_token(f->GetReadPtr(PLANAR_Y) + (size_t)vpad * f->GetPitch(PLANAR_Y) + (size_t)hpad * pixelsize, pic_row, h);
-}
-
 bool GpuBackend::frame_token(const PVideoFrame &f, const VideoInfo &vi, MvCudaTokenHeader &h)
 {
   return vi.IsPlanar() && read_token(f->GetReadPtr(PLANAR_Y), f->GetRowSize(PLANAR_Y), h);
@@ -202,7 +208,8 @@ PVideoFrame GpuBackend::resolve_frame(const PVideoFrame &f, const VideoInfo &vi,
   MvCudaTokenHeader h;
   if (!frame_token(f, vi, h))
     return f;
-  PVideoFrame pic = env->NewVideoFrame(vi);
+  // the frame properties of the token frame (as the CPU filters copy them from their source frame)
+  PVideoFrame pic = has_v8(env) ? env->NewVideoFrameP(vi, const_cast<PVideoFrame *>(&f)) : env->NewVideoFrame(vi);
   const int planes[3] = { PLANAR_Y, PLANAR_U, PLANAR_V };
   void *d[3] = { 0, 0, 0 };
   int dp[3] = { 0, 0, 0 };
@@ -214,6 +221,13 @@ PVideoFrame GpuBackend::resolve_frame(const PVideoFrame &f, const VideoInfo &vi,
   if (!download_token(h, d, dp, env))
     env->ThrowError("mvtools: GPU frame %d is no longer available on the device", h.frame);
   return pic;
+}
+
+bool GpuBackend::has_v8(IScriptEnvironment *env)
+{
+  try { env->CheckVersion(8); }
+  catch (const AvisynthError &) { return false; }
+  return true;
 }
 
 void GpuBackend::write_token(PVideoFrame &dst, const MvCudaTokenHeader &h)
@@ -240,12 +254,16 @@ namespace
   }
 }
 
-bool GpuBackend::super_input(const PVideoFrame &f, const VideoInfo &super_vi, const void *clip, int n, Input &in)
+bool GpuBackend::super_input(const PVideoFrame &f, const VideoInfo &super_vi, const void *clip, int n, Input &in, bool need_chroma)
 {
   const SuperParams params = GetSuperParams(super_vi);
   in = Input();
-  // the picture's chroma planes exist in the super frame only when MSuper processed them
-  if (!make_format(super_vi, params.nWidth, params.nHeight, (params.nModeYUV & UPLANE) != 0, in.fmt))
+  // the picture's chroma planes exist in an MSuper frame only when MSuper processed them; a lite frame (CudaMSuper)
+  // always holds the whole picture (also with chroma=false), so a consumer that reads chroma (MDegrain, MCompensate,
+  // MFlowFps) gets it uploaded too and runs on the GPU as with a token source. The searches (need_chroma false) keep
+  // the luma-only upload of a chroma=false super.
+  const bool chroma_only_here = (params.nModeYUV & UPLANE) == 0 && MV_SUPER_IS_LITE(params) && need_chroma;
+  if (!make_format(super_vi, params.nWidth, params.nHeight, (params.nModeYUV & UPLANE) != 0 || chroma_only_here, in.fmt))
     return false;
   const int planes_l[3] = { PLANAR_Y, PLANAR_U, PLANAR_V };
   for (int p = 0; p < in.fmt.planes; p++)
@@ -257,7 +275,7 @@ bool GpuBackend::super_input(const PVideoFrame &f, const VideoInfo &super_vi, co
   if (read_token(in.planes[0], in.fmt.width * in.fmt.bytes_per_sample, in.h))
     return true; // a device frame already (lite super of a token clip)
   in.host = true;
-  in.key = frame_key(clip, n);
+  in.key = frame_key(clip, n); // a luma-only request is served by a held 3-plane upload of the same key
   return true;
 }
 
@@ -277,19 +295,6 @@ bool GpuBackend::frame_input(const PVideoFrame &f, const VideoInfo &vi, const vo
   in.host = true;
   in.key = frame_key(clip, n);
   return true;
-}
-
-bool GpuBackend::download_frame(const MvCudaTokenHeader &h, PVideoFrame &dst, const VideoInfo &vi)
-{
-  const int planes_l[3] = { PLANAR_Y, PLANAR_U, PLANAR_V };
-  void *d[3] = { 0, 0, 0 };
-  int dp[3] = { 0, 0, 0 };
-  for (int p = 0; p < (vi.IsY() ? 1 : 3); p++)
-  {
-    d[p] = dst->GetWritePtr(planes_l[p]);
-    dp[p] = dst->GetPitch(planes_l[p]);
-  }
-  return frame_download(h.token, d, dp) == 0;
 }
 
 int GpuBackend::upload_cpu_result(const PVideoFrame &f, const VideoInfo &vi, unsigned long long producer, int n, MvCudaTokenHeader &h)
@@ -320,10 +325,7 @@ PVideoFrame GpuBackend::cpu_result_token(const PVideoFrame &f, const VideoInfo &
     return f; // a token frame already (e.g. the source frame of a token clip passed through)
   if (upload_cpu_result(f, vi, producer, n, h) != 0)
     env->ThrowError("mvtools: the CPU result of frame %d could not be uploaded to the GPU", n);
-  bool v8 = true;
-  try { env->CheckVersion(8); }
-  catch (const AvisynthError &) { v8 = false; }
-  PVideoFrame dst = v8 ? env->NewVideoFrameP(vi, const_cast<PVideoFrame *>(&f)) : env->NewVideoFrame(vi);
+  PVideoFrame dst = has_v8(env) ? env->NewVideoFrameP(vi, const_cast<PVideoFrame *>(&f)) : env->NewVideoFrame(vi);
   write_token(dst, h);
   return dst;
 }

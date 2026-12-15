@@ -553,9 +553,10 @@ void GroupOfPlanes::ExtraDivide(int *out, int flags)
     inp += nBlkXN;
   }
 
-  // bottom blocks
+  // bottom blocks (with one block row the top row above was also the bottom row: writing it again would go past the
+  // divided level, the end of the vector data)
   by = nBlkY - 1;
-  for (int bx = 0; bx < nBlkXN; bx += N_PER_BLOCK)
+  for (int bx = 0; bx < nBlkXN && nBlkY > 1; bx += N_PER_BLOCK)
   {
     for (int i = 0; i < 2; i++)
     {

@@ -36,9 +36,11 @@
 //  - pairing: instances register their key (super clip, delta, every search parameter except isb); a job runs as a pair
 //    only while instances of both directions exist with the same key, else as a single search (no extra work)
 //  - jobs: keyed by (key, lo); the stored payload belongs to the partner direction. A partner that finds its job still
-//    running waits for it, at most PAIR_WAIT_MS, then searches alone. Finished jobs whose partner never asks (seeking,
-//    the end of the clip, a partner frame served from a cache) are dropped oldest first beyond PAIR_KEEP jobs or
-//    PAIR_KEEP_BYTES of payloads; a dropped payload only costs the partner a single search.
+//    running waits for it, at most PAIR_WAIT_MS, then searches alone (the limit is a guard, not a tuning value: the
+//    owner always signals, but its child GetFrame may wait on a Prefetch pool whose threads are parked partners; a cold
+//    first launch with its pipeline builds stays far below it). Finished jobs whose partner never asks (seeking, the
+//    end of the clip, a partner frame served from a cache) are dropped oldest first beyond PAIR_KEEP jobs or
+//    PAIR_KEEP_BYTES of kept frames; a dropped payload only costs the partner a single search.
 //  - off: filter argument batch=false or environment MVG_GNS_BATCH=0
 namespace
 {
@@ -54,7 +56,7 @@ namespace
     // partner writes its own header into it and returns it (a copy if its clip properties differ)
     PVideoFrame frame;
     int width = 0, height = 0, pixel_type = 0, header_size = 0; // the owner's
-    size_t bytes = 0; // the payload size (finished-job accounting)
+    size_t bytes = 0; // the size of the kept frame (finished-job accounting)
   };
   using PairId = std::pair<std::string, int>; // (key, lo)
 
@@ -400,17 +402,19 @@ MVAnalyseP::~MVAnalyseP()
   {
     PairReg &r = pair_reg();
     std::lock_guard<std::mutex> lk(r.m);
-    if (_debug)
-      std::fprintf(stderr, "CudaMAnalyseP pair batch (all instances): %lld pair launches, %lld partner hits, %lld single, "
-        "%lld wait timeouts\n", r.n_pair.load(), r.n_hit.load(), r.n_single.load(), r.n_timeout.load());
     auto it = r.inst.find(_pair_key);
     if (it != r.inst.end())
     {
       (_ad.isBackward ? it->second.second : it->second.first)--;
       if (it->second.first <= 0 && it->second.second <= 0)
       {
-        // the last instance of the key: drop its jobs (a running job's owner keeps its own reference)
+        // the last instance of the key: drop its jobs (a running job's owner keeps its own reference); the counters
+        // are printed once per key, not by every instance (MT_MULTI_INSTANCE: one per Prefetch thread)
         r.inst.erase(it);
+        if (_debug)
+          std::fprintf(stderr, "CudaMAnalyseP pair batch (all instances): %lld pair launches, %lld partner hits, "
+            "%lld single, %lld wait timeouts\n", r.n_pair.load(), r.n_hit.load(), r.n_single.load(),
+            r.n_timeout.load());
         std::vector<PairId> ids;
         for (auto &j : r.jobs)
           if (j.first.first == _pair_key)
@@ -619,7 +623,7 @@ bool MVAnalyseP::pair_search(int n, int nref, PVideoFrame &dst, int *payload, IS
     job->height = vi.height;
     job->pixel_type = vi.pixel_type;
     job->header_size = _header_size;
-    job->bytes = bytes;
+    job->bytes = (size_t)_header_size + (size_t)_out_words * sizeof(int); // the kept frame (with divide: + extra level)
     r.jobs[id] = job;
   }
 
@@ -650,7 +654,7 @@ bool MVAnalyseP::pair_search(int n, int nref, PVideoFrame &dst, int *payload, IS
       else
       {
         r.done.push_back(id);
-        r.done_bytes += bytes;
+        r.done_bytes += job->bytes;
         // keep at most PAIR_KEEP finished jobs / PAIR_KEEP_BYTES: drop the oldest
         while (!r.done.empty() && (r.done.size() > PAIR_KEEP || r.done_bytes > PAIR_KEEP_BYTES))
         {
@@ -834,8 +838,9 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   // [debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b[scaleCSAD]i
   // [truemotion]b[levels]i[divide]i[dct]i[temporal]b[trymany]b[blksizeV]i[overlapV]i[trymanyall]b[finepasses]i
   // (threads: ignored, kept so that old scripts load)
-  // defaults as MAnalyse, except blksize 16 and overlap: 8 for blksize 16 and 32, else half of blksize (the geometries
-  // allow 0, a quarter or a half of the block size: see mvcuda_gn_geometry_ok); blksizeV defaults to blksize, overlapV to
+  // defaults as MAnalyse, except blksize 16 and overlap: 8 for blksize 16 and 32, else half of blksize, 0 for an odd
+  // size (the geometries allow 0, a quarter or a half of the block size: see mvcuda_gn_geometry_ok; blksizeV 3 has no
+  // half); blksizeV defaults to blksize, overlapV to
   // overlap when that is given (as MAnalyse), else to the same rule for blksizeV
   // and chroma=false; truemotion=false changes the defaults of lambda, lsad, pnew (and so pzero), plevel and global as
   // MAnalyse
@@ -844,7 +849,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   const int blksize = args[3].AsInt(16);
   const int blksizeV = args[30].AsInt(blksize);
   const bool tm = args[24].AsBool(true);
-  auto overlap_default = [](int b) { return b == 16 || b == 32 ? 8 : b / 2; };
+  auto overlap_default = [](int b) { return b == 16 || b == 32 ? 8 : b % 2 ? 0 : b / 2; };
   const int overlap = args[4].AsInt(overlap_default(blksize));
   const int overlapV = args[31].AsInt(args[4].Defined() ? overlap : overlap_default(blksizeV));
   const int pnew = args[7].AsInt(tm ? 50 : 0);

@@ -773,20 +773,22 @@ MDegrainN::MDegrainN(
 
   //---------- end of functions
 
-  // GPU path (CudaMDegrainN above tr 6; tr 1..6 run as CudaMDegrain1..6): as MVDegrainX
+  // GPU path (CudaMDegrainN with thSAD2 / thSADC2 differing from thSAD / thSADC; with equal ones tr 1..6 run as
+  // CudaMDegrain1..6): as MVDegrainX, tr 1 to 6 (the radii the degrain kernels have)
   if (gpu_flag)
   {
     _gpu_hpad = nSuperHPad;
     _gpu_vpad = nSuperVPad;
     GpuCheck c("CudaMDegrainN", "MDegrainN");
     c.need(_trad >= 1 && _trad <= MVCUDA_DEGRAIN_TR_MAX, "only tr 1 to 6")
+      // as CudaMSuper (the super must have the clip's format), checked first so that the message names the format
+      .need(vi.IsPlanar() && vi.IsYUV() && !vi.IsY(), "only planar YUV formats (no Y-only, no alpha)")
       .need(_super_lite, "the super clip must come from CudaMSuper")
       .need(!_edge_blocks, "vectors of an MSuper with edgepad are not supported")
       .need(pixelsize_super == 1 || pixelsize_super == 2, "only 8 to 16 bit integer formats")
       .need(nPel == 1 || nPel == 2, "only pel 1 or 2")
       .need(!out16_flag, "out16 / lsb are not supported")
       .need(nlimit >= 255 && nlimitc >= 255, "limit / limitC below 255 are not supported")
-      .need(vi.IsPlanar() && !vi.IsRGB() && (vi.IsY() || vi.NumComponents() >= 3), "only planar Y or YUV formats")
       .need(vi.width >= (int)sizeof(MvCudaTokenHeader), "the clip is too narrow for a GPU frame header (68 pixels)");
     _gpu_ok = c.decide(env_ptr);
     if (_gpu_ok)
@@ -861,10 +863,11 @@ int MDegrainN::gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader *ou
   MDegrainN *self = static_cast<MDegrainN *>(user);
   IScriptEnvironment *e = static_cast<IScriptEnvironment *>(env);
   std::lock_guard<std::mutex> lk(self->_gpu_mutex);
-  if (self->gpu_make(frame, e, *out, nullptr) == 0)
-    return 0;
+  // inside the try: the library calls this through its C interface, which no exception may cross
   try
   {
+    if (self->gpu_make(frame, e, *out, nullptr) == 0)
+      return 0;
     return GpuBackend::instance().upload_cpu_result(self->cpu_frame(frame, e), self->vi, self->_producer, frame, *out);
   }
   catch (...)
@@ -929,7 +932,7 @@ int MDegrainN::gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, 
     if (_usable_flag_arr[k])
     {
       ref[k] = _super->GetFrame(nref, env);
-      if (!GpuBackend::super_input(ref[k], svi, sclip, nref, slot) || (slot.host && slot.fmt.planes != in[0].fmt.planes))
+      if (!GpuBackend::super_input(ref[k], svi, sclip, nref, slot, true) || (slot.host && slot.fmt.planes != in[0].fmt.planes))
         return -1;
     }
   }
