@@ -11,8 +11,9 @@ The source is read only. The global QTGMC_gpu (default false) is declared at the
 unless the script sets one of them to false). A Cuda* filter that cannot run on the GPU stops with an
 error unless `global cuda_cpu_fallback = true` (then it runs on the CPU). The other mvtools calls of QTGMC are
 untouched; the GPU output side (QTGMC_gpu_out) replaces them as a whole. With every GPU switch off the copy is the
-stock CPU QTGMC; its analysis wrappers pass every MAnalyse / MRecalculate argument by name, which needs mvtools2 2.7.48
-or newer (this fork or the stock one).
+stock CPU QTGMC (unless the script sets `global QTGMC_cpu_wave = true`: then the CPU MAnalyse runs meander=false,
+mt=false, the CPU twin of the GPU wavefront search CudaMAnalyse, for md5 checks); its analysis wrappers pass
+every MAnalyse / MRecalculate argument by name, which needs mvtools2 2.7.48 or newer (this fork or the stock one).
 
 Every pattern must match as often as expected, else the script stops: a pattern that misses silently would leave that
 part on the CPU. The line ends of the source (CRLF or LF) are kept.
@@ -184,9 +185,12 @@ def main():
                 '\t       || Defined(multi) || Defined(trymanyall)), "QTGMC: the GPU tile search (CudaMAnalyseP) does not take blksizeV, " \\\n'
                 '\t       + "overlapV, outfile, sadx264, multi or trymanyall; set global QTGMC_searchp = false for CudaMAnalyse")\n'
                 '\treturn nvof ? %s \\\n\t     : nvenc ? %s \\\n\t             : sp ? %s \\\n'
-                '\t             : QTGMC_gpu ? %s \\\n\t                       : %s\n}\n'
+                '\t             : QTGMC_gpu ? %s \\\n'
+                '\t                       : QTGMC_cpu_wave_on() ? %s \\\n'
+                '\t                                             : %s\n}\n'
                 % (decl, nv, ne, pcall('CudaMAnalyseP'),
-                   call('CudaMAnalyse', {'meander': 'QTGMC_gpu_wave_only()'}), call('MAnalyse', {})))
+                   call('CudaMAnalyse', {'meander': 'QTGMC_gpu_wave_only()'}),
+                   call('MAnalyse', {'meander': 'false', 'mt': 'false'}), call('MAnalyse', {})))
 
     def wrapper(name, clips, params):
         decl = ', '.join('%s "%s"' % (types[p.split()[1]], p.split()[0]) for p in params)
@@ -221,6 +225,10 @@ def main():
              '\tAssert(!VarExist("QTGMC_gpu_meander") || !QTGMC_gpu_meander, \\\n'
              '\t       "QTGMC: QTGMC_gpu_meander = true (slice search) is not supported any more; the GPU always uses meander=false")\n'
              '\treturn false\n}\n'
+             '# global QTGMC_cpu_wave = true (not declared here, default false): the CPU MAnalyse also runs meander=false, mt=false,\n'
+             '# the CPU twin of the GPU wavefront search (global QTGMC_searchp = false); for md5 checks of the GPU search. Off: stock QTGMC.\n'
+             'function QTGMC_cpu_wave_on()\n{\n'
+             '\treturn VarExist("QTGMC_cpu_wave") ? QTGMC_cpu_wave : false\n}\n'
              + wrapper('MSuper', ['c'], sup_p)
              + nvof_wrapper(ana_p)
              + wrapper('MRecalculate', ['c', 'vectors'], rec_p))

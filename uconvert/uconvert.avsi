@@ -35,7 +35,9 @@ global uc_interlace_preset = ""
 global uc_interlace_preset_kernel = "43 -195 -765 4211 9796 4211 -765 -195 43"   # the factor-1 taps of uc_interlace_preset
 
 # GPU QTGMC motion vectors from the NVIDIA optical flow accelerator (faster, not identical to the CPU search).
-# false: the GPU wavefront search (exact against the CPU MAnalyse with meander=false, mt=false).
+# false: QTGMC's own GPU search, by default the tile search CudaMAnalyseP (fast, no CPU twin, not identical to the CPU
+# search); with global QTGMC_searchp = false the wavefront search CudaMAnalyse, identical to CPU QTGMC with
+# global QTGMC_cpu_wave = true (MAnalyse meander=false, mt=false).
 global uc_qtgmc_nvof = false
 
 # GPU frame-rate conversion: CudaSplatFps candidates from the NVIDIA optical flow accelerator (CudaNVOFAnalyse via

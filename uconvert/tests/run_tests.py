@@ -133,9 +133,12 @@ EXACT = {
                             's.mt_convolution(horizontal="1", vertical=uc_interlace_kernel, total=uc_interlace_divisor, Y=3, U=3, V=3)'),
     "exact_psf_gpu_16bit_444": (SRC_BC("YUV444P16"), 's.UConvertClip(720, 1280, "tff", 25, 1, gpu=true)',
                                 's.mt_convolution(horizontal="1", vertical=uc_interlace_kernel, total=uc_interlace_divisor, Y=3, U=3, V=3)'),
-    # GPU QTGMC with the exact search (uc_qtgmc_nvof = false) = CPU QTGMC
-    "exact_deint_gpu_eq_cpu": (SRC_BC("YUV422P10", 1920, 1080, n=30) + "s = s.AssumeTFF()\n",
+    # GPU QTGMC with the classic wavefront search (QTGMC_searchp = false: CudaMAnalyse, meander=false) = CPU QTGMC
+    # with its CPU twin (QTGMC_cpu_wave = true: MAnalyse meander=false, mt=false). The default GPU search, the tile
+    # search CudaMAnalyseP, has no CPU twin and is not md5-checked.
+    "exact_deint_gpu_eq_cpu": (SRC_BC("YUV422P10", 1920, 1080, n=30) + "s = s.AssumeTFF()\nglobal QTGMC_searchp = false\n",
                                's.UConvertClip(1080, 1920, out_rate_nom=50, out_rate_den=1, scan_in="tff", frc_8bit=false, gpu=true)',
+                               'global QTGMC_cpu_wave = true\n'
                                's.UConvertClip(1080, 1920, out_rate_nom=50, out_rate_den=1, scan_in="tff", frc_8bit=false, gpu=false)'),
     # uc_interlace_kernel = "" (fields without filtering) also on the GPU chain with interlaced input at the output's
     # field rate (no one-step scale + interlace, which would filter)
