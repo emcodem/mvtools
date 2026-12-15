@@ -83,9 +83,11 @@ struct Program {
 struct Grid {
   long long num0 = 0, dnum = 1, den = 1;
 };
-// Frame grid of an axis (in -> out samples); 4:2:2 chroma (luma sizes, chroma outputs); field rows of parity par.
+// Frame grid of an axis (in -> out samples); field rows of parity par.
+// chroma_grid: subsampled chroma (luma sizes, chroma outputs) whose sample k sits at luma position 2k + (site - 1) / 2:
+// site 1 = co-sited with the even luma samples (left / top), 2 = between two luma samples (centre), 3 = with the odd ones.
 Grid frame_grid(int in, int out);
-Grid chroma_grid(int in_luma, int out_luma);
+Grid chroma_grid(int in_luma, int out_luma, int site = 1);
 Grid field_grid(int in, int out_frame, int par);
 
 Program make_program(const Params& prm, const Spec& s, const Grid& g, int n_out);

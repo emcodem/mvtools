@@ -137,7 +137,7 @@ PolyPlan make_poly_plan(const design::Params& prm, const PolyOptions& o, Layout 
   const double rh = static_cast<double>(out_w) / in_w, rv = static_cast<double>(out_h) / in_h;
   const design::Spec hs = design::make_spec(prm, Kind::Horizontal, o.aperture, rh, o.h_alias);
   p.h[0] = design::make_program(prm, hs, design::frame_grid(in_w, out_w), out_w);
-  p.h[1] = c422 ? design::make_program(prm, hs, design::chroma_grid(in_w, out_w), out_w / 2) : p.h[0];
+  p.h[1] = c422 ? design::make_program(prm, hs, design::chroma_grid(in_w, out_w, o.chroma_h), out_w / 2) : p.h[0];
   if (interlaced) {
     const design::Spec vs = design::make_spec(prm, Kind::Field, o.aperture, rv, o.v_alias);
     for (int par = 0; par < 2; ++par) p.v[0][par] = design::make_program(prm, vs, design::field_grid(in_h, out_h, par), out_h / 2);
@@ -146,8 +146,11 @@ PolyPlan make_poly_plan(const design::Params& prm, const PolyOptions& o, Layout 
     p.v[0][0] = design::make_program(prm, vs, design::frame_grid(in_h, out_h), out_h);
   }
   if (layout == Layout::YUV420)
+    // site 2 keeps the frame grid of the chroma rows (the same positions, written as before)
     p.v[1][0] = design::make_program(prm, design::make_spec(prm, Kind::Progressive, o.aperture, rv, o.v_alias),
-                                     design::frame_grid(in_h / 2, out_h / 2), out_h / 2);
+                                     o.chroma_v == 2 ? design::frame_grid(in_h / 2, out_h / 2)
+                                                     : design::chroma_grid(in_h, out_h, o.chroma_v),
+                                     out_h / 2);
   else
     for (int par = 0; par < 2; ++par) p.v[1][par] = p.v[0][par];
   p.h_first = cost(p.h[0], p.v[0][0], in_w, in_h, out_w, p.rows(0), true) <

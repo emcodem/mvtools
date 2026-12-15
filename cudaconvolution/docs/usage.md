@@ -15,6 +15,16 @@ Any other ratio (e.g. 1080 -> 576 lines, 720p -> 1080i, 1920 -> 1440 columns) us
 (windowed-sinc low-passes whose cut-off follows the ratio; for interlaced output one vertical filter per field does
 the scaling and the interlace low-pass together), see "Any ratio" below.
 
+Which filters run (`CUDACONVOLUTION_LOG=1` prints the choice and the reason on stderr):
+
+| case | filters |
+|---|---|
+| both axes have an integer factor with a table in the preset (`balanced`: 1..8), chroma siting fits the tables | integer tables |
+| 4:2:2 / 4:2:0 at a factor above 1 whose chroma siting the tables do not fit (see "Chroma siting" below) | designed filters (`design`) |
+| any other ratio, or `aperture` / `h_alias` / `v_alias` given | designed filters (`design`) |
+| own kernels (`kernel`, `kernel_h`, `kernel_v`, `kernel_chroma`) | the given kernels (integer ratios only) |
+| no table for the ratio and no `design` in the preset | error naming the valid sizes |
+
 Runs on the GPU (CUDA or Vulkan) by default, or on the CPU with `cpu=true`; both give identical output.
 
 ## Requirements
@@ -169,10 +179,13 @@ CudaConvolution(width=1920, height=1080, clip_min=1, clip_max=1020)
 - Frame properties: `_FieldBased` = 2 (TFF) / 1 (BFF), 0 for progressive output; `_DurationNum` / `_DurationDen` are
   removed for interlaced output (one output frame holds two source frames); others passed through, `_ChromaLocation`
   included.
-- Chroma siting: 4:2:2 / 4:2:0 chroma is taken as MPEG-2 siting (horizontally co-sited with the even luma samples,
-  4:2:0 vertically centred between two luma rows), whatever `_ChromaLocation` says. Sources with another siting (e.g.
-  4:2:0 `top_left`, common for UHD BT.2020) get their chroma shifted by up to half a luma row when scaled; convert
-  such sources to 4:2:2 / 4:4:4 with the right siting first.
+- Chroma siting: read from `_ChromaLocation` of frame 0 (`left`, `center`, `top_left`, `top`, `bottom_left`,
+  `bottom`); without it `left` (MPEG-2: horizontally co-sited with the even luma samples, 4:2:0 vertically centred
+  between two luma rows). The designed filters place the chroma for every siting. The integer tables are made for
+  chroma co-sited with the even luma samples on both axes (4:2:2 `left`, 4:2:0 `top_left`); at a factor above 1 any
+  other siting (e.g. ordinary 4:2:0 `left`) uses the designed filters instead, so chroma stays on its luma. Factor 1
+  keeps the tables for every siting (exact). A preset without `design` keeps its tables and prints a warning on
+  stderr. `_ChromaLocation` is passed on unchanged.
 - Interlaced input: frames are taken as progressive pictures (only field-separated clips are refused). Deinterlace
   interlaced sources first.
 - Errors are never silent: if the GPU engine cannot run, `CudaConvolution()` stops with the reason and suggests `cpu=true`.
@@ -189,11 +202,12 @@ Three ways, from simple to complete:
    `kernel_v` (vertical) set the parts separately, and a part without a list keeps the preset's kernel. Parts with own
    kernels round half up with the level offset 0 (a kernel whose sum is not 1 scales the levels from black), without
    an intermediate clip. Examples (sharpen / blur at the input size): see "Sharpen and blur".
-   At a horizontal downscale factor of 2 or more on 4:2:2 / 4:2:0, a chroma kernel taken over from `kernel` /
-   `kernel_h` is centred like the luma kernel, but co-sited chroma needs its own centre: the chroma moves by up to half
-   an output luma sample. For such scaling give a `kernel_chroma` whose weights are centred (factor - 1) / 4 input
-   chroma samples left of the luma kernel's centre (factor 2: a quarter chroma sample); at factor 1 (sharpen / blur)
-   the shared kernel is right.
+   Own kernels are applied as given, each plane on its own sample grid; the chroma siting is not corrected. On
+   4:2:2 / 4:2:0 a kernel shared with chroma keeps chroma on its luma only at factor 1 with an odd tap count
+   (sharpen / blur). With scaling (factor above 1) or an even tap count the chroma moves against the luma by up to
+   half an output luma sample (e.g. factor 2 on 4:2:0 `left`: a quarter output row vertically; an even tap count at
+   factor 1: half a luma sample). The kernel is still applied, with a warning on stderr; for correct chroma give
+   `kernel_chroma`, or scale with the designed filters (`aperture`, no kernel parameters).
 
 2. **Preset JSON text in the script.** `preset` takes the JSON itself when it starts with `{` (after blanks and
    comments). AviSynth's triple-quoted strings take the quotes of JSON as they are; `//` and `/* */` comments are

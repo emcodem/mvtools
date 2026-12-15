@@ -195,8 +195,9 @@ double kernel(const Spec& s, double x) {
 }
 
 Grid frame_grid(int in, int out) { return {static_cast<long long>(in) - out, 2LL * in, 2LL * out}; }
-Grid chroma_grid(int in_luma, int out_luma) {
-  return {static_cast<long long>(in_luma) - out_luma, 4LL * in_luma, 4LL * out_luma};
+Grid chroma_grid(int in_luma, int out_luma, int site) {
+  if (site < 1 || site > 3) throw std::runtime_error("design: chroma site must be 1..3");
+  return {site * (static_cast<long long>(in_luma) - out_luma), 4LL * in_luma, 4LL * out_luma};
 }
 Grid field_grid(int in, int out_frame, int par) {
   return {(2LL * par + 1) * in - out_frame, 4LL * in, 2LL * out_frame};
