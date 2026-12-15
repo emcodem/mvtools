@@ -416,7 +416,11 @@ DTL2020, 2026-12-12T10:30:17Z: https://github.com/emcodem/mvtools/discussions/6#
 
 ### What we did and the result
 
-- See post 3. The faster alternative transforms of newer BM3DCUDA versions have not been looked at yet.
+- The adaptive KLT from this post is handled under post 3 (MDegrain4D plan, step 5).
+- The faster alternative transforms of newer BM3DCUDA versions were not on any list until 2026-12-15 and have not
+  been looked at. Now added to the same step 5 of the MDegrain4D plan: find out which transforms they use, then
+  compare them with the fixed transforms (and KLT) in the numpy prototype on the same test set.
+- Result: nothing built or measured yet.
 
 ---
 
