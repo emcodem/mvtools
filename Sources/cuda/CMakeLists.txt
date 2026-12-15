@@ -116,7 +116,9 @@ if(MVTOOLS_SLANG)
         string(REGEX REPLACE "^G1G_(ONE|TWO)\\((k_g1_plain_g_[a-z0-9_]+).*$" "\\2" _e "${_l}")
         list(APPEND _split_slang_gnsearch1g -entry ${_e})
       endforeach()
-      set(_split_args_gnsearch1g "-DTABLE=g1gen" "-DTABLE_RE=^k_g1_plain_g_")
+      # slangc writes every kernel of the file, not only the -entry ones: keep the general entry points only (the
+      # others are in the gnsearch1 units; twice they do not link)
+      set(_split_args_gnsearch1g "-DDROP=^k_" "-DKEEP=^k_g1_plain_g_" "-DTABLE=g1gen" "-DTABLE_RE=^k_g1_plain_g_")
       if(DEFINED _split_launcher_gnsearch1)
         set(_split_args_gnsearch1 "-DDROP=^k_g1_plain" "-DKEEP=^k_g1_plain(_p2)?(_[cbe])?(_x2)?(_16)?$"
           "-DTABLE=g1fix" "-DTABLE_RE=^k_g1_plain")
