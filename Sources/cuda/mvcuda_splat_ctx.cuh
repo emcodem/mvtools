@@ -202,7 +202,8 @@ namespace SPLAT_NS
     double *ptf_ = nullptr;
     cudaEvent_t out_ev_[NOUT] = {}, tf_ev_ = nullptr;
     // started frames, oldest first: download slot (pend_head_ + i) % NOUT holds the frame of source pair p = pend_p_[]
-    int pend_p_[NOUT] = {}, pend_head_ = 0, pend_n_ = 0;
+    // pend_cut_: 0 built, 1 / 2 scene cut (nothing built, the caller passes source P / N on)
+    int pend_p_[NOUT] = {}, pend_cut_[NOUT] = {}, pend_head_ = 0, pend_n_ = 0;
     CopyPool copy_pool_{ 4 };
     // copies the 3 code planes between packed (rows of row_bytes_, planes one after the other) and pitched host memory,
     // in pieces of rows over the copy pool; to_packed: planes -> packed
@@ -553,13 +554,14 @@ namespace SPLAT_NS
 
     // fields of P = p and N = p + 1, the pair statistic (sums on the device, formula on the host: the one host wait per
     // frame), the build with the adjusted phase, the output codes and the download into page-locked memory
-    // (frame_finish copies it out). With NOUT frames started already, the oldest is dropped.
+    // (frame_finish copies it out). At a scene cut nothing is built (frame_finish tells the caller to pass P or N on).
+    // With NOUT frames started already, the oldest is dropped.
     int frame_start(int p, double d, double strength, double *d_adj) override
     {
       if (pend_n_ == NOUT)
       {
         const int rc = frame_finish(nullptr, nullptr);
-        if (rc)
+        if (rc < 0)
           return rc;
       }
       int rc = fields(p);
@@ -575,9 +577,18 @@ namespace SPLAT_NS
       if (wait(tf_ev_))
         return -2;
       const double *hr = ptf_;
-      const double dd = splat::phase_pull_from_rows(pull_sums(cfg_, w, h, hr), d, strength, cfg_, nullptr);
+      bool cut = false;
+      const double dd = splat::phase_pull_from_rows(pull_sums(cfg_, w, h, hr), d, strength, cfg_, nullptr, &cut);
       if (d_adj)
         *d_adj = dd;
+      if (cut)
+      {
+        const int k = (pend_head_ + pend_n_) % NOUT;
+        pend_p_[k] = p;
+        pend_cut_[k] = dd > 0.5 ? 2 : 1;
+        pend_n_++;
+        return 0;
+      }
       // fast variant: both builds and the mix in one pass where the settings allow it
       // (the builds get the pyramids, so the pictures are not read)
 #ifndef SPLAT_EXACT
@@ -605,11 +616,12 @@ namespace SPLAT_NS
       if (cudaPeekAtLastError() != cudaSuccess)
         return -2;
       pend_p_[k] = p;
+      pend_cut_[k] = 0;
       pend_n_++;
       return 0;
     }
 
-    // the oldest started frame into out (null: dropped)
+    // the oldest started frame into out (null: dropped); 1 / 2 for a scene cut (out is not written)
     int frame_finish(void *const out[3], const int out_pitch_bytes[3]) override
     {
       if (!pend_n_)
@@ -617,6 +629,11 @@ namespace SPLAT_NS
       const int k = pend_head_, p = pend_p_[k];
       pend_head_ = (k + 1) % NOUT;
       pend_n_--;
+      if (pend_cut_[k])
+      {
+        trim(fld_, p, spare_fld_);
+        return pend_cut_[k];
+      }
       if (wait(out_ev_[k]))
         return -2;
       if (out)

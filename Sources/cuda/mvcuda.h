@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 38
+#define MVCUDA_API_VERSION 39
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -746,7 +746,8 @@ MVCUDA_API int mvcuda_splat_ctx_source(void *ctx, int q, const void *const plane
 // halves, so the caller can stage the next source picture while the device builds this frame. Needs the sources p - 1
 // (when p > 0) .. p + 2 (-4 when one is missing). d_adj (or null): the phase after the temporal fallback (strength:
 // Config::pull_strength, 0 = off; at a scene cut it is 0 or 1). frame_start queues the frame (returns after the
-// temporal-fallback formula), frame_finish waits for the oldest started frame and writes it (out null: dropped).
+// temporal-fallback formula), frame_finish waits for the oldest started frame and writes it (out null: dropped). At a
+// scene cut no picture is built: frame_finish writes nothing and returns 1 (pass source p on) or 2 (source p + 1).
 // mvcuda_splat_ctx_source may be called in between, and a second frame may be started before the first is finished
 // (the device builds it while the caller hands on the first; a third start drops the oldest); frame_finish without a
 // started frame returns -4.

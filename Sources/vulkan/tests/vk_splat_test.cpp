@@ -95,8 +95,11 @@ int main(int argc, char **argv)
       void *p[3];
       planes(&out[(size_t)(2 * done + 1) * fbytes], p);
       const int rc = mvcuda_splat_ctx_frame_finish(ctx, p, pitch);
+      // 1 / 2: a scene cut, the frame is source picture done / done + 1
+      if (rc == 1 || rc == 2)
+        std::memcpy(&out[(size_t)(2 * done + 1) * fbytes], &in[(size_t)(done + rc - 1) * fbytes], fbytes);
       done++;
-      return rc;
+      return rc > 0 ? 0 : rc;
     };
     int rc = 0;
     // frames 2p (copies) and 2p + 1 (phase 0.5 between p and p + 1, which needs p + 2 too): pairs 0 .. N - 3

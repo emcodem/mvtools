@@ -35,7 +35,7 @@ the input format).
    set); where one side matches much worse than the other (an object covers or uncovers the background), that side
    takes the other side's vector.
 3. **Fallbacks.** Where the vector field is locally inconsistent, the cells are blended towards the plain pictures. At
-   a scene cut (the two pictures do not match at all) the output repeats the nearer source picture. Where the vectors
+   a scene cut (the two pictures do not match at all) the nearer source frame is passed on unchanged. Where the vectors
    of a pair match badly over the middle of the picture (fast, detailed content: sport, crowds, water), a temporal
    fallback moves the output time towards the nearer picture: a picture close to a real one is cleaner than a wrong
    in-between.

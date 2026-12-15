@@ -401,11 +401,15 @@ namespace
       return r;
     }
 
-    // pair statistic, build and output conversion of an in-between frame: forward field of P, backward field of N, adjusted phase, build, codes
+    // pair statistic, build and output conversion of an in-between frame: forward field of P, backward field of N,
+    // adjusted phase, build, codes. At a scene cut the nearer source frame is passed on unchanged, like a copy frame.
     virtual PVideoFrame built(const PlanEntry &e, IScriptEnvironment *env)
     {
       const std::shared_ptr<Fields> fp = fields(e.p, env), fn = fields(e.p + 1, env);
-      const double d = phase_pull_adjust(fp->fwd, fn->bwd, (double)e.dnum / (double)e.dden, strength_, cfg_);
+      PullInfo pi;
+      const double d = phase_pull_adjust(fp->fwd, fn->bwd, (double)e.dnum / (double)e.dden, strength_, cfg_, &pi);
+      if (pi.cut)
+        return src_frame(d > 0.5 ? e.p + 1 : e.p, env);
       const std::shared_ptr<Source> P = source(e.p, env), N = source(e.p + 1, env);
       Pic3 built_exact;
       if (fast_)
@@ -635,7 +639,7 @@ namespace
       }
       // picture P (the properties of the output) before the look-ahead: on a down-conversion the look-ahead reads
       // sources up to p + 5 and more, which would drop P from the held frames and make this a step back in the source
-      PVideoFrame src = src_frame(e.p, env);
+      PVideoFrame src = src_frame(e.p, env), srcN = src_frame(e.p + 1, env); // N: passed on at a scene cut
       // the same for the copy frames up to the next built one (asked for right after this frame)
       ahead_.clear();
       for (int j = e.k + 1; j <= std::min(e.k + 3, vi.num_frames - 1) && plan_[j].kind != PlanEntry::Built; j++)
@@ -669,6 +673,9 @@ namespace
       // the oldest started frame is e (frames are finished in the order they were started)
       started_.pop_front();
       const int rc = lib.frame_finish(ctx_, ptr, pitch);
+      // 1 / 2: a scene cut, nothing was built; source P / N passes on unchanged (as a copy frame)
+      if (rc == 1 || rc == 2)
+        return rc == 1 ? src : srcN;
       if (rc)
         env->ThrowError("CudaSplatFps: %s error %d while building frame %d", lib.lib_name.c_str(), rc, e.k);
       return dst;
