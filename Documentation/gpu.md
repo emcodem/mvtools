@@ -332,7 +332,8 @@ int divide, int dct, bool temporal, bool trymany, int blksizeV, int overlapV, bo
 
 The parallel block search (GPU only, `MAnalyseP` is an alias): every block of a level is searched at the same time,
 with the level above's vectors as candidates instead of the same level's left / top neighbours of a search in scan
-order. The parameters mean the same as in `MAnalyse`, except: defaults `blksize=16`, `overlap=8`, `chroma=false`;
+order. The parameters mean the same as in `MAnalyse`, except: defaults `blksize=16`, `overlap` 8 for `blksize` 16 and 32
+and half of `blksize` otherwise (`overlapV`: `overlap` when given, else the same rule for `blksizeV`), `chroma=false`;
 `threads` is ignored; `batch=true` runs the backward and forward searches of a frame pair in one call; `debug=true`
 prints timings. Settings the GPU cannot do are a creation error (there is no CPU path): `dct` 1 .. 4, 4:1:1 / 4:4:0
 with `chroma=true`.

@@ -585,7 +585,7 @@ AVSValue __cdecl Create_MDegrainN(AVSValue args, void* user_data, IScriptEnviron
       );
     }
   }
-  // Standard MDegrainN (CudaMDegrainN: its own GPU path, tr up to 10)
+  // Standard MDegrainN (CudaMDegrainN: its own GPU path, tr up to 6)
   if (!degrain)
     degrain = new MDegrainN(
     source,                  // source

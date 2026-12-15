@@ -779,7 +779,7 @@ MDegrainN::MDegrainN(
     _gpu_hpad = nSuperHPad;
     _gpu_vpad = nSuperVPad;
     GpuCheck c("CudaMDegrainN", "MDegrainN");
-    c.need(_trad >= 1 && _trad <= MVCUDA_MAX_DEGRAIN, "only tr 1 to 10")
+    c.need(_trad >= 1 && _trad <= MVCUDA_DEGRAIN_TR_MAX, "only tr 1 to 6")
       .need(_super_lite, "the super clip must come from CudaMSuper")
       .need(!_edge_blocks, "vectors of an MSuper with edgepad are not supported")
       .need(pixelsize_super == 1 || pixelsize_super == 2, "only 8 to 16 bit integer formats")
@@ -873,7 +873,7 @@ int MDegrainN::gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader *ou
   }
 }
 
-// Frame n on the GPU: the MDegrain1..6 kernel (any radius up to MVCUDA_MAX_DEGRAIN), the per-block weights computed here
+// Frame n on the GPU: the MDegrain1..6 kernel (radius up to MVCUDA_DEGRAIN_TR_MAX), the per-block weights computed here
 // exactly as the CPU path does (use_block_y / use_block_uv + norm_weights), 0 and the token in h, else the CPU path.
 // Vector clip k of the multi clip: even k = backward (isb) of radius k / 2 + 1, odd k = forward.
 int MDegrainN::gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, ::PVideoFrame *props_src)

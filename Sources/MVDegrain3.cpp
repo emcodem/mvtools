@@ -518,7 +518,7 @@ MVDegrainX::MVDegrainX(
     _gpu_hpad = nSuperHPad;
     _gpu_vpad = nSuperVPad;
     GpuCheck c(names[ni], cpu_names[ni]);
-    c.need(level >= 1 && level <= MVCUDA_MAX_DEGRAIN, "only radius 1 to 6")
+    c.need(level >= 1 && level <= MVCUDA_DEGRAIN_TR_MAX, "only radius 1 to 6")
       .need(_super_lite, "the super clip must come from CudaMSuper")
       .need(!_edge_blocks, "vectors of an MSuper with edgepad are not supported")
       .need(pixelsize_super == 1 || pixelsize_super == 2, "only 8 to 16 bit integer formats")

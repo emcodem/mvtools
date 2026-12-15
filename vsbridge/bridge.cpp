@@ -798,6 +798,7 @@ struct FuncDef
 {
   std::string name;
   std::string params;
+  const void *owner = nullptr; // AvisynthPluginInit3 of the plugin that registered it
   IScriptEnvironment::ApplyFunc apply;
   void *user_data;
   std::vector<ArgDef> args;
@@ -838,6 +839,7 @@ public:
   // set while a plugin's AvisynthPluginInit3 runs; its functions are registered with VS after it returns
   VSPlugin *reg_plugin = nullptr;
   const VSPLUGINAPI *reg_api = nullptr;
+  const void *reg_init3 = nullptr;
   std::vector<FuncDef *> reg_pending;
 
   ~BridgeEnv() override {}
@@ -2499,15 +2501,23 @@ void __stdcall BridgeEnv::AddFunction(const char *name, const char *params, Appl
     fprintf(stderr, "mvtools_vsbridge: %s not registered: %s\n", name, err.c_str());
     return;
   }
+  d->owner = reg_init3;
   FuncDef *dp = d.get();
   {
     std::lock_guard<std::mutex> l(g_funcs_mutex);
     auto &slot = g_funcs[lower(name)];
     if (slot)
-      return; // first registration wins (Invoke target); VS functions are per plugin anyway
-    slot = d.release();
+    {
+      // first registration wins (Invoke target). The same plugin registers its functions again for every further VS
+      // core of the process: they go to that core with the first definition (also kept by the core before).
+      if (!reg_init3 || slot->owner != reg_init3)
+        return;
+      dp = slot;
+    }
+    else
+      slot = d.release();
   }
-  if (reg_api && reg_plugin)
+  if (reg_api && reg_plugin && std::find(reg_pending.begin(), reg_pending.end(), dp) == reg_pending.end())
     reg_pending.push_back(dp);
 }
 
@@ -2567,6 +2577,7 @@ MVBRIDGE_EXPORT int mvbridge_register_functions(int abi, VSPlugin *plugin, const
   install_crash_handler();
   g_env.reg_plugin = plugin;
   g_env.reg_api = vspapi;
+  g_env.reg_init3 = init3;
   int r = 0;
   g_env.reg_pending.clear();
   try
@@ -2586,6 +2597,7 @@ MVBRIDGE_EXPORT int mvbridge_register_functions(int abi, VSPlugin *plugin, const
   }
   g_env.reg_plugin = nullptr;
   g_env.reg_api = nullptr;
+  g_env.reg_init3 = nullptr;
   g_env.reg_pending.clear();
   return r;
 }

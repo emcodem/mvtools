@@ -834,8 +834,9 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   // [debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b[scaleCSAD]i
   // [truemotion]b[levels]i[divide]i[dct]i[temporal]b[trymany]b[blksizeV]i[overlapV]i[trymanyall]b[finepasses]i
   // (threads: ignored, kept so that old scripts load)
-  // defaults as MAnalyse, except blksize 16 / overlap 8 (blksizeV / overlapV default to blksize / overlap as MAnalyse;
-  // geometries: see mvcuda_gn_geometry_ok)
+  // defaults as MAnalyse, except blksize 16 and overlap: 8 for blksize 16 and 32, else half of blksize (the geometries
+  // allow 0, a quarter or a half of the block size: see mvcuda_gn_geometry_ok); blksizeV defaults to blksize, overlapV to
+  // overlap when that is given (as MAnalyse), else to the same rule for blksizeV
   // and chroma=false; truemotion=false changes the defaults of lambda, lsad, pnew (and so pzero), plevel and global as
   // MAnalyse
   // dct: 0 and 5 .. 10 (1 .. 4 are errors, see the constructor); trymany, trymanyall as MAnalyse; finepasses: refinement
@@ -843,13 +844,16 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   const int blksize = args[3].AsInt(16);
   const int blksizeV = args[30].AsInt(blksize);
   const bool tm = args[24].AsBool(true);
+  auto overlap_default = [](int b) { return b == 16 || b == 32 ? 8 : b / 2; };
+  const int overlap = args[4].AsInt(overlap_default(blksize));
+  const int overlapV = args[31].AsInt(args[4].Defined() ? overlap : overlap_default(blksizeV));
   const int pnew = args[7].AsInt(tm ? 50 : 0);
   return new MVAnalyseP(
     args[0].AsClip(),
     args[1].AsBool(false),                       // isb
     args[2].AsInt(1),                            // delta
     blksize,
-    args[4].AsInt(8),                            // overlap
+    overlap,
     args[5].AsInt(tm ? 1000 * blksize * blksizeV / 64 : 0), // lambda
     args[6].AsInt(tm ? 1200 : 400),              // lsad
     pnew,
@@ -871,7 +875,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[25].AsInt(0),                           // levels (as MAnalyse: 0 all, < 0 all but that many coarsest)
     args[26].AsInt(0),                           // divide (0, 1, 2 as MAnalyse)
     blksizeV,
-    args[31].AsInt(args[4].AsInt(8)),            // overlapV (as MAnalyse: overlap)
+    overlapV,
     args[28].AsBool(false),                      // temporal (see MVAnalyseP::GetFrame)
     args[27].AsInt(0),                           // dct (0 SAD, 5 SATD, 6 .. 10 mixed)
     args[29].AsBool(false),                      // trymany

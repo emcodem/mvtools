@@ -65,8 +65,9 @@ namespace
     int frame, MvCudaTokenHeader *out)
   {
     if (!g || (!blocks && !(MODE == 1 && vec && L <= 6)) || !out || g->n_blk_x < 1 || g->n_blk_y < 1 || g->blk_x < 1 || g->blk_y < 1 || g->ov_x >= g->blk_x || g->ov_y >= g->blk_y
-      || ((g->ov_x || g->ov_y) && (!g->win_luma)) || (g->pel != 1 && g->pel != 2) || g->hpad < 0 || g->vpad < 0 || nref < 1 || nref > MAXR)
-      return -4;
+      || ((g->ov_x || g->ov_y) && (!g->win_luma)) || (g->pel != 1 && g->pel != 2) || g->hpad < 0 || g->vpad < 0 || nref < 1 || nref > MAXR
+      || (MODE == 1 && (L < 1 || L > MVCUDA_DEGRAIN_TR_MAX)))
+      return -4; // (also all that mvc_slang_comp::blocks refuses: it runs inside pipe_submit, where its result is lost)
     if (!mvc::use_device())
       return -1;
     auto fs = mvc::frame_get(t_src), ff = mvc::frame_get(t_fill);
@@ -341,7 +342,7 @@ extern "C" int mvcuda_compensate(const MvCudaBlockGeom *g, unsigned long long sr
 extern "C" int mvcuda_degrain(const MvCudaBlockGeom *g, int level, unsigned long long src, const unsigned long long *ref_b,
   const unsigned long long *ref_f, const int *blocks, int plane_mask, unsigned long long producer, int frame, MvCudaTokenHeader *out)
 {
-  if (level < 1 || level > MVCUDA_MAX_DEGRAIN || !ref_b || !ref_f)
+  if (level < 1 || level > MVCUDA_DEGRAIN_TR_MAX || !ref_b || !ref_f)
     return -4;
   unsigned long long refs[MAXR];
   for (int k = 0; k < level; k++)
