@@ -284,7 +284,7 @@ namespace nvhw
         return NVHW_FAILED;
       }
       std::string e;
-      nvhw_ofa::Session *ses = nvhw_ofa::acquire(c->width, c->height, c->preset, e);
+      nvhw_ofa::Session *ses = nvhw_ofa::acquire(c->width, c->height, c->preset, c->sessions, c->wait_ms, e);
       if (!ses)
       {
         put(err, err_len, e);
@@ -378,7 +378,7 @@ namespace nvhw
         return NVHW_FAILED;
       }
       std::string e;
-      nvhw_enc::Session *ses = nvhw_enc::acquire(cfg, e);
+      nvhw_enc::Session *ses = nvhw_enc::acquire(cfg, c->sessions, c->wait_ms, e);
       if (!ses)
       {
         put(err, err_len, e);

@@ -246,7 +246,7 @@ namespace mvc_hw
     return NVHW_OK;
   }
 
-  int nvof_run(OfLease &l, int preset, std::string &err)
+  int nvof_run(OfLease &l, int preset, int sessions, int wait_ms, std::string &err)
   {
     Slot *s = (Slot *)l.priv;
     if (!s)
@@ -255,6 +255,8 @@ namespace mvc_hw
     c.width = l.width;
     c.height = l.height;
     c.preset = preset;
+    c.sessions = sessions;
+    c.wait_ms = wait_ms;
     for (int i = 0; i < 2; i++)
     {
       c.in[i].mem_id = s->mem_id;

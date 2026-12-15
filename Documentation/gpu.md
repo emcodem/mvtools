@@ -11,7 +11,7 @@ This page covers the GPU part of this mvtools build (Vulkan by default; the func
 Until 2026-11-02 the mvtools2 GPU paths were switched on with a `gpu=true` parameter on MSuper, MAnalyse, ...; that
 parameter is gone. MSuper, MAnalyse and the other M* functions are the CPU filters, as upstream.
 
-This page describes what the functions do now (library API version 39). Design notes for developers:
+This page describes what the functions do now (library API version 40). Design notes for developers:
 `docs/dev/ARCHITECTURE.md`.
 
 ## Principles
@@ -31,7 +31,8 @@ This page describes what the functions do now (library API version 39). Design n
   CPU and uploaded; the result is the same either way.
   Set `MVTOOLS_GPU_LOG=1` (mvtools2) or `CUDAFILTERS_LOG=1` (cudafilters) to see on stderr which path every filter takes.
 - **One exception: `CudaNVOFAnalyse`.** It is not a GPU version of a CPU filter but another motion search (NVIDIA's
-  optical flow accelerator), so its vectors match no CPU result. Use it only where that is wanted (see below).
+  optical flow accelerator), so its vectors match no CPU result. Use it only where that is wanted (see below). It has
+  no CPU fallback at all (as nvencmv's CudaNVENCAnalyse): `cuda_cpu_fallback` does not apply to it.
 
 ## Installation
 
@@ -622,7 +623,7 @@ The tables are made by running that chain once on a 256 x 256 (10 bit: 1024 x 10
 
 ### Motion vectors from the optical flow accelerator
 
-#### CudaNVOFAnalyse(clip c, bool isb, int delta, int blksize, int blksizeV, int overlap, int overlapV, int pel, int hpad, int vpad, bool chroma, int preset)
+#### CudaNVOFAnalyse(clip c, bool isb, int delta, int blksize, int blksizeV, int overlap, int overlapV, int pel, int hpad, int vpad, bool chroma, int preset, int sessions, float session_wait)
 
 A vector clip in MAnalyse's format (accepted by MRecalculate, MFlowFps, MDegrain, MCompensate) from NVIDIA's optical flow
 accelerator (NVOFA, `nvofapi64.dll` of the driver; Turing or newer). It takes the plain clip, not a super clip: no MSuper
@@ -633,15 +634,16 @@ motion better (fast pans) and minimises SAD less than MAnalyse. Made for uc_FRC'
 
 Defaults: `isb` false, `delta` 1, `blksize` 16, `blksizeV` = blksize (MAnalyse's sizes), `overlap` 0, `overlapV` =
 overlap, `pel` 2 (1 or 2), `hpad` / `vpad` 16 (must be those of the MSuper used downstream), `chroma` true, `preset` 2
-(1 fast, 2 medium, 3 slow). Planar YUV or Y, 8 to 16 bit. Frames without a reference get invalid vectors, as MAnalyse.
+(1 fast, 2 medium, 3 slow), `sessions` 0 (NVOFA sessions in the process at most, for all instances together: the
+largest value asked for counts; 0 = no limit, one per thread that runs a frame), `session_wait` 10 (seconds a call
+keeps trying when the driver refuses a session and none of this size and preset is open; then an error). Planar YUV or
+Y, 8 to 16 bit. Frames without a reference get invalid vectors, as MAnalyse.
 
-Fallback: without NVOFA (or with `MVTOOLS_GPU_DISABLE`) the function stops at creation; with `cuda_cpu_fallback` it
-returns `MAnalyse(MSuper(c, pel, hpad, vpad, chroma), isb, delta, blksize, blksizeV, overlap, overlapV, truemotion=true,
-chroma)`. mvtools2.dll must be loaded (checked at creation, also when NVOFA is used: it makes the frames NVOFA fails
-on). A format NVOFA cannot take (it needs planar YUV or Y, 8 to 16 bit, chroma subsampling 1 or 2, at least 68 bytes
-wide) is handled the same way: MAnalyse with `cuda_cpu_fallback`, else a creation error. Use `CudaNVOFAvailable()` to
-choose a branch in the script instead. A single
-frame NVOFA fails on gets that MAnalyse's level-0 vectors.
+No CPU fallback: without NVOFA (or with `MVTOOLS_GPU_DISABLE`), or for a format NVOFA cannot take (it needs planar YUV
+or Y, 8 to 16 bit, chroma subsampling 1 or 2, at least 68 bytes wide), the function stops at creation, also with
+`cuda_cpu_fallback`. A frame NVOFA cannot make (no session within `session_wait`, an accelerator error) stops the
+script with an error naming the frame; the library's `mvcuda nvof: ...` line on stderr has the driver's message. Use
+`CudaNVOFAvailable()` to choose another search in the script.
 
 #### CudaNVOFAvailable()
 

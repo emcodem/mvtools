@@ -515,7 +515,7 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   env->AddFunction("CudaQtgmcBackBlend", "c[lossed]c[src_width]f[src_height]f[edi]c[fComp1]c[bComp1]c[fComp3]c[bComp3]c[nref]i[sovs]i", Create_CudaQtgmcBackBlend, 0);
   env->AddFunction("CudaQtgmcAddNoise", "c[noise]c[expr]s[use_expr]i[clamp_float]b[lutUV]i[addUV]i", Create_CudaQtgmcAddNoise, 0);
   env->AddFunction("CudaQtgmcBinomial0", "c[luma_threshold]i[chroma_threshold]i[scenechange]i[chroma]b", Create_CudaQtgmcBinomial0, 0);
-  env->AddFunction("CudaNVOFAnalyse", "c[isb]b[delta]i[blksize]i[blksizeV]i[overlap]i[overlapV]i[pel]i[hpad]i[vpad]i[chroma]b[preset]i", Create_CudaNVOFAnalyse, 0);
+  env->AddFunction("CudaNVOFAnalyse", "c[isb]b[delta]i[blksize]i[blksizeV]i[overlap]i[overlapV]i[pel]i[hpad]i[vpad]i[chroma]b[preset]i[sessions]i[session_wait]f", Create_CudaNVOFAnalyse, 0);
   env->AddFunction("CudaNVOFAvailable", "", Create_CudaNVOFAvailable, 0);
   gpudev::register_functions(env); // GpuDevice, GpuDeviceList (as mvtools2: the GPU of the process)
   return "cudafilters: GPU filters for AviSynth+ (token frames through mvtools_cuda.dll)";

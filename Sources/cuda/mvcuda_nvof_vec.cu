@@ -98,7 +98,7 @@ static int nvof_dev(const MvCudaSuperParams *sp, const MvCudaNvofParams *np, con
   });
   if (!rc)
   {
-    const int r = mvc_hw::nvof_run(lease, np->preset, err);
+    const int r = mvc_hw::nvof_run(lease, np->preset, np->sessions, np->wait_ms, err);
     if (r)
     {
       fprintf(stderr, "mvcuda nvof: %s\n", err.c_str());

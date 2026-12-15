@@ -16,6 +16,7 @@
 #include "dyn_lib.h"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -50,14 +51,11 @@ namespace nvhw_enc
     int g_avail[2] = { -1, -1 }; // available() per codec (under g_mutex; reset by shutdown)
     std::string g_avail_why[2];
 
+    int g_cap = 0; // the largest session count a call asked for (under g_mutex); 0: none asked yet
+
     int pool_cap()
     {
-      static const int cap = [] {
-        const char *e = std::getenv("MVTOOLS_NVENC_SESSIONS");
-        const int v = e ? std::atoi(e) : 0;
-        return v > 0 ? v : 4;
-      }();
-      return cap;
+      return g_cap > 0 ? g_cap : 4;
     }
 
     bool load_locked()
@@ -365,74 +363,82 @@ namespace nvhw_enc
     }
   }
 
-  Session *acquire(const Config &c, std::string &err)
+  Session *acquire(const Config &c, int sessions, int wait_ms, std::string &err)
   {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms > 0 ? wait_ms : 0);
     std::unique_lock<std::mutex> lk(g_mutex);
     if (!load_locked())
     {
       err = g_load_err;
       return nullptr;
     }
+    if (sessions > g_cap)
+      g_cap = sessions;
     for (;;)
     {
-      for (Session *s : g_pool)
+      for (;;)
       {
-        Priv *p = (Priv *)s->priv;
-        if (!p->busy && s->cfg == c)
+        for (Session *s : g_pool)
         {
-          p->busy = true;
-          return s;
+          Priv *p = (Priv *)s->priv;
+          if (!p->busy && s->cfg == c)
+          {
+            p->busy = true;
+            return s;
+          }
         }
-      }
-      if (g_open < pool_cap())
-        break;
-      // The cap is reached. Free an idle session of another configuration only while this configuration has no session
-      // or clearly fewer than that one; else wait for a session to come free. Two configurations used in turn by many
-      // threads (CudaNVENCAnalyse temporal=true: a pass without hints, then one with hints) then settle on a share of
-      // the pool each instead of destroying and opening encoders on every call.
-      auto count = [](const Config &k) {
-        int n = 0;
-        for (Session *o : g_pool)
-          n += o->cfg == k ? 1 : 0;
-        return n;
-      };
-      const int mine = count(c);
-      size_t victim = g_pool.size();
-      int victim_n = 0;
-      for (size_t i = 0; i < g_pool.size(); i++)
-      {
-        Session *s = g_pool[i];
-        if (((Priv *)s->priv)->busy)
-          continue;
-        const int n = count(s->cfg);
-        if ((mine == 0 || n > mine + 1) && n > victim_n)
+        if (g_open < pool_cap())
+          break;
+        // The cap is reached. Free an idle session of another configuration only while this configuration has no session
+        // or clearly fewer than that one; else wait for a session to come free. Two configurations used in turn by many
+        // threads (CudaNVENCAnalyse temporal=true: a pass without hints, then one with hints) then settle on a share of
+        // the pool each instead of destroying and opening encoders on every call.
+        auto count = [](const Config &k) {
+          int n = 0;
+          for (Session *o : g_pool)
+            n += o->cfg == k ? 1 : 0;
+          return n;
+        };
+        const int mine = count(c);
+        size_t victim = g_pool.size();
+        int victim_n = 0;
+        for (size_t i = 0; i < g_pool.size(); i++)
         {
-          victim = i;
-          victim_n = n;
+          Session *s = g_pool[i];
+          if (((Priv *)s->priv)->busy)
+            continue;
+          const int n = count(s->cfg);
+          if ((mine == 0 || n > mine + 1) && n > victim_n)
+          {
+            victim = i;
+            victim_n = n;
+          }
         }
+        if (victim < g_pool.size())
+        {
+          Session *s = g_pool[victim];
+          g_pool.erase(g_pool.begin() + (std::ptrdiff_t)victim);
+          g_open--;
+          destroy(s);
+        }
+        if (g_open < pool_cap())
+          break;
+        g_cv.wait(lk);
       }
-      if (victim < g_pool.size())
+      g_open++;
+      lk.unlock();
+      Session *s = create(c, err);
+      lk.lock();
+      if (s)
       {
-        Session *s = g_pool[victim];
-        g_pool.erase(g_pool.begin() + (std::ptrdiff_t)victim);
-        g_open--;
-        destroy(s);
+        ((Priv *)s->priv)->busy = true;
+        g_pool.push_back(s);
+        return s;
       }
-      if (g_open < pool_cap())
-        break;
-      g_cv.wait(lk);
-    }
-    g_open++;
-    lk.unlock();
-    Session *s = create(c, err);
-    lk.lock();
-    if (!s)
-    {
       g_open--;
       g_cv.notify_all();
       // the driver refused one more session (its session limit, sessions of other applications, memory) while
-      // sessions of this configuration are open: this call waits for one of them instead of failing (a failed call
-      // takes the CPU search, whose vectors differ from those of the neighbouring frames)
+      // sessions of this configuration are open: this call waits for one of them
       for (;;)
       {
         bool any = false;
@@ -448,13 +454,25 @@ namespace nvhw_enc
             }
           }
         if (!any)
-          return nullptr;
+          break;
         g_cv.wait(lk);
       }
+      // no session of this configuration at all: other programs hold the driver's sessions, or memory is short. Try again
+      // until the caller's wait time is over (a session that comes free in the meantime is taken at the top).
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline)
+      {
+        if (wait_ms > 0)
+        {
+          char t[32];
+          std::snprintf(t, sizeof t, "%.1f", wait_ms / 1000.0);
+          err = std::string("no NVENC encoder session within ") + t + " s (the driver's session limit may be used by other "
+            "programs): " + err;
+        }
+        return nullptr;
+      }
+      g_cv.wait_until(lk, std::min(deadline, now + std::chrono::milliseconds(200)));
     }
-    ((Priv *)s->priv)->busy = true;
-    g_pool.push_back(s);
-    return s;
   }
 
   int run(Session *s, int cur, int ref, int mode, const Mv *hints, Mv *out, std::string &err)
@@ -463,9 +481,10 @@ namespace nvhw_enc
     const Config &c = s->cfg;
     if (cur < 0 || ref < 0 || cur > c.slots || ref > c.slots)
       return -4;
-    if (mode == 2 && p->enc && p->used && cur != c.slots)
+    if (mode == 2 && cur != c.slots)
     {
-      // reset: a run on the flat picture first, so the encoder's predictors are the same (zero) field for every call
+      // reset: a run on the flat picture first, so the encoder's predictors are the same (zero) field for every call,
+      // also the first call of a new or re-opened encoder (else that call's output depends on which session it gets)
       std::vector<Mv> dummy((size_t)s->gw * s->gh);
       const int r = run(s, c.slots, c.slots, 0, nullptr, dummy.data(), err);
       if (r)
@@ -637,7 +656,7 @@ namespace nvhw_enc
     c.height = 128;
     c.hevc = hevc;
     std::string e;
-    Session *s = acquire(c, e);
+    Session *s = acquire(c, 0, 0, e);
     std::lock_guard<std::mutex> lk(g_mutex);
     if (s)
     {

@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 39
+#define MVCUDA_API_VERSION 40
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -266,6 +266,8 @@ typedef struct
   int n_blk_x, n_blk_y;                   // number of blocks (MAnalyse's formula)
   int chroma_sad_scale;                   // effective chroma SAD scale (>0 shift right, <0 shift left), as MAnalyse's
   int preset;                             // NVOFA performance level: 1 fast, 2 medium, 3 slow
+  int sessions;                           // NVOFA sessions in the process at most (largest asked wins; 0: no limit)
+  int wait_ms;                            // wait for a session the driver refuses this long, then fail (API 40)
 } MvCudaNvofParams;
 
 // One vector field from the source picture (src_token) to the reference picture (ref_token), device frames of the
@@ -306,6 +308,8 @@ typedef struct
   int hints;      // external hint candidates per 16x16 macroblock in `hints` (H.264, 0..4; 0: none)
   int sad_chroma; // 1: chroma in the SADs (output, and selection; with channels > 0 the selection always uses chroma);
                   // sp->chroma only says the chroma planes are there
+  int sessions;   // encoder sessions in the process at most (all instances; the largest asked wins; 0: 4) (API 40)
+  int wait_ms;    // wait for a session the driver refuses (its limit, used by other programs) this long, then fail
 } MvCudaNvencParams;
 
 // The grid of the ME picture for a source of width x height: cells of 8 (half: 16) source pixels.

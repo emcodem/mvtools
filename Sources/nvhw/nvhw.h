@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NVHW_API_VERSION 1
+#define NVHW_API_VERSION 2
 
 enum { NVHW_OK = 0, NVHW_UNAVAILABLE = -1, NVHW_FAILED = -2, NVHW_BAD_ARGS = -4, NVHW_UNKNOWN_ID = -5 };
 enum { NVHW_KIND_NVOF = 0, NVHW_KIND_NVENC_H264 = 1, NVHW_KIND_NVENC_HEVC = 2 };
@@ -50,6 +50,9 @@ typedef struct {
   NvhwPlane in[2];             // [0] input frame (source), [1] reference: 8-bit grey, width x height
   NvhwPlane flow;              // out: gw x gh (int16 x, int16 y) S10.5, 4-byte cells
   NvhwSync sync;
+  int sessions;                // at most this many NVOFA sessions in the process (all calls; the largest asked
+                               // wins, 0 = no limit)
+  int wait_ms;                 // how long a call waits for a session the driver refuses (other programs), then fails
 } NvhwNvofCall;
 
 typedef struct {
@@ -62,6 +65,8 @@ typedef struct {
   const int16_t *hint_xy;      // hints * mbw * mbh (x, y) pairs or NULL (forward runs only, as today)
   int16_t *fields;             // out (host): (nch + swap) * gw * gh (x, y) pairs, quarter pel, raw (swap run NOT negated)
   int fields_words;            // capacity of fields in int16 values (2 per (x, y) pair)
+  int sessions;                // at most this many encoder sessions in the process (all calls; the largest asked wins)
+  int wait_ms;                 // how long a call waits for a session the driver refuses (other programs), then fails
 } NvhwNvencCall;
 
 typedef struct {

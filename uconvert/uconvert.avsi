@@ -604,12 +604,16 @@ function uc_FRCGpu(clip c, int num, int den)
     m = m.Is420 && uc_PropInt(m, "_ChromaLocation", 0) >= 2 ? m.propSet("_ChromaLocation", 0) : m
     nvof = uc_frc_nvof && uc_NvofOk()
     nvenc = !nvof && uc_frc_nvenc && uc_NvencOk()
-    # NVOFA / NVENC: 4x4 blocks match SplatFps' grid; hpad / vpad 64 limit the vectors to 64 pixels per frame
-    vec = nvof ? MSplatVectors(m.CudaNVOFAnalyse(isb=true, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64),
-    \                          m.CudaNVOFAnalyse(isb=false, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64))
-    \   : nvenc ? MSplatVectors(m.CudaNVENCAnalyse(isb=true, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64),
-    \                           m.CudaNVENCAnalyse(isb=false, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64))
+    # NVOFA / NVENC: 4x4 blocks match SplatFps' grid; hpad / vpad 64 limit the vectors to 64 pixels per frame.
+    # CudaSplatFps and MSplatVectors take frames one at a time, so each hardware call would wait for the previous one:
+    # Prefetch(4) on each analysis and on the vectors keeps several calls in flight (RTX 5090 1080p59.94 -> 50 10-bit
+    # 4:2:2: 96 -> 265 fps, RTX 4060 Ti 43 -> 139 fps; the vectors are the same).
+    vec = nvof ? MSplatVectors(m.CudaNVOFAnalyse(isb=true, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64).Prefetch(4),
+    \                          m.CudaNVOFAnalyse(isb=false, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64).Prefetch(4))
+    \   : nvenc ? MSplatVectors(m.CudaNVENCAnalyse(isb=true, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64).Prefetch(4),
+    \                           m.CudaNVENCAnalyse(isb=false, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64).Prefetch(4))
     \   : Undefined()
+    vec = nvof || nvenc ? vec.Prefetch(4) : vec
     out = nvof || nvenc ? m.CudaSplatFps(num, den, vectors=vec) : m.CudaSplatFps(num, den)
     if (c.HasAlpha) {
         ac = c.ExtractA().ConvertToYUV444()

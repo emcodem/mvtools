@@ -27,9 +27,11 @@ namespace nvhw_ofa
     void *priv = nullptr;
   };
 
-  // A free session of that size and preset (1 fast, 2 medium, 3 slow) from the pool (made on first use). Context current.
-  // nullptr + err when NVOFA is not available.
-  Session *acquire(int width, int height, int preset, std::string &err);
+  // A free session of that size and preset (1 fast, 2 medium, 3 slow) from the pool (made on first use). At most `sessions`
+  // sessions are open in the process (the largest value any call asked for; no limit until one asks). When the driver
+  // refuses a new session and none of this size and preset is open, the call tries again for wait_ms milliseconds, then
+  // fails. Context current. nullptr + err when NVOFA is not available.
+  Session *acquire(int width, int height, int preset, int sessions, int wait_ms, std::string &err);
   // 1 when the library loads and a small test session can be made, else 0 (reason in err). Context current.
   int available(std::string &err);
   // Flow of in[0] -> in[1] on the session's stream (after the copies queued on it). 0 or an error (err set).
