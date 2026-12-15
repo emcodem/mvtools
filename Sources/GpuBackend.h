@@ -99,8 +99,8 @@ public:
   // (not even cleared: a token frame costs no memory traffic beyond the header)
   static void write_token(PVideoFrame &dst, const MvCudaTokenHeader &h);
 
-  // One input picture of a GPU call (usage rule: token frames in -> token frames out,
-  // normal frames in -> normal frames out): a device frame already (token), or a host picture that with_inputs uploads
+  // One input picture of a GPU call (GPU filters always return token frames; end the GPU part with CudaDownload):
+  // a device frame already (token), or a host picture that with_inputs uploads
   // once under a content key (the clip and the frame number), shared by every GPU filter reading that picture.
   struct Input
   {
