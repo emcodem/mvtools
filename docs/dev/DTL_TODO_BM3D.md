@@ -231,6 +231,14 @@ Then a new pre-release for DTL (CUDA arch 61).
   cases). DTL's clip: mode 1 low texture 0.781 -> 0.851 (thSAD_nl 12), artifacts lower, but flat areas 3..4x the
   noise energy at thSAD_nl 12 / 25; at 50 flat unchanged, texture +0.016. profile\bm3d\s3small\RESULTS.md.
 
+- 2026-12-16: pre-release bm3d-dtl-2026-12-16 (no power-of-two cut + adaptive_thr). CUDA build_rel arch 61. Gates
+  (profile\bm3d\rel1216, MVTOOLS_GPU_BACKEND=cuda): CudaMDegrain3D det / wdet / detc with pow2=true appended to every
+  call identical to 12-12; with the new default deterministic (5 runs; the luma det 'FAIL' is the old-code md5
+  check); CudaBM3D s1 / p1 PASS, engine 2 det identical to 12-15. Smoke from the zip without the variable: CUDA
+  chosen; CudaBM3D engine 1, CudaMDegrain3D two passes + adaptive_thr 1 + stats, thSAD_nl + kremap 1 + adaptive_thr
+  1 + stats, pow2=true + stats, QTGMC Fast OK. DTL clip stats r1 g8 thSAD_nl 12: admitted 2.87, filtered 2.18 (old)
+  -> 2.87 (new).
+
 ## His request (summary)
 
 - tr=12 MDegrain of FullHD YUV420P16 (35 mm UHD scan, downsized) runs on an i5-9600K + GTX 1060 6 GB with all Cuda*

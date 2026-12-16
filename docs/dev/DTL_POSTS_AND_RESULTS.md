@@ -1,8 +1,8 @@
 # DTL's posts on CudaBM3D / MDegrain4D and what we did
 
-DTL2020's posts in GitHub discussion emcodem/mvtools#6 ("CudaBM3D non-local members issue") and issue #7, text fetched 2026-12-14. The words are as posted; for reading, the formatting was edited: headings, list markup, code blocks and paragraph breaks added where the post had plain lines or one long paragraph (the link above each post leads to the original). Below each post: what we did and the result. Post 6 is our own reply and is not copied.
+DTL2020's posts in GitHub discussion emcodem/mvtools#6 ("CudaBM3D non-local members issue") and issue #7, text fetched 2026-12-14 (posts 13 to 15 and issue #8: 2026-12-16). The words are as posted; for reading, the formatting was edited: headings, list markup, code blocks and paragraph breaks added where the post had plain lines or one long paragraph (the link above each post leads to the original). Below each post: what we did and the result. Post 6 is our own reply and is not copied.
 
-Status 2026-12-15: `thSAD_nl`, the kremap fix and `stats` (CudaBM3D engine 2 and CudaMDegrain3D) are in the pre-release bm3d-dtl-2026-12-15 (CUDA, arch 6.1 + PTX), built after merging slang-port; all md5 gates pass (CudaMDegrain3D and CudaBM3D identical to 12-12 except the intended kremap change). The MDegrain4D work is planning only (branch mdegrain4d, docs/dev/mdegrain4d). Details: docs/dev/DTL_TODO_BM3D.md (history), test notes under profile\bm3d (thsadgroup, thsadnl, stats).
+Status 2026-12-16: issue #8 (no power-of-two cut, `pow2=true` = old) and `adaptive_thr` (post 15) done in CudaBM3D engine 2 and CudaMDegrain3D, in the pre-release bm3d-dtl-2026-12-16 (CUDA, arch 6.1 + PTX). The 12-15 pre-release had `thSAD_nl`, the kremap fix and `stats`. The MDegrain4D work is planning only (branch mdegrain4d, docs/dev/mdegrain4d). Details: docs/dev/DTL_TODO_BM3D.md (history), test notes under profile\bm3d (thsadgroup, thsadnl, stats, s3small).
 
 | Post | Date | Subject | State |
 |---|---|---|---|
@@ -16,9 +16,13 @@ Status 2026-12-15: `thSAD_nl`, the kremap fix and `stats` (CudaBM3D engine 2 and
 | [8](#post-8) | 2026-12-12 | naming, max_overlap, larger non-local search | renamed to thSAD_nl; rest planned |
 | [9](#post-9) | 2026-12-13 | thSAD_group also rejects the temporal copies | fixed 12-14 (thSAD_nl) |
 | [10](#post-10) | 2026-12-13 | kremap; centre-only aggregation in CudaMDegrain3D | kremap fixed (issue #7); centre-only open |
-| [11](#post-11) | 2026-12-13 | small groups: threshold and weight, N = 1 rule | open (TODO item 3); measured with the statistics |
+| [11](#post-11) | 2026-12-13 | small groups: threshold and weight, N = 1 rule | done 12-16 (issue #8, adaptive_thr) |
 | [12](#post-12) | 2026-12-13 | per-frame statistics | first version done 12-14 (stats=true) |
+| [13](#post-13) | 2026-12-15 | statistics show the power-of-two cut (radius 1: 3 -> 2) | done 12-15 (issue #8) |
+| [14](#post-14) | 2026-12-15 | threshold scaling with the group size | done 12-16 (adaptive_thr, post 15) |
+| [15](#post-15) | 2026-12-15 | adaptive_thr 0..2 | done 12-16 |
 | [issue #7](#issue-7) | 2026-12-13 | kremap=1 shifts details | fixed 12-14 |
+| [issue #8](#issue-8) | 2026-12-15 | power-of-two cut drops members | done 12-15 (no cut, pow2) |
 
 ---
 
@@ -711,7 +715,7 @@ Also general rule for denoise filters design (of such kind):
 
 ### What we did and the result
 
-- TODO item 3, not done yet. Our reading: a hard threshold on an orthonormal transform sees the same noise sigma on
+- 2026-12-16: done as issue #8 (no power-of-two cut) and `adaptive_thr` (post 15); see there. Our earlier reading: a hard threshold on an orthonormal transform sees the same noise sigma on
   every coefficient, whatever N is, so the fixed threshold is the standard BM3D rule. The real effects are:
   - a lone block gets plain 2-D DCT hard thresholding, which is strong on low-contrast texture;
   - its weight 1 / kept is large when little is kept.
@@ -833,6 +837,128 @@ For `CudaBM3D`, `CudaMDegrain3D`, and future filters of the same kind, it would 
 
 ---
 
+## Post 13
+
+DTL2020, 2026-12-15T06:19:24Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20413064
+
+### Original text
+
+Thank you. This clearly shows the issue in the current engine design:
+With radius 1, group 8, thSAD_nl 12 - groups 1/2/4/8/16 % is
+9/86/0.7
+With expected 3 valid temporal members it process group only of 2 and this also degrades denoise level.
+
+Separate issue created https://github.com/emcodem/mvtools/issues/8
+With at least quick method 3 implemented the new expected statistics expected
+9/X/86/X (motion of the most of the processed blocks to the group size of 4 instead of 2).
+
+### What we did and the result
+
+- See issue #8 below: done (no cut by default, 2026-12-15, commit 9254ba9). Your clip and MC chain, radius 1, group
+  8, thSAD_nl 12, luma, 25 frames (stats=true):
+
+  | | blocks admitted -> filtered per reference | groups 1 / 2(-3) / 4(-7) / 8(-15) / 16 |
+  |---|---|---|
+  | pow2=true (old cut) | 2.87 -> 2.18 | 9.1 / 85.9 / 0.8 / 4.3 / 0 % |
+  | new default | 2.87 -> 2.87 | 9.1 / 85.9 / 0.8 / 4.3 / 0 % |
+
+  The stats now count ranges (1, 2-3, 4-7, 8-15, 16), so the 86 % are the same groups, now filtered with all 3
+  blocks instead of 2 (members = admitted). Not your expected 9 / X / 86 / X: with the any-length transform the
+  3-block groups stay groups of 3; they are not padded to 4 (option 3 was weaker in the model, see issue #8).
+
+---
+
+## Post 14
+
+DTL2020, 2026-12-15T08:19:11Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20415898
+
+### Original text
+
+Addition about threshold scaling with variable group sizes:
+##### Follow-up on Small Groups ($N < K$): Preserving X/Y Spatial Detail Cutoff via a Mode Switch
+
+While keeping a constant threshold `thr` matches classic BM3D theory for stationary white Gaussian noise, introducing hard group admission (`thSAD_nl`, `thSAD`) makes the active group size $N$ vary dynamically from $K$ down to $1$ on a per-block basis.
+
+###### Why Constant `thr` Causes X/Y High-Frequency Loss When $N$ Drops
+* When a user tunes `sigma` for a target group size $K$ (e.g., $K = 8$ or $16$), coherent spatial features along $(X, Y)$ are boosted by $\sqrt{N}$ in the orthonormal 3D transform. Thus, the effective amplitude cutoff for spatial details is $\text{thr} / \sqrt{N}$.
+* Whenever a block sits on a unique texture and $N$ drops from $K = 16$ to lower values (even to $N = 1$ in the extreme case), a constant `thr` abruptly raises the spatial detail cutoff by $\sqrt{16/2} = 2.83\times$ (or $4\times$ at $N = 1$). This strips away more high-frequency spatial $(X, Y)$ details on low-group-size blocks while leaving $N = 16$ neighbors sharper—creating uneven spatial detail loss.
+* Scaling the threshold by $\sqrt{N / K}$ keeps the **spatial $(X, Y)$ signal cutoff invariant to $N$**: fine textures that survive at $N = K$ also survive at $N = 1$ or $2$, while reduced temporal/non-local support simply leaves proportionally more noise on those isolated blocks (as expected).
+
+###### Proposed Two-Mode Switch
+To preserve 100% backward compatibility and MD5 determinism with standard BM3D while solving spatial $(X, Y)$ detail loss in texture-sensitive workflows:
+* **Mode 0 (Default, `adaptive_thr=false`):** Standard classic BM3D behavior with fixed `thr` (identical to current kernels and MD5 gates).
+* **Mode 1 (`adaptive_thr=true`):** Scales the 3D hard threshold by $\sqrt{N / K}$ (and caps/dampens the $N = 1$ aggregation weight $w$ so isolated blocks do not override multi-member neighbors).
+
+Other possible solution without addition of the new params is to mark new mode with negative sigma values. But Google AI not recommends this because it is not very clear and may cause additional issues: 
+*(Note: Using an explicit boolean parameter like `adaptive_thr` is safer than overloading negative `sigma` values, as `sigma <= 0` is commonly used to disable plane processing or trigger input validation checks).*
+
+### What we did and the result
+
+- Answered together with its refinement (post 15): `adaptive_thr`.
+
+---
+
+## Post 15
+
+DTL2020, 2026-12-15T09:45:02Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20418105
+
+### Original text
+
+##### Follow-up on Small Groups ($N < K$): Three-Mode `adaptive_thr` Switch for X/Y Detail Invariance
+
+When hard group admission (`thSAD_nl`, `thSAD`, `thSCD`, etc.) is active, the effective group size $N$ varies dynamically from block to block ($1 \le N \le K$, where $K$ is `group = 8, 16, 32, ...`). In real-world film/video workflows (especially post-`MDegrainN`), users calibrate `sigma` visually against the **spatial $(X, Y)$ low-amplitude detail preservation boundary**, rather than theoretical white Gaussian noise variance.
+
+Because coherent spatial features are amplified by $\sqrt{N}$ in an orthonormal 3D transform, a constant threshold shifts the effective $(X, Y)$ detail cutoff by $\sqrt{N}$ whenever internal admission thresholds (`thSAD_nl`, `thSAD`, etc.) reduce $N$ on unique textures—causing localized high-frequency detail loss—or requires `sigma` re-tuning whenever `group` ($K$) is changed.
+
+###### Proposed Integer Parameter: `adaptive_thr` (`0..2`, default `0`)
+
+Exposing a 3-mode integer parameter `adaptive_thr` cleanly separates classic BM3D compatibility from $K$-normalized and $N=1$-calibrated detail-preserving workflows. In both adaptive modes (`1` and `2`), the threshold continuously adapts per block as internal admission thresholds (`thSAD_nl`, `thSAD`, `thSCD`) dynamically change the active group size $N$:
+
+| Value | Threshold Formula $\text{thr}(N)$ | Calibration Reference for `sigma` | Behavior & Recommended Use Case |
+| :--- | :--- | :--- | :--- |
+| **`0`** *(default)* | $\text{thr}$ *(constant)* | Stationary white noise variance $\sigma^2$. Spatial $(X, Y)$ detail cutoff shifts as $1/\sqrt{N}$. | **Classic BM3D.** 100% backward compatibility and MD5 determinism. Best for synthetic Gaussian noise, though small groups ($N < K$) caused by `thSAD_nl` / `thSAD` suffer $(X, Y)$ detail smoothing. |
+| **`1`** | $\text{thr} \cdot \sqrt{\frac{N}{K}}$ | Full group capacity $K$ (`group`). Matches mode `0` when $N = K$. | **$K$-Normalized Adaptive.** Keeps familiar `sigma` values for a chosen `group` size while dynamically scaling `thr` per block whenever `thSAD_nl` / `thSAD` reduces $N < K$, preventing $(X, Y)$ high-frequency detail loss on unique textures. |
+| **`2`** | $\text{thr} \cdot \sqrt{N}$ | Isolated single block ($N = 1$, simulated via `radius=0, ps_num=1`). | **$N = 1$ Calibrated Adaptive.** Dynamically scales `thr` with actual per-block $N$ (driven by `thSAD_nl` / `thSAD`) while anchoring `sigma` to the $N = 1$ baseline. `group` ($K = 8, 16, 32, 64\dots$) and `radius` can be changed freely without re-tuning `sigma`; only denoising strength ($\propto \sqrt{N}$) varies. |
+
+####### Mode Details
+
+* **`adaptive_thr = 0` (Default — Classic BM3D):** Fixed threshold regardless of $N$. Preserves exact upstream BM3D behavior and MD5 gates.
+* **`adaptive_thr = 1` ($K$-Normalized Adaptive Threshold):** Dynamically adapts the threshold to the actual per-block group size $N$ resulting from admission thresholds (`thSAD_nl`, `thSAD`, `thSCD`). When $N < K$, isolated blocks keep the exact same $(X, Y)$ spatial detail cutoff as full-group ($N = K$) blocks, trading reduced noise suppression for consistent texture sharpness.
+* **`adaptive_thr = 2` ($N = 1$ Reference-Calibrated Adaptive Threshold):** Dynamically adapts to per-block $N$ (as controlled by `thSAD_nl`, `thSAD`, etc.) while anchoring `sigma` directly to the single-block 2D-DCT baseline ($N = 1$). Because the $(X, Y)$ signal cutoff is completely decoupled from $K$, `sigma` needs to be calibrated only once (e.g., with `radius=0, ps_num=1`), after which increasing `group` or `radius` strictly increases temporal/non-local noise averaging without altering detail retention.
+
+*(Note: In modes `1` and `2`, clamping/dampening the aggregation weight $w$ for $N = 1$ blocks is also recommended so single-block estimates do not override overlapping multi-member neighbors).*
+
+### What we did and the result
+
+- 2026-12-16, done as proposed (commit 683d61e), CudaBM3D engine 2 and CudaMDegrain3D (first pass; the second
+  pass with ref ignores it): `adaptive_thr` 0 = fixed threshold (default, same output as before), 1 = threshold x
+  sqrt(N / K), 2 = threshold x sqrt(N); K = `group` (CudaBM3D) or min(2 tr + 1, 16) (CudaMDegrain3D). In 1 and 2 a
+  group's estimates are weighted by N / K (of three weight rules tried in a numpy model, no damping / halve N = 1 /
+  N / K, this one was best).
+- Your physics is right: a detail common to the N members grows with sqrt(N), the noise does not.
+- Measured on your clip and MC chain (no cut, luma; source detail kept / artifact energy per texture class; noise
+  left in flat areas as high-frequency energy vs thSAD_nl off):
+
+  | case | low | medium | flat noise |
+  |---|---|---|---|
+  | radius 1, thSAD_nl 12, mode 0 | 0.781 / 0.092 | 0.917 / 0.037 | 1.24 |
+  | radius 1, thSAD_nl 12, mode 1 | 0.851 / 0.073 | 0.948 / 0.026 | 4.30 |
+  | radius 1, thSAD_nl 50, mode 0 | 0.795 / 0.085 | 0.920 / 0.035 | 1.00 |
+  | radius 1, thSAD_nl 50, mode 1 | 0.811 / 0.082 | 0.937 / 0.031 | 1.00 |
+  | radius 3, thSAD_nl 12, mode 0 | 0.820 / 0.087 | 0.937 / 0.032 | 1.10 |
+  | radius 3, thSAD_nl 12, mode 1 | 0.864 / 0.074 | 0.953 / 0.026 | 3.52 |
+  | radius 3, thSAD_nl 50, mode 1 | 0.827 / 0.079 | 0.943 / 0.030 | 1.00 |
+
+  Mode 1 keeps clearly more texture with less artifact energy; with strict thSAD_nl the flat areas stay noisy
+  (groups of 1 get 0.35 x the threshold at group 8). At thSAD_nl 50 it is a small gain without extra noise.
+- On Gaussian noise (numpy model, each mode at its best sigma) mode 1 equals mode 0 when all groups have the same
+  size (temporal matches only) and loses 0.6 to 1.0 dB PSNR when admission makes the sizes vary: it trades noise for
+  even detail, which PSNR does not reward.
+- Mode 2 is mode 1 with sigma multiplied by sqrt(K) (same filtering, other calibration of sigma).
+- In the pre-release bm3d-dtl-2026-12-16.
+
+---
+
 ## Issue 7
 
 DTL2020, 2026-12-13T08:23:35Z: https://github.com/emcodem/mvtools/issues/7
@@ -898,3 +1024,112 @@ r3_psr0e2_kr1=CudaBM3D(noised_mci_r3, sigma=[my_sigma, my_sigma, my_sigma], radi
 - On plain input (no MC) kremap 1 is a small trade: low-contrast detail kept 0.835 -> 0.843, high-contrast 0.984 ->
   0.978. At radius 0 it is bit-identical to kremap 0.
 - The docs now say kremap 0 is the safe choice.
+
+---
+
+## Issue 8
+
+DTL2020, 2026-12-15T06:09:29Z: https://github.com/emcodem/mvtools/issues/8
+
+### Original text
+
+**[CudaBM3D / CudaMDegrain3D] Power-of-two group truncation discards valid candidates and degrades denoising efficiency**
+
+##### Problem Description
+
+In the current `engine=2` implementation (`bm3d.slang`) and `CudaMDegrain3D`, whenever group admission (`thSAD_nl`, `thSAD`, or `thSCD`) leaves a group size $c$ that is not an exact power of two, the shader truncates the group size down to the largest power of two $N \le c$ (`1, 2, 4, 8, 16`) via:
+
+```hlsl
+int n = 1;
+while (n * 2 <= c)
+    n *= 2;
+```
+
+Because the 3rd-dimension transform (`b2_haar_thr` / `md_haar_thr`) is implemented as a dyadic 1D Haar transform, all remaining $c - N$ valid, already-matched candidates are simply discarded prior to 3D filtering.
+
+###### Impact on Denoising Quality (Confirmed by `stats=true` Metrics)
+
+* **The problem scales worse with larger group sizes (`group=16` and above):** As maximum group size $K$ grows, the "dead zone" between consecutive powers of two widens dramatically. For `group=16`, any admitted count $c \in [9, 15]$ is truncated all the way down to $N = 8$. In the worst case ($c = 15$), **7 out of 15 valid blocks (~47% of the entire admitted group) are thrown away** right before 3D filtering.
+* **Non-local blocks are disproportionately discarded (critical for post-`MDegrainN` workflows):** Because candidates in the group list are ranked by ascending SSD, the reference block's own temporal trajectory matches almost always occupy the lowest-index slots (`0..6` at `radius=3`), while **spatial non-local matches (and their temporal copies)** sit in the tail of the list (`7..15`). Truncating from $c \in [9, 15]$ down to $N = 8$ specifically strips out these non-local members. When `CudaBM3D` is used as a post-filter after `MDegrainN` (where temporal noise along the primary trajectory is already suppressed and residual grain reduction relies heavily on non-local spatial diversity), discarding the non-local tail severely limits denoising efficiency.
+* **Severe loss of temporal support at small radii:** At `radius=1` with a strict `thSAD_nl` (e.g., `12`), a reference block plus its 2 valid temporal neighbors yields $c = 3$ admitted blocks. Truncating down to $N = 2$ discards 1 of the 2 temporal frames (**33% of total temporal support**), forcing 86% of luma groups to fall back to $N = 2$ (as shown in the Discussion #6 Post 12 statistics, dropping average filtered members from `2.87` to `2.18`). Even at `radius=3, group=16, thSAD_nl=50`, `12.23` admitted blocks drop to `10.56` filtered members (~14% average loss, with 18% of blocks truncated to $N = 8$ and 33% to $N = 4$).
+* **Why naive padding is not viable:** Simply padding the group up to the next power of two ($N \ge c$) with zero-filled blocks introduces massive artificial high-frequency spikes in the Haar transform (causing darkening/ringing), while duplicating the reference block creates 100% correlated noise spikes that bypass hard thresholding and skew aggregation weights.
+
+---
+
+##### Proposed Solutions (Arbitrary Group Size $N \in [1, K]$)
+
+To utilize **100% of admitted candidates** (preserving all valid non-local blocks) without introducing padding artifacts, the 3rd-dimension transform can be generalized to support arbitrary lengths $N$:
+
+###### Option 1: Orthonormal 1D-DCT-II of Arbitrary Length $N$ (Recommended for Quality)
+Replace the dyadic 1D Haar transform along the 3rd axis with an orthonormal 1D-DCT-II for any $N \in [1, K]$.
+* **Pros:** Natively handles any exact count $N$ (`3, 5, 6, 7, 9..15`) with zero discarded non-local/temporal blocks, zero artificial padding, and superior energy compaction on gradual temporal illumination changes/flicker compared to Haar.
+* **GPU Feasibility:** Since $N \le 16$, the transform matrix is at most $16 \times 16$ (`256` floats, or computed on the fly / stored in constant memory), fitting easily into registers/shared memory per thread.
+
+##### Prior Art in Reference CPU Implementations (`VapourSynth-BM3D` https://github.com/HomeOfVapourSynthEvolution/VapourSynth-BM3D )
+
+This exact approach—dynamically matching the 3rd-dimension transform length to the exact admitted block count $N \in [1, K]$—is standard practice in classic CPU implementations such as [`VapourSynth-BM3D`](as well as the original Lebrun / Dabov reference implementations):
+
+* **Pre-computed transform plans for every length $N \in [1, K]$:** During filter initialization, `VapourSynth-BM3D` pre-allocates an array of 1D-DCT plans (via FFTW) for *every* integer size from `1` up to `group_size` ($K$).
+* **Exact-length transform per group:** At runtime, after `th_mse` admission produces a variable group size $N$, the filter invokes the exact $N$-point 1D-DCT along the 3rd axis (optionally switching to a fast Walsh–Hadamard transform when $N$ happens to be a power of two), normalizing the hard-threshold / Wiener noise variance strictly by the actual $N$.
+* **Zero candidate waste:** As a result, CPU `VapourSynth-BM3D` never truncates groups to powers of two and never discards valid non-local candidates between $2^m$ and $2^{m+1}-1$. Bringing Option 1 (pre-computed or on-the-fly orthonormal 1D-DCT-II matrices for all $N \in [1, K]$) to `engine=2` directly aligns `CudaBM3D` with the mathematical behavior of the reference CPU implementation.
+
+
+###### Option 2: Orthonormal Asymmetric Haar / Givens Reduction Tree (Best Speed/Quality Balance)
+Generalize the Haar transform to arbitrary $N$ using orthonormal Givens rotations (an unbalanced/asymmetric Haar tree) where pairwise sums/differences are combined with exact $\sqrt{k}$ normalization:
+
+$$s = \frac{\sqrt{2}a + b}{\sqrt{3}}, \quad d = \frac{a - \sqrt{2}b}{\sqrt{3}} \quad (\text{for } N=3)$$
+
+* **Pros:** Preserves strict orthonormality (white noise variance $\sigma^2$ remains invariant across all transformed coefficients, keeping `thr` calibration intact) with minimal arithmetic overhead compared to a full $N \times N$ matrix multiply.
+
+###### Option 3: Symmetric Reflection Padding with Duplicate-Free Aggregation (Minimal Code Change)
+If keeping the existing power-of-two `b2_haar_thr` kernel is preferred for maximum speed:
+* Pad missing slots from $c$ up to the next power of two using **symmetric reflection of non-reference neighbors** (e.g., `[B0, B1, B2]` $\rightarrow$ `[B0, B1, B2, B1]`, avoiding duplicating the reference block `B0` so its noise is not amplified), and **skip aggregating the padded slot(s)** during Stage 5f so weights are not skewed.
+* **Trade-off:** Much faster to implement, though slightly suboptimal statistically because the reflected neighbor's noise is still correlated across two slots.
+
+---
+
+##### Additional Benefit: Simplification of Debug Statistics (`stats=true`)
+
+Removing the power-of-two truncation step also simplifies the per-frame debug telemetry (`stats=true` / `B2_ST_*`):
+* **Eliminates truncation loss tracking:** Because every admitted candidate (`admitted`) is now actually filtered (`members == admitted`), the power-of-two truncation loss metric (`admitted - members`, previously showing 14–24% candidate loss) becomes redundant and can be removed from the stats output and counters.
+* **Cleaner group-size reporting:** The separate `admitted` vs. `members` counters collapse into a single unified count of active group members (or a direct `1..K` distribution histogram instead of power-of-two buckets `N = 1/2/4/8/16`).
+
+---
+
+##### Suggested API / Integration
+
+Depending on the performance impact of Option 1 or Option 2 on `engine=2`:
+
+1. **Default behavior in `engine=2`:** Since `engine=2` is already the dedicated high-quality path, replacing power-of-two truncation with Option 1 (1D-DCT) or Option 2 (Orthonormal Givens/Asymmetric Haar) by default would directly improve noise reduction across all `thSAD_nl` / `thSAD` settings—especially in post-`MDegrainN` pipelines—and simplify the stats reporting.
+2. **Optional speed/compatibility switch:** If keeping the legacy power-of-two Haar path is desired for benchmarking or maximum throughput, expose a boolean parameter such as `group_pow2_truncation` (default `false` in `engine=2`, `true` for legacy behavior).
+
+### What we did and the result
+
+- 2026-12-15, done (commit 9254ba9), CudaBM3D engine 2 (with thSAD_nl) and CudaMDegrain3D (luma, chroma check,
+  second pass): every admitted member is filtered, no power-of-two cut. Groups of other sizes use your option 2: an
+  orthonormal Haar of that length, built bottom-up like the existing one (neighbours combine level by level, an odd
+  last block passes to the next level, an unequal pair a / b blocks is combined with weights sqrt(a), sqrt(b)). For
+  1 / 2 / 4 / 8 / 16 it is the usual Haar, so those groups give the same output as before. `pow2=true` brings the old
+  cut back (output identical to the 12-15 build in all 11 gate settings). CudaMDegrain3D changes by default (its thSAD
+  admission is always on); CudaBM3D without thSAD_nl does not.
+- Options compared first in a numpy model (Gaussian noise on two clips, PSNR vs the clean clip):
+  - your case, reference + temporal matches only (3 -> 2, 7 -> 4): any-length Haar +0.04 .. +0.38 dB over the cut in
+    all 24 settings; mirror padding (option 3) -0.59 .. +0.44 (the copy repeats a member's noise); DCT of length N
+    mostly worse (it also changes the power-of-two groups);
+  - groups from the full search with admission: any-length Haar neutral (-0.05 .. +0.03 dB); there the dropped
+    members are the worst matches.
+- On your clip and MC chain (luma, source detail kept / artifact energy per texture class):
+
+  | case | low | medium | flat noise vs thSAD_nl off |
+  |---|---|---|---|
+  | radius 1, group 8, thSAD_nl off | 0.789 / 0.083 | 0.907 / 0.036 | 1 |
+  | radius 1, thSAD_nl 12, old cut | 0.761 / 0.092 | 0.906 / 0.038 | 1.233 |
+  | radius 1, thSAD_nl 12, new | 0.781 / 0.092 | 0.917 / 0.037 | 1.240 |
+  | radius 3, group 16, thSAD_nl 12, old cut | 0.806 / 0.085 | 0.930 / 0.031 | 1.060 |
+  | radius 3, group 16, thSAD_nl 12, new | 0.820 / 0.087 | 0.937 / 0.032 | 1.103 |
+
+  The radius-1 softness is mostly gone. Flat areas keep a little more noise at strict values (a 3-member group has
+  two detail coefficients that can pass the threshold where the 2-member group had one); none at thSAD_nl 25 and
+  above on radius 3.
+- Stats: group sizes counted as 1 / 2-3 / 4-7 / 8-15 / 16; members = admitted.
+- In the pre-release bm3d-dtl-2026-12-16.
