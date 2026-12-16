@@ -54,7 +54,7 @@ docs/dev/DTL_POSTS_AND_RESULTS.md (keep it up to date with every step).
       aggregate the copies (his "quick method 3"). He wants it default in engine 2 with a switch for the old cut; then
       admitted == members in the stats. Our plan: numpy test of unbalanced Haar (same result as today when N is a
       power of two) vs mirror padding on his clip, then both filters.
-   b) adaptive_thr 0..2 (discussion #6 top-level post + reply, 2026-12-15): 0 = fixed thr (today), 1 = thr * sqrt(N / K)
+   b) DONE 2026-12-16 (see history). adaptive_thr 0..2 (discussion #6 top-level post + reply, 2026-12-15): 0 = fixed thr (today), 1 = thr * sqrt(N / K)
       (K = group), 2 = thr * sqrt(N) (sigma tuned on a single block); in 1 and 2 a smaller aggregation weight for
       N = 1. Physics right (detail grows with sqrt(N), noise does not). After a), because a) changes N much more.
 4. Per-frame statistics, full set (post 12; first version is 2a): compile-time statistics variant of the engine 2 and CudaMDegrain3D kernels (off =
@@ -224,6 +224,12 @@ Then a new pre-release for DTL (CUDA arch 61).
   DTL's clip + MC chain: more low / medium texture kept at every thSAD_nl (r1 t12 low 0.761 -> 0.781, off 0.789;
   medium 0.906 -> 0.917), artifacts about the same, flat areas a little more noise at strict values (r3 t12 hf vs
   off 1.06 -> 1.10, none at t25+ on r3).
+
+- 2026-12-16: item 3b adaptive_thr done (CudaBM3D engine 2, CudaMDegrain3D basic pass): 0 fixed (default), 1 thr *
+  sqrt(N / K), 2 thr * sqrt(N); 1 / 2 weight a group by N / K (best rule in the model). Numpy at each mode's best
+  sigma: equal for one group size, -0.6..-1.0 dB PSNR when sizes vary. Vulkan gate PASS (mode 0 == default md5 in 11
+  cases). DTL's clip: mode 1 low texture 0.781 -> 0.851 (thSAD_nl 12), artifacts lower, but flat areas 3..4x the
+  noise energy at thSAD_nl 12 / 25; at 50 flat unchanged, texture +0.016. profile\bm3d\s3small\RESULTS.md.
 
 ## His request (summary)
 

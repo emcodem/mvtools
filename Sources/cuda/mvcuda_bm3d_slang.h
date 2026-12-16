@@ -33,7 +33,7 @@ namespace mvc_slang_bm3d
   int bm3d2_tile_floats(int block_step, int bm_range);
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
     float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap,
-    float thsad = 0.0f, unsigned *stats = nullptr, bool pow2 = false);
+    float thsad = 0.0f, unsigned *stats = nullptr, bool pow2 = false, int athr = 0);
   // acc ([2][height][stride]) += the frame slice at element offset off of res_hi / res_lo (estimates hi + lo; the
   // weights spread from the patch positions over their 8x8 samples)
   int bm3d2_acc(cudaStream_t st, float *acc, const float *res_hi, const float *res_lo, int off, int width, int height,
@@ -52,6 +52,7 @@ namespace mvc_slang_bm3d
     int pic_floats, sub_floats;
     int mode;                    // 0 filter, 1 filter + write the groups (grp), 2 write the groups only
     int pow2;                    // 1: groups cut to the largest power of two (before 2026-12-15), 0: every member
+    int athr;                    // adaptive_thr 0..2 (hard-threshold pass; bm3d2.slang b2_athr)
   };
   // stats (or null), every md3d launcher: bm3d2_nstat 64-bit counters as for bm3d2 (the _s kernels; the estimates are the
   // same), with the meaning of bm3d2.slang md_stat_group

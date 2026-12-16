@@ -787,6 +787,8 @@ typedef struct
   float thsad_nl;     // engine 2: admission of non-local members, SAD of an 8x8 member against the reference (8-bit scale, any depth); 0: off
   int pow2;           // engine 2 with thsad_nl: 1 = the admitted members cut to the largest power of two (before
                       // 2026-12-15), 0 = every admitted member
+  int athr;           // engine 2: adaptive_thr, the hard threshold per group of n members (full group: group): 0 fixed,
+                      // 1 times sqrt(n / group), 2 times sqrt(n); 1 / 2 also weight the group's estimates by n / group
 } MvCudaBm3dParams;
 // a new context for frames of format f (device memory allocated here); nullptr on failure. bytes (or null): its size
 MVCUDA_API void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);
@@ -846,6 +848,8 @@ typedef struct
                       // basic estimate) is below this; 0: no chroma check
   int pow2;           // 1: every group (luma, chroma check) cut to the largest power of two (before 2026-12-15),
                       // 0: every admitted member
+  int athr;           // adaptive_thr of the basic pass (as MvCudaBm3dParams; full group min(2 tr + 1, 16)); the
+                      // final pass ignores it
 } MvCudaMd3dParams;
 MVCUDA_API void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);
 MVCUDA_API void mvcuda_md3d_free(void *ctx);

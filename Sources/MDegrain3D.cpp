@@ -89,7 +89,7 @@ namespace
   public:
     CudaMDegrain3D(PClip child, PClip super, PClip mvmulti, int tr, const float *sigma, int thsad, const int *thsadc,
       int thsadw, int nscd1, int nscd2, int block_step, int refine, int planes, PClip ref, bool stats, bool pow2,
-      IScriptEnvironment *env)
+      int athr, IScriptEnvironment *env)
       : GenericVideoFilter(child), MVFilter(mvmulti, "CudaMDegrain3D", env, 1, 0, false), super_(super), ref_(ref),
         tr_(tr), stats_(stats)
     {
@@ -154,6 +154,7 @@ namespace
       p_.thsad_uv[0] = thsadc[0];
       p_.thsad_uv[1] = thsadc[1];
       p_.pow2 = pow2 ? 1 : 0;
+      p_.athr = athr;
       p_.tr = tr_;
       p_.block_step = block_step;
       p_.refine = refine;
@@ -470,9 +471,12 @@ AVSValue __cdecl Create_CudaMDegrain3D(AVSValue args, void *, IScriptEnvironment
   if (thsadc[0] < 0)
     env->ThrowError("CudaMDegrain3D: thSADC must be 0 (no chroma check) or above.");
   const bool stats = args[14].AsBool(false);
+  const int athr = args[16].AsInt(0);
+  if (athr < 0 || athr > 2)
+    env->ThrowError("CudaMDegrain3D: \"adaptive_thr\" must be 0, 1 or 2.");
   if (stats && !g.md3d_stats)
     env->ThrowError("CudaMDegrain3D: the GPU library loaded has no statistics (\"stats\"); it is of another release.");
   return new CudaMDegrain3D(args[0].AsClip(), args[1].AsClip(), args[2].AsClip(), tr, sigma, thsad, thsadc,
     thsadw, nscd1, nscd2, block_step, refine, plane_mask[plane], args[12].Defined() ? args[12].AsClip() : PClip(), stats,
-    args[15].AsBool(false), env);
+    args[15].AsBool(false), athr, env);
 }

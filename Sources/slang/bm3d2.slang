@@ -65,6 +65,7 @@ struct Bm3d2Args
                                // reference (float sample units), ADMIT only
     int pow2;                  // ADMIT: 1 = the admitted members cut to the largest power of two (before 2026-12-15),
                                // 0 = every admitted member (b2_haar_any_thr for the other sizes)
+    int athr;                  // adaptive_thr 0..2 (b2_athr, b2_aweight); full group = K
 };
 
 groupshared float b2_u[B2_UNION];             // phase 1-2: tile, 2-3: team lists, 5: group data
@@ -351,6 +352,22 @@ int b2_haar_any_thr<let K : int, let LOGK : int, let KS : int>(int rl, int pos, 
 
 // n is a power of two (1, 2, 4, ...)
 bool b2_is_pow2(int n) { return (n & (n - 1)) == 0; }
+
+// adaptive_thr: the hard threshold of a group of n members when a full group has kf. 0: thr (classic BM3D: the
+// noise sigma is the same on every coefficient of the orthonormal transform); 1: thr * sqrt(n / kf), 2: thr * sqrt(n).
+// A detail common to the n members grows with sqrt(n) in the transform, so 1 and 2 keep the same detail cutoff for
+// every group size (sigma meant for a full group, resp. for a single block) and leave more noise in small groups.
+float b2_athr(float thr, int mode, int n, int kf)
+{
+    return mode == 0 ? thr : mode == 1 ? thr * sqrt(float(n) / float(kf)) : thr * sqrt(float(n));
+}
+
+// adaptive_thr 1 / 2: the aggregation weight of a group of n members times n / kf, so that small groups, which keep
+// more noise, count less where groups overlap; mode 0 unchanged
+float b2_aweight(float w, int mode, int n, int kf)
+{
+    return mode == 0 ? w : w * (float(n) / float(kf));
+}
 
 // ---- sorted top-K lists ---------------------------------------------------------------------------------------------
 // insert (d, i) into the list sorted by (distance, index); candidates arrive in increasing index order, so an equal
@@ -872,19 +889,20 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
             if (ADMIT)
             {
                 const int n = b2_gn[b0 + r];
+                const float gt = b2_athr(thr, a.athr, n, K);
                 int kept = 1;
                 if (!b2_is_pow2(n))
-                    kept = b2_haar_any_thr<K, LOGK, K>(r, pos, thr, n);
+                    kept = b2_haar_any_thr<K, LOGK, K>(r, pos, gt, n);
                 else if (K > 8 && n == 16)
-                    kept = b2_haar_thr<16, 4, K>(r, pos, thr);
+                    kept = b2_haar_thr<16, 4, K>(r, pos, gt);
                 else if (n == 8)
-                    kept = b2_haar_thr<8, 3, K>(r, pos, thr);
+                    kept = b2_haar_thr<8, 3, K>(r, pos, gt);
                 else if (n == 4)
-                    kept = b2_haar_thr<4, 2, K>(r, pos, thr);
+                    kept = b2_haar_thr<4, 2, K>(r, pos, gt);
                 else if (n == 2)
-                    kept = b2_haar_thr<2, 1, K>(r, pos, thr);
+                    kept = b2_haar_thr<2, 1, K>(r, pos, gt);
                 else
-                    kept = b2_haar_thr<1, 0, K>(r, pos, thr);
+                    kept = b2_haar_thr<1, 0, K>(r, pos, gt);
                 InterlockedAdd(b2_cnt[r], kept);
             }
             else
@@ -894,11 +912,12 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
             for (int m = 0; m < K; ++m)
                 v[m] = b2_u[(r * K + m) * B2_GSTR + pos];
             b2_haar_fwd<K, LOGK>(v);
+            const float gt = b2_athr(thr, a.athr, K, K);
             int kept = 0;
             [ForceUnroll]
             for (int m = 0; m < K; ++m)
             {
-                const bool keep = abs(v[m]) >= thr || (m == 0 && pos == 0);
+                const bool keep = abs(v[m]) >= gt || (m == 0 && pos == 0);
                 v[m] = keep ? v[m] : 0.0f;
                 kept += keep ? 1 : 0;
             }
@@ -949,7 +968,7 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
                 for (int k = 0; k < 8; ++k)
                     v[k] = b2_u[slot * B2_GSTR + row * 8 + k];
                 b2_dct_inv(v);
-                const float w = 1.0f / float(b2_cnt[slot / K]);
+                const float w = b2_aweight(1.0f / float(b2_cnt[slot / K]), a.athr, ADMIT ? b2_gn[b0 + slot / K] : K, K);
                 [ForceUnroll]
                 for (int k = 0; k < 8; ++k)
                     b2_u[slot * B2_GSTR + row * 8 + k] = w * v[k];
@@ -1231,6 +1250,8 @@ struct Md3dArgs
     int xlog, ylog;                  // k_md3d_chroma: chroma subsampling (log2)
     int pow2;                        // 1: groups cut to the largest power of two (before 2026-12-15), 0: every
                                      // admitted member (md_haar_any_thr / md_wiener_any for the other sizes)
+    int athr;                        // adaptive_thr 0..2 of the hard-threshold pass (b2_athr, b2_aweight); full
+                                     // group = min(nslots + 1, B2_KMAX); the Wiener pass ignores it
 };
 
 groupshared float md_cd[B2_REFS * MD_CMAX]; // candidates: SSD
@@ -1647,19 +1668,20 @@ void md3d_filter<let STATS : bool>(int tid, int bx, int by, RWStructuredBuffer<f
             const int task = tid + B2_WG * i;
             const int rl = task >> 6, pos = task & 63;
             const int n = md_n[b0 + rl];
+            const float gt = b2_athr(a.thr, a.athr, n, min(a.nslots + 1, B2_KMAX));
             int kept = 0;
             if (n > 0 && !b2_is_pow2(n))
-                kept = b2_haar_any_thr<B2_KMAX, 4, B2_KMAX>(rl, pos, a.thr, n);
+                kept = b2_haar_any_thr<B2_KMAX, 4, B2_KMAX>(rl, pos, gt, n);
             else if (n == 16)
-                kept = md_haar_thr<16, 4>(rl, pos, a.thr);
+                kept = md_haar_thr<16, 4>(rl, pos, gt);
             else if (n == 8)
-                kept = md_haar_thr<8, 3>(rl, pos, a.thr);
+                kept = md_haar_thr<8, 3>(rl, pos, gt);
             else if (n == 4)
-                kept = md_haar_thr<4, 2>(rl, pos, a.thr);
+                kept = md_haar_thr<4, 2>(rl, pos, gt);
             else if (n == 2)
-                kept = md_haar_thr<2, 1>(rl, pos, a.thr);
+                kept = md_haar_thr<2, 1>(rl, pos, gt);
             else if (n == 1)
-                kept = md_haar_thr<1, 0>(rl, pos, a.thr);
+                kept = md_haar_thr<1, 0>(rl, pos, gt);
             if (n > 0)
                 InterlockedAdd(b2_cnt[rl], kept);
             if (STATS && n > 0)
@@ -1699,7 +1721,8 @@ void md3d_filter<let STATS : bool>(int tid, int bx, int by, RWStructuredBuffer<f
                 for (int k = 0; k < 8; ++k)
                     v[k] = b2_u[slot * B2_GSTR + row * 8 + k];
                 b2_dct_inv(v);
-                const float w = md_cg[r * MD_CMAX + md_gi[r * B2_KMAX + m]] / float(b2_cnt[rl]);
+                const float w = b2_aweight(md_cg[r * MD_CMAX + md_gi[r * B2_KMAX + m]] / float(b2_cnt[rl]), a.athr,
+                    md_n[r], min(a.nslots + 1, B2_KMAX));
                 [ForceUnroll]
                 for (int k = 0; k < 8; ++k)
                     b2_u[slot * B2_GSTR + row * 8 + k] = w * v[k];
@@ -1725,7 +1748,8 @@ void md3d_filter<let STATS : bool>(int tid, int bx, int by, RWStructuredBuffer<f
                 {
                     float ws = 0.0f;
                     for (int m = 0; m < n; ++m)
-                        ws += md_cg[r * MD_CMAX + md_gi[r * B2_KMAX + m]] / float(b2_cnt[rl]);
+                        ws += b2_aweight(md_cg[r * MD_CMAX + md_gi[r * B2_KMAX + m]] / float(b2_cnt[rl]), a.athr, n,
+                            min(a.nslots + 1, B2_KMAX));
                     b2_acc(res_hi, res_lo, o + plane, ws);
                 }
             }

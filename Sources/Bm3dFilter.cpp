@@ -684,6 +684,11 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   p.pow2 = args[17].AsBool(false) ? 1 : 0;
   if (p.pow2 && p.engine != 2)
     env->ThrowError("CudaBM3D: \"pow2\" needs engine=2.");
+  p.athr = args[18].AsInt(0);
+  if (p.athr < 0 || p.athr > 2)
+    env->ThrowError("CudaBM3D: \"adaptive_thr\" must be 0, 1 or 2.");
+  if (p.athr && p.engine != 2)
+    env->ThrowError("CudaBM3D: \"adaptive_thr\" needs engine=2.");
   const bool stats = args[16].AsBool(false);
   if (stats && (p.engine != 2 || !g.bm3d_stats))
     env->ThrowError(p.engine != 2 ? "CudaBM3D: \"stats\" needs engine=2."
