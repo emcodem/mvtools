@@ -124,8 +124,8 @@ DTL_COMMENTS_TODO.md.
 - pel 4 for CudaMCompensate / CudaMDegrain (CudaMSuper is lite at pel 4, the CPU MCompensate / MDegrain complete it).
 - Lookup tables above 10 bit and at 9 bit; SharpLimit at 16 bit (Merge rounds differently); CudaNNEDI3 above 10 bit
   (other float order) and at 9 bit.
-- **GPU luma-only QTGMC search clip** (rest of the PR #222 rebase; the generator now takes the PR #222 QTGMC and is
-  exact with the GPU off): with ChromaMotion=false + QTGMC_gpu_search the GPU still runs the search clip in full format
+- **GPU luma-only QTGMC search clip** (rest of the PR #222 rebase; the generator takes the Community QTGMC 3.395s mod,
+  where PR #222 was merged 2026-12-16, and is exact with the GPU off): with ChromaMotion=false + QTGMC_gpu_search the GPU still runs the search clip in full format
   (`QTGMC_gpuSrch` exception in `qtgmc/make_qtgmc_gpu.py`). A luma-only GPU chain with a CPU CombinePlanes gave the same
   md5 but was 2-3 % slower at HD (5090, CPU-bound): it needs a GPU plane split / recombine filter in cudafilters first.
 - QTGMC 4:2:0 + ChromaMotion: the GPU search clip differs from the CPU (Slower, Very Slow, Placebo); stage not found

@@ -1,6 +1,7 @@
-"""Makes QTGMC_gpu.avsi from QTGMC.avsi 3.395s mod (Community QTGMC 3.394s with the luma-only search clip of
-https://github.com/realfinder/AVS-Stuff/pull/222, `avs 2.6 and up/QTGMC.avsi` of https://github.com/emcodem/AVS-Stuff
-branch qtgmc-luma-search, commit d11d9d1; the older 3.393s / 3.394s fail the srchy_combine pattern): the motion
+"""Makes QTGMC_gpu.avsi from QTGMC.avsi 3.395s mod of the Community branch of https://github.com/realfinder/AVS-Stuff
+(`avs 2.6 and up/QTGMC.avsi`, commit 0134248: QTGMC 3.394s with the luma-only search clip of pull request #222; it
+needs `avs 2.5 and up/Zs_RF_Shared.avsi` V1.166 or newer for sh_isy / sh_ConvertToY / sh_CombineLC; the older
+3.393s / 3.394s fail the srchy_combine pattern): the motion
 analysis (MSuper of the search clip, MAnalyse, MRecalculate) goes through wrappers that call the Cuda* filters of
 mvtools2 with QTGMC_gpu, the CPU filters without.
 
@@ -60,10 +61,10 @@ def main():
     # yet), 8 to 16 bit (a stage without a GPU path at a bit depth stops with an error naming it, or runs its CPU
     # filter with global cuda_cpu_fallback = true). Not with PhosphorSoft (reduceflicker + Overlay) or xflateMaTo with
     # Rep0 (mt_inflate / mt_deflate in the repair); with MEus the search clip is downloaded (the upsizing LanczosResize runs on the CPU)
-    # (3.395s mod: without ChromaMotion the CPU chain runs on ExtractY of the bob (srchY) and is recombined with the bob
-    # chroma by CombinePlanes before MSuper.)
+    # (3.395s mod: without ChromaMotion the CPU chain runs on the luma of the bob (srchY, sh_ConvertToY) and is recombined
+    # with the bob chroma by sh_CombineLC (CombinePlanes on AviSynth+) before MSuper.)
     # TODO GPU luma-only search clip: the GPU still makes the full-format search clip (chroma copied, not read by the
-    # luma-only analysis), so the CombinePlanes step is skipped for it (QTGMC_gpuSrch); the vectors are the same.
+    # luma-only analysis), so the sh_CombineLC step is skipped for it (QTGMC_gpuSrch); the vectors are the same.
     # Tried 2026-12-15: GPU chain on Input.ExtractY() + download + CPU CombinePlanes with the CPU bob chroma = same md5,
     # but 2-3 % slower (HD 25i Fast / Slow, RTX 5090: host-bound chain gets the CPU bob + download + upload); worth it
     # only with a GPU plane recombine (token Y + token UV, no such filter in cudafilters yet)
@@ -74,7 +75,7 @@ def main():
         '\tsrchClip    = QTGMC_gpuSrch \\\n'
         '\t               ? QTGMC_gpu_srchclip( QTGMC_gpu_in, TR0, Rep0, SrchClipPP, ChromaMotion, RepChroma, w, h, epsilon, \\\n'
         '\t               !QTGMC_gpu_tokens || MEus || ProgSADMask > 0.0 || (ShutterBlur > 0 && SBlurLimit > 0) || (sbpc > 8 && FastMA) ) : srchClip\n', 1)
-    # the luma-only recombine (srchFmt / CombinePlanes, both lines) only for the CPU search clip
+    # the luma-only recombine (srchFmt / sh_CombineLC, both lines) only for the CPU search clip
     sub('srchy_combine', r'(\n\tsrch(?:Fmt|Clip) +=) srchY \?', r'\1 srchY && !QTGMC_gpuSrch ?', 2)
     # NNEDI3 interpolation (both calls) through QTGMC_gpu_nnedi3: CudaNNEDI3 (bit-exact port of plugins_JPSDR nnedi3, falls
     # back to the plugin itself where it is not exact) with QTGMC_gpu_edi. It reads the shared upload of the input

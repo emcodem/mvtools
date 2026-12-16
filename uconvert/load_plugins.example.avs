@@ -4,7 +4,7 @@
 # GPU set (G): mvtools2 / mvtools_gpu / mvtools_nvhw / cudafilters / splatfps from the mvtools fork (branch slang-port,
 # e.g. its release package); they must come from one build and sit in one folder. mvtools2 loads
 # mvtools_gpu.dll, mvtools_nvhw.dll and avstp.dll from its own folder at run time (build_dist.py copies them along).
-# QTGMC_gpu.avsi = QTGMC 3.394s base with the luma-only search clip (PR #222, 3.395s mod) patched by make_qtgmc_gpu.py; with its GPU switches off it is the stock CPU QTGMC (its CPU
+# QTGMC_gpu.avsi = QTGMC 3.395s mod (AVS-Stuff Community, luma-only search clip; needs its Zs_RF_Shared.avsi V1.166) patched by make_qtgmc_gpu.py; with its GPU switches off it is the stock CPU QTGMC (its CPU
 # calls pass every MAnalyse argument by name: mvtools2 2.7.48 or newer, this fork or the stock one).
 FF = "C:/path/to/ffastrans/Processors/avs_plugins"
 T  = "C:/path/to/tools"   # folder with lsmash/x64/LSMASHSource.dll (+ lsmash/AviSynth/LICENSE)
