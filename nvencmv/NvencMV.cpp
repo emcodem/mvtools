@@ -616,6 +616,7 @@ namespace
       why = lib.why;
       return false;
     }
+    NvhwUser probe; // a probe with no filter built after it closes what it opened
     char b[512] = {};
     const int r = lib.nvenc_available(codec, b, (int)sizeof b);
     why = b;
@@ -695,6 +696,7 @@ namespace
                         "another block size", bx, by, xr, yr);
     }
     std::string why;
+    NvhwUser hold; // keeps what the probe opened until the filter holds its own reference
     if (!usable(ep.codec, why))
       env->ThrowError("CudaNVENCAnalyse: NVENC cannot be used: %s. CudaNVENCAvailable() tells a script beforehand", why.c_str());
     return new CudaNVENCAnalyse(c, isb, delta, bx, by, ox, oy, pel, hpad, vpad, chroma, ep, temporal, hintclip, stats, env);

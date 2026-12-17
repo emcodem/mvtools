@@ -239,6 +239,7 @@ namespace
   bool nvof_usable()
   {
     CudaLib &lib = CudaLib::get();
+    NvhwUser probe; // a probe with no filter built after it closes what it opened
     return lib.ok && lib.nvof_available() == 1;
   }
 }
@@ -285,6 +286,7 @@ AVSValue __cdecl Create_CudaNVOFAnalyse(AVSValue args, void *, IScriptEnvironmen
   const bool fmt_ok = make_format(svi, fmt);
   if (!fmt_ok)
     env->ThrowError("CudaNVOFAnalyse: only planar YUV or Y, 8..16 bit, chroma subsampling 1 or 2, at least 68 bytes wide");
+  NvhwUser hold; // keeps what the probe opened until the filter holds its own reference
   if (!nvof_usable())
     env->ThrowError("CudaNVOFAnalyse: no NVIDIA optical flow accelerator (Turing or newer GPU and its driver). "
                     "CudaNVOFAvailable() tells a script beforehand");

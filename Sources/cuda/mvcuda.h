@@ -329,11 +329,13 @@ MVCUDA_API int mvcuda_nvenc_token(const MvCudaSuperParams *sp, const MvCudaNvenc
 // 1 when NVENC ME-only can be used for that codec (0 H.264, 1 HEVC), else 0; why (optional) gets the reason.
 MVCUDA_API int mvcuda_nvenc_available(int codec, char *why, int why_len);
 
-// Users of the hardware engines (API 41): every CudaNVENCAnalyse / CudaNVOFAnalyse instance calls ref() before its first
-// use of them (also before the *_available calls) and unref() when it is destroyed. When the last user is gone, every
-// encoder and flow session, the exchange buffers and the helper library's CUDA context are closed. They must not be left
-// to the end of the process: the driver then tears down open encoder sessions itself, and a process started meanwhile
-// can block for ever inside the driver while it opens an encoder (a process that cannot end, a shutdown that hangs).
+// Users of the hardware engines (API 41): every CudaNVENCAnalyse / CudaNVOFAnalyse instance holds one reference (ref()
+// ... unref()) for its lifetime, and every *_available call is made while a reference is held (a probe on its own takes
+// one around the call). When the last reference is gone and no run is in flight (else at the end of the last run), every
+// encoder and flow session, the exchange buffers and the helper library's CUDA context are closed; the next use opens
+// them again. They must not be left to the end of the process: the driver then tears down open encoder sessions itself,
+// and a process started meanwhile can block for ever inside the driver while it opens an encoder (a process that cannot
+// end, a shutdown that hangs).
 MVCUDA_API void mvcuda_nvhw_ref(void);
 MVCUDA_API void mvcuda_nvhw_unref(void);
 
