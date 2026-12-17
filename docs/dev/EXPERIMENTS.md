@@ -5,6 +5,35 @@ Experiments and dead ends, newest first. Each entry is short: goal, what was tri
 folders stay where they are; this file only points to them. Choices that later work must respect go to
 `DECISIONS.md`; this file keeps the reasons and numbers behind them, and the things that did not work.
 
+## E6. NVENC process stuck in the driver on session="fresh" (2026-12-16 .. 12-17, fixed)
+
+**Problem.** `CudaNVENCAnalyse(session="fresh")` with `Prefetch(8)` left an ffmpeg process stuck inside the NVIDIA
+driver for good (taskkill does not end it, Windows shutdown hangs; on the desktop the RTX 5090 came back disabled
+after the forced power-off). Driver 616.92 only: 610.88 never hung (3000+ runs, also 10 parallel streams). Seen on the
+desktop 5090 and the 4060 Ti box, mostly in the first few NVENC processes after a boot.
+
+**Cause found.** Full dumps of the hung processes: one Prefetch thread inside `nvEncInitializeEncoder` (kernel escape
+that never returns) on the re-open path of `nvhw_enc::run()`: session="fresh" destroys the encoder and opens and
+initialises a new one on the same CUDA context for every call (~240 times per process) while the other threads run
+their own sessions. Not the first frame, not the teardown of the previous process (a 2 s pause between processes
+still hung). Closing all sessions at exit (branch nvenc-session-close, mvcuda_nvhw_ref / _unref) is correct but did
+not cure it.
+
+**Tried (4060 Ti box, driver 616.92, 120 frames HD fresh + Prefetch(8), 25 sequential runs per fresh Windows boot).**
+- Baseline destroy -> open -> initialise: 4 hangs in 346 runs.
+- Open the new encoder, initialise it and register the pictures, then destroy the old one: 0 hangs in 400 runs
+  (+ 346 earlier exploratory runs, 746 in all), same speed (2.7-3.0 s per run), md5 unchanged.
+- One process-wide mutex around open / initialise / destroy: 0 hangs too, but about 2x slower.
+- `nvEncReconfigureEncoder(resetEncoder)` instead of a new encoder: NVENCSTATUS 22 (unsupported in ME-only mode).
+
+**Kept.** Open-first in `nvhw_enc::run()` (rel-1217). It needs one more driver session for a moment; when that open
+fails (session limit, memory) the old encoder is destroyed first and the open is tried again (the old order). Checks:
+NVENC md5 isb true/false x Prefetch 1/8 x session fresh/reset equal to gpu-2026-12-15 on the box, NVOF md5 equal on
+the desktop; 0 hangs in 4 x 25 runs after fresh boots; 10 parallel streams (sessions=1) + a long co-tenant for
+5 min: 895 runs, 0 hangs, the failures all "no free session" (NVENCSTATUS 21, same share as the build before:
+driver 616.92 grants fewer sessions than the streams ask for).
+Logs: profile\tdr\nvenc_exit\logs (proof, 616, exp), profile\rel1217\e5.
+
 ## E2. Content-adaptive interlace pre-filter for CudaConvolution (2026-12-14, stopped)
 
 **Goal.** CudaConvolution's vertical low-pass (`balanced`, design preset `aperture`) blurs every pixel before

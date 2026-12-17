@@ -114,9 +114,9 @@ namespace nvhw_enc
       return g[std::min(std::max(p, 1), 7) - 1];
     }
 
-    void close_enc(Session *s)
+    // destroys the encoder held in p and clears p->enc, p->reg, p->mv
+    void destroy_enc(Priv *p)
     {
-      Priv *p = (Priv *)s->priv;
       if (!p->enc)
         return;
       for (auto &r : p->reg)
@@ -130,6 +130,11 @@ namespace nvhw_enc
       p->mv = nullptr;
       g_f.nvEncDestroyEncoder(p->enc);
       p->enc = nullptr;
+    }
+
+    void close_enc(Session *s)
+    {
+      destroy_enc((Priv *)s->priv);
     }
 
     bool open_enc(Session *s, std::string &err)
@@ -493,8 +498,22 @@ namespace nvhw_enc
     const bool fresh = mode == 1;
     if (fresh && p->used)
     {
-      close_enc(s);
-      if (!open_enc(s, err))
+      // Open, initialise and register the new encoder before the old one is destroyed. Destroy -> open -> initialise
+      // on the same CUDA context while other threads run their sessions left nvEncInitializeEncoder stuck in the driver
+      // for good on some drivers (unkillable process, about 1 in 100 processes); opening the new encoder first never
+      // hung in 746 test runs. It needs one more driver session for a moment: if that open fails (session limit,
+      // memory), the old encoder is destroyed first and the open is tried once more.
+      Priv old;
+      old.enc = p->enc;
+      old.mv = p->mv;
+      std::memcpy(old.reg, p->reg, sizeof old.reg);
+      p->enc = nullptr;
+      p->mv = nullptr;
+      std::memset(p->reg, 0, sizeof p->reg);
+      std::string first_err;
+      const bool ok = open_enc(s, first_err);
+      destroy_enc(&old);
+      if (!ok && !open_enc(s, err))
         return -2;
     }
     if (!p->enc && !open_enc(s, err))
