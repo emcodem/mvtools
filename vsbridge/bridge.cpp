@@ -2491,6 +2491,8 @@ std::vector<std::string> positional_names(const std::string &fname, size_t count
       {"cudamerge", {"clip", "clip2"}},
       {"cudamergeluma", {"clip", "clip2"}},
       {"cudamergechroma", {"clip", "clip2"}},
+      {"cudaextracty", {"clip"}},
+      {"cudacombineplanes", {"clip"}},
       {"cudakeeponlybobshimmerfixes", {"input", "ref"}},
       {"cudaremovegrain", {"clip"}},
       {"cudannedi3", {"clip"}},

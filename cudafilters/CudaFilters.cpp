@@ -85,9 +85,10 @@ namespace cf
     CF_LOAD(upload_keyed, "mvcuda_frame_upload_keyed");
     CF_LOAD(nvof_token, "mvcuda_nvof_token");
     CF_LOAD(nvof_available, "mvcuda_nvof_available");
+    CF_LOAD(frame_planes, "mvcuda_frame_planes");
 #undef CF_LOAD
     const bool exports_ok = version && count && upload && download && producer_register && producer_unregister && regenerate && stats
-      && resample_program_create && resample_program_free && resample_v && resample_2d && temporal_soften && merge && lut2_create && lut2_create_bits && lut2_free && kobs && removegrain && pin && unpin && nnedi3_create && nnedi3_free && nnedi3 && mt && qtgmc_sharp && qtgmc_backblend && temporal_binomial && upload_keyed && nvof_token && nvof_available;
+      && resample_program_create && resample_program_free && resample_v && resample_2d && temporal_soften && merge && lut2_create && lut2_create_bits && lut2_free && kobs && removegrain && pin && unpin && nnedi3_create && nnedi3_free && nnedi3 && mt && qtgmc_sharp && qtgmc_backblend && temporal_binomial && upload_keyed && nvof_token && nvof_available && frame_planes;
     if (!exports_ok || version() != MVCUDA_API_VERSION)
       why = "the GPU library does not match this cudafilters build (API version): use the DLLs of one release together";
     else if (count() <= 0)
@@ -485,6 +486,8 @@ AVSValue __cdecl Create_CudaQtgmcBackBlend(AVSValue args, void *, IScriptEnviron
 AVSValue __cdecl Create_CudaQtgmcAddNoise(AVSValue args, void *, IScriptEnvironment *env);
 AVSValue __cdecl Create_CudaNVOFAnalyse(AVSValue args, void *, IScriptEnvironment *env); // CudaNvof.cpp
 AVSValue __cdecl Create_CudaNVOFAvailable(AVSValue args, void *, IScriptEnvironment *env);
+AVSValue __cdecl Create_CudaExtractY(AVSValue args, void *, IScriptEnvironment *env); // CudaPlanes.cpp
+AVSValue __cdecl Create_CudaCombinePlanes(AVSValue args, void *, IScriptEnvironment *env);
 
 const AVS_Linkage *AVS_linkage = 0;
 
@@ -517,6 +520,8 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   env->AddFunction("CudaQtgmcBinomial0", "c[luma_threshold]i[chroma_threshold]i[scenechange]i[chroma]b", Create_CudaQtgmcBinomial0, 0);
   env->AddFunction("CudaNVOFAnalyse", "c[isb]b[delta]i[blksize]i[blksizeV]i[overlap]i[overlapV]i[pel]i[hpad]i[vpad]i[chroma]b[preset]i[sessions]i[session_wait]f", Create_CudaNVOFAnalyse, 0);
   env->AddFunction("CudaNVOFAvailable", "", Create_CudaNVOFAvailable, 0);
+  env->AddFunction("CudaExtractY", "c", Create_CudaExtractY, 0);
+  env->AddFunction("CudaCombinePlanes", "c[clip2]c[clip3]c[planes]s[source_planes]s[pixel_type]s[sample_clip]c", Create_CudaCombinePlanes, 0);
   gpudev::register_functions(env); // GpuDevice, GpuDeviceList (as mvtools2: the GPU of the process)
   return "cudafilters: GPU filters for AviSynth+ (token frames through mvtools_cuda.dll)";
 }
