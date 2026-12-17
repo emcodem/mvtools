@@ -27,8 +27,28 @@ namespace
     return k | 1ull;
   }
 
+  // one user of the GPU library's hardware engines for the filter's lifetime: the last one gone closes the flow sessions
+  // while the process still runs normally (never left to the driver at process end)
+  struct NvhwUser
+  {
+    bool on;
+    NvhwUser() : on(CudaLib::get().ok)
+    {
+      if (on)
+        CudaLib::get().nvhw_ref();
+    }
+    ~NvhwUser()
+    {
+      if (on)
+        CudaLib::get().nvhw_unref();
+    }
+    NvhwUser(const NvhwUser &) = delete;
+    NvhwUser &operator=(const NvhwUser &) = delete;
+  };
+
   class CudaNVOFAnalyse : public GenericVideoFilter
   {
+    NvhwUser _user; // first member: released last
     MVAnalysisData _ad = {}; // vi's pointer hack points here (MVClip), valid for the filter's lifetime
     bool _isb, _chroma;
     int _delta, _pel, _hpad, _vpad;

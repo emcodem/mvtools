@@ -42,6 +42,7 @@ namespace mvc_hw
     const NvhwApi *g_api = nullptr;
     std::vector<Slot *> g_slots;
     uint64_t g_stamp = 0;
+    int g_users = 0;
     const size_t kClass = (size_t)1 << 20;
     const size_t kMaxIdle = 16;                       // idle slots kept for reuse, at most this many
     const size_t kMaxIdleBytes = (size_t)512 << 20;   // and at most this much device memory
@@ -282,6 +283,31 @@ namespace mvc_hw
     std::lock_guard<std::mutex> lk(g_mu);
     ((Slot *)l.priv)->busy = false;
     l.priv = nullptr;
+  }
+
+  void ref()
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_users++;
+  }
+
+  void unref()
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_users > 0)
+      g_users--;
+    if (g_users > 0 || g_state <= 0)
+      return;
+    // a lease still out means a run of some caller is not over: then nothing is closed (the sessions stay to the end)
+    for (Slot *s : g_slots)
+      if (s->busy)
+        return;
+    for (Slot *s : g_slots)
+      free_slot(s);
+    g_slots.clear();
+    g_api->close();
+    g_state = 0; // the next use opens the helper library's context again
+    g_why.clear();
   }
 
   int nvof_available(std::string &why)

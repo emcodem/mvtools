@@ -257,6 +257,14 @@ extern "C" int mvcuda_nvenc_available(int, char *why, int why_len)
   }
   return 0;
 }
+
+extern "C" void mvcuda_nvhw_ref(void)
+{
+}
+
+extern "C" void mvcuda_nvhw_unref(void)
+{
+}
 #endif
 
 extern "C" int mvcuda_flow_host_8(const MvCudaSuperParams *, const MvCudaFlowParams *, const void *const[3], const int[3],

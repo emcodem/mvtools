@@ -46,6 +46,8 @@ namespace cf
     decltype(&mvcuda_frame_upload_keyed) upload_keyed = nullptr;
     decltype(&mvcuda_nvof_token) nvof_token = nullptr;
     decltype(&mvcuda_nvof_available) nvof_available = nullptr;
+    decltype(&mvcuda_nvhw_ref) nvhw_ref = nullptr;
+    decltype(&mvcuda_nvhw_unref) nvhw_unref = nullptr;
 
     const char *why = "the GPU library was not loaded"; // why ok is false ("" when ok)
     std::string why_text; // own copy of a reason that is not a literal (why points into it)
