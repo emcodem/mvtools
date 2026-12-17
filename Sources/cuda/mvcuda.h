@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 41
+#define MVCUDA_API_VERSION 42
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -329,6 +329,16 @@ MVCUDA_API int mvcuda_nvenc_token(const MvCudaSuperParams *sp, const MvCudaNvenc
 // 1 when NVENC ME-only can be used for that codec (0 H.264, 1 HEVC), else 0; why (optional) gets the reason.
 MVCUDA_API int mvcuda_nvenc_available(int codec, char *why, int why_len);
 
+// Users of the hardware engines (API 42): every CudaNVENCAnalyse / CudaNVOFAnalyse instance holds one reference (ref()
+// ... unref()) for its lifetime, and every *_available call is made while a reference is held (a probe on its own takes
+// one around the call). When the last reference is gone and no run is in flight (else at the end of the last run), every
+// encoder and flow session, the exchange buffers and the helper library's CUDA context are closed; the next use opens
+// them again. They must not be left to the end of the process: the driver then tears down open encoder sessions itself,
+// and a process started meanwhile can block for ever inside the driver while it opens an encoder (a process that cannot
+// end, a shutdown that hangs).
+MVCUDA_API void mvcuda_nvhw_ref(void);
+MVCUDA_API void mvcuda_nvhw_unref(void);
+
 // ---- GPU MFlowFps (M7), see mvcuda_flow.cu -----------------------------------------------------------------------
 
 #define MVCUDA_FLOW_DEBUG_SLOTS 40
@@ -469,7 +479,7 @@ typedef int (*MvCudaRunFn)(void *user, void *stream, int n_in, const void *const
 MVCUDA_API int mvcuda_frame_run(const unsigned long long *in_tokens, int n_in, const MvCudaFrameFormat *out_fmt,
   unsigned long long producer, int frame, MvCudaRunFn fn, void *user, MvCudaTokenHeader *out);
 
-// ---- planes of device frames into a new one (API 41): AviSynth+ ExtractY / CombinePlanes -------------------------------
+// ---- planes of device frames into a new one (API 42): AviSynth+ ExtractY / CombinePlanes -------------------------------
 // A new device frame of format out_fmt whose plane p (p < out_fmt->planes) is a copy of plane src_plane[p] of the frame
 // in_tokens[src_frame[p]] (n_in 1..3 frames, any of the device formats: e.g. Y of a Y-only frame and U / V of a YUV frame,
 // or the Y plane of a YUV frame alone into a Y-only frame). Each source plane must have the size of its output plane, and

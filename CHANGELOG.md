@@ -1,5 +1,8 @@
 Change log
 - Unreleased (GPU, review fixes)
+  - Mod: GPU library API version 42 (40 -> 42: mvcuda_frame_planes for CudaExtractY / CudaCombinePlanes, and
+    mvcuda_nvhw_ref / mvcuda_nvhw_unref, which close the NVENC / NVOF sessions when the last filter using them goes);
+    all GPU DLLs must come from one build.
   - Fix: CudaMFlowFps with a token child clip (CudaUpload or another Cuda* filter) blended the frame headers instead of
     the pictures at scene changes (wrong frame or garbage); debug text frames use the pictures too.
   - Fix: MAnalyse / MRecalculate with divide=1 or 2 and a single block row wrote past the end of the vector data.

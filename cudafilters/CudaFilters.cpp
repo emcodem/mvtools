@@ -86,9 +86,11 @@ namespace cf
     CF_LOAD(nvof_token, "mvcuda_nvof_token");
     CF_LOAD(nvof_available, "mvcuda_nvof_available");
     CF_LOAD(frame_planes, "mvcuda_frame_planes");
+    CF_LOAD(nvhw_ref, "mvcuda_nvhw_ref");
+    CF_LOAD(nvhw_unref, "mvcuda_nvhw_unref");
 #undef CF_LOAD
     const bool exports_ok = version && count && upload && download && producer_register && producer_unregister && regenerate && stats
-      && resample_program_create && resample_program_free && resample_v && resample_2d && temporal_soften && merge && lut2_create && lut2_create_bits && lut2_free && kobs && removegrain && pin && unpin && nnedi3_create && nnedi3_free && nnedi3 && mt && qtgmc_sharp && qtgmc_backblend && temporal_binomial && upload_keyed && nvof_token && nvof_available && frame_planes;
+      && resample_program_create && resample_program_free && resample_v && resample_2d && temporal_soften && merge && lut2_create && lut2_create_bits && lut2_free && kobs && removegrain && pin && unpin && nnedi3_create && nnedi3_free && nnedi3 && mt && qtgmc_sharp && qtgmc_backblend && temporal_binomial && upload_keyed && nvof_token && nvof_available && frame_planes && nvhw_ref && nvhw_unref;
     if (!exports_ok || version() != MVCUDA_API_VERSION)
       why = "the GPU library does not match this cudafilters build (API version): use the DLLs of one release together";
     else if (count() <= 0)

@@ -183,6 +183,22 @@ extern "C" int mvcuda_nvof_available(void)
   }
 }
 
+extern "C" void mvcuda_nvhw_ref(void)
+{
+  mvc_hw::ref();
+}
+
+extern "C" void mvcuda_nvhw_unref(void)
+{
+  try
+  {
+    mvc_hw::unref();
+  }
+  catch (...)
+  {
+  }
+}
+
 extern "C" int mvcuda_nvenc_token_8(const MvCudaSuperParams *, const MvCudaNvencParams *, unsigned long long, unsigned long long,
   const short *, int *, int, short *, int, long long *);
 extern "C" int mvcuda_nvenc_token_16(const MvCudaSuperParams *, const MvCudaNvencParams *, unsigned long long, unsigned long long,

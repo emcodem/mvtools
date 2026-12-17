@@ -42,6 +42,7 @@ namespace mvc_hw
     const NvhwApi *g_api = nullptr;
     std::vector<Slot *> g_slots;
     uint64_t g_stamp = 0;
+    int g_users = 0;
     const size_t kClass = (size_t)1 << 20;
     const size_t kMaxIdle = 16;                       // idle slots kept for reuse, at most this many
     const size_t kMaxIdleBytes = (size_t)512 << 20;   // and at most this much device memory
@@ -156,6 +157,23 @@ namespace mvc_hw
       g_slots.push_back(s);
       return s;
     }
+
+    // with no user left and no lease out: closes every session, the exchange buffers and the helper library's context
+    // (the next use opens them again). Called by the last unref and by the end of the last lease, whichever comes later.
+    void close_all_locked()
+    {
+      if (g_users > 0 || g_state <= 0)
+        return;
+      for (Slot *s : g_slots)
+        if (s->busy)
+          return;
+      for (Slot *s : g_slots)
+        free_slot(s);
+      g_slots.clear();
+      g_api->close();
+      g_state = 0;
+      g_why.clear();
+    }
   }
 
   int nvenc_begin(int W, int H, int nch, EncLease &l, std::string &why)
@@ -201,6 +219,7 @@ namespace mvc_hw
     std::lock_guard<std::mutex> lk(g_mu);
     ((Slot *)l.priv)->busy = false;
     l.priv = nullptr;
+    close_all_locked();
   }
 
   int nvenc_available(int hevc, std::string &why)
@@ -282,6 +301,21 @@ namespace mvc_hw
     std::lock_guard<std::mutex> lk(g_mu);
     ((Slot *)l.priv)->busy = false;
     l.priv = nullptr;
+    close_all_locked();
+  }
+
+  void ref()
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_users++;
+  }
+
+  void unref()
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_users > 0)
+      g_users--;
+    close_all_locked(); // a lease still out defers the close to its end
   }
 
   int nvof_available(std::string &why)

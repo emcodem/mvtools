@@ -52,6 +52,8 @@ namespace
     decltype(&mvcuda_nvenc_token) nvenc_token = nullptr;
     decltype(&mvcuda_nvenc_grid) nvenc_grid = nullptr;
     decltype(&mvcuda_nvenc_available) nvenc_available = nullptr;
+    decltype(&mvcuda_nvhw_ref) nvhw_ref = nullptr;
+    decltype(&mvcuda_nvhw_unref) nvhw_unref = nullptr;
     std::string why;
     bool ok = false;
     static CudaLib &get()
@@ -94,8 +96,10 @@ namespace
       NV_LOAD(nvenc_token, "mvcuda_nvenc_token");
       NV_LOAD(nvenc_grid, "mvcuda_nvenc_grid");
       NV_LOAD(nvenc_available, "mvcuda_nvenc_available");
+      NV_LOAD(nvhw_ref, "mvcuda_nvhw_ref");
+      NV_LOAD(nvhw_unref, "mvcuda_nvhw_unref");
 #undef NV_LOAD
-      if (!(upload_keyed && regenerate && pin && unpin && nvenc_token && nvenc_grid && nvenc_available && count))
+      if (!(upload_keyed && regenerate && pin && unpin && nvenc_token && nvenc_grid && nvenc_available && nvhw_ref && nvhw_unref && count))
       {
         why = std::string(main_name) + " lacks the NVENC entry points";
         return;
@@ -169,8 +173,28 @@ namespace
     return num >= 0 ? (num + den / 2) / den : -((-num + den / 2) / den);
   }
 
+  // one user of the GPU library's hardware engines for the filter's lifetime: the last one gone closes the encoder sessions
+  // while the process still runs normally (never left to the driver at process end)
+  struct NvhwUser
+  {
+    bool on;
+    NvhwUser() : on(CudaLib::get().ok)
+    {
+      if (on)
+        CudaLib::get().nvhw_ref();
+    }
+    ~NvhwUser()
+    {
+      if (on)
+        CudaLib::get().nvhw_unref();
+    }
+    NvhwUser(const NvhwUser &) = delete;
+    NvhwUser &operator=(const NvhwUser &) = delete;
+  };
+
   class CudaNVENCAnalyse : public GenericVideoFilter
   {
+    NvhwUser _user; // first member: released last
     MVAnalysisData _ad = {}; // vi's pointer hack points here (MVClip), valid for the filter's lifetime
     PClip _hintclip;
     bool _isb, _chroma, _temporal;
@@ -592,6 +616,7 @@ namespace
       why = lib.why;
       return false;
     }
+    NvhwUser probe; // a probe with no filter built after it closes what it opened
     char b[512] = {};
     const int r = lib.nvenc_available(codec, b, (int)sizeof b);
     why = b;
@@ -671,6 +696,7 @@ namespace
                         "another block size", bx, by, xr, yr);
     }
     std::string why;
+    NvhwUser hold; // keeps what the probe opened until the filter holds its own reference
     if (!usable(ep.codec, why))
       env->ThrowError("CudaNVENCAnalyse: NVENC cannot be used: %s. CudaNVENCAvailable() tells a script beforehand", why.c_str());
     return new CudaNVENCAnalyse(c, isb, delta, bx, by, ox, oy, pel, hpad, vpad, chroma, ep, temporal, hintclip, stats, env);

@@ -47,4 +47,9 @@ namespace mvc_hw
   void nvenc_end(EncLease &l);
   // 1 when the helper library is there, the device is a CUDA device and the encoder can make a motion-estimation session
   int nvenc_available(int hevc, std::string &why);
+
+  // users of the engines (mvcuda_nvhw_ref / _unref): the last unref (or the end of a run still in flight then) closes
+  // every session, the exchange buffers and the helper library's CUDA context; the next use opens them again
+  void ref();
+  void unref();
 }

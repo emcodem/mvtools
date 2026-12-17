@@ -27,8 +27,28 @@ namespace
     return k | 1ull;
   }
 
+  // one user of the GPU library's hardware engines for the filter's lifetime: the last one gone closes the flow sessions
+  // while the process still runs normally (never left to the driver at process end)
+  struct NvhwUser
+  {
+    bool on;
+    NvhwUser() : on(CudaLib::get().ok)
+    {
+      if (on)
+        CudaLib::get().nvhw_ref();
+    }
+    ~NvhwUser()
+    {
+      if (on)
+        CudaLib::get().nvhw_unref();
+    }
+    NvhwUser(const NvhwUser &) = delete;
+    NvhwUser &operator=(const NvhwUser &) = delete;
+  };
+
   class CudaNVOFAnalyse : public GenericVideoFilter
   {
+    NvhwUser _user; // first member: released last
     MVAnalysisData _ad = {}; // vi's pointer hack points here (MVClip), valid for the filter's lifetime
     bool _isb, _chroma;
     int _delta, _pel, _hpad, _vpad;
@@ -219,6 +239,7 @@ namespace
   bool nvof_usable()
   {
     CudaLib &lib = CudaLib::get();
+    NvhwUser probe; // a probe with no filter built after it closes what it opened
     return lib.ok && lib.nvof_available() == 1;
   }
 }
@@ -265,6 +286,7 @@ AVSValue __cdecl Create_CudaNVOFAnalyse(AVSValue args, void *, IScriptEnvironmen
   const bool fmt_ok = make_format(svi, fmt);
   if (!fmt_ok)
     env->ThrowError("CudaNVOFAnalyse: only planar YUV or Y, 8..16 bit, chroma subsampling 1 or 2, at least 68 bytes wide");
+  NvhwUser hold; // keeps what the probe opened until the filter holds its own reference
   if (!nvof_usable())
     env->ThrowError("CudaNVOFAnalyse: no NVIDIA optical flow accelerator (Turing or newer GPU and its driver). "
                     "CudaNVOFAvailable() tells a script beforehand");
