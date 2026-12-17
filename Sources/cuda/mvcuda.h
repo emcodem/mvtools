@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 40
+#define MVCUDA_API_VERSION 41
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -468,6 +468,16 @@ typedef int (*MvCudaRunFn)(void *user, void *stream, int n_in, const void *const
   const MvCudaFrameFormat *in_fmt, void *const *out_planes, const int *out_pitch);
 MVCUDA_API int mvcuda_frame_run(const unsigned long long *in_tokens, int n_in, const MvCudaFrameFormat *out_fmt,
   unsigned long long producer, int frame, MvCudaRunFn fn, void *user, MvCudaTokenHeader *out);
+
+// ---- planes of device frames into a new one (API 41): AviSynth+ ExtractY / CombinePlanes -------------------------------
+// A new device frame of format out_fmt whose plane p (p < out_fmt->planes) is a copy of plane src_plane[p] of the frame
+// in_tokens[src_frame[p]] (n_in 1..3 frames, any of the device formats: e.g. Y of a Y-only frame and U / V of a YUV frame,
+// or the Y plane of a YUV frame alone into a Y-only frame). Each source plane must have the size of its output plane, and
+// every frame out_fmt's bytes and bits per sample. Plain buffer copies queued on the pipeline stream (no kernel). out
+// receives the new token (producer / frame for regeneration). Returns 0, -1 no device, -2 device error, -4 bad
+// arguments, MVCUDA_TOKEN_GONE when an input was evicted.
+MVCUDA_API int mvcuda_frame_planes(const unsigned long long *in_tokens, int n_in, const int src_frame[3], const int src_plane[3],
+  const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
 // ---- MFlowFps on device frames (see mvcuda_flow.cu and mvcuda_flow_host above) -----------------------------------------
 // The same with the left / right pictures as device frames (tokens); the result is a new device frame (the pictures'
