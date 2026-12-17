@@ -52,10 +52,20 @@ namespace nvhw_enc
     std::string g_avail_why[2];
 
     int g_cap = 0; // the largest session count a call asked for (under g_mutex); 0: none asked yet
+    int g_spare = 0; // extra encoders open for a moment while session="fresh" re-opens (counted in g_open too)
+    std::mutex g_destroy_mutex; // one encoder destroyed at a time (see destroy_enc)
 
     int pool_cap()
     {
       return g_cap > 0 ? g_cap : 4;
+    }
+
+    // driver sessions this process may hold at once: the pool plus the encoders opened for a moment by session="fresh".
+    // 8 is the per-GPU session limit of current GeForce drivers (Windows and Linux); a larger pool asked for by the
+    // caller has no room for extra encoders.
+    int session_budget()
+    {
+      return std::max(pool_cap(), 8);
     }
 
     bool load_locked()
@@ -114,11 +124,13 @@ namespace nvhw_enc
       return g[std::min(std::max(p, 1), 7) - 1];
     }
 
-    // destroys the encoder held in p and clears p->enc, p->reg, p->mv
+    // destroys the encoder held in p and clears p->enc, p->reg, p->mv. One at a time in the process: encoders destroyed
+    // by several threads at once crashed or deadlocked inside the driver (Linux 580.196.07).
     void destroy_enc(Priv *p)
     {
       if (!p->enc)
         return;
+      std::lock_guard<std::mutex> dl(g_destroy_mutex);
       for (auto &r : p->reg)
         if (r)
         {
@@ -501,18 +513,42 @@ namespace nvhw_enc
       // Open, initialise and register the new encoder before the old one is destroyed. Destroy -> open -> initialise
       // on the same CUDA context while other threads run their sessions left nvEncInitializeEncoder stuck in the driver
       // for good on some drivers (unkillable process, about 1 in 100 processes); opening the new encoder first never
-      // hung in 746 test runs. It needs one more driver session for a moment: if that open fails (session limit,
+      // hung in 746 test runs. The extra encoder is counted in the pool's sessions and kept within session_budget():
+      // a driver that refuses a session (session limit) can deadlock when encoders are closed afterwards. Without room
+      // (a pool as large as the budget) the old order is used; if the open fails anyway (other programs' sessions,
       // memory), the old encoder is destroyed first and the open is tried once more.
-      Priv old;
-      old.enc = p->enc;
-      old.mv = p->mv;
-      std::memcpy(old.reg, p->reg, sizeof old.reg);
-      p->enc = nullptr;
-      p->mv = nullptr;
-      std::memset(p->reg, 0, sizeof p->reg);
-      std::string first_err;
-      const bool ok = open_enc(s, first_err);
-      destroy_enc(&old);
+      bool spare = false;
+      {
+        std::unique_lock<std::mutex> lk(g_mutex);
+        while (g_open >= session_budget() && g_spare > 0)
+          g_cv.wait(lk);
+        if (g_open < session_budget())
+        {
+          g_open++;
+          g_spare++;
+          spare = true;
+        }
+      }
+      bool ok = false;
+      if (spare)
+      {
+        Priv old;
+        old.enc = p->enc;
+        old.mv = p->mv;
+        std::memcpy(old.reg, p->reg, sizeof old.reg);
+        p->enc = nullptr;
+        p->mv = nullptr;
+        std::memset(p->reg, 0, sizeof p->reg);
+        std::string first_err;
+        ok = open_enc(s, first_err);
+        destroy_enc(&old);
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_open--;
+        g_spare--;
+        g_cv.notify_all();
+      }
+      else
+        close_enc(s);
       if (!ok && !open_enc(s, err))
         return -2;
     }

@@ -34,6 +34,15 @@ the desktop; 0 hangs in 4 x 25 runs after fresh boots; 10 parallel streams (sess
 driver 616.92 grants fewer sessions than the streams ask for).
 Logs: profile\tdr\nvenc_exit\logs (proof, 616, exp), profile\rel1217\e5.
 
+**Linux regression of open-first (2026-12-17, box Linux, driver 580.196.07).** The extra encoder was not counted in
+the pool: with sessions=6/8 + Prefetch 8/16 every thread opened one more encoder at once, the driver refused it
+(NVENCSTATUS 21) and then the threads closing encoders deadlocked on one driver-internal mutex (8 of 9 runs; killable,
+no Xid). Default 4 sessions + Prefetch(8): 2 segfaults in 50 runs, three threads inside `nvEncDestroyEncoder` at the
+same moment. rel37c (old order) ran sessions=8 + Prefetch(16) cleanly. Fix: the extra encoder counts in the pool's
+sessions and stays within a budget of max(sessions, 8) (8 = GeForce driver session limit); a thread waits while other
+re-opens hold the spare places, and a pool as large as the budget uses the old order. Encoders are destroyed one at a
+time (process mutex around unregister / destroy). Logs: profile\release_tools\rel38\linux (nvdiag), profile\rel1217\e5b.
+
 ## E2. Content-adaptive interlace pre-filter for CudaConvolution (2026-12-14, stopped)
 
 **Goal.** CudaConvolution's vertical low-pass (`balanced`, design preset `aperture`) blurs every pixel before
