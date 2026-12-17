@@ -38,10 +38,18 @@ Logs: profile\tdr\nvenc_exit\logs (proof, 616, exp), profile\rel1217\e5.
 the pool: with sessions=6/8 + Prefetch 8/16 every thread opened one more encoder at once, the driver refused it
 (NVENCSTATUS 21) and then the threads closing encoders deadlocked on one driver-internal mutex (8 of 9 runs; killable,
 no Xid). Default 4 sessions + Prefetch(8): 2 segfaults in 50 runs, three threads inside `nvEncDestroyEncoder` at the
-same moment. rel37c (old order) ran sessions=8 + Prefetch(16) cleanly. Fix: the extra encoder counts in the pool's
+same moment. Fix: the extra encoder counts in the pool's
 sessions and stays within a budget of max(sessions, 8) (8 = GeForce driver session limit); a thread waits while other
 re-opens hold the spare places, and a pool as large as the budget uses the old order. Encoders are destroyed one at a
-time (process mutex around unregister / destroy). Logs: profile\release_tools\rel38\linux (nvdiag), profile\rel1217\e5b.
+time (process mutex around unregister / destroy).
+Check (98bc314, same box, 120 frames HD, 90 s timeout): sessions 4/6/8 x Prefetch 8/16 x 20 runs + 50 runs default
+sessions + Prefetch(8): 170/170 OK, checksum unchanged, 4.9-5.8 s per run (765f6db 4.65 s). rel37c (old order, no
+destroy mutex) on the same matrix (10 / 25 runs): 71/85 OK, 9 hangs (every hang stack: threads in close_enc), 4
+segfaults, 1 heap corruption - the Linux driver is not safe with concurrent encoder destroys in either order.
+Windows box (driver 616.92, 98bc314): NVENC md5 8 cases = gpu-2026-12-15; 4 x 25 fresh_p8 runs after fresh boots 0
+hangs (2.8-3.0 s per run, 765f6db 2.65-2.70 s); sessions=8 + Prefetch(16) fresh 20/20 OK; 10 parallel streams + long
+co-tenant 5 min: 904 runs, 0 hangs, failures all NVENCSTATUS 21 (as e5: 895 runs, 0 hangs).
+Logs: profile\release_tools\rel38\linux (nvdiag), profile\rel1217\e5b.
 
 ## E2. Content-adaptive interlace pre-filter for CudaConvolution (2026-12-14, stopped)
 
