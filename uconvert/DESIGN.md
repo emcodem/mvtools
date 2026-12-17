@@ -124,7 +124,11 @@ One resize in the work pixel format with an AviSynth+ core resizer (default Spli
 subsampling change. The kernel is chosen per axis: `uc_scale_down_h` / `uc_scale_down_v` where the source window is
 larger than the scaled picture (`uc_scale_down_v_interlaced` for interlaced output, where the interlace step's
 vertical low-pass follows), `uc_scale_up` otherwise; each is a resizer name with optional arguments
-(`"SinPowerResize, p=3.0"`). Two different kernels run one after the other (horizontal first). The
+(`"SinPowerResize, p=3.0"`). Two different kernels run one after the other (horizontal first). The scaler
+choices are backed by measured study pages (pictures, charts and numbers per filter), kept outside this repository in
+https://github.com/emcodem/uconvert_studies: upscaling
+https://emcodem.github.io/uconvert_studies/Scaling/Up/study/CudaConvolution_VS_Spline.html, downscaling
+https://emcodem.github.io/uconvert_studies/Scaling/Down/study/CudaConvolution_VS_Spline.html. The
 display aspect comes from input SAR and output SAR; `aspect_mode`:
 
 - `pillar` (default): fit the whole picture, pad with black (pillar- or letterbox);
