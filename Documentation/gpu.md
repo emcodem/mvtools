@@ -479,6 +479,8 @@ An evicted frame is made again by its producer. It stops with an error when a to
 | `CudaMerge(clip, clip2, float weight)` | `Merge` | `weight` 0.5 | same format for both clips |
 | `CudaMergeLuma(clip, clip2, float weight)` | `MergeLuma` | `weight` 1.0 | same format for both clips |
 | `CudaMergeChroma(clip, clip2, float weight)` | `MergeChroma` | `weight` 1.0 | same format, YUV |
+| `CudaExtractY(clip)` | `ExtractY` | | planar Y / YUV |
+| `CudaCombinePlanes(clip, clip clip2, clip clip3, string planes, string source_planes, string pixel_type, clip sample_clip)` | `CombinePlanes` | as CombinePlanes; `clip2` / `clip3` optional (pass `planes` and the rest by name) | planar Y / YUV inputs and output, every output plane named in `planes` (e.g. Y of a Y clip + U, V of a YUV clip); no alpha |
 | `CudaGaussResize(clip, int width, int height, float src_left, float src_top, float src_width, float src_height, float p, float b, float s, int force, bool keep_center, string placement)` | `GaussResize` | `src_left`/`src_top` 0, `src_width`/`src_height` = source size, `p` 30, `b` 2, `s` 4, `force` 0, `keep_center` true, `placement` "auto" | any device frame format |
 | `CudaBilinearResize(clip, int width, int height, float src_left, float src_top, float src_width, float src_height, int force, bool keep_center, string placement)` | `BilinearResize` | as CudaGaussResize, without `p` / `b` / `s` | any device frame format |
 | `CudaPointResize`, `CudaSpline16Resize`, `CudaSpline36Resize`, `CudaSpline64Resize`, `CudaLanczos4Resize` (arguments as CudaBilinearResize) | `PointResize`, `Spline16Resize`, `Spline36Resize`, `Spline64Resize`, `Lanczos4Resize` | as CudaBilinearResize | any device frame format |

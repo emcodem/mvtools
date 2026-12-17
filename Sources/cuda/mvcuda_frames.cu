@@ -1560,3 +1560,49 @@ extern "C" void mvcuda_frame_stats(MvCudaFrameStats *s)
   s->budget = mvc::budget();
   s->frames = mvc::g_frames.size();
 }
+
+extern "C" int mvcuda_frame_planes(const unsigned long long *in_tokens, int n_in, const int src_frame[3], const int src_plane[3],
+  const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out)
+{
+  if (!in_tokens || n_in < 1 || n_in > 3 || !src_frame || !src_plane || !out_fmt || !out)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  std::shared_ptr<mvc::DevFrame> in[3];
+  for (int i = 0; i < n_in; i++)
+  {
+    in[i] = mvc::frame_get(in_tokens[i]);
+    if (!in[i])
+      return MVCUDA_TOKEN_GONE;
+    if (in[i]->f.bytes_per_sample != out_fmt->bytes_per_sample || in[i]->f.bits_per_sample != out_fmt->bits_per_sample)
+      return -4;
+  }
+  auto dst = mvc::frame_alloc(*out_fmt);
+  if (!dst)
+    return -4;
+  struct Copy
+  {
+    void *d;
+    const void *s;
+    size_t bytes;
+  } cp[3] = {};
+  const int np = out_fmt->planes;
+  for (int p = 0; p < np; p++)
+  {
+    const int fi = src_frame[p], sp = src_plane[p];
+    if (fi < 0 || fi >= n_in || sp < 0 || sp >= in[fi]->f.planes)
+      return -4;
+    const mvc::DevFrame &s = *in[fi];
+    // planes are packed (pitch = width * bytes per sample): equal sizes give equal layouts, one linear copy per plane
+    if (s.w[sp] != dst->w[p] || s.h[sp] != dst->h[p] || s.pitch[sp] != dst->pitch[p])
+      return -4;
+    cp[p] = Copy{ dst->plane[p], s.plane[sp], dst->pitch[p] * (size_t)dst->h[p] };
+  }
+  // the input buffers go back to their pools only once the pipeline stream has passed this op (stream-ordered reuse)
+  mvc::pipe_submit([cp, np](cudaStream_t st) {
+    for (int p = 0; p < np; p++)
+      cudaMemcpyAsync(cp[p].d, cp[p].s, cp[p].bytes, cudaMemcpyDeviceToDevice, st);
+  });
+  mvc::frame_put(dst, producer, frame, *out);
+  return 0;
+}

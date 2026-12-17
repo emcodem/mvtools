@@ -46,6 +46,7 @@ namespace cf
     decltype(&mvcuda_frame_upload_keyed) upload_keyed = nullptr;
     decltype(&mvcuda_nvof_token) nvof_token = nullptr;
     decltype(&mvcuda_nvof_available) nvof_available = nullptr;
+    decltype(&mvcuda_frame_planes) frame_planes = nullptr;
 
     const char *why = "the GPU library was not loaded"; // why ok is false ("" when ok)
     std::string why_text; // own copy of a reason that is not a literal (why points into it)
@@ -165,8 +166,9 @@ namespace cf
   // MVCUDA_TOKEN_GONE (an input was evicted from the registry), the token inputs are made again by their producers, the
   // uploaded ones uploaded again, all pinned, and op runs once more (the frames a thread just made stay reachable for it,
   // see mvcuda_frames.cu). Returns op's code.
-  template <class Op>
-  int with_inputs(const PVideoFrame *frames, int count, const VideoInfo &vi, const MvCudaFrameFormat &f, IScriptEnvironment *env, Op op)
+  // with_inputs_each: the same for inputs of different formats, input i of VideoInfo vi_of(i) and device format fmt_of(i).
+  template <class ViOf, class FmtOf, class Op>
+  int with_inputs_each(const PVideoFrame *frames, int count, ViOf vi_of, FmtOf fmt_of, IScriptEnvironment *env, Op op)
   {
     unsigned long long tok[64];
     MvCudaTokenHeader hdr[64];
@@ -175,16 +177,16 @@ namespace cf
       return -4;
     for (int i = 0; i < count; i++)
     {
-      is_tok[i] = read_token(frames[i], vi, hdr[i]);
+      is_tok[i] = read_token(frames[i], vi_of(i), hdr[i]);
       int rc = 0;
       if (is_tok[i])
       {
-        if (!same_format(hdr[i].format, f))
+        if (!same_format(hdr[i].format, fmt_of(i)))
           return -4;
         tok[i] = hdr[i].token;
       }
       else
-        rc = input_token(frames[i], vi, f, tok[i]);
+        rc = input_token(frames[i], vi_of(i), fmt_of(i), tok[i]);
       if (rc)
         return rc;
     }
@@ -226,7 +228,7 @@ namespace cf
       {
         if (lib.pin(tok[i]) != 0)
         {
-          rc = input_token(frames[i], vi, f, tok[i]);
+          rc = input_token(frames[i], vi_of(i), fmt_of(i), tok[i]);
           if (rc == 0 && lib.pin(tok[i]) != 0)
             rc = MVCUDA_TOKEN_GONE;
         }
@@ -242,5 +244,12 @@ namespace cf
       if (pinned[i])
         lib.unpin(tok[i]);
     return rc;
+  }
+
+  template <class Op>
+  int with_inputs(const PVideoFrame *frames, int count, const VideoInfo &vi, const MvCudaFrameFormat &f, IScriptEnvironment *env, Op op)
+  {
+    return with_inputs_each(frames, count, [&](int) -> const VideoInfo & { return vi; }, [&](int) -> const MvCudaFrameFormat & { return f; },
+      env, op);
   }
 }

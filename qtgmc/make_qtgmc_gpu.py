@@ -62,20 +62,17 @@ def main():
     # filter with global cuda_cpu_fallback = true). Not with PhosphorSoft (reduceflicker + Overlay) or xflateMaTo with
     # Rep0 (mt_inflate / mt_deflate in the repair); with MEus the search clip is downloaded (the upsizing LanczosResize runs on the CPU)
     # (3.395s mod: without ChromaMotion the CPU chain runs on the luma of the bob (srchY, sh_ConvertToY) and is recombined
-    # with the bob chroma by sh_CombineLC (CombinePlanes on AviSynth+) before MSuper.)
-    # TODO GPU luma-only search clip: the GPU still makes the full-format search clip (chroma copied, not read by the
-    # luma-only analysis), so the sh_CombineLC step is skipped for it (QTGMC_gpuSrch); the vectors are the same.
-    # Tried 2026-12-15: GPU chain on Input.ExtractY() + download + CPU CombinePlanes with the CPU bob chroma = same md5,
-    # but 2-3 % slower (HD 25i Fast / Slow, RTX 5090: host-bound chain gets the CPU bob + download + upload); worth it
-    # only with a GPU plane recombine (token Y + token UV, no such filter in cudafilters yet)
+    # with the bob chroma by sh_CombineLC (CombinePlanes on AviSynth+) before MSuper.) The GPU chain does the same where
+    # srchY holds: CudaExtractY of the GPU bob, the chain on that Y clip, CudaCombinePlanes with the bob chroma before
+    # CudaMSuper (MSuper of a Y clip would build other hierarchical levels); the CPU sh_CombineLC lines are skipped for it.
     sub('srchclip_gpu', r'(\n\tsrchClip    = srchcheck         \? srchClip : \\\n(?:[^\n]*\\\n)*[^\n]*\n)',
         lambda m: m.group(1) + '\tQTGMC_gpuSrch = QTGMC_gpu_use_search() && !srchcheck && InputType == 0 && UseEdiExt == 0 && TR0 >= 0 && TR0 <= 2 \\\n'
         '\t               && SrchClipPP >= 0 && SrchClipPP <= 3 && !yuy2 && !Border && !tv_range \\\n'
         '\t               && !(Is420(planarClip) && ChromaMotion) && !CRTSoft && !(xflateMaTo && Rep0 > 0)\n'
         '\tsrchClip    = QTGMC_gpuSrch \\\n'
         '\t               ? QTGMC_gpu_srchclip( QTGMC_gpu_in, TR0, Rep0, SrchClipPP, ChromaMotion, RepChroma, w, h, epsilon, \\\n'
-        '\t               !QTGMC_gpu_tokens || MEus || ProgSADMask > 0.0 || (ShutterBlur > 0 && SBlurLimit > 0) || (sbpc > 8 && FastMA) ) : srchClip\n', 1)
-    # the luma-only recombine (srchFmt / sh_CombineLC, both lines) only for the CPU search clip
+        '\t               !QTGMC_gpu_tokens || MEus || ProgSADMask > 0.0 || (ShutterBlur > 0 && SBlurLimit > 0) || (sbpc > 8 && FastMA), srchY ) : srchClip\n', 1)
+    # the luma-only recombine (srchFmt / sh_CombineLC, both lines) only for the CPU search clip (the GPU one recombines itself)
     sub('srchy_combine', r'(\n\tsrch(?:Fmt|Clip) +=) srchY \?', r'\1 srchY && !QTGMC_gpuSrch ?', 2)
     # NNEDI3 interpolation (both calls) through QTGMC_gpu_nnedi3: CudaNNEDI3 (bit-exact port of plugins_JPSDR nnedi3, falls
     # back to the plugin itself where it is not exact) with QTGMC_gpu_edi. It reads the shared upload of the input
@@ -235,26 +232,31 @@ def main():
              + wrapper('MRecalculate', ['c', 'vectors'], rec_p))
     text += ('\n\n# GPU version of the search clip pre-filter (QTGMC "Motion Analysis" from bobbed to srchClip), equal to the CPU lines it\n'
              '# replaces; where those leave chroma undefined (masktools U=V=1, RemoveGrain -1 without ChromaMotion) the GPU copies it\n'
-             '# (the luma-only analysis does not read it). download=false: token frames (only the Cuda* filters may consume them)\n'
+             '# (the luma-only analysis does not read it). download=false: token frames (only the Cuda* filters may consume them).\n'
+             '# srchY (QTGMC\'s srchY: no ChromaMotion, YUV input): the chain runs on the luma of the bob only and the result gets\n'
+             '# the bob chroma back before MSuper, as the CPU lines (sh_ConvertToY ... sh_CombineLC); the merges are Merge there\n'
              'function QTGMC_gpu_srchclip( clip c, int TR0, int Rep0, int SrchClipPP, bool ChromaMotion, bool RepChroma, int w, int h, \\\n'
-             '                             float epsilon, bool download )\n'
+             '                             float epsilon, bool download, bool srchY )\n'
              '{\n'
              '\tCMts  = ChromaMotion ? 255 : 0\n'
              '\tCMrg  = ChromaMotion ? 12  : -1\n'
              '\tCMgpu = ChromaMotion ? 3   : 2\n'
+             '\tMall  = ChromaMotion || srchY\n'
              '\tb   = c.CudaBob( 0, 0.5 )\n'
              '\tb   = GetParity(c) ? b.AssumeTFF() : b.AssumeBFF()  # sh_Bob\n'
-             '\tts1 = TR0 == 1 ? b.CudaTemporalSoften( 1, 255, CMts, 28, 2 ) : NOP()\n'
+             '\tsb0 = srchY ? b.CudaExtractY() : b  # sbob\n'
+             '\tts1 = TR0 == 1 ? sb0.CudaTemporalSoften( 1, 255, CMts, 28, 2 ) : NOP()\n'
              '\t# TR0 2: TemporalSoften 1 and 2 and the two merges in one step\n'
-             '\tbin = TR0 == 0 ? b : TR0 == 1 ? (ChromaMotion ? ts1.CudaMerge( b, 0.25 ) : ts1.CudaMergeLuma( b, 0.25 )) : \\\n'
-             '\t                                b.CudaQtgmcBinomial0( 255, CMts, 28, chroma=ChromaMotion )\n'
-             '\tr0  = Rep0 == 0 ? bin : CudaKeepOnlyBobShimmerFixes( bin, b, Rep0, RepChroma && ChromaMotion )\n'
+             '\tbin = TR0 == 0 ? sb0 : TR0 == 1 ? (Mall ? ts1.CudaMerge( sb0, 0.25 ) : ts1.CudaMergeLuma( sb0, 0.25 )) : \\\n'
+             '\t                                  sb0.CudaQtgmcBinomial0( 255, CMts, 28, chroma=ChromaMotion )\n'
+             '\tr0  = Rep0 == 0 ? bin : CudaKeepOnlyBobShimmerFixes( bin, sb0, Rep0, RepChroma && ChromaMotion )\n'
              '\tsb  = SrchClipPP == 1 ? r0.CudaBilinearResize( w/2, h/2 ).CudaRemoveGrain( 12, CMrg ).CudaBilinearResize( w, h ) : \\\n'
              '\t      SrchClipPP >= 2 ? r0.CudaRemoveGrain( 12, CMrg ).CudaGaussResize( w,h, 0,0, w+epsilon,h+epsilon, p=2 ) : NOP()\n'
-             '\tsb  = SrchClipPP >= 2 ? (ChromaMotion ? sb.CudaMerge( r0, 0.1 ) : sb.CudaMergeLuma( r0, 0.1 )) : sb\n'
-             '\ttw  = SrchClipPP == 3 ? CudaLutxy( r0, b, "x 3 scalef + y < x 3 scalef + x 3 scalef - y > x 3 scalef - y ? ?", use_expr=2, U=CMgpu,V=CMgpu ) : NOP()\n'
+             '\tsb  = SrchClipPP >= 2 ? (Mall ? sb.CudaMerge( r0, 0.1 ) : sb.CudaMergeLuma( r0, 0.1 )) : sb\n'
+             '\ttw  = SrchClipPP == 3 ? CudaLutxy( r0, sb0, "x 3 scalef + y < x 3 scalef + x 3 scalef - y > x 3 scalef - y ? ?", use_expr=2, U=CMgpu,V=CMgpu ) : NOP()\n'
              '\ts   = SrchClipPP == 0 ? r0 : SrchClipPP < 3 ? sb : \\\n'
              '\t      CudaLutxy( sb, tw, "x 7 scalef + y < x 2 scalef + x 7 scalef - y > x 2 scalef - x 51 * y 49 * + 100 / ? ?", use_expr=2, U=CMgpu,V=CMgpu )\n'
+             '\ts   = srchY ? CudaCombinePlanes( s, b, planes="YUV", source_planes="YUV", sample_clip=b ) : s\n'
              '\treturn download ? s.CudaDownload() : s\n'
              '}\n'
              '\n# NNEDI3 for QTGMC: the GPU port (its frames downloaded for the CPU filters that follow) or the plugin\n'
