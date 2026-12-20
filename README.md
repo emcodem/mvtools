@@ -163,9 +163,8 @@ or by hand:
   `libmvtools_gpu.so` must sit in the same folder as `libmvtools2.so` / `libcudafilters.so`; it needs only a Vulkan
   driver at run time. Without the library, the driver or a usable GPU, the `Cuda*` functions stop
   with an error at creation, or run on the CPU with `cuda_cpu_fallback` (`Documentation/gpu.md`).
-  CudaNNEDI3 reads `nnedi3_weights.bin` from the folder of `libcudafilters.so`. Without avstp (Windows only) the CPU
-  search runs single-sliced and CudaMAnalyse follows it, which is slow on the GPU: use `meander=false` for the fast
-  wavefront search (identical to the CPU with `meander=false`, `Documentation/gpu.md`).
+  CudaNNEDI3 reads `nnedi3_weights.bin` from the folder of `libcudafilters.so`. CudaMAnalyse / CudaMRecalculate search
+  in a fixed number of slices (argument `slices`, default automatic), with or without avstp (`Documentation/gpu.md`).
 * Find binaries in `build/bin` (copied there after each build), or at
 
         build/Sources/libmvtools2.so
@@ -261,8 +260,7 @@ the CPU filter instead, with the same output. Needs a GPU with a Vulkan 1.3 driv
 `mvtools2.dll`. Vulkan is the default backend for every GPU since 2026-12-13 (same output as the CPU, tested on an
 RTX 5090 and an Intel integrated GPU, not yet on AMD); `mvtools_cuda` is no longer shipped and exists only as a local
 reference build (`MVTOOLS_GPU_BACKEND=cuda` forces it). `CudaNVOFAnalyse` and nvencmv need the optional
-`mvtools_nvhw.dll` and an NVIDIA driver R525 or newer (R570 or newer for CudaNVENCAnalyse). Classic `CudaMAnalyse` with `meander=false` is slower on Vulkan
-than it was with CUDA (about half; use `CudaMAnalyseP`), see `Documentation/known_issues.md`. On Windows, turn on hardware-accelerated GPU scheduling (Settings > System >
+`mvtools_nvhw.dll` and an NVIDIA driver R525 or newer (R570 or newer for CudaNVENCAnalyse). On Windows, turn on hardware-accelerated GPU scheduling (Settings > System >
 Display > Graphics): with it off, the GPU work of parallel frames runs one after another and is several times slower. See `Documentation/gpu.md` "Vulkan".
 The GPU is chosen automatically (the first suitable discrete GPU); `GpuDeviceList()` shows the devices with their free
 memory, `GpuDevice(N)` (number, part of the name or PCI address) before the first GPU filter picks another; see
@@ -371,14 +369,13 @@ Denoising on the CPU (the AviSynth function and parameter names, `Documentation/
 
 The same on the GPU (`Documentation/gpu.md`): the `Cuda*` functions of `mvpf` (same parameters), and
 `core.cuda.CudaDownload` of cudafilters at the end, because their output stays on the GPU. Under VapourSynth there is
-no avstp thread pool, so the CPU search runs in one slice and CudaMAnalyse follows it to stay identical: that is slow on
-the GPU. Add `meander=False` to CudaMAnalyse for the fast GPU search (wavefront; CudaMRecalculate is fast either way);
-its result is identical to the CPU with `meander=False`, slightly different from the default `meander=True`:
+no avstp thread pool; CudaMAnalyse does not need one (it searches in a fixed number of slices, the same vectors as
+under AviSynth+):
 
     core.std.LoadPlugin('/path/to/plugins/libcudafilters.so')   # not needed when autoloaded
     sup = core.mvpf.CudaMSuper(clip, pel=2)
-    bv = core.mvpf.CudaMAnalyse(sup, isb=True, blksize=16, overlap=8, meander=False)
-    fv = core.mvpf.CudaMAnalyse(sup, isb=False, blksize=16, overlap=8, meander=False)
+    bv = core.mvpf.CudaMAnalyse(sup, isb=True, blksize=16, overlap=8)
+    fv = core.mvpf.CudaMAnalyse(sup, isb=False, blksize=16, overlap=8)
     out = core.mvpf.CudaMDegrain1(clip, sup, bv, fv, thSAD=400)
     core.cuda.CudaDownload(out).set_output()
 
