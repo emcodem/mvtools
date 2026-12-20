@@ -5,6 +5,50 @@ the original CUDA kernel, engine 2 = portable Slang kernel) and CudaMDegrain3D (
 CUDA and Vulkan). Worktree C:\dev\wt_bm3d; test notes profile\bm3d (RESULTS.md files per step). The sections below
 this history keep the full request, design steps and measurements.
 
+## Priority order (2026-12-20, after DTL's discussion #6 posts 16 to 19; accepted by the user 12-20)
+
+New input: discussion #6 posts 16 (2026-12-16 16:47), 17 (2026-12-16 19:10), 18 (2026-12-17 23:12), 19 (2026-12-18 09:59).
+Full text in DTL_POSTS_AND_RESULTS.md; the 4-D copy is docs/dev/mdegrain4d/DTL_SPEC.md on branch mdegrain4d.
+
+- Post 16: Multi-Scale Joint 2D-KLT (16x16 pilot -> 8x8 Wiener) for MDegrain4D. 4-D only; nothing lands here.
+  Noted on branch mdegrain4d (PLAN.md variant D in the numpy gate, as conditional round-2 on the flicker /
+  MPEG-noise sub-set).
+- Post 17: `max_overlap` and non-local member distance / overlap statistics in CudaBM3D engine 2, before MDegrain4D.
+  Lands here as new item 2c.
+- Post 18: `CudaMCompensate` with `tr > 0`, `center` and `thSAD2` (GPU parity with the CPU MCompensate). Not a
+  BM3D task - handled on branch `cudamc-multi` (own session, off slang-port), commit 0464288 pushed 2026-12-20.
+  Next slang-port merge brings it here too.
+- Post 19: `thSAD_dup` priority demotion for failed-MC fallback clones in CudaBM3D engine 2 (plus `t-dup` counter
+  in `stats=true`). Lands here as new item 2d, bundled with 2c in the same kernel change and the same pre-release
+  (same slang block in bm3d2.slang: candidate ranking before group truncation).
+
+Bundle order (user 2026-12-20): 2c + 2d first (DTL explicitly asked for `max_overlap` tested in CudaBM3D "right now,
+before MDegrain4D"; both default off, backward-compatible), then 2b. The 12-14 order below stays otherwise.
+
+Items 2c and 2d - the one new pre-release bundle:
+
+2c. `max_overlap` + overlap / distance statistics in CudaBM3D engine 2 (post 17, lifts the current item 4 "member
+   distances / overlap" out of the parked list): `max_overlap` default 0 = disabled (same md5 as today), typical
+   0..4; spacing rule between same-frame (`pz_new == pz_acc`) admitted members in the group, checked against
+   every already-admitted member in that frame (not only the reference), as DTL's 2026-12-10 / 12-13 posts said.
+   Spacing is `max(|x - xa|, |y - ya|) >= 8 - max_overlap`. The reference block's own temporal trajectory is
+   never blocked. Statistics: `stats=true` adds member distance histogram and `UniquePixels / (64 * N)` overlap
+   ratio per group; `B2_ST_*` export + log line. Gate: `max_overlap=0` byte-identical to today; measurement on
+   DTL's clip (bm3d-dtl-2026-12-16 scripts) with values 0 / 2 / 4 / 8; profile\bm3d\overlap\RESULTS.md.
+
+2d. `thSAD_dup` priority demotion in CudaBM3D engine 2 (post 19): lower SAD threshold on the reference's own
+   temporal trajectory (`pz != radius`), default 0 = disabled, typical 5..15 on the MDegrainN SAD scale.
+   Candidates flagged as clones (`SAD <= thSAD_dup` relative to the centre-frame reference) are **demoted**
+   (sorted below valid non-local matches, `SAD < thSAD_nl`) but not rejected: if non-local matches exist they
+   take the group slots, otherwise the clones still fill up to `K` so that `adaptive_thr=0` keeps the
+   `sqrt(N)` coherent gain on lone unique moving blocks. Change in bm3d2.slang step 4 (two-tier sort: tier A =
+   non-local admitted + reference's own trajectory; tier B = demoted clones; ascending SAD inside each tier;
+   top-K). `stats=true` adds a `t-dup` counter. Gate: `thSAD_dup=0` byte-identical to today; measurement on
+   DTL's clip with 0 / 5 / 10 / 15; profile\bm3d\thsad_dup\RESULTS.md. CudaMDegrain3D port is conditional on
+   the BM3D measurement showing enough effect.
+
+Then the pre-release (CUDA arch 61). After that, 2b (engine 2 replaces engine 1) in the next one.
+
 ## Priority order (2026-12-14, after DTL's discussion #6 posts 7 to 12 and issue #7; accepted by the user 12-14)
 
 Way of working (user 12-14): keep working on this branch as it is (no rebase now); build and test with the Vulkan
