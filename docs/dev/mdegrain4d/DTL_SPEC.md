@@ -12,6 +12,15 @@ search; post 9 = thSAD_group must leave co-located temporal members alone (CudaB
 CudaMDegrain3D (centre-only aggregation); post 11 = threshold and weight of small groups, the N = 1 rule; post 12 =
 per-frame statistics output. GitHub issue #7 (kremap with bm_range > 0 in CudaBM3D) is BM3D only: summary in
 DTL_TODO_BM3D.md on bm3d-dtl2. Sorting of the new posts: PLAN.md, "DTL posts 7 to 12".
+Copy updated 2026-12-15: posts 13, 14, 15 added (12-15 statistics follow-up, threshold scaling with group size,
+`adaptive_thr` 0..2). These three are CudaBM3D / CudaMDegrain3D changes, not 4-D, kept here only so the 4-D copy
+stays complete; the 4-D reading is in PLAN.md (no new variant from them).
+Copy updated 2026-12-20: posts 16 to 19 added (12-16 to 12-18). Post 16 is 4-D only (Multi-Scale Joint 2D-KLT
+16x16 -> 8x8, now variant D in PLAN.md section 1). Post 17 (`max_overlap` + overlap stats in CudaBM3D engine 2,
+before 4-D) and post 19 (`thSAD_dup` priority demotion in CudaBM3D) land on bm3d-dtl2 as items 2c and 2d, their
+findings feed the 4-D plan (M-axis admission for 17, T-axis clone handling for 19). Post 18 is `CudaMCompensate`
+`tr > 0` GPU parity (branch `cudamc-multi`, done 2026-12-20 commit 0464288); 4-D cascade test scripts (variant B)
+are simpler with it (noted in PLAN.md section 5). Sorting of the new posts: PLAN.md, "DTL posts 16 to 19".
 
 ---
 
@@ -573,3 +582,113 @@ For `CudaBM3D`, `CudaMDegrain3D`, and future filters of the same kind, it would 
 8. **Removed Noise / Residual Statistics ($I_{\text{in}} - I_{\text{out}}$):**
    * Mean absolute difference, RMS, and high-frequency energy (or median 2D-DCT AC energy) of the removed residual $I_{\text{in}} - I_{\text{out}}$ over the processed frame/crop.
    * *Why it helps:* Provides an objective blind metric on cropped flat-wall or grain patches to compare true noise extraction across parameter sets (`block_step`, `bm_range`, `radius`, `group`).
+
+---
+
+## Post 16: DTL2020, 2026-12-16T16:47:46Z
+
+Addition for future filters with adaptive KLT (idea how to make 2D-KLT more stable with 2D type of transform - use 2 stages with 16x16 (or any 2x sized blocks) for 1st stage and 8x8 (as today) with target output sized blocks for output stage:
+
+### 9. Multi-Scale Joint 2D-KLT (16x16 -> 8x8) Addendum for Non-Separable Spatio-Temporal Noise & Motion
+
+#### 9.1 Motivation: Overcoming Separability Limits and Sample Starvation
+
+While separable 1D-KLT along axes T and M (U_T (x) U_M) is fast and compact, it assumes that signal and noise variations across time (T) and non-local space (M) are statistically separable (C_TM ~= C_T (x) C_M). In real-world archival footage, two common phenomena violate this assumption:
+
+1. **Non-separable spatio-temporal variations:** Moving shadows, rolling-shutter flicker, water / foliage reflections, and mixed motion-compensated trajectories (where some spatial candidates m track cleanly across T while others suffer occlusion or residual sub-pel drift) create diagonal / coupled correlations across the (T, M) plane. A **joint 2D-KLT** basis U_TM in R^{(TM) x (TM)} captures these coupled modes in fewer principal components than separable U_T (x) U_M.
+2. **Inter-frame correlated noise (MPEG / H.264 / HEVC and camera 3DNR):** In compressed or camera-processed footage, noise is often frozen across `Skip` macroblocks along T while remaining random across X, Y. Joint (T, M) covariance modeling adapts simultaneously to frozen temporal noise and spatial similarity decay.
+
+**Why direct 8x8 joint 2D-KLT fails:** Computing a (TM) x (TM) covariance matrix (e.g., 64 x 64 for T=8, M=8) from a single 8x8 block provides only **64 spatial samples** for 64 variables (N_samples <= TM). The resulting covariance matrix is rank-deficient and severely overfits to random noise spikes.
+
+#### 9.2 Proposed Two-Scale Pipeline (16x16 -> 8x8)
+
+To make joint 2D-KLT statistically well-conditioned while preserving 8x8 fine spatial resolution (and reducing eigensolver overhead on GPU), processing is split into two scales:
+
+##### Stage 1: Macro-Block Basic Estimate (16x16, 256 Spatial Samples)
+
+1. **Macro-block Grouping:** On a coarse grid (e.g., block_step = 8), gather the 16 x 16 x T x M tensor (with TM <= 64, e.g., T = 8, M = 8) and apply forward 2D-DCT (16 x 16 -> 256 spatial frequency bins s in [0, 255]).
+   * *Advantage for low-frequency noise:* A 16x16 spatial window captures coarse film grain clumps and analog tape waves much more effectively than 8x8, producing a cleaner pilot (ref).
+2. **Well-Conditioned Joint Covariance C_TM^(16):** Pool across all 256 spatial frequency bins (256 >> TM). As in standard 2-pass BM3D / KLT, Pass 1 can either initialize U_TM^(16) via a fast fixed separable 2D-DCT (x) 2D-DCT pilot or compute C_TM^(16) directly from `src` thanks to the 4x higher sample count of 16x16.
+3. **Eigensolve & Basic Reconstruction:** Compute C_TM^(16) = U_TM^(16) Lambda_TM U_TM^(16)^T, apply hard thresholding in the joint (T, M) eigenbasis, and aggregate the 16x16 blocks to produce the clean pilot clip `ref` while caching C_TM^(16) (or U_TM^(16)) per macro-block.
+
+##### Stage 2: Micro-Block Wiener Refinement (8x8 Output Resolution)
+
+1. **Basis Inheritance / Bayesian Shrinkage (No Spatial Interpolation Required):** Because U_TM operates strictly along the (T x M) group indices rather than pixel coordinates, an 8x8 block inside a 16x16 macro-block can directly reuse the parent macro-block's stable statistics without spatial interpolation. To adapt to local 8x8 edge / motion boundaries without overfitting, blend the parent 16x16 covariance with the local 8x8 ref covariance (Ridge / Shrinkage covariance estimator):
+
+   C_TM^{final} = (1 - alpha) C_TM^(16) + alpha C_TM^(8, ref) + epsilon I_TM, alpha in [0, 1].
+
+   Setting alpha = 0 reuses U_TM^(16) directly with zero additional eigendecompositions per 8x8 block, cutting KLT eigensolver cost by 4x to 16x.
+2. **Empirical Wiener Filtering on Unmodified `src`:** Project both ref and src 8x8 tensors onto U_TM^{final}, apply empirical Wiener shrinkage weights W(s, k) using ref energy, and aggregate the 8x8 blocks with Kaiser + Wiener weights for crisp fine-detail reconstruction.
+
+#### 9.3 Architectural & GPU Benefits
+
+* **Statistical Stability:** 256 spatial samples in Stage 1 ensure full-rank, low-variance estimation of 64 x 64 joint (T, M) covariance matrices.
+* **Amortized Eigensolver Cost:** Computing one 64 x 64 Jacobi eigendecomposition per 16x16 macro-block (instead of per 8x8 block) reduces solver invocations by 4x to 16x while fitting inside 16 KB of GPU shared memory (float C[64][64]).
+* **Evaluation Gate (NumPy Prototype):** Before GPU implementation, compare **Separable 1D-KLT** (U_T (x) U_M) vs. **Multi-Scale Joint 2D-KLT (16x16 -> 8x8)** (U_TM) on the validation set (specifically on clips with flicker, non-uniform motion, and inter-frame MPEG noise) to verify whether the joint (T, M) coupling justifies the larger 64 x 64 matrix budget.
+
+---
+
+## Post 17: DTL2020, 2026-12-16T19:10:11Z
+
+Looking at `DTL_TODO_BM3D.md`, I noticed two closely related items for non-local spatial matching in `CudaBM3D` (engine 2):
+
+1. **Spatial Geometry & Overlap Statistics (Item 4 - member distances / overlap):** Currently deferred to later.
+2. **Non-Local Block Overlap / Spacing Limit (`max_overlap`):** Currently parked for the future `MDegrain4D` prototype and not yet on the `CudaBM3D` list.
+
+Could we raise the priority of **Item 4 (member distances / overlap statistics)** and add a **non-local overlap / spacing control** (`max_overlap`, default disabled for backward compatibility) directly to `CudaBM3D` (engine 2) now, before `MDegrain4D`?
+
+### Why testing this in `CudaBM3D` (engine 2) right now is important:
+* **Diagnosing low-frequency grain clustering:** On real film grain or analog tape noise (where spatial noise has a strong low-frequency component), a 1-pixel exhaustive `bm_range` search tends to fill the group with heavily overlapping candidates at (+/-1, 0) / (0, +/-1) shifts around the reference block - or clustered within 1-2 px of each other - because they share the same large grain clump. Averaging nearly identical overlapping patches fails to suppress low-frequency grain and can reinforce blotches.
+* **Verifying `thSAD_nl` and `bm_range` behavior:** Without overlap statistics (UniquePixels / (64 * N) and all-pairs spatial distance distribution) and an overlap constraint, it is hard to tell whether `thSAD_nl` is admitting genuinely independent non-local texture patches or just 1-pixel shifted duplicates.
+* **Exact grouping rule (all-pairs within the same frame):** As noted in my earlier posts (Dec 10 & Dec 13), candidates sorted by SAD should be checked against **all already admitted members** in the group - not just the reference block - since two candidates can both be 10 px away from (rx, ry) yet only 1 px apart from each other. In `CudaBM3D`, where a single group contains blocks from multiple frames (pz), the spacing check `max(|x_new - x_acc|, |y_new - y_acc|) >= 8 - max_overlap` must apply **only between blocks belonging to the same frame (pz_new == pz_acc)**, so a spatial match in frame t-1 does not block a match at the same coordinates in frame t+1 (and the reference block's own temporal trajectory always remains protected).
+* **Ready-to-test GPU benchmark:** Since `CudaBM3D` (engine 2) already has the `thSAD_nl` admission path, variable group sizes, and `stats=true` infrastructure in place, adding `max_overlap` (e.g., 0 = strictly non-overlapping, 4 = up to half-block overlap, 8 or disabled = current behavior) plus the distance / overlap counters lets us immediately measure its real visual and bitrate impact on coarse grain before designing `MDegrain4D`.
+
+---
+
+## Post 18: DTL2020, 2026-12-17T23:12:06Z
+
+@emcodem Note on simplifying the `mc_interleaved` script setup and getting two-point temporal SAD gating (`thSAD` / `thSAD2`) for `CudaBM3D`:
+
+In `MVTools2`, `MCompensate` already supports multi-vector input with `tr > 0` and `center=true` (default), which directly outputs the exact (2 * tr + 1) interleaved window expected by `CudaBM3D(..., mc_interleaved=true)` in a single call instead of chaining 2 * radius separate `MCompensate` calls and `Interleave(...)`:
+
+```avisynth
+# Current manual chain (radius=3):
+# bc1 = CudaMCompensate(c, sup, bv1, thSAD=my_thSAD) ... fc3 = CudaMCompensate(c, sup, fv3, thSAD=my_thSAD)
+# mc = Interleave(bc3, bc2, bc1, c, fc1, fc2, fc3)
+
+# Simplified multi-vector form (with MAnalyse(..., multi=true) or Interleave(bv1, fv1, bv2, fv2, bv3, fv3)):
+mc = CudaMCompensate(c, sup, mvec, tr=3, center=true, thSAD=my_thSAD, thSAD2=my_thSAD2)
+CudaBM3D(mc, sigma=..., radius=3, mc_interleaved=true, engine=2, thSAD_nl=..., adaptive_thr=1)
+```
+
+### Why supporting tr > 0 in `CudaMCompensate` on the GPU is valuable:
+1. **Cleaner scripts & direct `multi=true` compatibility:** Works out-of-the-box with `CudaMAnalyse(..., multi=true)` (or interleaved single-delta clips bv1, fv1, bv2, fv2, ...) without manually splitting and interleaving 2 * radius clips.
+2. **Built-in two-point temporal gating (`thSAD` -> `thSAD2`):** Just like in `MDegrainN`, `MCompensate(tr > 0)` supports `thSAD` and `thSAD2` decay over temporal distance (substituting the reference block when motion compensation degrades at larger delta). Paired with `CudaBM3D(..., mc_interleaved=true, adaptive_thr=1 or 2)`, this effectively gives `CudaBM3D` full two-point `thSAD_temporal` protection against fast motion, occlusions, and temporal drift - without needing extra temporal threshold logic inside `CudaBM3D` itself.
+
+Currently, `gpu.md` lists `tr=0` as a requirement for the `CudaMCompensate` GPU path (otherwise it errors out or falls back to CPU, breaking the GPU token-frame chain). Could we add **`CudaMCompensate` with tr > 0 (including center=true / false and thSAD / thSAD2)** to the GPU TODO list?
+
+---
+
+## Post 19: DTL2020, 2026-12-18T09:59:50Z
+
+### Addendum for Complex Motion & Failed Motion Compensation (`MCompensate` Fallback Clones)
+
+While the previous additions (`thSAD_nl`, `adaptive_thr`, `max_overlap`) primarily optimize static or well-compensated regions, there is an edge case on **complex motion, fast occlusions, or failed motion compensation** when feeding `CudaBM3D(..., mc_interleaved=true)` from `MCompensate` / `CudaMCompensate`:
+
+#### 1. The Problem: Uncompensated Clones Starving Spatial Grouping
+* When motion compensation fails in `MCompensate` (exceeding thSAD), `MCompensate` substitutes copies of the current frame's reference block into the temporal slots.
+* Because `CudaBM3D` (engine 2) has no explicit signaling from `MCompensate` about which temporal slots were replaced by current-frame copies - and unconditionally prioritizes the reference block's own temporal trajectory - these cloned blocks occupy the top slots in the group (group = 8 or 16).
+* As a result, valid **intra-frame non-local spatial matches** (which pass SAD < thSAD_nl and could actually denoise a moving object using spatial neighbors within the current frame) get crowded out by duplicate clones, leaving the moving region completely unfiltered even when good spatial matches exist.
+
+#### 2. Why SAD == 0 Detection Is Not Enough (overlap Blending)
+* Because `MCompensate` uses an overlapped block grid (e.g., blksize=8/16, overlap=4/8) that does not align with `CudaBM3D`'s block_step=2 grid, an uncompensated `MCompensate` macroblock often overlaps with an adjacent compensated macroblock.
+* In these overlap transition zones, `MCompensate` outputs a window-weighted blend of the current frame and the compensated neighbor. Consequently, the 8x8 SAD between the `CudaBM3D` reference block and an uncompensated temporal slot is rarely strictly 0, but instead falls into a small near-zero range (e.g., SAD ~ 1..15 on the MDegrainN scale).
+
+#### 3. Proposed Solution: Lower Temporal Duplicate Threshold (thSAD_dup / thSAD_min_t) + Priority Demotion
+Introduce a lower SAD threshold parameter (e.g., `thSAD_dup`, default 0 = disabled, typical active values 5..15) applied only to the reference block's own temporal trajectory slots (pz != radius):
+
+1. **Duplicate / Clone Detection:** Any temporal trajectory candidate with SAD <= thSAD_dup relative to the centre-frame reference block is flagged as a likely `MCompensate` fallback clone (or overlap-blended clone).
+2. **Priority Demotion (Not Hard Rejection):** Instead of discarding flagged clones outright, **demote their priority below valid non-local candidates** (SAD < thSAD_nl):
+   * **When valid non-local matches exist (SAD < thSAD_nl):** They take priority over the demoted temporal clones and fill the group slots, allowing active spatial denoising on fast-moving / uncompensated objects.
+   * **When no non-local matches exist (unique moving texture):** Because the clones are merely demoted to the tail of the candidate queue rather than discarded, they still fill the remaining slots up to group (K). In adaptive_thr = 0, keeping N = K identical clones preserves the sqrt(N) coherent gain in the 1D Haar transform - preventing the fixed threshold thr from over-smoothing the unique moving block and allowing it to pass through cleanly with its original sharpness and noise intact. (In adaptive_thr = 1 or 2, keeping or dropping them yields the same pass-through result).
+3. **Optional stats=true Counter:** Tracking the share of demoted temporal clones (t-dup) in stats=true would make tuning thSAD_dup straightforward on clips with heavy motion and `MCompensate` overlap.

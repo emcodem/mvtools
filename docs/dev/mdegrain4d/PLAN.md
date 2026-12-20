@@ -27,6 +27,46 @@ Files in this folder:
 - 2026-12-14: DTL posts 7 to 12 of discussion #6 (12-12 evening to 12-13) copied into DTL_SPEC.md and sorted below
   ("DTL posts 7 to 12"). The BM3D-only parts (thSAD_group scope bug, kremap, small-group threshold in CudaBM3D /
   CudaMDegrain3D, issue #7) went to DTL_TODO_BM3D.md on bm3d-dtl2; what they mean for the 4-D filter is listed here.
+- 2026-12-20: DTL posts 16 to 19 of discussion #6 (12-16 to 12-18) copied into DTL_SPEC.md and sorted below ("DTL
+  posts 16 to 19"). Post 16 is 4-D specific: it adds **variant D** (Multi-Scale Joint 2D-KLT 16x16 pilot -> 8x8
+  Wiener) to section 1 as a third variant alongside B and C. User decision: variant D is a conditional round-2
+  case in the numpy gate (section 2 step 2), not first-class; the round-1 question stays "does any joint 4-D
+  structure beat cascade B on real content". Post 17 (`max_overlap` + overlap stats in CudaBM3D engine 2) and
+  post 19 (`thSAD_dup` priority demotion) land on bm3d-dtl2 first as items 2c and 2d; their findings feed the
+  4-D plan (M-axis admission for 17, T-axis clone handling for 19). Post 18 is `CudaMCompensate` `tr > 0` GPU
+  parity on branch `cudamc-multi` (done 2026-12-20, commit 0464288): reaches this branch on the next slang-port
+  merge and makes the cascade variant-B test scripts shorter (one call instead of 2*tr + Interleave; section 5).
+
+## DTL posts 16 to 19 (2026-12-16 / 18): what applies to the 4-D filter
+
+1. Post 16, Multi-Scale Joint 2D-KLT (16x16 pilot -> 8x8 Wiener) for the joint 4-D transform. Added to section 1 as
+   **variant D**: a joint `(T, M)` KLT learned on 16x16 macro-blocks (256 spatial samples per cell, so the
+   `64 x 64` covariance is well-conditioned), the basis `U_TM^(16)` reused for the 8x8 Wiener step, optionally
+   ridge-blended `C_TM^{final} = (1 - alpha) C_TM^(16) + alpha C_TM^(8, ref)`. One `64 x 64` Jacobi eigensolve per
+   16x16 macro-block, so 4 to 16 output 8x8 blocks share it. Numpy cost: the eigensolve is in `numpy.linalg`; GPU
+   cost on sm_61 is the open question. Variant D runs in **round 2** of the numpy gate: on the flicker /
+   MPEG-noise / rolling-shutter sub-set of the validation set (D's named failure modes that a fixed separable
+   basis cannot capture well), or on the full set if round 1 shows C clearly beating B. Reason to wait: the round-1
+   question is "is any joint 4-D structure better than cascade on real content" (B vs C); if yes, D is the obvious
+   next try, and if no, D cannot save a joint 4-D filter that did not justify itself at the separable level.
+2. Post 17, `max_overlap` and the all-pairs non-local member spacing rule (within the same frame, same `pz`), plus
+   `UniquePixels / (64 * N)` overlap statistics. The spacing rule is the same one we already listed for the M axis
+   of the 4-D filter ("DTL posts 7 to 12" item 4). DTL asks to measure it in CudaBM3D engine 2 first, so item 2c
+   on bm3d-dtl2 brings real numbers (DTL's clip at `max_overlap` 0 / 2 / 4 / 8) before we fix the M-member choice
+   for 4-D. Numpy step 2 variants for M member choice keep the same three options (best SAD / max_overlap /
+   non-overlapping first), now informed by the BM3D measurement.
+3. Post 18, `CudaMCompensate(tr > 0, center, thSAD, thSAD2)` on the GPU. GPU parity, not a new feature: CPU
+   `MCompensate` already does all of it. Done on branch `cudamc-multi` 2026-12-20 (commit 0464288 pushed, PR open
+   against slang-port; reaches this branch on the next slang-port merge). For 4-D: the cascade variant B test
+   scripts (one `CudaMDegrain3D` call followed by `CudaBM3D(radius=0, engine=2, mc_interleaved=true, ...)`) get a
+   shorter MC chain (one call instead of 2*tr + `Interleave`); nothing in the 4-D numpy prototype itself depends
+   on it. Noted in section 5.
+4. Post 19, `thSAD_dup` priority demotion for `MCompensate` fallback clones. In the 4-D T axis, the same failure
+   mode exists: when the motion search fails along T, `MCompensate` writes a near-copy of the centre block into
+   the temporal slot, and the T stack then carries 2 * tr near-identical copies of the reference that filter
+   nothing. Lands on bm3d-dtl2 first as item 2d; the numpy prototype should report the share of near-zero-SAD
+   members per T slot (part of the post-12 statistics already planned) so the effect is visible in the 4-D gate
+   too. If 2d measurement shows a clear gain in CudaBM3D, port the T-axis clone demotion into the 4-D kernel.
 
 ## DTL posts 7 to 12 (2026-12-12 / 13): what applies to the 4-D filter
 
@@ -88,14 +128,21 @@ numbers on Gaussian noise are a check for our numpy prototype.
 
 Name: `CudaMDegrain4D` (DTL's name; "BM4D" alone is the volumetric-data algorithm of the same authors).
 
-### Two variants to compare before any kernel is written
+### Variants to compare before any kernel is written
 
 - B, cascade (DTL's "stage 1 then stage 2"): filter along T first, keep one temporally cleaned block, then group
   those along M. This is very close to a chain that exists today:
   `CudaMDegrain3D(...)` then `CudaBM3D(radius=0, engine=2, thSAD_group=...)`. It needs no new code to measure.
-- C, joint: threshold the whole 4-D spectrum at once (V-BM4D). Needs a new kernel.
+- C, joint: threshold the whole 4-D spectrum at once (V-BM4D). Separable transforms (2-D DCT on each 8x8, 1-D Haar
+  along T, 1-D Haar along M). Needs a new kernel.
+- D (post 16, 2026-12-16), round 2 only: Multi-Scale Joint 2D-KLT (16x16 pilot -> 8x8 Wiener). An adaptive joint
+  `(T, M)` KLT learned on 16x16 macro-blocks (256 spatial samples -> the `64 x 64` covariance is well-conditioned),
+  the basis `U_TM^(16)` reused for the 8x8 Wiener step with optional ridge shrinkage against the local 8x8 `ref`
+  covariance. Addresses the one failure mode a separable basis cannot: non-separable `(T, M)` correlations in
+  flicker, rolling-shutter, MPEG / H.264 noise. See section 2 step 2 for when it runs.
 
-If B is as good as C, the answer is the existing chain plus small additions (section 5), not a new filter.
+If B is as good as C, the answer is the existing chain plus small additions (section 5), not a new filter. If C
+clearly beats B but on separable noise only, D is the next hypothesis.
 
 ### Likely cause of the weak results on real grain (hypothesis, to test in step 2)
 
@@ -110,28 +157,45 @@ and would help CudaMDegrain3D as well.
 0. Branch (done): child of slang-port; merge slang-port in regularly. No code of bm3d-dtl2 is merged; what the
    filter needs from there is copied in as new files when step 4 starts (section 4).
 1. Test set (section 3), with the calibration check.
-2. Numpy gate, luma only, on the test set. Variants:
+2. Numpy gate, luma only, on the test set. Round 1 answers the primary question "is any joint 4-D structure worth
+   writing"; round 2 picks between fixed and adaptive joint bases only if round 1 says yes.
+
+   **Round 1 (full test set).** Variants:
    A two-pass CudaMDegrain3D (baseline), B cascade (A and B run with the DLLs of the bm3d-dtl pre-release),
-   C joint 4-D (numpy),
+   C joint 4-D separable (numpy; 2-D DCT (x) 1-D Haar T (x) 1-D Haar M),
    each also with the per-frequency threshold table (numpy; A/B emulated in numpy for that).
    Extra variant for A and C: the vectors from a pre-cleaned clip (DTL, doom9 #16, #17, #47: "denoise before the
    motion search"; his dual-input search takes the current block from a pre-denoised clip). New vectors from the
    basic pass did not help CudaMDegrain3D (bm3d-dtl2), but his variant and the predictor clips (slang-port) were
    not tried with it.
    Variants from DTL posts 8, 10, 11 (section "DTL posts 7 to 12"), each against the same baseline: M member
-   choice (best SAD / max_overlap / non-overlapping first), aggregation (own position / reference position /
-   reference only), small groups (fixed thr / scaled thr / identity for N = 1 / weight cap). The prototype prints
-   the per-frame statistics of post 12.
+   choice (best SAD / max_overlap / non-overlapping first; the BM3D measurement of post 17 / item 2c on bm3d-dtl2
+   feeds the default), aggregation (own position / reference position / reference only), small groups (fixed thr /
+   scaled thr / identity for N = 1 / weight cap). The prototype prints the per-frame statistics of post 12,
+   including the share of near-zero-SAD temporal members per slot (post 19 / bm3d-dtl2 item 2d input).
    Starting point: the numpy BM3D model of the S2a study (profile\bm3d\s2a\bm3dmodel.py) and the CudaMDegrain3D
    runners (profile\bm3d\s4a).
-   Go on only if C or B clearly beats A on the layer-3 curves. If only the frequency table helps: put it into
+   Go to round 2 only if C beats B on the layer-3 curves (either clearly overall, or clearly on the sub-set below).
+   If B is as good as C: existing chain + additions, no new filter. If only the frequency table helps: put it into
    CudaMDegrain3D and stop the 4-D work.
+
+   **Round 2 (conditional).** Variant D (post 16), adaptive joint 2D-KLT 16x16 pilot -> 8x8 Wiener, same numpy
+   harness, `numpy.linalg.eigh` on the pooled `64 x 64` covariance. Run it in two cases:
+   (i) on the **flicker / MPEG-noise / rolling-shutter sub-set** of the test set (VALIDATION.md 3a and archival
+   clips of 3): the failure modes that separable bases miss. If D wins there over C, D replaces C for GPU design.
+   (ii) on the **full test set** if round 1 already shows C >> B overall: D is then the natural follow-up on the
+   same content.
+   The ridge-blend parameter `alpha` is tested at 0 (basis inheritance only, cheapest on GPU) and a small positive
+   value (e.g. 0.3). If D at alpha = 0 is already competitive, that is the GPU target.
 3. User decision: stop / existing chain + additions / new filter.
 4. GPU kernel in Slang (Vulkan and CUDA from the first commit): basic pass luma, numpy match, then chroma, then
    `ref` pass, docs, pre-release for DTL from this branch.
-5. KLT transforms (discussion #6 addendum): own gate, only if KLT beats the fixed transforms in numpy on the same
-   test set. In the same numpy comparison: the faster alternative transforms that newer BM3DCUDA versions try
-   (discussion #6, post of 2026-12-12 10:30). Not looked at yet: first find out which transforms they use.
+5. KLT transforms (discussion #6 addendum, post 3 DCT -> KLT and post 16 Multi-Scale Joint 2D-KLT = variant D):
+   own gate, only if KLT beats the fixed transforms in numpy on the same test set. Variant D is the first KLT
+   variant to try (section 1, section 2 step 2 round 2); post 3's separable KLT is a fallback if D's joint KLT is
+   too expensive on GPU. In the same numpy comparison: the faster alternative transforms that newer BM3DCUDA
+   versions try (discussion #6, post of 2026-12-12 10:30). Not looked at yet: first find out which transforms they
+   use.
 
 ## 3. Validation
 
@@ -173,6 +237,11 @@ Chain where mvtools already chains, one filter for the 4-D core:
 If the gate picks the cascade: no new filter here; the work goes to bm3d-dtl2 as additions to its two filters: per-plane noise left after
 CudaMDegrain3D handed to CudaBM3D (the remaining noise differs per block with the number of admitted members), and
 engine 2 `ref`.
+
+Note on the cascade test scripts (variant B): since 2026-12-20 (branch `cudamc-multi`, commit 0464288 pending
+merge to slang-port) `CudaMCompensate` accepts `tr > 0`, `center` and `thSAD2`, so the manual
+`2 * tr`-call `CudaMCompensate + Interleave(...)` chain that feeds `CudaBM3D(..., mc_interleaved=true)` becomes a
+single call (DTL post 18). Script-only change, same bytes out.
 
 ## 6. Parameters (proposal)
 

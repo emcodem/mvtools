@@ -161,11 +161,32 @@ What this changes in the set:
 - HFR (type 3): a radius of about 50 is far beyond tr 12 of the CudaMDegrain filters; one short HFR clip in the set
   shows where the T axis runs out. Not a gate item for the first round.
 
+## 3b. Non-separable `(T, M)` noise sub-set (variant D of PLAN.md, round 2)
+
+Variant D of the numpy gate (PLAN.md section 2 step 2, from DTL post 16, 2026-12-16) only runs on a sub-set whose
+noise cannot be captured by a fixed separable `2-D DCT (x) 1-D Haar T (x) 1-D Haar M` basis. Pick clips from the
+set above that have one or more of:
+
+- **Frame-to-frame correlated noise** (MPEG / H.264 / HEVC compression artefacts, camera 3DNR output): the noise
+  is frozen across `Skip` macroblocks along T but random across X, Y, so the `(T, M)` covariance is diagonal in
+  one axis and dense in the other.
+- **Flicker and rolling-shutter banding**: periodic low-frequency temporal variation that a Haar basis along T
+  compacts poorly, especially when its period does not match the group `2 * tr + 1`.
+- **Mixed motion-compensated trajectories within one group** (water / foliage reflections, moving shadows): some
+  spatial candidates m track cleanly across T, others drift; the error process is non-separable in `(T, M)`.
+
+From 3a that is: type 1 analogue-tape and PAL noise (frozen along T under bad TBC), MPEG-encoded archival clips
+(Dr. Who / Columbo / T-mobile commercial subset once encoded through x264 / x265 at medium bitrate), one HFR clip
+with camera 3DNR engaged, one clip with visible flicker (Columbo film stock changes). The sub-set is small on
+purpose: round 2 is a tie-breaker between C and D, not a full re-run.
+
 ## 4. Gates
 
 1. The set passes its calibration (layer 2).
-2. Numpy, luma: joint 4-D or the cascade beats two-pass CudaMDegrain3D on the layer 3 curves, with no new worst
-   blocks. Otherwise no kernel work.
+2. Numpy round 1, luma: joint 4-D (variant C) or the cascade (variant B) beats two-pass CudaMDegrain3D on the
+   layer 3 curves, with no new worst blocks. Otherwise no kernel work.
+2a. Numpy round 2 (conditional on round 1 showing C competitive): variant D on the 3b sub-set (or the full set if
+   round 1 shows C >> B already). Pass = D clearly beats C on 3b. If D passes, it replaces C as the GPU target.
 3. GPU kernel: layer 1 passes.
 4. Layer 4 numbers do not contradict layer 3; then a pre-release for DTL's eye test.
 5. KLT, frequency table, max_overlap: each on its own, same set, same curves.

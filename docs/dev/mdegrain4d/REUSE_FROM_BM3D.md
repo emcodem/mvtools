@@ -93,6 +93,9 @@ Limits of engine 2 that the 4-D filter inherits unless changed: bm_range at most
 | profile\bm3d\pred | predictor-clip tests, metric scripts |
 | profile\bm3d\run_tests.py | md5 gates of the BM3D build |
 | release bm3d-dtl-2026-12-12 | DLLs for the baseline (A) and cascade (B) runs of the gate |
+| release bm3d-dtl-2026-12-16 | newer DLLs for A/B (no power-of-two cut, `adaptive_thr`); use for round-1 of the gate |
+| profile\bm3d\overlap (planned) | bm3d-dtl2 item 2c measurement: `max_overlap` + overlap stats on DTL's clip; feeds M member choice (post 17) |
+| profile\bm3d\thsad_dup (planned) | bm3d-dtl2 item 2d measurement: `thSAD_dup` priority demotion on DTL's clip; informs T-axis clone handling (post 19) |
 
 ## 4. Not taken
 
