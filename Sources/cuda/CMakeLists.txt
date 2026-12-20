@@ -192,6 +192,8 @@ set_source_files_properties(mvcuda_splatx_slang.cu mvcuda_splatpc_slang.cu PROPE
 set_source_files_properties(mvcuda_nnedi3_slang.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
 # CudaConvolution kernels: one explicit fma_rn per tap, nothing contracted (bit-identical with its CPU engine)
 set_source_files_properties(mvcuda_conv_slang.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
+# MFlowFps kernels: float upsizing and blends in source order, bit-identical with MVFlowFps / SimpleResize
+set_source_files_properties(mvcuda_flow_slang.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
 
 # Release: the device code runs on compute capability 6.0 and newer (cp.async / acquire-release paths for 8.0+ / 7.0+,
 # fallbacks below: the __CUDA_ARCH__ branches of mvc_slang_prelude*.h). Built with CUDA 12 only (12.8+ for 12.0, 12.9

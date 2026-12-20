@@ -105,8 +105,9 @@ add_library(mvtools_gpu SHARED mvgpu_api.cpp mvg_nvhw.cpp ${_host_srcs})
 set(_tables)
 foreach(_name IN LISTS MVTOOLS_VULKAN_SLANG)
   set(_p)
-  # conv (CudaConvolution) is always exact: its output is bit-identical with the plugin's CPU engine
-  if(_name IN_LIST MVTOOLS_VULKAN_PRECISE OR _name STREQUAL "conv")
+  # conv (CudaConvolution) and flow (CudaMFlowFps: float upsizing and blends) are always exact: their output is
+  # bit-identical with the plugin's CPU code
+  if(_name IN_LIST MVTOOLS_VULKAN_PRECISE OR _name STREQUAL "conv" OR _name STREQUAL "flow")
     set(_p PRECISE)
   endif()
   set(_f)

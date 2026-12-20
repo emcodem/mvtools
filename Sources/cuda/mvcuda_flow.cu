@@ -1,14 +1,15 @@
 // GPU version of MFlowFps (mask=2, the "extra frames" interpolation), bit-exact against MVFlowFps.cpp / MaskFun.cpp /
-// SimpleResize.cpp for 8-bit and 9..16-bit samples, pel 1 or 2, planar YUV with 4:2:0 / 4:2:2 / 4:4:4 chroma.
+// SimpleResize.cpp for 8-bit and 9..16-bit samples, pel 1, 2 or 4, planar YUV with 4:2:0 / 4:2:2 / 4:4:4 chroma.
 //
-// Stages (all integer arithmetic except the occlusion norm, which is IEEE double like the CPU):
+// Stages (the occlusion norm in IEEE double like the CPU, the upsizing and the blend in float in the CPU's order of the
+// operations, nothing contracted, the rest integer):
 //   1. small vector fields (nBlkXP x nBlkYP shorts) of the four vector frames, padded like CheckAndPadSmallY, and their
 //      chroma versions (VectorSmallMaskYToHalfUV)
 //   2. occlusion masks (MakeVectorOcclusionMaskTime + CheckAndPadMaskSmall): per-block maximum accumulation, so the
 //      result does not depend on the order of the blocks
-//   3. per output pixel: bilinear upsizing of the small arrays (SimpleResize, evaluated on the fly instead of being
-//      materialised: 10 arrays of frame size would cost about 220 MB per frame) and the FlowInterExtra blend, reading the
-//      reference frames through the pel-interleaved "finest" layout (MVFinest: sample (X, Y) of the finest plane is
+//   3. per output pixel: bilinear upsizing of the small arrays (SimpleResize: float, block centre aligned; evaluated on
+//      the fly instead of being materialised: 10 arrays of frame size would cost about 220 MB per frame) and the
+//      FlowInterExtra blend, reading the reference frames through the pel-interleaved "finest" layout (MVFinest: sample (X, Y) of the finest plane is
 //      sub-plane (Y mod pel) * pel + (X mod pel) at (X / pel, Y / pel))
 // The kernels are written in Slang (Sources/slang/flow.slang, launchers in mvcuda_flow_slang.cu); they can also
 // materialise the full-size arrays for the golden-data tests (dbg slots in the header).
@@ -157,8 +158,9 @@ static int flow_dev(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, con
       const int vecidx = m == 0 ? 0 : 1;
       const int tt = m == 0 ? 256 - fp->time256 : fp->time256;
       mvc_slang_flow::occ_zero(gridn, tb, st, d_acc, nb);
-      if (!mvc_slang_flow::occ(gridb, tb, st, d_tmp, d_vec[vecidx], sa, d_acc, tt, fp->blk_step_x, fp->blk_step_y,
-            fp->occ_norm))
+      // the vectors are in pel units: moved to the intermediate time in blocks of blk_step * pel
+      if (!mvc_slang_flow::occ(gridb, tb, st, d_tmp, d_vec[vecidx], sa, d_acc, tt, fp->blk_step_x * sp->pel,
+            fp->blk_step_y * sp->pel, fp->occ_norm))
         return -2; // no device table
       mvc_slang_flow::occ_pack(gridn, tb, st, d_acc, sa, d_tmp, d_smask[m]);
     }
