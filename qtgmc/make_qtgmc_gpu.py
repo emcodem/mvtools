@@ -12,8 +12,9 @@ The source is read only. The global QTGMC_gpu (default false) is declared at the
 unless the script sets one of them to false). A Cuda* filter that cannot run on the GPU stops with an
 error unless `global cuda_cpu_fallback = true` (then it runs on the CPU). The other mvtools calls of QTGMC are
 untouched; the GPU output side (QTGMC_gpu_out) replaces them as a whole. With every GPU switch off the copy is the
-stock CPU QTGMC (unless the script sets `global QTGMC_cpu_wave = true`: then the CPU MAnalyse runs meander=false,
-mt=false, the CPU twin of the GPU wavefront search CudaMAnalyse, for md5 checks); its analysis wrappers pass
+stock CPU QTGMC (unless the script sets `global QTGMC_cpu_twin = true`: then the CPU QTGMC calls CudaMAnalyse /
+CudaMRecalculate, which with MVTOOLS_GPU_FORCE_FALLBACK=1 search on the CPU in the GPU's slices: the CPU twin of the
+GPU search with QTGMC_searchp = false, for md5 checks); its analysis wrappers pass
 every MAnalyse / MRecalculate argument by name, which needs mvtools2 2.7.48 or newer (this fork or the stock one).
 
 Every pattern must match as often as expected, else the script stops: a pattern that misses silently would leave that
@@ -41,8 +42,8 @@ def main():
 
     # the analysis calls go through QTGMC_MSuper / QTGMC_MAnalyse / QTGMC_MRecalculate (defined at the end): CudaMSuper /
     # CudaMAnalyse / CudaMRecalculate with QTGMC_gpu, else the CPU filters; same arguments
-    # (MAnalyse with the GPU: always meander=false, the wavefront search; the slice search, meander=true, gave the stock
-    # result but is not offered for QTGMC any more)
+    # (CudaMAnalyse / CudaMRecalculate search in fixed slices, the same on every machine; meander=false is searched as
+    # meander=true on the GPU)
     # 3.39x: the calls are on srchClip_us / srchSuper_us (MEus) and MAnalyse / MRecalculate sit inside eval strings, which
     # run in QTGMC's scope; 1 MSuper line with 2 calls, 12 MAnalyse, 24 MRecalculate (RefineMotion, RefineMotion2) + 2
     # for ShutterBlur
@@ -184,20 +185,20 @@ def main():
                 '\t       + "overlapV, outfile, sadx264, multi or trymanyall; set global QTGMC_searchp = false for CudaMAnalyse")\n'
                 '\treturn nvof ? %s \\\n\t     : nvenc ? %s \\\n\t             : sp ? %s \\\n'
                 '\t             : QTGMC_gpu ? %s \\\n'
-                '\t                       : QTGMC_cpu_wave_on() ? %s \\\n'
+                '\t                       : QTGMC_cpu_twin_on() ? %s \\\n'
                 '\t                                             : %s\n}\n'
                 % (decl, nv, ne, pcall('CudaMAnalyseP'),
-                   call('CudaMAnalyse', {'meander': 'QTGMC_gpu_wave_only()'}),
-                   call('MAnalyse', {'meander': 'false', 'mt': 'false'}), call('MAnalyse', {})))
+                   call('CudaMAnalyse', {}), call('CudaMAnalyse', {}), call('MAnalyse', {})))
 
-    def wrapper(name, clips, params):
+    def wrapper(name, clips, params, twin=False):
         decl = ', '.join('%s "%s"' % (types[p.split()[1]], p.split()[0]) for p in params)
         def call(fn, extra):
             args = ', '.join('%s=%s' % (p.split()[0], extra.get(p.split()[0], p.split()[0])) for p in params)
             return 'c.%s( %s%s )' % (fn, ''.join(x + ', ' for x in clips[1:]), args)
         cdecl = ', '.join(['clip c'] + ['clip ' + x for x in clips[1:]])
+        cpu = ('QTGMC_cpu_twin_on() ? %s : %s' % (call('Cuda' + name, {}), call(name, {}))) if twin else call(name, {})
         return ('function QTGMC_%s( %s, %s )\n{\n\treturn QTGMC_gpu ? %s \\\n\t                 : %s\n}\n'
-                % (name, cdecl, decl, call('Cuda' + name, {}), call(name, {})))
+                % (name, cdecl, decl, call('Cuda' + name, {}), cpu))
     text += ('\n\n# A GPU part is on with QTGMC_gpu unless the script set its switch (global QTGMC_gpu_search / _edi / _out) to false\n'
              'function QTGMC_gpu_use_search()\n{\n\ton = QTGMC_gpu && (VarExist("QTGMC_gpu_search") ? QTGMC_gpu_search : true)\n'
              '\tAssert(!on || FunctionExists("CudaUpload"), "QTGMC: the GPU search clip (QTGMC_gpu = true) needs cudafilters.dll (LoadPlugin it); set global QTGMC_gpu_search = false to make the search clip on the CPU")\n'
@@ -216,20 +217,16 @@ def main():
              '\tglobal frame_mem_need_mb = frame_mem_need_mb + Ceil( frames * Max( c.Width * c.Height, w * h ) * c.ComponentSize * planes / 1048576 )\n'
              '\treturn SetMemoryMax( Max( SetMemoryMax( 0 ), frame_mem_need_mb ) )\n}\n')
     text += ('\n\n# The motion analysis of QTGMC: the Cuda* filters of mvtools2 with QTGMC_gpu, else the CPU filters (same arguments).\n'
-             '# With the GPU, MAnalyse always uses the wavefront search (meander=false; the CPU reference is MAnalyse with\n'
-             '# meander=false, mt=false). The slice search (meander=true, the stock result) is not supported for QTGMC: the old\n'
-             '# switch QTGMC_gpu_meander = true stops with an error.\n'
-             'function QTGMC_gpu_wave_only()\n{\n'
-             '\tAssert(!VarExist("QTGMC_gpu_meander") || !QTGMC_gpu_meander, \\\n'
-             '\t       "QTGMC: QTGMC_gpu_meander = true (slice search) is not supported any more; the GPU always uses meander=false")\n'
-             '\treturn false\n}\n'
-             '# global QTGMC_cpu_wave = true (not declared here, default false): the CPU MAnalyse also runs meander=false, mt=false,\n'
-             '# the CPU twin of the GPU wavefront search (global QTGMC_searchp = false); for md5 checks of the GPU search. Off: stock QTGMC.\n'
-             'function QTGMC_cpu_wave_on()\n{\n'
-             '\treturn VarExist("QTGMC_cpu_wave") ? QTGMC_cpu_wave : false\n}\n'
+             '# CudaMAnalyse / CudaMRecalculate search in fixed slices (a function of the frame size, the same on every machine),\n'
+             '# the stock CPU MAnalyse in one slice per CPU thread: their vectors differ slightly.\n'
+             '# global QTGMC_cpu_twin = true (not declared here, default false): the CPU QTGMC calls CudaMAnalyse /\n'
+             '# CudaMRecalculate too; run it with the environment variable MVTOOLS_GPU_FORCE_FALLBACK=1 and they search on the CPU\n'
+             '# in the GPU\'s slices: the CPU twin of the GPU search (global QTGMC_searchp = false), for md5 checks. Off: stock QTGMC.\n'
+             'function QTGMC_cpu_twin_on()\n{\n'
+             '\treturn VarExist("QTGMC_cpu_twin") ? QTGMC_cpu_twin : false\n}\n'
              + wrapper('MSuper', ['c'], sup_p)
              + nvof_wrapper(ana_p)
-             + wrapper('MRecalculate', ['c', 'vectors'], rec_p))
+             + wrapper('MRecalculate', ['c', 'vectors'], rec_p, twin=True))
     text += ('\n\n# GPU version of the search clip pre-filter (QTGMC "Motion Analysis" from bobbed to srchClip), equal to the CPU lines it\n'
              '# replaces; where those leave chroma undefined (masktools U=V=1, RemoveGrain -1 without ChromaMotion) the GPU copies it\n'
              '# (the luma-only analysis does not read it). download=false: token frames (only the Cuda* filters may consume them).\n'

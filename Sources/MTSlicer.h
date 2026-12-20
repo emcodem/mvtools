@@ -72,7 +72,7 @@ public:
 
 	typedef	void (T::*ProcPtr) (TaskData &td);
 
-	explicit			MTSlicer (bool mt_flag = true);
+	explicit			MTSlicer (bool mt_flag = true, int fixed_slices = 0);
 	virtual			~MTSlicer ();
 
 	inline bool		is_mt () const;
@@ -105,6 +105,7 @@ private:
 	std::array <TaskData, MAXT>
 						_task_data_arr;
 	const bool		_mt_flag;	// No need to be const, but must not be changed while task are enqueued.
+	const int		_fixed_slices;	// > 0: this many slices whatever the avstp thread count (0: one per avstp thread)
 
 
 

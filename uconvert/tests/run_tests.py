@@ -138,13 +138,15 @@ EXACT = {
                             's.mt_convolution(horizontal="1", vertical=uc_interlace_kernel, total=uc_interlace_divisor, Y=3, U=3, V=3)'),
     "exact_psf_gpu_16bit_444": (SRC_BC("YUV444P16"), 's.UConvertClip(720, 1280, "tff", 25, 1, gpu=true)',
                                 's.mt_convolution(horizontal="1", vertical=uc_interlace_kernel, total=uc_interlace_divisor, Y=3, U=3, V=3)'),
-    # GPU QTGMC with the classic wavefront search (QTGMC_searchp = false: CudaMAnalyse, meander=false) = CPU QTGMC
-    # with its CPU twin (QTGMC_cpu_wave = true: MAnalyse meander=false, mt=false). The default GPU search, the tile
-    # search CudaMAnalyseP, has no CPU twin and is not md5-checked.
+    # GPU QTGMC with the classic search (QTGMC_searchp = false: CudaMAnalyse / CudaMRecalculate, fixed slices) = CPU
+    # QTGMC with its CPU twin (QTGMC_cpu_twin = true: the same Cuda* analysis filters, run on the CPU by
+    # MVTOOLS_GPU_FORCE_FALLBACK=1 in the reference's process). The default GPU search, the tile search CudaMAnalyseP,
+    # has no CPU twin and is not md5-checked.
     "exact_deint_gpu_eq_cpu": (SRC_BC("YUV422P10", 1920, 1080, n=30) + "s = s.AssumeTFF()\nglobal QTGMC_searchp = false\n",
                                's.UConvertClip(1080, 1920, out_rate_nom=50, out_rate_den=1, scan_in="tff", frc_8bit=false, gpu=true)',
-                               'global QTGMC_cpu_wave = true\n'
-                               's.UConvertClip(1080, 1920, out_rate_nom=50, out_rate_den=1, scan_in="tff", frc_8bit=false, gpu=false)'),
+                               'global QTGMC_cpu_twin = true\n'
+                               's.UConvertClip(1080, 1920, out_rate_nom=50, out_rate_den=1, scan_in="tff", frc_8bit=false, gpu=false)',
+                               {"MVTOOLS_GPU_FORCE_FALLBACK": "1"}),
     # uc_interlace_kernel = "" (fields without filtering) also on the GPU chain with interlaced input at the output's
     # field rate (no one-step scale + interlace, which would filter)
     "exact_i_in_nofilter_no_onestep": (SRC_BC("YUV422P10", 1920, 1080, n=20) + 's = s.AssumeTFF()\nglobal uc_interlace_kernel = ""\n',
@@ -159,22 +161,24 @@ EXACT = {
 }
 
 
-def raw_md5(avs, frames):
+def raw_md5(avs, frames, env=None):
+    e = dict(os.environ, **env) if env else None
     r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", avs, "-frames:v", str(frames), "-f", "rawvideo",
-                        "-fps_mode", "passthrough", "-"], capture_output=True)
+                        "-fps_mode", "passthrough", "-"], capture_output=True, env=e)
     import hashlib
     return hashlib.md5(r.stdout).hexdigest(), len(r.stdout), r.stderr.decode(errors="replace")
 
 
 def exact(name, frames):
-    src, out, ref = EXACT[name]
+    src, out, ref = EXACT[name][:3]
+    ref_env = EXACT[name][3] if len(EXACT[name]) > 3 else None  # environment of the reference's process
     os.makedirs(WORK, exist_ok=True)
     files = []
     for tag, e in (("out", out), ("ref", ref)):
         f = f"{WORK}/{name}_{tag}.avs"
         open(f, "w").write(HEAD + src + e + "\n")
         files.append(f)
-    (h1, n1, e1), (h2, n2, e2) = raw_md5(files[0], frames), raw_md5(files[1], frames)
+    (h1, n1, e1), (h2, n2, e2) = raw_md5(files[0], frames), raw_md5(files[1], frames, ref_env)
     ok = h1 == h2 and n1 > 0
     print(f"{name}: {'identical' if ok else 'DIFFERENT'} ({n1} / {n2} bytes)" + ("" if ok else "\n  " + (e1 + e2).strip()[:600]))
     return ok

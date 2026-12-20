@@ -19,28 +19,13 @@ edgepad), or `cuda_cpu_fallback = true`.
 
 ## Vulkan backend
 
-### CudaMAnalyse with `meander=false` runs some searches on the CPU (will not be fixed)
+### CudaMAnalyse with temporal predictor clips runs on the CPU (will not be fixed)
 
-With the Vulkan backend (`mvtools_gpu.dll`) the `meander=false` search order runs on the GPU only in the cases the
-anti-diagonal search covers: 16x16 blocks, luma only or 4:2:0 / 4:2:2 chroma, finest-level search types and ranges
-with a fixed plan (exhaustive radius up to 3, hexagon / UMH radius 2 to 3, the small rings), no `trymany`, no field
-shift, no temporal predictor clips. Every other case computes the vectors on the CPU: the same vectors, only slower.
-Examples: 4:4:4 with `chroma=true`, `pel=4` with the default `pelsearch` (= pel, so radius 4), `blksize=8` or `blksize=32`,
-`search=0`, nstep / log searches, `trymany`, predictor clips.
-
-Reason: the general `meander=false` kernels make groups of threads wait for each other, which is safe only with a
-cooperative launch (CUDA); Vulkan has none.
-
-Speed: Vulkan is the default backend for every GPU since 2026-12-13 and mvtools_cuda is no longer shipped, so classic
-`CudaMAnalyse` with `meander=false` is slower than it was on NVIDIA cards with the CUDA build: about half the speed
-(McDegrainSharp, 1080p 8-bit, RTX 5090: 160 against 310 fps). Use `CudaMAnalyseP`: it runs at the former CUDA speed or
-better (same setup: 726 against 703 fps). QTGMC with `QTGMC_gpu=true` and UConvert already use it. Only
-`QTGMC_searchp=false` with the presets Faster .. Draft, `Tuning="DV-HD"`, `ESearchP=true` or `trymany=true` would hit
-the CPU cases above.
-
-Workaround: `meander=true` (the default) runs on the GPU in these cases (checked 2026-12-11 for 4:2:0 / 4:2:2 at
-pel 4 and 4:4:4 at pel 1 / 2 / 4, 8 and 10 bit), or `CudaMAnalyseP`. With a local CUDA reference build (`MVTOOLS_GPU_BACKEND=cuda`) `meander=false` runs on
-the GPU in all cases.
+With the Vulkan backend (`mvtools_gpu.dll`) `CudaMAnalyse` with `super_przero`, `super_prglobal` or `przero_radius`
+computes the vectors on the CPU: the same vectors, only slower. The predictor clips need `meander=false` (one slice,
+the wavefront search on the GPU); its general kernel makes groups of threads wait for each other, which is safe only
+with a cooperative launch (CUDA); Vulkan has none. Every other `CudaMAnalyse` search runs on the GPU (`meander=false`
+is searched as `meander=true` since 2026-12-20, see gpu.md "Slices, `mt` and `meander`").
 
 
 ### CudaSplatFps `exact=true` is not bit-identical with SplatFps

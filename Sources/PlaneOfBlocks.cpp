@@ -57,7 +57,7 @@ static unsigned int SadDummy(const uint8_t *, int , const uint8_t *, int )
 PlaneOfBlocks::PlaneOfBlocks(int _nBlkX, int _nBlkY, int _nBlkSizeX, int _nBlkSizeY, int _nPel, int _nLevel, int _nFlags, int _nOverlapX, int _nOverlapY,
   int _xRatioUV, int _yRatioUV, int _pixelsize, int _bits_per_pixel,
   conc::ObjPool <DCTClass> *dct_pool_ptr,
-  bool mt_flag, int _chromaSADscale,
+  bool mt_flag, int fixed_slices, int _chromaSADscale,
   IScriptEnvironment* env)
   : nBlkX(_nBlkX)
   , nBlkY(_nBlkY)
@@ -85,6 +85,7 @@ PlaneOfBlocks::PlaneOfBlocks(int _nBlkX, int _nBlkY, int _nBlkSizeX, int _nBlkSi
   , pixelsize_shift(ilog2(pixelsize)) // 161201
   , bits_per_pixel(_bits_per_pixel) // PF
   , _mt_flag(mt_flag)
+  , _fixed_slices(fixed_slices)
   , chromaSADscale(_chromaSADscale)
   , SAD(0)
   , LUMA(0)
@@ -397,8 +398,8 @@ void PlaneOfBlocks::SearchMVs(
     nLogScale, nBlkX, nBlkY, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, nPel, nScale, chroma ? 1 : 0, smallestPlane ? 1 : 0);
   GOLDEN_LOG("plane lambda_in %d lambda_level %d plevel %d lsad %d pnew %d pzero %d pglobal %d badSAD %d badrange %d dctmode %d chromaSADscale %d",
     lambda, _lambda_level, plevel, (int)LSAD, penaltyNew, penaltyZero, pglobal, (int)badSAD, badrange, dctmode, effective_chromaSADscale);
-  GOLDEN_LOG("plane slicer mt %d avstp_threads %d blkY %d (slices: min(threads, 64, blkY / 4), at least 1; y_end = (t + 1) * blkY / n)",
-    _mt_flag ? 1 : 0, _mt_flag ? AvstpWrapper::use_instance().get_nbr_threads() : 1, nBlkY);
+  GOLDEN_LOG("plane slicer mt %d avstp_threads %d fixed_slices %d blkY %d (slices: min(fixed slices or threads, 64, blkY / 4), at least 1; y_end = (t + 1) * blkY / n)",
+    _mt_flag ? 1 : 0, _mt_flag ? AvstpWrapper::use_instance().get_nbr_threads() : 1, _fixed_slices, nBlkY);
   GOLDEN_LOG("plane search type %d param %d meander %d temporal %d tryMany %d glob_pred x %d y %d sad %d zeroMVfieldShifted y %d",
     (int)searchType, nSearchParam, _meander_flag ? 1 : 0, temporal ? 1 : 0, tryMany ? 1 : 0,
     _glob_mv_pred_def.x, _glob_mv_pred_def.y, (int)_glob_mv_pred_def.sad, zeroMVfieldShifted.y);
@@ -409,7 +410,8 @@ void PlaneOfBlocks::SearchMVs(
   // FetchPredictors, nLambda in search_mv_slice, badcount in PseudoEPZSearch), so the result does not depend on the
   // order the threads run: it is the same in every run on one machine. It does depend on where the slice borders are:
   // the vectors differ from mt=false (one slice) and between machines with a different avstp thread count.
-  Slicer			slicer(_mt_flag);
+  // The GPU filters (CudaMAnalyse) pass a fixed slice count instead, the GPU's: the same vectors on every machine.
+  Slicer			slicer(_mt_flag, _fixed_slices);
   if(bits_per_pixel == 8)
     slicer.start(nBlkY, *this, &PlaneOfBlocks::search_mv_slice<uint8_t>, 4);
   else
@@ -524,7 +526,7 @@ void PlaneOfBlocks::RecalculateMVs(
     nBlkX, nBlkY, nBlkSizeX, nBlkSizeY, nOverlapX, nOverlapY, nPel, chroma ? 1 : 0);
   GOLDEN_LOG("recalc lambda_in %d lambda_level %d pnew %d thSAD %d smooth %d dctmode %d chromaSADscale %d search type %d param %d meander %d",
     lambda, _lambda_level, _pnew, (int)_thSAD, _smooth, dctmode, effective_chromaSADscale, (int)searchType, nSearchParam, _meander_flag ? 1 : 0);
-  Slicer			slicer(_mt_flag);
+  Slicer			slicer(_mt_flag, _fixed_slices);
   if(pixelsize==1)
     slicer.start(nBlkY, *this, &PlaneOfBlocks::recalculate_mv_slice<uint8_t>, 4);
   else

@@ -226,7 +226,7 @@ public:
     int _overlapx, int _overlapy, const char* _outfilename, int _dctmode,
     int _divide, int _sadx264, sad_t _badSAD, int _badrange, bool _isse,
     bool _meander, bool temporal_flag, bool _tryMany, bool multi_flag,
-    bool mt_flag, int _chromaSADScale, int st_coarse, bool _tryManyAll, bool gpu_flag, const PredictorArgs &pr,
+    bool mt_flag, int _chromaSADScale, int st_coarse, bool _tryManyAll, bool gpu_flag, int gpu_slices, const PredictorArgs &pr,
     IScriptEnvironment* env);
   ~MVAnalyse();
 

@@ -17,12 +17,12 @@ This page describes what the functions do now (library API version 42). Design n
 ## Principles
 
 - **Bit-exact.** Every GPU path gives exactly the result of the CPU filter it replaces, with the same arguments. The
-  reference for mvtools2 is the CPU result with the same slice count (see `meander` under MAnalyse below). Since
+  reference for mvtools2 is the CPU result with the same slice count (see "Slices" under CudaMAnalyse below). Since
   2026-11-02 that is the CPU code of upstream mvtools 2.7.48, whose symmetric rounding of luma vectors to the chroma
   grid (#59) changes the results of subsampled clips (4:2:0, 4:2:2, 4:1:1) with chroma; the GPU paths follow it, so
   their output there differs from builds of this branch before that date.
 - **Explicit names.** A `Cuda*` function runs on the GPU; the function without the prefix is the CPU filter. A `Cuda*`
-  function takes the same parameters and defaults as its CPU filter.
+  function takes the same parameters and defaults as its CPU filter (CudaMAnalyse / CudaMRecalculate add `slices`).
 - **Token frames out.** Every `Cuda*` function (mvtools2 and cudafilters) accepts normal or token frames and returns
   token frames (normal input is uploaded inside the filter). End the GPU part of a script with `CudaDownload`. Vector
   clips are the exception: they stay normal frames.
@@ -57,13 +57,12 @@ the plugins, `MVTOOLS_GPU_BACKEND=cuda` forces it and `MVTOOLS_GPU_BACKEND=vulka
 - Minimum NVIDIA driver: a Vulkan 1.3 driver (R525 or newer for `mvtools_nvhw`, R570 or newer for its NVENC path). A card or driver that cannot provide the
   Vulkan features the kernels need is an error at creation, with the missing feature named.
 - Searches without a Vulkan kernel compute those frames on the CPU, with the same vectors. The only Vulkan-only case is
-  `CudaMAnalyse` with `meander=false` outside the 16x16 forms that have a Vulkan kernel (blocksize 8 or 32, `search=0`,
-  nstep / log searches, trymany, predictor clips, field shift, 4:4:4 chroma), see [known_issues.md](known_issues.md).
+  `CudaMAnalyse` with temporal predictor clips (they need `meander=false`), see [known_issues.md](known_issues.md).
   QTGMC with `QTGMC_gpu=true` uses `CudaMAnalyseP` by default (no CPU frames), and so does UConvert.
   ChromaMotion on 4:2:0 / 4:2:2 runs on the GPU.
 - Speed on the same NVIDIA card (RTX 5090, release 12-13 package, Prefetch(8), frames from RAM, 4:2:2 10-bit QTGMC full
   GPU, Vulkan against the former CUDA build): HD Fast 1004 / 1004 fps, HD Slow 766 / 651, HD Slower 421 / 343, SD Fast
-  3032 / 2641. Classic `CudaMAnalyse` with `meander=false` is about half the former CUDA speed (see known_issues.md).
+  3032 / 2641.
 - Device: the first suitable discrete GPU, else any suitable one; `GpuDevice()` or `MVG_VK_DEVICE` picks another (see
   "Choosing the GPU"). Vulkan may number the cards differently from CUDA and from other tools: take the number from
   `GpuDeviceList()`. `GpuDevice(log="stderr")` prints the choice on stderr.
@@ -307,24 +306,31 @@ neighbouring super frames:
 
 The predictor clips' supers must come from `CudaMSuper` (or this build's `MSuper`) with the same `rfilter` as the main
 super, `sharp=2` and no `pelclip`; a `dct` mode cannot be used with them. With the GPU, predictor clips need
-`meander=false`; with the Vulkan backend they run on the CPU (the same vectors, see [known_issues.md](known_issues.md)).
+`meander=false` (they search in one slice); with the Vulkan backend they run on the CPU (the same vectors, see
+[known_issues.md](known_issues.md)).
 
 Single frames run on the CPU when the clip is field-based (a field shift is needed), when `delta` is 0 or less (static
-reference), or, with `meander=true`, when the GPU reports that the frame needs the CPU's bad-vector wide search
-(`badSAD` / `badrange`); with `meander=false` the GPU runs that search itself.
+reference), or when the GPU reports that the frame needs the CPU's bad-vector wide search (`badSAD` / `badrange`).
 
-**Slices, `mt` and `meander`.** The CPU search with `mt=true` is split into horizontal slices, one per thread, and its
-result depends on the number of slices. The GPU reproduces that:
+**Slices, `mt` and `meander`.** The block rows are cut into horizontal slices that are searched independently (the
+CPU `MAnalyse` with `mt=true` does that too, one slice per avstp thread); the vectors depend on the number of slices.
 
-- `meander=true` (default): the GPU searches in as many slices as the CPU uses. That is the avstp thread count with
-  `mt=true`; 1 with `mt=false`, and 1 when there is no thread pool (avstp not loaded, VapourSynth, Linux), because the
-  CPU then searches in one slice too. One slice is a long serial chain, so the GPU is slow there: under VapourSynth and
-  on Linux use `meander=false` for speed. `MVTOOLS_GPU_SLICES=n` overrides the count, which gives a different vector
-  field from the CPU default. (Before 2026-11-01c the GPU used 24 slices without a thread pool and so differed from
-  the CPU and from its own CPU fallback.)
-- `meander=false` with CudaMAnalyse: the GPU runs a wavefront search over the whole frame in one slice. This is the
-  faster GPU mode. To keep the output independent of where a frame was searched, the CPU fallback of such a filter
-  (per frame, or the whole filter with `cuda_cpu_fallback`) searches in one slice too, whatever `mt` says.
+- CudaMAnalyse and CudaMRecalculate use a fixed count: `slices` (default 0 = automatic), else the environment variable
+  `MVTOOLS_GPU_SLICES`, else 64. Per pyramid level at most 64 and at most one slice per 4 block rows (1080p, 16x16
+  blocks with overlap 8: 33 slices at the finest level). The count depends on the frame size only: the same vectors
+  on every machine, on Windows and Linux, under AviSynth and VapourSynth, with or without avstp. The CPU path of these
+  filters (frames the GPU leaves to the CPU, or the whole filter with `cuda_cpu_fallback`) searches the same slices.
+- More slices = shorter serial chains on the GPU. 1080p MDegrain1 chain, Vulkan, Prefetch 8: 1 slice against the
+  automatic count, RTX 5090 19 / 352 fps, RTX 4060 Ti 29 / 231, Intel iGPU 1 / 15. The compensation error was the same
+  or lower with more slices (camera pan -2.2 %, other clips within 0.3 %).
+- `mt` does not change CudaMAnalyse / CudaMRecalculate. `meander=false` is searched as `meander=true` (the
+  alternating block order, the stock default): on the GPU it was slower and its error higher (camera pan +3.8 %, UHD
+  +0.8 %). Exception: the temporal predictor clips, which keep `meander=false` and one slice.
+- The CPU `MAnalyse` / `MRecalculate` are unchanged (slices follow avstp and `mt`; `meander` as given): their vectors
+  differ slightly from CudaMAnalyse unless the CPU happens to use the same slice count.
+
+Before 2026-12-20 the GPU followed the CPU's slice count (one slice without avstp, VapourSynth and Linux included: 10
+to 18 times slower) and `meander=false` ran a one-slice wavefront search.
 
 Before 2026-11-01b the slice search (`meander=true`) was serialised for frames larger than about 736x576: its result
 buffer went through the GPU's copy engine, whose queue held every later upload. HD
@@ -336,12 +342,11 @@ shared memory, candidates pruned by their vector cost like the CPU's, one parall
 24 CPU threads, MAnalyse only): PAL 1500 frames Prefetch 8, `pelsearch=24`: 8 bit 1.31 ms/frame (CPU 1.54), 10 bit 1.75
 (CPU 2.12). UHD 10 bit 4:2:2, 32x32 blocks, 40 frames, Prefetch 3: `pelsearch=8` 0.52 s (CPU 0.85),
 `pelsearch=24` 0.77 s (CPU 1.08); before 2026-11-01b the GPU searches of different frames did not run at the same time
-there and the CPU was faster. With `meander=false` (wavefront kernel) large radii keep the sequential batches (exact,
-slower).
-`trymany` / `trymanyall` run their refines in parallel on the GPU, with `meander=true` and `meander=false` (wavefront
-kernel) alike. PAL 500 frames, Prefetch 8, `search=4`, MAnalyse only, RTX 5090 against 24 CPU threads: default 0.71 s
-(CPU 0.49), `trymany` 0.82 s (CPU 0.52), with `trymanyall` 0.93 s (CPU 0.68), `meander=false` + `trymany` 0.73 s (CPU
-0.55); `search_coarse` 2 or 4 cost about the same as the default 3. At SD size the GPU search is still slower than 24
+there and the CPU was faster.
+`trymany` / `trymanyall` run their refines in parallel on the GPU. PAL 500 frames, Prefetch 8, `search=4`, MAnalyse
+only, RTX 5090 against 24 CPU threads (measured with 24 slices, before 2026-12-20): default 0.71 s (CPU 0.49),
+`trymany` 0.82 s (CPU 0.52), with `trymanyall` 0.93 s (CPU 0.68); `search_coarse` 2 or 4 cost about the same as the
+default 3. At SD size the GPU search is still slower than 24
 CPU threads; the GPU gains at HD / UHD and in whole GPU chains.
 `pel=4` keeps 16 sub-pel planes per plane on the device (4 times the memory of pel 2).
 
@@ -390,8 +395,8 @@ The same super, format, `blksize` and `divide` / `dct` / `outfile` conditions as
 - `smooth` 0 or 1
 - `tr` 0 (a single vector clip)
 
-Single frames of a field-based clip run on the CPU. Slicing follows `mt` as for MAnalyse with `meander=true`. The output is
-a normal vector clip.
+Single frames of a field-based clip run on the CPU. Slices as CudaMAnalyse (`slices`, default automatic; `mt` and
+`meander` do not change the result). The output is a normal vector clip.
 
 ### CudaMCompensate
 
@@ -674,11 +679,12 @@ need cudafilters.dll; without it the script stops with an error that names the s
 default 10; a larger value set by the script stays), as AviSynth's frame cache must hold the GPU chain's frames. The motion
 analysis goes through the wrappers `QTGMC_MSuper` / `QTGMC_MAnalyse` / `QTGMC_MRecalculate` (the `Cuda*` function with
 `QTGMC_gpu`, the CPU filter otherwise); the GPU output side calls CudaMSuper / CudaMCompensate / CudaMDegrain directly.
-CudaMAnalyse always runs the wavefront search (`meander=false`): its result equals the CPU QTGMC with
-`MAnalyse(meander=false, mt=false)`, and differs slightly from the stock CPU QTGMC (about half the output blocks change,
-with no clear quality winner in our tests). The slice search (`meander=true`, byte-identical to the stock CPU
-QTGMC) is not offered for QTGMC any more since 2026-11-26; `global QTGMC_gpu_meander = true` stops with an error.
-CudaMAnalyse called directly keeps both searches.
+By default the GPU QTGMC searches with the tile search CudaMAnalyseP. With `global QTGMC_searchp = false` it uses
+CudaMAnalyse / CudaMRecalculate in their fixed slices (see CudaMAnalyse above): slightly different vectors from the
+stock CPU QTGMC, whose slices follow the CPU thread count. `global QTGMC_cpu_twin = true` makes the CPU QTGMC call
+the same Cuda* analysis filters; run with `MVTOOLS_GPU_FORCE_FALLBACK=1` they search on the CPU, which gives the CPU
+twin of that GPU search for md5 checks. (Before 2026-12-20 the GPU QTGMC used `meander=false`, a one-slice wavefront
+search; `QTGMC_gpu_meander` and `QTGMC_cpu_wave` are gone.)
 `global QTGMC_gpu_nvof = true` takes the MAnalyse vectors from the optical flow accelerator instead (CudaNVOFAnalyse on the
 plain search clip, `QTGMC_gpu_nvof_preset` 1 fast / 2 medium / 3 slow; MRecalculate refines them as usual): not bit-exact. The search
 itself costs about as much as the `meander=false` wavefront search (about 0.2 ms per 1080p frame, against 1.3 ms for
@@ -723,7 +729,7 @@ Read once per process.
 | `MVTOOLS_GPU_DISABLE` | Do not load the GPU library: every `Cuda*` function counts as "GPU not usable" (creation error, or the CPU with the fallback switch). cudafilters honours it too |
 | `MVTOOLS_GPU_LOG` | Print every GPU decision and per-frame fallback to stderr, and the device frame registry statistics when the last GPU filter is destroyed |
 | `MVTOOLS_GPU_FORCE_FALLBACK` | Every GPU call reports "use the CPU": every frame is computed on the CPU and uploaded (for testing the fallback paths) |
-| `MVTOOLS_GPU_SLICES=n` | Slice count of MAnalyse (`meander=true`) and MRecalculate on the GPU, only with `mt=true`; changes the vector field compared with the CPU |
+| `MVTOOLS_GPU_SLICES=n` | Slice count of CudaMAnalyse and CudaMRecalculate (GPU and their CPU path) when the filter's `slices` argument is 0; default 64 (capped per level, see CudaMAnalyse) |
 | `MVTOOLS_GPU_PROFILE` | Wall time per named phase, printed to stderr when the process ends |
 
 ### cudafilters (`cudafilters.dll`)
@@ -746,7 +752,7 @@ nothing on Vulkan.
 | `MVG_VK_DEVICE` | Vulkan library only: the device to use, by number, part of its name or PCI address (`GpuDevice()` in the script takes precedence; see "Choosing the GPU") |
 | `MVCUDA_DEVICE` | CUDA library only: the device to use, by number, part of its name or PCI address (it must have compute capability 6.0 or newer; `GpuDevice()` takes precedence) |
 | `MVCUDA_CACHE_MB=n` | Fixed byte budget of the device frame registry (token frames, uploaded pictures and the super pyramids kept with them), in MB. Default: automatic; starts at 256 MB (or 128 frames, whichever is larger, at most 1024 MB) and grows while frames have to be made again, up to a third of the free device memory at first use, at most 4096 |
-| `MVCUDA_WAVE=0` | MAnalyse with `meander=false` uses the slice kernel instead of the wavefront kernel (for comparisons) |
+| `MVCUDA_WAVE=0` | CudaMAnalyse with predictor clips (`meander=false`) does not use the wavefront kernel: those frames run on the CPU (for comparisons) |
 | `MVCUDA_SPIN` | Waits for the GPU spin a CPU core instead of sleeping |
 | `MVCUDA_TIMING` | Kernel timings to stderr |
 

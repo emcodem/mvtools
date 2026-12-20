@@ -32,7 +32,7 @@ GroupOfPlanes::GroupOfPlanes(
   int _nOverlapX, int _nOverlapY, int _nBlkX, int _nBlkY, int _xRatioUV, int _yRatioUV,
   int _divideExtra, int _pixelsize, int _bits_per_pixel,
   conc::ObjPool <DCTClass> *dct_pool_ptr,
-  bool mt_flag, int _chromaSADScale,
+  bool mt_flag, int fixed_slices, int _chromaSADScale,
   IScriptEnvironment* env
 )
   : nBlkSizeX(_nBlkSizeX)
@@ -49,6 +49,7 @@ GroupOfPlanes::GroupOfPlanes(
   , bits_per_pixel(_bits_per_pixel)
   , divideExtra(_divideExtra)
   , _mt_flag(mt_flag)
+  , _fixed_slices(fixed_slices)
 {
   planes = new PlaneOfBlocks*[nLevelCount];
 
@@ -71,7 +72,7 @@ GroupOfPlanes::GroupOfPlanes(
     nBlkY = ((nHeight_B >> i) - nOverlapY) / (nBlkSizeY - nOverlapY);
     planes[i] = new PlaneOfBlocks(nBlkX, nBlkY, nBlkSizeX, nBlkSizeY, nPelCurrent, i, nFlagsCurrent, nOverlapX, nOverlapY,
       xRatioUV, yRatioUV, pixelsize, bits_per_pixel, dct_pool_ptr,
-      mt_flag, chromaSADScale, env);
+      mt_flag, fixed_slices, chromaSADScale, env);
     nPelCurrent = 1;
   }
 }
@@ -200,7 +201,7 @@ void	GroupOfPlanes::SearchMVs(
   }
 
   // Refining the search until we reach the highest detail interpolation.
-  PlaneOfBlocks::Slicer	slicer_glob(_mt_flag);
+  PlaneOfBlocks::Slicer	slicer_glob(_mt_flag, _fixed_slices);
   for (int i = nLevelCount - 2; i >= 0; i--)
   {
     const bool needCoarseSearch = !(i == 0 || searchType == HSEARCH || searchType == VSEARCH);

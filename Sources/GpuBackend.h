@@ -201,7 +201,10 @@ public:
   // number of block-row slices to use: the CPU thread count when mt is on (so the result equals the CPU result with
   // that many threads), 1 without mt; 1 when mt is on but no thread pool is available (avstp missing, VapourSynth,
   // Linux), because the CPU then runs one slice too
-  static int slice_threads(bool mt_flag);
+  // slices of the CudaMAnalyse / CudaMRecalculate search (the CPU path of these filters uses the same count):
+  // requested >= 1 (the filter's slices argument), else MVTOOLS_GPU_SLICES, else 64 (the kernels cap it per level
+  // at blkY / 4): a function of the frame size only, the same on every machine
+  static int slice_threads(int requested);
 
   // MVTOOLS_GPU_LOG=1 prints every GPU call / fallback to stderr
   static bool log_enabled();

@@ -6,6 +6,23 @@ done, `ARCHITECTURE.md` summarises the design; this file is the short
 list of choices that later work must respect or consciously revisit. Status: **decided**, **open** (needs a decision),
 **superseded** (with a pointer).
 
+## D23. CudaMAnalyse / CudaMRecalculate: fixed slices, one block scan order (2026-12-20, decided)
+
+The user decided: the GPU slice count no longer follows the CPU / avstp thread count. It is the kernels' cap,
+min(64, block rows / 4) per level, a function of the frame size only (the same md5 on every machine, Windows / Linux,
+AviSynth / VapourSynth, with or without avstp). The user can override it: filter argument `slices` (VapourSynth has no
+script globals), environment variable `MVTOOLS_GPU_SLICES` (process wide); argument > environment > automatic. The CPU
+path of these filters (fallback frames, `cuda_cpu_fallback`) searches the same slices (MTSlicer fixed count).
+`meander=false` is dropped on the GPU: it is searched as `meander=true` (the slice search); only the temporal predictor
+clips keep `meander=false` (one slice). `mt` does not change the Cuda* filters. The CPU `MAnalyse` / `MRecalculate`
+keep the stock behaviour (slices from avstp, both scan orders).
+Why (profile\slices\RESULTS.md): speed rises almost linearly with slices up to the cap (1080p MDegrain1 chain,
+Prefetch 8, Vulkan: RTX 5090 19 -> 352 fps, 4060 Ti 29 -> 231, Intel iGPU 1 -> 15); without avstp the GPU ran one slice,
+10-18x slower. Quality: more slices never worse (camera pan -2.2 % compensation error, others within 0.3 %).
+`meander=false` at the cap was slower and had more error (+0.4 .. +3.8 %); on Vulkan most of its cases ran on the CPU.
+Rules out: GPU slice counts that depend on the host; `meander=false` kernels for anything but the predictor clips
+(removed in a follow-up commit). Supersedes D4.
+
 ## D22. Interlace pre-filter stays content-independent; no receiver assumptions (2026-12-14, decided)
 
 CudaConvolution's vertical low-pass for P -> i keeps its fixed presets (`balanced`, design `aperture`). Interlaced
@@ -38,7 +55,8 @@ faster fused output chain from branch `fixed-deint`).
   cache by memory id, timelines with values.
 - Accepted cost: classic CudaMAnalyse with `meander=false` is about half the former CUDA speed (McDegrainSharp 1080p
   8-bit, RTX 5090: 160 vs 310 fps). Rejected: keeping CUDA as the default on NVIDIA for this. Users are advised to use
-  CudaMAnalyseP (726 vs 703 fps); QTGMC (default search) and UConvert already do.
+  CudaMAnalyseP (726 vs 703 fps); QTGMC (default search) and UConvert already do. (Since D23 `meander=false` runs the
+  slice search: no CPU cases left except predictor clips.)
 - Rules out: new CUDA-only features; a second default backend on NVIDIA.
 
 ## D19. SplatFps keeps its planes in 32-bit float: fp16 storage tried and dropped (2026-12-13, decided)
@@ -269,7 +287,7 @@ the same slice count). Anything the GPU does not cover runs on the CPU, per call
 the same result. GPU use is off by default. Floating point stages (NNEDI3, later dfttest / FFT3DFilter) are compared with
 a calibrated tolerance and the user's visual judgement, never PSNR alone (`GPU_PIPELINE_PLAN.md` section 2).
 
-## D4. `meander=false` selects the wavefront search (2026-10-29, decided)
+## D4. `meander=false` selects the wavefront search (2026-10-29, superseded by D23 on 2026-12-20)
 
 With `gpu=true` (since D8: CudaMAnalyse), `meander=false` runs the wavefront kernel (equal to the CPU with one slice, the fallback then searches in
 one slice too); `meander=true` keeps the exact slice kernel. The user approved slightly different vectors when the

@@ -1,5 +1,14 @@
 Change log
 - Unreleased (GPU, review fixes)
+  - Mod: CudaMAnalyse / CudaMRecalculate search in a fixed number of slices: new argument `slices` (default 0 =
+    automatic), else MVTOOLS_GPU_SLICES, else 64 (capped per level at block rows / 4). The vectors no longer depend on
+    the CPU thread count or on avstp: the same md5 on every machine, also under VapourSynth and on Linux, where the
+    GPU searched in one slice before (10-18x slower). Their CPU path searches the same slices. `mt` no longer changes
+    them. Vectors differ from earlier builds (also from the CPU MAnalyse, which keeps the stock slicing).
+  - Mod: CudaMAnalyse / CudaMRecalculate with meander=false search as with meander=true (faster on the GPU, equal or
+    lower error); only the temporal predictor clips keep meander=false. QTGMC_gpu.avsi: QTGMC_gpu_meander and
+    QTGMC_cpu_wave are gone; QTGMC_cpu_twin = true + MVTOOLS_GPU_FORCE_FALLBACK=1 gives the CPU twin of the GPU search
+    with QTGMC_searchp = false.
   - Mod: GPU library API version 42 (40 -> 42: mvcuda_frame_planes for CudaExtractY / CudaCombinePlanes, and
     mvcuda_nvhw_ref / mvcuda_nvhw_unref, which close the NVENC / NVOF sessions when the last filter using them goes);
     all GPU DLLs must come from one build.

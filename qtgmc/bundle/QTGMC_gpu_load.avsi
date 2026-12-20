@@ -32,9 +32,9 @@ Import(QTGMC_gpu_bundle + "scripts\QTGMC_gpu.avsi")
 
 # QTGMC_gpu = true: everything on the GPU (search clip, motion analysis, NNEDI3, output side). The parts only follow
 # QTGMC_gpu while the script has not set their switch: global QTGMC_gpu_search / QTGMC_gpu_edi / QTGMC_gpu_out = false
-# after QTGMC_gpu_on() puts that part back on the CPU (tests, comparisons). The motion search is the
-# wavefront search (MAnalyse meander=false): exact against the CPU MAnalyse with meander=false, mt=false, with slightly
-# different vectors than the stock CPU QTGMC (the slice search, QTGMC_gpu_meander = true, is not supported any more)
+# after QTGMC_gpu_on() puts that part back on the CPU (tests, comparisons). The motion search is the tile search
+# CudaMAnalyseP; with global QTGMC_searchp = false the classic search CudaMAnalyse in fixed slices (the same vectors on
+# every machine, slightly different from the stock CPU QTGMC, whose slices follow the CPU thread count)
 # QTGMC_gpu_nvof (global QTGMC_gpu_nvof = true after QTGMC_gpu_on()): the vectors come from the NVIDIA optical flow
 # accelerator instead of a search; not exact, about as fast as the wavefront search
 # QTGMC_gpu_nvenc (global QTGMC_gpu_nvenc = true after QTGMC_gpu_on()): the vectors come from the video encoder's motion

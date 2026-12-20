@@ -126,23 +126,21 @@ bool GpuBackend::force_fallback()
   return on;
 }
 
-int GpuBackend::slice_threads(bool mt_flag)
+int GpuBackend::slice_threads(int requested)
 {
-  if (!mt_flag)
-    return 1;
-  // MVTOOLS_GPU_SLICES overrides the slice count (more slices = shorter serial chains on the GPU, but a different
-  // vector field than the CPU with the default thread count; the CPU result depends on its thread count as well)
+  // Each slice is searched by one GPU group: more slices = shorter serial chains = faster (1080p: 1 slice 10-18x slower
+  // than the cap). The count does not follow the CPU thread count (avstp): with it a machine without avstp.dll
+  // (VapourSynth, Linux) searched in one slice and every machine gave other vectors. The CPU path of the filter uses
+  // the same count (MTSlicer fixed slices), so CPU and GPU frames agree.
+  if (requested >= 1)
+    return requested;
   if (const char *e = std::getenv("MVTOOLS_GPU_SLICES"))
   {
     const int v = std::atoi(e);
     if (v >= 1)
       return v;
   }
-  // without a thread pool (avstp missing, VapourSynth, Linux) the CPU slicer runs one slice: so does the GPU, otherwise
-  // CudaMAnalyse would differ from the CPU result and from its own CPU fallback. MVTOOLS_GPU_SLICES or meander=false (the
-  // wavefront search, exact against the one-slice CPU search with meander=false) give the GPU its parallelism back.
-  const int n = AvstpWrapper::use_instance().get_nbr_threads();
-  return n > 1 ? n : 1;
+  return 64; // MTSlicer's MAXT; the kernels and MTSlicer cap it per level at blkY / 4
 }
 
 namespace

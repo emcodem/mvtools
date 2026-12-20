@@ -58,17 +58,22 @@ Name: constructor
 Input parameters:
 	- mt_flag: set it to false to disable multi-threading. If set to true, the
 		actual number of threads used will depend on the AVSTP settings.
+	- fixed_slices: > 0 cuts the set into this many slices (still limited by
+		MAXT and min_slice_h) whatever the AVSTP thread count, also with mt_flag
+		false: the result of a slice-dependent process is then the same on every
+		machine. Without avstp.dll the slices run one after another.
 Throws: an exception if AvstpWrapper cannot be accessed or constructed.
 ==============================================================================
 */
 
 template <class T, class GD, int MAXT>
-MTSlicer <T, GD, MAXT>::MTSlicer (bool mt_flag)
+MTSlicer <T, GD, MAXT>::MTSlicer (bool mt_flag, int fixed_slices)
 :	_avstp (AvstpWrapper::use_instance ())
 ,	_proc_ptr (0)
 ,	_dispatcher_ptr (0)
 ,	_task_data_arr ()
-,	_mt_flag (mt_flag)
+,	_mt_flag (mt_flag || fixed_slices > 0)
+,	_fixed_slices (fixed_slices > 0 ? fixed_slices : 0)
 {
 	// Nothing
 }
@@ -152,7 +157,8 @@ void	MTSlicer <T, GD, MAXT>::start (int height, GD &glob_data, ProcPtr proc_ptr,
 
 	if (_mt_flag)
 	{
-		int				nbr_threads = _avstp.get_nbr_threads ();
+		int				nbr_threads =
+			(_fixed_slices > 0) ? _fixed_slices : _avstp.get_nbr_threads ();
 		nbr_threads = std::min (nbr_threads, int (MAXT));
 		nbr_threads = std::min (nbr_threads, height / min_slice_h);
 		nbr_threads = std::max (nbr_threads, 1);

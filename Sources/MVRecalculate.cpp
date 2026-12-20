@@ -47,7 +47,7 @@ MVRecalculate::MVRecalculate(
   int _blksizex, int _blksizey, int st, int stp, int lambda, bool chroma,
   int _pnew, int _overlapx, int _overlapy, const char* _outfilename,
   int _dctmode, int _divide, int _sadx264, bool _isse, bool _meander,
-  int trad, bool mt_flag, int _chromaSADScale, bool gpu_flag, IScriptEnvironment* env
+  int trad, bool mt_flag, int _chromaSADScale, bool gpu_flag, int gpu_slices, IScriptEnvironment* env
 )
   : GenericVideoFilter(_super)
   , _srd_arr()
@@ -282,7 +282,7 @@ MVRecalculate::MVRecalculate(
   // But doing this would kill compatibility, there are scripts which are using lambda properly scaled by the block size.
 
   pnew = _pnew;
-  meander = _meander;
+  meander = _meander || gpu_flag; // CudaMRecalculate: one scan order, as CudaMAnalyse (blocks do not depend on each other here)
 
   if (_dctmode != 0)
   {
@@ -352,6 +352,7 @@ MVRecalculate::MVRecalculate(
     analysisData.bits_per_pixel,
     (_dct_factory_ptr.get() != 0) ? &_dct_pool : 0,
     _mt_flag,
+    gpu_flag ? GpuBackend::slice_threads(gpu_slices) : 0, // CudaMRecalculate: the GPU's slices also on the CPU path
     analysisData.chromaSADScale,
     env
   ));
@@ -455,7 +456,7 @@ MVRecalculate::MVRecalculate(
     _gpu_ok = c.decide(env);
     if (_gpu_ok)
     {
-      _gpu_slices = GpuBackend::slice_threads(mt_flag);
+      _gpu_slices = GpuBackend::slice_threads(gpu_slices);
       int lx = 0, ly = 0;
       while ((1 << lx) < xr) lx++;
       while ((1 << ly) < yr) ly++;

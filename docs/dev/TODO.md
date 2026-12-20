@@ -30,11 +30,6 @@ NVIDIA-only hardware paths (NVOFA / NVENC) are in mvtools_nvhw. Cleaned up 2026-
 - **Vulkan default: remaining open points** (the 2026-12-11 top-priority item is done: since 2026-12-13 Vulkan is the
   default backend for every GPU, mvtools_cuda is a local reference build only, NVOFA / NVENC run through mvtools_nvhw,
   see DECISIONS.md D20; the history of the Vulkan speed work is in git, e.g. the version of this file at ef56e92):
-  - Classic CudaMAnalyse speed on Vulkan: `meander=false` searches are about half the former CUDA speed
-    (McDegrainSharp 1080p 8-bit, RTX 5090: 160 vs 310 fps); CudaMAnalyseP is at CUDA speed or better (726 vs 703). The
-    user decided to switch anyway and to advise CudaMAnalyseP (Documentation/known_issues.md). Open: a Vulkan kernel for
-    the cases that still run on the CPU (blocksize 8 / 32, search 0, trymany, predictor clips, field shift, 4:4:4
-    chroma) or a faster general wave search without a cooperative launch.
   - NVOFA with timeline semaphores (nvhw v2): v1 orders the NVOFA copies from the host; a semaphore pair per pooled slot
     lets the submitter thread stay off host waits.
   - Linux: run mvtools_nvhw (file-descriptor exchange path) on a machine with an NVIDIA card; the path builds and the
@@ -106,17 +101,11 @@ DTL_COMMENTS_TODO.md.
   sizes (526x574 etc.) and pel 1 / 2 match. Case `D_YV12_b8_528x576_p4_vecm_gpu` in profile\oddsize\run_matrix.ps1
   (results res_new_vk.csv). Find the cause and how many vectors differ; if an exact fix is a hassle, ask the user
   whether the drift is acceptable (then correct gpu.md, which promises CPU = Vulkan output).
-- **Classic search (CudaMAnalyse) on Vulkan** is slower than on CUDA (2026-12-03, QTGMC Fast HD 10-bit 4:2:2: 279 vs
-  580 fps; search alone 1502 vs 337 us on an RTX 5090; the diagonal search with fewer dispatches was merged since,
-  613bef2). The cases the anti-diagonal search does not cover (`k_wave` / `k_wavg`: ChromaMotion, Slower and up, ...)
-  run on the CPU there (no cooperative launch; won't fix, Documentation/known_issues.md). Less urgent since QTGMC
-  uses CudaMAnalyseP.
-- CudaMAnalyse `meander=true` (slice kernel) is slower than the CPU at 1080p (300 frames 10-bit 4:2:2, pel 2, 16 / 8,
-  MShow chain incl. 2.6 s decode: CPU 5.5 s, meander=false 6.3 s, meander=true 7.9 s). Left: three dependent SAD
-  rounds per block plus barriers; coarse levels ~45 % (fewer slices); the slice kernel uses ~32 of 170 SMs. Lever:
-  overlapping frames (analysis lookahead of frame n+1, exact, needs a design decision: async results per instance,
-  token pins across threads, Prefetch behaviour) - **User**. Also why the GPU MAnalyse default is slower than the CPU
-  on SD.
+- **CudaMAnalyse slice search, follow-ups of DECISIONS.md D23** (handoff profile\slices\HANDOFF.md): 1b remove the
+  `meander=false`-only kernels (k_wfix16, k_sfix16w, k_sdiag*, k_sband*, k_wave / k_wavg except what the predictor
+  clips need) and their env switches; 2 generalize the 72 slice entry points (hot + general kernels as gn-size);
+  3 the wide bad-vector search in the slice kernels (today such a frame runs on the CPU: up to 7 % of the searches
+  at UHD).
 - Exhaustive / UMH / hex refine: trymany could share the first (start-vector-only) batch of hex / UMH Refines like
   the exhaustive table (trymanyall level 0 5.7 vs 4.0 ms / frame).
 
@@ -145,13 +134,6 @@ DTL_COMMENTS_TODO.md.
 
 ## Threading / avstp
 
-- A GPU path must not depend on the host threading DLL. AviSynth (2026-12-06, BM3D session): a plugin folder WITHOUT
-  avstp.dll makes CudaMSuper pel 2 + CudaMAnalyse 16/8 delta 1..3 + CudaMCompensate (960x540 16-bit 4:2:0, 250 frames)
-  give another md5 AND run 6x slower (25 s vs 4.4 s on the 5090), probably a CPU path for some frames; repro
-  profile\bm3d\s1\mix\b, script p2mc_mixb.avs, with and without avstp.dll.
-- VapourSynth, Windows: an `avstp.dll` found through the DLL search path (e.g. the working directory) makes the CPU
-  search run in avstp slices while the GPU assumes one slice, so `Cuda*` and CPU results differ (seen 2026-12-01).
-  Fix: load avstp only from the plugin's own folder, or give the GPU the same slice count.
 - avstp in the bundle - **User** (see the decisions section).
 
 ## UConvert / FRC
@@ -277,9 +259,8 @@ CUDA-only ones (marked) are frozen.
   (DTL_COMMENTS_TODO.md item 9).
 - Share analysis results between cloned Prefetch chains; decode floor (ffms2 `threads=`, Prefetch contention on the
   source).
-- Classic search (meander=true slice kernel): compute the predictor-independent candidates of the next block while the
-  serial chain runs (PAL QTGMC Fast meander=true 3.88 s vs meander=false 1.85 s); interleave bVec and fVec wavefronts
-  in one group; 16-bit SAD with a dot-product instruction (CUDA only); thread block clusters (CUDA sm_90+ only).
+- Classic search (slice kernel): compute the predictor-independent candidates of the next block while the
+  serial chain runs; 16-bit SAD with a dot-product instruction (CUDA only); thread block clusters (CUDA sm_90+ only).
 - Measured, no gain (do not retry without a new idea): X1 fully parallel block search (no gain at t=10, removes latency
   not work; profile\x1_parallel), analysis lookahead by Prefetch on the vector clips (= more threads), vector-clip
   device cache (D8, ~6 % of a frame, hidden by Prefetch), 64 / 128-thread groups, L1 prefetch of candidate windows,

@@ -75,7 +75,7 @@ public:
   PlaneOfBlocks(int _nBlkX, int _nBlkY, int _nBlkSizeX, int _nBlkSizeY, int _nPel, int _nLevel, int _nFlags, int _nOverlapX, int _nOverlapY,
     int _xRatioUV, int _yRatioUV, int _pixelsize, int _bits_per_pixel,
     conc::ObjPool <DCTClass> *dct_pool_ptr,
-    bool mt_flag, int _chromaSADscale,
+    bool mt_flag, int fixed_slices, int _chromaSADscale,
   IScriptEnvironment* env);
 
   ~PlaneOfBlocks();
@@ -147,6 +147,7 @@ private:
   const int      pixelsize_shift; // log of pixelsize (0,1,2) for shift instead of mul or div
   const int      bits_per_pixel;
   const bool     _mt_flag;         // Allows multithreading
+  const int      _fixed_slices;    // > 0: this many slices whatever the thread count (GPU filters, MTSlicer)
   const int      chromaSADscale;   // PF experimental 2.7.18.22 allow e.g. YV24 chroma to have the same magnitude as for YV12
   int            effective_chromaSADscale;   // PF experimental 2.7.18.22 allow e.g. YV24 chroma to have the same magnitude as for YV12
 

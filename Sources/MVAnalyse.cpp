@@ -48,7 +48,7 @@ MVAnalyse::MVAnalyse(
   int _overlapx, int _overlapy, const char* _outfilename, int _dctmode,
   int _divide, int _sadx264, sad_t _badSAD, int _badrange, bool _isse,
   bool _meander, bool temporal_flag, bool _tryMany, bool multi_flag,
-  bool mt_flag, int _chromaSADScale, int st_coarse, bool _tryManyAll, bool gpu_flag, const PredictorArgs &pr,
+  bool mt_flag, int _chromaSADScale, int st_coarse, bool _tryManyAll, bool gpu_flag, int gpu_slices, const PredictorArgs &pr,
   IScriptEnvironment* env
 )
   : ::GenericVideoFilter(_child)
@@ -403,7 +403,10 @@ MVAnalyse::MVAnalyse(
   pzero = _pzero;
   badSAD = _badSAD * (_blksizex * _blksizey) / 64 * (1 << (bits_per_pixel - 8));
   badrange = _badrange;
-  meander = _meander;
+  // CudaMAnalyse has one block scan order: meander=false is searched as meander=true (the slice search, faster and as
+  // good or better on the GPU). Only the temporal predictor clips keep meander=false (their GPU search is the
+  // wavefront search, which needs it).
+  meander = _meander || (gpu_flag && !pr.clip[0] && !pr.clip[1] && pr.przero_radius == 0);
   tryMany = _tryMany;
   tryManyAll = _tryManyAll;
 
@@ -496,10 +499,11 @@ MVAnalyse::MVAnalyse(
     analysisData.pixelsize, // PF
     analysisData.bits_per_pixel,
     (_dct_factory_ptr.get() != 0) ? &_dct_pool : 0,
-    // CudaMAnalyse with meander=false means the single-slice result (the GPU wavefront search):
-    // the CPU path of such a filter (fallback frames, unsupported settings) searches in one slice too, so the output
-    // does not depend on where a frame was searched
-    _mt_flag && !(gpu_flag && !meander),
+    _mt_flag,
+    // CudaMAnalyse: the GPU's slice count also on the CPU (fallback frames, unsupported settings), so the output does not
+    // depend on where a frame was searched; meander=false (predictor clips) is the single-slice result (the GPU
+    // wavefront search)
+    gpu_flag ? (meander ? GpuBackend::slice_threads(gpu_slices) : 1) : 0,
     analysisData.chromaSADScale,
     env
   ));
@@ -571,7 +575,7 @@ MVAnalyse::MVAnalyse(
     _gpu_ok = c.decide(env);
     if (_gpu_ok)
     {
-      _gpu_slices = GpuBackend::slice_threads(mt_flag);
+      _gpu_slices = meander ? GpuBackend::slice_threads(gpu_slices) : 1;
       int lx = 0, ly = 0;
       while ((1 << lx) < xr) lx++;
       while ((1 << ly) < yr) ly++;

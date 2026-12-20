@@ -204,6 +204,10 @@ AVSValue __cdecl Create_MVAnalyse(AVSValue args, void* user_data, IScriptEnviron
   pr.adj[1] = (float)args[40].AsFloat(0.0f);
   pr.pglobal_coarse = args[41].AsInt(args[17].AsInt(0)); // default: pglobal
   pr.przero_radius = args[42].AsInt(0); // built-in zero predictor clip
+  // CudaMAnalyse only: slices of the search, 0 = automatic (GpuBackend::slice_threads)
+  const int slices = (user_data != nullptr && args.ArraySize() > 43) ? args[43].AsInt(0) : 0;
+  if (slices < 0)
+    env->ThrowError("CudaMAnalyse: slices must be 0 (automatic) or more");
 
   MVAnalyse *f = new MVAnalyse(
     args[0].AsClip(),       // super
@@ -241,6 +245,7 @@ AVSValue __cdecl Create_MVAnalyse(AVSValue args, void* user_data, IScriptEnviron
     args[33].AsInt(3),   // search_coarse default EXHAUSTIVE - svp
     args[34].AsBool(false),   // trymanyall default false
     user_data != nullptr,     // CudaMAnalyse
+    slices,
     pr,
     env
   );
@@ -657,6 +662,10 @@ AVSValue __cdecl Create_MVRecalculate(AVSValue args, void* user_data, IScriptEnv
     lambda = args[8].AsInt(0);
     pnew = args[11].AsInt(0);
   }
+  // CudaMRecalculate only: slices of the search, 0 = automatic (GpuBackend::slice_threads)
+  const int slices = (user_data != nullptr && args.ArraySize() > 23) ? args[23].AsInt(0) : 0;
+  if (slices < 0)
+    env->ThrowError("CudaMRecalculate: slices must be 0 (automatic) or more");
   return new MVRecalculate(
     args[0].AsClip(),       // super
     args[1].AsClip(),       // vectors
@@ -681,6 +690,7 @@ AVSValue __cdecl Create_MVRecalculate(AVSValue args, void* user_data, IScriptEnv
     args[21].AsBool(true),   // mt
     args[22].AsInt(0), // scaleCSAD
     user_data != nullptr,   // CudaMRecalculate
+    slices,
     env
   );
 }
@@ -828,7 +838,7 @@ AvisynthPluginInit3(IScriptEnvironment* env, const AVS_Linkage* const vectors) {
 #endif
   env->AddFunction("MShow", "cc[scale]i[sil]i[tol]i[showsad]b[number]i[thSCD1]i[thSCD2]i[isse]b[planar]b", Create_MVShow, 0);
   env->AddFunction("MAnalyse", "c[blksize]i[blksizeV]i[levels]i[search]i[searchparam]i[pelsearch]i[isb]b[lambda]i[chroma]b[delta]i[truemotion]b[lsad]i[plevel]i[global]b[pnew]i[pzero]i[pglobal]i[overlap]i[overlapV]i[outfile]s[dct]i[divide]i[sadx264]i[badSAD]i[badrange]i[isse]b[meander]b[temporal]b[trymany]b[multi]b[mt]b[scaleCSAD]i[search_coarse]i[trymanyall]b[super_przero]c[Nframes_przero]i[SADadj_przero]f[super_prglobal]c[Nframes_prglobal]i[SADadj_prglobal]f[pglobal_coarse]i[przero_radius]i", Create_MVAnalyse, 0);
-  env->AddFunction("CudaMAnalyse", "c[blksize]i[blksizeV]i[levels]i[search]i[searchparam]i[pelsearch]i[isb]b[lambda]i[chroma]b[delta]i[truemotion]b[lsad]i[plevel]i[global]b[pnew]i[pzero]i[pglobal]i[overlap]i[overlapV]i[outfile]s[dct]i[divide]i[sadx264]i[badSAD]i[badrange]i[isse]b[meander]b[temporal]b[trymany]b[multi]b[mt]b[scaleCSAD]i[search_coarse]i[trymanyall]b[super_przero]c[Nframes_przero]i[SADadj_przero]f[super_prglobal]c[Nframes_prglobal]i[SADadj_prglobal]f[pglobal_coarse]i[przero_radius]i", Create_MVAnalyse, (void *)1);
+  env->AddFunction("CudaMAnalyse", "c[blksize]i[blksizeV]i[levels]i[search]i[searchparam]i[pelsearch]i[isb]b[lambda]i[chroma]b[delta]i[truemotion]b[lsad]i[plevel]i[global]b[pnew]i[pzero]i[pglobal]i[overlap]i[overlapV]i[outfile]s[dct]i[divide]i[sadx264]i[badSAD]i[badrange]i[isse]b[meander]b[temporal]b[trymany]b[multi]b[mt]b[scaleCSAD]i[search_coarse]i[trymanyall]b[super_przero]c[Nframes_przero]i[SADadj_przero]f[super_prglobal]c[Nframes_prglobal]i[SADadj_prglobal]f[pglobal_coarse]i[przero_radius]i[slices]i", Create_MVAnalyse, (void *)1);
   // the parallel search (all blocks of a level in passes, the result does not depend on the thread count)
   env->AddFunction("MAnalyseP", "c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b[debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b[scaleCSAD]i[truemotion]b[levels]i[divide]i[dct]i[temporal]b[trymany]b[blksizeV]i[overlapV]i[trymanyall]b[finepasses]i", Create_MVAnalyseP, 0); // alias of CudaMAnalyseP (the new search is GPU only)
   env->AddFunction("CudaMAnalyseP", "c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b[debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b[scaleCSAD]i[truemotion]b[levels]i[divide]i[dct]i[temporal]b[trymany]b[blksizeV]i[overlapV]i[trymanyall]b[finepasses]i", Create_MVAnalyseP, 0);
@@ -857,7 +867,7 @@ AvisynthPluginInit3(IScriptEnvironment* env, const AVS_Linkage* const vectors) {
   env->AddFunction("MDegrainN", "ccci[thSAD]i[thSADC]i[plane]i[limit]f[limitC]f[thSCD1]i[thSCD2]i[isse]b[planar]b[lsb]b[thsad2]i[thsadc2]i[mt]b[out16]b[SkipFrame]i", Create_MDegrainN, 0);
   env->AddFunction("CudaMDegrainN", "ccci[thSAD]i[thSADC]i[plane]i[limit]f[limitC]f[thSCD1]i[thSCD2]i[isse]b[planar]b[lsb]b[thsad2]i[thsadc2]i[mt]b[out16]b[SkipFrame]i", Create_MDegrainN, (void *)1);
   env->AddFunction("MRecalculate", "cc[thsad]i[smooth]i[blksize]i[blksizeV]i[search]i[searchparam]i[lambda]i[chroma]b[truemotion]b[pnew]i[overlap]i[overlapV]i[outfile]s[dct]i[divide]i[sadx264]i[isse]b[meander]b[tr]i[mt]b[scaleCSAD]i", Create_MVRecalculate, 0);
-  env->AddFunction("CudaMRecalculate", "cc[thsad]i[smooth]i[blksize]i[blksizeV]i[search]i[searchparam]i[lambda]i[chroma]b[truemotion]b[pnew]i[overlap]i[overlapV]i[outfile]s[dct]i[divide]i[sadx264]i[isse]b[meander]b[tr]i[mt]b[scaleCSAD]i", Create_MVRecalculate, (void *)1);
+  env->AddFunction("CudaMRecalculate", "cc[thsad]i[smooth]i[blksize]i[blksizeV]i[search]i[searchparam]i[lambda]i[chroma]b[truemotion]b[pnew]i[overlap]i[overlapV]i[outfile]s[dct]i[divide]i[sadx264]i[isse]b[meander]b[tr]i[mt]b[scaleCSAD]i[slices]i", Create_MVRecalculate, (void *)1);
   env->AddFunction("MBlockFps", "cccc[num]i[den]i[mode]i[ml]f[blend]b[thSCD1]i[thSCD2]i[isse]b[planar]b[mt]b", Create_MVBlockFps, 0);
   env->AddFunction("MSuper", "c[hpad]i[vpad]i[pel]i[levels]i[chroma]b[sharp]i[rfilter]i[pelclip]c[isse]b[planar]b[mt]b[edgepad]i[edgepadV]i", Create_MVSuper, 0);
   env->AddFunction("CudaMSuper", "c[hpad]i[vpad]i[pel]i[levels]i[chroma]b[sharp]i[rfilter]i[pelclip]c[isse]b[planar]b[mt]b[edgepad]i[edgepadV]i", Create_MVSuper, (void *)1);

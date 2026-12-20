@@ -42,6 +42,7 @@ class GroupOfPlanes
     int bits_per_pixel;
   int            divideExtra;
   bool           _mt_flag;
+  int            _fixed_slices; // > 0: slices of the search whatever the thread count (GPU filters)
 
   PlaneOfBlocks **
                  planes;
@@ -51,7 +52,7 @@ public :
     int _nBlkSizeX, int _nBlkSizeY, int _nLevelCount, int _nPel, int _nFlags,
     int _nOverlapX, int _nOverlapY, int _nBlkX, int _nBlkY, int _xRatioUV, int _yRatioUV, int _divideExtra, int _pixelsize, int _bits_per_pixel, 
     conc::ObjPool <DCTClass> *dct_pool_ptr,
-    bool mt_flag, int _chromaSADScale,
+    bool mt_flag, int fixed_slices, int _chromaSADScale,
     IScriptEnvironment *env);
   ~GroupOfPlanes ();
   void           SearchMVs (
