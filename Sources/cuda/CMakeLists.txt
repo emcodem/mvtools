@@ -39,7 +39,7 @@ file(GLOB _slang_modules CONFIGURE_DEPENDS "${_slang_dir}/mvc_*.slang")
 # machine code of each kernel is the same as from the single unit. gnsearch1 (CudaMAnalyseP, several hundred kernels):
 # as one unit cicc takes about 50 minutes and 3 GB; its development phase timers (G1_PH) call a function of the
 # launcher and need it unsplit.
-set(MVTOOLS_SLANG_SPLIT "search_wave:mvcuda_wave_slang.cu:12" "search_fix:mvcuda_search_slang.cu:8"
+set(MVTOOLS_SLANG_SPLIT "search_wave:mvcuda_wave_slang.cu:8" "search_fix:mvcuda_search_slang.cu:8"
   "gnsearch1:mvcuda_gnsearch1_slang.cu:12"
   CACHE STRING "Slang modules compiled as several units (name:launcher:units); empty = no splitting")
 foreach(_s IN LISTS MVTOOLS_SLANG_SPLIT)
