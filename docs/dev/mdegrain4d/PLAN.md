@@ -71,8 +71,8 @@ Files in this folder:
    difference slices (m > 0). DTL measured r0 vs r3 on the 12-16 build: with the temporal trajectory always
    admitted, groups grow to 4..16 and adaptive_thr 1 raises the shared threshold, softening moving fine texture.
    For 4-D this is the same split as the planned per-axis thresholds (sigma_spatial / sigma_temporal / sigma_group,
-   section 6): the 4-D transform has a DC slice over T x M too. Proposed on bm3d-dtl2 as item 2e (user OK
-   pending); its measurement (alone and with thSAD_dup / CudaMCompensate thSAD2) tells whether a separate m = 0
+   section 6): the 4-D transform has a DC slice over T x M too. Accepted on bm3d-dtl2 as item 2e (user
+   12-20); its measurement (alone and with thSAD_dup / CudaMCompensate thSAD2) tells whether a separate m = 0
    threshold pays off or the drifting members must be kept out instead. The numpy prototype gets the same knob.
 
 ## DTL posts 7 to 12 (2026-12-12 / 13): what applies to the 4-D filter
