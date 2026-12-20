@@ -220,7 +220,7 @@ namespace cf
   bool make_format(const VideoInfo &vi, MvCudaFrameFormat &f)
   {
     std::memset(&f, 0, sizeof(f));
-    if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.width <= 0 || vi.height <= 0)
+    if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.IsFloat16() || vi.width <= 0 || vi.height <= 0) // 16 bit float (half) is not 16 bit integer
       return false;
     f.width = vi.width;
     f.height = vi.height;

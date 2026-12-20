@@ -240,7 +240,7 @@ namespace
 {
   bool make_format(const VideoInfo &vi, int width, int height, bool chroma, MvCudaFrameFormat &f)
   {
-    if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUY2() || (vi.ComponentSize() != 1 && vi.ComponentSize() != 2))
+    if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUY2() || vi.IsFloat16() || (vi.ComponentSize() != 1 && vi.ComponentSize() != 2))
       return false;
     f = MvCudaFrameFormat();
     f.width = width;

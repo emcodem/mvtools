@@ -82,7 +82,7 @@ cudaconvolution::SampleFormat sample_format(const VideoInfo& vi) {
   const int bits = vi.BitsPerComponent();
   cudaconvolution::SampleFormat f;
   f.bits = bits;
-  const bool depth_ok = bits == 8 || bits == 10 || bits == 12 || bits == 16;
+  const bool depth_ok = (bits == 8 || bits == 10 || bits == 12 || bits == 16) && (vi.pixel_type & (7 << 16)) != (3 << 16); // not 16 bit float (half)
   if (vi.IsPlanarRGB() && depth_ok) f.layout = cudaconvolution::Layout::RGB;
   else if (vi.IsYUV() && vi.IsPlanar() && !vi.IsYUVA() && vi.Is422() && depth_ok) f.layout = cudaconvolution::Layout::YUV422;
   else if (vi.IsYUV() && vi.IsPlanar() && !vi.IsYUVA() && vi.Is444() && depth_ok) f.layout = cudaconvolution::Layout::YUV444;

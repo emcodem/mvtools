@@ -223,7 +223,7 @@ MVFlowFps::MVFlowFps(PClip _child, PClip super, PClip _mvbw, PClip _mvfw, unsign
       .need(!_edge_blocks, "vectors of an MSuper with edgepad are not supported")
       .need(super_param_sharp(params) == 2 && !super_param_pelclip(params), "the super clip must use sharp=2 and no pelclip")
       .need(maskmode == 2, "only mask=2")
-      .need(pixelsize_super == 1 || pixelsize_super == 2, "only 8 to 16 bit integer formats")
+      .need((pixelsize_super == 1 || pixelsize_super == 2) && !half_flag, "only 8 to 16 bit integer formats")
       .need(vi.IsPlanar() && !vi.IsYUY2() && !isGrey && !isRGB && planecount == 3, "only planar YUV formats")
       .need((xRatioUVs[1] == 1 || xRatioUVs[1] == 2) && (yRatioUVs[1] == 1 || yRatioUVs[1] == 2), "only 4:2:0, 4:2:2, 4:4:0 or 4:4:4 chroma")
       .need(vi.width >= (int)sizeof(MvCudaTokenHeader), "the clip is too narrow for a GPU frame header (68 pixels)");

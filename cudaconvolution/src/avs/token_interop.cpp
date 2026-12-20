@@ -227,9 +227,13 @@ int Registry::regenerate(unsigned long long producer, int frame, void* env, Head
 int Registry::pin(unsigned long long token) const { return pin_(token); }
 void Registry::unpin(unsigned long long token) const { unpin_(token); }
 
+// 16 bit float (half) clips report 16 bits per component like 16 bit integer ones; this header predates them, so the
+// sample type bits of the pixel type are read directly (code 3 = float16)
+static bool is_half(const VideoInfo& vi) { return (vi.pixel_type & (7 << 16)) == (3 << 16); }
+
 bool make_format(const VideoInfo& vi, FrameFormat& f) {
   std::memset(&f, 0, sizeof(f));
-  if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.width <= 0 || vi.height <= 0) return false;
+  if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || is_half(vi) || vi.width <= 0 || vi.height <= 0) return false;
   f.width = vi.width;
   f.height = vi.height;
   f.planes = vi.IsY() ? 1 : 3;

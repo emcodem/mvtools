@@ -126,8 +126,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   , _debug(debug)
 {
   const char *me = "CudaMAnalyseP";
-  if ((vi.ComponentSize() != 1 && vi.ComponentSize() != 2) || !vi.IsPlanar() || !ClipFnc::is_yuv_any(vi))
-    env->ThrowError("%s: only 8..16 bit planar YUV or Y super clips for now", me);
+  if ((vi.ComponentSize() != 1 && vi.ComponentSize() != 2) || vi.IsFloat16() || !vi.IsPlanar() || !ClipFnc::is_yuv_any(vi))
+    env->ThrowError("%s: only 8..16 bit integer planar YUV or Y super clips for now (no 16 bit float)", me);
   // chroma=true as MAnalyse (a Y-only clip: luma, as MAnalyse's silent fallback); 4:2:0, 4:2:2 and 4:4:4 (the device
   // frames and the GPU super take chroma subsampled by 1 or 2 per axis, the search kernels these three layouts)
   if (chroma && ClipFnc::is_grey(vi))
