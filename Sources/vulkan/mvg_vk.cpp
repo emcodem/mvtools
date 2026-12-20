@@ -2041,9 +2041,8 @@ namespace
       return true;
     if (e && std::strcmp(e, "0") == 0)
       return false;
-    for (const char *p : { "k_wave", "k_wavg", "k_sfix16w_", "k_wfix16_" })
-      if (std::strncmp(name, p, std::strlen(p)) == 0)
-        return true;
+    if (std::strncmp(name, "k_wavg", 6) == 0)
+      return true;
     return false;
   }
 
@@ -2538,7 +2537,7 @@ namespace
     cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpi.stage.module = sm;
     cpi.stage.pName = k.name;
-    // k_sfix16_u8 / k_sfix16w_u8 specialization constants (the other kernels have none; unknown ids are ignored):
+    // k_sfix16_u8 specialization constants (the other kernels have none; unknown ids are ignored):
     // 0: group-shared padding in 32-bit words (k_sfix16_u8): it makes the NVIDIA driver allocate 122 instead of 64
     //    registers (3.4 % faster there); on Intel the same padding costs 35 % (the default of 1 = none)
     // 1: the 16 reference sub-plane addresses in group-shared memory and a base pointer for the loads: 2 % faster on
@@ -2551,7 +2550,7 @@ namespace
       sc[1] = std::atoi(pe);
     const VkSpecializationMapEntry sc_entries[2] = { { 0, 0, sizeof(int) }, { 1, sizeof(int), sizeof(int) } };
     VkSpecializationInfo sc_info{ 2, sc_entries, sizeof sc, sc };
-    if (std::strncmp(k.name, "k_sfix16_u8", 11) == 0 || std::strncmp(k.name, "k_sfix16w_u8", 12) == 0)
+    if (std::strncmp(k.name, "k_sfix16_u8", 11) == 0)
       cpi.stage.pSpecializationInfo = &sc_info;
     // general entry points (g1_general): the constants of the launched name, ids 2..5
     const VkSpecializationMapEntry g_entries[4] = { { 2, 0, 4 }, { 3, 4, 4 }, { 4, 8, 4 }, { 5, 12, 4 } };

@@ -52,20 +52,17 @@ reference .md files (links to online resources are fine).
 
 ## Groups that wait for each other (cooperative launch; DECISIONS.md D14)
 
-- Some search kernels let a group wait for rows that other groups write (wavefront progress counters, tickets):
-  `k_sfix16w_*` (fine levels, persistent rows by ticket), `k_wfix16_*` (coarse levels), `k_wave` / `k_wavg`
-  (`search_wave.slang`). Such a wait only ends when every group it waits for keeps running, which CUDA guarantees only
-  for a cooperative launch (all groups resident at once). So these kernels run through `mvg::dispatch_coop` with the grid
+- The general wavefront kernels `k_wavg*` (`search_wave.slang`, used only by `CudaMAnalyse` with temporal predictor
+  clips, which need `meander=false`) let a group wait for rows that other groups write (wavefront progress counters,
+  tickets). Such a wait only ends when every group it waits for keeps running, which CUDA guarantees only for a
+  cooperative launch (all groups resident at once). So these kernels run through `mvg::dispatch_coop` with the grid
   from `mvg::coop_groups`: about 0.4 groups per SM, at least 8, at most what the device holds at once; the kernels take
   their rows by ticket, so any grid gives the same result. Nothing else waits on another group.
 - Without a cooperative launch (the Vulkan backend, which gives no forward-progress guarantee between groups, or a
-  device without it) the `meander=false` search with fixed plans (16x16 blocks, the QTGMC presets up to Slow) runs as an
-  anti-diagonal schedule instead (`k_sdiag16_*`, `search_fix.slang`): one dispatch per anti-diagonal of blocks, no
-  waits, the same vectors. The `k_wave` / `k_wavg` cases (ChromaMotion, trymany, predictor clips, Slower and up) go to the
-  CPU there (exact). The slice search (`meander=true`, one group per slice) never waits on another group.
-- Switches (tests and comparisons only): `MVG_COOP=0` plain launches (unsafe), `MVG_COOP_MAX=n` grid, `MVCUDA_WAVE_DIAG=0/1`
-  forces the anti-diagonal path off / on. The band walker (`k_sband16_*`, `MVG_SDIAG_R` / `MVG_SDIAG_W`) is an
-  experiment, off by default.
+  device without it) a predictor-clip search goes to the CPU (exact); the `k_wavg*` kernels are not part of the Vulkan
+  library (only of the CUDA reference build). Every other search (`meander=false` is searched as `meander=true` since
+  D23) is the slice search, one group per slice, which never waits on another group.
+- Switches (tests and comparisons only): `MVG_COOP=0` plain launches (unsafe), `MVG_COOP_MAX=n` grid.
 
 ## Exactness rule
 
@@ -129,9 +126,10 @@ reference .md files (links to online resources are fine).
 
 The names below are the kernels as first written in CUDA; their Slang forms keep the structure, shared-memory protocol
 and launch shape. Slang entry points (`search_fix.slang`): k_search_fix EV 1 (luma 16x16) = `k_sfix16_*`, its other
-block geometries = `k_sfix_e*`, its fine-level wavefront form = `k_sfix16w_*`, k_wfix = `k_wfix16_*`; the general-plan
-slice search with trymany = `k_stm_*`, with exhaustive radius > 3 = `k_sgx_*`; k_wave (fixed plans) and k_wavg
-(general plans, trymany, predictor clips) in `search_wave.slang`.
+block geometries = `k_sfix_e*`; the general-plan slice search with trymany = `k_stm_*`, with exhaustive radius > 3 =
+`k_sgx_*`; k_wavg (general plans, trymany, predictor clips; CUDA reference build only) in `search_wave.slang`. The
+`meander=false`-only wavefront forms of the fixed-plan slice search (k_wfix16, k_sfix16w, the anti-diagonal k_sdiag*,
+the band walker k_sband*) and the fixed-plan k_wave were removed with D23.
 
 - Bit-exact port of PseudoEPZSearch / Refine: a candidate wins only with strictly lower cost, first on ties. Batches
   around a fixed centre are evaluated in parallel and folded in CPU order. nLambda math IEEE-exact, no FMA contraction.
@@ -148,27 +146,16 @@ slice search with trymany = `k_stm_*`, with exhaustive radius > 3 = `k_sgx_*`; k
   small enough for the instruction cache). Two barriers per block. `MVCUDA_SEARCH_FIX=0` forces k_search. The ring
   fold keeps each lane's ring offsets in registers and takes the winner by shuffle; luma-only instances neither reduce
   nor read chroma SADs. warp_sum (all SAD routines) is one `__reduce_add_sync` on sm_80+, shuffles below.
-- **k_wave** (meander=false): one CTA of 4 warps per block row, rows by atomic ticket, per-row progress counters
-  (release / acquire), all levels in one launch. Fixed plans for small Hex2 / UMH in the fast kernel, GEN kernel
-  (mvc_refine) otherwise; register cap 96. Runs the bad-vector wide search itself (k_search sends such frames to the
-  CPU). `MVCUDA_WAVE=0` forces k_search.
-- **k_search_fix<EV, true> / k_wfix** (meander=false, fixed plans on every level: no trymany, no predictor clips, no
-  field shift, exhaustive radius <= 3; the QTGMC presets): k_search_fix's block body (`fix_body`) as a wavefront, one
-  CTA of 8 warps per block row, rows by ticket, per-row progress counters as k_wave. The small coarse levels (<= 48 rows)
-  run in one k_wfix launch (rows of all of them in one ticket sequence, a level released when the coarser one and its
-  global estimate are done); the finer levels as k_search_fix<EV, true> launches of their own (a k_wfix CTA holding a
-  fine row would block its SM slot while waiting; 2 CTAs per SM). Each row writes the row below's interpolated
-  predictions (`__stcg`); warp 7 fetches the next block's predictors before the ring barrier, thread 32 publishes.
-  The bad-vector wide search runs in the kernel (FixChecker, written without local arrays: a stack frame slowed every
-  launch by about 12 %). Per block about 2.6x faster than k_wave (2026-11-26: HD L0 1.69 vs 4.4 us per block).
-  `MVCUDA_WAVE_FIX=0` forces k_wave.
+- **k_wavg** (meander=false, only with temporal predictor clips): one CTA of 4 warps per block row, rows by atomic
+  ticket, per-row progress counters (release / acquire), all levels in one launch; general plans through mvc_refine,
+  trymany, predictor clips. Runs the bad-vector wide search itself (the slice kernels send such frames to the CPU).
 - **Packed SADs** (`pk_row`): a lane takes 4 columns of every 4th / 8th row; 8 bit `__vsadu4`, 16 bit `__vsadu2`.
   `MVCUDA_WAVE_PACK=0` for A/B (`MVCUDA_SEARCH_PACK` went with the hand-written slice kernel).
 - **exhaustive_fast** (k_search, radius > 3): one block-wide minimum of (cost << 15 | ring index) when every cost part is
   >= 0, else sequential batches; reference window in shared memory, pruning by vector cost. `MVCUDA_EXH_FAST=0`.
 - **trymany_par**: the 7 Refines in parallel warps (inputs via shared `TmIn`); dependent Refines afterwards in warp 0;
   exhaustive radius <= 3 shares one SAD table per distinct start vector; other types through `WarpChecker`. Also in
-  k_wave GEN (the sequential old forms were removed with the hand-written CUDA).
+  k_wavg (the sequential old forms were removed with the hand-written CUDA).
 - search_coarse / trymanyall: refine type per level (`lvl_type[l]`), try_many at level 0 with 2+ levels.
 - MRecalculate (`mvcuda_recalc.cu`): blocks independent (one warp each); slices only change the first rows' nLambda.
 - Limits (`GpuBackend::search_supported`, `mvc_refine::max_param`): exhaustive radius 1..64, other types 24 (one
@@ -251,11 +238,11 @@ slice search with trymany = `k_stm_*`, with exhaustive radius > 3 = `k_sgx_*`; k
 - `cudaMalloc` synchronises the device (an oversized budget meant a malloc per frame); never destroy static pools at exit.
 - Launches from many threads contend on the WDDM driver lock: hence one submitter thread. No MPS on Windows: processes
   time-slice the GPU.
-- Register pressure decides speed: capping at 128 registers made k_wave 30-40% slower; 768-thread k_search spilled; any
+- Register pressure decides speed: capping at 128 registers made the wavefront kernel 30-40% slower; 768-thread k_search spilled; any
   inlined trymany code spilled and slowed the plain search. Variants get their own template instance.
 - Out-of-line functions with by-value arguments go through local memory (3-6k cycles per block); per-thread candidate
   arrays in local memory are effectively uncached (3.6k cycles per 8 reads): use shared memory or warp shuffles.
-- k_wave's stack frame x resident threads is reserved as local memory (about 1 GB on a 5090): keep stacks small.
+- k_wavg's stack frame x resident threads is reserved as local memory (about 1 GB on a 5090): keep stacks small.
 - Evicted frames stay reachable through holds and pins, with their pyramids: eviction must drop derived data.
 - AviSynth's cache hands out evicted tokens again: redirect to the newest live token, or regeneration storms follow.
 - An AviSynth error inside a Prefetch thread shows up in ffmpeg as an access violation; test scripts must fail on a

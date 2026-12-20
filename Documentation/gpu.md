@@ -742,7 +742,7 @@ Read once per process.
 ### GPU library (`mvtools_gpu.dll`, `mvtools_cuda.dll`)
 
 The `MVCUDA_*` variables are read by host code that both libraries are built from, so `MVCUDA_CACHE_MB` works on Vulkan
-too. The ones that only choose between CUDA kernel forms or CUDA runtime modes (`MVCUDA_WAVE*`, `MVCUDA_EXH_FAST`,
+too. The ones that only choose between CUDA kernel forms or CUDA runtime modes (`MVCUDA_WAVE=0`, `MVCUDA_WAVE_PACK`, `MVCUDA_EXH_FAST`,
 `MVCUDA_SEARCH_FIX`, `MVCUDA_SPIN`, `MVCUDA_NOPIN`, `MVCUDA_NNEDI3_MMA`) are for the CUDA reference build and may change
 nothing on Vulkan.
 
@@ -752,13 +752,10 @@ nothing on Vulkan.
 | `MVG_VK_DEVICE` | Vulkan library only: the device to use, by number, part of its name or PCI address (`GpuDevice()` in the script takes precedence; see "Choosing the GPU") |
 | `MVCUDA_DEVICE` | CUDA library only: the device to use, by number, part of its name or PCI address (it must have compute capability 6.0 or newer; `GpuDevice()` takes precedence) |
 | `MVCUDA_CACHE_MB=n` | Fixed byte budget of the device frame registry (token frames, uploaded pictures and the super pyramids kept with them), in MB. Default: automatic; starts at 256 MB (or 128 frames, whichever is larger, at most 1024 MB) and grows while frames have to be made again, up to a third of the free device memory at first use, at most 4096 |
-| `MVCUDA_WAVE=0` | CudaMAnalyse with predictor clips (`meander=false`) does not use the wavefront kernel: those frames run on the CPU (for comparisons) |
 | `MVCUDA_SPIN` | Waits for the GPU spin a CPU core instead of sleeping |
 | `MVCUDA_TIMING` | Kernel timings to stderr |
 
 For comparisons only (same output, older or slower code forms): `MVCUDA_EXH_FAST=0` (no parallel exhaustive pass),
 `MVCUDA_WAVE_PACK=0` (no packed SADs in the wavefront search), `MVCUDA_NNEDI3_MMA=0` (CudaNNEDI3 without the tensor
 cores), `MVCUDA_SEARCH_FIX=0` (the general slice kernel also for the ring / hexagon / UMH searches of the QTGMC presets),
-`MVCUDA_WAVE_FIX=0` (`meander=false` with the fixed searches of the QTGMC presets on the general wavefront kernel instead of
-the faster one),
 `MVCUDA_NOPIN` (no pinned host staging).

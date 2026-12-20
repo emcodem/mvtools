@@ -9,6 +9,10 @@ Change log
     lower error); only the temporal predictor clips keep meander=false. QTGMC_gpu.avsi: QTGMC_gpu_meander and
     QTGMC_cpu_wave are gone; QTGMC_cpu_twin = true + MVTOOLS_GPU_FORCE_FALLBACK=1 gives the CPU twin of the GPU search
     with QTGMC_searchp = false.
+  - Mod: the wavefront kernels that only `meander=false` without predictor clips used are removed (k_wfix16,
+    k_sfix16w, the anti-diagonal k_sdiag*, the band walker k_sband*, the fixed-plan k_wave) with their environment
+    switches (MVCUDA_WAVE_FIX, MVCUDA_WAVE_DIAG, MVG_SDIAG_*, MVG_AN_MERGE): smaller mvtools_gpu.dll. The predictor-clip
+    kernel k_wavg stays in the CUDA reference build only (on Vulkan those searches ran on the CPU already).
   - Mod: GPU library API version 42 (40 -> 42: mvcuda_frame_planes for CudaExtractY / CudaCombinePlanes, and
     mvcuda_nvhw_ref / mvcuda_nvhw_unref, which close the NVENC / NVOF sessions when the last filter using them goes);
     all GPU DLLs must come from one build.

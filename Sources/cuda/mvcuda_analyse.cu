@@ -2,10 +2,8 @@
 // against GroupOfPlanes::SearchMVs / PlaneOfBlocks::search_mv_slice for every configuration GpuBackend::search_supported
 // admits. The search kernels are written in Slang (Sources/slang/search_*.slang, launchers mvcuda_search_slang.h /
 // mvcuda_wave_slang.h); this file prepares the levels, the buffers and the predictor clips and picks the kernels:
-// - meander=false: the wavefront search (one launch for all levels: k_wave fixed plans, k_wavg general plans / trymany /
-//   temporal predictor clips), or for luma-only 16x16 blocks with fixed plans the wavefront form of the slice search
-//   (k_wfix16 for the coarse levels, k_sfix16w per finer level); without a cooperative launch its anti-diagonal form
-//   (k_sdiag16, and k_sdiag_e2 / k_sdiag_e3 for 16x16 blocks with 4:2:0 / 4:2:2 chroma);
+// - meander=false (only with temporal predictor clips): the wavefront search of the general kernels k_wavg (one launch for
+//   all levels; needs a cooperative launch: without one the call returns MVCUDA_NEEDS_CPU);
 // - meander=true: the slice search, one group per slice as the multi-threaded CPU result (slices = min(slice_threads,
 //   64, blkY / 4), at least 1): k_sfix16 / k_sfix_e* (fixed plans), k_sgen_e* (general plans), k_stm_e* (trymany),
 //   k_sgx_e* (exhaustive radius > 3).
@@ -57,9 +55,8 @@ namespace
     const int *glob;   // device: doubled global MV estimate of this level (x, y), already in units of this level's pel
     int *vec;          // device: (vx, vy, sad) triples of this level
     int *bad_flag;
-    // wavefront kernels and the wavefront form of the slice search only
+    // wavefront kernels only
     int *prog;         // device: per block row, number of finished blocks of that row
-    int *rticket;      // device: next block row to hand out (k_sfix16w, one level)
     int *rowbad;       // device: per block row, number of blocks that took the wide "bad vector" search
     int bad_range;     // MAnalyse badrange (> 0 UMH, < 0 exhaustive rings, 0 none)
     int try_many;      // PseudoEPZSearch with tryMany (coarse levels of MAnalyse trymany=true, level 0 with trymanyall)
@@ -162,20 +159,6 @@ namespace
     return 0;
   }
 
-  // the levels of the wavefront form of the fixed-plan slice search for the levels from lo up (Slang k_wfix16, one launch;
-  // the finer levels as k_sfix16w launches of their own); the host collects them here
-  struct WfCall
-  {
-    LevelArgs lv[MVCUDA_MAX_LEVELS];
-    int nl;            // number of levels, lv[nl - 1] is the coarsest
-    int lo;            // the finest level of this launch (lv[lo - 1].glob: where its global estimate goes)
-    int use_global;
-    int *ticket;       // device: next row ticket (all levels of the launch)
-    int *level_done;   // device, per level: finished rows
-    int *level_ready;  // device, per level: 1 once lv[l].glob is written (not used for the coarsest level)
-    int *freq;         // device scratch of glob_estimate
-  };
-
   int ilog2(int v)
   {
     int l = 0;
@@ -186,7 +169,7 @@ namespace
 }
 
 
-// Payload + wave-state buffers whose state part is zero (k_wave clears it at the end of every completed call), by size.
+// Payload + wave-state buffers whose state part is zero (k_wavg clears it at the end of every completed call), by size.
 // fresh: a new buffer, its state still to be cleared once.
 namespace
 {
@@ -238,7 +221,7 @@ __global__ void k_prz_average(pix *dst, PrzSrc s, int count, int n)
 
 // the values of one level for the Slang slice search (mvcuda_search_slang.h FixArgs); pointers into the payload buffer
 // become offsets from pay
-static mvc_slang_search::FixArgs slang_fix_args(const LevelArgs &a, const int *pay, bool wf)
+static mvc_slang_search::FixArgs slang_fix_args(const LevelArgs &a, const int *pay)
 {
   mvc_slang_search::FixArgs fa = {};
   fa.n_blk_x = a.n_blk_x; fa.n_blk_y = a.n_blk_y; fa.pel = a.pel; fa.log_pel = a.log_pel;
@@ -252,23 +235,15 @@ static mvc_slang_search::FixArgs slang_fix_args(const LevelArgs &a, const int *p
   fa.vec_off = (int)(a.vec - pay);
   fa.coarse_off = a.interp_head ? (int)(a.coarse - pay) : 0;
   fa.bad_off = (int)(a.bad_flag - pay);
-  if (wf)
-  {
-    fa.prog_off = (int)(a.prog - pay);
-    fa.rticket_off = a.rticket ? (int)(a.rticket - pay) : 0;
-    fa.rowbad_off = (int)(a.rowbad - pay);
-    fa.bad_range = a.bad_range;
-  }
   fa.cw = a.cw; fa.ch = a.ch; fa.log_x_uv = a.log_x_uv; fa.log_y_uv = a.log_y_uv; fa.ew1 = a.ew[1];
   fa.hpad1 = a.hpad[1]; fa.vpad1 = a.vpad[1]; fa.chroma_scale = a.chroma_scale; fa.packed_s = a.packed_s;
   fa.fshift = a.fshift;
   return fa;
 }
 
-// the wavefront call as the Slang kernels of search_wave.slang: k_wave (fixed plans) or, with gen,
-// k_wavg (general plans, trymany, temporal predictor clips); the levels as offsets into the payload buffer pay, the planes
+// the wavefront call as the Slang kernels k_wavg of search_wave.slang (general plans, trymany, temporal predictor clips); the levels as offsets into the payload buffer pay, the planes
 // as tables (mvcuda_wave_slang.h)
-static void slang_wave(const WaveCall &wc, int gw, bool gen, const int *pay, cudaStream_t st)
+static void slang_wave(const WaveCall &wc, int gw, const int *pay, cudaStream_t st)
 {
   using namespace mvc_slang_wave;
   static_assert(W_LEVELS == MVCUDA_MAX_LEVELS && MVCUDA_MAX_SUB == 16, "level / plane tables");
@@ -314,19 +289,16 @@ static void slang_wave(const WaveCall &wc, int gw, bool gen, const int *pay, cud
       w.c_blk_x = wc.lv[l + 1].n_blk_x;
       w.c_blk_y = wc.lv[l + 1].n_blk_y;
     }
-    if (gen)
-    {
-      // the general kernels: trymany and the temporal predictor clips of this level
-      if (a.try_many)
-        c.tm_mask |= 1 << l;
-      for (int k = 0; k < 2; k++)
-        if (wc.pr[l][k][0])
-        {
-          c.pr_mask |= 1 << (2 * l + k);
-          for (int p = 0; p < 3; p++)
-            src[W_PR_BASE + (2 * l + k) * 3 + p] = wc.pr[l][k][p];
-        }
-    }
+    // trymany and the temporal predictor clips of this level
+    if (a.try_many)
+      c.tm_mask |= 1 << l;
+    for (int k = 0; k < 2; k++)
+      if (wc.pr[l][k][0])
+      {
+        c.pr_mask |= 1 << (2 * l + k);
+        for (int p = 0; p < 3; p++)
+          src[W_PR_BASE + (2 * l + k) * 3 + p] = wc.pr[l][k][p];
+      }
     w.rbase = l == 0 ? 0 : 45 + 3 * l;
     w.rpl = l == 0 ? 16 : 1;
     w.sbase = 3 * l;
@@ -342,15 +314,7 @@ static void slang_wave(const WaveCall &wc, int gw, bool gen, const int *pay, cud
   }
   c.pr_adj0 = wc.pr_adj[0];
   c.pr_adj1 = wc.pr_adj[1];
-  // the instance launch_wave picks
-  const LevelArgs &a = wc.lv[0];
-  int bsy = 0, chh = 0;
-  if (gw >= 16 && a.bs_y == gw && (a.ch == 0 || a.ch == gw / 2 || a.ch == gw))
-  {
-    bsy = gw;
-    chh = a.ch;
-  }
-  wave((int)sizeof(pix), gw, bsy, chh, gen, st, c, src, refs, const_cast<int *>(pay), wc.freq, wc.host_out ? wc.host_out : const_cast<int *>(pay));
+  wave((int)sizeof(pix), gw, st, c, src, refs, const_cast<int *>(pay), wc.freq, wc.host_out ? wc.host_out : const_cast<int *>(pay));
 }
 
 static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, const std::shared_ptr<mvc::DevFrame> &fs,
@@ -414,59 +378,17 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   }
   if (payload_words < words)
     return -4;
-  // meander=false: wavefront kernel = CPU result with meander=false, mt=false (slice_threads is ignored); meander=true:
-  // slice kernel = CPU result with slice_threads threads. MVCUDA_WAVE=0 forces the slice kernel (comparisons only).
-  // The GPU QTGMC uses meander=false only; meander=true stays for direct CudaMAnalyse calls (stock result).
-  static const bool wave_allowed = [] { const char *e = getenv("MVCUDA_WAVE"); return !(e && e[0] == '0'); }();
-  bool wave = !ap->meander && wave_allowed;
+  // meander=false (only with predictor clips): the wavefront kernel k_wavg = CPU result with meander=false, mt=false
+  // (slice_threads is ignored); meander=true: the slice kernels = the fixed slice result.
+  // The wavefront kernels let groups wait for other groups. That is only guaranteed to end when every group is resident:
+  // a cooperative launch (CUDA, mvg::dispatch_coop). Without one (the Vulkan backend, or a device without cooperative
+  // launch) the waits could hang: the CPU search (exact).
+  // (the built-in zero predictor clip's average, k_prz_average, has no Vulkan kernel: it is only reached on CUDA)
+  const bool wave = !ap->meander;
   if (use_pr && !wave)
+    return MVCUDA_NEEDS_CPU; // predictor clips need the wavefront search
+  if (wave && !mvg::coop_device())
     return MVCUDA_NEEDS_CPU;
-  // meander=false with fixed-batch plans on every level (no trymany, no predictor clips, no field shift, exhaustive radius
-  // <= 3): the slice kernel as a wavefront (k_sfix16w, one launch per level), whose per-block chain is much
-  // shorter than k_wave's (also the wide "bad vector" search, as k_wave). MVCUDA_WAVE_FIX=0: always k_wave.
-  static const bool wf_allowed = [] { const char *e = getenv("MVCUDA_WAVE_FIX"); return !(e && e[0] == '0'); }();
-  static const bool fix_allowed0 = [] { const char *e = getenv("MVCUDA_SEARCH_FIX"); return !(e && e[0] == '0'); }();
-  // only for luma-only 16x16 blocks (k_sfix16w, the QTGMC search without ChromaMotion): the other block
-  // evaluators of this kernel need a stack frame on 12.0 and run slower than k_wave there (QTGMC Slower, ChromaMotion:
-  // HD 1.9 s with k_wave against 3.1 s), so they keep k_wave (same vectors)
-  // The wavefront kernels (k_sfix16w, k_wfix16, k_wave, k_wavg) let groups wait for other groups. That is only
-  // guaranteed to end when every group is resident: a cooperative launch (CUDA, mvg::dispatch_coop). Without one (the
-  // Vulkan backend, or a device without cooperative launch) the waits could hang.
-  // MVCUDA_WAVE_DIAG: the wavefront search as anti-diagonal dispatches (k_sdiag16, no group waits for another one): 1 on, 0
-  // off; default on where the cooperative launch is missing
-  const bool coop = mvg::coop_device();
-  static const bool diag_allowed = [coop] {
-    const char *e = getenv("MVCUDA_WAVE_DIAG");
-    if (e && e[0])
-      return e[0] != '0';
-    return !coop;
-  }();
-  // without the cooperative launch also 16x16 blocks with 4:2:0 / 4:2:2 chroma (8x8 / 8x16 chroma blocks: the
-  // anti-diagonal instances k_sdiag_e2 / k_sdiag_e3); with it the luma-only rule above
-  const bool wf_chroma = !coop && diag_allowed && sp->x_ratio_uv == 2 && (sp->y_ratio_uv == 2 || sp->y_ratio_uv == 1);
-  bool wf = wave && wf_allowed && fix_allowed0 && !use_pr && ap->blk_x == 16 && ap->blk_y == 16
-    && (!sp->chroma || wf_chroma);
-  for (int l = 0; l < nl && wf; l++)
-  {
-    const int type = lvl_type[l], radius = (l == 0) ? ap->pel_search : ap->search_param;
-    const bool tm = ap->try_many && (l > 0 || (ap->try_many_all && nl > 1));
-    const int fsh = l == 0 ? ap->field_shift : 0;
-    wf = !tm && fsh == 0 && !(type == mvc_refine::S_EXHAUSTIVE && radius > 3)
-      && ((type == mvc_refine::S_EXHAUSTIVE && radius <= 3) || wave_plan(type, radius) != WP_GEN);
-  }
-  // the waiting kernels k_wave / k_wavg (cases the anti-diagonal form does not cover yet) never run without the
-  // cooperative launch: the CPU search (exact). MVCUDA_WAVE_DIAG=0 runs them anyway (comparisons only).
-  if (wave && !wf && diag_allowed && !coop)
-    return MVCUDA_NEEDS_CPU;
-#ifdef MVG_VULKAN
-  // the built-in zero predictor clip's average (k_prz_average below) has no Vulkan kernel: the CPU search (only reached
-  // with MVCUDA_WAVE_DIAG=0, the line above returns first otherwise)
-  if (use_prz)
-    return MVCUDA_NEEDS_CPU;
-#endif
-  const bool diag = wf && diag_allowed;
-  if (wf)
-    wave = false; // the slice path's launches and buffers
   int row_off[MVCUDA_MAX_LEVELS], rows_total = 0;
   for (int l = 0; l < nl; l++)
   {
@@ -507,19 +429,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   // level][global estimate ready per level][global estimate (x, y) per level][bad flag]
   const size_t w_rowbad = rows_total, w_ticket = 2 * (size_t)rows_total, w_done = w_ticket + 1, w_ready = w_done + MVCUDA_MAX_LEVELS;
   const size_t w_glob = w_ready + MVCUDA_MAX_LEVELS, w_bad = w_glob + 2 * MVCUDA_MAX_LEVELS, w_fin = w_bad + 1, wave_words = w_fin + 1;
-  // slice path: bad flag, glob_tail ticket; wavefront form: then the row progress of all levels, a row ticket per level
-  // (per-level launches), and for k_wfix the ticket, finished rows and ready flag per level, the global estimate per level
-  const size_t f_prog = 2, f_rt = f_prog + rows_total, f_ticket = f_rt + nl, f_done = f_ticket + 1, f_ready = f_done + nl;
-  const size_t f_glob = f_ready + nl, f_rowbad = f_glob + 2 * (size_t)nl, f_words = f_rowbad + rows_total;
-  // k_wfix16 (one launch) for the levels from wf_lo up (at most 48 block rows each); the finer levels as k_sfix16w
-  // launches
-  int wf_lo = nl;
-  if (wf && !diag)
-    while (wf_lo > 0 && nby[wf_lo - 1] <= 48)
-      wf_lo--;
-  const bool wf_one = wf_lo < nl;
-  const size_t wave_bytes = wave ? wave_words * sizeof(int) : (wf ? f_words : 2) * sizeof(int);
-  WfCall wfc = {};
+  const size_t wave_bytes = wave ? wave_words * sizeof(int) : 2 * sizeof(int);
   // the wave state (slice kernel: the bad flag) follows the payload in one buffer, so one copy brings back the vectors and
   // the bad flag
   const size_t pay_alloc = pay_bytes + wave_bytes;
@@ -528,29 +438,6 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
 
   int bad = 0;
   bool self_finish = false, fresh = false;
-  // MVG_SDIAG_DUP=k (experiment): k - 1 shadow searches interleaved with every diag level search of this call
-  static const int dup_k = [] {
-    const char *e = getenv("MVG_SDIAG_DUP");
-    return e && e[0] ? std::min(8, std::max(1, atoi(e))) : 1;
-  }();
-  int *dup_pay[8] = {}, *dup_glob[8] = {}, *dup_freq[8] = {};
-  // the anti-diagonal levels and the result copy as a chain for the merger (mvg::run_chain: recorded interleaved with
-  // the other threads' calls, which then share the dispatches); MVG_AN_MERGE=0: recorded on the call's stream
-#ifdef MVG_VULKAN
-  static const bool merge_allowed = [] {
-    const char *e = getenv("MVG_AN_MERGE");
-    return !(e && e[0] == '0');
-  }();
-  const bool merge = diag && merge_allowed && h_stage && dup_k <= 1;
-#else
-  const bool merge = false;
-#endif
-  mvg::Chain chain;
-  cudaEvent_t pre_done = nullptr; // the call's stream after the work before the chain
-  struct CollectOff
-  {
-    ~CollectOff() { mvg::collecting() = nullptr; }
-  };
   // Everything up to the copy of the result, queued without a host wait: the super frames (cache), the buffers, the
   // kernels, the copy. 0 or the error.
   auto issue = [&]() -> int {
@@ -652,24 +539,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       mvc_slang_search::pay_init(st, (n_init + 255) / 256 < 128 ? (n_init + 255) / 256 : 128, d_pay, n_init, h, d_glob);
       AN_CHECK(cudaGetLastError());
     }
-    bool wave_gen = false;
     bool prev_fix = false; // slice path: the coarser level ran a fixed-plan slice kernel (k_sfix*, with glob_tail)
-    CollectOff collect_off; // (also on the early returns)
-    if (merge)
-      mvg::collecting() = &chain;
-    if (diag && dup_k > 1)
-    {
-      for (int i = 0; i + 1 < dup_k; i++)
-      {
-        dup_pay[i] = (int *)mvc::dev_alloc(pay_alloc);
-        dup_glob[i] = (int *)mvc::dev_alloc(2 * sizeof(int));
-        dup_freq[i] = (int *)mvc::dev_alloc(freq_bytes);
-        if (!dup_pay[i] || !dup_glob[i] || !dup_freq[i])
-          return -2;
-      }
-      mvc_slang_search::diag_dup_set(dup_k, dup_pay, dup_glob, dup_freq, pay_alloc);
-    }
-
     for (int l = nl - 1; l >= 0; l--)
     {
       LevelArgs a = {};
@@ -753,74 +623,11 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       if (slices > a.n_blk_y / 4)
         slices = a.n_blk_y / 4;
       a.n_slices = slices < 1 ? 1 : slices;
-      if (wf)
-      {
-        a.n_slices = a.n_blk_y; // one CTA per block row
-        a.prog = d_bad + f_prog + row_off[l];
-        a.rticket = d_bad + f_rt + l;
-        a.rowbad = d_bad + f_rowbad + row_off[l];
-        a.bad_range = ap->bad_range;
-      }
-      if (wf_one && l >= wf_lo)
-      {
-        // k_wfix: these levels' arguments in the call; the global estimate per level (the coarsest one stays the zero
-        // k_pay_init wrote; the one of level wf_lo - 1 goes to d_glob, where the next launch reads it), the interpolated
-        // predictions made by the rows themselves
-        a.glob = d_bad + f_glob + 2 * l;
-        a.freq = d_freq;
-        a.interp_head = l < nl - 1 ? 1 : 0;
-        a.glob_tail = 0;
-        if (l < nl - 1)
-        {
-          a.coarse = d_pay + offs[l + 1];
-          a.c_blk_x = nbx[l + 1];
-          a.c_blk_y = nby[l + 1];
-        }
-        wfc.lv[l] = a;
-        prev_fix = true; // the next finer level makes its own interpolated predictions (interp_head)
-        if (l > wf_lo)
-          continue;
-        // the finest level of k_wfix: launch it now (stream order before the finer levels)
-        if (l > 0)
-          wfc.lv[l - 1].glob = d_glob;
-        wfc.nl = nl;
-        wfc.lo = wf_lo;
-        wfc.use_global = ap->use_global;
-        wfc.ticket = d_bad + f_ticket;
-        wfc.level_done = d_bad + f_done;
-        wfc.level_ready = d_bad + f_ready;
-        wfc.freq = d_freq;
-        {
-          // the Slang k_wfix16 (16x16 luma: SAD routine 1 on every level)
-          static_assert(mvc_slang_search::WF_LEVELS == MVCUDA_MAX_LEVELS, "level table");
-          mvc_slang_search::WfLevelsArg w = {};
-          w.nl = nl;
-          w.lo = wf_lo;
-          w.use_global = ap->use_global;
-          w.ticket_off = (int)(wfc.ticket - d_pay);
-          w.done_off = (int)(wfc.level_done - d_pay);
-          w.ready_off = (int)(wfc.level_ready - d_pay);
-          const void *src[MVCUDA_MAX_LEVELS] = {}, *ref_lv[MVCUDA_MAX_LEVELS] = {};
-          for (int k = wf_lo; k < nl; k++)
-          {
-            w.l[k] = slang_fix_args(wfc.lv[k], d_pay, true);
-            w.glob_off[k] = (int)(wfc.lv[k].glob - d_pay);
-            src[k] = wfc.lv[k].src[0];
-            ref_lv[k] = wfc.lv[k].ref[0][0];
-          }
-          mvc_slang_search::search_wfix16((int)sizeof(pix), nby[wf_lo], st, w, src, (const void *const *)wfc.lv[0].ref[0],
-            ref_lv, d_pay, d_glob, d_freq);
-        }
-        AN_CHECK(cudaGetLastError());
-        continue;
-      }
       if (wave)
       {
         a.prog = d_wave + row_off[l];
         a.rowbad = d_wave + w_rowbad + row_off[l];
         a.bad_range = ap->bad_range;
-        // the predictor clips need the general kernel (WaveChecker refines on the clip's block)
-        wave_gen = wave_gen || wave_plan(a.search_type, a.radius) == WP_GEN || a.try_many || use_pr;
         wc.lv[l] = a;
         // predictor clips (GroupOfPlanes::SearchMVs): the zero clip on every level, the global clip not on the coarsest
         // level (the global vector is still zero there)
@@ -844,11 +651,11 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         const bool fix_level = !a.try_many && fix_allowed && !a.exh_fast && a.fshift == 0
           && ((a.search_type == mvc_refine::S_EXHAUSTIVE && a.radius <= 3) || wave_plan(a.search_type, a.radius) != WP_GEN);
         a.freq = d_freq;
-        a.glob_tail = (fix_level && l > 0 && !diag) ? 1 : 0;
+        a.glob_tail = (fix_level && l > 0) ? 1 : 0;
         a.interp_head = 0;
         if (l < nl - 1)
         {
-          if (fix_level && prev_fix && !diag)
+          if (fix_level && prev_fix)
           {
             a.interp_head = 1;
             a.coarse = d_pay + offs[l + 1];
@@ -858,7 +665,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
           else
           {
             // global MV estimate from the coarser plane (doubled), then the interpolated prediction for this plane
-            mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
+            mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay);
             fa.coarse_off = offs[l + 1];
             fa.c_blk_x = nbx[l + 1];
             fa.c_blk_y = nby[l + 1];
@@ -870,48 +677,37 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         if (a.try_many)
         {
           // trymany with the Refines one per wave (k_stm_e*), also for the exhaustive radius > 3 levels
-          const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
+          const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay);
           mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), 2, st, fa, (const void *const *)a.src,
             (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
         }
         else
         {
-          // the fixed-batch plans without trymany: k_sfix16 / k_sfix16w (16x16 luma), else k_sfix_e*; MVCUDA_SEARCH_FIX=0:
+          // the fixed-batch plans without trymany: k_sfix16 (16x16 luma), else k_sfix_e*; MVCUDA_SEARCH_FIX=0:
           // the general k_sgen_e*
           if (fix_level && fix_eval_id(a) == 1)
           {
-            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, wf);
-            if (diag)
-              mvc_slang_search::search_diag16((int)sizeof(pix), st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
-                const_cast<int *>(a.glob), a.freq);
-            else
-              mvc_slang_search::search_fix16((int)sizeof(pix), wf, st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
-                const_cast<int *>(a.glob), a.freq);
-          }
-          else if (fix_level && diag)
-          {
-            // 16x16 with chroma (wf_chroma: every level is instance 2 or 3, packed_s is always set)
-            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, wf);
-            mvc_slang_search::search_diag_any((int)sizeof(pix), fix_eval_id(a), st, fa, (const void *const *)a.src,
-              (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
+            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay);
+            mvc_slang_search::search_fix16((int)sizeof(pix), st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
+              const_cast<int *>(a.glob), a.freq);
           }
           else if (fix_level)
           {
-            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
+            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay);
             mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), false, st, fa, (const void *const *)a.src,
               (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
           }
           else if (a.exh_fast)
           {
             // the parallel exhaustive pass of radius > 3: the Slang kernels
-            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
+            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay);
             mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), 3, st, fa, (const void *const *)a.src,
               (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
           }
           else
           {
             // the general plans (k_sgen_e*)
-            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay, false);
+            const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay);
             mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), true, st, fa, (const void *const *)a.src,
               (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
           }
@@ -937,12 +733,11 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         wc.state_words = (int)wave_words;
         wc.bad_word = (int)w_bad;
       }
-      // the Slang kernels k_wave (fixed plans) / k_wavg (general plans, trymany, predictor clips); the call is a kernel
+      // the Slang kernels k_wavg (general plans, trymany, predictor clips); the call is a kernel
       // parameter below 4 KB on every device
-      slang_wave(wc, wave_gw, wave_gen, d_pay, st);
+      slang_wave(wc, wave_gw, d_pay, st);
       AN_CHECK(cudaGetLastError());
     }
-    mvc_slang_search::diag_dup_set(1, nullptr, nullptr, nullptr, 0);
     if (self_finish)
       ; // the wavefront kernel hands the result over itself
     else if (h_stage)
@@ -955,12 +750,6 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
     {
       AN_CHECK(cudaMemcpyAsync(payload, d_pay, pay_bytes, cudaMemcpyDeviceToHost, st));
       AN_CHECK(cudaMemcpyAsync(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost, st));
-    }
-    if (merge)
-    {
-      mvg::collecting() = nullptr;
-      AN_CHECK(cudaEventCreateWithFlags(&pre_done, cudaEventDisableTiming));
-      AN_CHECK(cudaEventRecord(pre_done, st));
     }
   }
   return 0;
@@ -985,30 +774,16 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   });
   if (rc)
     goto done;
-#ifdef MVG_VULKAN
-  if (merge && mvg::run_chain(chain, pre_done) != cudaSuccess)
-  {
-    std::fprintf(stderr, "mvcuda: merged search chain failed\n");
-    rc = -2;
-    goto done;
-  }
-#endif
   if (h_stage)
   {
     memcpy(payload, h_stage, pay_bytes);
     bad = h_stage[words + (wave ? w_bad : 0)];
   }
   lap("analysis kernels");
-  {
-    if (diag)
-      mvc_slang_search::diag_stats_call(bad != 0);
-    if (bad)
-      rc = MVCUDA_NEEDS_CPU;
-  }
+  if (bad)
+    rc = MVCUDA_NEEDS_CPU;
 
 done:
-  if (pre_done)
-    cudaEventDestroy(pre_done);
   // leased_call has waited for the stream in every case: the buffers can go back
   // a buffer of a completed self-finishing call has its state cleared: back to the wave pool (else the general pool)
   if (self_finish && d_pay && (rc == 0 || rc == MVCUDA_NEEDS_CPU))
@@ -1017,12 +792,6 @@ done:
     mvc::dev_free(d_pay, pay_alloc);
   mvc::dev_free(d_freq, freq_bytes);
   mvc::pin_free(h_stage, pay_alloc);
-  for (int i = 0; i < 8; i++)
-  {
-    mvc::dev_free(dup_pay[i], pay_alloc);
-    mvc::dev_free(dup_glob[i], 2 * sizeof(int));
-    mvc::dev_free(dup_freq[i], freq_bytes);
-  }
   if (!wave)
     mvc::dev_free(d_glob, 2 * sizeof(int));
   return rc;

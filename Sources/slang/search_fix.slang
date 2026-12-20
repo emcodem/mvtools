@@ -11,8 +11,7 @@
 import mvc_common;
 import mvc_search;
 
-// number of teams (256 threads each) the group-shared state is laid out for: 1 in this module; the band walker module
-// (search_band.slang) includes this file with 4
+// number of teams (256 threads each) the group-shared state is laid out for (1: every kernel of this module)
 #ifndef MVC_TEAMS
 #define MVC_TEAMS 1
 #endif
@@ -29,13 +28,10 @@ struct FixArgs
     int vec_off;    // this level's vector triples in pay
     int coarse_off; // the coarser level's vector triples in pay (interp_head)
     int bad_off;    // pay[bad_off]: bad-vector flag, pay[bad_off + 1]: ticket of glob_tail
-    // wavefront form (meander=false, one group per block row) only:
+    // wavefront forms of the slice kernels (not instantiated any more; the slice kernels leave these unused):
     int prog_off;    // pay[prog_off + row]: finished blocks of each row of this level (release / acquire)
     int rticket_off; // pay[rticket_off]: next block row to hand out
     int rowbad_off;  // pay[rowbad_off + row]: blocks of each row that took the wide "bad vector" search
-    // anti-diagonal form (k_sdiag16, no cross-group waits; n_slices = 0: one block per group, 1: the whole level in
-    // group 0): prog_off = the first block row y_lo of this dispatch, rticket_off = the diagonal index t (neither is a
-    // payload offset there); rowbad_off as above, written after every block
     int bad_range;   // MAnalyse badrange (> 0 UMH, < 0 exhaustive rings, 0 none)
     // chroma (instances with chroma SADs) and the geometry choice of the any-geometry instance
     int cw, ch, log_x_uv, log_y_uv, ew1, hpad1, vpad1, chroma_scale, packed_s;
@@ -79,9 +75,9 @@ TabEntry<T> tab_entry<T, let N : int>(BufTab<T, N> t, int k)
 }
 #endif
 
-groupshared FixArgs s_lv; // k_wfix16: the values of the current level
+groupshared FixArgs s_lv; // the values of the current level (general plans)
 #if defined(MVG_TAB_INDIRECT)
-groupshared uint2 s_rtab16[16]; // the 16 reference sub-plane addresses of k_sfix16_u8 / k_sfix16w_u8 (fix_kernel)
+groupshared uint2 s_rtab16[16]; // the 16 reference sub-plane addresses of k_sfix16_u8 (fix_kernel)
 // 1: those kernels read the sub-plane address from s_rtab16 and the four words through one base pointer (-2 % on NVIDIA
 // GPUs); 0: from the table in global memory (Intel: +3.5 % with s_rtab16). Set by the backend per vendor.
 [vk::constant_id(1)] const int SFIX_TAB16 = 0;
@@ -3133,127 +3129,6 @@ void fix_kernel<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrc
     }
 }
 
-// ---- k_wfix16: the wavefront search of the small coarse levels lo .. nl - 1 of one call in one launch (their own
-// launches would cost more submitter time than their search). The rows of these levels, coarsest level first, form one
-// ticket sequence; a row of a finer level starts when the coarser level is complete and its global estimate is written
-// (ready flag, set by the group that finishes the coarser level's last row). A group takes rows until the tickets run
-// out; the level's values go to group-shared memory once per level change.
-// WfLevels (2.4 KB) is a ValBlock: a kernel parameter on CUDA, a constant buffer on the other targets.
-static const int WF_LEVELS = 12;
-struct WfLevels
-{
-    int nl, lo, use_global;
-    int ticket_off; // pay[ticket_off]: next row ticket (all levels of the launch)
-    int done_off;   // pay[done_off + level]: finished rows of a level
-    int ready_off;  // pay[ready_off + level]: 1 once the level's global estimate is written (not the coarsest level)
-    FixArgs l[WF_LEVELS];
-    int glob_off[WF_LEVELS]; // pay[glob_off[level] + 0..1]: the level's global estimate
-};
-
-// the source planes of the levels (typed samples; the word view is a RefTab32): a buffer table of 16 entries (levels
-// 0 .. 11 used).
-typealias SrcTab<T : IInteger> = BufTab<T, 16>;
-
-groupshared int w_t[3]; // level, row, last row of the level
-
-// rw32 / rw64: the 16 sub-pel planes of level 0, then sub-plane 0 of levels 1 .. 11 (coarse levels have pel 1)
-[ForceInline]
-void wfix_kernel<T : IInteger, let PB : int>(int tid, WfLevels w, SrcTab<T> src, RefTab32<16> srcw,
-    RefTab32<28> rw32, RefTab64<28> rw64, RWStructuredBuffer<int> pay, RWStructuredBuffer<int> glob,
-    RWStructuredBuffer<int> freq)
-{
-    int cur = -1; // thread 0: the level in s_lv
-    for (;;)
-    {
-        if (tid == 0)
-        {
-            int t;
-            InterlockedAdd(pay[w.ticket_off], 1, t);
-            int level = -1, row = 0, first = 0;
-            for (int l = w.nl - 1; l >= w.lo; l--)
-            {
-                const int n = w.l[l].n_blk_y;
-                if (level < 0 && t < first + n)
-                {
-                    level = l;
-                    row = t - first;
-                }
-                first += n;
-            }
-            if (level >= 0 && level != cur)
-            {
-                if (level < w.nl - 1)
-                    while (ld_acquire(pay, w.ready_off + level) == 0)
-                        poll_pause();
-                // (constant indices: a copy with a run-time index would go through a stack frame)
-                [ForceUnroll]
-                for (int k = 0; k < WF_LEVELS; k++)
-                    if (k == level)
-                        s_lv = w.l[k];
-                cur = level;
-            }
-            w_t[0] = level;
-            w_t[1] = row;
-        }
-        GroupMemoryBarrierWithGroupSync();
-        const int level = w_t[0], row = w_t[1];
-        if (level < 0)
-            return;
-        fix_body<T, PB, 1, 1, SrcS, 28, 0, 16>(s_lv, tid, 0, row, src, srcw, level, rw32, rw64, level == 0 ? 0 : 15 + level, pay, pay,
-            w.glob_off[level]);
-        // the group that finishes the level's last row makes the global estimate of the next finer level
-        if (tid == 32)
-            device_fence(); // thread 32 wrote this row's vectors
-        GroupMemoryBarrierWithGroupSync();
-        if (tid == 0)
-        {
-            device_fence();
-            int old;
-            InterlockedAdd(pay[w.done_off + level], 1, old);
-            w_t[2] = old == s_lv.n_blk_y - 1 ? 1 : 0;
-            device_fence(); // every other row's vectors (fenced before their counts) after it
-        }
-        GroupMemoryBarrierWithGroupSync();
-        if (w_t[2] != 0 && level > 0)
-        {
-            // the finest level of the launch writes the estimate for the next launch (glob), the others into pay
-            const bool to_glob = level == w.lo;
-            // (two calls instead of a selected buffer: a selection of two storage buffers is not portable)
-            if (to_glob)
-                glob_estimate(pay, s_lv.vec_off, s_lv.n_blk_x * s_lv.n_blk_y, freq, glob, 0, w.use_global, tid);
-            else
-                glob_estimate(pay, s_lv.vec_off, s_lv.n_blk_x * s_lv.n_blk_y, freq, pay, w.glob_off[level - 1],
-                    w.use_global, tid);
-            if (tid == 0)
-            {
-                device_fence();
-                st_release(pay, w.ready_off + level - 1, 1);
-            }
-        }
-        GroupMemoryBarrierWithGroupSync(); // w_t, s_lv and the body's shared memory are reused
-    }
-}
-
-// grid: the rows of level lo (more groups would only wait)
-#if MVC_TEAMS == 1
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_wfix16_u8(uint3 gtid : SV_GroupThreadID, uniform ValBlock<WfLevels> w, uniform SrcTab<uint8_t> src,
-    uniform RefTab32<16> srcw, uniform RefTab32<28> rw32, uniform RefTab64<28> rw64,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    wfix_kernel<uint8_t, 1>(int(gtid.x), w, src, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_wfix16_u16(uint3 gtid : SV_GroupThreadID, uniform ValBlock<WfLevels> w, uniform SrcTab<uint16_t> src,
-    uniform RefTab32<16> srcw, uniform RefTab32<28> rw32, uniform RefTab64<28> rw64,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    wfix_kernel<uint16_t, 2>(int(gtid.x), w, src, srcw, rw32, rw64, pay, glob, freq);
-}
-
 // ---- k_glob_interp_s: the global vector and the interpolated predictions of a level in one launch (both only read the
 // coarser level's vectors at coarse_off): group 0 makes the global vector (glob), the other groups the predictions
 // (grid = 1 + the blocks of the level / 1024)
@@ -3314,97 +3189,6 @@ void k_sfix16_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
 {
     fix_kernel<uint, 2, 0, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
         freq);
-}
-
-// wavefront form (meander=false, one slice): block rows by ticket (grid = n_blk_y, or fewer groups: each takes rows until
-// they run out)
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix16w_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32,
-    uniform RefTab64<16> rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
-    uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 1, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix16w_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32,
-    uniform RefTab64<16> rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
-    uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 1, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
-        freq);
-}
-
-// anti-diagonal form of the wavefront search (meander=false): the blocks of one diagonal, one block per group (grid =
-// the block rows that have a block on the diagonal, see FixArgs), or (n_slices 1) a whole small level in group 0. No
-// group waits for another one: dispatches are ordered by the stream (queue) only.
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sdiag16_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32,
-    uniform RefTab64<16> rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
-    uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 2, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sdiag16_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32,
-    uniform RefTab64<16> rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
-    uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 2, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
-        freq);
-}
-
-// the anti-diagonal form for 16x16 blocks with chroma (EV 2: 8x8 chroma, EV 3: 8x16 chroma), the table layout of
-// k_sfix_e* below
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sdiag_e2_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 2, 2, SrcS>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sdiag_e2_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 2, 2, SrcN>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sdiag_e3_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 2, 3, SrcS>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sdiag_e3_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 2, 3, SrcN>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
 }
 
 // the slice search (meander=true) of the other block geometries (EV: 0 any, 2 / 3 16x16 with 8x8 /
@@ -4175,120 +3959,3 @@ void k_sgx_e8_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
     fix_kernel<uint, 2, 0, 8, SrcL, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
         freq);
 }
-
-#else
-// band walker (see fix_body, BR): one group = BR teams of 256 threads, the block rows band_b * BR .. + BR - 1 of the level
-// (prog_off + group = the band, rticket_off = the dispatch index; BR 1: row segment from the dispatch and the row, see
-// fix_body; BR > 1: tile w = dispatch - band), n_slices diagonals per dispatch. Only used with meander = false and the whole-level tail excluded (small levels use k_sdiag16).
-[ForceInline]
-void band_kernel<let PB : int, let BR : int>(int gtid, int slice, FixArgs a, BufTab<uint, 1> src0w, RefTab32<16> rw32,
-    RefTab64<16> rw64, RWStructuredBuffer<int> pay, RWStructuredBuffer<int> glob)
-{
-    const int tm = gtid >> 8, tid = gtid & 255;
-    if (gtid < 3)
-        s_gany[gtid] = 0;
-#if defined(MVG_TAB_INDIRECT)
-    if (PB == 1 && SFIX_TAB16 != 0)
-    {
-        if (gtid < 16)
-            s_rtab16[gtid] = rw32.p[gtid];
-    }
-#endif
-    GroupMemoryBarrierWithGroupSync();
-    fix_body<uint, PB, 2, 1, SrcS, 16, 0, 1, BR>(a, tid, tm, slice, src0w, src0w, 0, rw32, rw64, 0, pay, glob, 0);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sband16_u8_r1(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32, uniform RefTab64<16> rw64,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    band_kernel<1, 1>(int(gtid.x), int(gid.x), a, src0w, rw32, rw64, pay, glob);
-}
-[shader("compute")]
-[numthreads(512, 1, 1)]
-void k_sband16_u8_r2(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32, uniform RefTab64<16> rw64,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    band_kernel<1, 2>(int(gtid.x), int(gid.x), a, src0w, rw32, rw64, pay, glob);
-}
-[shader("compute")]
-[numthreads(1024, 1, 1)]
-void k_sband16_u8_r4(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32, uniform RefTab64<16> rw64,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    band_kernel<1, 4>(int(gtid.x), int(gid.x), a, src0w, rw32, rw64, pay, glob);
-}
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sband16_u16_r1(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32, uniform RefTab64<16> rw64,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    band_kernel<2, 1>(int(gtid.x), int(gid.x), a, src0w, rw32, rw64, pay, glob);
-}
-[shader("compute")]
-[numthreads(512, 1, 1)]
-void k_sband16_u16_r2(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32, uniform RefTab64<16> rw64,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    band_kernel<2, 2>(int(gtid.x), int(gid.x), a, src0w, rw32, rw64, pay, glob);
-}
-[shader("compute")]
-[numthreads(1024, 1, 1)]
-void k_sband16_u16_r4(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 1> src0w, uniform RefTab32<16> rw32, uniform RefTab64<16> rw64,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    band_kernel<2, 4>(int(gtid.x), int(gid.x), a, src0w, rw32, rw64, pay, glob);
-}
-
-// the band walker (BR 1) for 16x16 blocks with chroma (EV 2: 8x8 chroma, EV 3: 8x16 chroma), the table layout of
-// k_sfix_e*
-[ForceInline]
-void band_kernel_ev<let PB : int, let EV : int, B : ISrcBuf>(int gtid, int slice, FixArgs a, BufTab<uint, 3> srcw,
-    RefTab32<48> rw32, RefTab64<48> rw64, RWStructuredBuffer<int> pay, RWStructuredBuffer<int> glob)
-{
-    if (gtid < 3)
-        s_gany[gtid] = 0;
-    GroupMemoryBarrierWithGroupSync();
-    fix_body<uint, PB, 2, EV, B, 48, 0, 3, 1>(a, gtid, 0, slice, srcw, srcw, 0, rw32, rw64, 0, pay, glob, 0);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sband_e2_u8_r1(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw, uniform RefTab32<48> rw32, uniform RefTab64<48> rw64,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    band_kernel_ev<1, 2, SrcN>(int(gtid.x), int(gid.x), a, srcw, rw32, rw64, pay, glob);
-}
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sband_e2_u16_r1(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw, uniform RefTab32<48> rw32, uniform RefTab64<48> rw64,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    band_kernel_ev<2, 2, SrcN>(int(gtid.x), int(gid.x), a, srcw, rw32, rw64, pay, glob);
-}
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sband_e3_u8_r1(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw, uniform RefTab32<48> rw32, uniform RefTab64<48> rw64,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    band_kernel_ev<1, 3, SrcN>(int(gtid.x), int(gid.x), a, srcw, rw32, rw64, pay, glob);
-}
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sband_e3_u16_r1(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw, uniform RefTab32<48> rw32, uniform RefTab64<48> rw64,
-    uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    band_kernel_ev<2, 3, SrcN>(int(gtid.x), int(gid.x), a, srcw, rw32, rw64, pay, glob);
-}
-#endif

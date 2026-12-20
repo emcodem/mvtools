@@ -1,4 +1,4 @@
-// MAnalyse wavefront search (meander=false; one launch for all levels). k_wave: the fixed candidate plans; k_wavg:
+// MAnalyse wavefront search (meander=false = temporal predictor clips; one launch for all levels). k_wavg:
 // every search type (general plans through Refine), trymany and the temporal predictor clips. Bit-exact against the CPU's
 // PlaneOfBlocks::search_mv_slice with meander=false and one slice. Same protocol as the CUDA kernel: one group of
 // 4 waves per block row, rows of all levels (coarsest first) handed out by one ticket; a row of a finer level starts
@@ -1581,7 +1581,7 @@ void pk_ld_g<let PB : int, let GW : int, let BSY : int, let CHH : int>(WGeo g, i
 }
 
 // the SADs of 8 candidates by one wave, packed geometries (LevelArgs::packed, bs_x == GW, BSY / CHH the level's rows):
-// 32 / GW candidates per round (one per group of GW lanes, the packed lane layout of k_wave), the reference words of up
+// 32 / GW candidates per round (one per group of GW lanes, the packed lane layout of the wavefront kernels), the reference words of up
 // to 4 rounds loaded before any of them is summed; every lane gets every SAD
 [ForceInline]
 void w_eval_wave_pk<let PB : int, let GW : int, let BSY : int, let CHH : int>(WGeo g, int cx[8], int cy[8], int lane,
@@ -2745,40 +2745,11 @@ void wave_body<let PB : int, let GW : int, let BSY : int, let CHH : int, let N32
     }
 }
 
-// ---- entry points: k_wave<GW>_<BSY>_<CHH>_u8 / _u16 (BSY / CHH 0: run-time rows); grid = rows of the finest level,
-// 128 threads. 8-bit kernels read the reference planes as 4-byte words, 16-bit kernels as 8-byte words (the other
-// table has one unused entry).
-#define WAVE_ENTRY(NAME, GW, BSY, CHH) \
-[shader("compute")] [numthreads(128, 1, 1)] \
-void NAME##_u8(uint3 gtid : SV_GroupThreadID, uniform ValBlock<WaveCallS> c, uniform BufTab<uint, 36> srcw, \
-    uniform BufTab<uint, 84> r32, uniform BufTab<uint2, 1> r64, uniform RWStructuredBuffer<int> pay, \
-    uniform RWStructuredBuffer<int> freq, uniform RWStructuredBuffer<int> hout) \
-{ \
-    wave_body<1, GW, BSY, CHH, 84, 1, 36, 0>(int(gtid.x), c, srcw, r32, r64, pay, freq, hout); \
-} \
-[shader("compute")] [numthreads(128, 1, 1)] \
-void NAME##_u16(uint3 gtid : SV_GroupThreadID, uniform ValBlock<WaveCallS> c, uniform BufTab<uint, 36> srcw, \
-    uniform BufTab<uint, 1> r32, uniform BufTab<uint2, 84> r64, uniform RWStructuredBuffer<int> pay, \
-    uniform RWStructuredBuffer<int> freq, uniform RWStructuredBuffer<int> hout) \
-{ \
-    wave_body<2, GW, BSY, CHH, 1, 84, 36, 0>(int(gtid.x), c, srcw, r32, r64, pay, freq, hout); \
-}
-
-WAVE_ENTRY(k_wave4_0_0, 4, 0, 0)
-WAVE_ENTRY(k_wave8_0_0, 8, 0, 0)
-WAVE_ENTRY(k_wave16_0_0, 16, 0, 0)
-WAVE_ENTRY(k_wave16_16_0, 16, 16, 0)
-WAVE_ENTRY(k_wave16_16_8, 16, 16, 8)
-WAVE_ENTRY(k_wave16_16_16, 16, 16, 16)
-WAVE_ENTRY(k_wave32_0_0, 32, 0, 0)
-WAVE_ENTRY(k_wave32_32_0, 32, 32, 0)
-WAVE_ENTRY(k_wave32_32_16, 32, 32, 16)
-WAVE_ENTRY(k_wave32_32_32, 32, 32, 32)
-
-// ---- entry points of the general kernels: k_wavg<GW>_u8 / _u16 (run-time rows; general plans through Refine, trymany,
-// temporal predictor clips). The source table holds the source planes (entries 0 .. 35) and the clip planes (from
-// W_PR_BASE); the reference planes as in k_wave, but without the other sample size's table, which would take the
-// kernel parameters past 4 KB on CUDA: a one-entry placeholder made from the buffer `none` (never read) stands in.
+// ---- entry points of the general kernels: k_wavg<GW>_u8 / _u16 (grid = rows of the finest level, 128 threads; run-time
+// rows; general plans through Refine, trymany, temporal predictor clips). The source table holds the source planes
+// (entries 0 .. 35) and the clip planes (from W_PR_BASE); 8-bit kernels read the reference planes as 4-byte words,
+// 16-bit kernels as 8-byte words, without the other sample size's table, which would take the kernel parameters past
+// 4 KB on CUDA: a one-entry placeholder made from the buffer `none` (never read) stands in.
 [ForceInline]
 BufTab<T, 1> tab_none<T>(StructuredBuffer<T> none)
 {
