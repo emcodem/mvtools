@@ -398,12 +398,21 @@ a normal vector clip.
 The GPU path is used when all of these hold:
 
 - `super` comes from `CudaMSuper`
-- 8 to 16 bit, planar Y or YUV, at least 68 pixels wide (the token header must fit)
+- 8 to 16 bit, planar YUV (no Y-only), at least 68 pixels wide (the token header must fit)
 - `pel` 1 or 2
-- `recursion=0`, `fields=false`, `tr=0`
+- `recursion=0`, `fields=false`
+
+`tr` (temporal radius, default 0), `center` (default true) and `thSAD2` (default `thSAD`) match the CPU filter. With
+`tr > 0` the vector clip is a multi-vector clip (`CudaMAnalyse(..., multi=true)` or an `Interleave` of 2*tr single
+vector clips in `(bv1, fv1, bv2, fv2, ... bvN, fvN)` order). Output is `2*tr + 1` compensated pictures per source
+frame if `center=true` (`bcN, ..., bc1, c, fc1, ..., fcN`), else `2*tr`; `thSAD2` is the per-offset interpolated
+threshold at the outermost delta. The output is byte-identical to building the same clip by hand with 2*tr separate
+`CudaMCompensate(tr=0)` calls and `Interleave`, so `CudaMCompensate(c, sup, mvec, tr=3, center=true, thSAD, thSAD2)`
+replaces the six-call chain for `CudaBM3D` / `CudaMDegrain3D` in `mc_interleaved` mode.
 
 The output is token frames. Frames without a usable vector field (scene change) come out as the source or reference
-picture, as on the CPU. A frame that cannot be made on the GPU is made on the CPU and uploaded.
+picture, as on the CPU. The center frame (when `center=true`) is the `cclip` (or the source clip when `cclip` is not
+given). A frame that cannot be made on the GPU is made on the CPU and uploaded.
 
 ### CudaMDegrain1 .. CudaMDegrain6, CudaMDegrainN
 

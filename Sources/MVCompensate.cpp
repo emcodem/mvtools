@@ -292,7 +292,6 @@ MVCompensate::MVCompensate(
       .need(nPel == 1 || nPel == 2, "only pel 1 or 2")
       .need(recursion == 0, "recursion is not supported")
       .need(!fields, "fields=true is not supported")
-      .need(!_multi_flag, "multi-vector clips (tr > 0) are not supported")
       .need(vi.width >= (int)sizeof(MvCudaTokenHeader), "the clip is too narrow for a GPU frame header (68 pixels)");
     _gpu_ok = c.decide(env_ptr);
     if (_gpu_ok)
@@ -1111,6 +1110,7 @@ bool MVCompensate::compute_src_frame(int &nsrc, int &nvec, int &vindex, int n) c
     else
     {
       nsrc = n / tbsize;
+      nvec = nsrc;
       vindex = n % tbsize;
     }
   }
