@@ -37,7 +37,7 @@ Files in this folder:
   parity on branch `cudamc-multi` (done 2026-12-20, commit 0464288): reaches this branch on the next slang-port
   merge and makes the cascade variant-B test scripts shorter (one call instead of 2*tr + Interleave; section 5).
 
-## DTL posts 16 to 19 (2026-12-16 / 18): what applies to the 4-D filter
+## DTL posts 16 to 20 (2026-12-16 / 20): what applies to the 4-D filter
 
 1. Post 16, Multi-Scale Joint 2D-KLT (16x16 pilot -> 8x8 Wiener) for the joint 4-D transform. Added to section 1 as
    **variant D**: a joint `(T, M)` KLT learned on 16x16 macro-blocks (256 spatial samples per cell, so the
@@ -56,8 +56,8 @@ Files in this folder:
    for 4-D. Numpy step 2 variants for M member choice keep the same three options (best SAD / max_overlap /
    non-overlapping first), now informed by the BM3D measurement.
 3. Post 18, `CudaMCompensate(tr > 0, center, thSAD, thSAD2)` on the GPU. GPU parity, not a new feature: CPU
-   `MCompensate` already does all of it. Done on branch `cudamc-multi` 2026-12-20 (commit 0464288 pushed, PR open
-   against slang-port; reaches this branch on the next slang-port merge). For 4-D: the cascade variant B test
+   `MCompensate` already does all of it. Done on branch `cudamc-multi` 2026-12-20 (commit 0464288 pushed, not yet
+   merged into slang-port; reaches this branch on the next slang-port merge). For 4-D: the cascade variant B test
    scripts (one `CudaMDegrain3D` call followed by `CudaBM3D(radius=0, engine=2, mc_interleaved=true, ...)`) get a
    shorter MC chain (one call instead of 2*tr + `Interleave`); nothing in the 4-D numpy prototype itself depends
    on it. Noted in section 5.
@@ -67,6 +67,13 @@ Files in this folder:
    nothing. Lands on bm3d-dtl2 first as item 2d; the numpy prototype should report the share of near-zero-SAD
    members per T slot (part of the post-12 statistics already planned) so the effect is visible in the 4-D gate
    too. If 2d measurement shows a clear gain in CudaBM3D, port the T-axis clone demotion into the 4-D kernel.
+5. Post 20 (2026-12-20 07:25), `sigma_spatial`: own hard threshold for the group-mean slice (m = 0) vs the
+   difference slices (m > 0). DTL measured r0 vs r3 on the 12-16 build: with the temporal trajectory always
+   admitted, groups grow to 4..16 and adaptive_thr 1 raises the shared threshold, softening moving fine texture.
+   For 4-D this is the same split as the planned per-axis thresholds (sigma_spatial / sigma_temporal / sigma_group,
+   section 6): the 4-D transform has a DC slice over T x M too. Proposed on bm3d-dtl2 as item 2e (user OK
+   pending); its measurement (alone and with thSAD_dup / CudaMCompensate thSAD2) tells whether a separate m = 0
+   threshold pays off or the drifting members must be kept out instead. The numpy prototype gets the same knob.
 
 ## DTL posts 7 to 12 (2026-12-12 / 13): what applies to the 4-D filter
 

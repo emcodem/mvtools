@@ -692,3 +692,56 @@ Introduce a lower SAD threshold parameter (e.g., `thSAD_dup`, default 0 = disabl
    * **When valid non-local matches exist (SAD < thSAD_nl):** They take priority over the demoted temporal clones and fill the group slots, allowing active spatial denoising on fast-moving / uncompensated objects.
    * **When no non-local matches exist (unique moving texture):** Because the clones are merely demoted to the tail of the candidate queue rather than discarded, they still fill the remaining slots up to group (K). In adaptive_thr = 0, keeping N = K identical clones preserves the sqrt(N) coherent gain in the 1D Haar transform - preventing the fixed threshold thr from over-smoothing the unique moving block and allowing it to pass through cleanly with its original sharpness and noise intact. (In adaptive_thr = 1 or 2, keeping or dropping them yields the same pass-through result).
 3. **Optional stats=true Counter:** Tracking the share of demoted temporal clones (t-dup) in stats=true would make tuning thSAD_dup straightforward on clips with heavy motion and `MCompensate` overlap.
+
+## Post 20
+
+DTL2020, 2026-12-20T07:25:53Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20562003
+
+### Follow-up on `bm3d-dtl-2026-12-16`: Decoupling Spatial (`m = 0`) vs. Collaborative (`m > 0`) Thresholds (`sigma_spatial`)
+
+After testing the December 16 build (`bm3d-dtl-2026-12-16`) with `stats=true`, `thSAD_nl=50`, `group=16`, and `adaptive_thr=1 / 2`, comparing `radius=0` (spatial-only) vs. `radius=3` (`mc_interleaved=true`) reveals a key limitation of applying a single shared threshold across all 3-D transform slices (`m = 0 .. N - 1`):
+
+#### 1. Experimental Observations (`radius=0` vs. `radius=3` at Matched `sigma` & `thSAD_nl=50`)
+
+Test calls used for direct comparison:
+
+```avisynth
+my_sigma=2.0
+r3 = CudaBM3D(noised_mci_r3, sigma=[my_sigma, my_sigma, my_sigma], radius=3, block_step=2, bm_range=16, ps_num=8, mc_centre_only=true, ps_range=0, chroma=false, mc_interleaved=true, thSAD_nl=50, group=16, adaptive_thr=1, engine=2, stats=true)
+r0 = CudaBM3D(noised, sigma=[my_sigma, my_sigma, my_sigma], radius=0, block_step=2, bm_range=16, ps_num=8, ps_range=0, chroma=false, thSAD_nl=50, group=16, adaptive_thr=1, engine=2, stats=true)
+```
+
+- **`r0` (`radius=0`, `BM3D_Y_groups = [172002, 75894, 69283, 74184, 123346]`):** On complex textures (hair, feathers, high-contrast edges), `thSAD_nl=50` rejects dissimilar spatial candidates and drops the group size down to $N = 1$ (~33% of reference blocks). With `adaptive_thr=1` ($\text{thr} \cdot \sqrt{N/K}$), the threshold drops by $4\times$ on these $N=1$ blocks, preserving fine $(X, Y)$ details very well while leaving proportionally more noise on isolated edges.
+- **`r1` (`radius=1` with `mc_interleaved=true, ps_range=0`, `BM3D_Y_groups = [83, 160103, 72140, 119082, 162501]`):** Gives an intermediate result between `r0` and `r3`—on complex moving textures, the group size drops to $N = 3$ (1 reference + 2 temporal neighbours), keeping the adaptive threshold lower than at `r3`.
+- **Practical takeaway for post-`MDegrainN(tr=12)` pipelines:** When `CudaBM3D` is used as a second stage after a strong `MDegrainN(tr=12)` pass, temporal noise correlation across adjacent frames is already largely exhausted. Without a separate `sigma_spatial` threshold for `m = 0`, increasing `radius` from `0` to `1` or `3` mainly forces $N$ up (raising the shared threshold by $\sqrt{N}$) and softens moving spatial details rather than adding useful temporal noise reduction.
+- **`r3` (`radius=3` with `mc_interleaved=true, ps_range=0`, `BM3D_Y_groups = [9, 403, 155387, 110905, 247205]`):** Because the reference block's own temporal trajectory (`2 * radius + 1 = 7` frames) is unconditionally admitted without `thSAD_nl` gating, almost no blocks fall below $N = 4..7$ (even on fast-moving hair/feathers where `MCompensate` has slight residual sub-pixel drift or deformation).
+- **Resulting artifact:** Even with `mc_centre_only=true` (which avoids blending neighbour-frame estimates directly into the centre frame), moving fine textures in `r3` still suffer noticeable $(X, Y)$ spatial softening compared to `r0`.
+
+#### 2. Root Cause in the 3-D Transform (`b2_haar_thr` / `b2_haar_any_thr`)
+
+In the 3-D $(8 \times 8 \times N)$ transform domain, slice **`m = 0`** and slices **`m > 0`** have fundamentally different physical roles:
+
+- **`m = 0` (Group-Average 2-D DCT along $X, Y$):** Holds the actual spatial structure and fine $(X, Y)$ details of the $8 \times 8$ block. Scaling its threshold by $\sqrt{N}$ assumes all $N$ blocks are pixel-aligned with zero residual motion drift. When temporal members have slight sub-pixel mismatch on moving textures, the true spatial AC signal in `m = 0` grows slower than $\sqrt{N}$, while the threshold scales up by the full $\sqrt{N}$—wiping out high-frequency $(X, Y)$ detail.
+- **`m = 1 .. N - 1` (1-D Haar AC along the 3rd / collaborative axis):** Represents inter-block differences across time and non-local spatial matches. Thresholding `m > 0` removes temporal/non-local noise fluctuations without directly attenuating the shared $(X, Y)$ spatial spectrum in `m = 0`.
+
+Currently, `b2_haar_thr` and `b2_haar_any_thr` apply the exact same scaled threshold `gt` to both `m == 0` and `m > 0`.
+
+#### 3. Proposed Addition: Separate `sigma_spatial` (for `m = 0`) vs. `sigma` (for `m > 0`)
+
+To prevent large group sizes ($N = 7..16$, especially with temporal `radius > 0`) from over-smoothing intra-block $(X, Y)$ details while keeping full noise suppression along the collaborative 3rd axis, could we add a separate spatial threshold parameter (e.g., `sigma_spatial`, default `-1` = same as `sigma` for backward compatibility) in `CudaBM3D` (engine 2) and `CudaMDegrain3D`?
+
+In `b2_haar_thr` / `b2_haar_any_thr`, the `m == 0` check would simply use `gt_spatial` (derived from `sigma_spatial`), while `m > 0` uses the main `gt`:
+
+```hlsl
+const float cur_thr = (m == 0) ? gt_spatial : gt;
+const bool keep = abs(v[m]) >= cur_thr || (m == 0 && pos == 0);
+```
+
+This directly mirrors the `sigma_spatial` vs. `sigma_temporal` / `sigma_group` separation planned for `CudaMDegrain4D`, is virtually free in the GPU kernel, and allows tuning $(X, Y)$ edge sharpness independently from temporal/non-local denoising strength in `CudaBM3D` (engine 2) and `CudaMDegrain3D`.
+
+
+Reply 2026-12-20T07:30:57Z (https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20562079):
+
+Frame crops with stats
+<img width="1636" height="1056" alt="ath1_1" src="https://github.com/user-attachments/assets/258fc949-18ed-4c51-bd1c-b6ee7a1e46bf" />
+<img width="1647" height="1060" alt="ath12_1" src="https://github.com/user-attachments/assets/ad297252-cac2-402f-8b43-92d5fa175c8d" />
