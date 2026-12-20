@@ -2,7 +2,7 @@
 
 DTL2020's posts in GitHub discussion emcodem/mvtools#6 ("CudaBM3D non-local members issue") and issue #7, text fetched 2026-12-14 (posts 13 to 15 and issue #8: 2026-12-16; posts 16 to 20: 2026-12-20). The words are as posted; for reading, the formatting was edited: headings, list markup, code blocks and paragraph breaks added where the post had plain lines or one long paragraph (the link above each post leads to the original). Below each post: what we did and the result. Post 6 is our own reply and is not copied.
 
-Status 2026-12-20: post 20 (`sigma_spatial`, 07:25) proposed as item 2e, waits for the user. Posts 16 to 19 queued; priority order updated in DTL_TODO_BM3D.md (user 2026-12-20). Post 16 (Multi-Scale Joint 2D-KLT 16x16 -> 8x8) is 4-D only, planned on branch mdegrain4d (variant D in the numpy gate, conditional round-2). Post 17 (`max_overlap` + overlap stats) and post 19 (`thSAD_dup` priority demotion) are bundled as items 2c and 2d in bm3d-dtl2 and go out in the next pre-release before 2b. Post 18 (`CudaMCompensate` tr > 0, center, thSAD2) is GPU parity with the CPU filter, handled on branch `cudamc-multi` (own session), commit 0464288 pushed 2026-12-20; next slang-port merge brings it here.
+Status 2026-12-20: post 20 (`sigma_spatial`, 07:25) accepted as item 2e; replies to posts 16 to 20 posted. Posts 16 to 19 queued; priority order updated in DTL_TODO_BM3D.md (user 2026-12-20). Post 16 (Multi-Scale Joint 2D-KLT 16x16 -> 8x8) is 4-D only, planned on branch mdegrain4d (variant D in the numpy gate, conditional round-2). Post 17 (`max_overlap` + overlap stats) and post 19 (`thSAD_dup` priority demotion) are bundled as items 2c and 2d in bm3d-dtl2 and go out in the next pre-release before 2b. Post 18 (`CudaMCompensate` tr > 0, center, thSAD2) is GPU parity with the CPU filter, handled on branch `cudamc-multi` (own session), commit 0464288 pushed 2026-12-20; next slang-port merge brings it here.
 
 Status 2026-12-16: issue #8 (no power-of-two cut, `pow2=true` = old) and `adaptive_thr` (post 15) done in CudaBM3D engine 2 and CudaMDegrain3D, in the pre-release bm3d-dtl-2026-12-16 (CUDA, arch 6.1 + PTX). The 12-15 pre-release had `thSAD_nl`, the kremap fix and `stats`. The MDegrain4D work is planning only (branch mdegrain4d, docs/dev/mdegrain4d). Details: docs/dev/DTL_TODO_BM3D.md (history), test notes under profile\bm3d (thsadgroup, thsadnl, stats, s3small).
 
@@ -27,7 +27,7 @@ Status 2026-12-16: issue #8 (no power-of-two cut, `pow2=true` = old) and `adapti
 | [17](#post-17) | 2026-12-16 | raise overlap stats; `max_overlap` in CudaBM3D engine 2, before MDegrain4D | item 2c (bundled with 2d) |
 | [18](#post-18) | 2026-12-17 | `CudaMCompensate` tr > 0, center, thSAD2 (GPU parity) | done 12-20 on branch cudamc-multi (own session) |
 | [19](#post-19) | 2026-12-18 | `thSAD_dup` priority demotion for MCompensate fallback clones | item 2d (bundled with 2c) |
-| [20](#post-20) | 2026-12-20 | `sigma_spatial`: own threshold for the group-mean slice m = 0 | proposed item 2e (user OK pending) |
+| [20](#post-20) | 2026-12-20 | `sigma_spatial`: own threshold for the group-mean slice m = 0 | item 2e (bundled with 2c + 2d) |
 | [issue #7](#issue-7) | 2026-12-13 | kremap=1 shifts details | fixed 12-14 |
 | [issue #8](#issue-8) | 2026-12-15 | power-of-two cut drops members | done 12-15 (no cut, pow2) |
 
@@ -1205,9 +1205,9 @@ Frame crops with stats
 
 - 2026-12-20: confirmed in the code: engine 2 cuts slice m = 0 (group mean) and m > 0 (differences) with the same
   threshold `gt`, which adaptive_thr 1 / 2 scales with sqrt(N). Proposed as item **2e** (`sigma_spatial` for
-  m = 0, default = `sigma`) in the 2c + 2d pre-release; waits for the user's OK. Caveat: sub-pel drift also puts
+  m = 0, default = `sigma`) in the 2c + 2d pre-release; accepted by the user 12-20. Caveat: sub-pel drift also puts
   detail into m > 0, so the fix is measured against thSAD_dup and CudaMCompensate thSAD / thSAD2 (posts 18 / 19),
-  alone and together, r0 vs r3 with DTL's settings. Reply drafted, not posted.
+  alone and together, r0 vs r3 with DTL's settings. Replies to posts 16 to 20 posted 2026-12-20 (threaded under each post).
 
 ---
 

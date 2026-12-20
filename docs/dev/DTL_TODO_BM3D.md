@@ -47,7 +47,7 @@ Items 2c and 2d - the one new pre-release bundle:
    DTL's clip with 0 / 5 / 10 / 15; profile\bm3d\thsad_dup\RESULTS.md. CudaMDegrain3D port is conditional on
    the BM3D measurement showing enough effect.
 
-2e. PROPOSED 2026-12-20, waits for the user's OK (post 20, 2026-12-20 07:25): `sigma_spatial` = separate hard
+2e. Accepted by the user 2026-12-20 (post 20, 2026-12-20 07:25): `sigma_spatial` = separate hard
    threshold for the group-mean slice m = 0 in engine 2 (`b2_haar_thr` / `b2_haar_any_thr`, today m = 0 and m > 0
    share `gt`, bm3d2.slang adaptive_thr helper ~line 356) and the first pass of CudaMDegrain3D. Default = `sigma`
    (byte-identical gate). adaptive_thr scaling applies to both thresholds. Cheap (one extra float per plane).
