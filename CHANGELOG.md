@@ -44,6 +44,131 @@ Change log
     8-bit, RTX 5090: 160 against 310 fps); CudaMAnalyseP runs at the CUDA speed or better (726 against 703 fps).
     QTGMC with QTGMC_gpu=true and UConvert use CudaMAnalyseP. See Documentation/known_issues.md.
   - Note: Vulkan may number the GPUs differently from CUDA; GpuDeviceList() shows the numbers to use with GpuDevice().
+- 2.7.50 (20261217)
+  - Documentation: MCompensate time explained (what the values do, when to use them); MFlow tclip marked as not
+    implemented (ignored since 2.7.0.22). New: overview table of the compensation and interpolation filters (start of
+    section III); MSuper pel: what the word means, how it makes the vectors and the compensation more precise, gain
+    and cost; how to use vectors from a clip of another bit depth (e.g. 8 bit analysis for 16 bit, float or half
+    clips). Sections I and II: one "About" section and a history of the plugin (Manao, Fizick, Firesledge, the 2016
+    merge of the two lines, 2.7.x); the isse and planar parameters described as they work now.
+  - macOS: universal dylibs (arm64 with NEON, x86_64 with SSE2/AVX2/AVX-512; macOS 11.0 / 10.15 and later),
+    cross-compiled on Windows with the clang of llvm-mingw and Apple's SDK, as AviSynth+ (build_macos.bat,
+    cmake/toolchains/clang-macos.cmake; build_release.bat: BUILD_MACOS). Built and checked for the right libc++
+    headers, not yet run on a Mac. Release packages as AviSynth+: an installer .pkg and a files-only .tar.xz
+    (scripts/make_macos_pkg.py, make_macos_package.py). Ported: the atomics (conc/Interlocked: no OSAtomic, no x86
+    asm), aligned allocation (posix_memalign), the FFTW library names (Homebrew, MacPorts).
+  - Fix: MSCDetection gave a wrong mask when the clip had another bit depth than the clip the vectors were made from
+    (e.g. 16 bit or float clip, 8 bit vectors): the mask was written as if the clip had the vectors' bit depth (float:
+    garbage values, 16 bit: Ysc=100 became 25700). Now Ysc is in the clip's bit depth, as documented. Planar RGB: only
+    the first plane was written, now all planes.
+  - Fix: MCompensate recursion did nothing at the default time=100: the blend used the wrong weight (since 2.7.0.22).
+    Also fixed with recursion: the output could differ from run to run (the previous result was used before it was
+    set), blocks pointing beyond the frame edge got wrong pixels, the picture was shifted after a scene change, and a
+    super clip of another bit depth than the vectors was blended wrongly. With recursion the filter runs as
+    MT_SERIALIZED: each frame needs the previous output.
+  - Fix: MShow with a super clip of another bit depth than the vectors (e.g. float super, 8 bit vectors): only part of
+    the picture was shown and the vectors were drawn wrongly. tol was scaled to the super's bit depth, now to the
+    vectors' bit depth (the bit depth of the SAD).
+  - New: the 16 bit float (half) format of AviSynth+ 3.7.7 (interface V15; avisynth.h updated to V15). MSuper,
+    MCompensate (also with recursion), MDegrain1-6, MDegrainN, MFlow, MFlowInter, MFlowFps, MFlowBlur, MBlockFps,
+    MMask, MSCDetection and MShow take half clips. They compute in 32 bit float and round to half once at the output:
+    the result is the 32 bit float result converted to half. The vectors come from an 8-16 bit clip, as for 32 bit
+    float clips: MAnalyse, MRecalculate and MDepan give an error for half clips (a half clip reports 16 bits, like 16
+    bit integer, so it is checked explicitly).
+  - Fix: MDegrainN crashed with 32 bit float clips, overlap and block sizes 48x64, 64x48, 64x64: its block buffer was
+    sized for 16 bit samples.
+  - Faster 32 bit float and half: new SIMD code (x86: AVX2, for half with F16C; aarch64: NEON), the same results as
+    the C code. The half <-> float conversions, MDegrain1-6 and MDegrainN (weighted sum, overlap, limit), the
+    MCompensate overlap. Milliseconds per frame, x64, 1920x1080, blksize=16, overlap=8, MSuper and MAnalyse included:
+    MDegrain1 float 56.4 -> 41.1, half 97.3 -> 48.7; MDegrain3 float 76.8 -> 48.6, half 137.8 -> 55.4; MCompensate
+    float 37.5 -> 28.5, half 46.2 -> 35.1.
+  - Fix (#72): MDegrain1-6, MDegrainN lsb=true failed on classic AviSynth 2.6 (and on AviSynth+ versions without the
+    high bit depth formats) with "invalid pixel_type" at the first frame (since 2.7.48: lsb=true uses the out16=true
+    code, whose 16 bit frames these hosts do not know). There the 16 bit result is now held in an 8 bit frame of
+    double width. out16=true on such a host gives an error at filter creation.
+  - Fix (#71): MBlockFps wrote past the chroma planes (crash, heap corruption) on bad vectors (scene change) with
+    blend=true when the super clip had edgepad and the frame was not covered by whole blocks.
+  - Fix: MBlockFps modes 6-8: the SAD occlusion mask was skewed (rows shifted by one block per row) when the frame
+    was not covered by whole blocks (no edge blocks), the mask was written with the wrong row length.
+    Since 2.5.11.20, when modes 6-8 were added.
+  - Fix: MBlockFps crashed on bad vectors (scene change) on hosts without frame property support (AviSynth 2.6,
+    AviSynth+ before interface V8).
+  - Fix: MFlow with pel=2 or 4 squeezed the picture near the frame edge where the vectors point out of the frame:
+    the out-of-frame limit of the upsized vectors was computed for pel=1 (1/2 or 1/4 of the allowed length).
+    Since 2.7.35 (MFlow had no out-of-frame limit before).
+  - Fix: MFlowInter accepted forward vectors with an absolute frame reference (MAnalyse delta<0) and gave wrong
+    output; it reports an error now, as for the backward vectors. The check tested the backward vectors twice
+    (since 2.5.11.20).
+  - MBlockFps, MFlowInter, MFlowFps, MFlowBlur: error if mvbw and mvfw have different delta. The reference frame is
+    taken from the mvbw delta, so the forward vectors pointed to another frame: wrong output, no error.
+    MFlowFps now also rejects forward vectors with an absolute frame reference (only mvbw was checked).
+    MBlockFps now checks that mvfw matches mvbw (block size, block count, overlap, pel etc.), as the other filters do.
+  - Fix: MFlowFps, MFlowInter, MBlockFps (modes 3-5), MMask (kind=2): with pel=2 or 4 the occlusion mask was made
+    2 or 4 times as wide: the vectors (pel units) were moved to the intermediate time as pel=1 vectors.
+    Fixed in Fizick's 2.5.11.20, the fix was missed when it was forward ported into the existing 2.6.0.5 based code (2.7.0.22).
+  - Fix: MFlowFps, MFlowInter with 10-16 bit clips: the interpolated frames were darker by the factor 255/256
+    (16 bit: about -120 LSB at mid grey, 10 bit: about -2 LSB). The 8 bit occlusion mask weights add up to 255,
+    the blends divided by 256 (exact only for 8 bit pixel values). Since 2.7.3.22 (the 16 bit flow interpolation).
+  - MFlowFps, MFlowInter, MFlowBlur, the MFlowFps/MFlowInter blend fallback: the results are rounded, they truncated
+    before (bias up to -0.5 LSB). The MFlowFps / MFlowInter flow blends of 8-16 bit pixels are computed in float
+    (the formulas of the float pixels, mask m/255, time t/256) and rounded once; MFlowBlur and the blend fallback
+    are rounded integer. Measured against the float result on a real SD video (mean error of the interpolated
+    frames, LSB of the clip), MFlowFps mask=1: 8 bit bias -0.43 -> +0.01, mean absolute error 0.46 -> 0.24;
+    16 bit 127 -> 0.16; MFlowBlur 8 bit 0.33 -> 0.21. The gain is mainly for 10-16 bit (the 255/256 fix above);
+    at 8 bit the rounding changes the output by at most 4 LSB (3 from the rounding, 1 from float; MFlowBlur: 1 LSB).
+    No fused multiply-add on any platform (see the aarch64 item below): the same results on x86 and aarch64.
+  - MFlowFps, MFlowInter: AVX2 and AVX-512 flow kernels for 8-16 bit (FlowInter, FlowInterExtra, FlowInterSimple),
+    the same results as the C code. Kernel time on SD, against C: AVX2 1.1-3.2x, AVX-512 1.7-4.8x faster (AVX-512
+    against AVX2 1.3-1.7x); e.g. MFlowFps 25->60 mask=2 pel=2 8 bit: run time 11.7 s -> 5.6 s (300 frames).
+    AVX-512 code in *_avx512b.cpp files (F, CD, BW, DQ, VL), dispatched on CPUF_AVX512_BASE, as in AviSynth+;
+    CMake: rules for *_avx512b.cpp, *_avx512.cpp now gets the AviSynth+ "FAST" flags.
+  - MFlow (fetch mode, 8-16 bit): AVX2 and AVX-512 fetch, the same results as the C code. The fetch time
+    against C: AVX2 1.0-1.4x, AVX-512 1.4-2.1x faster; it is 5-10 % of the MFlow time.
+  - MFlowBlur (8-16 bit): AVX2 and AVX-512 kernels, the same results as the C code. Kernel time on SD against C:
+    AVX2 1.8-2.8x, AVX-512 3.0-4.3x faster; MFlowBlur frame time 1.3-1.5x / 1.4-1.8x (e.g. pel=2 8 bit blur=50,
+    300 frames: 7.3 s -> 4.6 s with AVX-512).
+  - MFlowFps, MFlowInter, MFlow (8-16 bit): aarch64 NEON flow kernels (FlowInter, FlowInterExtra, FlowInterSimple,
+    the MFlow fetch), the same results as the C code. On a Raspberry Pi 5 (Cortex-A76, SD, pel=2, one thread) the
+    kernels are 1.2-1.7x faster than C (the fetches wait for memory, NEON has no gather); run time MFlowFps 25->60
+    mask=2 -16 %, MFlowInter -13 %, MFlowFps mask=1 -5 %, MFlow -3 %. MFlowBlur stays C on aarch64: a NEON kernel
+    gave no gain.
+  - aarch64: the flow kernels, the vector / mask upsizer and the masks (occlusion, SAD, MMask) are computed without
+    fused multiply-add, as on x86 (CMake, GCC and Clang: -ffp-contract=off for MaskFun.cpp, MaskFun_flow.cpp,
+    MaskFun_neon.cpp, SimpleResize.cpp, SimpleResize_neon.cpp, MVMask.cpp; the NEON upsizer uses no vfmaq).
+    MFlow, MFlowFps, MFlowInter, MFlowBlur and MMask give the same output on x86 and aarch64 for 8-16 bit clips
+    (32 bit float clips and the DCT modes may still differ slightly, see 2.7.48). Speed: the same within 1-2 %.
+  - Fix: MFlowFps mask=0 (and mask=2 when the extra vector frames are not usable) with pel=1: the forward vector was
+    halved instead of scaled to the intermediate time, so frame rate ratios other than 2x (e.g. 25 -> 60) fetched
+    the forward side from a wrong position (8 px motion at t=1/3: off by about 1.3 px). Since 2.7.0.22 (2.5.11.22 merge; 2.7.0.1 was correct).
+  - MFlow, MFlowInter, MFlowFps, MFlowBlur, MBlockFps, MMask: new upsizer of the vector and mask fields (block grid to
+    the frame size): exact positions and weights (float), one rounding (it rounded twice with 8 bit weights; even on
+    smooth fields 12-16 % of the values were 1 off), vectors rounded symmetrically (half away from zero).
+    Against an exact bilinear reference: always the correctly rounded value (max error 0.5).
+    Horizontal pass on the block grid rows only, then a streaming vertical pass; SSE2, new AVX2 and NEON code
+    (same results as C; no fused multiply-add, also on aarch64). Upsizer 3-4x faster; MFlowFps 25->60 on SD: total
+    run time -8 .. -15 %.
+  - Fix: MMask kind=1 (SAD): the mask depended on thSCD1: thSCD1 above 16320 (e.g. 99999 to switch off the scene
+    change detection) made it about 4x stronger. The normalization took the scaled thSCD1 / thSCD1, the scaling
+    clamps thSCD1 first; now a fixed reference is scaled. Since 2.7.17.22.
+    Only thSCD1 above 16320 was affected: with the default (400) and the usual values the mask was right
+    (up to rounding steps of the scaling) and is unchanged.
+  - Fix: MMask: the chroma below the vector frame was not filled when the input clip is taller than the vector clip
+    (luma: fixed in 2.7.19.22, the chroma height was still taken from the vector clip). Since the original code.
+  - Fix: MMask: kind other than 0..5 gave an uninitialized mask; error now.
+  - Fix: MMask with 32 bit float clips: the mask was not written (only the kind=5 luma copy), the output was
+    whatever the frame buffer held, could differ from run to run. Now it is the 8 bit mask / 255 in every plane
+    (0..1, the U/V planes as well; kind=3..5: zero vector at 128/255), scene change: Ysc / 255.
+  - MMask with 10-16 bit clips: the 8 bit mask is stretched to the full range, 0..255 -> 0..max_pixel_value
+    (v * max / 255 rounded, as ConvertBits(fulls=true, fulld=true); 16 bit: v * 257), in every plane, also the
+    scene change value Ysc. It was shifted (v << (bits-8)) with 255 alone mapped to max: e.g. 16 bit 254 -> 65024,
+    255 -> 65535. The 10-16 bit mask values change (up to +255 at 16 bit); 0 and 255 are unchanged.
+  - Doc: MMask: the time parameter (kind=1, 2) added; kind=3, 4, 5 are scaled by ml (x*100/ml+128, since 2.5.11.22).
+  - MFlowFps mask=0 (and mask=2 without usable extra vector frames) with pel=1: every pixel is fetched with its own
+    vector. The paired pel=1 code fetched the odd pixel with the even pixel's vector (an intended approximation for
+    speed in the original code, when the per-pixel loop was costly): 2-3 % of the pixels differed
+    at the edges of the moving areas (8 bit SD: mean 0.11-0.14 LSB, up to 220). The flow kernel is 23-35 % slower
+    there, the MFlowFps total 4-7 %.
+
 - 2.7.49 (20261114)
   - Fix: MScaleVect crashed (access violation) on vector clips made with divide>0 (MAnalyse, MRecalculate), modes 0 and 1.
     The length word 0xFFFFFFFF of the divided sub-block level (since 2.7.14.22) made the level walk step backwards

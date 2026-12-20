@@ -31,6 +31,7 @@
 #include "GpuBackend.h"
 #include <stdint.h>
 #include "CopyCode.h"
+#include "float16.h"
 
 #include <cmath>
 
@@ -99,6 +100,18 @@ MVSuper::MVSuper(
   pixelsize = vi.ComponentSize();
   bits_per_pixel = vi.BitsPerComponent();
 
+  // 16 bit float (half) source: the stages read each other's stored result (padding, the reduced levels from the
+  // level above, the sub-pel planes from level 0), half storage would round at every stage. So the super is made
+  // by the 32 bit float code in a float work frame from the widened source (and pelclip), and rounded to half
+  // once at the end: the same as the float super of the widened source, rounded to half.
+  half_source = vi.IsFloat16();
+  if (half_source) {
+    pixelsize = sizeof(float); // the processing (MVGroupOfFrames, RefineExt)
+    bits_per_pixel = 32;
+    vi_src_work = vi;
+    vi_src_work.pixel_type = (vi.pixel_type & ~VideoInfo::CS_Sample_Bits_Mask) | VideoInfo::CS_Sample_Bits_32;
+  }
+
   // The chroma planes get hpad / xRatioUV and vpad / yRatioUV padding (MVFrame). Not divisible, it would be rounded
   // down: the luma vectors are limited by the luma padding, a vector reaching +-hpad (+-vpad) scaled to chroma would
   // then read beyond the chroma padding (neighbour row, or the super frame area outside the plane).
@@ -159,6 +172,12 @@ MVSuper::MVSuper(
     // copied over the real area and padded like the source.
     if (isPelClipPadded && (nEdgePadX > 0 || nEdgePadY > 0))
       env->ThrowError("MSuper: with edgepad, pelclip must not be padded");
+    if (pelclip->GetVideoInfo().IsFloat16() != half_source)
+      env->ThrowError("MSuper: pelclip and source must be both 16 bit float (half) or neither");
+    if (half_source) {
+      vi_pel_work = pelclip->GetVideoInfo();
+      vi_pel_work.pixel_type = vi_src_work.pixel_type;
+    }
   }
 
   nSuperWidth = nWidth + 2 * nHPad;
@@ -181,7 +200,7 @@ MVSuper::MVSuper(
       .need(sharp == 2, "only sharp=2")
       .need(rfilter == 4 || rfilter == 2, "only rfilter 2 or 4")
       .need(vi.IsPlanar() && vi.IsYUV() && !vi.IsY(), "only planar YUV formats")
-      .need(pixelsize == 1 || pixelsize == 2, "only 8 to 16 bit integer formats")
+      .need((pixelsize == 1 || pixelsize == 2) && !half_source, "only 8 to 16 bit integer formats")
       .need((xRatioUV == 1 || xRatioUV == 2) && (yRatioUV == 1 || yRatioUV == 2), "only 4:2:0, 4:2:2, 4:4:0 or 4:4:4 chroma")
       .need(nModeYUV == YUVPLANES || nModeYUV == YPLANE, "unsupported plane selection")
       .need(nHPad % xRatioUV == 0 && nVPad % yRatioUV == 0 && nHeight % yRatioUV == 0,
@@ -207,6 +226,11 @@ MVSuper::MVSuper(
 
   // parameters to the fake audio properties, kills audio
   SetSuperParams(vi, params, env);
+
+  if (half_source) {
+    vi_work = vi;
+    vi_work.pixel_type = vi_src_work.pixel_type;
+  }
 
   // LDS: why not nModeYUV?
 //	pSrcGOF = new MVGroupOfFrames(nLevels, nWidth, nHeight, nPel, nHPad, nVPad, nModeYUV, isse, yRatioUV, mt_flag);
@@ -280,6 +304,26 @@ PVideoFrame __stdcall MVSuper::GetFrame(int n, IScriptEnvironment* env)
   int *planes = (vi.IsYUV() || vi.IsYUVA()) ? planes_y : planes_r;
   planecount = ClipFnc::nbr_planes_processed(vi);
 
+  // half source: the processing reads the widened source / pelclip and writes the float work frame,
+  // dst gets the rounded result at the end
+  PVideoFrame dstHalf;
+  if (half_source) {
+    auto widen = [&](const PVideoFrame& from, const VideoInfo& vi_float) {
+      PVideoFrame to = env->NewVideoFrame(vi_float);
+      for (int p = 0; p < planecount; ++p) {
+        const int plane = planes[p];
+        get_half_to_float_plane_function(cpuFlags)(to->GetWritePtr(plane), to->GetPitch(plane),
+          from->GetReadPtr(plane), from->GetPitch(plane), from->GetRowSize(plane) / sizeof(uint16_t), from->GetHeight(plane));
+      }
+      return to;
+    };
+    src = widen(src, vi_src_work);
+    if (usePelClip)
+      srcPel = widen(srcPel, vi_pel_work);
+    dstHalf = dst;
+    dst = env->NewVideoFrame(vi_work);
+  }
+
   for (int p = 0; p < planecount; ++p) {
     const int plane = planes[p];
     pSrc[p] = src->GetReadPtr(plane);
@@ -343,6 +387,16 @@ PVideoFrame __stdcall MVSuper::GetFrame(int n, IScriptEnvironment* env)
   }
 
   PROFILE_STOP(MOTION_PROFILE_INTERPOLATION);
+
+  if (half_source) {
+    // the whole super planes, the areas the levels do not cover included (as the float super leaves them)
+    for (int p = 0; p < planecount; ++p) {
+      const int plane = planes[p];
+      get_float_to_half_plane_function(cpuFlags)(dstHalf->GetWritePtr(plane), dstHalf->GetPitch(plane),
+        dst->GetReadPtr(plane), dst->GetPitch(plane), dstHalf->GetRowSize(plane) / sizeof(uint16_t), dstHalf->GetHeight(plane));
+    }
+    dst = dstHalf;
+  }
 
 
   /*

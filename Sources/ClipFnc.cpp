@@ -18,6 +18,7 @@
 
 #include	"commonfunctions.h"
 #include	"ClipFnc.h"
+#include "float16.h"
 #include	"def.h"
 #include	"MVInterface.h"
 
@@ -192,6 +193,63 @@ sad_t	ClipFnc::interpolate_thsad (sad_t thsad1, sad_t thsad2, int d, int tr)
   }
 
   return (thsad);
+}
+
+
+
+::VideoInfo	ClipFnc::float_twin (const ::VideoInfo &vi)
+{
+  ::VideoInfo vf = vi;
+  vf.pixel_type = (vi.pixel_type & ~::VideoInfo::CS_Sample_Bits_Mask) | ::VideoInfo::CS_Sample_Bits_32;
+  return vf;
+}
+
+
+
+// the planes processed by mvtools: Y, U, V or G, B, R (alpha is copied, not processed)
+static int	color_planes (const ::VideoInfo &vi, const int *&planes)
+{
+  static const int planes_y[3] = { PLANAR_Y, PLANAR_U, PLANAR_V };
+  static const int planes_r[3] = { PLANAR_G, PLANAR_B, PLANAR_R };
+  planes = vi.IsRGB() ? planes_r : planes_y;
+  return ClipFnc::is_grey(vi) ? 1 : 3;
+}
+
+
+
+::PVideoFrame	ClipFnc::widen_half_frame (const ::PVideoFrame &src, const ::VideoInfo &vi_float, IScriptEnvironment *env, int cpuFlags)
+{
+  ::PVideoFrame dst = env->NewVideoFrame(vi_float);
+  const HalfFloatPlaneFn widen = get_half_to_float_plane_function(cpuFlags);
+  const int *planes;
+  const int n = color_planes(vi_float, planes);
+  for (int p = 0; p < n; ++p)
+    widen(dst->GetWritePtr(planes[p]), dst->GetPitch(planes[p]), src->GetReadPtr(planes[p]), src->GetPitch(planes[p]),
+      src->GetRowSize(planes[p]) / sizeof(uint16_t), src->GetHeight(planes[p]));
+  return dst;
+}
+
+
+
+void	ClipFnc::narrow_to_half (::PVideoFrame &dst, const ::PVideoFrame &src_float, const ::VideoInfo &vi, int cpuFlags)
+{
+  const HalfFloatPlaneFn narrow = get_float_to_half_plane_function(cpuFlags);
+  const int *planes;
+  const int n = color_planes(vi, planes);
+  for (int p = 0; p < n; ++p)
+    narrow(dst->GetWritePtr(planes[p]), dst->GetPitch(planes[p]), src_float->GetReadPtr(planes[p]), src_float->GetPitch(planes[p]),
+      dst->GetRowSize(planes[p]) / sizeof(uint16_t), dst->GetHeight(planes[p]));
+}
+
+
+
+bool	ClipFnc::host_has_high_bit_depth (IScriptEnvironment *env)
+{
+  // Avisynth+ since interface V8 (3.5)
+  try { env->CheckVersion(8); return true; }
+  catch (const AvisynthError&) {}
+  // older Avisynth+ versions had the high bit depth formats as well, together with ConvertBits
+  return env->FunctionExists("ConvertBits");
 }
 
 

@@ -64,6 +64,8 @@ typedef void (OverlapsFunction)(uint16_t *pDst, int nDstPitch,
               short *pWin, int nWinPitch);
 
 OverlapsFunction* get_overlaps_function(int BlockX, int BlockY, int pixelsize, arch_t arch);
+// 16 bit float (half) source, float accumulator (as the 32 bit float version), C
+OverlapsFunction* get_overlaps_function_half(int BlockX, int BlockY);
 
 //=============================================================
 // short
@@ -217,6 +219,8 @@ __attribute__((__target__("sse4.1")))
 void Short2Bytes_Int32toWord16_sse4(uint16_t *pDst, int nDstPitch, int *pDstInt, int dstIntPitch, int nWidth, int nHeight, int bits_per_pixel);
 #endif
 void Short2Bytes_FloatInInt32ArrayToFloat(float *pDst, int nDstPitch, float *pDstInt, int dstIntPitch, int nWidth, int nHeight);
+// 16 bit float (half) source, 32 bit float target (MDegrain work frame): the limit against the widened source
+void LimitChanges_srchalf_targetfloat_c(unsigned char *pDst, int nDstPitch, const unsigned char *pSrc, int nSrcPitch, int nWidth, int nHeight, float nLimit_f);
 
 template<typename pixel_t>
 void LimitChanges_c(unsigned char *pDst, int nDstPitch, const unsigned char *pSrc, int nSrcPitch, int nWidth, int nHeight, float nLimit_f);

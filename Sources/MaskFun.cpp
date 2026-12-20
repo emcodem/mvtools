@@ -122,16 +122,15 @@ void CheckAndPadMaskSmall_BF(BYTE *MaskSmallB, BYTE *MaskSmallF, int nBlkXP, int
 }
 
 
-void MakeVectorOcclusionMaskTime(MVClip &mvClip, int nBlkX, int nBlkY, double dMaskNormFactor, double fGamma, int nPel, uint8_t * occMask, int occMaskPitch, int time256, int blkSizeX, int blkSizeY)
+void MakeVectorOcclusionMaskTime(MVClip &mvClip, int nBlkX, int nBlkY, double dMaskNormFactor, double fGamma, int nPel, uint8_t * occMask, int occMaskPitch, int time256, int nBlkStepX, int nBlkStepY)
 {	// analyse vectors field to detect occlusion
   // fix: 2.7.19.22: use occMaskPitch instead of nBlkX (result of 30 hours debug)
   // or else we have random garbage on bottom right part
-  MemZoneSet(occMask, 0, nBlkX, nBlkY, 0, 0, occMaskPitch); 
-  int time4096X = time256*16/blkSizeX;
-  int time4096Y = time256*16/blkSizeY;
-#if defined(INTEL_INTRINSICS) && !defined(_M_X64)
-  _mm_empty ();
-#endif
+  MemZoneSet(occMask, 0, nBlkX, nBlkY, 0, 0, occMaskPitch);
+  // v * time4096 / 4096: the vector moved to the intermediate time, in blocks. The vectors are in pel units and the
+  // blocks are nBlkStep (blksize - overlap) apart, so the factor is time256/256 / (nBlkStep * nPel), as in MakeSADMaskTime
+  int time4096X = time256*16/(nBlkStepX*nPel);
+  int time4096Y = time256*16/(nBlkStepY*nPel);
   double occnorm = 10 / dMaskNormFactor/nPel;
   int occlusion;
 
@@ -178,9 +177,6 @@ void VectorMasksToOcclusionMaskTime(uint8_t *VXMask, uint8_t *VYMask, int nBlkX,
   MemZoneSet(occMask, 0, nBlkX, nBlkY, 0, 0, nBlkX);
   int time4096X = time256*16/blkSizeX;
   int time4096Y = time256*16/blkSizeY;
-#if defined(INTEL_INTRINSICS) && !defined(_M_X64)
-  _mm_empty ();
-#endif
   double occnorm = 10 / dMaskNormFactor/nPel;
   int occlusion;
   for (int by=0; by<nBlkY; by++)
@@ -221,9 +217,6 @@ void VectorMasksToOcclusionMaskTime(uint8_t *VXMask, uint8_t *VYMask, int nBlkX,
 // it is old pre 1.8 version
 void MakeVectorOcclusionMask(MVClip &mvClip, int nBlkX, int nBlkY, double dMaskNormFactor, double fGamma, int nPel, uint8_t * occMask, int occMaskPitch)
 {	// analyse vectors field to detect occlusion
-#if defined(INTEL_INTRINSICS) && !defined(_M_X64)
-  _mm_empty ();
-#endif
   double occnorm = 10 / dMaskNormFactor/nPel; // empirical
   for (int by=0; by<nBlkY; by++)
   {
@@ -285,9 +278,6 @@ void MakeVectorOcclusionMask(MVClip &mvClip, int nBlkX, int nBlkY, double dMaskN
 void VectorMasksToOcclusionMask(uint8_t *VXMask, uint8_t *VYMask, int nBlkX, int nBlkY, double dMaskNormFactor, double fGamma, int nPel, uint8_t * occMask)
 {	// analyse vectors field to detect occlusion
   // note: dMaskNormFactor was = 1/ml, now is = ml
-#if defined(INTEL_INTRINSICS) && !defined(_M_X64)
-  _mm_empty ();
-#endif
   double occnorm = 10 / dMaskNormFactor/nPel; // empirical
   for (int by=0; by<nBlkY; by++)
   {
@@ -371,7 +361,8 @@ void MakeSADMaskTime(MVClip &mvClip, int nBlkX, int nBlkY, double dSADNormFactor
       }
       int i1 = bxi + byi*nBlkX;
       sad_t sad = mvClip.GetBlock(0, i1).GetSAD();
-      Mask[bx + by*nBlkX] = ByteNorm(sad, dSADNormFactor, fGamma); // bits_per_pixel scale through dSADNormFactor
+      // row stride MaskPitch: MBlockFps passes the padded block count nBlkXP (> nBlkX when the frame is not covered by whole blocks)
+      Mask[bx + by*MaskPitch] = ByteNorm(sad, dSADNormFactor, fGamma); // bits_per_pixel scale through dSADNormFactor
     }
   }
 }
@@ -756,7 +747,7 @@ void Blend(uint8_t * pdst8, const uint8_t * psrc8, const uint8_t * pref8, int he
     for (int w = 0; w<width; w++)
     {
       if constexpr(sizeof(pixel_t) < 4)
-        pdst[w] =(pixel_t)( (psrc[w] * (256 - time256) + pref[w] * time256) >> 8);
+        pdst[w] = (pixel_t)((psrc[w] * (256 - time256) + pref[w] * time256 + 128) >> 8); // rounded (16 bit: <= 65535*256, fits int)
       else // pixel_t is float
         pdst[w] = (pixel_t)((psrc[w] * (1.0f - time_f) + pref[w] * time_f));
     }
@@ -770,139 +761,3 @@ void Blend(uint8_t * pdst8, const uint8_t * psrc8, const uint8_t * pref8, int he
 template void Blend<uint8_t>(uint8_t * pdst8, const uint8_t * psrc8, const uint8_t * pref8, int height, int width, int dst_pitch, int src_pitch, int ref_pitch, int time256, int cpuFlags);
 template void Blend<uint16_t>(uint8_t * pdst8, const uint8_t * psrc8, const uint8_t * pref8, int height, int width, int dst_pitch, int src_pitch, int ref_pitch, int time256, int cpuFlags);
 template void Blend<float>(uint8_t * pdst8, const uint8_t * psrc8, const uint8_t * pref8, int height, int width, int dst_pitch, int src_pitch, int ref_pitch, int time256, int cpuFlags);
-
-template<typename pixel_t>
-void FlowInter(
-  uint8_t * pdst, int dst_pitch, const uint8_t *prefB, const uint8_t *prefF, int ref_pitch,
-  short *VXFullB, short *VXFullF, short *VYFullB, short *VYFullF, uint8_t *MaskB, uint8_t *MaskF,
-  int VPitch, int width, int height, int time256, int nPel)
-{
-  if (nPel == 1)
-  {
-    FlowInter_NPel <pixel_t, 0>(
-      pdst, dst_pitch, prefB, prefF, ref_pitch,
-      VXFullB, VXFullF, VYFullB, VYFullF, MaskB, MaskF,
-      VPitch, width, height, time256
-      );
-  }
-  else if (nPel == 2)
-  {
-    FlowInter_NPel <pixel_t, 1>(
-      pdst, dst_pitch, prefB, prefF, ref_pitch,
-      VXFullB, VXFullF, VYFullB, VYFullF, MaskB, MaskF,
-      VPitch, width, height, time256
-      );
-  }
-  else if (nPel == 4)
-  {
-    FlowInter_NPel <pixel_t, 2>(
-      pdst, dst_pitch, prefB, prefF, ref_pitch,
-      VXFullB, VXFullF, VYFullB, VYFullF, MaskB, MaskF,
-      VPitch, width, height, time256
-      );
-  }
-}
-
-template<typename pixel_t>
-void FlowInterExtra(
-  uint8_t * pdst, int dst_pitch, const uint8_t *prefB, const uint8_t *prefF, int ref_pitch,
-  short *VXFullB, short *VXFullF, short *VYFullB, short *VYFullF, uint8_t *MaskB, uint8_t *MaskF,
-  int VPitch, int width, int height, int time256, int nPel,
-  short *VXFullBB, short *VXFullFF, short *VYFullBB, short *VYFullFF)
-{
-  if (nPel == 1)
-  {
-    FlowInterExtra_NPel <pixel_t, 0>(
-      pdst, dst_pitch, prefB, prefF, ref_pitch,
-      VXFullB, VXFullF, VYFullB, VYFullF, MaskB, MaskF,
-      VPitch, width, height, time256,
-      VXFullBB, VXFullFF, VYFullBB, VYFullFF
-      );
-  }
-  else if (nPel == 2)
-  {
-    FlowInterExtra_NPel <pixel_t, 1>(
-      pdst, dst_pitch, prefB, prefF, ref_pitch,
-      VXFullB, VXFullF, VYFullB, VYFullF, MaskB, MaskF,
-      VPitch, width, height, time256,
-      VXFullBB, VXFullFF, VYFullBB, VYFullFF
-      );
-  }
-  else if (nPel == 4)
-  {
-    FlowInterExtra_NPel <pixel_t, 2>(
-      pdst, dst_pitch, prefB, prefF, ref_pitch,
-      VXFullB, VXFullF, VYFullB, VYFullF, MaskB, MaskF,
-      VPitch, width, height, time256,
-      VXFullBB, VXFullFF, VYFullBB, VYFullFF
-      );
-  }
-}
-
-template<typename pixel_t>
-void FlowInterSimple(
-  uint8_t * pdst, int dst_pitch, const uint8_t *prefB, const uint8_t *prefF, int ref_pitch,
-  short *VXFullB, short *VXFullF, short *VYFullB, short *VYFullF, uint8_t *MaskB, uint8_t *MaskF,
-  int VPitch, int width, int height, int time256, int nPel)
-{
-  if (nPel == 1)
-  {
-    FlowInterSimple_Pel1<pixel_t>(
-      pdst, dst_pitch, prefB, prefF, ref_pitch,
-      VXFullB, VXFullF, VYFullB, VYFullF, MaskB, MaskF,
-      VPitch, width, height, time256
-      );
-  }
-  else if (nPel == 2)
-  {
-    FlowInterSimple_NPel <pixel_t, 1>(
-      pdst, dst_pitch, prefB, prefF, ref_pitch,
-      VXFullB, VXFullF, VYFullB, VYFullF, MaskB, MaskF,
-      VPitch, width, height, time256
-      );
-  }
-  else if (nPel == 4)
-  {
-    FlowInterSimple_NPel <pixel_t, 2>(
-      pdst, dst_pitch, prefB, prefF, ref_pitch,
-      VXFullB, VXFullF, VYFullB, VYFullF, MaskB, MaskF,
-      VPitch, width, height, time256
-      );
-  }
-}
-
-// instantiate
-template void FlowInterSimple<uint8_t>(uint8_t * pdst, int dst_pitch, const uint8_t *prefB, const uint8_t *prefF, int ref_pitch,
-  short *VXFullB, short *VXFullF, short *VYFullB, short *VYFullF, uint8_t *MaskB, uint8_t *MaskF,
-  int VPitch, int width, int height, int time256, int nPel );
-template void FlowInterSimple<uint16_t>(uint8_t * pdst, int dst_pitch, const uint8_t *prefB, const uint8_t *prefF, int ref_pitch,
-  short *VXFullB, short *VXFullF, short *VYFullB, short *VYFullF, uint8_t *MaskB, uint8_t *MaskF,
-  int VPitch, int width, int height, int time256, int nPel );
-template void FlowInterSimple<float>(uint8_t * pdst, int dst_pitch, const uint8_t *prefB, const uint8_t *prefF, int ref_pitch,
-  short *VXFullB, short *VXFullF, short *VYFullB, short *VYFullF, uint8_t *MaskB, uint8_t *MaskF,
-  int VPitch, int width, int height, int time256, int nPel);
-
-template void FlowInter<uint8_t>(uint8_t * pdst, int dst_pitch, const uint8_t *prefB, const uint8_t *prefF, int ref_pitch,
-  short *VXFullB, short *VXFullF, short *VYFullB, short *VYFullF, uint8_t *MaskB, uint8_t *MaskF,
-  int VPitch, int width, int height, int time256, int nPel );
-template void FlowInter<uint16_t>(uint8_t * pdst, int dst_pitch, const uint8_t *prefB, const uint8_t *prefF, int ref_pitch,
-  short *VXFullB, short *VXFullF, short *VYFullB, short *VYFullF, uint8_t *MaskB, uint8_t *MaskF,
-  int VPitch, int width, int height, int time256, int nPel );
-template void FlowInter<float>(uint8_t * pdst, int dst_pitch, const uint8_t *prefB, const uint8_t *prefF, int ref_pitch,
-  short *VXFullB, short *VXFullF, short *VYFullB, short *VYFullF, uint8_t *MaskB, uint8_t *MaskF,
-  int VPitch, int width, int height, int time256, int nPel);
-
-template void FlowInterExtra<uint8_t>(uint8_t * pdst, int dst_pitch, const uint8_t *prefB, const uint8_t *prefF, int ref_pitch,
-  short *VXFullB, short *VXFullF, short *VYFullB, short *VYFullF, uint8_t *MaskB, uint8_t *MaskF,
-  int VPitch, int width, int height, int time256, int nPel,
-  short *VXFullBB, short *VXFullFF, short *VYFullBB, short *VYFullFF);
-template void FlowInterExtra<uint16_t>(uint8_t * pdst, int dst_pitch, const uint8_t *prefB, const uint8_t *prefF, int ref_pitch,
-  short *VXFullB, short *VXFullF, short *VYFullB, short *VYFullF, uint8_t *MaskB, uint8_t *MaskF,
-  int VPitch, int width, int height, int time256, int nPel,
-  short *VXFullBB, short *VXFullFF, short *VYFullBB, short *VYFullFF);
-template void FlowInterExtra<float>(uint8_t * pdst, int dst_pitch, const uint8_t *prefB, const uint8_t *prefF, int ref_pitch,
-  short *VXFullB, short *VXFullF, short *VYFullB, short *VYFullF, uint8_t *MaskB, uint8_t *MaskF,
-  int VPitch, int width, int height, int time256, int nPel,
-  short *VXFullBB, short *VXFullFF, short *VYFullBB, short *VYFullFF);
-
-

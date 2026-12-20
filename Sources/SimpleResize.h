@@ -15,7 +15,7 @@
 // Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA, or visit
 // http://www.gnu.org/copyleft/gpl.html .
 
-// I (Fizick) borrow code from Tom Barry's SimpleResize here
+// Bilinear upsizer of the block grid (vectors, masks) to the frame size.
 
 #ifndef __SIMPLERESIZE__
 #define __SIMPLERESIZE__
@@ -23,35 +23,92 @@
 #include	"types.h"
 #include <stdint.h>
 
-
-class SimpleResize 
+// 8 bit mask value (0..255) -> 10-16 bit mask, full scale: 0..255 is stretched to 0..max_pixel_value, rounded.
+// The same float formula as AviSynth+ ConvertBits(fulls=true, fulld=true): (int)(v * (max / 255.0f) + 0.5f);
+// 16 bit: v * 257 exactly. For every v and 9-16 bits it gives the exactly rounded v * max / 255, also when the
+// compiler fuses the multiply-add, so the C and SIMD paths (with or without FMA) are equal.
+static inline float StretchMaskMul(int bits_per_pixel)
 {
+  return (float)((1 << bits_per_pixel) - 1) / 255.0f;
+}
+
+static inline int StretchMask(int v, float mul)
+{
+  return (int)(v * mul + 0.5f);
+}
+
+
+class SimpleResize
+{
+public:
+  // the kinds of output; the input is uint8_t (masks) or short (vectors)
+  enum OutKind {
+    OUT_U8,       // 8 bit mask -> 8 bit mask
+    OUT_U16_MASK, // 8 bit mask -> 10-16 bit mask, full scale (255 -> max_pixel_value), see StretchMask
+    OUT_VECTOR    // short vector component -> short, limited so it does not point out of the frame
+  };
+
+  // parameters of the output conversion
+  struct OutParams {
+    int nPelLog2;       // OUT_VECTOR: the vectors are in pel units
+    bool isXpart;       // OUT_VECTOR: x or y component
+    int real_width;     // OUT_VECTOR: the frame size (the upsized grid may be larger)
+    int real_height;
+    float mask_mul;     // OUT_U16_MASK: max_pixel_value / 255.0f (StretchMask)
+  };
+
+private:
   int newwidth;
   int newheight;
   int oldwidth;
   int oldheight;
-  unsigned int* hControl;		// weighting masks, alternating dwords for Y & UV
-                // 1 qword for mask, 1 dword for src offset, 1 unused dword
-  unsigned int* vOffsets;		// Vertical offsets of the source lines we will use
-  unsigned int* vWeights;		// weighting masks, alternating dwords for Y & UV
-  unsigned char* vWorkY;		// weighting masks 0Y0Y 0Y0Y...
-  short* vWorkY2;		//  work array for shorts
-  bool SSE2enabled;
 
-  void InitTables(void);
+  // horizontal: output column x = a + (b - a) * hWeight[x], a = src[hOffset[x]], b = src[hOffset1[x]]
+  // (hOffset1 = hOffset + 1, or hOffset at the last source column, where the weight is 0)
+  int *hOffset;
+  int *hOffset1;
+  float *hWeight;
+  // vertical: output row y = the same blend of the hRows rows vOffset[y] and vOffset1[y] with vWeight[y]
+  int *vOffset;
+  int *vOffset1;
+  float *vWeight;
+
+  // the source rows resized horizontally (oldheight rows of newwidth values), not rounded
+  float *hRows;
+  int hRowsPitch; // in elements
+
+  // AVX2 horizontal pass: 8 outputs read within the 8 source samples src[hBase[x / 8] + 0..7]
+  float *srcRow;  // one source row as float, + 8 padding for the window load
+  int *hBase;     // per 8 outputs: the first source sample of the window
+  int *hRel;      // hOffset - hBase of the chunk (0..7)
+  int *hRel1;     // hOffset1 - hBase of the chunk (0..7)
+  bool hWindowOK; // every chunk reads within 8 source samples (upsizing)
+#ifdef NEON_INTRINSICS
+  uint8_t *hIdx;  // NEON horizontal pass: byte indexes into the 32 byte window, 4 per output;
+                  // per 4 outputs: 16 bytes for a (hRel), then 16 bytes for b (hRel1)
+#endif
+
+  bool SSE2enabled;
+  bool AVX2enabled;
+  bool NEONenabled;
+
+  void InitTables();
+
+  template<typename src_t>
+  void ResizeH(const src_t *srcp, int src_pitch, int y0, int y1, float *rows, float *srcrow);
+
+  template<OutKind OUTK, typename dst_t>
+  void ResizeV(dst_t *dstp, int dst_pitch, int row_size, int y_beg, int y_end, const OutParams &p, const float *rows);
+
+  // row-range versions: the work buffer split, the grid rows [y0, y1] the output rows read; false: no rows
+  bool WorkRows(int height, int &y_beg, int &y_end, void *work, float *&rows, float *&srcrow, int &y0, int &y1) const;
 
 public:
   SimpleResize(int _newwidth, int _newheight, int _oldwidth, int _oldheight, long CPUFlags);
   ~SimpleResize();
 
-  // Size in bytes of the work buffer for the row-range versions below
-  int work_size() const { return 2 * oldwidth + 128; }
-
-  template<typename src_type, typename dst_type, bool limitIt, int nPel, bool isXpart>
-  void SimpleResizeDo_New(uint8_t *dstp8, int row_size, int height, int dst_pitch,
-    const uint8_t* srcp8, int src_row_size, int src_pitch, int bits_per_pixel, int real_width, int real_height,
-    int y_beg, int y_end, void *work);
-
+  // row_size / height: output size (<= the constructor's new size); src_row_size: the source width (old size)
+  // pitches in elements, except SimpleResizeDo_uint8_to_uint16: dst_pitch in bytes
   void SimpleResizeDo_uint8_to_uint16(uint8_t *dstp, int dst_row_size, int dst_height, int dst_pitch,
     const uint8_t* srcp, int src_row_size, int src_pitch, int bits_per_pixel);
 
@@ -61,10 +118,14 @@ public:
   void SimpleResizeDo_int16(short *dstp, int dst_row_size, int dst_height, int dst_pitch,
     const short* srcp, int src_row_size, int src_pitch, int nPel, bool isXpart, int real_width, int real_height);
 
-  // Row-range versions: destination rows [y_beg, y_end) only, with a
-  // caller-owned, 128-byte aligned work buffer of work_size() bytes. The
-  // instance's own work buffer is not used, so several threads may call
-  // them on the same instance at the same time.
+  // Row-range versions: destination rows [y_beg, y_end) only (dstp is still the first row of the frame), with a
+  // caller-owned work buffer of work_size() bytes (any alignment). The instance's own buffers are not used, so
+  // several threads may call them on the same instance at the same time. Same output as the versions above.
+  int work_size() const;
+
+  void SimpleResizeDo_uint8_to_uint16(uint8_t *dstp, int dst_row_size, int dst_height, int dst_pitch,
+    const uint8_t* srcp, int src_row_size, int src_pitch, int bits_per_pixel, int y_beg, int y_end, void *work);
+
   void SimpleResizeDo_uint8(uint8_t *dstp,  int dst_row_size, int dst_height, int dst_pitch,
     const uint8_t* srcp, int src_row_size, int src_pitch, int y_beg, int y_end, void *work);
 
@@ -74,6 +135,23 @@ public:
 
 };
 
+// SimpleResize_avx2.cpp
 
+// vertical pass of one output row: returns the number of pixels done (a multiple of 16), the rest is done in C
+template<SimpleResize::OutKind OUTK, typename dst_t>
+int SimpleResize_VRow_avx2(dst_t *dstp, const float *r1, const float *r2, float w, int row_size, int y,
+  const SimpleResize::OutParams &p);
+
+// horizontal pass of one grid row: h[x] = a + (b - a) * weight[x], a = src[base[x / 8] + rel[x]],
+// b = src[base[x / 8] + rel1[x]]; returns the number of outputs done (a multiple of 8)
+int SimpleResize_HRow_avx2(float *h, const float *src, const int *base, const int *rel, const int *rel1, const float *weight, int width);
+
+// SimpleResize_neon.cpp (aarch64): the same as the AVX2 functions, 8 outputs per step in the vertical pass;
+// HRow: idx = hIdx (32 bytes per 4 outputs)
+template<SimpleResize::OutKind OUTK, typename dst_t>
+int SimpleResize_VRow_neon(dst_t *dstp, const float *r1, const float *r2, float w, int row_size, int y,
+  const SimpleResize::OutParams &p);
+
+int SimpleResize_HRow_neon(float *h, const float *src, const int *base, const uint8_t *idx, const float *weight, int width);
 
 #endif	// __SIMPLERESIZE__

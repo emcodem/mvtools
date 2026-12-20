@@ -2,7 +2,7 @@
 Motion estimation and compensation plugin for Avisynth+ and Avisynth v2.6 family.\
 Supporting Y, YUV 4:2:0, 4:2:2, 4:4:4 (also 4:1:0, 4:1:1, 4:4:0, with or without alpha) at native 8, 10, 12, 14 and 16 bit depths,
 32 bit float and planar RGB in selected filters, YUY2 (converted to YV16 internally).\
-Upstream (pinterf/mvtools) also builds Windows XP (v141_xp), x86 and ARM64 versions with its Visual Studio solution.\
+Upstream (pinterf/mvtools) also builds Windows XP (v141_xp), x86 and ARM64 versions with its Visual Studio solution, and since 2.7.50 macOS universal dylibs (build_macos.bat, not part of this branch's CMake build).\
 From December 20, 2020: Linux port; since 2.7.48 also Linux aarch64 (ARM64) with NEON optimizations.
 
 This branch (slang-port): GPU paths (Vulkan: NVIDIA, AMD, Intel) for AviSynth+ on Windows x64 and Linux (the `Cuda*` functions such as
@@ -34,6 +34,8 @@ For more information see also documents folder.
   - Windows: libfftw3f-3.dll (or fftw3.dll) from http://www.fftw.org/ or look at ICL builds at http://forum.doom9.org/showthread.php?t=173229.
     Windows on ARM64 needs an ARM64 build of the dll, e.g. from the MSYS2 package mingw-w64-clang-aarch64-fftw (not tested).
   - Linux: libfftw3f_threads.so.3, package libfftw3-single3 (deb) or fftw-devel (rpm), x86-64 and aarch64 alike.
+  - macOS: libfftw3f_threads.3.dylib or libfftw3f.3.dylib (Homebrew: brew install fftw; found in /opt/homebrew/lib,
+    /usr/local/lib and MacPorts' /opt/local/lib).
   
 - MSVC builds of upstream's solution may require Microsoft Visual C++ Redistributables https://www.visualstudio.com/downloads/
   (this branch's CMake build links the C runtime statically; the Windows ARM64 llvm-mingw build links its C++ runtime
