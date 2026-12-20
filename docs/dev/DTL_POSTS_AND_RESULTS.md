@@ -1,8 +1,8 @@
 # DTL's posts on CudaBM3D / MDegrain4D and what we did
 
-DTL2020's posts in GitHub discussion emcodem/mvtools#6 ("CudaBM3D non-local members issue") and issue #7, text fetched 2026-12-14 (posts 13 to 15 and issue #8: 2026-12-16; posts 16 to 19: 2026-12-20). The words are as posted; for reading, the formatting was edited: headings, list markup, code blocks and paragraph breaks added where the post had plain lines or one long paragraph (the link above each post leads to the original). Below each post: what we did and the result. Post 6 is our own reply and is not copied.
+DTL2020's posts in GitHub discussion emcodem/mvtools#6 ("CudaBM3D non-local members issue") and issue #7, text fetched 2026-12-14 (posts 13 to 15 and issue #8: 2026-12-16; posts 16 to 20: 2026-12-20). The words are as posted; for reading, the formatting was edited: headings, list markup, code blocks and paragraph breaks added where the post had plain lines or one long paragraph (the link above each post leads to the original). Below each post: what we did and the result. Post 6 is our own reply and is not copied.
 
-Status 2026-12-20: posts 16 to 19 queued; priority order updated in DTL_TODO_BM3D.md (user 2026-12-20). Post 16 (Multi-Scale Joint 2D-KLT 16x16 -> 8x8) is 4-D only, planned on branch mdegrain4d (variant D in the numpy gate, conditional round-2). Post 17 (`max_overlap` + overlap stats) and post 19 (`thSAD_dup` priority demotion) are bundled as items 2c and 2d in bm3d-dtl2 and go out in the next pre-release before 2b. Post 18 (`CudaMCompensate` tr > 0, center, thSAD2) is GPU parity with the CPU filter, handled on branch `cudamc-multi` (own session), commit 0464288 pushed 2026-12-20; next slang-port merge brings it here.
+Status 2026-12-20: post 20 (`sigma_spatial`, 07:25) proposed as item 2e, waits for the user. Posts 16 to 19 queued; priority order updated in DTL_TODO_BM3D.md (user 2026-12-20). Post 16 (Multi-Scale Joint 2D-KLT 16x16 -> 8x8) is 4-D only, planned on branch mdegrain4d (variant D in the numpy gate, conditional round-2). Post 17 (`max_overlap` + overlap stats) and post 19 (`thSAD_dup` priority demotion) are bundled as items 2c and 2d in bm3d-dtl2 and go out in the next pre-release before 2b. Post 18 (`CudaMCompensate` tr > 0, center, thSAD2) is GPU parity with the CPU filter, handled on branch `cudamc-multi` (own session), commit 0464288 pushed 2026-12-20; next slang-port merge brings it here.
 
 Status 2026-12-16: issue #8 (no power-of-two cut, `pow2=true` = old) and `adaptive_thr` (post 15) done in CudaBM3D engine 2 and CudaMDegrain3D, in the pre-release bm3d-dtl-2026-12-16 (CUDA, arch 6.1 + PTX). The 12-15 pre-release had `thSAD_nl`, the kremap fix and `stats`. The MDegrain4D work is planning only (branch mdegrain4d, docs/dev/mdegrain4d). Details: docs/dev/DTL_TODO_BM3D.md (history), test notes under profile\bm3d (thsadgroup, thsadnl, stats, s3small).
 
@@ -27,6 +27,7 @@ Status 2026-12-16: issue #8 (no power-of-two cut, `pow2=true` = old) and `adapti
 | [17](#post-17) | 2026-12-16 | raise overlap stats; `max_overlap` in CudaBM3D engine 2, before MDegrain4D | item 2c (bundled with 2d) |
 | [18](#post-18) | 2026-12-17 | `CudaMCompensate` tr > 0, center, thSAD2 (GPU parity) | done 12-20 on branch cudamc-multi (own session) |
 | [19](#post-19) | 2026-12-18 | `thSAD_dup` priority demotion for MCompensate fallback clones | item 2d (bundled with 2c) |
+| [20](#post-20) | 2026-12-20 | `sigma_spatial`: own threshold for the group-mean slice m = 0 | proposed item 2e (user OK pending) |
 | [issue #7](#issue-7) | 2026-12-13 | kremap=1 shifts details | fixed 12-14 |
 | [issue #8](#issue-8) | 2026-12-15 | power-of-two cut drops members | done 12-15 (no cut, pow2) |
 
@@ -1142,6 +1143,71 @@ Introduce a lower SAD threshold parameter (e.g., `thSAD_dup`, default `0` = disa
   band-pass gain + source detail per texture class + `t-dup` share, results to profile\bm3d\thsad_dup\RESULTS.md.
   CudaMDegrain3D port is conditional on the BM3D measurement showing enough effect. Not built yet; next
   pre-release bundles it with 2c.
+
+---
+
+## Post 20
+
+DTL2020, 2026-12-20T07:25:53Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20562003
+
+### Original text
+
+### Follow-up on `bm3d-dtl-2026-12-16`: Decoupling Spatial (`m = 0`) vs. Collaborative (`m > 0`) Thresholds (`sigma_spatial`)
+
+After testing the December 16 build (`bm3d-dtl-2026-12-16`) with `stats=true`, `thSAD_nl=50`, `group=16`, and `adaptive_thr=1 / 2`, comparing `radius=0` (spatial-only) vs. `radius=3` (`mc_interleaved=true`) reveals a key limitation of applying a single shared threshold across all 3-D transform slices (`m = 0 .. N - 1`):
+
+##### 1. Experimental Observations (`radius=0` vs. `radius=3` at Matched `sigma` & `thSAD_nl=50`)
+
+Test calls used for direct comparison:
+
+```avisynth
+my_sigma=2.0
+r3 = CudaBM3D(noised_mci_r3, sigma=[my_sigma, my_sigma, my_sigma], radius=3, block_step=2, bm_range=16, ps_num=8, mc_centre_only=true, ps_range=0, chroma=false, mc_interleaved=true, thSAD_nl=50, group=16, adaptive_thr=1, engine=2, stats=true)
+r0 = CudaBM3D(noised, sigma=[my_sigma, my_sigma, my_sigma], radius=0, block_step=2, bm_range=16, ps_num=8, ps_range=0, chroma=false, thSAD_nl=50, group=16, adaptive_thr=1, engine=2, stats=true)
+```
+
+- **`r0` (`radius=0`, `BM3D_Y_groups = [172002, 75894, 69283, 74184, 123346]`):** On complex textures (hair, feathers, high-contrast edges), `thSAD_nl=50` rejects dissimilar spatial candidates and drops the group size down to $N = 1$ (~33% of reference blocks). With `adaptive_thr=1` ($\text{thr} \cdot \sqrt{N/K}$), the threshold drops by $4\times$ on these $N=1$ blocks, preserving fine $(X, Y)$ details very well while leaving proportionally more noise on isolated edges.
+- **`r1` (`radius=1` with `mc_interleaved=true, ps_range=0`, `BM3D_Y_groups = [83, 160103, 72140, 119082, 162501]`):** Gives an intermediate result between `r0` and `r3`—on complex moving textures, the group size drops to $N = 3$ (1 reference + 2 temporal neighbours), keeping the adaptive threshold lower than at `r3`.
+- **Practical takeaway for post-`MDegrainN(tr=12)` pipelines:** When `CudaBM3D` is used as a second stage after a strong `MDegrainN(tr=12)` pass, temporal noise correlation across adjacent frames is already largely exhausted. Without a separate `sigma_spatial` threshold for `m = 0`, increasing `radius` from `0` to `1` or `3` mainly forces $N$ up (raising the shared threshold by $\sqrt{N}$) and softens moving spatial details rather than adding useful temporal noise reduction.
+- **`r3` (`radius=3` with `mc_interleaved=true, ps_range=0`, `BM3D_Y_groups = [9, 403, 155387, 110905, 247205]`):** Because the reference block's own temporal trajectory (`2 * radius + 1 = 7` frames) is unconditionally admitted without `thSAD_nl` gating, almost no blocks fall below $N = 4..7$ (even on fast-moving hair/feathers where `MCompensate` has slight residual sub-pixel drift or deformation).
+- **Resulting artifact:** Even with `mc_centre_only=true` (which avoids blending neighbour-frame estimates directly into the centre frame), moving fine textures in `r3` still suffer noticeable $(X, Y)$ spatial softening compared to `r0`.
+
+##### 2. Root Cause in the 3-D Transform (`b2_haar_thr` / `b2_haar_any_thr`)
+
+In the 3-D $(8 \times 8 \times N)$ transform domain, slice **`m = 0`** and slices **`m > 0`** have fundamentally different physical roles:
+
+- **`m = 0` (Group-Average 2-D DCT along $X, Y$):** Holds the actual spatial structure and fine $(X, Y)$ details of the $8 \times 8$ block. Scaling its threshold by $\sqrt{N}$ assumes all $N$ blocks are pixel-aligned with zero residual motion drift. When temporal members have slight sub-pixel mismatch on moving textures, the true spatial AC signal in `m = 0` grows slower than $\sqrt{N}$, while the threshold scales up by the full $\sqrt{N}$—wiping out high-frequency $(X, Y)$ detail.
+- **`m = 1 .. N - 1` (1-D Haar AC along the 3rd / collaborative axis):** Represents inter-block differences across time and non-local spatial matches. Thresholding `m > 0` removes temporal/non-local noise fluctuations without directly attenuating the shared $(X, Y)$ spatial spectrum in `m = 0`.
+
+Currently, `b2_haar_thr` and `b2_haar_any_thr` apply the exact same scaled threshold `gt` to both `m == 0` and `m > 0`.
+
+##### 3. Proposed Addition: Separate `sigma_spatial` (for `m = 0`) vs. `sigma` (for `m > 0`)
+
+To prevent large group sizes ($N = 7..16$, especially with temporal `radius > 0`) from over-smoothing intra-block $(X, Y)$ details while keeping full noise suppression along the collaborative 3rd axis, could we add a separate spatial threshold parameter (e.g., `sigma_spatial`, default `-1` = same as `sigma` for backward compatibility) in `CudaBM3D` (engine 2) and `CudaMDegrain3D`?
+
+In `b2_haar_thr` / `b2_haar_any_thr`, the `m == 0` check would simply use `gt_spatial` (derived from `sigma_spatial`), while `m > 0` uses the main `gt`:
+
+```hlsl
+const float cur_thr = (m == 0) ? gt_spatial : gt;
+const bool keep = abs(v[m]) >= cur_thr || (m == 0 && pos == 0);
+```
+
+This directly mirrors the `sigma_spatial` vs. `sigma_temporal` / `sigma_group` separation planned for `CudaMDegrain4D`, is virtually free in the GPU kernel, and allows tuning $(X, Y)$ edge sharpness independently from temporal/non-local denoising strength in `CudaBM3D` (engine 2) and `CudaMDegrain3D`.
+
+
+Reply 2026-12-20T07:30:57Z (https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20562079):
+
+Frame crops with stats
+<img width="1636" height="1056" alt="ath1_1" src="https://github.com/user-attachments/assets/258fc949-18ed-4c51-bd1c-b6ee7a1e46bf" />
+<img width="1647" height="1060" alt="ath12_1" src="https://github.com/user-attachments/assets/ad297252-cac2-402f-8b43-92d5fa175c8d" />
+
+### What we did and the result
+
+- 2026-12-20: confirmed in the code: engine 2 cuts slice m = 0 (group mean) and m > 0 (differences) with the same
+  threshold `gt`, which adaptive_thr 1 / 2 scales with sqrt(N). Proposed as item **2e** (`sigma_spatial` for
+  m = 0, default = `sigma`) in the 2c + 2d pre-release; waits for the user's OK. Caveat: sub-pel drift also puts
+  detail into m > 0, so the fix is measured against thSAD_dup and CudaMCompensate thSAD / thSAD2 (posts 18 / 19),
+  alone and together, r0 vs r3 with DTL's settings. Reply drafted, not posted.
 
 ---
 

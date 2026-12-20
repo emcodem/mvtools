@@ -47,6 +47,15 @@ Items 2c and 2d - the one new pre-release bundle:
    DTL's clip with 0 / 5 / 10 / 15; profile\bm3d\thsad_dup\RESULTS.md. CudaMDegrain3D port is conditional on
    the BM3D measurement showing enough effect.
 
+2e. PROPOSED 2026-12-20, waits for the user's OK (post 20, 2026-12-20 07:25): `sigma_spatial` = separate hard
+   threshold for the group-mean slice m = 0 in engine 2 (`b2_haar_thr` / `b2_haar_any_thr`, today m = 0 and m > 0
+   share `gt`, bm3d2.slang adaptive_thr helper ~line 356) and the first pass of CudaMDegrain3D. Default = `sigma`
+   (byte-identical gate). adaptive_thr scaling applies to both thresholds. Cheap (one extra float per plane).
+   Caveat for the measurement: sub-pel drift moves detail into the m > 0 slices too, which stay cut with `sigma`,
+   so sigma_spatial alone recovers only part of DTL's r0-vs-r3 softening; measure r0 / r3 (DTL settings: group 16,
+   thSAD_nl 50, adaptive_thr 1, ps_range 0, mc_centre_only) with sigma_spatial, thSAD_dup, CudaMCompensate
+   tr=3 thSAD/thSAD2 each alone and together; profile\bm3d\sigma_spatial\RESULTS.md. Same pre-release as 2c + 2d.
+
 Then the pre-release (CUDA arch 61). After that, 2b (engine 2 replaces engine 1) in the next one.
 
 ## Priority order (2026-12-14, after DTL's discussion #6 posts 7 to 12 and issue #7; accepted by the user 12-14)
