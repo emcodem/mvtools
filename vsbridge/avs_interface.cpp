@@ -410,6 +410,9 @@ bool VideoInfo::Is410() const { return ((pixel_type & CS_PLANAR_MASK & ~CS_Sampl
                                        ((pixel_type & CS_PLANAR_MASK & ~CS_Sample_Bits_Mask) == (CS_GENERIC_YUVA410 & CS_PLANAR_FILTER)); }
 bool VideoInfo::Is411() const { return ((pixel_type & CS_PLANAR_MASK & ~CS_Sample_Bits_Mask) == (CS_GENERIC_YUV411 & CS_PLANAR_FILTER)) ||
                                        ((pixel_type & CS_PLANAR_MASK & ~CS_Sample_Bits_Mask) == (CS_GENERIC_YUVA411 & CS_PLANAR_FILTER)); }
+// V15: the bridge has no 16 bit float formats; float samples are the 32 bit ones
+bool VideoInfo::IsFloat16() const { return false; }
+bool VideoInfo::IsFloatSample() const { return BitsPerComponent() == 32; }
 bool VideoInfo::IsChannelMaskKnown() const { return !!(image_type & IT_HAS_CHANNELMASK); }
 // Re-maps and stores channel mask into image_type, sets the 'has channel mask' flag as well
 void VideoInfo::SetChannelMask(bool isChannelMaskKnown, unsigned int dwChannelMask)
@@ -860,6 +863,53 @@ void AVSValue::DESTRUCTOR()
     delete[] array; // calls AVSValue destructors for all elements
     array = nullptr;
   }
+}
+
+// V15 core-only helpers. The bridge has only small arrays (type 'a'), element storage is new[] / delete[].
+void AVSValue::SwapContent(AVSValue& other)
+{
+  char tmp[sizeof(AVSValue)];
+  memcpy(tmp, (void*)this, sizeof(AVSValue));
+  memcpy((void*)this, (void*)&other, sizeof(AVSValue));
+  memcpy((void*)&other, tmp, sizeof(AVSValue));
+}
+AVSValue* AVSValue::ArrayDataMutable() { return IsArray() ? const_cast<AVSValue*>(array) : nullptr; }
+void AVSValue::ArrayReplaceStorage(AVSValue* new_array, int new_size)
+{
+  delete[] array;
+  array = new_array;
+  array_size = (short)new_size;
+}
+AVSValue* AVSValue::ArrayStorageNew(int size) { return new AVSValue[size > 0 ? size : 0]; }
+void AVSValue::ArrayStorageDelete(const AVSValue* elements, bool) { delete[] elements; }
+void AVSValue::SetArrayStorage(AVSValue* elements, int size)
+{
+  type = 'a';
+  array_size = (short)size;
+  array = elements;
+}
+AVSValue::AVSValue(AVSValue&& other) noexcept
+{
+  memcpy((void*)this, (void*)&other, sizeof(AVSValue));
+  other.type = 'v'; other.array_size = 0; other.clip = NULL;
+}
+AVSValue& AVSValue::operator=(AVSValue&& other) noexcept
+{
+  if (this != &other) {
+    DESTRUCTOR();
+    memcpy((void*)this, (void*)&other, sizeof(AVSValue));
+    other.type = 'v'; other.array_size = 0; other.clip = NULL;
+  }
+  return *this;
+}
+AVSValue AVSValue::ArrayFromMoved(AVSValue* src, int size)
+{
+  AVSValue* elements = ArrayStorageNew(size);
+  for (int i = 0; i < size; i++)
+    elements[i] = std::move(src[i]);
+  AVSValue r;
+  r.SetArrayStorage(elements, size);
+  return r;
 }
 
 void AVSValue::MarkArrayAsNonDeepCopy()
@@ -1351,8 +1401,12 @@ static const AVS_Linkage avs_linkage = {    // struct AVS_Linkage {
   // V14
   &AVSValue::AsFunction,                    //   PFunction (AVSValue::*AVSValue_AsFunction)() const;
 
+  // V15
+  &VideoInfo::IsFloat16,                    //   bool    (VideoInfo::*IsFloat16)() const;
+  &VideoInfo::IsFloatSample,                //   bool    (VideoInfo::*IsFloatSample)() const;
+
   // a single { nullptr } initializes the whole placeholder array
-  { nullptr },                              // void          (VideoInfo::* reserved2[64 - 36])(); // Reserve pointer space for Avisynth+
+  { nullptr },                              // void          (VideoInfo::* reserved2[64 - 38])(); // Reserve pointer space for Avisynth+
 
 /**********************************************************************/
   // AviSynth Neo additions
