@@ -8,6 +8,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace mvc_slang_flow
@@ -81,19 +82,38 @@ namespace mvc_slang_flow
   }
 
   // the Slang structs FlowArgs / UpGeo / MatArgs, field by field
-  struct UpGeoArg { int new_w, new_h, old_w, old_h, vb, hb, last; };
-  // the resize geometry with its launch constants (SimpleResize's control values that do not depend on the pixel)
-  static UpGeoArg up_geo(int new_w, int new_h, int old_w, int old_h)
+  struct UpGeoArg { int new_w, new_h, old_w; };
+  // SimpleResize's tables of one direction: source position of output sample i, block centre aligned,
+  // (i + 0.5) * oldsize / newsize - 0.5 in double, the edge samples held; index, next index, float weight of the next
+  static void resize_dir(int newsize, int oldsize, int *offset, int *offset1, int *weight_bits)
   {
-    UpGeoArg g = { new_w, new_h, old_w, old_h, (128 * old_h) / new_h - 128, (128 * old_w) / new_w - 128, 0 };
-    int jl = (new_h - 1) * 256 * old_h / new_h + g.vb;
-    if (jl < 0)
-      jl = 0;
-    int kl = jl >> 8;
-    if (kl > old_h - 2)
-      kl = old_h - 1;
-    g.last = kl;
-    return g;
+    for (int i = 0; i < newsize; i++)
+    {
+      double pos = ((double)i + 0.5) * oldsize / newsize - 0.5;
+      if (pos < 0)
+        pos = 0;
+      int k = (int)pos;
+      double w = pos - k;
+      if (k >= oldsize - 1)
+      {
+        k = oldsize - 1;
+        w = 0;
+      }
+      offset[i] = k;
+      offset1[i] = k + 1 < oldsize - 1 ? k + 1 : oldsize - 1;
+      const float wf = (float)w;
+      std::memcpy(&weight_bits[i], &wf, sizeof wf);
+    }
+  }
+  // the device table of the kernels' up_pos: hOffset, hOffset1, hWeight (new_w each), vOffset, vOffset1, vWeight (new_h
+  // each); one per geometry, kept for the process
+  static const int *resize_table(int new_w, int new_h, int old_w, int old_h)
+  {
+    std::vector<int> t(3 * (size_t)new_w + 3 * (size_t)new_h);
+    resize_dir(new_w, old_w, t.data(), t.data() + new_w, t.data() + 2 * new_w);
+    int *v = t.data() + 3 * new_w;
+    resize_dir(new_h, old_h, v, v + new_h, v + 2 * new_h);
+    return (const int *)mvc_slang::dev_table(t.data(), sizeof(int) * t.size());
   }
   struct FlowArgsArg
   {
@@ -130,11 +150,14 @@ namespace mvc_slang_flow
     fa.hp = l.hp;
     fa.vp = l.vp;
     fa.ew = l.ew;
-    fa.geo = up_geo(l.new_w, l.new_h, l.old_w, l.old_h);
+    fa.geo = UpGeoArg{ l.new_w, l.new_h, l.old_w };
+    const int *rt = resize_table(l.new_w, l.new_h, l.old_w, l.old_h);
+    if (!rt)
+      return false;
     fa.real_w = l.real_w;
     fa.real_h = l.real_h;
     mvg::Args a;
-    a.val("a", fa);
+    a.val("a", fa).ro("rt", rt);
     if (esize == 2)
     {
       add_subs<uint16_t>(a, l.left, l.pel, "l0", "L");
@@ -164,7 +187,8 @@ namespace mvc_slang_flow
   {
     mvg::Args a;
     a.ro("sm", (const int16_t *)tmp).val("os", eoff(tmp, small))
-      .val("m", MatArg{ up_geo(new_w, new_h, old_w, old_h), real_w, real_h, lp, pitch }).rw("out", (int16_t *)out)
+      .val("m", MatArg{ UpGeoArg{ new_w, new_h, old_w }, real_w, real_h, lp, pitch })
+      .ro("rt", resize_table(new_w, new_h, old_w, old_h)).rw("out", (int16_t *)out)
       .val("is_x", is_x ? 1 : 0);
     mvg::dispatch(MVG_KERNEL(k_fl_mat_vec), g, b, st, a);
   }
@@ -174,7 +198,8 @@ namespace mvc_slang_flow
   {
     mvg::Args a;
     a.ro("mk", (const uint8_t *)tmp).val("om", eoff(tmp, small))
-      .val("m", MatArg{ up_geo(new_w, new_h, old_w, old_h), real_w, real_h, lp, pitch }).rw("out", (uint8_t *)out);
+      .val("m", MatArg{ UpGeoArg{ new_w, new_h, old_w }, real_w, real_h, lp, pitch })
+      .ro("rt", resize_table(new_w, new_h, old_w, old_h)).rw("out", (uint8_t *)out);
     mvg::dispatch(MVG_KERNEL(k_fl_mat_mask), g, b, st, a);
   }
 }

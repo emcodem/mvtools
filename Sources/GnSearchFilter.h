@@ -1,10 +1,16 @@
 // CudaMAnalyseP: the hierarchical tile block search on the GPU (mvcuda_gnsearch_token, the Slang kernels of
-// gnsearch1.slang) as an AviSynth filter. Blocks 16x16 with overlap 8 or 32x32 with overlap 16 or 8, pel 1 or 2, search / search_coarse 0..7 (every MAnalyse type). It takes the same super clip as MAnalyse and returns the normal vector clip
-// (all levels, the MAnalyse layout), so the vector consumers work unchanged. 8..16 bit luma, or luma + chroma (chroma=true: 4:2:0 / 4:2:2 / 4:4:4, scaleCSAD as MAnalyse; SADs in sample units, as MAnalyse). There is no CPU search: a
-// configuration or a frame the GPU cannot do is an error. MAnalyseP is an alias of CudaMAnalyseP (the same filter and
-// parameters, the thread count of the old CPU search is ignored). It runs the backward search of frame n and
-// the forward search of frame n + delta (two instances on the same super clip) as one launch (batch=true, the default;
-// batch=false or MVG_GNS_BATCH=0: one launch per search); the vectors are the same either way.
+// gnsearch1.slang) as an AviSynth filter. MAnalyse's block sizes except the widths 2, 3 and 6, overlap / overlapV 0,
+// a quarter or a half of the size (mvcuda_gn_geometry_ok), pel 1, 2 or 4, search / search_coarse 0..7 (every MAnalyse
+// type). It takes the same super clip as MAnalyse and returns the normal vector clip (all levels, the MAnalyse layout),
+// so the vector consumers work unchanged. 8..16 bit luma, or luma + chroma (chroma=true: 4:2:0 / 4:2:2 / 4:4:4,
+// scaleCSAD as MAnalyse; SADs in sample units, as MAnalyse). There is no CPU search: a configuration or a frame the GPU
+// cannot do is an error. Creation errors where MAnalyse works: dct 1..4, chroma=true on 4:1:1 / 4:1:0 / 4:4:0, delta
+// below 1 (no fixed reference frame), pel 2 / 4 with only 1 level (levels=1, or a clip one block high at level 1),
+// (width + 2 hpad) x pel above 32767 or (height + 2 vpad) x pel above 16383 (the 31-bit vector packing, e.g. 7680x4320
+// at pel 4). MAnalyseP is an alias of CudaMAnalyseP (the same filter and parameters, the thread count of the old CPU
+// search is ignored). It runs the backward search of frame n and the forward search of frame n + delta (two instances
+// on the same super clip) as one launch (batch=true, the default; batch=false or MVG_GNS_BATCH=0: one launch per
+// search); the vectors are the same either way.
 //
 // This program is free software; you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -27,7 +33,7 @@ struct GnParams
   int blk_x, blk_y;     // block size
   int ov_x, ov_y;       // overlap
   int levels;           // number of levels
-  int pel;              // 1 or 2 (finest level)
+  int pel;              // 1, 2 or 4 (finest level)
   int lambda;           // as MAnalyse: weight of the vector penalty, given for the block size in use
   int lsad;             // lambda fade limit, already scaled to the block area (lsad * blkarea / 64)
   int pnew;             // penalty of a candidate that is not the predictor, /256
@@ -85,8 +91,8 @@ private:
   // pair batch: frame a against frame b into pay_ab and b against a into pay_ba in one launch
   bool gpu_search_pair(const PVideoFrame &fa, const PVideoFrame &fb, int na, int nb, int *pay_ab, int *pay_ba,
     IScriptEnvironment *env);
-  // the search of frame n against nref through the pair batch (see GetFrame); false: not shared, search alone. dst
-  // (header written, payload at payload) may be replaced by the frame the partner's launch wrote
+  // the search of frame n against nref through the pair batch (see the top of GnSearchFilter.cpp); false: not shared,
+  // search alone. dst (header written, payload at payload) may be replaced by the frame the partner's launch wrote
   bool pair_search(int n, int nref, PVideoFrame &dst, int *payload, IScriptEnvironment *env);
 
   MVAnalysisData _ad;

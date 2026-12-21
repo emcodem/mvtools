@@ -11,7 +11,7 @@ This page covers the GPU part of this mvtools build (Vulkan by default; the func
 Until 2026-11-02 the mvtools2 GPU paths were switched on with a `gpu=true` parameter on MSuper, MAnalyse, ...; that
 parameter is gone. MSuper, MAnalyse and the other M* functions are the CPU filters, as upstream.
 
-This page describes what the functions do now (library API version 38). Design notes for developers:
+This page describes what the functions do now (library API version 42). Design notes for developers:
 `docs/dev/ARCHITECTURE.md`.
 
 ## Principles
@@ -31,7 +31,8 @@ This page describes what the functions do now (library API version 38). Design n
   CPU and uploaded; the result is the same either way.
   Set `MVTOOLS_GPU_LOG=1` (mvtools2) or `CUDAFILTERS_LOG=1` (cudafilters) to see on stderr which path every filter takes.
 - **One exception: `CudaNVOFAnalyse`.** It is not a GPU version of a CPU filter but another motion search (NVIDIA's
-  optical flow accelerator), so its vectors match no CPU result. Use it only where that is wanted (see below).
+  optical flow accelerator), so its vectors match no CPU result. Use it only where that is wanted (see below). It has
+  no CPU fallback at all (as nvencmv's CudaNVENCAnalyse): `cuda_cpu_fallback` does not apply to it.
 
 ## Installation
 
@@ -39,7 +40,7 @@ This page describes what the functions do now (library API version 38). Design n
 |---|---|---|
 | `mvtools2.dll` | root CMake | The plugin as before |
 | `mvtools_gpu.dll` | root CMake with `-DMVTOOLS_VULKAN=ON` (the default of the build scripts) | The GPU library every release ships: the Slang kernels on Vulkan 1.3, for NVIDIA, AMD and Intel GPUs. Must sit next to `mvtools2.dll` |
-| `mvtools_nvhw.dll` (`libmvtools_nvhw.so`) | root CMake | Optional. Only needed for `CudaNVOFAnalyse` (NVIDIA optical flow accelerator, Turing or newer, not TU117) and nvencmv's `CudaNVENCAnalyse` (NVENC, Pascal or newer). It talks to the NVIDIA driver directly (driver R525 or newer; no CUDA toolkit, no CUDA runtime) and the frames stay on the GPU. Without it, or on a non-NVIDIA GPU, `CudaNVOFAvailable()` / `CudaNVENCAvailable()` return false and the scripts use their built-in searches |
+| `mvtools_nvhw.dll` (`libmvtools_nvhw.so`) | root CMake | Optional. Only needed for `CudaNVOFAnalyse` (NVIDIA optical flow accelerator, Turing or newer, not TU117) and nvencmv's `CudaNVENCAnalyse` (NVENC, Pascal or newer). It talks to the NVIDIA driver directly (driver R525 or newer for CudaNVOFAnalyse, R570 or newer for CudaNVENCAnalyse; no CUDA toolkit, no CUDA runtime) and the frames stay on the GPU. Without it, or on a non-NVIDIA GPU, `CudaNVOFAvailable()` / `CudaNVENCAvailable()` return false and the scripts use their built-in searches |
 | `cudafilters.dll` | root CMake | Optional. Must sit in the same folder as the other two |
 | `mvtools_cuda.dll` | root CMake with `-DMVTOOLS_CUDA=ON` (`-CudaReference` of `build_windows.ps1`, `CUDA_REFERENCE=1` for `build_linux.sh`; CUDA 12.9 toolkit) | Local reference build only, **not shipped in releases**. The same kernels compiled to CUDA, for comparisons; `MVTOOLS_GPU_BACKEND=cuda` forces it |
 
@@ -51,9 +52,9 @@ the plugins, `MVTOOLS_GPU_BACKEND=cuda` forces it and `MVTOOLS_GPU_BACKEND=vulka
 
 - Same output as the CPU (checked on an RTX 5090 and an Intel integrated GPU; AMD GPUs are not tested yet).
 - Every `Cuda*` function of mvtools2 and cudafilters runs on Vulkan. The NVIDIA hardware paths (`CudaNVOFAnalyse`,
-  nvencmv's `CudaNVENCAnalyse`) additionally need `mvtools_nvhw` and an NVIDIA driver R525 or newer; the function names
+  nvencmv's `CudaNVENCAnalyse`) additionally need `mvtools_nvhw` and an NVIDIA driver R525 or newer (R570 or newer for CudaNVENCAnalyse); the function names
   stay `Cuda*`.
-- Minimum NVIDIA driver: a Vulkan 1.3 driver (R525 or newer for `mvtools_nvhw`). A card or driver that cannot provide the
+- Minimum NVIDIA driver: a Vulkan 1.3 driver (R525 or newer for `mvtools_nvhw`, R570 or newer for its NVENC path). A card or driver that cannot provide the
   Vulkan features the kernels need is an error at creation, with the missing feature named.
 - Searches without a Vulkan kernel compute those frames on the CPU, with the same vectors. The only Vulkan-only case is
   `CudaMAnalyse` with `meander=false` outside the 16x16 forms that have a Vulkan kernel (blocksize 8 or 32, `search=0`,
@@ -85,16 +86,21 @@ Requirements:
   "VapourSynth"), the `Cuda*` functions included (`core.mvpf.CudaMSuper`, ...), with the same output as AviSynth+ (the
   GPU library next to the plugin). Every cudafilter is available in namespace `cuda` (`core.cuda.CudaDownload`, ...).
   VapourSynth has no script globals: the CPU fallback is switched with the environment variable `CUDA_CPU_FALLBACK`; for the limits of their CPU fallbacks under VapourSynth and
-  `MVBRIDGE_FALLBACK` see README "VapourSynth".
-- An NVIDIA GPU with compute capability 6.0 or newer (GTX 10xx / Pascal, Volta, RTX 20xx .. 50xx); older cards count as
-  "no usable device". The first usable device is used; `GpuDevice()` or `MVCUDA_DEVICE` picks another (see
-  "Choosing the GPU"). Pascal / Volta are verified
-  only as PTX 6.1 on an RTX 50xx, not yet on real 6.x / 7.0 hardware.
+  `MVBRIDGE_FALLBACK` see README "VapourSynth". Arguments can be given by the names this page shows (`radius=`,
+  `width=`, `height=`, `lossed=`, `noise=`, ...), except that CudaLutxy's clips are `clipx` / `clipy` and
+  CudaQtgmcSharpLimit's `Sovs` is `sovs` (VapourSynth needs names that stay unique when the bridge unifies their case).
+  Scripts that used the bridge's former fallback names (`arg1=`, `arg2=`, ...) for these functions must switch to the
+  names or to positional arguments.
+- A GPU with Vulkan 1.3 (NVIDIA, AMD or Intel; for NVIDIA driver R525 or newer). A device that lacks a feature the kernels
+  need counts as "no usable device". The first suitable device is used; `GpuDevice()` or `MVG_VK_DEVICE` picks another
+  (see "Choosing the GPU"). Only for the local CUDA reference build: an NVIDIA GPU with compute capability 6.0 or newer
+  (`MVCUDA_DEVICE` picks the device); Pascal / Volta are verified only as PTX 6.1 on an RTX 50xx.
 - Windows: hardware-accelerated GPU scheduling on (Settings > System > Display > Graphics > Change default graphics
   settings; a restart is needed after changing it). The GPU work of the frames in flight (`Prefetch`) only runs at the
   same time with it on; with it off Windows runs it one after another, and the speed drops several times, most at SD
-  (RTX 5090, QTGMC Fast: 576i 1125 -> 210 frames/s, 1080i 375 -> 74 frames/s). The environment variable
-  `CUDA_DEVICE_MAX_CONNECTIONS=1` has the same effect. Windows 10 and older drivers often have it off.
+  (RTX 5090, CUDA backend, QTGMC Fast: 576i 1125 -> 210 frames/s, 1080i 375 -> 74 frames/s; measured with the CUDA
+  backend, not repeated with Vulkan, so keep it on there too). The environment variable
+  `CUDA_DEVICE_MAX_CONNECTIONS=1` has the same effect on CUDA. Windows 10 and older drivers often have it off.
 - `CudaNNEDI3` needs the nnedi3 weights: from a loaded `plugins_JPSDR.dll` (nnedi3), else `nnedi3_weights.bin` next to
   cudafilters (under AviSynth+ its CPU fallback still needs nnedi3 itself). `CudaKeepOnlyBobShimmerFixes` needs
   `QTGMC.avsi` (`QTGMC_KeepOnlyBobShimmerFixes`) with masktools2 and RgTools loaded.
@@ -237,7 +243,9 @@ the result does not change. There is no per-call fallback parameter.
 | `CudaMDegrainN` | `MDegrainN` | as CudaMDegrain1..6, for `tr` 1 to 6 with `thSAD2` = `thSAD` and `thSADC2` = `thSADC` (the cases MDegrainN hands to MDegrain1..6) | token frames |
 | `CudaMFlowFps` | `MFlowFps` | Flow interpolation (`mask=2`) | token frames |
 
-Each takes exactly the parameters and defaults of its CPU filter. `MFlow`, `MFlowInter`, `MFlowBlur`, `MBlockFps`,
+Each takes exactly the parameters and defaults of its CPU filter. `MTempDir()` (no GPU part, no arguments) returns the
+operating system's temp folder with a trailing separator, for scripts that need a place for index or cache files
+(AviSynth scripts cannot read environment variables). `MFlow`, `MFlowInter`, `MFlowBlur`, `MBlockFps`,
 `MMask`, `MSCDetection`, `MShow`, `MDepan`, `MScaleVect`, `MStoreVect` and `MRestoreVect` have no GPU version.
 
 The conditions below are the GPU paths' limits; outside them the function stops at creation with the reason (or runs
@@ -272,7 +280,7 @@ The GPU path is used when all of these hold:
 | Setting | Supported on the GPU |
 |---|---|
 | super clip | from `CudaMSuper` or this build's `MSuper`, `sharp=2`, `rfilter` 2 or 4, no `pelclip`, `pel` 1, 2 or 4, no `edgepad` / `edgepadV` (use `CudaMAnalyseP`, see [known_issues.md](known_issues.md)) |
-| format | planar, 8 to 16 bit integer; with `chroma=true` chroma subsampling 1 or 2 |
+| format | planar, 8 to 16 bit integer; with `chroma=true` chroma subsampling 1 or 2 (4:1:1 / 4:1:0 need `chroma=false` and a super clip made with `chroma=false`) |
 | `blksize` | up to 32 |
 | `levels` | up to 12 (counted levels) |
 | `search` | 0 to 7 |
@@ -284,6 +292,22 @@ The GPU path is used when all of these hold:
 | `outfile` | not set |
 
 Settings outside the table are a creation error (or the CPU filter with `cuda_cpu_fallback`).
+
+**Predictor clips.** `MAnalyse` / `CudaMAnalyse` can take extra candidate vectors from a temporal average of the
+neighbouring super frames:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `super_przero` | none | a super clip (same format, size, frame count and `MSuper` parameters as the main super clip; it may come from `MSuper` or `CudaMSuper` independently of the main super clip) whose pictures are searched as an additional zero-vector predictor; `Nframes_przero` must be given with it |
+| `Nframes_przero` | none | how many frames `super_przero` averages (any value except -1, 0, 1); sets the default of `SADadj_przero` |
+| `SADadj_przero` | from `Nframes_przero` | factor applied to the SAD of that predictor to make it comparable with the main search |
+| `super_prglobal`, `Nframes_prglobal`, `SADadj_prglobal` | none | the same for the global-motion predictor |
+| `przero_radius` | 0 | 1 to 10: instead of `super_przero`, the built-in zero predictor clip, the average of the super frames n - r .. n + r without the reference frame, made per frame; cannot be combined with `super_przero` or `dct`; 8 to 16 bit integer formats |
+| `pglobal_coarse` | `pglobal` | the global-vector penalty on the coarse levels |
+
+The predictor clips' supers must come from `CudaMSuper` (or this build's `MSuper`) with the same `rfilter` as the main
+super, `sharp=2` and no `pelclip`; a `dct` mode cannot be used with them. With the GPU, predictor clips need
+`meander=false`; with the Vulkan backend they run on the CPU (the same vectors, see [known_issues.md](known_issues.md)).
 
 Single frames run on the CPU when the clip is field-based (a field shift is needed), when `delta` is 0 or less (static
 reference), or, with `meander=true`, when the GPU reports that the frame needs the CPU's bad-vector wide search
@@ -332,10 +356,13 @@ int divide, int dct, bool temporal, bool trymany, int blksizeV, int overlapV, bo
 
 The parallel block search (GPU only, `MAnalyseP` is an alias): every block of a level is searched at the same time,
 with the level above's vectors as candidates instead of the same level's left / top neighbours of a search in scan
-order. The parameters mean the same as in `MAnalyse`, except: defaults `blksize=16`, `overlap=8`, `chroma=false`;
+order. The parameters mean the same as in `MAnalyse`, except: defaults `blksize=16`, `overlap` 8 for `blksize` 16 and 32
+and half of `blksize` otherwise (`overlapV`: `overlap` when given, else the same rule for `blksizeV`), `chroma=false`;
 `threads` is ignored; `batch=true` runs the backward and forward searches of a frame pair in one call; `debug=true`
-prints timings. Settings the GPU cannot do are a creation error (there is no CPU path): `dct` 1 .. 4, 4:1:1 / 4:4:0
-with `chroma=true`.
+prints timings. Settings the GPU cannot do are a creation error (there is no CPU path): `dct` 1 .. 4, 4:1:1 / 4:1:0 /
+4:4:0 with `chroma=true`, `delta` below 1 (no fixed reference frame), `pel` 2 / 4 with only 1 level (`levels=1`, or a
+clip one block high at level 1), (width + 2 `hpad`) x `pel` above 32767 or (height + 2 `vpad`) x `pel` above 16383
+(the 31-bit vector packing, e.g. 7680x4320 at `pel` 4).
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -343,7 +370,7 @@ with `chroma=true`.
 | `trymanyall` | false | as `MAnalyse`: with `trymany=true`, the finest level too |
 | `finepasses` | 0 | 0 .. 64 refinement passes after the search of every level below the coarsest: each pass gives every block its same-level neighbours' vectors of the pass before as candidates (as a search in scan order does) and searches around the best; a coherent vector spreads one block per pass. Closer to `MAnalyse`'s vectors, about 0.5 ms per pass per frame at HD (RTX 5090) |
 
-There is no `multi` parameter: for `CudaMDegrainN` / `CudaMDegrain3D`, interleave single clips in the order of
+There is no `multi` parameter: for `CudaMDegrainN`, interleave single clips in the order of
 `MAnalyse(multi=true)`, delta 1 backward, delta 1 forward, delta 2 backward, ...:
 
     bv1 = CudaMAnalyseP(sup, isb=true,  delta=1)
@@ -371,12 +398,21 @@ a normal vector clip.
 The GPU path is used when all of these hold:
 
 - `super` comes from `CudaMSuper`
-- 8 to 16 bit, planar Y or YUV, at least 68 pixels wide (the token header must fit)
+- 8 to 16 bit, planar YUV (no Y-only), at least 68 pixels wide (the token header must fit)
 - `pel` 1 or 2
-- `recursion=0`, `fields=false`, `tr=0`
+- `recursion=0`, `fields=false`
+
+`tr` (temporal radius, default 0), `center` (default true) and `thSAD2` (default `thSAD`) match the CPU filter. With
+`tr > 0` the vector clip is a multi-vector clip (`CudaMAnalyse(..., multi=true)` or an `Interleave` of 2*tr single
+vector clips in `(bv1, fv1, bv2, fv2, ... bvN, fvN)` order). Output is `2*tr + 1` compensated pictures per source
+frame if `center=true` (`bcN, ..., bc1, c, fc1, ..., fcN`), else `2*tr`; `thSAD2` is the per-offset interpolated
+threshold at the outermost delta. The output is byte-identical to building the same clip by hand with 2*tr separate
+`CudaMCompensate(tr=0)` calls and `Interleave`, so `CudaMCompensate(c, sup, mvec, tr=3, center=true, thSAD, thSAD2)`
+replaces the six-call chain for `CudaBM3D` / `CudaMDegrain3D` in `mc_interleaved` mode.
 
 The output is token frames. Frames without a usable vector field (scene change) come out as the source or reference
-picture, as on the CPU. A frame that cannot be made on the GPU is made on the CPU and uploaded.
+picture, as on the CPU. The center frame (when `center=true`) is the `cclip` (or the source clip when `cclip` is not
+given). A frame that cannot be made on the GPU is made on the CPU and uploaded.
 
 ### CudaMDegrain1 .. CudaMDegrain6, CudaMDegrainN
 
@@ -392,6 +428,10 @@ The GPU path is used when all of these hold:
 
 The output is token frames; frames made on the CPU are uploaded.
 
+`SkipFrame` (`MDegrainN` / `CudaMDegrainN`, default 0 = off): the reference frame at this signed offset is left out of
+the average (-k: frame n + k, the backward vectors of delta k; +k: frame n - k), for example an average of the
+neighbours without one of them. The GPU path honours it like the CPU filter.
+
 ### CudaMFlowFps
 
 The GPU path is used when all of these hold:
@@ -399,6 +439,10 @@ The GPU path is used when all of these hold:
 - `mask=2` (the default)
 - super from `CudaMSuper` or this build's `MSuper` with `sharp=2`, no `pelclip`, `pel` 1, 2 or 4
 - planar YUV with three planes (not Y only, not RGB), 8 to 16 bit integer, chroma subsampling 1 or 2
+
+`optDebug` (default 0) draws debug text (frame number, times, offsets) into the frames the CPU makes; the GPU does not draw.
+The child clip may be a token clip (for example from CudaUpload or another Cuda* filter): frames that are blended at
+scene changes, and frames that get debug text, use its pictures.
 
 The output is token frames (made again after eviction). Single frames go to the CPU whenever the GPU cannot make them,
 for example frames whose vectors are not usable (scene change; see `thSCD1` / `thSCD2`) and frames at time 0 (the
@@ -467,6 +511,8 @@ An evicted frame is made again by its producer. It stops with an error when a to
 | `CudaMerge(clip, clip2, float weight)` | `Merge` | `weight` 0.5 | same format for both clips |
 | `CudaMergeLuma(clip, clip2, float weight)` | `MergeLuma` | `weight` 1.0 | same format for both clips |
 | `CudaMergeChroma(clip, clip2, float weight)` | `MergeChroma` | `weight` 1.0 | same format, YUV |
+| `CudaExtractY(clip)` | `ExtractY` | | planar Y / YUV |
+| `CudaCombinePlanes(clip, clip clip2, clip clip3, string planes, string source_planes, string pixel_type, clip sample_clip)` | `CombinePlanes` | as CombinePlanes; `clip2` / `clip3` optional (pass `planes` and the rest by name) | planar Y / YUV inputs and output, every output plane named in `planes` (e.g. Y of a Y clip + U, V of a YUV clip); no alpha |
 | `CudaGaussResize(clip, int width, int height, float src_left, float src_top, float src_width, float src_height, float p, float b, float s, int force, bool keep_center, string placement)` | `GaussResize` | `src_left`/`src_top` 0, `src_width`/`src_height` = source size, `p` 30, `b` 2, `s` 4, `force` 0, `keep_center` true, `placement` "auto" | any device frame format |
 | `CudaBilinearResize(clip, int width, int height, float src_left, float src_top, float src_width, float src_height, int force, bool keep_center, string placement)` | `BilinearResize` | as CudaGaussResize, without `p` / `b` / `s` | any device frame format |
 | `CudaPointResize`, `CudaSpline16Resize`, `CudaSpline36Resize`, `CudaSpline64Resize`, `CudaLanczos4Resize` (arguments as CudaBilinearResize) | `PointResize`, `Spline16Resize`, `Spline36Resize`, `Spline64Resize`, `Lanczos4Resize` | as CudaBilinearResize | any device frame format |
@@ -479,11 +525,15 @@ All `Cuda*Resize` filters take the arguments of the AviSynth+ 3.7.5 filter of th
 clamping, same chroma placement from `_ChromaLocation` or `placement`) and give its result bit for bit, upscaling and
 downscaling, 8 to 16 bit. Planar RGB and 32-bit float have no GPU path (creation error, or the CPU filter with
 `cuda_cpu_fallback`). CudaBlackmanResize keeps a quirk of BlackmanResize 3.7.5, which reads `keep_center` and
-`placement` from the wrong argument slots: it always works as `keep_center=true, placement="auto"`.
+`placement` from the wrong argument slots: it always works as `keep_center=true, placement="auto"`. The chroma placement
+is that of AviSynth+ 3.7.4 and later; the 3.7.3 resizers always centre the chroma, so with 3.7.3 the CPU result differs
+for subsampled clips.
 
 `radius`, `luma_threshold` and `chroma_threshold` of CudaTemporalSoften are required, as in TemporalSoften. With
 `radius` 0 or both thresholds 0 TemporalSoften returns the clip unchanged; CudaTemporalSoften stops with an error
-there: leave the filter out. The Merge
+there: leave the filter out. A threshold above 255 works as on the CPU (cut to a byte: 300 = 44); a threshold that is a
+nonzero multiple of 256 (the CPU processes that plane with threshold 0) has no GPU path (creation error, or the CPU
+filter with `cuda_cpu_fallback`). The Merge
 filters follow the AviSynth+ 3.7.5 arithmetic of its SSE2 / AVX2 code (including its scalar row tails), and return a
 source frame unchanged where the CPU filter does (weight near 0, or near 1 for Merge). The resizers follow the
 AviSynth+ 3.7.5 `FilteredResize` and read `_ChromaLocation` from frame 0 when `placement` is "auto".
@@ -501,7 +551,7 @@ AviSynth+ 3.7.5 `FilteredResize` and read `_ChromaLocation` from frame 0 when `p
 
 For the MaskTools2 filters, the GPU covers the plane modes 3 (process) and 2 (copy the first clip); any other plane mode
 (such as the default `U=1, V=1`) has no GPU path (creation error, or the CPU filter with `cuda_cpu_fallback`). Pass
-`U=3, V=3` or `U=2, V=2`.
+`U=3, V=3` or `U=2, V=2`. All clips must have the same format for the GPU path (masktools itself accepts others).
 CudaLutxy does not parse the expression: at creation it runs the installed `mt_lutxy` once over all (x, y) pairs (256 x
 256 at 8 bit, 1024 x 1024 at 10 bit, in a 4:4:4 clip) and uses the result as two tables, one for luma and one for chroma
 (with `use_expr` masktools hands the expression to `Expr`, whose chroma results can differ from luma), so it computes
@@ -518,7 +568,9 @@ nnedi3's: `field` -1, `dh` false, `Y`/`U`/`V` true, `nsize` 6, `nns` 1, `qual` 1
 `fapprox` 15. `threads` is passed to the CPU fallback only.
 
 The GPU reproduces the plugin's AVX2 + FMA code path (its `opt` 6 / 7; its AVX-512 path `opt` 8 gives the same
-result). It runs on the GPU when all of these hold:
+result). It is bit-exact only against nnedi3 from plugins_JPSDR 4.1.x. Other nnedi3 builds (older plugins_JPSDR
+versions, other forks, the VapourSynth ports) can give slightly different output; the loaded version is not checked.
+It runs on the GPU when all of these hold:
 
 - 8 or 10-bit planar YUV or Y (above 10 bit the plugin takes a different code path; 9 bit is not tested)
 - `dh=false`, `field` -2..3
@@ -549,7 +601,8 @@ b.TemporalSoften(1, lt, ct, sc, 2).MergeLuma(b.TemporalSoften(2, lt, ct, sc, 2),
 ```
 
 With `chroma=true` it uses `Merge` instead of `MergeLuma` (QTGMC's `ChromaMotion`). Defaults: `luma_threshold` 255,
-`chroma_threshold` 0, `scenechange` 28, `chroma` false. Any device frame format.
+`chroma_threshold` 0, `scenechange` 28, `chroma` false. Any device frame format. Thresholds as CudaTemporalSoften: above
+255 cut to a byte as on the CPU; a nonzero multiple of 256 has no GPU path.
 
 #### CudaQtgmcSharpLimit(clip edi, clip degrain1, clip fComp1, clip bComp1, string resharpExpr, int rgBlur, int Sovs, clip degrain2, clip fComp3, clip bComp3, int tr1, int smode, bool precise, int nref)
 
@@ -604,7 +657,7 @@ The tables are made by running that chain once on a 256 x 256 (10 bit: 1024 x 10
 
 ### Motion vectors from the optical flow accelerator
 
-#### CudaNVOFAnalyse(clip c, bool isb, int delta, int blksize, int blksizeV, int overlap, int overlapV, int pel, int hpad, int vpad, bool chroma, int preset)
+#### CudaNVOFAnalyse(clip c, bool isb, int delta, int blksize, int blksizeV, int overlap, int overlapV, int pel, int hpad, int vpad, bool chroma, int preset, int sessions, float session_wait)
 
 A vector clip in MAnalyse's format (accepted by MRecalculate, MFlowFps, MDegrain, MCompensate) from NVIDIA's optical flow
 accelerator (NVOFA, `nvofapi64.dll` of the driver; Turing or newer). It takes the plain clip, not a super clip: no MSuper
@@ -615,12 +668,16 @@ motion better (fast pans) and minimises SAD less than MAnalyse. Made for uc_FRC'
 
 Defaults: `isb` false, `delta` 1, `blksize` 16, `blksizeV` = blksize (MAnalyse's sizes), `overlap` 0, `overlapV` =
 overlap, `pel` 2 (1 or 2), `hpad` / `vpad` 16 (must be those of the MSuper used downstream), `chroma` true, `preset` 2
-(1 fast, 2 medium, 3 slow). Planar YUV or Y, 8 to 16 bit. Frames without a reference get invalid vectors, as MAnalyse.
+(1 fast, 2 medium, 3 slow), `sessions` 0 (NVOFA sessions in the process at most, for all instances together: the
+largest value asked for counts; 0 = no limit, one per thread that runs a frame), `session_wait` 10 (seconds a call
+keeps trying when the driver refuses a session and none of this size and preset is open; then an error). Planar YUV or
+Y, 8 to 16 bit. Frames without a reference get invalid vectors, as MAnalyse.
 
-Fallback: without NVOFA (or with `MVTOOLS_GPU_DISABLE`) the function stops at creation; with `cuda_cpu_fallback` it
-returns `MAnalyse(MSuper(c, pel, hpad, vpad, chroma), isb, delta, blksize, blksizeV, overlap, overlapV, truemotion=true,
-chroma)` (mvtools2.dll must be loaded). Use `CudaNVOFAvailable()` to choose a branch in the script instead. A single
-frame NVOFA fails on gets that MAnalyse's level-0 vectors.
+No CPU fallback: without NVOFA (or with `MVTOOLS_GPU_DISABLE`), or for a format NVOFA cannot take (it needs planar YUV
+or Y, 8 to 16 bit, chroma subsampling 1 or 2, at least 68 bytes wide), the function stops at creation, also with
+`cuda_cpu_fallback`. A frame NVOFA cannot make (no session within `session_wait`, an accelerator error) stops the
+script with an error naming the frame; the library's `mvcuda nvof: ...` line on stderr has the driver's message. Use
+`CudaNVOFAvailable()` to choose another search in the script.
 
 #### CudaNVOFAvailable()
 
@@ -701,6 +758,11 @@ Read once per process.
 | `CUDAFILTERS_STATS` | When CudaUpload / CudaDownload are destroyed: device frame registry statistics (frames, MB, uploads, downloads, evictions, regenerations) |
 
 ### GPU library (`mvtools_gpu.dll`, `mvtools_cuda.dll`)
+
+The `MVCUDA_*` variables are read by host code that both libraries are built from, so `MVCUDA_CACHE_MB` works on Vulkan
+too. The ones that only choose between CUDA kernel forms or CUDA runtime modes (`MVCUDA_WAVE*`, `MVCUDA_EXH_FAST`,
+`MVCUDA_SEARCH_FIX`, `MVCUDA_SPIN`, `MVCUDA_NOPIN`, `MVCUDA_NNEDI3_MMA`) are for the CUDA reference build and may change
+nothing on Vulkan.
 
 | Variable | Effect |
 |---|---|

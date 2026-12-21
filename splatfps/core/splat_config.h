@@ -577,7 +577,7 @@ namespace splat
       SPLAT_CFG_FAIL("no candidates: block_peaks all 0 and global_candidate 0");
     if (pcorr_ncand(c, mw, mh) + 1 > CFG_MAX_COSTS)
       SPLAT_CFG_FAIL("too many candidates (%d, at most %d)", pcorr_ncand(c, mw, mh), CFG_MAX_COSTS - 1);
-    if (c.fir_generated && (c.fir_a_taps < 1 || c.fir_a_taps > CFG_MAX_FIR || c.fir_b_taps < 1 || c.fir_b_taps > CFG_MAX_FIR))
+    if (c.fir_a_taps < 1 || c.fir_a_taps > CFG_MAX_FIR || c.fir_b_taps < 1 || c.fir_b_taps > CFG_MAX_FIR)
       SPLAT_CFG_FAIL("me_filter_a_taps / me_filter_b_taps must be 1 .. %d", CFG_MAX_FIR);
     if (!(c.fir_a_cutoff > 0.0f && c.fir_a_cutoff < 0.5f && c.fir_b_cutoff > 0.0f && c.fir_b_cutoff < 0.5f) ||
         !(c.fir_beta >= 0.0f))
@@ -595,6 +595,10 @@ namespace splat
       SPLAT_CFG_FAIL("error_window_cap must be positive, pull_strength >= 0 and pull_error_hi > pull_error_lo");
     if (!(c.refine_err_scale > 0.0f) || !(c.splat_err_scale >= 0.0f) || !(c.splat_gain > 0.0f) || !(c.hole_weight >= 0.0f))
       SPLAT_CFG_FAIL("refine_err_scale and splat_gain must be positive, splat_err_scale and hole_weight >= 0");
+    if (!(c.vector_length_cost >= 0.0f))
+      SPLAT_CFG_FAIL("vector_length_cost must be >= 0");
+    if (c.fallback_edge < 0 || c.fallback_edge > 1 || !(c.fallback_edge_margin >= 0.0f))
+      SPLAT_CFG_FAIL("fallback_edge must be 0 or 1, fallback_edge_margin >= 0");
     for (int s = 0; s < CFG_NSTAGE; s++)
       if (c.nearest[s] < -1 || c.nearest[s] > 1)
         SPLAT_CFG_FAIL("nearest_block values must be -1 (auto), 0 or 1");

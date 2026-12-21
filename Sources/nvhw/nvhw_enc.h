@@ -48,9 +48,11 @@ namespace nvhw_enc
     void *priv = nullptr;
   };
 
-  // A free session of that configuration (made on first use; at most `pool_cap` sessions open). Call with the CUDA context
-  // current (nvhw::CtxGuard), never from a thread that must not block (NVENC calls block). nullptr + err on failure.
-  Session *acquire(const Config &c, std::string &err);
+  // A free session of that configuration (made on first use). At most `sessions` sessions are open in the process (the
+  // largest value any call asked for; 4 until one asks). When the driver refuses a new session and none of this
+  // configuration is open, the call tries again for wait_ms milliseconds, then fails. Call with the CUDA context current
+  // (nvhw::CtxGuard), never from a thread that must not block (NVENC calls block). nullptr + err on failure.
+  Session *acquire(const Config &c, int sessions, int wait_ms, std::string &err);
   // Motion estimation of slot cur into slot ref; the device writes to the slots must have finished. The encoder keeps
   // the previous field as predictors, which makes the result depend on the call order; mode 1: a new encoder for this
   // run; 2: a run on a flat picture first (resets the predictors, keeps the encoder); 0: neither. hints: Config::hints
@@ -63,9 +65,10 @@ namespace nvhw_enc
   // 1 when the library loads, the driver supports the header's API version and a small ME-only session of that codec
   // can be made, else 0 (reason in err). Context current.
   int available(int hevc, std::string &err);
-  // Destroys every pooled session (encoders, registrations, vector buffers, pictures, streams); idempotent, thread-safe,
-  // the pool can grow again afterwards. Takes the CUDA context itself. Registered with atexit after the first
-  // successful run, so it runs before the driver libraries' own exit handlers; api_close calls it as well.
+  // Destroys every idle pooled session (encoders, registrations, vector buffers, pictures, streams); a busy one leaves
+  // the pool and is destroyed by its release(). Idempotent, thread-safe, the pool can grow again afterwards. Takes the
+  // CUDA context itself. Registered with atexit after the first successful run, so it runs before the driver
+  // libraries' own exit handlers; api_close calls it as well.
   void shutdown();
 }
 

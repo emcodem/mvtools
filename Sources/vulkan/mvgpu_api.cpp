@@ -83,7 +83,7 @@ extern "C" int mvcuda_device_info(int device, char *name, int name_len, int *cc_
 
 // copies (host -> device -> device -> host) and one kernel launch that uses a buffer table, a read-write buffer, plain
 // values and a wave sum (k_vk_selftest), checked on the host: 0 = pass, -1 no device, -2 failure
-extern "C" int mvcuda_selftest()
+static int selftest()
 {
   if (!mvc::use_device())
     return -1;
@@ -140,6 +140,19 @@ extern "C" int mvcuda_selftest()
   return rc;
 }
 
+// (no C++ exception, e.g. out of host memory, may leave a C entry point)
+extern "C" int mvcuda_selftest()
+{
+  try
+  {
+    return selftest();
+  }
+  catch (...)
+  {
+    return -2;
+  }
+}
+
 // ---- the NVIDIA hardware engines ------------------------------------------------------------------------------------------
 // Encoder motion estimation (CudaNVENCAnalyse) and the optical flow accelerator (CudaNVOFAnalyse): the grey pictures are
 // made by Slang kernels into an exportable buffer and run through mvtools_nvhw (mvg_nvhw.cpp), which needs the device to
@@ -160,8 +173,31 @@ extern "C" int mvcuda_nvof_token(const MvCudaSuperParams *sp, const MvCudaNvofPa
 
 extern "C" int mvcuda_nvof_available(void)
 {
-  std::string why;
-  return mvc_hw::nvof_available(why);
+  try
+  {
+    std::string why;
+    return mvc_hw::nvof_available(why);
+  }
+  catch (...)
+  {
+    return 0;
+  }
+}
+
+extern "C" void mvcuda_nvhw_ref(void)
+{
+  mvc_hw::ref();
+}
+
+extern "C" void mvcuda_nvhw_unref(void)
+{
+  try
+  {
+    mvc_hw::unref();
+  }
+  catch (...)
+  {
+  }
 }
 
 extern "C" int mvcuda_nvenc_token_8(const MvCudaSuperParams *, const MvCudaNvencParams *, unsigned long long, unsigned long long,
@@ -193,12 +229,21 @@ extern "C" int mvcuda_nvenc_grid(int width, int height, int codec, int half, int
 
 extern "C" int mvcuda_nvenc_available(int codec, char *why, int why_len)
 {
-  std::string err;
-  const int r = mvc_hw::nvenc_available(codec, err);
-  if (why && why_len > 0)
+  try
   {
-    std::strncpy(why, err.c_str(), (size_t)why_len - 1);
-    why[why_len - 1] = 0;
+    std::string err;
+    const int r = mvc_hw::nvenc_available(codec, err);
+    if (why && why_len > 0)
+    {
+      std::strncpy(why, err.c_str(), (size_t)why_len - 1);
+      why[why_len - 1] = 0;
+    }
+    return r;
   }
-  return r;
+  catch (...)
+  {
+    if (why && why_len > 0)
+      why[0] = 0;
+    return 0;
+  }
 }

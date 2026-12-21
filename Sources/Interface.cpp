@@ -41,6 +41,7 @@
 */
 #include "MVDegrain3.h"
 #include "MDegrainN.h"
+#include "ClipFnc.h"
 #include "Stacked16.h"
 #include "SuperParams.h"
 #include "Yuy2Planar.h"
@@ -82,6 +83,16 @@ static AVSValue yuy2_wrapped(const PClip& source, bool planar, IScriptEnvironmen
   if (yuy2)
     return yv16_to_yuy2(result, planar, env);
   return result;
+}
+
+// 16 bit float (half, AviSynth+ V15) clips: BitsPerComponent() 16 and ComponentSize() 2 as 16 bit integer, the filters
+// would process them as 16 bit integer. Refused until they have half code (FLOAT16_PLAN.md). Every clip argument is
+// checked: source, super, mask and tclip / cclip; vector clips are never half. MSuper takes half (float work frame).
+static void refuse_half_clips(const AVSValue& args, const char* name, IScriptEnvironment* env)
+{
+  for (int i = 0; i < args.ArraySize(); i++)
+    if (args[i].IsClip() && args[i].AsClip()->GetVideoInfo().IsFloat16())
+      env->ThrowError("%s: 16 bit float (half) clips are not supported", name);
 }
 
 AVSValue __cdecl Create_MVShow(AVSValue args, void* user_data, IScriptEnvironment* env)
@@ -156,6 +167,7 @@ AVSValue __cdecl Create_MVSCDetection(AVSValue args, void* user_data, IScriptEnv
 
 AVSValue __cdecl Create_MVAnalyse(AVSValue args, void* user_data, IScriptEnvironment* env)
 {
+  refuse_half_clips(args, "MAnalyse", env);
   int blksize = args[1].AsInt(8);       // block size horizontal
   int blksizeV = args[2].AsInt(blksize); // block size vertical
 
@@ -278,6 +290,7 @@ AVSValue __cdecl Create_MVMask(AVSValue args, void*, IScriptEnvironment* env)
 
 AVSValue __cdecl Create_MVDepan(AVSValue args, void*, IScriptEnvironment* env) // Added by Fizick
 {
+  refuse_half_clips(args, "MDepan", env);
   return new MVDepan(
     args[0].AsClip(),
     args[1].AsClip(),
@@ -416,6 +429,13 @@ static void check_lsb_source(const VideoInfo& vi, bool out16, const char* name, 
     env->ThrowError("%s : lsb=true needs an 8 bit Y8, YV12, YV16 or YV24 source (or use out16=true)", name);
 }
 
+// out16=true outputs Y16, YUV420P16, YUV422P16 or YUV444P16, unknown to classic Avisynth 2.6 (lsb=true works there)
+static void check_out16_host(bool out16, const char* name, IScriptEnvironment* env)
+{
+  if (out16 && !ClipFnc::host_has_high_bit_depth(env))
+    env->ThrowError("%s : out16=true needs Avisynth+ (16 bit formats), use lsb=true", name);
+}
+
 AVSValue __cdecl Create_MVDegrainX(AVSValue args, void* user_data, IScriptEnvironment* env)
 {
   // user_data: the radius, plus CUDA_FLAG for the CudaMDegrain1..6 names
@@ -465,6 +485,7 @@ AVSValue __cdecl Create_MVDegrainX(AVSValue args, void* user_data, IScriptEnviro
   const bool out16 = args[15 + param_index_shift].AsBool(false);
   if (lsb)
     check_lsb_source(args[0].AsClip()->GetVideoInfo(), out16, "MDegrainX", env);
+  check_out16_host(out16, "MDegrainX", env);
   if (out16 && args[0].AsClip()->GetVideoInfo().IsYUY2())
     env->ThrowError("MDegrainX : only Y8, YV12, YV16 or YV24 allowed for out16");
   const bool planar = args[12 + param_index_shift].AsBool(false);
@@ -543,6 +564,7 @@ AVSValue __cdecl Create_MDegrainN(AVSValue args, void* user_data, IScriptEnviron
   const bool out16 = args[17].AsBool(false);
   if (lsb)
     check_lsb_source(args[0].AsClip()->GetVideoInfo(), out16, "MDegrainN", env);
+  check_out16_host(out16, "MDegrainN", env);
   if (out16 && args[0].AsClip()->GetVideoInfo().IsYUY2())
     env->ThrowError("MDegrainN : only Y8, YV12, YV16 or YV24 allowed for out16");
   const bool planar = args[12].AsBool(false);
@@ -587,7 +609,7 @@ AVSValue __cdecl Create_MDegrainN(AVSValue args, void* user_data, IScriptEnviron
       );
     }
   }
-  // Standard MDegrainN (CudaMDegrainN: its own GPU path, tr up to 10)
+  // Standard MDegrainN (CudaMDegrainN: its own GPU path, tr up to 6)
   if (!degrain)
     degrain = new MDegrainN(
     source,                  // source
@@ -617,6 +639,7 @@ AVSValue __cdecl Create_MDegrainN(AVSValue args, void* user_data, IScriptEnviron
 
 AVSValue __cdecl Create_MVRecalculate(AVSValue args, void* user_data, IScriptEnvironment* env)
 {
+  refuse_half_clips(args, "MRecalculate", env);
   int blksize = args[4].AsInt(8);       // block size horizontal
   int blksizeV = args[5].AsInt(blksize); // block size vertical
 
@@ -712,6 +735,7 @@ AVSValue __cdecl Create_MVSuper(AVSValue args, void* user_data, IScriptEnvironme
 
 AVSValue __cdecl Create_MVFinest(AVSValue args, void*, IScriptEnvironment* env)
 {
+  refuse_half_clips(args, "MFinest", env);
   return new MVFinest(
     args[0].AsClip(),    // super
     args[1].AsInt(true), // isse2

@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 40
+#define MVCUDA_API_VERSION 42
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -250,9 +250,9 @@ static inline int mvcuda_gn_geometry_ok(int bx, int by, int ox, int oy)
 
 // The whole search of one frame on the GPU, with the vector payload exactly as MAnalyseP writes it (the MAnalyse layout:
 // int32 [total words, 1], then per level, coarse to fine, [size, (vx, vy, sad) * blocks]). The pictures are device
-// frames (tokens); 8..16-bit luma (sp->chroma 0) or luma + chroma (sp->chroma 1: 4:2:0 / 4:2:2, gp->chroma_sad_scale),
-// blocks 16x16 with overlap 8, pel 1 or 2. MVCUDA_TOKEN_GONE when a token
-// was evicted.
+// frames (tokens); 8..16-bit luma (sp->chroma 0) or luma + chroma (sp->chroma 1: 4:2:0 / 4:2:2 / 4:4:4,
+// gp->chroma_sad_scale), the block sizes and overlaps mvcuda_gn_geometry_ok accepts, pel 1, 2 or 4. MVCUDA_TOKEN_GONE
+// when a token was evicted.
 MVCUDA_API int mvcuda_gnsearch_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, unsigned long long src_token,
   unsigned long long ref_token, int *payload, int payload_words);
 // Both directions of a frame pair in one launch (a against b into payload_ab, b against a into payload_ba), each payload
@@ -262,7 +262,7 @@ MVCUDA_API int mvcuda_gnsearch2_token(const MvCudaSuperParams *sp, const MvCudaG
 
 // ---- vectors from NVIDIA's optical flow accelerator (cudafilters' CudaNVOFAnalyse, API 17), see mvcuda_nvof_vec.cu ------
 // NOT MAnalyse's search and not bit-exact with any CPU code: the median of NVOFA's flow under each block, at 1/pel pixel,
-// clamped to MAnalyse's search area, with its SAD.
+// clamped to MAnalyse's search area, with its SAD. Exported by mvtools_gpu only (mvtools_cuda does not build it).
 
 typedef struct
 {
@@ -270,6 +270,8 @@ typedef struct
   int n_blk_x, n_blk_y;                   // number of blocks (MAnalyse's formula)
   int chroma_sad_scale;                   // effective chroma SAD scale (>0 shift right, <0 shift left), as MAnalyse's
   int preset;                             // NVOFA performance level: 1 fast, 2 medium, 3 slow
+  int sessions;                           // NVOFA sessions in the process at most (largest asked wins; 0: no limit)
+  int wait_ms;                            // wait for a session the driver refuses this long, then fail (API 40)
 } MvCudaNvofParams;
 
 // One vector field from the source picture (src_token) to the reference picture (ref_token), device frames of the
@@ -287,7 +289,7 @@ MVCUDA_API int mvcuda_nvof_available(void);
 // NOT MAnalyse's search and not bit-exact with any CPU code. Per call: one or more grey pictures per frame (luma, or
 // three colour channels), NVENC ME-only runs on them (8x8 grid, quarter pel), per grid cell the candidate with the lowest
 // cost (SAD + optional smoothness / consistency terms), then per block the median of the cells under it at 1/pel pixel,
-// clamped to MAnalyse's search area, with its SAD.
+// clamped to MAnalyse's search area, with its SAD. Exported by mvtools_gpu only (mvtools_cuda does not build it).
 
 typedef struct
 {
@@ -310,6 +312,8 @@ typedef struct
   int hints;      // external hint candidates per 16x16 macroblock in `hints` (H.264, 0..4; 0: none)
   int sad_chroma; // 1: chroma in the SADs (output, and selection; with channels > 0 the selection always uses chroma);
                   // sp->chroma only says the chroma planes are there
+  int sessions;   // encoder sessions in the process at most (all instances; the largest asked wins; 0: 4) (API 40)
+  int wait_ms;    // wait for a session the driver refuses (its limit, used by other programs) this long, then fail
 } MvCudaNvencParams;
 
 // The grid of the ME picture for a source of width x height: cells of 8 (half: 16) source pixels.
@@ -328,6 +332,16 @@ MVCUDA_API int mvcuda_nvenc_token(const MvCudaSuperParams *sp, const MvCudaNvenc
 
 // 1 when NVENC ME-only can be used for that codec (0 H.264, 1 HEVC), else 0; why (optional) gets the reason.
 MVCUDA_API int mvcuda_nvenc_available(int codec, char *why, int why_len);
+
+// Users of the hardware engines (API 42): every CudaNVENCAnalyse / CudaNVOFAnalyse instance holds one reference (ref()
+// ... unref()) for its lifetime, and every *_available call is made while a reference is held (a probe on its own takes
+// one around the call). When the last reference is gone and no run is in flight (else at the end of the last run), every
+// encoder and flow session, the exchange buffers and the helper library's CUDA context are closed; the next use opens
+// them again. They must not be left to the end of the process: the driver then tears down open encoder sessions itself,
+// and a process started meanwhile can block for ever inside the driver while it opens an encoder (a process that cannot
+// end, a shutdown that hangs).
+MVCUDA_API void mvcuda_nvhw_ref(void);
+MVCUDA_API void mvcuda_nvhw_unref(void);
 
 // ---- GPU MFlowFps (M7), see mvcuda_flow.cu -----------------------------------------------------------------------
 
@@ -414,6 +428,8 @@ MVCUDA_API int mvcuda_frame_upload(const MvCudaFrameFormat *f, const void *const
 
 // The same for a picture identified by a content key (key != 0; same key = same pixels, e.g. a clip and a frame number):
 // while a frame uploaded under that key (and format) is in the registry, out receives its token and nothing is copied.
+// A 1-plane request is also served by a 3-plane frame of the same size and depth under the key (its plane 0 is that
+// luma); out->format then names the frame as held (3 planes). Any other format mismatch uploads and re-binds the key.
 // Uploaded frames have no producer: a consumer that finds the token evicted uploads again (API 16).
 MVCUDA_API int mvcuda_frame_upload_keyed(const MvCudaFrameFormat *f, const void *const src[3], const int src_pitch_bytes[3],
   unsigned long long key, MvCudaTokenHeader *out);
@@ -427,7 +443,7 @@ MVCUDA_API int mvcuda_frame_download(unsigned long long token, void *const dst[3
 typedef int (*MvCudaRegenFn)(void *user, int frame, void *env, MvCudaTokenHeader *out);
 MVCUDA_API unsigned long long mvcuda_producer_register(MvCudaRegenFn fn, void *user);
 MVCUDA_API void mvcuda_producer_unregister(unsigned long long producer);
-// -7 when the producer is not registered (any more)
+// -7 when the producer is not registered (any more); -2 when fn throws a C++ exception (caught here, not passed on)
 MVCUDA_API int mvcuda_token_regenerate(unsigned long long producer, int frame, void *env, MvCudaTokenHeader *out);
 
 // Keeps the device frame of a token reachable, also after the registry evicted it, until the matching unpin (counted).
@@ -466,6 +482,16 @@ typedef int (*MvCudaRunFn)(void *user, void *stream, int n_in, const void *const
   const MvCudaFrameFormat *in_fmt, void *const *out_planes, const int *out_pitch);
 MVCUDA_API int mvcuda_frame_run(const unsigned long long *in_tokens, int n_in, const MvCudaFrameFormat *out_fmt,
   unsigned long long producer, int frame, MvCudaRunFn fn, void *user, MvCudaTokenHeader *out);
+
+// ---- planes of device frames into a new one (API 42): AviSynth+ ExtractY / CombinePlanes -------------------------------
+// A new device frame of format out_fmt whose plane p (p < out_fmt->planes) is a copy of plane src_plane[p] of the frame
+// in_tokens[src_frame[p]] (n_in 1..3 frames, any of the device formats: e.g. Y of a Y-only frame and U / V of a YUV frame,
+// or the Y plane of a YUV frame alone into a Y-only frame). Each source plane must have the size of its output plane, and
+// every frame out_fmt's bytes and bits per sample. Plain buffer copies queued on the pipeline stream (no kernel). out
+// receives the new token (producer / frame for regeneration). Returns 0, -1 no device, -2 device error, -4 bad
+// arguments, MVCUDA_TOKEN_GONE when an input was evicted.
+MVCUDA_API int mvcuda_frame_planes(const unsigned long long *in_tokens, int n_in, const int src_frame[3], const int src_plane[3],
+  const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
 // ---- MFlowFps on device frames (see mvcuda_flow.cu and mvcuda_flow_host above) -----------------------------------------
 // The same with the left / right pictures as device frames (tokens); the result is a new device frame (the pictures'
@@ -613,12 +639,13 @@ MVCUDA_API void mvcuda_nnedi3_free(void *net);
 MVCUDA_API int mvcuda_nnedi3(void *net, unsigned long long src, int field_n, int plane_mask, const int val_min[3],
   const int val_max[3], unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
-// ---- MCompensate / MDegrain1..6 on device frames (8 bit, pel 1 or 2, levels 1 super), see mvcuda_comp.cu ---------------
+// ---- MCompensate / MDegrain1..6 on device frames (8 to 16 bit, pel 1 or 2, levels 1 super), see mvcuda_comp.cu --------
 // The pictures are device frames (tokens). The pel-1 super frame is the picture with replicated edges, read through
 // clamped coordinates; the pel-2 one (sharp = 2) adds the three Wiener sub-pel planes of the padded picture, made once per
 // device frame and kept with it (mvc::frame_subpel). Per-block tables are made by the host with mvtools' own code
 // (vectors, usable flags, weights).
-#define MVCUDA_MAX_DEGRAIN 10 // CudaMDegrain1..6 and CudaMDegrainN up to tr 10 (API 34)
+#define MVCUDA_MAX_DEGRAIN 10 // array size of MvCudaDegrainVectors (API layout since API 34); not the supported radius
+#define MVCUDA_DEGRAIN_TR_MAX 6 // largest radius the degrain kernels have (CudaMDegrain1..6, CudaMDegrainN tr 1 to 6)
 typedef struct
 {
   int blk_x, blk_y, ov_x, ov_y;  // luma block size and overlap
@@ -743,16 +770,15 @@ MVCUDA_API void *mvcuda_splat_ctx_create(const MvCudaSplatParams *p); // null: n
 MVCUDA_API void mvcuda_splat_ctx_free(void *ctx);
 MVCUDA_API int mvcuda_splat_ctx_has_source(void *ctx, int q);         // 1 when source picture q is on the device
 MVCUDA_API int mvcuda_splat_ctx_source(void *ctx, int q, const void *const planes[3], const int pitch_bytes[3]); // returns once staged
-// The in-between picture at phase d (0..1) between source pictures p and p + 1, as codes into host planes.
-// Needs the sources p - 1 (when p > 0) .. p + 2 (-4 when one is missing). d_adj (or null): the phase after the temporal
-// fallback (strength: Config::pull_strength, 0 = off; at a scene cut it is 0 or 1).
-MVCUDA_API int mvcuda_splat_ctx_frame(void *ctx, int p, double d, double strength, void *const out[3],
-  const int out_pitch_bytes[3], double *d_adj);
-// The same in two halves, so the caller can stage the next source picture while the device builds this frame:
-// frame_start queues the frame (returns after the temporal-fallback formula), frame_finish waits for the oldest started
-// frame and writes it (out null: dropped). mvcuda_splat_ctx_source may be called in between, and a second frame may be
-// started before the first is finished (the device builds it while the caller hands on the first; a third start drops
-// the oldest); frame_finish without a started frame returns -4.
+// The in-between picture at phase d (0..1) between source pictures p and p + 1, as codes into host planes, in two
+// halves, so the caller can stage the next source picture while the device builds this frame. Needs the sources p - 1
+// (when p > 0) .. p + 2 (-4 when one is missing). d_adj (or null): the phase after the temporal fallback (strength:
+// Config::pull_strength, 0 = off; at a scene cut it is 0 or 1). frame_start queues the frame (returns after the
+// temporal-fallback formula), frame_finish waits for the oldest started frame and writes it (out null: dropped). At a
+// scene cut no picture is built: frame_finish writes nothing and returns 1 (pass source p on) or 2 (source p + 1).
+// mvcuda_splat_ctx_source may be called in between, and a second frame may be started before the first is finished
+// (the device builds it while the caller hands on the first; a third start drops the oldest); frame_finish without a
+// started frame returns -4.
 MVCUDA_API int mvcuda_splat_ctx_frame_start(void *ctx, int p, double d, double strength, double *d_adj);
 MVCUDA_API int mvcuda_splat_ctx_frame_finish(void *ctx, void *const out[3], const int out_pitch_bytes[3]);
 // External vector sources (candidate clips): after mvcuda_splat_ctx_external (before the first source) the context runs
@@ -944,7 +970,7 @@ MVCUDA_API int mvcuda_conv_run(unsigned long long conv, const unsigned long long
 // (first field parity) xor f with the vertical program v[set][parity]. Plane set 0: luma (and all planes of 4:4:4 /
 // RGB), 1: the chroma planes of 4:2:2 / 4:2:0. The handle is run and freed with mvcuda_conv_run / mvcuda_conv_free;
 // out_fmt there gives the output size. The arrays are copied by create.
-#define MVCUDA_CONV_POLY_MAX_TAPS 64
+#define MVCUDA_CONV_POLY_MAX_TAPS 4096
 typedef struct
 {
   int n;          // output samples

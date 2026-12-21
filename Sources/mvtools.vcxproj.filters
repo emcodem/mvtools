@@ -80,6 +80,18 @@
     <ClCompile Include="MVShow.cpp">
       <Filter>Filters</Filter>
     </ClCompile>
+    <ClCompile Include="MDegrain_float.cpp">
+      <Filter>Filters</Filter>
+    </ClCompile>
+    <ClCompile Include="MDegrain_float_avx2.cpp">
+      <Filter>Filters</Filter>
+    </ClCompile>
+    <ClCompile Include="float16.cpp">
+      <Filter>Filters</Filter>
+    </ClCompile>
+    <ClCompile Include="float16_avx2.cpp">
+      <Filter>Filters</Filter>
+    </ClCompile>
     <ClCompile Include="MVSuper.cpp">
       <Filter>Filters</Filter>
     </ClCompile>
@@ -104,6 +116,9 @@
     <ClCompile Include="info.cpp" />
     <ClCompile Include="Interpolation.cpp" />
     <ClCompile Include="MaskFun.cpp" />
+    <ClCompile Include="MaskFun_flow.cpp" />
+    <ClCompile Include="MaskFun_avx2.cpp" />
+    <ClCompile Include="MaskFun_avx512b.cpp" />
     <ClCompile Include="MVClip.cpp" />
     <ClCompile Include="MVFilter.cpp" />
     <ClCompile Include="MVFrame.cpp" />
@@ -114,6 +129,7 @@
     <ClCompile Include="PlaneOfBlocks.cpp" />
     <ClCompile Include="SADFunctions.cpp" />
     <ClCompile Include="SimpleResize.cpp" />
+    <ClCompile Include="SimpleResize_avx2.cpp" />
     <ClCompile Include="Variance.cpp" />
     <ClCompile Include="VapourSynthEntry.cpp" />
     <ClCompile Include="Interface.cpp">
@@ -196,6 +212,12 @@
     </ClInclude>
     <ClInclude Include="MVShow.h">
       <Filter>Filters</Filter>
+    </ClInclude>
+    <ClInclude Include="float16.h">
+      <Filter>Include</Filter>
+    </ClInclude>
+    <ClInclude Include="MDegrain_float.h">
+      <Filter>Include</Filter>
     </ClInclude>
     <ClInclude Include="MVSuper.h">
       <Filter>Filters</Filter>

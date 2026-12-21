@@ -1,10 +1,10 @@
-"""Tests of nvencmv (CudaNVENCAnalyse): engine sanity, determinism, token input, formats, every option, fallback.
+"""Tests of nvencmv (CudaNVENCAnalyse): engine sanity, determinism, token input, formats, every option, no CPU fallback.
 
 python run_tests.py <bin folder with nvencmv.dll, mvtools2.dll, cudafilters.dll, mvtools_gpu.dll, mvtools_nvhw.dll> <clip> [--only regex]
 
 <clip>: any progressive video with detail that L-SMASH can open (the pictures for the synthetic shifts are cut from it),
 e.g. seg1_wires_pole.mp4. Needs ffmpeg with AviSynth+ input, numpy, and LSMASHSource.dll (path in NVENCMV_LSMASH, else
-LSMASHSource.dll in the bin folder). NVENC hardware (Pascal or newer) for everything but the fallback cases.
+LSMASHSource.dll in the bin folder). NVENC hardware (Pascal or newer) for everything but the no-GPU cases.
 """
 import argparse
 import hashlib
@@ -63,9 +63,9 @@ LAST_ERR = ['']
 
 
 def case(name, ok, info=''):
-    # a frame NVENC failed on gets MAnalyse's vectors silently (only a message): never a pass
+    # a frame NVENC failed on stops the script; its message on stderr is never a pass
     if 'NVENC failed' in LAST_ERR[0] and 'no GPU' not in name:
-        ok, info = False, 'fallback used: ' + LAST_ERR[0].strip()[-160:]
+        ok, info = False, 'NVENC failed: ' + LAST_ERR[0].strip()[-160:]
     LAST_ERR[0] = ''
     results.append((name, ok, info))
     print('%-44s %s  %s' % (name, 'PASS' if ok else 'FAIL', info), flush=True)
@@ -177,8 +177,8 @@ if want('stats'):
     rc, out, err = run('c = m.Trim(0, 5)\nreturn CudaNVENCAnalyse(c, channels="yuv", neighbours=true, stats="%s")' % sp)
     line = open(sp).read().split() if os.path.exists(sp) else []
     cnt = sum(int(x) for x in line[5:] if '=' not in x) if len(line) > 5 else 0
-    tail = [x for x in line if x.startswith('frames=') or x.startswith('manalyse_frames=')]
-    case('stats file', rc == 0 and cnt > 0 and tail == ['frames=5', 'manalyse_frames=0'], '%d cells counted, %s' % (cnt, ' '.join(tail)))
+    tail = [x for x in line if x.startswith('frames=')]
+    case('stats file', rc == 0 and cnt > 0 and tail == ['frames=5'], '%d cells counted, %s' % (cnt, ' '.join(tail)))
 
 # ---- into MVTools: MRecalculate, MFlowFps, MDegrain2, MCompensate accept the clip
 if want('chain'):
@@ -192,24 +192,21 @@ if want('chain'):
         rc, out, err = run(body + 'return %s.Prefetch(4)' % last)
         case(name, rc == 0 and len(out) > 0, err.strip()[-200:])
 
-# ---- fallback
+# ---- no CPU fallback, session arguments
 if want('fallback'):
     body = 'c = m.Trim(0, 5)\nreturn CudaNVENCAnalyse(c, isb=true, blksize=16, overlap=8)'
     rc, out, err = run(body, {'MVTOOLS_GPU_DISABLE': '1'})
-    case('no GPU, no fallback: error', rc != 0 or 'cuda_cpu_fallback' in err, err.strip()[-160:])
-    fb, e1 = md5('global cuda_cpu_fallback = true\n' + body, {'MVTOOLS_GPU_DISABLE': '1'})
-    ma, e2 = md5('c = m.Trim(0, 5)\nreturn MAnalyse(MSuper(c, pel=2, hpad=8, vpad=8, chroma=true), isb=true, delta=1, blksize=16, '
-                 'blksizeV=16, overlap=8, overlapV=8, truemotion=true, chroma=true, scaleCSAD=0)', {'MVTOOLS_GPU_DISABLE': '1'})
-    case('no GPU, cuda_cpu_fallback: = MAnalyse', fb is not None and fb == ma, '%s %s %s' % (fb, ma, e1 or e2))
+    case('no GPU: error', rc != 0 and 'NVENC cannot be used' in err, err.strip()[-160:])
     rc, out, err = run('global cuda_cpu_fallback = true\n' + body, {'MVTOOLS_GPU_DISABLE': '1'})
-    case('no GPU, cuda_cpu_fallback: logged', 'MAnalyse on the CPU for the whole clip' in err, err.strip()[-160:])
-    # per-frame fallback: every frame (5 with a reference) reported, summary at the end
-    rc, out, err = run(body, {'MVTOOLS_GPU_FORCE_FALLBACK': '1'})
-    LAST_ERR[0] = ''
-    lines = err.count("MAnalyse's vectors for this frame")
-    # every request counts (the host may ask for a frame twice): at least the 5 frames, and the summary agrees
-    case('no GPU per frame: every frame logged + summary', rc == 0 and lines >= 5 and '%d of %d frames used MAnalyse' % (lines, lines) in err,
-         '%d lines; %s' % (lines, err.strip().splitlines()[-1][:150] if err.strip() else ''))
+    case('no GPU, cuda_cpu_fallback: still an error', rc != 0 and 'NVENC cannot be used' in err, err.strip()[-160:])
+if want('sessions'):
+    for arg, what in (('sessions=0', 'sessions must be'), ('session_wait=-1', 'session_wait must be')):
+        rc, out, err = run('return CudaNVENCAnalyse(m.Trim(0, 5), %s)' % arg)
+        case('bad %s: error' % arg, rc != 0 and what in err, err.strip()[-160:])
+    # one session for 4 threads: the calls take turns (reset mode: same vectors as the default pool at Prefetch 1)
+    one, e1 = md5('return CudaNVENCAnalyse(m.Trim(0, 20), isb=true, sessions=1).Prefetch(4)')
+    ref, e2 = md5('return CudaNVENCAnalyse(m.Trim(0, 20), isb=true).Prefetch(1)')
+    case('sessions=1 at Prefetch 4 == default at Prefetch 1', one is not None and one == ref, '%s %s %s' % (one, ref, e1 or e2))
 
 bad = [r for r in results if not r[1]]
 print('\n%d/%d passed' % (len(results) - len(bad), len(results)))

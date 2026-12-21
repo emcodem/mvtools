@@ -1,6 +1,7 @@
-// Optional GPU backend: loads mvtools_cuda.dll (next to mvtools2.dll) at run time. No CUDA types or link
-// dependencies in this plugin; if the library, a device or a matching API version is missing, usable() is false and the
-// filters run their CPU code.
+// Optional GPU backend: loads the GPU library next to mvtools2 at run time (mvtools_gpu, Vulkan; mvtools_cuda with the
+// environment variable MVTOOLS_GPU_BACKEND=cuda). Only the library's plain C interface (cuda/mvcuda.h types), no link
+// dependencies; if the library, a device or a matching API version is missing, usable() is false and the filters run
+// their CPU code.
 
 #ifndef __MV_GPU_BACKEND__
 #define __MV_GPU_BACKEND__
@@ -100,19 +101,19 @@ public:
   // its producer makes it again (env: the caller's IScriptEnvironment). False when that fails.
   bool download_token(const MvCudaTokenHeader &h, void *const dst[3], const int dst_pitch[3], void *env);
 
-  // the token of a frame of a lite super clip (CudaMSuper of a token clip: the header at the picture position)
-  static bool lite_token(const PVideoFrame &f, const VideoInfo &super_vi, MvCudaTokenHeader &h);
   // the token of an ordinary token frame (the header at the start of the luma plane)
   static bool frame_token(const PVideoFrame &f, const VideoInfo &vi, MvCudaTokenHeader &h);
-  // f itself, or when it is a token frame its picture downloaded into a new frame (for CPU code); throws when the device
-  // frame cannot be made again
+  // f itself, or when it is a token frame its picture downloaded into a new frame with f's frame properties (for CPU
+  // code); throws when the device frame cannot be made again
   PVideoFrame resolve_frame(const PVideoFrame &f, const VideoInfo &vi, IScriptEnvironment *env);
+  // whether env has the interface version 8 calls (NewVideoFrameP: frame properties)
+  static bool has_v8(IScriptEnvironment *env);
   // writes a token header into the start of the luma plane of a new frame; the rest of the frame is left untouched
   // (not even cleared: a token frame costs no memory traffic beyond the header)
   static void write_token(PVideoFrame &dst, const MvCudaTokenHeader &h);
 
-  // One input picture of a GPU call (usage rule: token frames in -> token frames out,
-  // normal frames in -> normal frames out): a device frame already (token), or a host picture that with_inputs uploads
+  // One input picture of a GPU call (GPU filters always return token frames; end the GPU part with CudaDownload):
+  // a device frame already (token), or a host picture that with_inputs uploads
   // once under a content key (the clip and the frame number), shared by every GPU filter reading that picture.
   struct Input
   {
@@ -125,7 +126,10 @@ public:
   };
   // The picture of frame f of the super clip `clip` (CudaMSuper or MSuper: level 0 inside the padding; a token
   // frame's header at the picture position) as the input of frame n. False for formats the device cannot take.
-  static bool super_input(const PVideoFrame &f, const VideoInfo &super_vi, const void *clip, int n, Input &in);
+  // need_chroma: the caller reads the chroma planes (MDegrain, MCompensate, MFlowFps); a lite super with chroma=false
+  // then uploads them too (same key: the library serves a later luma-only request from it), the searches (false) upload its luma only.
+  static bool super_input(const PVideoFrame &f, const VideoInfo &super_vi, const void *clip, int n, Input &in,
+    bool need_chroma = false);
   // the same for frame n of an ordinary clip (a token frame's header at the start of the luma plane)
   static bool frame_input(const PVideoFrame &f, const VideoInfo &vi, const void *clip, int n, Input &in);
 
@@ -141,6 +145,21 @@ public:
     bool pinned[64] = {};
     if (count > 64)
       return -4;
+    // the pins are released on every way out, also when a regeneration or op throws (a pin left behind keeps the
+    // device frame from ever being evicted)
+    struct Unpin
+    {
+      GpuBackend &g;
+      const unsigned long long *tk;
+      const bool *pinned;
+      int count;
+      ~Unpin()
+      {
+        for (int i = 0; i < count; i++)
+          if (pinned[i])
+            g.token_unpin(tk[i]);
+      }
+    } unpin{ *this, tk, pinned, count };
     for (int i = 0; i < count; i++)
     {
       if (in[i].host)
@@ -182,14 +201,8 @@ public:
       }
     if (rc == 0)
       rc = op(tk);
-    for (int i = 0; i < count; i++)
-      if (pinned[i])
-        token_unpin(tk[i]);
     return rc;
   }
-
-  // copies the device frame h (made by this thread a moment ago, so still reachable) into the planes of dst; false on failure
-  bool download_frame(const MvCudaTokenHeader &h, PVideoFrame &dst, const VideoInfo &vi);
 
   // A frame a Cuda* filter computed on the CPU (per-frame fallback) as a device frame of producer / frame n, so that the
   // filter's output stays a token clip and a consumer that finds it evicted asks the producer again. f is a normal frame
@@ -208,10 +221,15 @@ public:
   static bool force_fallback(); // MVTOOLS_GPU_FORCE_FALLBACK: every GPU call reports "use the CPU" (test of the fallback paths)
 
   // identifier of the content of frame n of the clip c (same clip object and frame number = same pixels), for the
-  // library's super frame cache
+  // library's super frame cache. A clip object can be freed and a new clip made at the same address while other GPU
+  // filters keep the cache alive (filters made at run time, a second script in the same process): the key also holds
+  // a generation that add_user moves on when keys were handed out since the last move, so a key made before a filter
+  // was created never names a picture of a clip that filter reads. While no frame was requested yet (a script being
+  // loaded) the generation stays 0 and the key is the plain clip / frame hash.
   static unsigned long long frame_key(const void *clip, int n);
 
-  // filters that use the GPU register here; when the last one is gone the library's frame cache is dropped
+  // filters that use the GPU register here (in their constructor, before any frame_key of theirs); when the last one is
+  // gone the library's frame cache is dropped
   void add_user();
   void remove_user();
 

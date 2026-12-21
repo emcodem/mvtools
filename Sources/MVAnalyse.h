@@ -202,7 +202,7 @@ protected:
   MVGroupOfFrames *_pr_gof[2];
   int pglobal_coarse; // global penalty on the coarse levels (pglobal: finest level)
   // built-in zero predictor clip (przero_radius > 0): made per frame into _prz_frame from the super frames of the current
-  // frame and its neighbours (loaded into _prz_nb), see make_przero
+  // frame and its neighbours (loaded into _prz_nb), see make_przero (false: no frame to average, no zero predictor)
   int _prz_radius;
   std::vector<MVGroupOfFrames *> _prz_nb;
   bool make_przero(int nsrc, int nref, IScriptEnvironment *env, PVideoFrame &out);

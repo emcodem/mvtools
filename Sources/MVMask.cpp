@@ -28,6 +28,7 @@
 #include "PlaneExtend.h"
 
 #include <cmath>
+#include <vector>
 //#include <intrin.h>
 
 
@@ -50,7 +51,12 @@ MVMask::MVMask(
   fMaskNormFactor2 = fMaskNormFactor*fMaskNormFactor;
   
   // base: YY12 luma+chroma 8x8 -> 2, proportionally bigger with ((1<<bits_per_pixel)-8) and (nBlkSizeX*nBlkSizeY)
-  fSADMaskNormFactor = (double)mvClip.GetThSCD1() / nSCD1 / 3 * 8*8 * 2; // 2.7.17.22 correction for YV16/YV24 (4:2:2/4:4:4)
+  // The SAD scale of the format (bit depth, block size, chroma part; 2.7.17.22 correction for YV16/YV24), taken from
+  // the scaling of a fixed 8x8 8 bit reference SAD. 2.7.17.22-2.7.49 it was the scaled thSCD1 / thSCD1, which
+  // depends on thSCD1: thSCD1 > 16320 is clamped before the scaling (e.g. 99999 to switch off the scene change
+  // detection made the mask about 4x stronger), thSCD1=0 gave 0 / 0.
+  constexpr sad_t sadRef = 8 * 8 * 255;
+  fSADMaskNormFactor = (double)mvClip.ScaleSADFrom8x8(sadRef) / sadRef / 3 * 8*8 * 2;
 
 //	nLengthMax = pow((double(ml),gm);
 
@@ -60,6 +66,8 @@ MVMask::MVMask(
   fHalfGamma = fGamma*0.5f;
 
   kind = _kind; // inplace of showsad
+  if (kind < 0 || kind > 5)
+    env->ThrowError("MMask: kind must be 0 to 5");
 
   if (_time100 < 0 || _time100 > 100)
     env->ThrowError("MMask: time must be 0.0 to 100.0");
@@ -69,6 +77,12 @@ MVMask::MVMask(
   // target format is independent from the vector clip's original format
   maskclip_bits_per_pixel = vi.BitsPerComponent();
   maskclip_pixelsize = vi.ComponentSize();
+  half_flag = vi.IsFloat16();
+  if (half_flag) {
+    maskclip_bits_per_pixel = 32;
+    maskclip_pixelsize = sizeof(float);
+    vi_work = ClipFnc::float_twin(vi);
+  }
 
   if (kind == 5 && !chroma)
     env->ThrowError("MMask: input clip cannot be greyscale for kind=5");
@@ -77,7 +91,8 @@ MVMask::MVMask(
     env->ThrowError("MMask: input clip must be planar or YUY2");
 
   nSceneChangeValue = (Ysc < 0) ? 0 : ((Ysc > 255) ? 255 : Ysc); // for 8 bit masks
-  nSceneChangeValue16 = nSceneChangeValue == 255 ? ((1 << maskclip_bits_per_pixel) - 1) : nSceneChangeValue << (maskclip_bits_per_pixel - 8); // keep 255 to max_pixel_value, otherwise shift
+  // 10-16 bit: full scale, as the mask itself (StretchMask: 255 -> max_pixel_value)
+  nSceneChangeValue16 = (uint16_t)StretchMask(nSceneChangeValue, StretchMaskMul(maskclip_bits_per_pixel));
 
   smallMask = new unsigned char[nBlkX * nBlkY];
   smallMaskV = new unsigned char[nBlkX * nBlkY];
@@ -95,7 +110,7 @@ MVMask::MVMask(
     env->ThrowError("MMask: input clip width is too small");
   if (!edge_ext && maskclip_nHeight < nHeightB)
     env->ThrowError("MMask: input clip height is too small");
-  vi_ext = vi;
+  vi_ext = half_flag ? vi_work : vi;
   vi_ext.width = std::max(maskclip_nWidth, nWidthB);
   vi_ext.height = std::max(maskclip_nHeight, nHeightB);
 
@@ -111,7 +126,7 @@ MVMask::MVMask(
       if ((nWidthB % (1 << maskclip_xLogRatioUV) != 0) || (nHeightB % (1 << maskclip_yLogRatioUV) != 0))
         env->ThrowError("MMask: input clip width or height is not appropriate for subsampling");
 
-      nHeightUV = nHeight >> maskclip_yLogRatioUV;
+      nHeightUV = maskclip_nHeight >> maskclip_yLogRatioUV; // the output (input clip) size, as the luma and the width
       nWidthUV = maskclip_nWidth >> maskclip_xLogRatioUV;
       nHeightBUV = nHeightB >> maskclip_yLogRatioUV;
       nWidthBUV = nWidthB >> maskclip_xLogRatioUV;
@@ -156,6 +171,44 @@ unsigned char MVMask::Length(VECTOR v, unsigned char pel)
   return (unsigned char)((l > 255) ? 255 : l);
 }
 
+// 8 bit mask value -> 32 bit float pixel: v/255 in every plane, a mask is 0..1 in the U/V planes as well (it has
+// no chroma meaning there; kind=3..5 have their zero vector at 0.5, as at 128 for 8 bit).
+static inline float mask_to_float(int v)
+{
+  return v * (1.0f / 255.0f); // as ConvertBits(32, fulls=true): x * (1/255)
+}
+
+// 32 bit float output of one mask plane. The mask is built as the 8 bit one (the same upsizer, then the columns
+// right of the block grid width wB and the rows below the grid height hB repeat the last ones) in t, then
+// converted to float. t: max(w, wB) * max(h, hB) bytes. A plain pointer, not the std::vector: with a vector
+// reference the compiler cannot rule out that the float stores change the vector's data pointer (aliasing).
+static void upsize_mask_plane_float(SimpleResize* upsizer, const unsigned char* smallMask, int nBlkX,
+  BYTE* pDst, int nDstPitch, int wB, int hB, int w, int h, uint8_t* t)
+{
+  // edge blocks (edge_ext): the target frame has the block grid size, bigger than the clip
+  w = std::max(w, wB);
+  h = std::max(h, hB);
+  upsizer->SimpleResizeDo_uint8(t, wB, hB, w, smallMask, nBlkX, nBlkX);
+  for (int y = 0; y < hB; y++)
+    for (int x = wB; x < w; x++)
+      t[y * w + x] = t[y * w + wB - 1];
+  for (int y = hB; y < h; y++)
+    std::copy(t + (hB - 1) * w, t + hB * w, t + y * w);
+  for (int y = 0; y < h; y++) {
+    float* d = reinterpret_cast<float*>(pDst + y * nDstPitch);
+    for (int x = 0; x < w; x++)
+      d[x] = mask_to_float(t[y * w + x]);
+  }
+}
+
+// Fills a 32 bit float plane with an 8 bit mask value (scene change).
+static void fill_mask_plane_float(BYTE* pDst, int nDstPitch, int w, int h, int v)
+{
+  const float f = mask_to_float(v);
+  for (int y = 0; y < h; y++)
+    std::fill_n(reinterpret_cast<float*>(pDst + y * nDstPitch), w, f);
+}
+
 /*
 unsigned char MVMask::SAD(unsigned int s)
 {
@@ -171,6 +224,14 @@ PVideoFrame __stdcall MVMask::GetFrame(int n, IScriptEnvironment* env)
   if (needSrcFrame)
     src = child->GetFrame(n, env);
   PVideoFrame dst = has_at_least_v8 && needSrcFrame ? env->NewVideoFrameP(vi, &src) : env->NewVideoFrame(vi); // frame property support
+  // half: the source widened, the float work frame (with the frame properties), rounded at the end
+  PVideoFrame dstHalf;
+  if (half_flag) {
+    if (needSrcFrame)
+      src = ClipFnc::widen_half_frame(src, vi_work, env, cpuFlags);
+    dstHalf = dst;
+    dst = has_at_least_v8 ? env->NewVideoFrameP(vi_work, &dstHalf) : env->NewVideoFrame(vi_work);
+  }
   // edge_ext: the mask is written onto a frame of the block grid size, cropped into dst at the end.
   // A reference, not a copy: a second PVideoFrame of dst would make it non-writable.
   PVideoFrame dstExt;
@@ -225,9 +286,11 @@ PVideoFrame __stdcall MVMask::GetFrame(int n, IScriptEnvironment* env)
 
   PVideoFrame mvn = mvClip.GetFrame(n, env);
   mvClip.Update(mvn, env);
-#if defined(INTEL_INTRINSICS) && !defined(_M_X64)
-  _mm_empty();
-#endif
+
+  // 8 bit work plane of the 32 bit float output, luma size (the biggest plane; edge_ext: the block grid size)
+  std::vector<uint8_t> tmpMask;
+  if (maskclip_pixelsize == 4)
+    tmpMask.resize((size_t)std::max(maskclip_nWidth, nWidthB) * std::max(maskclip_nHeight, nHeightB));
 
   if (mvClip.IsUsable())
   {
@@ -296,8 +359,15 @@ PVideoFrame __stdcall MVMask::GetFrame(int n, IScriptEnvironment* env)
             for (int w = nWidthB; w < maskclip_nWidth; w++)
               *(uint16_t *)(pDst[0] + h*nDstPitches[0] + w*maskclip_pixelsize) = *(uint16_t *)(pDst[0] + h*nDstPitches[0] + (nWidthB - 1) * maskclip_pixelsize);
       }
-      for (int y = nHeightB; y < maskclip_nHeight; y++)
-        env->BitBlt(pDst[0] + y*nDstPitches[0], nDstPitches[0], pDst[0] + (nHeightB - 1)*nDstPitches[0], nDstPitches[0], maskclip_nWidth*maskclip_pixelsize, 1);
+      else {
+        // 32 bit float: fills the whole plane (right and bottom included)
+        upsize_mask_plane_float(upsizer, smallMask, nBlkX, pDst[0], nDstPitches[0], nWidthB, nHeightB,
+          maskclip_nWidth, maskclip_nHeight, tmpMask.data());
+      }
+      if (maskclip_pixelsize != 4) {
+        for (int y = nHeightB; y < maskclip_nHeight; y++)
+          env->BitBlt(pDst[0] + y*nDstPitches[0], nDstPitches[0], pDst[0] + (nHeightB - 1)*nDstPitches[0], nDstPitches[0], maskclip_nWidth*maskclip_pixelsize, 1);
+      }
       // replicate last valid bottom line. pre 2.7.19.22: possible garbage
       //env->BitBlt(pDst[0] + nHeightB*nDstPitches[0], nDstPitches[0], pDst[0] + (nHeightB - 1)*nDstPitches[0], nDstPitches[0], nWidth*pixelsize, nHeight - nHeightB);
     }
@@ -319,6 +389,13 @@ PVideoFrame __stdcall MVMask::GetFrame(int n, IScriptEnvironment* env)
               *(pDst[2] + h*nDstPitches[2] + w) = *(pDst[2] + h*nDstPitches[2] + nWidthBUV - 1);
             }
       }
+      else if (maskclip_pixelsize == 4) {
+        // 32 bit float, the whole planes (right and bottom included)
+        upsize_mask_plane_float(upsizerUV, smallMask, nBlkX, pDst[1], nDstPitches[1], nWidthBUV, nHeightBUV,
+          nWidthUV, nHeightUV, tmpMask.data());
+        upsize_mask_plane_float(upsizerUV, kind == 5 ? smallMaskV : smallMask, nBlkX, pDst[2], nDstPitches[2],
+          nWidthBUV, nHeightBUV, nWidthUV, nHeightUV, tmpMask.data());
+      }
       else {
         // chroma
         upsizerUV->SimpleResizeDo_uint8_to_uint16(pDst[1], nWidthBUV, nHeightBUV, nDstPitches[1], smallMask, nBlkX, nBlkX, maskclip_bits_per_pixel);
@@ -335,10 +412,12 @@ PVideoFrame __stdcall MVMask::GetFrame(int n, IScriptEnvironment* env)
               *(uint16_t *)(pDst[2] + h*nDstPitches[2] + w*maskclip_pixelsize) = *(uint16_t *)(pDst[2] + h*nDstPitches[2] + (nWidthBUV - 1)*maskclip_pixelsize);
             }
       }
-      for (int y = nHeightBUV; y < nHeightUV; y++)
-      {
-        env->BitBlt(pDst[1] + y*nDstPitches[1], nDstPitches[1], pDst[1] + (nHeightBUV - 1)*nDstPitches[1], nDstPitches[1], nWidthUV*maskclip_pixelsize, 1);
-        env->BitBlt(pDst[2] + y*nDstPitches[2], nDstPitches[2], pDst[2] + (nHeightBUV - 1)*nDstPitches[2], nDstPitches[2], nWidthUV*maskclip_pixelsize, 1);
+      if (maskclip_pixelsize != 4) {
+        for (int y = nHeightBUV; y < nHeightUV; y++)
+        {
+          env->BitBlt(pDst[1] + y*nDstPitches[1], nDstPitches[1], pDst[1] + (nHeightBUV - 1)*nDstPitches[1], nDstPitches[1], nWidthUV*maskclip_pixelsize, 1);
+          env->BitBlt(pDst[2] + y*nDstPitches[2], nDstPitches[2], pDst[2] + (nHeightBUV - 1)*nDstPitches[2], nDstPitches[2], nWidthUV*maskclip_pixelsize, 1);
+        }
       }
     }
     // replicate last valid bottom line. pre 2.7.19.22: possible garbage
@@ -356,11 +435,17 @@ PVideoFrame __stdcall MVMask::GetFrame(int n, IScriptEnvironment* env)
         MemZoneSet(pDst[0], nSceneChangeValue, maskclip_nWidth, maskclip_nHeight, 0, 0, nDstPitches[0]);
       else if(maskclip_pixelsize == 2)
         MemZoneSet16((uint16_t *)pDst[0], nSceneChangeValue16, maskclip_nWidth, maskclip_nHeight, 0, 0, nDstPitches[0]);
+      else
+        fill_mask_plane_float(pDst[0], nDstPitches[0], maskclip_nWidth, maskclip_nHeight, nSceneChangeValue);
     }
     if (chroma) {
       if (maskclip_pixelsize == 1) {
         MemZoneSet(pDst[1], nSceneChangeValue, nWidthUV, nHeightUV, 0, 0, nDstPitches[1]);
         MemZoneSet(pDst[2], nSceneChangeValue, nWidthUV, nHeightUV, 0, 0, nDstPitches[2]);
+      }
+      else if (maskclip_pixelsize == 4) {
+        fill_mask_plane_float(pDst[1], nDstPitches[1], nWidthUV, nHeightUV, nSceneChangeValue);
+        fill_mask_plane_float(pDst[2], nDstPitches[2], nWidthUV, nHeightUV, nSceneChangeValue);
       }
       else {
         MemZoneSet16((uint16_t *)pDst[1], nSceneChangeValue16, nWidthUV, nHeightUV, 0, 0, nDstPitches[1]);
@@ -377,6 +462,11 @@ PVideoFrame __stdcall MVMask::GetFrame(int n, IScriptEnvironment* env)
     crop_frame_into(dst, dstExt, maskclip_nWidth, maskclip_nHeight, chroma ? 3 : 1, log_x, log_y, maskclip_pixelsize, env);
   }
 
+  if (half_flag) {
+    if (has_at_least_v8) env->copyFrameProps(dst, dstHalf);
+    ClipFnc::narrow_to_half(dstHalf, dst, vi, cpuFlags);
+    dst = dstHalf;
+  }
   ClipFnc::copy_alpha_from(dst, child, n, vi, env);
   return dst;
 }

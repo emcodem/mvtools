@@ -6,8 +6,8 @@
 #   (tools/slang_spv.py). MVTOOLS_VULKAN_SLANG lists the kernel files; MVTOOLS_VULKAN_PRECISE those of exact variants
 #   (no a * b + c contraction, as -fmad=false in the CUDA build).
 # - Host code: the shared host sources of Sources/cuda, compiled as C++ against the Vulkan backend of mvg (mvg_vk.cpp,
-#   CUDA-runtime names in compat/cuda_runtime.h). Sources that still hold hand-written CUDA kernels are compiled from a
-#   host-only copy (tools/cuda_host_only.py).
+#   CUDA-runtime names in compat/cuda_runtime.h). Sources with CUDA device code (the last hand-written kernel, device
+#   helpers, __global__ declarations) are compiled from a host-only copy (tools/cuda_host_only.py).
 # - Vulkan: headers and volk (the loader is opened at run time; no Vulkan SDK needed at run time or build time), from
 #   MVTOOLS_VULKAN_ROOT (a folder with Vulkan-Headers/ and volk/) or fetched.
 cmake_minimum_required(VERSION 3.20)
@@ -53,7 +53,7 @@ set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample;nvh
   "kernel files compiled with -fp-mode precise (exact variants)")
 file(GLOB _slang_modules CONFIGURE_DEPENDS "${_slang_dir}/mvc_*.slang")
 
-# the CUDA launchers include the slangc CUDA output of their module (MVC_SLANG); empty here: the kernels are SPIR-V
+# the CUDA launchers include the slangc CUDA output of their module; empty here: the kernels are SPIR-V
 file(GLOB _slang_all CONFIGURE_DEPENDS "${_slang_dir}/*.slang")
 foreach(_src IN LISTS _slang_all)
   get_filename_component(_name "${_src}" NAME_WE)
@@ -63,9 +63,9 @@ foreach(_src IN LISTS _slang_all)
 endforeach()
 
 # ---- host code: the shared sources of Sources/cuda as C++ -----------------------------------------------------------------
-# headers with hand-written kernels (host-only copies next to the units that include them)
+# headers and shared sources the units include (host-only copies next to the units that include them)
 set(_host_headers mvcuda_splat.cuh mvcuda_splat_me.cuh mvcuda_splat_mo.cuh mvcuda_splat_ctx.cuh
-  mvcuda_analyse.cu mvcuda_super.cu mvcuda_recalc.cu mvcuda_flow.cu mvcuda_refine.cuh mvcuda_vec4.cuh
+  mvcuda_analyse.cu mvcuda_super.cu mvcuda_recalc.cu mvcuda_flow.cu mvcuda_refine.cuh
   mvc_slang_prelude_search.h mvc_slang_prelude_nnedi3.h mvcuda_nvenc_vec.cu mvcuda_nvof_vec.cu mvc_slang_prelude_bm3d.h)
 # units: device frames and pools, SplatFps (both variants) and the Slang launchers of SplatFps
 # + the frame pipeline and the search (QTGMC chain) + the encoder motion estimation and the optical flow accelerator (the
@@ -106,8 +106,9 @@ add_library(mvtools_gpu SHARED mvgpu_api.cpp mvg_nvhw.cpp ${_host_srcs})
 set(_tables)
 foreach(_name IN LISTS MVTOOLS_VULKAN_SLANG)
   set(_p)
-  # conv (CudaConvolution) is always exact: its output is bit-identical with the plugin's CPU engine
-  if(_name IN_LIST MVTOOLS_VULKAN_PRECISE OR _name STREQUAL "conv")
+  # conv (CudaConvolution) and flow (CudaMFlowFps: float upsizing and blends) are always exact: their output is
+  # bit-identical with the plugin's CPU code
+  if(_name IN_LIST MVTOOLS_VULKAN_PRECISE OR _name STREQUAL "conv" OR _name STREQUAL "flow")
     set(_p PRECISE)
   endif()
   set(_f)
@@ -134,7 +135,7 @@ endforeach()
 mvg_vk_kernels(mvtools_gpu vk_selftest "${CMAKE_CURRENT_SOURCE_DIR}/vk_selftest.slang" "${_slang_dir}" DEPENDS ${_slang_all})
 mvg_vk_backend(mvtools_gpu ${_tables} vk_selftest)
 target_include_directories(mvtools_gpu PRIVATE "${_stub_dir}" "${CMAKE_CURRENT_SOURCE_DIR}/../nvhw")
-target_compile_definitions(mvtools_gpu PRIVATE MVC_SLANG MVCUDA_EXPORTS)
+target_compile_definitions(mvtools_gpu PRIVATE MVCUDA_EXPORTS)
 set_target_properties(mvtools_gpu PROPERTIES
   CXX_STANDARD 17
   CXX_STANDARD_REQUIRED ON

@@ -30,7 +30,7 @@ namespace mvc_slang_flow
   bool occ(dim3 g, dim3 b, cudaStream_t st, const void *tmp, const int *vec, SmallArgs a, int *acc, int time256,
     int step_x, int step_y, double occ_norm);
   void occ_pack(dim3 g, dim3 b, cudaStream_t st, const int *acc, SmallArgs a, const void *tmp, unsigned char *mask);
-  // esize: bytes per sample (1 or 2); false: pel not 1, 2 or 4
+  // esize: bytes per sample (1 or 2); false: pel not 1, 2 or 4, or no device table
   bool flow(dim3 g, dim3 b, cudaStream_t st, int esize, const FlowLaunch &l);
   void mat_vec(dim3 g, dim3 b, cudaStream_t st, const void *tmp, const short *small, int new_w, int new_h, int old_w,
     int old_h, int real_w, int real_h, int lp, int pitch, short *out, bool is_x);

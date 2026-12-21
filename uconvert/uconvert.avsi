@@ -1,6 +1,6 @@
 # UConvert - one AviSynth+ entry point for source, deinterlacing, frame-rate conversion and scaling.
 # Tests: tests\run_tests.py and tests\run_matrix.py (their media sit outside the repo, see tests\ucdata.py).
-# Design and decision tables: DESIGN.md.
+# Chain decisions: deinterlace by input scan, scale to the target raster, frame-rate conversion none / drop / repeat / mc.
 #
 #   UConvert(file, out_h, out_w, out_interlace, out_rate_nom, out_rate_den, ...)
 #   UConvertClip(clip, out_h, out_w, out_interlace, out_rate_nom, out_rate_den, ...)   (same, for an opened clip)
@@ -14,6 +14,8 @@
 # interlace step (CudaConvolution) run on an NVIDIA GPU. Without a usable GPU UConvert stops with an error; gpu=false
 # runs the CPU chain (QTGMC, MVTools MBlockFps, mt_convolution). Inside the GPU chain, single stages that have no GPU
 # path for a format (e.g. greyscale or alpha in QTGMC) run on the CPU with the same result (cuda_cpu_fallback).
+# A GPU call sets global cuda_cpu_fallback = true for the rest of the script: AviSynth+ creates further instances of
+# the filters at a later Prefetch and they must decide the same way. The QTGMC switches (QTGMC_gpu ...) are restored.
 #
 # Required plugins: MxfSource, LSMASHSource, ffms2, MVTools fork slang-port (mvtools2 + mvtools_gpu + mvtools_nvhw + avstp, cudafilters,
 # splatfps; one build, one folder), CudaConvolution 0.10+, masktools2, RgTools, plugins_JPSDR, NNEDI3CL, avsresize,
@@ -33,7 +35,9 @@ global uc_interlace_preset = ""
 global uc_interlace_preset_kernel = "43 -195 -765 4211 9796 4211 -765 -195 43"   # the factor-1 taps of uc_interlace_preset
 
 # GPU QTGMC motion vectors from the NVIDIA optical flow accelerator (faster, not identical to the CPU search).
-# false: the GPU wavefront search (exact against the CPU MAnalyse with meander=false, mt=false).
+# false: QTGMC's own GPU search, by default the tile search CudaMAnalyseP (fast, no CPU twin, not identical to the CPU
+# search); with global QTGMC_searchp = false the wavefront search CudaMAnalyse, identical to CPU QTGMC with
+# global QTGMC_cpu_wave = true (MAnalyse meander=false, mt=false).
 global uc_qtgmc_nvof = false
 
 # GPU frame-rate conversion: CudaSplatFps candidates from the NVIDIA optical flow accelerator (CudaNVOFAnalyse via
@@ -52,6 +56,7 @@ global uc_frc_nvenc = false
 global uc_index_dir = ""
 
 # QTGMC preset of the deinterlacer (both chains). "Super Fast" is about 1.5x faster on the GPU chain, at lower quality.
+# "Very Slow" and "Placebo" also need FFT3DFilter or neo_fft3d (+ FFTW), which UConvert's plugin set does not load.
 global uc_qtgmc_preset = "Fast"
 
 # Kernels of the scale step: an AviSynth+ core resizer, optionally followed by its own arguments after a comma
@@ -64,11 +69,13 @@ global uc_scale_down_v = "Spline36Resize"
 # vertical downscaling for interlaced output (the interlace step's vertical low-pass filter follows it)
 global uc_scale_down_v_interlaced = "Spline36Resize"
 
-# GPU chain, progressive input at the output's field rate, interlaced output (e.g. UHD 50p -> 1080i25): CudaConvolution
-# scales and interlaces in ONE step with uc_cc_preset (balanced_halfup.json: the balanced preset of CudaConvolution with
-# round_half_up; factor 2 per axis = the measured UHD -> HD filter, other integer factors 1..8 designed). Used where
-# eligible (no frame-rate conversion, no crop or borders, 4:2:2 / 4:4:4 / planar RGB, no alpha, up to 16 bit);
-# everything else runs the separate scale and interlace steps. false: always the separate steps.
+# GPU chain, pictures at the output's field rate (progressive input, or interlaced input after deinterlacing),
+# interlaced output (e.g. UHD 50p -> 1080i25): CudaConvolution scales and interlaces in ONE step with uc_cc_preset
+# (balanced_halfup.json: the balanced preset of CudaConvolution with round_half_up; factor 2 per axis = the measured
+# UHD -> HD filter, other integer factors 1..8 designed). Used where eligible (no frame-rate conversion, no crop or
+# borders, 4:2:2 / 4:4:4 / planar RGB, no alpha, 8 / 10 / 12 / 16 bit, the default interlace filter: uc_interlace_kernel
+# and uc_interlace_preset unchanged); everything else runs the separate scale and interlace steps. false: always the
+# separate steps.
 global uc_cc_onestep = true
 global uc_cc_preset = uc_dir + "balanced_halfup.json"
 
@@ -130,19 +137,30 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
     # ---- display window (MxfSource: MxfDisplayLeft/Top/Width/Height, set only when the MXF picture descriptor's
     # display rectangle is smaller than the frame, e.g. the 32 VBI lines of D-10 720x608): cropped to it, so the
     # SAR applies to the picture alone. Not when the output has the full frame's size (D-10 -> D-10 stays intact).
+    # The window is rounded inward to the chroma subsampling and, for interlaced input, to whole line pairs (4:2:0:
+    # line quadruples, its chroma lines alternate between the fields too), so the crop keeps the field order.
+    scan = Defined(scan_in) ? LCase(scan_in) : uc_ScanOf(c)
+    Assert(scan == "p" || scan == "tff" || scan == "bff", "UConvert: scan_in must be 'p', 'tff' or 'bff'")
     win = propGetType(c, "MxfDisplayHeight") == 1 && !(c.Width == out_w && c.Height == out_h)
     wl = win ? propGetInt(c, "MxfDisplayLeft") : 0
     wt = win ? propGetInt(c, "MxfDisplayTop") : 0
     ww = win ? propGetInt(c, "MxfDisplayWidth") : c.Width
     wh = win ? propGetInt(c, "MxfDisplayHeight") : c.Height
     win = win && wl >= 0 && wt >= 0 && ww > 0 && wh > 0 && wl + ww <= c.Width && wt + wh <= c.Height
+    gh = c.IsYV411 ? 4 : c.Is420 || c.Is422 || c.IsYUY2 ? 2 : 1
+    gv = (scan == "p" ? 1 : 2) * (c.Is420 ? 2 : 1)
+    wr = win ? (wl + ww) / gh * gh : 0
+    wb = win ? (wt + wh) / gv * gv : 0
+    wl = win ? (wl + gh - 1) / gh * gh : wl
+    wt = win ? (wt + gv - 1) / gv * gv : wt
+    ww = win ? wr - wl : ww
+    wh = win ? wb - wt : wh
+    win = win && ww > 0 && wh > 0
     crop_plan = win ? " | crop=" + string(ww) + "x" + string(wh) + "+" + string(wl) + "+" + string(wt) : ""
     c = win ? c.Crop(wl, wt, ww, wh) : c
 
     # ---- probe (caller overrides win); a missing or invalid input SAR counts as square pixels
     src = c
-    scan = Defined(scan_in) ? LCase(scan_in) : uc_ScanOf(c)
-    Assert(scan == "p" || scan == "tff" || scan == "bff", "UConvert: scan_in must be 'p', 'tff' or 'bff'")
     sar_n = Defined(sar_num) ? sar_num : uc_PropInt(c, "_SARNum", 1)
     sar_d = Defined(sar_den) ? sar_den : uc_PropInt(c, "_SARDen", 1)
     sar_ok = sar_n > 0 && sar_d > 0
@@ -188,7 +206,7 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
     pre_scale = sc_w * sc_h < c.Width * c.Height
     scale_plan = " | scale=" + string(sc_w) + "x" + string(sc_h) + " in " + string(out_w) + "x" + string(out_h)
 
-    # ---- temporal plan (decision tables in DESIGN.md; all rates as num/den)
+    # ---- temporal plan (rate decision: none, drop or repeat for integer ratios, else mc; all rates as num/den)
     i_in = scan != "p"
     i_out = oi != ""
     r_n = i_in ? 2 * c.FrameRateNumerator : c.FrameRateNumerator
@@ -215,8 +233,12 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
         global cuda_cpu_fallback = true   # GPU present: only stages without a GPU path for the format use the CPU
     }
     mc_gpu = gpu && frc == "mc"
+    # one-step scale + interlace: only with the default interlace filter (uc_cc_preset holds the balanced taps; a
+    # changed uc_interlace_kernel / uc_interlace_preset runs the separate steps) and the bit depths CudaConvolution takes
     onestep = gpu && uc_cc_onestep && i_out && frc == "none" && !half && spatial && sc_w == out_w && sc_h == out_h &&
-    \         s_w == c.Width && s_h == c.Height && !c.HasAlpha && !c.IsY && !c.Is420 && bits <= 16 &&
+    \         s_w == c.Width && s_h == c.Height && !c.HasAlpha && !c.IsY && !c.Is420 &&
+    \         (bits == 8 || bits == 10 || bits == 12 || bits == 16) &&
+    \         uc_interlace_kernel != "" && uc_interlace_preset == "" && uc_interlace_kernel == uc_interlace_preset_kernel &&
     \         c.Width % out_w == 0 && c.Height % out_h == 0 && c.Width / out_w <= 8 && c.Height / out_h <= 8
     # tok: c may hold GPU token frames (GPU chain: QTGMC's output, the Cuda resizers). Only Cuda* filters,
     # CudaConvolution and CudaDownload read them; CudaDownload goes in front of every CPU step (it passes normal
@@ -356,7 +378,8 @@ function uc_Source(string file, string "source", string "cachedir")
         }
     }
     if (kind == "ffms2") {
-        c = uc_FFIndexed(file, ff) && ff != "" ? FFVideoSource(file, cachefile=ff) : FFVideoSource(file, cache=false)
+        uc_FFIndex(file, ff)
+        c = ff != "" ? FFVideoSource(file, cachefile=ff) : FFVideoSource(file, cache=false)
         a = uc_FFAudio(file, ff)
         c = IsClip(a) ? AudioDub(c, a) : c
         info = "video=ffms2 audio=" + (IsClip(a) ? "ffms2" : "none") + info
@@ -429,11 +452,10 @@ function uc_CacheFile(string file, string cachedir)
 }
 
 # ffms2 index with the video and every audio track, written once to ff (one pass over the file); without ff
-# nothing is written and each ffms2 call indexes the file itself. Returns true.
-function uc_FFIndexed(string file, string ff)
+# nothing is written and each ffms2 call indexes the file itself. Called as a statement (returns 0).
+function uc_FFIndex(string file, string ff)
 {
-    n = ff != "" ? FFIndex(file, cachefile=ff, indexmask=-1) : 0
-    return true
+    return ff != "" ? FFIndex(file, cachefile=ff, indexmask=-1) : 0
 }
 
 # All audio streams of a file via ffms2, merged in stream order; "none" if there is no audio. With the index file a
@@ -441,7 +463,7 @@ function uc_FFIndexed(string file, string ff)
 # indexes the file again). adjustdelay=-1: aligned to the first video track.
 function uc_FFAudio(string file, string ff)
 {
-    ok = uc_FFIndexed(file, ff)
+    uc_FFIndex(file, ff)
     acc = "none"
     miss = 0
     i = 0
@@ -507,6 +529,26 @@ function uc_GpuCheck()
 function uc_Deint(clip c, bool tff, bool "gpu")
 {
     gpu = Default(gpu, false)
+    # QTGMC's noise processing of these presets runs FFT3DFilter / neo_fft3d, which UConvert's plugin set does not load
+    np = LCase(uc_qtgmc_preset) == "very slow" || LCase(uc_qtgmc_preset) == "placebo"
+    Assert(!np || FunctionExists("neo_fft3d") || FunctionExists("FFT3DFilter"), "UConvert: uc_qtgmc_preset = '" +
+    \      uc_qtgmc_preset + "' needs FFT3DFilter or neo_fft3d (with the FFTW library), which are not loaded; load them " +
+    \      "or use a faster preset (Slower or faster)")
+    # the script's QTGMC switches, restored after the calls (QTGMC reads them only while it builds its chain), so a
+    # QTGMC call of the script after UConvert runs as the script set it up
+    s_gpu = uc_VarOr("QTGMC_gpu", false)
+    s_search = uc_VarOr("QTGMC_gpu_search", true)   # a missing part switch follows QTGMC_gpu, as true does
+    s_tokens = uc_VarOr("QTGMC_gpu_tokens", true)
+    s_out = uc_VarOr("QTGMC_gpu_out", true)
+    s_edi = uc_VarOr("QTGMC_gpu_edi", true)
+    s_nvof = uc_VarOr("QTGMC_gpu_nvof", false)
+    s_nvenc = uc_VarOr("QTGMC_gpu_nvenc", false)
+    s_out_tokens = uc_VarOr("QTGMC_gpu_out_tokens", false)
+    # QTGMC_searchp = true (the GPU tile search) stops a CPU QTGMC with an error: off for the CPU chain
+    s_sp = !gpu && VarExist("QTGMC_searchp") ? QTGMC_searchp : false
+    if (s_sp) {
+        global QTGMC_searchp = false
+    }
     global QTGMC_gpu = gpu
     global QTGMC_gpu_search = gpu
     global QTGMC_gpu_tokens = gpu
@@ -523,7 +565,24 @@ function uc_Deint(clip c, bool tff, bool "gpu")
     d = uc_Order(m, tff).QTGMC(Preset=uc_qtgmc_preset)
     d = c.HasAlpha ? d.AddAlphaPlane(uc_Order(c.ExtractA(), tff).QTGMC(Preset=uc_qtgmc_preset)) : d
     global QTGMC_gpu_mem_counted = false
+    global QTGMC_gpu = s_gpu
+    global QTGMC_gpu_search = s_search
+    global QTGMC_gpu_tokens = s_tokens
+    global QTGMC_gpu_out = s_out
+    global QTGMC_gpu_edi = s_edi
+    global QTGMC_gpu_nvof = s_nvof
+    global QTGMC_gpu_nvenc = s_nvenc
+    global QTGMC_gpu_out_tokens = s_out_tokens
+    if (s_sp) {
+        global QTGMC_searchp = true
+    }
     return d.AssumeFrameBased()
+}
+
+# Value of the script variable name, or def where it does not exist.
+function uc_VarOr(string name, val def)
+{
+    return VarExist(name) ? Eval(name) : def
 }
 
 # Motion-compensated frame-rate conversion (benchmarked settings; HD: pel 4 / 16x16, UHD: pel 2 / 32x32).
@@ -545,12 +604,16 @@ function uc_FRCGpu(clip c, int num, int den)
     m = m.Is420 && uc_PropInt(m, "_ChromaLocation", 0) >= 2 ? m.propSet("_ChromaLocation", 0) : m
     nvof = uc_frc_nvof && uc_NvofOk()
     nvenc = !nvof && uc_frc_nvenc && uc_NvencOk()
-    # NVOFA / NVENC: 4x4 blocks match SplatFps' grid; hpad / vpad 64 limit the vectors to 64 pixels per frame
-    vec = nvof ? MSplatVectors(m.CudaNVOFAnalyse(isb=true, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64),
-    \                          m.CudaNVOFAnalyse(isb=false, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64))
-    \   : nvenc ? MSplatVectors(m.CudaNVENCAnalyse(isb=true, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64),
-    \                           m.CudaNVENCAnalyse(isb=false, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64))
+    # NVOFA / NVENC: 4x4 blocks match SplatFps' grid; hpad / vpad 64 limit the vectors to 64 pixels per frame.
+    # CudaSplatFps and MSplatVectors take frames one at a time, so each hardware call would wait for the previous one:
+    # Prefetch(4) on each analysis and on the vectors keeps several calls in flight (RTX 5090 1080p59.94 -> 50 10-bit
+    # 4:2:2: 96 -> 265 fps, RTX 4060 Ti 43 -> 139 fps; the vectors are the same).
+    vec = nvof ? MSplatVectors(m.CudaNVOFAnalyse(isb=true, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64).Prefetch(4),
+    \                          m.CudaNVOFAnalyse(isb=false, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64).Prefetch(4))
+    \   : nvenc ? MSplatVectors(m.CudaNVENCAnalyse(isb=true, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64).Prefetch(4),
+    \                           m.CudaNVENCAnalyse(isb=false, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64).Prefetch(4))
     \   : Undefined()
+    vec = nvof || nvenc ? vec.Prefetch(4) : vec
     out = nvof || nvenc ? m.CudaSplatFps(num, den, vectors=vec) : m.CudaSplatFps(num, den)
     if (c.HasAlpha) {
         ac = c.ExtractA().ConvertToYUV444()

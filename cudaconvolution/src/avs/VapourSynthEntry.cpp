@@ -10,6 +10,7 @@
 #include <VapourSynth4.h>
 
 #include <cstdio>
+#include <filesystem>
 
 extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScriptEnvironment *env,
                                                                            const AVS_Linkage *const vectors);
@@ -17,7 +18,7 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *vspapi)
 {
   vspapi->configPlugin("com.pinterf.mvtools2.cudaconvolution", "cconv",
-                       "CudaConvolution (progressive to interlaced with scaling) for VapourSynth via mvtools_vsbridge", VS_MAKE_VERSION(1, 0),
+                       "CudaConvolution (convolution resampler: any ratio, interlaced or progressive output) for VapourSynth via mvtools_vsbridge", VS_MAKE_VERSION(1, 0),
                        VAPOURSYNTH_API_VERSION, 0, plugin);
 
   const std::filesystem::path lib_path =

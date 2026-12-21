@@ -76,14 +76,14 @@ void v_pass(const Buf& src, Buf& dst, const design::Program& pr, int threads, bo
   dst.resize(src.w, n_out);
   const int taps = pr.taps, h = src.h, w = src.w;
   parallel_rows(n_out, threads, [&](int j0, int j1) {
+    std::vector<const float*> rows(avx2 ? taps : 0);
     for (int j = j0; j < j1; ++j) {
       const int f = pr.first[j];
       const float* c = &pr.c[static_cast<size_t>(pr.phase[j]) * taps];
       float* o = dst.row(j);
       if (avx2) {
-        const float* rows[64];
         for (int t = 0; t < taps; ++t) rows[t] = src.row(std::clamp(f + t, 0, h - 1));
-        poly_rows::v_avx2(rows, taps, c, o, w, -kInf, kInf);
+        poly_rows::v_avx2(rows.data(), taps, c, o, w, -kInf, kInf);
         continue;
       }
       for (int x = 0; x < w; ++x) o[x] = 0.0f;
@@ -137,7 +137,7 @@ PolyPlan make_poly_plan(const design::Params& prm, const PolyOptions& o, Layout 
   const double rh = static_cast<double>(out_w) / in_w, rv = static_cast<double>(out_h) / in_h;
   const design::Spec hs = design::make_spec(prm, Kind::Horizontal, o.aperture, rh, o.h_alias);
   p.h[0] = design::make_program(prm, hs, design::frame_grid(in_w, out_w), out_w);
-  p.h[1] = c422 ? design::make_program(prm, hs, design::chroma_grid(in_w, out_w), out_w / 2) : p.h[0];
+  p.h[1] = c422 ? design::make_program(prm, hs, design::chroma_grid(in_w, out_w, o.chroma_h), out_w / 2) : p.h[0];
   if (interlaced) {
     const design::Spec vs = design::make_spec(prm, Kind::Field, o.aperture, rv, o.v_alias);
     for (int par = 0; par < 2; ++par) p.v[0][par] = design::make_program(prm, vs, design::field_grid(in_h, out_h, par), out_h / 2);
@@ -146,8 +146,11 @@ PolyPlan make_poly_plan(const design::Params& prm, const PolyOptions& o, Layout 
     p.v[0][0] = design::make_program(prm, vs, design::frame_grid(in_h, out_h), out_h);
   }
   if (layout == Layout::YUV420)
+    // site 2 keeps the frame grid of the chroma rows (the same positions, written as before)
     p.v[1][0] = design::make_program(prm, design::make_spec(prm, Kind::Progressive, o.aperture, rv, o.v_alias),
-                                     design::frame_grid(in_h / 2, out_h / 2), out_h / 2);
+                                     o.chroma_v == 2 ? design::frame_grid(in_h / 2, out_h / 2)
+                                                     : design::chroma_grid(in_h, out_h, o.chroma_v),
+                                     out_h / 2);
   else
     for (int par = 0; par < 2; ++par) p.v[1][par] = p.v[0][par];
   p.h_first = cost(p.h[0], p.v[0][0], in_w, in_h, out_w, p.rows(0), true) <

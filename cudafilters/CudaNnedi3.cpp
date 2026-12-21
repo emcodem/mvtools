@@ -1,7 +1,8 @@
 // CudaNNEDI3: plugins_JPSDR 4.1.0 nnedi3 on the GPU (mvtools_cuda.dll mvcuda_nnedi3), bit for bit for what the plugin runs
-// on this machine when that is its opt 6 path (AVX2 + FMA3, no AVX-512): 8 or 10-bit planar input, dh = false, new prescreener
-// (pscrn 2..4), int16 predictor with the fastest exp (fapprox with bits 2 and 8 set; default 15), qual 1 / 2, any nsize /
-// nns / etype. Anything else, or a CPU whose rcpps / rsqrtps tables do not have the expected structure, uses the plugin.
+// on this machine when that is its opt 6, 7 or 8 path (AVX2 + FMA3 / FMA4, or AVX-512): 8 or 10-bit planar input,
+// dh = false, new prescreener (pscrn 2..4), int16 predictor with the fastest exp (fapprox with bits 2 and 8 set; default
+// 15), qual 1 / 2, any nsize / nns / etype. Anything else, or a CPU whose rcpps / rsqrtps tables do not have the
+// expected structure, uses the plugin.
 //
 // The network weights are read from the loaded plugins_JPSDR.dll (resource 101, as the plugin does; elsewhere from
 // nnedi3_weights.bin next to this plugin) and prepared with
@@ -348,7 +349,7 @@ namespace
       else if (!make_format(svi, _fmt) || (_fmt.bits_per_sample != 8 && _fmt.bits_per_sample != 10) || !svi.IsPlanar() || svi.IsRGB())
         _why = "only 8 or 10-bit planar YUV / Y (above 10 bit the plugin takes its C extract; 9 bit untested)";
       else if (dh || field < 0 || field > 3)
-        _why = "dh not supported";
+        _why = "dh not supported (and field -2..3 only)";
       else if (eff_opt != 6 && eff_opt != 7 && eff_opt != 8)
         _why = "the plugin does not take its AVX2 / AVX-512 path on this CPU (older CPU)";
       else if (pscrn < 2 || pscrn > 4 || !(fapprox & 2) || (fapprox & 12) < 8 || qual < 1 || qual > 2 || etype < 0 || etype > 1
@@ -363,9 +364,10 @@ namespace
           _vmax[i] = (1 << _fmt.bits_per_sample) - 1;
         _mask = (Y ? 1 : 0) | (_fmt.planes == 3 && U ? 2 : 0) | (_fmt.planes == 3 && V ? 4 : 0);
         _ok = true;
-        _producer = lib.producer_register(&CudaNnedi3::regen, this);
       }
-      gpu_decide("CudaNNEDI3", "nnedi3", _ok, _why, env);
+      _ok = gpu_decide("CudaNNEDI3", "nnedi3", _ok, _why, env); // false also when the library has no NNEDI3
+      if (_ok)
+        _producer = lib.producer_register(&CudaNnedi3::regen, this);
     }
 
     ~CudaNnedi3()
@@ -378,15 +380,8 @@ namespace
 
     PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
     {
-      if (!_ok)
-        return _cpu->GetFrame(n, env);
-      MvCudaTokenHeader h;
-      if (make(n, env, h) != 0)
-        return cpu_token(_cpu->GetFrame(n, env), vi, _fmt, _producer, n, env); // exact CPU result, uploaded
-      PVideoFrame src = child->GetFrame(_field > 1 ? n >> 1 : n, env);
-      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-      write_token(dst, h);
-      return dst;
+      return token_or_cpu("CudaNNEDI3", _ok, _cpu, child, vi, _fmt, _producer, n, env,
+        [&](MvCudaTokenHeader &h) { return make(n, env, h); }, _field > 1 ? n >> 1 : n);
     }
 
     int __stdcall SetCacheHints(int cachehints, int frame_range) override

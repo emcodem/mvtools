@@ -93,7 +93,7 @@ namespace splat
   // per source picture, once: the prefiltered picture and the spectra of all stages (each picture's spectra serve both
   // pairs it belongs to, so a pair costs only the cross power, the inverse FFTs and the peaks)
   PcorrPicture pcorr_ingest(const Plane &B, const Config &cfg, const PcorrOps &ops = pcorr_ops_exact());
-  // the candidate fields of the pair (prev, cur), pcorr_ncand(cfg, w, h) of them (29 at 1080p): 2 planes (vx, vy) per
+  // the candidate fields of the pair (prev, cur), pcorr_ncand(cfg, w, h) of them (25 at 1080p): 2 planes (vx, vy) per
   // candidate, ME grid; glob (or null): the global vector (dx, dy = vx, vy; height = its summed peak height)
   void pcorr_candidates(const PcorrPicture &prev, const PcorrPicture &cur, const Config &cfg, const PcorrOps &ops,
     std::vector<Plane> &out, PcorrGlobal *glob = nullptr);

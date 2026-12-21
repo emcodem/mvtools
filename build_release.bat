@@ -58,7 +58,7 @@ if not defined BUILD_DATE (
 
 rem  MSBuild of VS 2026 (18.x) and VS 2022 (17.x); for VS 2022 the first
 rem  installation with the v141_xp toolset and the NASM integration in the
-rem  v150 BuildCustomizations folder (the one v141_xp uses, see README.md).
+rem  v150 BuildCustomizations folder (the one v141_xp uses).
 rem  vswhere writes into a temp file: its version range argument has a comma
 rem  and a parenthesis, which a for /f command line does not take unescaped.
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"

@@ -110,6 +110,7 @@ MVFlowFps::MVFlowFps(PClip _child, PClip super, PClip _mvbw, PClip _mvfw, unsign
 
   CheckSimilarity(mvClipB, "mvbw", env);
   CheckSimilarity(mvClipF, "mvfw", env);
+  CheckDeltaPair(mvClipB, mvClipF, env);
 
   if (nWidth != vi.width || nHeight != vi.height)
     env->ThrowError("MFlowFps: inconsistent source and vector frame size");
@@ -155,6 +156,16 @@ MVFlowFps::MVFlowFps(PClip _child, PClip super, PClip _mvbw, PClip _mvfw, unsign
   pixelsize_super = super->GetVideoInfo().ComponentSize();
   bits_per_pixel_super = super->GetVideoInfo().BitsPerComponent();
   pixelsize_super_shift = ilog2(pixelsize_super);
+  // 16 bit float (half): the input frames are widened to float, the float code writes a float work frame that is
+  // rounded to half once at the end: the float result of the widened clips, rounded (FLOAT16_PLAN.md)
+  half_flag = super->GetVideoInfo().IsFloat16();
+  if (half_flag) {
+    pixelsize_super = sizeof(float);
+    bits_per_pixel_super = 32;
+    pixelsize_super_shift = ilog2(pixelsize_super);
+    vi_work = ClipFnc::float_twin(vi);
+    vi_in_work = ClipFnc::float_twin(finest->GetVideoInfo());
+  }
 
   planecount = ClipFnc::nbr_planes_processed(vi);
 
@@ -212,7 +223,7 @@ MVFlowFps::MVFlowFps(PClip _child, PClip super, PClip _mvbw, PClip _mvfw, unsign
       .need(!_edge_blocks, "vectors of an MSuper with edgepad are not supported")
       .need(super_param_sharp(params) == 2 && !super_param_pelclip(params), "the super clip must use sharp=2 and no pelclip")
       .need(maskmode == 2, "only mask=2")
-      .need(pixelsize_super == 1 || pixelsize_super == 2, "only 8 to 16 bit integer formats")
+      .need((pixelsize_super == 1 || pixelsize_super == 2) && !half_flag, "only 8 to 16 bit integer formats")
       .need(vi.IsPlanar() && !vi.IsYUY2() && !isGrey && !isRGB && planecount == 3, "only planar YUV formats")
       .need((xRatioUVs[1] == 1 || xRatioUVs[1] == 2) && (yRatioUVs[1] == 1 || yRatioUVs[1] == 2), "only 4:2:0, 4:2:2, 4:4:0 or 4:4:4 chroma")
       .need(vi.width >= (int)sizeof(MvCudaTokenHeader), "the clip is too narrow for a GPU frame header (68 pixels)");
@@ -427,19 +438,19 @@ void MVFlowFps::interpolate_rows(int y_beg, int y_end)
         vxB, vxF, vyB, vyF, maskB, maskF, vpitch,
         width, height, _cpTime256, nPel,
         (uv ? VXFullUVBB : VXFullYBB) + voff, (uv ? VXFullUVFF : VXFullYFF) + voff,
-        (uv ? VYFullUVBB : VYFullYBB) + voff, (uv ? VYFullUVFF : VYFullYFF) + voff);
+        (uv ? VYFullUVBB : VYFullYBB) + voff, (uv ? VYFullUVFF : VYFullYFF) + voff, cpuFlags);
     }
     else if (_cpMode == 1)
     {
       FlowInter<pixel_t>(pdst, _cpNDstPitches[p], prefB, prefF, _cpNRefPitches[p],
         vxB, vxF, vyB, vyF, maskB, maskF, vpitch,
-        width, height, _cpTime256, nPel);
+        width, height, _cpTime256, nPel, cpuFlags);
     }
     else
     {
       FlowInterSimple<pixel_t>(pdst, _cpNDstPitches[p], prefB, prefF, _cpNRefPitches[p],
         vxB, vxF, vyB, vyF, maskB, maskF, vpitch,
-        width, height, _cpTime256, nPel);
+        width, height, _cpTime256, nPel, cpuFlags);
     }
   }
 }
@@ -572,8 +583,8 @@ bool MVFlowFps::gpu_flow(int n, int nleft, int nright, int time256, PVideoFrame 
       // the pictures: device frames, or host pictures uploaded once per super frame
       GpuBackend::Input in[2];
       const VideoInfo &svi = _super_clip->GetVideoInfo();
-      const bool in_ok = GpuBackend::super_input(sl, svi, (const void *)_super_clip.operator->(), nleft, in[0])
-        && GpuBackend::super_input(sr, svi, (const void *)_super_clip.operator->(), nright, in[1]) && in[0].fmt.planes == 3;
+      const bool in_ok = GpuBackend::super_input(sl, svi, (const void *)_super_clip.operator->(), nleft, in[0], true)
+        && GpuBackend::super_input(sr, svi, (const void *)_super_clip.operator->(), nright, in[1], true) && in[0].fmt.planes == 3;
 
       MvCudaSuperParams sp = {};
       sp.width = nWidth;
@@ -653,28 +664,29 @@ int MVFlowFps::gpu_regen(void *user, int frame, void *env_v, MvCudaTokenHeader *
 {
   MVFlowFps *self = static_cast<MVFlowFps *>(user);
   IScriptEnvironment *env = static_cast<IScriptEnvironment *>(env_v);
-  {
-    std::lock_guard<std::mutex> lk(self->_gpu_mutex);
-    const int nleft = (int)(int64_t(frame) * self->fa / self->fb);
-    int time256 = int((double(frame) * double(self->fa) / double(self->fb) - nleft) * 256 + 0.5);
-    const int off = self->mvClipB.GetDeltaFrame();
-    if (off > 1)
-      time256 = time256 / off;
-    if (off > 0 && time256 != 0 && time256 != 256)
-    {
-      const int nright = nleft + off;
-      PVideoFrame mvF = self->mvClipF.GetFrame(nright, env);
-      self->mvClipF.Update(mvF, env);
-      PVideoFrame mvB = self->mvClipB.GetFrame(nleft, env);
-      self->mvClipB.Update(mvB, env);
-      PVideoFrame unused;
-      if (self->mvClipB.IsUsable() && self->mvClipF.IsUsable() && self->gpu_flow(frame, nleft, nright, time256, unused, out, env))
-        return 0;
-    }
-  }
-  // a frame the GPU does not make (a source frame, unusable vectors, a failed call): as GetFrame, uploaded
+  // all inside the try: the library calls this through its C interface, which no exception may cross
   try
   {
+    {
+      std::lock_guard<std::mutex> lk(self->_gpu_mutex);
+      const int nleft = (int)(int64_t(frame) * self->fa / self->fb);
+      int time256 = int((double(frame) * double(self->fa) / double(self->fb) - nleft) * 256 + 0.5);
+      const int off = self->mvClipB.GetDeltaFrame();
+      if (off > 1)
+        time256 = time256 / off;
+      if (off > 0 && time256 != 0 && time256 != 256)
+      {
+        const int nright = nleft + off;
+        PVideoFrame mvF = self->mvClipF.GetFrame(nright, env);
+        self->mvClipF.Update(mvF, env);
+        PVideoFrame mvB = self->mvClipB.GetFrame(nleft, env);
+        self->mvClipB.Update(mvB, env);
+        PVideoFrame unused;
+        if (self->mvClipB.IsUsable() && self->mvClipF.IsUsable() && self->gpu_flow(frame, nleft, nright, time256, unused, out, env))
+          return 0;
+      }
+    }
+    // a frame the GPU does not make (a source frame, unusable vectors, a failed call): as GetFrame, uploaded
     return GpuBackend::instance().upload_cpu_result(self->frame_inner(frame, env), self->vi, self->_producer, frame, *out);
   }
   catch (...)
@@ -693,6 +705,16 @@ PVideoFrame __stdcall MVFlowFps::GetFrame(int n, IScriptEnvironment* env)
   return GpuBackend::instance().cpu_result_token(f, vi, _producer, n, env);
 }
 
+PVideoFrame MVFlowFps::child_picture(const PVideoFrame &f, IScriptEnvironment* env)
+{
+  // The child of CudaMFlowFps may give token frames (a header in luma row 0, the picture on the device). The CPU code
+  // that reads or draws on child frames needs the picture; normal frames come back unchanged.
+  PVideoFrame pic = GpuBackend::instance().resolve_frame(f, child->GetVideoInfo(), env);
+  if ((void *)pic != (void *)f && has_at_least_v8)
+    env->copyFrameProps(f, pic); // frame property support
+  return pic;
+}
+
 PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
 {
   // with the GPU, a regeneration (gpu_regen) may come in from another thread: it shares the vector clip state
@@ -705,9 +727,6 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
   reentrancy_check = true;
   GpuScope sc_getframe("flow: GetFrame total");
 
-#if defined(INTEL_INTRINSICS) && !defined(_M_X64)
-  _mm_empty();
-#endif
   _RPT2(0, "MFlowFPS GetFrame, frame=%d id=%d\n", n, _instance_id);
 
   int nleft = (int)(int64_t(n)* fa / fb);
@@ -720,11 +739,7 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
   int nDstPitches[3], nRefPitches[3], nSrcPitches[3];
 
 
-  int off = mvClipB.GetDeltaFrame(); // integer offset of reference frame
-  if (off <= 0)
-  {
-    env->ThrowError("MFlowFps: cannot use motion vectors with absolute frame references.");
-  }
+  int off = mvClipB.GetDeltaFrame(); // integer offset of reference frame, > 0 (CheckDeltaPair in the constructor)
   // usually off must be = 1
   if (off > 1)
     time256 = time256 / off;
@@ -735,6 +750,8 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
   if (time256 == 0) {
     dst = child->GetFrame(nleft, env); // simply left
     if (optDebug != 0) {
+      if (_gpu_ok)
+        dst = child_picture(dst, env); // draw on the picture, not on a GPU frame header
       env->MakeWritable(&dst);
       char buf[2048];
       snprintf(buf, sizeof(buf), "FRAME %d time256=%d off=%d, nleft=%d, nright=%d, fa=%d, fb=%d, using left!", n, time256, off, nleft, nright, (int)fa, (int)fb);
@@ -746,6 +763,8 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
   else if (time256 == 256) {
     dst = child->GetFrame(nright, env); // simply right
     if (optDebug != 0) {
+      if (_gpu_ok)
+        dst = child_picture(dst, env); // draw on the picture, not on a GPU frame header
       env->MakeWritable(&dst);
       char buf[2048];
       snprintf(buf, sizeof(buf), "FRAME %d time256=%d off=%d, nleft=%d, nright=%d, fa=%d, fb=%d, using left!", n, time256, off, nleft, nright, (int)fa, (int)fb);
@@ -792,6 +811,14 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
   PVideoFrame ref = finest->GetFrame(nright, env);//  right frame for  compensation
 
   dst = has_at_least_v8 ? env->NewVideoFrameP(vi, &src) : env->NewVideoFrame(vi); // frame property support
+  // half: the input frames widened, the float work frame (with the frame properties), rounded at the end
+  PVideoFrame dstHalf;
+  if (half_flag) {
+    src = ClipFnc::widen_half_frame(src, vi_in_work, env, cpuFlags);
+    ref = ClipFnc::widen_half_frame(ref, vi_in_work, env, cpuFlags);
+    dstHalf = dst;
+    dst = has_at_least_v8 ? env->NewVideoFrameP(vi_work, &dstHalf) : env->NewVideoFrame(vi_work);
+  }
 
   bool isUsableB = mvClipB.IsUsable();
   bool isUsableF = mvClipF.IsUsable();
@@ -882,28 +909,32 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
 
     // Backward and forward is ready
 
-  // Get motion info from more frames for occlusion areas
-    PVideoFrame mvFF = mvClipF.GetFrame(nleft, env);
-    mvClipF.Update(mvFF, env);// forward from prev to cur
-    mvFF = 0;
+  // Get motion info from more frames for occlusion areas: only maskmode=2 uses them
+    bool isUsableBB = false;
+    bool isUsableFF = false;
+    if (maskmode == 2) {
+      PVideoFrame mvFF = mvClipF.GetFrame(nleft, env);
+      mvClipF.Update(mvFF, env);// forward from prev to cur
+      mvFF = 0;
 
-    PVideoFrame mvBB = mvClipB.GetFrame(nright, env);
-    mvClipB.Update(mvBB, env);// backward from next next to next
-    mvBB = 0;
+      PVideoFrame mvBB = mvClipB.GetFrame(nright, env);
+      mvClipB.Update(mvBB, env);// backward from next next to next
+      mvBB = 0;
 
 #ifdef MV_GOLDEN_DUMP
-    if (golden_on)
-    {
-      golden_dump_vectors("vec_FF.bin", mvClipF, nBlkX, nBlkY); // forward vectors of the left frame
-      golden_dump_vectors("vec_BB.bin", mvClipB, nBlkX, nBlkY); // backward vectors of the right frame
-    }
+      if (golden_on)
+      {
+        golden_dump_vectors("vec_FF.bin", mvClipF, nBlkX, nBlkY); // forward vectors of the left frame
+        golden_dump_vectors("vec_BB.bin", mvClipB, nBlkX, nBlkY); // backward vectors of the right frame
+      }
 #endif
-    bool isUsableB = mvClipB.IsUsable();
-    bool isUsableF = mvClipF.IsUsable();
-    _RPT5(0, "part#2 IsUsableB=%d IsUsableF=%d frame=%d,nleft=%d,nright=%d\n", isUsableB ? 1 : 0, isUsableF ? 1 : 0, n, nleft, nright);
+      isUsableBB = mvClipB.IsUsable();
+      isUsableFF = mvClipF.IsUsable();
+      _RPT5(0, "part#2 IsUsableBB=%d IsUsableFF=%d frame=%d,nleft=%d,nright=%d\n", isUsableBB ? 1 : 0, isUsableFF ? 1 : 0, n, nleft, nright);
+    }
 
     int interMode; // which FlowInter variant renders this frame
-    if (maskmode == 2 && isUsableB && isUsableF) // slow method with extra frames
+    if (maskmode == 2 && isUsableBB && isUsableFF) // slow method with extra frames
     {
      // get vector mask from extra frames
       PROFILE_START(MOTION_PROFILE_MASK);
@@ -954,7 +985,7 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
 #ifdef MV_GOLDEN_DUMP
     if (golden_on)
     {
-      golden::logf("interMode %d usableB %d usableF %d", interMode, isUsableB ? 1 : 0, isUsableF ? 1 : 0);
+      golden::logf("interMode %d usableBB %d usableFF %d", interMode, isUsableBB ? 1 : 0, isUsableFF ? 1 : 0);
       // small arrays (pitch nBlkXP) and full arrays (pitch VPitchY / VPitchUV, nHeightP rows); the full arrays are
       // the upsized vectors / masks that the interpolation reads
       golden::write_bin("small_vxB.bin", VXSmallYB, 2 * nBlkXP * nBlkYP);
@@ -1043,12 +1074,12 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
       if (interMode == 2) {
         char buf[100];
         snprintf(buf, sizeof(buf), "FlowInter mode=2");
-        DrawString(dst, vi, 0, 6, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 6, buf);
       }
       else if (interMode == 1) {
         char buf[2048];
         snprintf(buf, sizeof(buf), "FlowInter mode=1");
-        DrawString(dst, vi, 0, 6, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 6, buf);
       }
       else {
         int sum_VXFullYB = 0;
@@ -1080,37 +1111,42 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
         for (int y = 0; y < nBlkYP; y++)
           for (int x = 0; x < nBlkXP; x++) {
             sum_MaskSmallBP += MaskSmallB[nBlkXP*y + x];
-            sum_MaskSmallFP += MaskSmallB[nBlkXP*y + x];
+            sum_MaskSmallFP += MaskSmallF[nBlkXP*y + x];
           }
         char buf[2048];
         snprintf(buf, sizeof(buf), "FlowInterSimple mode=0 or mode=2 not usable");
-        DrawString(dst, vi, 0, 6, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 6, buf);
         snprintf(buf, sizeof(buf), "sum_VXFullYB=%d sum_VXFullYF=%d", sum_VXFullYB, sum_VXFullYF);
-        DrawString(dst, vi, 0, 7, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 7, buf);
         snprintf(buf, sizeof(buf), "sum_VYFullYB=%d sum_VYFullYF=%d", sum_VYFullYB, sum_VYFullYF);
-        DrawString(dst, vi, 0, 8, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 8, buf);
         snprintf(buf, sizeof(buf), "sum_MaskFullYB=%d sum_MaskFullYF=%d", sum_MaskFullYB, sum_MaskFullYF);
-        DrawString(dst, vi, 0, 9, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 9, buf);
         snprintf(buf, sizeof(buf), "sum_MaskSmallBP=%d sum_MaskSmallFP=%d", sum_MaskSmallBP, sum_MaskSmallFP);
-        DrawString(dst, vi, 0, 10, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 10, buf);
         snprintf(buf, sizeof(buf), "sum_MaskSmallB=%d sum_MaskSmallF=%d", sum_MaskSmallB, sum_MaskSmallF);
-        DrawString(dst, vi, 0, 11, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 11, buf);
 
         snprintf(buf, sizeof(buf), "FRAME %d time256=%d IsUsableB=%d IsUsableF=%d", n, time256, isUsableB ? 1 : 0, isUsableF ? 1 : 0);
-        DrawString(dst, vi, 0, 0, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 0, buf);
         snprintf(buf, sizeof(buf), "B: BlkCount=%d OVx=%d OVy=%d thSCD1=%d thSCD2=%d", mvClipB.GetBlkCount(), mvClipB.GetOverlapX(), mvClipB.GetOverlapY(), mvClipB.GetThSCD1(), mvClipB.GetThSCD2());
-        DrawString(dst, vi, 0, 1, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 1, buf);
         snprintf(buf, sizeof(buf), "F: BlkCount=%d OVx=%d OVy=%d thSCD1=%d thSCD2=%d", mvClipF.GetBlkCount(), mvClipF.GetOverlapX(), mvClipF.GetOverlapY(), mvClipF.GetThSCD1(), mvClipF.GetThSCD2());
-        DrawString(dst, vi, 0, 2, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 2, buf);
         snprintf(buf, sizeof(buf), "nBlkX=%d nBlkY=%d nBlkXP=%d nBlkY=%d", nBlkX, nBlkY, nBlkXP, nBlkYP);
-        DrawString(dst, vi, 0, 3, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 3, buf);
         snprintf(buf, sizeof(buf), "nright=%d nleft=%d", nright, nleft);
-        DrawString(dst, vi, 0, 4, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 4, buf);
       }
     }
 
     _RPT2(0, "MVFlowFPS GetFrame END, frame=%d id=%d\n", n, _instance_id);
     reentrancy_check = false;
+    if (half_flag) {
+      if (has_at_least_v8) env->copyFrameProps(dst, dstHalf);
+      ClipFnc::narrow_to_half(dstHalf, dst, vi, cpuFlags);
+      dst = dstHalf;
+    }
     ClipFnc::copy_alpha_from(dst, child, time256 < 128 ? nleft : nright, vi, env); // alpha of the nearest frame
     return dst;
   }
@@ -1124,6 +1160,16 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
     if (blend) //let's blend src with ref frames like ConvertFPS
     {
       PVideoFrame ref = child->GetFrame(nright, env);
+      if (_gpu_ok)
+      {
+        // CudaMFlowFps: the child may give GPU frames (token frames); blend their pictures
+        src = child_picture(src, env);
+        ref = child_picture(ref, env);
+      }
+      if (half_flag) { // the child frames widened, as the finest frames above
+        src = ClipFnc::widen_half_frame(src, vi_work, env, cpuFlags);
+        ref = ClipFnc::widen_half_frame(ref, vi_work, env, cpuFlags);
+      }
       PROFILE_START(MOTION_PROFILE_FLOWINTER);
       int planes_y[4] = { PLANAR_Y, PLANAR_U, PLANAR_V, PLANAR_A };
       int planes_r[4] = { PLANAR_G, PLANAR_B, PLANAR_R, PLANAR_A };
@@ -1184,17 +1230,24 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
       if (optDebug > 0) {
         char buf[2048];
         snprintf(buf, sizeof(buf), "BLEND %d time256=%d off=%d, nleft=%d, nright=%d, fa=%d, fb=%d, using left!", n, time256, off, nleft, nright, (int)fa, (int)fb);
-        DrawString(dst, vi, 0, 0, buf);
+        DrawString(dst, half_flag ? vi_work : vi, 0, 0, buf);
         _RPT2(0, "MVFlowFPS GetFrame END BLEND, frame=%d id=%d\n", n, _instance_id);
       }
 
       reentrancy_check = false;
+      if (half_flag) {
+        if (has_at_least_v8) env->copyFrameProps(dst, dstHalf);
+        ClipFnc::narrow_to_half(dstHalf, dst, vi, cpuFlags);
+        dst = dstHalf;
+      }
       ClipFnc::copy_alpha_from(dst, child, time256 < 128 ? nleft : nright, vi, env); // alpha of the nearest frame
       return dst;
     }
     else
     {
       if (optDebug > 0) {
+        if (_gpu_ok)
+          src = child_picture(src, env); // draw on the picture, not on a GPU frame header
         env->MakeWritable(&src);
         char buf[2048];
         snprintf(buf, sizeof(buf), "POORNOBLEND %d time256=%d IsUsableB=%d IsUsableF=%d", n, time256, isUsableB ? 1 : 0, isUsableF ? 1 : 0);

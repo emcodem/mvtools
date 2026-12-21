@@ -109,6 +109,10 @@ private:
   bool needDistinctChroma;
 
   int pixelsize_super;
+  // 16 bit float (half): processed by the float code (pixelsize_super 4) from widened input frames into a float
+  // work frame (vi_work), rounded to half once; vi_in_work: the float twin of the frames read (finest)
+  bool half_flag;
+  VideoInfo vi_work, vi_in_work;
   int bits_per_pixel_super;
   int pixelsize_super_shift;
   int planecount;
@@ -141,6 +145,7 @@ private:
   bool gpu_flow(int n, int nleft, int nright, int time256, PVideoFrame &dst, MvCudaTokenHeader *regen_out, IScriptEnvironment *env);
   static int gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader *out);
   PVideoFrame frame_inner(int n, IScriptEnvironment *env); // the GPU token or the CPU frame
+  PVideoFrame child_picture(const PVideoFrame &f, IScriptEnvironment *env); // a child token frame: its picture (downloaded)
 
   // Per-frame state read by process_slice()
   BYTE *_cpPDst[3];

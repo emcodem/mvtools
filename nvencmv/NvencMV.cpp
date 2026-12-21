@@ -1,16 +1,20 @@
 // nvencmv: motion vectors from NVIDIA's video encoder (NVENC, motion-estimation-only mode) as an MVTools vector clip.
 //
 // CudaNVENCAnalyse(clip, isb, delta, blksize, blksizeV, overlap, overlapV, pel, hpad, vpad, chroma, codec, preset, qp,
-//   intra, p16, fresh, half, channels, swap, neighbours, lambda, fbpenalty, temporal, hintclip, stats)
+//   intra, p16, session, half, channels, swap, neighbours, lambda, fbpenalty, temporal, hintclip, stats, sessions,
+//   session_wait)
 // CudaNVENCAvailable(string codec)
 //
 // The output is a one-level vector clip in MAnalyse's format (as CudaNVOFAnalyse's): MRecalculate, MFlowFps, MDegrain,
 // MCompensate of any MVTools2 build accept it. It takes the plain clip, not a super clip. Input frames may be ordinary
 // frames (uploaded once per picture) or token frames of the Cuda* filters. The device work runs in the process's GPU
-// library (next to this plugin, the one mvtools2 / cudafilters load): mvtools_cuda, or mvtools_gpu (Vulkan) with
-// mvtools_nvhw beside it for the encoder; NVENC needs Pascal (GTX 10xx) or newer. Token frames are used in place.
+// library (next to this plugin, the one mvtools2 / cudafilters load): mvtools_gpu (Vulkan) with mvtools_nvhw beside
+// it for the encoder (the CUDA reference library has no encoder entry and reports NVENC as unavailable); NVENC needs
+// Pascal (GTX 10xx) or newer. Token frames are used in place.
 // NOT MAnalyse's search and not bit-exact with anything: an encoder's block matching plus our candidate selection, made
 // for experiments with every engine option (see the parameter list in AvisynthPluginInit3).
+// No CPU fallback: without NVENC the filter is not created (CudaNVENCAvailable lets a script pick another search), and
+// a frame NVENC cannot make (no encoder session within session_wait seconds, an encoder error) stops with an error.
 
 #include "avisynth.h"
 #include "dyn_lib.h"
@@ -48,6 +52,8 @@ namespace
     decltype(&mvcuda_nvenc_token) nvenc_token = nullptr;
     decltype(&mvcuda_nvenc_grid) nvenc_grid = nullptr;
     decltype(&mvcuda_nvenc_available) nvenc_available = nullptr;
+    decltype(&mvcuda_nvhw_ref) nvhw_ref = nullptr;
+    decltype(&mvcuda_nvhw_unref) nvhw_unref = nullptr;
     std::string why;
     bool ok = false;
     static CudaLib &get()
@@ -90,8 +96,10 @@ namespace
       NV_LOAD(nvenc_token, "mvcuda_nvenc_token");
       NV_LOAD(nvenc_grid, "mvcuda_nvenc_grid");
       NV_LOAD(nvenc_available, "mvcuda_nvenc_available");
+      NV_LOAD(nvhw_ref, "mvcuda_nvhw_ref");
+      NV_LOAD(nvhw_unref, "mvcuda_nvhw_unref");
 #undef NV_LOAD
-      if (!(upload_keyed && regenerate && pin && unpin && nvenc_token && nvenc_grid && nvenc_available && count))
+      if (!(upload_keyed && regenerate && pin && unpin && nvenc_token && nvenc_grid && nvenc_available && nvhw_ref && nvhw_unref && count))
       {
         why = std::string(main_name) + " lacks the NVENC entry points";
         return;
@@ -110,7 +118,7 @@ namespace
   bool make_format(const VideoInfo &vi, MvCudaFrameFormat &f)
   {
     std::memset(&f, 0, sizeof(f));
-    if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.width <= 0 || vi.height <= 0)
+    if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.IsFloat16() || vi.width <= 0 || vi.height <= 0) // 16 bit float (half) is not 16 bit integer
       return false;
     f.width = vi.width;
     f.height = vi.height;
@@ -152,31 +160,6 @@ namespace
     return k | 1ull;
   }
 
-  bool fallback_allowed(IScriptEnvironment *env)
-  {
-    const AVSValue g = env->GetVarDef("cuda_cpu_fallback", AVSValue());
-    if (g.IsBool())
-      return g.AsBool();
-    const char *e = std::getenv("CUDA_CPU_FALLBACK");
-    return e && *e && std::strcmp(e, "0") != 0;
-  }
-
-  PClip make_manalyse(PClip c, bool isb, int delta, int bx, int by, int ox, int oy, int pel, int hpad, int vpad, bool chroma,
-    IScriptEnvironment *env)
-  {
-    if (!env->FunctionExists("MSuper") || !env->FunctionExists("MAnalyse"))
-      env->ThrowError("CudaNVENCAnalyse: NVENC is not available and its fallback needs mvtools2 (MSuper / MAnalyse): load it");
-    // token frames (Cuda* filters in front) become pixels first, as CudaNVOFAnalyse's fallback does
-    if (env->FunctionExists("CudaDownload"))
-      c = env->Invoke("CudaDownload", c).AsClip();
-    AVSValue sargs[5] = { c, pel, hpad, vpad, chroma };
-    const char *snames[5] = { nullptr, "pel", "hpad", "vpad", "chroma" };
-    PClip sup = env->Invoke("MSuper", AVSValue(sargs, 5), snames).AsClip();
-    AVSValue aargs[10] = { sup, isb, delta, bx, by, ox, oy, true, chroma, 0 };
-    const char *anames[10] = { nullptr, "isb", "delta", "blksize", "blksizeV", "overlap", "overlapV", "truemotion", "chroma", "scaleCSAD" };
-    return env->Invoke("MAnalyse", AVSValue(aargs, 10), anames).AsClip();
-  }
-
   // lower median of v (reordered)
   int median_of(std::vector<int> &v)
   {
@@ -190,10 +173,30 @@ namespace
     return num >= 0 ? (num + den / 2) / den : -((-num + den / 2) / den);
   }
 
+  // one user of the GPU library's hardware engines for the filter's lifetime: the last one gone closes the encoder sessions
+  // while the process still runs normally (never left to the driver at process end)
+  struct NvhwUser
+  {
+    bool on;
+    NvhwUser() : on(CudaLib::get().ok)
+    {
+      if (on)
+        CudaLib::get().nvhw_ref();
+    }
+    ~NvhwUser()
+    {
+      if (on)
+        CudaLib::get().nvhw_unref();
+    }
+    NvhwUser(const NvhwUser &) = delete;
+    NvhwUser &operator=(const NvhwUser &) = delete;
+  };
+
   class CudaNVENCAnalyse : public GenericVideoFilter
   {
+    NvhwUser _user; // first member: released last
     MVAnalysisData _ad = {}; // vi's pointer hack points here (MVClip), valid for the filter's lifetime
-    PClip _fallback, _hintclip;
+    PClip _hintclip;
     bool _isb, _chroma, _temporal;
     int _delta, _pel, _hpad, _vpad;
     int _words = 0, _big_sad = 0;
@@ -205,9 +208,8 @@ namespace
     std::mutex _m;
     std::string _stats_path;
     long long _stats[64] = {};
-    // frames made, frames that fell back to MAnalyse, by reason (see reason_of)
     static const int REASONS = 5;
-    std::atomic<long long> _frames{ 0 }, _fallbacks{ 0 }, _reason_count[REASONS] = {};
+    std::atomic<long long> _frames{ 0 };
 
     static int reason_of(int rc)
     {
@@ -215,20 +217,12 @@ namespace
     }
     static const char *reason_text(int r)
     {
-      static const char *t[REASONS] = { "NVENC failed or no session could be opened (see the mvcuda nvenc line)",
-        "an input frame was evicted and could not be made again", "CUDA error", "bad arguments", "other error" };
+      static const char *t[REASONS] = { "NVENC failed or no encoder session could be had (the mvcuda nvenc line on stderr "
+        "says which; other programs may hold the driver's NVENC sessions)",
+        "an input frame was evicted and could not be made again", "GPU error or out of GPU / host memory", "bad arguments", "other error" };
       return t[r];
     }
     static const int HEADER = 256;
-
-    PClip fallback(IScriptEnvironment *env)
-    {
-      std::lock_guard<std::mutex> lk(_m);
-      if (!_fallback)
-        _fallback = make_manalyse(child, _isb, _delta, _ad.nBlkSizeX, _ad.nBlkSizeY, _ad.nOverlapX, _ad.nOverlapY, _pel, _hpad, _vpad,
-          _chroma, env);
-      return _fallback;
-    }
 
     // the device token of frame n of the child: its own token, or the picture uploaded under its key
     int token_of(const PVideoFrame &f, int n, unsigned long long &tok, IScriptEnvironment *env)
@@ -348,8 +342,13 @@ namespace
       std::memcpy(&hs, base, sizeof(int));
       MVAnalysisData ad;
       std::memcpy(&ad, base + sizeof(int), sizeof(ad));
+      const long long words = f->GetRowSize() / 4, nb = (long long)ad.nBlkX * ad.nBlkY;
+      if (hs < 4 || hs % 4 || hs / 4 + 2 > words || nb < 1)
+        env->ThrowError("CudaNVENCAnalyse: hintclip frame %d is not an MVTools vector frame", n);
       const int *p = reinterpret_cast<const int *>(base + hs);
-      const int total = p[0], nb = ad.nBlkX * ad.nBlkY;
+      const int total = p[0];
+      if (total < 3 * nb + 2 || hs / 4 + (long long)total > words)
+        env->ThrowError("CudaNVENCAnalyse: hintclip frame %d is not an MVTools vector frame", n);
       const int *v = p + total - 3 * nb; // finest level: the last one
       const bool valid = p[1] != 0;
       const int sx = ad.nBlkSizeX - ad.nOverlapX, sy = ad.nBlkSizeY - ad.nOverlapY;
@@ -382,19 +381,6 @@ namespace
           h[3] = (short)round_div(median_of(vy), den);
         }
       (void)env;
-    }
-
-    void from_fallback(int n, int *payload, IScriptEnvironment *env)
-    {
-      PVideoFrame f = fallback(env)->GetFrame(n, env);
-      const int *src = reinterpret_cast<const int *>(f->GetReadPtr());
-      const int hs = src[0];
-      const int *p = src + hs / 4;
-      const int total = p[0];
-      const int lvl0 = 3 * _ad.nBlkX * _ad.nBlkY + 1;
-      payload[0] = _words;
-      payload[1] = p[1];
-      std::memcpy(payload + 2, p + total - lvl0, (size_t)lvl0 * sizeof(int));
     }
 
   public:
@@ -475,11 +461,10 @@ namespace
       }
       _scale = _ep.half ? 2 : 1;
       CudaLib::get().nvenc_grid(svi.width, svi.height, _ep.codec, _ep.half, &_gw, &_gh);
-      {
-        const int W = ((((svi.width + _scale - 1) / _scale) + 1) & ~1), H = ((((svi.height + _scale - 1) / _scale) + 1) & ~1);
-        _mbw = (W + 15) / 16;
-        _mbh = (H + 15) / 16;
-      }
+      // the H.264 grid has two 8x8 cells per 16x16 macroblock, so the macroblock count (the hint array the library
+      // sizes) comes from the library's grid; hints are refused for HEVC below
+      _mbw = _gw / 2;
+      _mbh = _gh / 2;
       _ep.hints = (_temporal ? 2 : 0) + (_hintclip ? 2 : 0);
       if (_ep.hints && _ep.codec)
         env->ThrowError("CudaNVENCAnalyse: hints (temporal, hintclip) work with codec=\"h264\" only");
@@ -488,12 +473,15 @@ namespace
         const VideoInfo &hv = _hintclip->GetVideoInfo();
         if (hv.num_frames < svi.num_frames)
           env->ThrowError("CudaNVENCAnalyse: hintclip is shorter than the clip");
+        // a vector clip is one RGB row of header + payload: test the size before reading the header
+        if (!hv.IsRGB() || hv.BytesFromPixels(hv.width) < (int)(sizeof(int) + sizeof(MVAnalysisData)))
+          env->ThrowError("CudaNVENCAnalyse: hintclip is not an MVTools vector clip");
         PVideoFrame f = _hintclip->GetFrame(0, env);
         int hs = 0;
         MVAnalysisData ad;
         std::memcpy(&hs, f->GetReadPtr(), sizeof(int));
         std::memcpy(&ad, f->GetReadPtr() + sizeof(int), sizeof(ad));
-        if (hv.IsRGB() == false || hs < (int)(sizeof(int) + sizeof(ad)) || ad.nMagicKey != MVAnalysisData::MOTION_MAGIC_KEY)
+        if (hs < (int)(sizeof(int) + sizeof(ad)) || ad.nMagicKey != MVAnalysisData::MOTION_MAGIC_KEY)
           env->ThrowError("CudaNVENCAnalyse: hintclip is not an MVTools vector clip");
         if (ad.nWidth != svi.width || ad.nHeight != svi.height)
           env->ThrowError("CudaNVENCAnalyse: hintclip was made for another picture size");
@@ -512,16 +500,6 @@ namespace
 
     ~CudaNVENCAnalyse() override
     {
-      const long long done = _frames.load(), fb = _fallbacks.load();
-      if (fb > 0)
-      {
-        std::fprintf(stderr, "CudaNVENCAnalyse (isb=%s, delta=%d): %lld of %lld frames used MAnalyse instead of NVENC:", _isb ? "true" : "false",
-          _delta, fb, done);
-        for (int i = 0; i < REASONS; i++)
-          if (_reason_count[i].load())
-            std::fprintf(stderr, " %s %lld;", reason_text(i), _reason_count[i].load());
-        std::fprintf(stderr, "\n");
-      }
       if (_stats_path.empty())
         return;
       if (FILE *o = std::fopen(_stats_path.c_str(), "a"))
@@ -529,7 +507,7 @@ namespace
         std::fprintf(o, "isb=%d delta=%d channels=%d swap=%d neighbours=%d", (int)_isb, _delta, _ep.channels, _ep.swap, _ep.neighbours);
         for (long long v : _stats)
           std::fprintf(o, " %lld", v);
-        std::fprintf(o, " frames=%lld manalyse_frames=%lld\n", done, fb);
+        std::fprintf(o, " frames=%lld\n", _frames.load());
         std::fclose(o);
       }
     }
@@ -589,25 +567,14 @@ namespace
           hints_from_clip(n, hints.data(), _ep.hints, first, env);
       }
       long long st[64] = {};
-      // MVTOOLS_GPU_FORCE_FALLBACK (as mvtools2's): every frame takes the per-frame fallback (test of that path)
-      static const bool force = std::getenv("MVTOOLS_GPU_FORCE_FALLBACK") != nullptr;
-      if (rc == 0 && force)
-        rc = MVCUDA_NEEDS_CPU;
       if (rc == 0)
         rc = call(_ep, n, nref, hints.empty() ? nullptr : hints.data(), payload, nullptr, _stats_path.empty() ? nullptr : st, env);
       _frames++;
+      // no CPU fallback: vectors from another search would differ from the neighbouring frames'
       if (rc != 0)
-      {
-        // every fallback frame is reported (the vectors of that frame are MAnalyse's, not NVENC's), and counted for the
-        // summary when the filter closes
-        const int r = reason_of(rc);
-        _fallbacks++;
-        _reason_count[r]++;
-        std::fprintf(stderr, "CudaNVENCAnalyse (isb=%s, delta=%d): frame %d: %s (code %d), MAnalyse's vectors for this frame\n",
-          _isb ? "true" : "false", _delta, n, reason_text(r), rc);
-        from_fallback(n, payload, env);
-      }
-      else if (!_stats_path.empty())
+        env->ThrowError("CudaNVENCAnalyse (isb=%s, delta=%d): frame %d: %s (code %d)", _isb ? "true" : "false", _delta, n,
+          reason_text(reason_of(rc)), rc);
+      if (!_stats_path.empty())
       {
         std::lock_guard<std::mutex> lk(_m);
         for (int i = 0; i < 64; i++)
@@ -649,6 +616,7 @@ namespace
       why = lib.why;
       return false;
     }
+    NvhwUser probe; // a probe with no filter built after it closes what it opened
     char b[512] = {};
     const int r = lib.nvenc_available(codec, b, (int)sizeof b);
     why = b;
@@ -682,6 +650,14 @@ namespace
     const bool temporal = args[23].AsBool(false);
     PClip hintclip = args[24].Defined() ? args[24].AsClip() : nullptr;
     const char *stats = args[25].AsString(nullptr);
+    const int sessions = args[26].AsInt(4);
+    const double wait = args[27].AsFloat(10.0f);
+    if (sessions < 1 || sessions > 64)
+      env->ThrowError("CudaNVENCAnalyse: sessions must be 1..64");
+    if (wait < 0 || wait > 3600)
+      env->ThrowError("CudaNVENCAnalyse: session_wait must be 0..3600 seconds");
+    ep.sessions = sessions;
+    ep.wait_ms = (int)(wait * 1000.0 + 0.5);
 
     bool found = false;
     for (const auto &b : g_blksizes)
@@ -714,17 +690,15 @@ namespace
       const int xr = 1 << svi.GetPlaneWidthSubsampling(PLANAR_U), yr = 1 << svi.GetPlaneHeightSubsampling(PLANAR_U);
       if (ox % xr || oy % yr)
         env->ThrowError("CudaNVENCAnalyse: wrong overlap for the colorspace subsampling");
+      // as MAnalyse: the chroma block (block size / subsampling) of the chroma SADs must be whole
+      if (chroma && (bx % xr || by % yr))
+        env->ThrowError("CudaNVENCAnalyse: block size %dx%d is not a multiple of the chroma subsampling (%dx%d), use chroma=false or "
+                        "another block size", bx, by, xr, yr);
     }
     std::string why;
+    NvhwUser hold; // keeps what the probe opened until the filter holds its own reference
     if (!usable(ep.codec, why))
-    {
-      if (!fallback_allowed(env))
-        env->ThrowError("CudaNVENCAnalyse: NVENC cannot be used: %s. Set global cuda_cpu_fallback = true to run MAnalyse instead",
-          why.c_str());
-      std::fprintf(stderr, "CudaNVENCAnalyse: NVENC cannot be used (%s); cuda_cpu_fallback: MAnalyse on the CPU for the whole clip\n",
-        why.c_str());
-      return make_manalyse(c, isb, delta, bx, by, ox, oy, pel, hpad, vpad, chroma, env);
-    }
+      env->ThrowError("CudaNVENCAnalyse: NVENC cannot be used: %s. CudaNVENCAvailable() tells a script beforehand", why.c_str());
     return new CudaNVENCAnalyse(c, isb, delta, bx, by, ox, oy, pel, hpad, vpad, chroma, ep, temporal, hintclip, stats, env);
   }
 
@@ -743,7 +717,7 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   env->AddFunction("CudaNVENCAnalyse",
     "c[isb]b[delta]i[blksize]i[blksizeV]i[overlap]i[overlapV]i[pel]i[hpad]i[vpad]i[chroma]b"
     "[codec]s[preset]i[qp]i[intra]b[p16]b[session]s[half]b[channels]s[swap]b[neighbours]b[lambda]i[fbpenalty]i"
-    "[temporal]b[hintclip]c[stats]s",
+    "[temporal]b[hintclip]c[stats]s[sessions]i[session_wait]f",
     Create, nullptr);
   env->AddFunction("CudaNVENCAvailable", "[codec]s", CreateAvailable, nullptr);
   return "nvencmv: motion vectors from NVIDIA's video encoder (NVENC ME-only)";

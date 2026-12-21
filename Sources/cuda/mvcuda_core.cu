@@ -128,7 +128,7 @@ namespace mvc
         x.driver = dv;
         x.type = p.integrated ? MVCUDA_DEVTYPE_INTEGRATED : MVCUDA_DEVTYPE_DISCRETE;
         x.total = (unsigned long long)p.totalGlobalMem;
-        // compute capability 6.0 (Pascal) or newer: the oldest the device code has paths for (MVC_ARCH_BELOW)
+        // compute capability 6.0 (Pascal) or newer: the oldest the device code has paths for
         if (p.major < 6)
           x.why = "compute capability " + std::to_string(p.major) + "." + std::to_string(p.minor) + " (needs 6.0 or newer)";
         if (with_free)

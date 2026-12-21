@@ -1,4 +1,4 @@
-﻿gf<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+﻿<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
 <html lang='en' xml:lang='en' xmlns="http://www.w3.org/1999/xhtml">
 
 <head>
@@ -11,26 +11,29 @@
     <h1>MVTools</h1>
     <h2>Abstract</h2>
     <table class="n">
-        <tr><td class="n"><b>Authors:      </b></td><td class="n">&nbsp;</td><td class="n">Manao, Tsp, TSchniede, SEt, Fizick (Alexander Balakhnin), Vit, Firesledge, pinterf</td></tr>
-        <tr><td class="n"><b>Version:      </b></td><td class="n">&nbsp;</td><td class="n">2.7.49</td></tr>
+        <tr><td class="n"><b>Authors:      </b></td><td class="n">&nbsp;</td><td class="n">Manao, Tsp, TSchniede, SEt, Fizick (Alexander Balakhnin), Vit, Firesledge, pinterf (Ferenc Pint&eacute;r)</td></tr>
+        <tr><td class="n"><b>Version:      </b></td><td class="n">&nbsp;</td><td class="n">2.7.50</td></tr>
         <tr><td class="n"><b>git:          </b></td><td class="n">&nbsp;</td><td class="n"><a href="https://github.com/pinterf/mvtools/tree/mvtools-pfmod">https://github.com/pinterf/mvtools/tree/mvtools-pfmod</a></td></tr>
         <tr><td class="n"><b>Forum:        </b></td><td class="n">&nbsp;</td><td class="n"><a href="https://forum.doom9.org/showthread.php?t=173356">https://forum.doom9.org/showthread.php?t=173356</a></td></tr>
         <tr><td class="n"><b>Base versions:</b></td><td class="n">&nbsp;</td><td class="n">2.6.0.5 + 2.5.11.22</td></tr>
-        <tr><td class="n"><b>Base download:</b></td><td class="n">&nbsp;</td><td class="n">Contained in the Dither package, <a href="http://ldesoras.free.fr/prod.html#src_ditheravsi">http://ldesoras.free.fr/prod.html</a></td></tr>
         <tr><td class="n"><b>Category:     </b></td><td class="n">&nbsp;</td><td class="n">Misc Plugins</td></tr>
-        <tr><td class="n"><b>Requirements: </b></td><td class="n">&nbsp;</td><td class="n">YV12, YV16, YV24 or YUY2, Y, YUV420P10-16, YUV422P10-16, YUV444P10-16 for finding vectors;
-            since 2.7.48 also YA, YUVA, 4:1:0, 4:1:1, 4:4:0 (8-16 bit)</td></tr>
-        <tr><td class="n"><b>              </b></td><td class="n">&nbsp;</td><td class="n">8-32 bit Y(A), YUV(A) 420, 422, 444, 410, 411, 440 and planar RGB(A) for MSuper, MCompensate and MDegrains and MFlowXX family</td></tr>
-        <tr><td class="n"><b>Platforms:    </b></td><td class="n">&nbsp;</td><td class="n">Windows x86, x64 and ARM64 (since 2.7.48); Linux x86-64 and aarch64 (NEON, since 2.7.48)</td></tr>
+        <tr><td class="n"><b>Requirements: </b></td><td class="n">&nbsp;</td><td class="n">8-16 bit Y(A), YUV(A) 4:2:0, 4:2:2, 4:4:4, 4:1:0, 4:1:1, 4:4:0 and YUY2 for finding vectors
+            (MAnalyse, MRecalculate)</td></tr>
+        <tr><td class="n"><b>              </b></td><td class="n">&nbsp;</td><td class="n">8-16 bit, 32 bit float and 16 bit float (half, AviSynth+ 3.7.7) Y(A), YUV(A) 420, 422, 444, 410, 411, 440
+            and planar RGB(A) for MSuper, MCompensate, the MDegrain and the MFlow family (the vectors come from an 8-16 bit clip)</td></tr>
+        <tr><td class="n"><b>Platforms:    </b></td><td class="n">&nbsp;</td><td class="n">Windows x86, x64 and ARM64 (since 2.7.48); Linux x86-64 and aarch64 (NEON, since 2.7.48);
+            macOS arm64 and x86_64 (universal, since 2.7.50)</td></tr>
         <tr><td class="n"><b>License:      </b></td><td class="n">&nbsp;</td><td class="n">GPL</td></tr>
 
     </table>
 
     <h2>Table of contents</h2>
     <ol>
-        <li><a href="#mvtools">About MVTools</a></li>
-        <li><a href="#version2">About MVTools version 2</a></li>
-        <li><a href="#functions">Function descriptions</a></li>
+        <li><a href="#MVTools">About MVTools</a></li>
+        <li><a href="#history">History of the plugin</a></li>
+        <li><a href="#functions">Function descriptions</a>
+            (<a href="#overview">overview of the compensation and interpolation filters</a>,
+            <a href="#bitdepth">vectors from a clip of another bit depth</a>)</li>
         <li><a href="#examples">Examples</a></li>
         <li>
             <a href="#disclaimer">
@@ -110,95 +113,168 @@
         easy find numerous scientific publications (use WWW search).
     </p>
     <p>
-        2.5.11.22 and 2.6.0.5 classic versions had some limitations, only progressive YV12, YUY2 video were supported.
-        Versions from 2.7.5.22 support all 420, 422, 444 planar YUV formats, 8 and 10-16 bits
-        with recent Avisynth Plus versions.
-        Since 2.7.40 almost all 8-32 bit Y, YUV and planar RGB colorspaces are supported for many filters.
-        Since 2.7.48 the formats of Avisynth+ interface V13 (Y with alpha (YA), 4:1:0, 4:1:1, 4:4:0 in all bit depths)
-        and clips with alpha (YUVA) are supported as well. The alpha plane is copied from the source, it is not processed.
-        Except that for motion vector search only 8-16 bit Y or YUV clips are supported.
-
-        Use color format conversion and try using (smart) bob-deinterlace for
-        interlaced video (<code>SeparateFields</code> may works too with or without
-        <code>SelectEven</code>/<code>SelectOdd</code>).
+        How it works: <code>MSuper</code> prepares a "super" clip from the source: each frame together with its
+        downscaled copies (the levels of the hierarchical search) and, for subpixel precision (<var>pel</var>), its
+        upsampled versions. <code>MAnalyse</code> searches the vectors in the super clip, from the coarsest level to
+        the finest, and outputs a vector clip. The client functions (<code>MCompensate</code>, <code>MDegrain</code>,
+        <code>MFlowFps</code> and the others) take the source, a super clip and the vector clips.
+        See the <a href="#overview">overview of the compensation and interpolation filters</a>.
+    </p>
+    <p>
+        Formats: the motion search (<code>MAnalyse</code>, <code>MRecalculate</code>) works on 8-16 bit Y and YUV
+        clips (4:2:0, 4:2:2, 4:4:4, 4:1:0, 4:1:1, 4:4:0, with or without alpha). The filters working on the source and
+        super clips also take 32 bit float and 16 bit float (half, AviSynth+ 3.7.7) clips, many of them planar RGB(A)
+        as well: their vectors come from an 8-16 bit version of the clip (see
+        <a href="#bitdepth">vectors from a clip of another bit depth</a>). Half clips are processed in 32 bit float
+        and rounded to half once. The alpha plane is copied from the source, it is not processed. YUY2 is accepted
+        and converted to YV16 inside the filters (YV16 can be used directly).
+    </p>
+    <p>
+        Interlaced video: use (smart) bob-deinterlace before (<code>SeparateFields</code> may work too, with or
+        without <code>SelectEven</code>/<code>SelectOdd</code>).
         Some complex scripts (<code>QTGMC</code>, <code>TempGaussMC</code>,
         <code>MVBOB</code>, <code>MCBOB</code>) use MVTools for
-        <a href="http://forum.doom9.org/showthread.php?t=84725">
-            motion compensated
-            deinterlacing.
-        </a>
+        <a href="http://forum.doom9.org/showthread.php?t=84725">motion compensated deinterlacing</a>.
         Alternatively you can try to use
-        <a href="http://forum.doom9.org/showthread.php?t=101859">Motion plugin</a> by
-        mg262.
+        <a href="http://forum.doom9.org/showthread.php?t=101859">Motion plugin</a> by mg262.
+    </p>
+    <p>
+        CPU optimizations are chosen at runtime: on x86 SSE2 is enough, the SSE4.1, AVX2 and AVX-512 code is used when
+        the CPU has it (AVX-512: x64 builds of recent compilers, e.g. ClangCL, and the macOS x86_64 part);
+        on ARM64 (Windows, Linux, macOS) NEON. The SIMD code gives the same output as the C code; <var>isse</var>=false
+        runs the C code (for checking and debugging).
+    </p>
+    <p>
+        Multithreading: the filters work with AviSynth+ multithreading (<code>Prefetch</code>); each filter tells its
+        MT mode. In addition <code>MSuper</code>, <code>MAnalyse</code>, <code>MCompensate</code> and
+        <code>MDegrainN</code> have internal multithreading (<var>mt</var>=true) through the optional
+        <code>avstp.dll</code> (Windows, Visual Studio builds): copy it into the plugin folder to use it.
+    </p>
+    <p>
+        Note: <code>mvtools2.dll</code> (functions <code>MSuper</code>, <code>MAnalyse</code>, ...) is MVTools version 2;
+        version 1 (<code>mvtools.dll</code>, functions <code>MVAnalyse</code>, ...) is a different plugin, not developed
+        any more, see its own documentation (mvtools.html). The two can be loaded together.
     </p>
 
-    <h2><a name="version2"></a>II) About MVTools version 2</h2>
-    <p>
-        MVTools version 2 is a major internal and external upgrade.
-        Main goals of MVTools v2.X branch are clarity and stability
-        (in particular for multithreaded environment with multicore CPU) and of course
-        performance and memory usage improving.
-    </p>
-    <p>
-        Main mean for goals achievement is removing MVTools internal buffer
-        with mysterious (for many people) index (idx) and some other internal tricks
-        (see thread <a href="http://forum.doom9.org/showthread.php?t=131033">
-            MVTools
-            without idx
-        </a>).
-        To implement this without performance degradance we use normal effective
-        Avisynth cache and introduce new mandatory preparation stage (before motion
-        estimation by <code>MAnalyse</code>).
-        At this stage a new function <code>MSuper</code> will get source clip and
-        prepare special "super" clip with multilevel (hierarchical scaled) frames data
-        (in previous MVTools versions 0.X-1.X these multilevel datas were prepared,
-        saved and cached internally with idx as an index of pseudo-clip of these
-        "superframes").
-        The super clip is then used by both <code>MAnalyse</code> function and client
-        motion compensation functions.
-    </p>
-    <p>
-        Related syntax change: some <code>MAnalyse</code> parameters (pel, sharp)
-        are moved to <code>MSuper</code> function.
-    </p>
-    <p>
-        Other essential external change is replacing all named clips parameters by
-        unnamed (mandatory, without double-quotes in description) for normal work of
-        Avisynth implicit "last" clip.
-    </p>
-    <p>Also faster planar processing for YUY2 is implemented in v2.0.</p>
-    <p>
-        Since v2.2 <code>MVTools.dll</code> is renamed to
-        <code>mvtools2.dll</code>, and since v2.3 all functions are renamed from
-        MVxxx to Mxxx (e.g. from <code>MVAnalyse</code> to <code>MAnalyse</code>),
-        so you can continue to use old MVTools 1.x with your old scripts, and you
-        are able to use / make new scripts with MvTools 2.x without changing the
-        dll loading.
-    </p>
-    <p>
-        I also have an intention to remove (not implement) some obsolete functions
-        like MVDenoise, MVFlowFps2 (please, vote).
-    </p>
+    <h2><a name="history"></a><a name="version2"></a>II) History of the plugin</h2>
+    <ul>
+        <li>
+            <b>2004-2005, MVTools 0.1-0.9.9 (Manao):</b> the block matching motion estimation (<code>MVAnalyse</code>)
+            and the first client functions.
+        </li>
+        <li>
+            <b>2005-2008, MVTools 0.9.10-1.11 (Fizick, Alexander Balakhnin):</b> Fizick took over in October 2005
+            (1.0 in November 2005) and developed it to the well known MVTools v1: MVDegrain, MVFlowFps, MVFlowInter,
+            masks, true motion. Contributions by Tsp (1.8.4, 2007: internal cache, multithreading) and TSchniede (1.9.5,
+            2008: SAD from x264, CPU detection). The pre-analysed frames were kept in an internal buffer, selected by
+            the <var>idx</var> parameter.
+        </li>
+        <li>
+            <b>2008-2011, MVTools 2.0-2.5.11 (Fizick):</b> version 2 (2.0 alpha, September 2008) replaced the
+            <var>idx</var> buffer by the super clip of the new <code>MSuper</code>, cached by AviSynth like any other
+            clip (see the thread <a href="http://forum.doom9.org/showthread.php?t=131033">MVTools without idx</a>);
+            <var>pel</var> and <var>sharp</var> moved from the analysis to <code>MSuper</code>, the clip parameters
+            became unnamed (for the implicit "last" clip). The dll was renamed to <code>mvtools2.dll</code> (2.2) and the
+            functions from MVxxx to Mxxx (2.3), so that MVTools 1 and 2 can be used side by side. AviSynth 2.5 had YV12
+            as its only planar format, so 4:2:2 meant YUY2: MVTools 2 got a "planar YUY2" mode (<var>planar</var>
+            parameter), working with the YUY2-shaped planar layout of other plugins of that time. SEt (Pavel Skakov)
+            optimized MDegrain (2.4.2_mod, 2009). Fizick's 2.5 series ran until 2.5.11.3 (September 2011).
+        </li>
+        <li>
+            <b>2010-2012, 2.5.10 mod16 - 2.6.0.5 (Firesledge, Laurent de Soras):</b> a parallel line for his
+            Dither package: 16 bit output of MDegrain in stacked format (<var>lsb</var>), <code>MDegrainN</code> and the
+            multi-vector mode of <code>MAnalyse</code> (2.5.12), MStoreVect, MRestoreVect and MScaleVect from Vit's
+            MVExtras (2.5.14), internal multithreading through avstp.dll (2.6.0, March 2012). 2.6.0.5 (July 2012) was
+            the last of this line, widely used for years (e.g. by QTGMC and SMDegrain).
+            A fork by SVP (2.5.11.9-svp, 2012) made the analysis faster, mainly with chroma.
+        </li>
+        <li>
+            <b>2016, two lines join (pinterf, Ferenc Pint&eacute;r):</b> 2.7.0.1 (March 2016) continued from Firesledge's
+            2.6.0.5: the AviSynth 2.6 interface and a working x64 build. In the same weeks Fizick returned and released
+            2.5.11.20, .21 and .22 (April 2016), on his own 2.5.11 code: fixed MFlow, overlap in MBlockFps, partial
+            compensation (<var>time</var>) in MCompensate and MMask, better occlusion masks, the SAD mask, vectors of any
+            length in the MFlow family. 2.7.0.22 (April 2016) brought these into the 2.6.0.5 based code: a backport,
+            or rather a forward port, between two lines that had been apart for five years (multithreading, MDegrainN,
+            <var>lsb</var> on one side, the new features on the other). Not everything went over cleanly: the
+            <var>tclip</var> of MFlow was dropped, and a few of the ported parts were found wrong only years later and
+            fixed in 2.7.50 (the occlusion mask width at pel=2 and 4, Fizick's fix of 2.5.11.20 that was missed;
+            the MFlowFps forward vector at mask=0, pel=1; MCompensate <var>recursion</var>; the MFlowInter check of the
+            forward vectors). Since 2.7.0.22 the last number (.22) told the Fizick version merged in; it was dropped
+            at 2.7.22.
+        </li>
+        <li>
+            <b>2016-2021, 2.7.x (pinterf):</b> AviSynth+ high bit depths: 10-16 bit (2.7.5.22, November 2016, with
+            MDegrain4 and MDegrain5), 32 bit float (from 2.7.25, 2018), planar RGB and vectors independent of the format
+            of the processed clip (2.7.40, 2019); the inline assembly rewritten to intrinsics for x64 (2.7.1.22);
+            MSuper interpolators from the VapourSynth port mvtools-vs; MDegrain6; the Linux port (December 2020).
+        </li>
+        <li>
+            <b>2024-2026, 2.7.46-2.7.50 (pinterf, developed with AI assistance):</b> build updates (2.7.46);
+            Windows on ARM64 and Linux aarch64 with NEON code, the AviSynth+ V13 formats (YA, 4:1:0, 4:1:1, 4:4:0) and
+            clips with alpha, MAnalyse <var>search_coarse</var> from the SVP fork (2.7.48); right and bottom edge
+            processing (<var>edgepad</var>, 2.7.49); 16 bit float (half), macOS, AVX2/AVX-512/NEON code for the MFlow
+            family, and the fixes of the 2016 port (2.7.50). DePan and DePanEstimate (Fizick) are developed in the same
+            repository.
+        </li>
+    </ul>
     <p>Full list of changes see at <a href="#revisions">Revisions</a> section.</p>
-    <p>
-        Generally, new MVTools 2.0 should provide similar results as v1.11.4.
-        Algorithm improvements is planned in v2.1 and later.
-    </p>
-    <p>
-        Note: MVTools v1.x branch is not developed and not supported anymore
-        (by Fizick).
-    </p>
-    <p>
-        To benefit from native multi-threading, you'll have to install the
-        latest <code>avstp.dll</code> in your plugin folder.
-        This is recommended but not mandatory.
-    </p>
 
     <h2><a name="functions"></a>III) Function descriptions</h2>
+    <h3><a name="overview"></a>Overview: compensation and interpolation filters</h3>
+    <p>
+        All of them take the source clip, a super clip (MSuper) and vectors (MAnalyse, MRecalculate).
+    </p>
+    <table>
+        <tr><th>Filter</th><th>Vectors</th><th>Output</th><th>How the picture is made</th><th>Typical use</th></tr>
+        <tr><td><b>MCompensate</b></td><td>one clip (backward or forward; a multi-vector clip with <var>tr</var>)</td><td>the reference frame moved to the current frame (or part of the way, <var>time</var>)</td><td>blocks copied along their vectors, overlapping blocks summed with windows; the frames are not blended</td><td>input of temporal denoisers, frame comparison</td></tr>
+        <tr><td><b>MFlow</b></td><td>one clip</td><td>the reference frame moved to the current frame (or part of the way, <var>time</var>)</td><td>per-pixel flow: the block vectors interpolated to every pixel, the pixels fetched along them (<var>mode&nbsp;= 0</var>; <var>mode&nbsp;= 1</var> is a debug mode)</td><td>smoother than MCompensate (no block edges): denoising, deinterlacing</td></tr>
+        <tr><td><b>MFlowInter</b></td><td>backward and forward, the same <var>delta</var></td><td>one frame between the current and the next frame (<var>time</var>, default 50)</td><td>per-pixel flow from both frames, blended by occlusion masks (<var>ml</var>)</td><td>a single in-between frame, e.g. to replace a damaged frame</td></tr>
+        <tr><td><b>MFlowFps</b></td><td>backward and forward</td><td>the whole clip at a new frame rate (<var>num</var>, <var>den</var>)</td><td>the MFlowInter interpolation for every new frame; occlusion handling by <var>mask</var> 0-2</td><td>frame rate conversion: the best quality, the slowest</td></tr>
+        <tr><td><b>MBlockFps</b></td><td>backward and forward</td><td>the whole clip at a new frame rate (<var>num</var>, <var>den</var>)</td><td>blocks moved along the vectors and blended; occlusion handling by <var>mode</var> 0-8 (average, median, masked)</td><td>faster frame rate conversion, block structure may show</td></tr>
+        <tr><td><b>MFlowBlur</b></td><td>backward and forward</td><td>the clip at the same frame rate</td><td>samples averaged along the per-pixel flow (<var>blur</var>: shutter time in percent, <var>prec</var>)</td><td>simulated motion blur (camera shutter)</td></tr>
+    </table>
+    <p>
+        MCompensate moves blocks and does not blend frames: its pictures at an intermediate <var>time</var> are block
+        based, with doubled or missing details at occlusions. The MFlow family works per pixel and (except MFlow) uses
+        both neighbour frames with occlusion handling, so it is the one for in-between frames and frame rate
+        conversion. MBlockFps is the block based (faster) alternative to MFlowFps. The temporal denoisers
+        (MDegrain1-6, MDegrainN) compensate internally as MCompensate does and average the compensated frames.
+    </p>
+    <h3><a name="bitdepth"></a>Vectors from a clip of another bit depth</h3>
+    <p>
+        The motion vectors and the clips they are used on are independent in bit depth (since 2.7.25) and in
+        subsampling (since 2.7.40). A vector clip holds only the motion and the SAD of each block; the consumers
+        (MCompensate, MDegrain1-6 / MDegrainN, the MFlow family, MBlockFps, MMask, MSCDetection, MShow) take the
+        pixels from their own source and super clip. So:
+    </p>
+    <ul>
+        <li>A 10-16 bit clip can be analysed from its 8 bit conversion (or from a prefiltered 8 bit version) and
+            processed in its full precision. The analysis in 8 bit is faster (smaller frames, faster SAD); the vectors
+            are usually as good.</li>
+        <li>32 bit float and 16 bit float (half) clips can only be processed this way: MAnalyse and MRecalculate take
+            8-16 bit clips.</li>
+    </ul>
+    <p>
+        What has to match: the frame size, and the <var>pel</var> of the consumers' super clip with the <var>pel</var>
+        of the super clip the vectors were made from. Use the same padding (<var>hpad</var>, <var>vpad</var>,
+        <var>edgepad</var>) too, the vectors may point that far. The consumers need only the finest level
+        (<var>levels</var>&nbsp;= 1 is enough for their super clip). The thresholds (<var>thSAD</var>,
+        <var>thSADC</var>, <var>thSCD1</var>, <var>limit</var>) are given in 8 bit scale and scaled internally to the
+        bit depth of the vectors (their SAD) and of the clip, so the same values work for any bit depth of the
+        consumers. MScaleVect <var>bits</var> changes the bit depth the vectors report (and scales their SAD).
+    </p>
+<pre>
+# c: a 16 bit, 32 bit float or 16 bit float (half) clip
+c8 = c.ConvertBits(8)                    # or a prefiltered 8 bit version
+s8 = c8.MSuper(pel=2)
+bv = s8.MAnalyse(isb=true, delta=1)
+fv = s8.MAnalyse(isb=false, delta=1)
+s  = c.MSuper(pel=2, levels=1)           # the same pel and padding, the finest level only
+c.MDegrain1(s, bv, fv, thSAD=400)        # or MCompensate(s, bv), MFlowFps(s, bv, fv, num=50), ...</pre>
     <h3>Common parameters</h3>
     <p>
         Filters that use motion vectors have common parameters.
-        Those are the scene-change detection thresholds, and the <var>isse</var> MMX
+        Those are the scene-change detection thresholds, and the <var>isse</var>
         flag.
         They also use one or several vectors stream, which are produced by
         <code>MAnalyse</code>.
@@ -235,38 +311,24 @@
     </p>
     <p class="var">isse (bool, true)</p>
     <p>
-        Flag which allows to enable (if set to True) or
-        disable ISSE, MMX and other CPU optimizations (for debugging).
-        If your processor doesn't support CPU optimizations, it will be disabled
-        anyway (and you won't be able to activate them).
+        true: the SIMD code is used as far as the CPU supports it (x86: SSE2, SSE4.1, AVX2, AVX-512; ARM64: NEON),
+        chosen at runtime. false: the C code only, for checking and debugging. The output is the same.
+        (The name is historical: iSSE, the integer SSE of the Pentium III and Athlon, and MMX were the optimizations
+        of the first versions; that code is gone.)
     </p>
     <p class="var">planar (bool, false)</p>
     <p>
-        Flag to use special planar color format for YUY2
-        clips both for input and output of function.
-        It uses special trick for storing of frames with planar color data
-        organisation (separate Y, U, V planes in memory) in normal interleaved YUY2
-        frames format as a container.
-        This way we can avoid numerous internal interleaved to planar conversions and
-        increase speed.
-        You can convert normal interleaved YUY2 source clip to planar format with
-        <code>Interleaved2planar</code> function from
-        <a href="http://home.pages.at/kassandro/RemoveGrain/">
-            RemoveGrain plugin by
-            kassandro
-        </a>,
-        and convert final result by <code>Planar2interleaved</code> function.
-        This special planar YUY2 format is also supported by Removegrain plugin by
-        Kassandro, MaskTools2 plugin by Manao and some others.
-        This trick will not be needed in Avisynth v2.6 with native support of planar
-        YV16 format.
-        This paramenter is ignored for YV12 clips. Note: super clip is always planar.
+        Legacy, for YUY2 clips only (ignored otherwise). true: the input and output YUY2 clips hold "planar YUY2",
+        the layout of the AviSynth 2.5 era: there YV12 was the only planar format, and 4:2:2 meant YUY2, so plugins
+        (<code>Interleaved2Planar</code>, <code>Planar2Interleaved</code> of RemoveGrain or SSETools, MaskTools2 and
+        others) stored the Y, U and V planes side by side in a YUY2 frame to avoid the interleaved to planar
+        conversions. AviSynth 2.6 and AviSynth+ have native planar 4:2:2 (YV16), which needs none of this.
     </p>
     <p>
         Since 2.7.48 the filters convert a YUY2 source to YV16 internally and the result back to YUY2:
         with planar=false by ConvertToYV16 and ConvertToYUY2, with planar=true by repacking the planar YUY2 layout.
-        Both kinds of YUY2 work as before and give the same output, but planar=true has no speed benefit any more;
-        use YV16 clips directly if you can. The super clip of a YUY2 source is a YV16 clip.
+        Both kinds of YUY2 work as before and give the same output, planar=true has no speed benefit; use YV16 clips
+        directly if you can. The super clip of a YUY2 source is a YV16 clip.
         MDepan works on the YUY2 frames directly (its output is a data clip).
     </p>
 
@@ -309,10 +371,11 @@
         That is one of reasons why we additionally use source clip with client
         functions.
         You may have a look to super clip yourself (it has normal format).
-        Supported formats: greyscale (Y, YA), YUV(A) 4:2:0, 4:2:2, 4:4:4, 4:1:0, 4:1:1, 4:4:0 and planar RGB(A) 8-32 bits, YUY2
+        Supported formats: greyscale (Y, YA), YUV(A) 4:2:0, 4:2:2, 4:4:4, 4:1:0, 4:1:1, 4:4:0 and planar RGB(A) 8-32 bits,
+        16 bit float (half, 2.7.50), YUY2
         You can use different Super clip for generation vectors with MAnalyze and a different
         super clip format for the actual action. Thus MFlowFPS can support native RGB (planar),
-        and MDegrain can work with 32 bit float input clips.
+        and MDegrain can work with 32 bit float (or 16 bit float) input clips; the vectors come from an 8-16 bit clip.
     </p>
     <p class="var">hpad</p>
     <p>
@@ -334,12 +397,37 @@
     <p class="var">pel</p>
     <p>
         It is the accuracy of the motion estimation.
+        "Pel" is short for picture element, an older word for pixel, as in "full-pel", "half-pel" and
+        "quarter-pel" motion compensation of the video codecs. Here it is the divisor of the vector unit: the vectors
+        are in 1/<var>pel</var> pixel units, e.g. a vector component of 3 with <var>pel&nbsp;= 2</var> is 1.5 pixels.
         Value can only be 1, 2 or 4.
         1 means a precision to the pixel.
         2 means a precision to half a pixel,
         4 means a precision to quarter a pixel, produced by spatial interpolation
         (more accurate but slower and not always better due to big level scale step).
         Default is 2 since v1.4.10.
+    </p>
+    <p>
+        It works in two places:
+    </p>
+    <ul>
+        <li>The vectors. With <var>pel&nbsp;&gt; 1</var> the finest level of the super clip has
+            <var>pel</var>&nbsp;&times; <var>pel</var> planes: the original pixels and the sub-pixel shifted ones,
+            interpolated by <var>sharp</var> (or taken from <var>pelclip</var>). MAnalyse takes <var>pel</var> from
+            the super clip and, at the finest level, searches the sub-pixel positions too (<var>pelsearch</var> is the
+            radius there), so the vectors are in 1/<var>pel</var> pixel units.</li>
+        <li>The compensation. MCompensate, MDegrain1-6 / MDegrainN, the MFlow family and MBlockFps read the blocks
+            from the sub-pixel plane the vector points to (the MFlow family: from the finest frame built of these planes),
+            so a half pixel vector moves the picture by half a pixel, interpolated by the <var>sharp</var> of their
+            super clip. Their super clip must have the same <var>pel</var> as the super clip the vectors were made
+            from (else an error: "wrong source or super frame size", MFlow: "wrong super frame clip"); its <var>sharp</var> and its source may differ, e.g. vectors from a
+            prefiltered clip, the compensation from a super clip of the original.</li>
+    </ul>
+    <p>
+        The gain: more exact motion, fewer compensation errors, so better denoising, less shimmering and fewer block
+        artifacts, mostly on sharp, slowly moving detail. The cost: the finest level of the super frames is about
+        <var>pel</var>&nbsp;&times; <var>pel</var> times larger (memory, cache), MSuper and MAnalyse are slower.
+        On noisy or soft video <var>pel&nbsp;= 4</var> often gains little over 2.
     </p>
     <p class="var">levels</p>
     <p>
@@ -988,6 +1076,7 @@ MDegrain1(super, bv, fv, thSAD=400)</pre>
 	float recursion (0),
 	int   thSAD (10000),
 	bool  fields (false),
+	float time (100.0),
 	int   thSCD1,
 	int   thSCD2,
 	bool  isse,
@@ -1031,6 +1120,14 @@ MDegrain1(super, bv, fv, thSAD=400)</pre>
         Else, the reference frame is copied into the current one.
         Same for right and bottom padded area.
     </p>
+    <p>
+        Actual behaviour in this version: <var>scbehavior</var>=false gives the same output as true. On a scene change
+        the current frame is always left unchanged. The "copy the reference frame" case never worked reliably in earlier
+        versions: the reference frame number was read without being set (undefined behaviour), so the frame picked on
+        a scene change could differ from run to run, between builds and between the CPU and GPU paths. That number is
+        now treated as "no reference frame", so the CPU and GPU results are identical and repeatable. Frames without
+        a scene change are not affected by <var>scbehavior</var>.
+    </p>
     <p class="var">recursion</p>
     <p>
         This is percent weight of previously compensated frames used for new
@@ -1040,6 +1137,20 @@ MDegrain1(super, bv, fv, thSAD=400)</pre>
         <var>recursion&nbsp;= 100</var> is full recursion similar to in-loop
         <var>mode&nbsp;= 2</var> of old MVTools v0.9.x.
         Do not use recursive mode unless you know what do you do.
+    </p>
+    <p>
+        What it does: each output frame is compensated from a running blend instead of the plain reference frame:
+        <code>loop = recursion/100 * (previous output) + (1 - recursion/100) * reference</code>.
+        The previous outputs were compensated themselves, so the result is a recursive (IIR) temporal average along
+        the motion: strong, long term smoothing from a single vector clip, e.g. as a reference for a temporal filter.
+        The price: errors (bad vectors, occlusions) are carried on into the next frames as smearing or trails.
+    </p>
+    <p>
+        Limits: pel=1 only. The result depends on the previous frames: the frames must be requested in order, a seek
+        starts a new history (the first frame uses the reference frame). With recursion the filter runs MT_SERIALIZED.
+        Recursion works since 2.7.50: from 2.7.0.22 to 2.7.49 it had no effect at the default time=100 (the time weight
+        was used instead of the recursion weight), and the loop frame was used uninitialized and unpadded.
+        16 bit float (half) clips are processed in 32 bit float in this mode (2.7.50).
     </p>
     <p class="var">thSAD</p>
     <p>
@@ -1053,6 +1164,32 @@ MDegrain1(super, bv, fv, thSAD=400)</pre>
         if set to true and <var>pel&nbsp;= 2, 4</var>, then we add appropriate
         vertical shift (by halfpixel) of fields for fieldbased video.
         Try using it for deinterlacing (not for denoising).
+    </p>
+    <p class="var">time</p>
+    <p>
+        Percent of the motion compensation, 0.0 to 100.0, default 100.0.
+        Each block is taken from the reference frame at its position moved by <var>time</var>/100 of its vector, and
+        written to its own place in the current frame.
+    </p>
+    <ul>
+        <li><var>time&nbsp;= 100</var>: full compensation, the reference frame moved onto the current frame. The usual
+            case: MCompensate as the input of a temporal filter (denoising), or for comparing frames.</li>
+        <li><var>time&nbsp;= 0</var>: no compensation, every block is copied from its own place of the reference frame:
+            the reference frame itself (except blocks over <var>thSAD</var> and scene changes, handled as for any
+            time).</li>
+        <li>Between: the reference frame moved part of the way, a picture at an intermediate time (e.g. 50 with
+            <var>delta&nbsp;= 1</var> vectors: halfway between the two frames). Only the blocks are moved, the two frames
+            are not blended. Every block of the grid is written, but at the edges of moving objects and at occlusions
+            some areas of the reference are taken twice and others not at all (doubled or missing details).
+            Useful where a block based, unblended picture is wanted, e.g. as a motion compensated
+            reference for a temporal filter at an intermediate time. For frame rate conversion use MFlowInter,
+            MFlowFps or MBlockFps, which blend both frames and handle occlusions.</li>
+    </ul>
+    <p>
+        The time is quantized to 1/256, and the moved vector is truncated to the vector precision, 1/<var>pel</var>
+        pixel (vector &times; time256 / 256 in integer, the vector in 1/<var>pel</var> pixel units). Overlap, <var>thSAD</var>, scene change, <var>tr</var> and
+        <var>fields</var> work the same for any time. Until 2.7.49 the recursion mode used this weight by mistake
+        instead of <var>recursion</var> (see there).
     </p>
     <p class="var">mt</p>
     <p>Enables internal multi-threading (through avstp.dll).</p>
@@ -1177,12 +1314,14 @@ MDegrain1(super, bv, fv, thSAD=400)</pre>
     </p>
     <p class="var">tclip</p>
     <p>
-        If set, the <var>time</var> parameter is ignored.
-        Then the time for the motion composation is applied pixel-wise.
-        Each component of each pixel of tclip gives the time to be applied to the
-        corresponding <var>source</var> clip pixel.
-        The time scale is 256, meaning that 0 doesn't compensate anything,
-        and 255 is an almost full compensation.
+        Not implemented: the clip is accepted and ignored, <var>time</var> is always used.
+    </p>
+    <p>
+        History: a per-pixel time clip of the mvtools2 2.6.0.5 version (the base of this branch). A clip of the source
+        format and size; each sample (0..255) gave the time scale (time256) of the vector at that pixel: 0 no
+        compensation, 255 almost full. So the amount of compensation could vary over the picture instead of the one
+        <var>time</var> value. When the 2.5.11.22 changes were merged (2.7.0.22) the time clip handling was taken out,
+        the parameter was kept for compatibility.
     </p>
 
     <h3>MMask</h3>
@@ -1192,6 +1331,7 @@ MDegrain1(super, bv, fv, thSAD=400)</pre>
 	float ml (100),
 	float gamma (1.0),
 	int   kind (0),
+	float time (100),
 	int   Ysc (0),
 	int   thSCD1,
 	int   thSCD2,
@@ -1210,9 +1350,9 @@ MDegrain1(super, bv, fv, thSAD=400)</pre>
         <tr><td><b>0</b></td><td><b>Motion</b><br />Creates motion mask from the motion vectors length. It builds a better mask than <code>MotionMask</code> function of MaskTools plugin because motion vectors are a lot more reliable than the algorithm of MotionMask. Mask value 0 means no motion at all (the length of the motion vector is null). The longer vector length, the larger mask value (saturated to 255), the scale is defined by <var>ml</var>.</td></tr>
         <tr><td><b>1</b></td><td><b>SAD</b><br />Allows to build a mask of the SAD (sum of absolute differences) values instead of the vectors' length. It can be useful to find problem areas with bad motion estimation. Internal factor <var>blksize</var>*<var>blksizeV</var>/4 is used for normalization of scale <var>ml</var>.</td></tr>
         <tr><td><b>2</b></td><td><b>Occlusion</b><br />Allows to build a occlusion mask (bad blocks due to rupture, tensile). Currently, some normalized sum of positive blocks motion differences is used. It can be scaled with <var>ml</var>.</td></tr>
-        <tr><td><b>3</b></td><td><b>Horizontal</b><br />Allows to build a mask of horizontal component of motion vector in pel units plus 128. Scaled factors are not used.</td></tr>
-        <tr><td><b>4</b></td><td><b>Vertical</b><br />Allows to build a mask of vertical component of motion vector in pel units plus 128. Scaled factors are not used.</td></tr>
-        <tr><td><b>5</b></td><td><b>Colormap</b><br />Motion colormap as x, y components of motion vector shown in U, V color planes (in pel units plus 128, scaled factors are not used).</td></tr>
+        <tr><td><b>3</b></td><td><b>Horizontal</b><br />Allows to build a mask of horizontal component of motion vector in pel units plus 128 (with <var>ml</var>=100; in general x*100/<var>ml</var>+128, limited to 0..255).</td></tr>
+        <tr><td><b>4</b></td><td><b>Vertical</b><br />Allows to build a mask of vertical component of motion vector in pel units plus 128 (with <var>ml</var>=100; in general y*100/<var>ml</var>+128, limited to 0..255).</td></tr>
+        <tr><td><b>5</b></td><td><b>Colormap</b><br />Motion colormap as x, y components of motion vector shown in U, V color planes (in pel units plus 128 with <var>ml</var>=100, scaled as for kind 3 and 4).</td></tr>
     </table>
     <p class="var">ml</p>
     <p>
@@ -1226,8 +1366,17 @@ MDegrain1(super, bv, fv, thSAD=400)</pre>
         Defines the exponent of relation output to input.
         1.0 implies a linear relation, whereas 2.0 gives a quadratic relation.
     </p>
+    <p class="var">time</p>
+    <p>Time position in percent (0.0 to 100.0) for kind=1 (SAD) and kind=2 (occlusion): the mask is moved
+    to this intermediate time along the vectors. Default 100 (the full vector). The other kinds do not use it.</p>
     <p class="var">Ysc</p>
     <p>This is the value taken by the mask on scene change.</p>
+    <p>
+        Bit depths: the values above (0..255, 128 for the zero vector of kind=3..5, <var>Ysc</var>) are 8 bit values,
+        the same in every plane (the U/V planes hold the mask as well, except for kind=5).
+        10-16 bit clips: stretched to the full range, value * max_pixel_value / 255 rounded (as
+        ConvertBits(fulls=true, fulld=true)); 32 bit float clips: value / 255 (0..1 in every plane).
+    </p>
 
     <h3>MSCDetection</h3>
 <pre class="proto">MSCDetection (
@@ -1891,6 +2040,7 @@ padded.MDegrain1(super, backward_vec, forward_vec, thSAD = 400).Crop(0, 0, -padx
         It is like lsb=true but the output format is native 16bits.
         A bit faster than lsb=true. Cannot be mixed with lsb=true.
         Y8, YV12, YV16 or YV24 sources only (not YUY2).
+        Needs AviSynth+ (the 16 bit formats); on classic AviSynth 2.6 use lsb=true.
     </p>
 
     <h3>MRecalculate</h3>
@@ -2346,9 +2496,9 @@ forward = MAnalyse(superfilt, isb = false, blksize=16)
 forward_re = MRecalculate(super, forward, blksize=8, thSAD=100)
 backward_re = MRecalculate(super, backward, blksize=8, thSAD=100)
 MFlowFps(super, backward_re, forward_re, num=50, den=1)</pre>
-    <p>How to use planar option for faster processing of YUY2 (MDegrain3 example).
-       Since 2.7.48 this has no speed benefit (YUY2 is converted to YV16 inside the filters), the example is kept
-       for the old scripts:</p>
+    <p>The planar YUY2 option of the AviSynth 2.5 era (MDegrain3 example), kept for the old scripts.
+       Since 2.7.48 it has no speed benefit (YUY2 is converted to YV16 inside the filters); today use a YV16 clip,
+       or the YUY2 clip directly:</p>
 <pre class="src">LoadPlugin("SSEToolsS.dll") # for conversion functions
 AVISource("c:\test.avi") # or MPEG2Source, DirectShowSource, some previous filter, etc
 Interleaved2Planar() # convert clip to planar
@@ -2390,6 +2540,197 @@ Planar2Interleaved() # convert back to normal interleave YUY2
     </ul>
 
     <h2><a name="revisions"></a>VI) Revisions</h2>
+
+    <p>2.7.50 (20261217)</p>
+    <ul>
+        <li>
+            Documentation: MCompensate <var>time</var> explained (what the values do, when to use them); MFlow
+            <var>tclip</var> marked as not implemented (ignored since 2.7.0.22). New: overview table of the
+            compensation and interpolation filters (start of section III); MSuper <var>pel</var>: what the word means,
+            how it makes the vectors and the compensation more precise, gain and cost; how to use vectors from a clip
+            of another bit depth (e.g. 8 bit analysis for 16 bit, float or half clips). Sections I and II: one "About" section and a history of the plugin (Manao, Fizick, Firesledge, the 2016 merge of
+            the two lines, 2.7.x); the isse and planar parameters described as they work now.
+        </li>
+        <li>
+            macOS: universal dylibs (arm64 with NEON, x86_64 with SSE2/AVX2/AVX-512; macOS 11.0 / 10.15 and later),
+            cross-compiled on Windows with the clang of llvm-mingw and Apple's SDK, as AviSynth+ (build_macos.bat,
+            cmake/toolchains/clang-macos.cmake; build_release.bat: BUILD_MACOS). Built and checked for the right
+            libc++ headers, not yet run on a Mac. Release packages as AviSynth+: an installer .pkg and a files-only .tar.xz
+            (scripts/make_macos_pkg.py, make_macos_package.py). Ported: the atomics (conc/Interlocked: no OSAtomic, no x86 asm),
+            aligned allocation (posix_memalign), the FFTW library names (Homebrew, MacPorts).
+        </li>
+        <li>
+            Fix: MSCDetection gave a wrong mask when the clip had another bit depth than the clip the vectors were
+            made from (e.g. 16 bit or float clip, 8 bit vectors): the mask was written as if the clip had the vectors'
+            bit depth (float: garbage values, 16 bit: Ysc=100 became 25700). Now Ysc is in the clip's bit depth, as
+            documented. Planar RGB: only the first plane was written, now all planes.
+        </li>
+        <li>
+            Fix: MCompensate <var>recursion</var> did nothing at the default time=100: the blend used the wrong weight
+            (since 2.7.0.22). Also fixed with recursion: the output could differ from run to run (the previous result
+            was used before it was set), blocks pointing beyond the frame edge got wrong pixels, the picture was
+            shifted after a scene change, and a super clip of another bit depth than the vectors was blended wrongly.
+            With recursion the filter runs as MT_SERIALIZED: each frame needs the previous output.
+        </li>
+        <li>
+            Fix: MShow with a super clip of another bit depth than the vectors (e.g. float super, 8 bit vectors): only
+            part of the picture was shown and the vectors were drawn wrongly. <var>tol</var> was scaled to the super's
+            bit depth, now to the vectors' bit depth (the bit depth of the SAD).
+        </li>
+        <li>
+            New: the 16 bit float (half) format of AviSynth+ 3.7.7 (interface V15; avisynth.h updated to V15). MSuper,
+            MCompensate (also with recursion), MDegrain1-6, MDegrainN, MFlow, MFlowInter, MFlowFps, MFlowBlur,
+            MBlockFps, MMask, MSCDetection and MShow take half clips. They compute in 32 bit float and round to half
+            once at the output: the result is the 32 bit float result converted to half. The vectors come from an 8-16
+            bit clip, as for 32 bit float clips: MAnalyse, MRecalculate and MDepan give an error for half clips (a
+            half clip reports 16 bits, like 16 bit integer, so it is checked explicitly).
+        </li>
+        <li>
+            Fix: MDegrainN crashed with 32 bit float clips, overlap and block sizes 48x64, 64x48, 64x64: its block
+            buffer was sized for 16 bit samples.
+        </li>
+        <li>
+            Faster 32 bit float and half: new SIMD code (x86: AVX2, for half with F16C; aarch64: NEON), the same
+            results as the C code. The half &lt;-&gt; float conversions, MDegrain1-6 and MDegrainN (weighted sum,
+            overlap, limit), the MCompensate overlap. Milliseconds per frame, x64, 1920x1080, blksize=16, overlap=8,
+            MSuper and MAnalyse included: MDegrain1 float 56.4 -&gt; 41.1, half 97.3 -&gt; 48.7; MDegrain3 float 76.8
+            -&gt; 48.6, half 137.8 -&gt; 55.4; MCompensate float 37.5 -&gt; 28.5, half 46.2 -&gt; 35.1.
+        </li>
+        <li>
+            Fix (#72): MDegrain1-6, MDegrainN lsb=true failed on classic AviSynth 2.6 (and on AviSynth+ versions
+            without the high bit depth formats) with "invalid pixel_type" at the first frame (since 2.7.48: lsb=true
+            uses the out16=true code, whose 16 bit frames these hosts do not know). There the 16 bit result is now
+            held in an 8 bit frame of double width. out16=true on such a host gives an error at filter creation.
+        </li>
+        <li>
+            Fix (#71): MBlockFps wrote past the chroma planes (crash, heap corruption) on bad vectors (scene change) with
+            blend=true when the super clip had edgepad and the frame was not covered by whole blocks.
+        </li>
+        <li>
+            Fix: MBlockFps modes 6-8: the SAD occlusion mask was skewed (rows shifted by one block per row) when the frame
+            was not covered by whole blocks (no edge blocks), the mask was written with the wrong row length.
+            Since 2.5.11.20, when modes 6-8 were added.
+        </li>
+        <li>
+            Fix: MBlockFps crashed on bad vectors (scene change) on hosts without frame property support (AviSynth 2.6,
+            AviSynth+ before interface V8).
+        </li>
+        <li>
+            Fix: MFlow with pel=2 or 4 squeezed the picture near the frame edge where the vectors point out of the frame:
+            the out-of-frame limit of the upsized vectors was computed for pel=1 (1/2 or 1/4 of the allowed length).
+            Since 2.7.35 (MFlow had no out-of-frame limit before).
+        </li>
+        <li>
+            Fix: MFlowInter accepted forward vectors with an absolute frame reference (MAnalyse delta&lt;0) and gave wrong
+            output; it reports an error now, as for the backward vectors. The check tested the backward vectors twice
+            (since 2.5.11.20).
+        </li>
+        <li>
+            MBlockFps, MFlowInter, MFlowFps, MFlowBlur: error if mvbw and mvfw have different delta. The reference frame is
+            taken from the mvbw delta, so the forward vectors pointed to another frame: wrong output, no error.
+            MFlowFps now also rejects forward vectors with an absolute frame reference (only mvbw was checked).
+            MBlockFps now checks that mvfw matches mvbw (block size, block count, overlap, pel etc.), as the other filters do.
+        </li>
+        <li>
+            Fix: MFlowFps, MFlowInter, MBlockFps (modes 3-5), MMask (kind=2): with pel=2 or 4 the occlusion mask was made
+            2 or 4 times as wide: the vectors (pel units) were moved to the intermediate time as pel=1 vectors.
+            Fixed in Fizick's 2.5.11.20, the fix was missed when it was forward ported into the existing 2.6.0.5 based code (2.7.0.22).
+        </li>
+        <li>
+            Fix: MFlowFps, MFlowInter with 10-16 bit clips: the interpolated frames were darker by the factor 255/256
+            (16 bit: about -120 LSB at mid grey, 10 bit: about -2 LSB). The 8 bit occlusion mask weights add up to 255,
+            the blends divided by 256 (exact only for 8 bit pixel values). Since 2.7.3.22 (the 16 bit flow interpolation).
+        </li>
+        <li>
+            MFlowFps, MFlowInter, MFlowBlur, the MFlowFps/MFlowInter blend fallback: the results are rounded, they truncated
+            before (bias up to -0.5 LSB). The MFlowFps / MFlowInter flow blends of 8-16 bit pixels are computed in float
+            (the formulas of the float pixels, mask m/255, time t/256) and rounded once; MFlowBlur and the blend fallback
+            are rounded integer. Measured against the float result on a real SD video (mean error of the interpolated
+            frames, LSB of the clip), MFlowFps mask=1: 8 bit bias -0.43 -&gt; +0.01, mean absolute error 0.46 -&gt; 0.24;
+            16 bit 127 -&gt; 0.16; MFlowBlur 8 bit 0.33 -&gt; 0.21. The gain is mainly for 10-16 bit (the 255/256 fix above);
+            at 8 bit the rounding changes the output by at most 4 LSB (3 from the rounding, 1 from float; MFlowBlur: 1 LSB).
+            No fused multiply-add on any platform (see the aarch64 item below): the same results on x86 and aarch64.
+        </li>
+        <li>
+            MFlowFps, MFlowInter: AVX2 and AVX-512 flow kernels for 8-16 bit (FlowInter, FlowInterExtra, FlowInterSimple),
+            the same results as the C code. Kernel time on SD, against C: AVX2 1.1-3.2x, AVX-512 1.7-4.8x faster (AVX-512
+            against AVX2 1.3-1.7x); e.g. MFlowFps 25-&gt;60 mask=2 pel=2 8 bit: run time 11.7 s -&gt; 5.6 s (300 frames).
+            AVX-512 code in *_avx512b.cpp files (F, CD, BW, DQ, VL), dispatched on CPUF_AVX512_BASE, as in AviSynth+;
+            CMake: rules for *_avx512b.cpp, *_avx512.cpp now gets the AviSynth+ "FAST" flags.
+        </li>
+        <li>
+            MFlow (fetch mode, 8-16 bit): AVX2 and AVX-512 fetch, the same results as the C code. The fetch time
+            against C: AVX2 1.0-1.4x, AVX-512 1.4-2.1x faster; it is 5-10 % of the MFlow time.
+        </li>
+        <li>
+            MFlowBlur (8-16 bit): AVX2 and AVX-512 kernels, the same results as the C code. Kernel time on SD against C:
+            AVX2 1.8-2.8x, AVX-512 3.0-4.3x faster; MFlowBlur frame time 1.3-1.5x / 1.4-1.8x (e.g. pel=2 8 bit blur=50,
+            300 frames: 7.3 s -&gt; 4.6 s with AVX-512).
+        </li>
+        <li>
+            MFlowFps, MFlowInter, MFlow (8-16 bit): aarch64 NEON flow kernels (FlowInter, FlowInterExtra, FlowInterSimple,
+            the MFlow fetch), the same results as the C code. On a Raspberry Pi 5 (Cortex-A76, SD, pel=2, one thread) the
+            kernels are 1.2-1.7x faster than C (the fetches wait for memory, NEON has no gather); run time MFlowFps 25-&gt;60
+            mask=2 -16 %, MFlowInter -13 %, MFlowFps mask=1 -5 %, MFlow -3 %. MFlowBlur stays C on aarch64: a NEON kernel
+            gave no gain.
+        </li>
+        <li>
+            aarch64: the flow kernels, the vector / mask upsizer and the masks (occlusion, SAD, MMask) are computed without
+            fused multiply-add, as on x86 (CMake, GCC and Clang: -ffp-contract=off for MaskFun.cpp, MaskFun_flow.cpp,
+            MaskFun_neon.cpp, SimpleResize.cpp, SimpleResize_neon.cpp, MVMask.cpp; the NEON upsizer uses no vfmaq).
+            MFlow, MFlowFps, MFlowInter, MFlowBlur and MMask give the same output on x86 and aarch64 for 8-16 bit clips
+            (32 bit float clips and the DCT modes may still differ slightly, see 2.7.48). Speed: the same within 1-2 %.
+        </li>
+        <li>
+            Fix: MFlowFps mask=0 (and mask=2 when the extra vector frames are not usable) with pel=1: the forward vector was
+            halved instead of scaled to the intermediate time, so frame rate ratios other than 2x (e.g. 25 -&gt; 60) fetched
+            the forward side from a wrong position (8 px motion at t=1/3: off by about 1.3 px). Since 2.7.0.22 (2.5.11.22 merge; 2.7.0.1 was correct).
+        </li>
+        <li>
+            MFlow, MFlowInter, MFlowFps, MFlowBlur, MBlockFps, MMask: new upsizer of the vector and mask fields (block grid to
+            the frame size): exact positions and weights (float), one rounding (it rounded twice with 8 bit weights; even on
+            smooth fields 12-16 % of the values were 1 off), vectors rounded symmetrically (half away from zero).
+            Against an exact bilinear reference: always the correctly rounded value (max error 0.5).
+            Horizontal pass on the block grid rows only, then a streaming vertical pass; SSE2, new AVX2 and NEON code
+            (same results as C; no fused multiply-add, also on aarch64). Upsizer 3-4x faster; MFlowFps 25-&gt;60 on SD: total
+            run time -8 .. -15 %.
+        </li>
+        <li>
+            Fix: MMask kind=1 (SAD): the mask depended on thSCD1: thSCD1 above 16320 (e.g. 99999 to switch off the scene
+            change detection) made it about 4x stronger. The normalization took the scaled thSCD1 / thSCD1, the scaling
+            clamps thSCD1 first; now a fixed reference is scaled. Since 2.7.17.22.
+            Only thSCD1 above 16320 was affected: with the default (400) and the usual values the mask was right
+            (up to rounding steps of the scaling) and is unchanged.
+        </li>
+        <li>
+            Fix: MMask: the chroma below the vector frame was not filled when the input clip is taller than the vector clip
+            (luma: fixed in 2.7.19.22, the chroma height was still taken from the vector clip). Since the original code.
+        </li>
+        <li>
+            Fix: MMask: kind other than 0..5 gave an uninitialized mask; error now.
+        </li>
+        <li>
+            Fix: MMask with 32 bit float clips: the mask was not written (only the kind=5 luma copy), the output was
+            whatever the frame buffer held, could differ from run to run. Now it is the 8 bit mask / 255 in every plane
+            (0..1, the U/V planes as well; kind=3..5: zero vector at 128/255), scene change: <var>Ysc</var> / 255.
+        </li>
+        <li>
+            MMask with 10-16 bit clips: the 8 bit mask is stretched to the full range, 0..255 -&gt; 0..max_pixel_value
+            (v * max / 255 rounded, as ConvertBits(fulls=true, fulld=true); 16 bit: v * 257), in every plane, also the
+            scene change value <var>Ysc</var>. It was shifted (v &lt;&lt; (bits-8)) with 255 alone mapped to max: e.g. 16 bit 254 -&gt; 65024,
+            255 -&gt; 65535. The 10-16 bit mask values change (up to +255 at 16 bit); 0 and 255 are unchanged.
+        </li>
+        <li>
+            Doc: MMask: the time parameter (kind=1, 2) added; kind=3, 4, 5 are scaled by ml (x*100/ml+128, since 2.5.11.22).
+        </li>
+        <li>
+            MFlowFps mask=0 (and mask=2 without usable extra vector frames) with pel=1: every pixel is fetched with its own
+            vector. The paired pel=1 code fetched the odd pixel with the even pixel's vector (an intended approximation for
+            speed in the original code, when the per-pixel loop was costly): 2-3 % of the pixels differed
+            at the edges of the moving areas (8 bit SD: mean 0.11-0.14 LSB, up to 220). The flow kernel is 23-35 % slower
+            there, the MFlowFps total 4-7 %.
+        </li>
+    </ul>
 
     <p>2.7.49 (20261114)</p>
     <ul>

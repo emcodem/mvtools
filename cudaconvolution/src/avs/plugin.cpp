@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -81,7 +82,7 @@ cudaconvolution::SampleFormat sample_format(const VideoInfo& vi) {
   const int bits = vi.BitsPerComponent();
   cudaconvolution::SampleFormat f;
   f.bits = bits;
-  const bool depth_ok = bits == 8 || bits == 10 || bits == 12 || bits == 16;
+  const bool depth_ok = (bits == 8 || bits == 10 || bits == 12 || bits == 16) && (vi.pixel_type & (7 << 16)) != (3 << 16); // not 16 bit float (half)
   if (vi.IsPlanarRGB() && depth_ok) f.layout = cudaconvolution::Layout::RGB;
   else if (vi.IsYUV() && vi.IsPlanar() && !vi.IsYUVA() && vi.Is422() && depth_ok) f.layout = cudaconvolution::Layout::YUV422;
   else if (vi.IsYUV() && vi.IsPlanar() && !vi.IsYUVA() && vi.Is444() && depth_ok) f.layout = cudaconvolution::Layout::YUV444;
@@ -213,6 +214,8 @@ MvCudaConvPolyProgram poly_program(const cudaconvolution::design::Program& g) {
 
 // an any-ratio plan as the GPU library's description; eight: 8-bit frames with output limits lo8..hi8
 MvCudaConvPolyParams poly_params(const cudaconvolution::PolyPlan& p, bool eight, int lo8, int hi8) {
+  static_assert(cudaconvolution::design::kMaxPolyTaps == MVCUDA_CONV_POLY_MAX_TAPS,
+                "CudaConvolution: designed filter length and the GPU library's");
   MvCudaConvPolyParams c{};
   c.interlaced = p.interlaced;
   c.tff = p.tff;
@@ -330,6 +333,7 @@ class CudaConvolution : public GenericVideoFilter {
     }
     if (vi.IsFieldBased())
       env->ThrowError("CudaConvolution: input is field-based (after SeparateFields?); progressive frames are needed.");
+    if (vi.num_frames < 1) env->ThrowError("CudaConvolution: the input clip has no frames.");
     if (p_.interlaced && vi.num_frames < 2)
       env->ThrowError("CudaConvolution: interlaced output needs at least 2 input frames, got %d.", vi.num_frames);
     const int out_w = poly_ ? poly_->out_w : vi.width / p_.factor_h, out_h = poly_ ? poly_->out_h : vi.height / p_.factor_v;
@@ -446,8 +450,12 @@ class CudaConvolution : public GenericVideoFilter {
   void set_props(PVideoFrame& dst, IScriptEnvironment* env) const {
     AVSMap* props = env->getFramePropsRW(dst);
     env->propSetInt(props, "_FieldBased", p_.interlaced ? (p_.tff ? 2 : 1) : 0, PROPAPPENDMODE_REPLACE);
-    env->propDeleteKey(props, "_DurationNum");  // the source frame duration no longer applies
-    env->propDeleteKey(props, "_DurationDen");
+    if (p_.interlaced) {
+      // one output frame holds two source frames: the source frame duration no longer applies (progressive output
+      // keeps the frame rate and the durations)
+      env->propDeleteKey(props, "_DurationNum");
+      env->propDeleteKey(props, "_DurationDen");
+    }
   }
 
   // The device frame of input frame f (frame nf of the child): its token when it is a token frame of the input format,
@@ -654,11 +662,45 @@ int table_factor(const nlohmann::json& pj, const char* axis, int n_in, int n_out
   return std::find(have.begin(), have.end(), n_in / n_out) != have.end() ? n_in / n_out : 0;
 }
 
-// For a preset with a "design" object: the any-ratio request when the sizes have no integer table (else nothing: the
-// tables are used). Output size: default the input size; if only one side is given, the other keeps the aspect ratio
+// Chroma siting of the (converted) input: from _ChromaLocation of frame 0, left (the MPEG-2 default) when absent. Sites
+// as in design::chroma_grid. The integer tables are made for site 1 on both axes (left, 4:2:0 top_left): output sample
+// x reads around input sample x * factor in every plane.
+struct Chroma {
+  bool sub_h = false, sub_v = false;  // 4:2:2 / 4:2:0 horizontal; 4:2:0 vertical (progressive output)
+  int h = 1, v = 2;
+  std::string name = "left";
+  // the tables would place this chroma off its luma (factor 1 is exact for any siting)
+  bool tables_off(int fh, int fv) const { return (sub_h && fh > 1 && h != 1) || (sub_v && fv > 1 && v != 1); }
+};
+
+Chroma input_chroma(PClip c, bool interlaced, IScriptEnvironment* env) {
+  Chroma ch;
+  const VideoInfo& vi = c->GetVideoInfo();
+  ch.sub_h = vi.IsYUV() && vi.IsPlanar() && (vi.Is422() || vi.Is420());
+  ch.sub_v = vi.IsYUV() && vi.IsPlanar() && vi.Is420() && !interlaced;
+  if (!ch.sub_h || vi.num_frames < 1) return ch;
+  static const char* const kName[] = {"left", "center", "top_left", "top", "bottom_left", "bottom"};
+  static const int kH[] = {1, 2, 1, 2, 1, 2}, kV[] = {2, 2, 1, 1, 3, 3};
+  int err = 0;
+  const int64_t loc = env->propGetInt(env->getFramePropsRO(c->GetFrame(0, env)), "_ChromaLocation", 0, &err);
+  if (err || loc < 0 || loc > 5) return ch;
+  ch.h = kH[loc];
+  ch.v = kV[loc];
+  ch.name = kName[loc];
+  return ch;
+}
+
+bool log_on() {
+  const char* e = std::getenv("CUDACONVOLUTION_LOG");
+  return e && *e && std::string(e) != "0";
+}
+
+// For a preset with a "design" object: the any-ratio request when the sizes have no integer table, or when the tables
+// would misplace the input's chroma siting (else nothing: the tables are used). Output size: default the input size; if only one side is given, the other keeps the aspect ratio
 // when it cannot use the same integer factor.
 std::optional<PolyRequest> poly_request(const nlohmann::json& pj, const cudaconvolution::PresetOverrides& ov,
-                                        const AVSValue& args, const VideoInfo& in, int width, int height) {
+                                        const AVSValue& args, const VideoInfo& in, int width, int height,
+                                        const Chroma& ch, std::string& why) {
   int out_w = args[1].Defined() ? width : in.width, out_h = args[2].Defined() ? height : in.height;
   if (out_w < 2 || out_h < 2) throw std::runtime_error("width and height must be >= 2");
   if (args[1].Defined() && !args[2].Defined())
@@ -668,7 +710,12 @@ std::optional<PolyRequest> poly_request(const nlohmann::json& pj, const cudaconv
     out_w = in.height % out_h == 0 && in.width % (in.height / out_h) == 0 ? in.width / (in.height / out_h)
                                                                            : even(static_cast<double>(in.width) * out_h / in.height);
   const bool ratio_args = args[17].Defined() || args[18].Defined() || args[19].Defined();
-  if (!ratio_args && table_factor(pj, "h", in.width, out_w) && table_factor(pj, "v", in.height, out_h)) return std::nullopt;
+  const int fh = table_factor(pj, "h", in.width, out_w), fv = table_factor(pj, "v", in.height, out_h);
+  // own kernels exist only as tables: they stay there (warning in create_cudaconvolution)
+  if (!ratio_args && fh && fv && (!ch.tables_off(fh, fv) || ov.any_kernel())) return std::nullopt;
+  if (ov.any_kernel() && ratio_args)
+    throw std::runtime_error("kernel parameters (kernel, kernel_h, kernel_v, kernel_chroma) cannot be combined with aperture "
+                             "/ h_alias / v_alias");
   if (ov.any_kernel())
     throw std::runtime_error("kernel parameters need an integer ratio with a table of the preset (" + std::to_string(in.width) +
                              "x" + std::to_string(in.height) + " -> " + std::to_string(out_w) + "x" + std::to_string(out_h) + ")");
@@ -681,8 +728,13 @@ std::optional<PolyRequest> poly_request(const nlohmann::json& pj, const cudaconv
   r.opt.v_alias = args[19].AsFloat(0.0f);
   for (double a : {r.opt.h_alias, r.opt.v_alias})
     if (!(a >= -1.0 && a <= 1.0)) throw std::runtime_error("h_alias / v_alias must be within -1..1");
+  r.opt.chroma_h = ch.h;
+  r.opt.chroma_v = ch.v;
   r.out_w = out_w;
   r.out_h = out_h;
+  why = ratio_args ? "designed filters (aperture / h_alias / v_alias given)"
+        : fh && fv ? "designed filters: the integer tables are made for chroma siting left horizontally and top vertically (4:2:0 top_left), the input is " + ch.name
+                   : "designed filters (no integer table for this ratio)";
   return r;
 }
 
@@ -706,47 +758,68 @@ AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment
 
   // output size: default = input size (pure P -> i); if only one is given, the other axis uses the same factor (the
   // automatic conversion below keeps the frame size)
-  const VideoInfo in = clip->GetVideoInfo();
   Preset p;
   std::optional<PolyRequest> poly;
+  nlohmann::json pj;
+  cudaconvolution::PresetOverrides ov;
+  bool interlaced = false;
   try {
-    const nlohmann::json pj = load_preset_arg(preset);
-    const cudaconvolution::PresetOverrides ov = overrides_from(args, 11);
-    if (pj.contains("design")) poly = poly_request(pj, ov, args, in, width, height);
+    // the preset and the shortcuts are read once and used by both modes
+    pj = load_preset_arg(preset);
+    ov = overrides_from(args, 11);
+    cudaconvolution::PresetOverrides scan_only;
+    scan_only.scan = ov.scan;
+    bool tff = true;
+    cudaconvolution::parse_target(cudaconvolution::apply_overrides(pj, scan_only, 1, 1), interlaced, tff);
   } catch (const std::exception& e) {
     env->ThrowError("CudaConvolution: %s", e.what());
   }
-  if (poly) {
-    // any-ratio mode: scan and field order from the preset and the arguments
-    try {
-      const nlohmann::json pj = cudaconvolution::apply_overrides(load_preset_arg(preset), overrides_from(args, 11), 1, 1);
-      p.name = pj.value("name", std::string("design"));
-      p.interlaced = true;
-      p.tff = true;
-      if (pj.contains("target")) {
-        const nlohmann::json& t = pj.at("target");
-        if (t.contains("scan")) p.interlaced = t.at("scan").get<std::string>() == "interlaced";
-        if (t.contains("field_order")) p.tff = t.at("field_order").get<std::string>() != "bff";
-      }
+  // the conversion keeps the frame size; the engine choice below needs the final layout and chroma siting
+  if (args[9].AsBool(true)) clip = to_supported(clip, interlaced, env);
+  const VideoInfo in = clip->GetVideoInfo();
+  const Chroma ch = input_chroma(clip, interlaced, env);
+  std::string why = "integer tables";
+  std::vector<std::string> warn;
+  try {
+    if (pj.contains("design")) poly = poly_request(pj, ov, args, in, width, height, ch, why);
+    else if (args[17].Defined() || args[18].Defined() || args[19].Defined())
+      throw std::runtime_error("aperture / h_alias / v_alias need a preset with a \"design\" object (the any-ratio filters); "
+                               "preset '" + pj.value("name", std::string("(preset file)")) + "' has none");
+    if (poly) {
+      // any-ratio mode: scan and field order from the preset and the arguments
+      const nlohmann::json j = cudaconvolution::apply_overrides(pj, ov, 1, 1);
+      p.name = j.value("name", std::string("design"));
+      cudaconvolution::parse_target(j, p.interlaced, p.tff);
       p.arith = cudaconvolution::Arith::RoundHalfUp;
-    } catch (const std::exception& e) {
-      env->ThrowError("CudaConvolution: %s", e.what());
+    } else {
+      int fh = 1, fv = 1;
+      if (args[1].Defined()) fh = axis_factor(in.width, width, "width");
+      if (args[2].Defined()) fv = axis_factor(in.height, height, "height");
+      if (args[1].Defined() && !args[2].Defined()) {
+        if (in.height % fh) throw std::runtime_error("height " + std::to_string(in.height) + " is not divisible by the width "
+                                                     "factor " + std::to_string(fh) + "; give height= explicitly");
+        fv = fh;
+      } else if (args[2].Defined() && !args[1].Defined()) {
+        if (in.width % fv) throw std::runtime_error("width " + std::to_string(in.width) + " is not divisible by the height "
+                                                    "factor " + std::to_string(fv) + "; give width= explicitly");
+        fh = fv;
+      }
+      p = cudaconvolution::parse_preset(cudaconvolution::apply_overrides(pj, ov, fh, fv), fh, fv);
+      // own kernels are applied as given, each plane on its own sample grid: shared with subsampled chroma they keep
+      // chroma on its luma only at factor 1 with an odd tap count
+      auto moves = [](const std::optional<std::vector<double>>& k, int f) { return k && (f > 1 || k->size() % 2 == 0); };
+      const bool own_off = (ch.sub_h && !ov.kernel_chroma && moves(ov.kernel_h ? ov.kernel_h : ov.kernel, fh)) ||
+                           (ch.sub_v && moves(ov.kernel_v ? ov.kernel_v : ov.kernel, fv));
+      if (own_off || (ov.any_kernel() && ch.tables_off(fh, fv)))
+        warn.push_back("own kernels are applied as given on each plane's own sample grid; with scaling (factor > 1) or "
+                       "an even tap count the chroma (siting " + ch.name + ") moves against the luma. For correct chroma "
+                       "give kernel_chroma, or use the designed filters (aperture=\"normal\" without kernel parameters).");
+      else if (ch.tables_off(fh, fv))
+        warn.push_back("the integer tables of preset '" + pj.value("name", std::string("(preset file)")) +
+                       "' are made for chroma siting left horizontally and top vertically (4:2:0 top_left), the input is " + ch.name +
+                       "; its chroma moves against the luma. A preset with a \"design\" object (e.g. balanced) "
+                       "corrects this.");
     }
-  } else try {
-    int fh = 1, fv = 1;
-    if (args[1].Defined()) fh = axis_factor(in.width, width, "width");
-    if (args[2].Defined()) fv = axis_factor(in.height, height, "height");
-    if (args[1].Defined() && !args[2].Defined()) {
-      if (in.height % fh) throw std::runtime_error("height " + std::to_string(in.height) + " is not divisible by the width "
-                                                   "factor " + std::to_string(fh) + "; give height= explicitly");
-      fv = fh;
-    } else if (args[2].Defined() && !args[1].Defined()) {
-      if (in.width % fv) throw std::runtime_error("width " + std::to_string(in.width) + " is not divisible by the height "
-                                                  "factor " + std::to_string(fv) + "; give width= explicitly");
-      fh = fv;
-    }
-    p = cudaconvolution::parse_preset(cudaconvolution::apply_overrides(load_preset_arg(preset), overrides_from(args, 11), fh, fv),
-                                      fh, fv);
   } catch (const std::exception& e) {
     env->ThrowError("CudaConvolution: %s", e.what());
   }
@@ -755,7 +828,11 @@ AVSValue __cdecl create_cudaconvolution(AVSValue args, void*, IScriptEnvironment
     if (fo != "tff" && fo != "bff") env->ThrowError("CudaConvolution: field_order must be \"tff\" or \"bff\", got \"%s\"", field_order);
     p.tff = fo == "tff";
   }
-  if (args[9].AsBool(true)) clip = to_supported(clip, p.interlaced, env);
+  for (const std::string& w : warn) std::fprintf(stderr, "CudaConvolution: warning: %s\n", w.c_str());
+  if (log_on())
+    std::fprintf(stderr, "CudaConvolution: %dx%d -> %dx%d, %s, chroma siting %s\n", in.width, in.height,
+                 poly ? poly->out_w : in.width / p.factor_h, poly ? poly->out_h : in.height / p.factor_v, why.c_str(),
+                 ch.sub_h ? ch.name.c_str() : "-");
 
   if (!cpu) {
     const std::string why = gpu_unavailable();
@@ -879,5 +956,5 @@ extern "C" __declspec(dllexport) const char* __stdcall AvisynthPluginInit3(IScri
   env->AddFunction("CudaConvolution_Version", "", cudaconvolution_version, nullptr);
   env->AddFunction("CudaConvolution_SelfTest", "", cudaconvolution_selftest, nullptr);
   gpudev::register_functions(env);  // GpuDevice, GpuDeviceList (as the other mvtools GPU plugins: the GPU of the process)
-  return "CudaConvolution: progressive UHD/HD -> interlaced 1080i resampler";
+  return "CudaConvolution: convolution resampler (integer or any ratio, interlaced or progressive output, sharpen / blur)";
 }

@@ -312,7 +312,7 @@ CF_CHAINS = {
     'cf_lanczos_up': ('hd444p10', 'out = CudaDownload(CudaLanczosResize(c, 2560, 1440, taps=4))\n'),
     'cf_userdefined2': ('hd420p8', 'out = CudaDownload(CudaUserDefined2Resize(CudaUpload(c), 960, 540))\n'),
     'cf_binomial0': ('hd420p8', 'out = CudaDownload(CudaQtgmcBinomial0(CudaUpload(c)))\n'),
-    # NVOFA vectors (deterministic run to run); without libmvtools_cuda.so CudaNVOFAnalyse Invokes MSuper / MAnalyse
+    # NVOFA vectors (deterministic run to run); needs NVOFA (Turing or newer): without it CudaNVOFAnalyse stops at creation
     'cf_nvof': ('uhd422p10', 'sup = MSuper(c, pel=2, hpad=16, vpad=16, levels=1)\n'
                              'bv = CudaNVOFAnalyse(c, isb=true, blksize=16, overlap=8, pel=2)\n'
                              'fv = CudaNVOFAnalyse(c, isb=false, blksize=16, overlap=8, pel=2)\n'

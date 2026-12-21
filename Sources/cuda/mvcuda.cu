@@ -20,6 +20,7 @@
     } \
   } while (0)
 
+#ifndef MVG_VULKAN
 // SAD of every blk x blk block of src against the same block of ref displaced by (dx, dy).
 // Ref is read with clamped coordinates. One CUDA block of blk x blk threads per image block.
 template <typename pixel_t>
@@ -52,7 +53,6 @@ __global__ void sad_blocks_kernel(const pixel_t *src, const pixel_t *ref, int pi
   }
 }
 
-#ifndef MVG_VULKAN
 extern "C" int mvcuda_api_version()
 {
   return MVCUDA_API_VERSION;
@@ -256,6 +256,14 @@ extern "C" int mvcuda_nvenc_available(int, char *why, int why_len)
     why[why_len - 1] = 0;
   }
   return 0;
+}
+
+extern "C" void mvcuda_nvhw_ref(void)
+{
+}
+
+extern "C" void mvcuda_nvhw_unref(void)
+{
 }
 #endif
 

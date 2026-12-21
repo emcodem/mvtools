@@ -219,9 +219,10 @@ namespace splat
     PullInfo *info)
   {
     double inf[4];
-    const double dd = phase_pull_from_rows(phase_pull_rows(fP, fN, cfg), d, strength, cfg, inf);
+    bool cut = false;
+    const double dd = phase_pull_from_rows(phase_pull_rows(fP, fN, cfg), d, strength, cfg, inf, &cut);
     if (info)
-      *info = { inf[0], inf[1], inf[2], inf[3], dd };
+      *info = { inf[0], inf[1], inf[2], inf[3], dd, cut };
     return dd;
   }
 

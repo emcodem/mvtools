@@ -28,7 +28,7 @@ faster fused output chain from branch `fixed-deint`).
   build, needs the CUDA toolkit) is no longer shipped; `MVTOOLS_CUDA=ON` (`-CudaReference`, `CUDA_REFERENCE=1`) builds it
   locally for comparisons, `MVTOOLS_GPU_BACKEND=cuda` forces it. A default configure needs no nvcc.
 - The NVIDIA-only hardware paths (CudaNVOFAnalyse, nvencmv's CudaNVENCAnalyse) moved into the small `mvtools_nvhw`,
-  which talks to the NVIDIA driver through the driver API (loaded at run time, driver R525+, no toolkit, no CUDA
+  which talks to the NVIDIA driver through the driver API (loaded at run time, driver R525+ (R570+ for NVENC), no toolkit, no CUDA
   runtime). Frames stay on the GPU: the Vulkan device exports its buffers and a timeline semaphore (`mvg_vk_ext`), the
   helper imports them. Function names stay `Cuda*`; without the helper, or on other vendors, the Available functions
   return false and the scripts use their built-in searches.
@@ -141,8 +141,8 @@ The user agreed to split SplatFps (agreed order: this split, sizes / formats, fa
 ## D11. Hardware target: compute capability 6.0 and newer; mvtools_cuda is built with CUDA 12 only (2026-11-01, decided)
 
 **Decision.** mvtools_cuda runs on compute capability 6.0 and newer (GTX 10xx / Pascal, Volta, RTX 20xx .. 50xx). The
-instructions that need newer devices (cp.async: 8.0; ld.acquire / st.release, `__nanosleep`, `__grid_constant__`: 7.0)
-have fallbacks that compute the same results (`MVC_ARCH_BELOW`, `mvcuda_internal.h`). The library is built with CUDA
+instructions that need newer devices (cp.async: 8.0; ld.acquire / st.release, `__nanosleep`: 7.0)
+have fallbacks that compute the same results (the `__CUDA_ARCH__` branches of `Sources/cuda/mvc_slang_prelude*.h`). The library is built with CUDA
 12 only, 12.8 or newer (12.9 recommended): machine code for 6.1 .. 12.0 plus PTX 6.0 and 8.0 (`MVTOOLS_CUDA_ARCH_SET
 full`, releases). The default `nightly` set builds machine code for 6.0, 7.0, 8.0, 9.0 and 12.0 plus PTX 8.0 only: the
 other GPUs run the code of the nearest lower version of their generation (the source branches only at 7.0, 8.0 and
@@ -157,7 +157,7 @@ QTGMC Fast framemd5, cudafilters regression), about 5 % slower there.
 **Consequences.**
 - Builds need CUDA 12.8 .. 12.x and, on Windows, the "MSVC v143" component next to VS 2026's own 14.5x toolset (CUDA
   12 does not compile with the VS 2026 STL); the whole CMake build then uses 14.4x.
-- New device code must keep a `MVC_ARCH_BELOW(700)` / `(800)` path, and changes to it need a test of the
+- New device code must keep a below-7.0 / below-8.0 path (`__CUDA_ARCH__` branches as in `mvc_slang_prelude*.h`), and changes to it need a test of the
   `-CudaArch 61-virtual` build (Pascal code only, JIT-compiled for the local GPU).
 - Not verified on real 6.x / 7.0 hardware yet.
 - Supersedes D1.

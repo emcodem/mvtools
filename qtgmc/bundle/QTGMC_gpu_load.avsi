@@ -7,9 +7,9 @@
 # A GPU stage that cannot run on this machine or with these settings stops with an error naming the reason; set
 # global cuda_cpu_fallback = true before QTGMC to run such stages on the CPU instead (same result, slower).
 #
-# All DLLs come from .\plugins (mvtools2.dll, mvtools_gpu.dll, cudafilters.dll and avstp.dll must stay together and come
-# from one build). FFT3DFilter (QTGMC Very Slow / Placebo noise processing) needs the FFTW library: it is loaded here with
-# LoadDLL, so nothing has to be added to PATH.
+# All DLLs come from .\plugins (mvtools2.dll, mvtools_gpu.dll, mvtools_nvhw.dll, cudafilters.dll and avstp.dll must stay
+# together and come from one build). FFT3DFilter (QTGMC Very Slow / Placebo noise processing) needs the FFTW library:
+# it is loaded here with LoadDLL, so nothing has to be added to PATH.
 
 QTGMC_gpu_bundle = ScriptDir()
 QTGMC_gpu_plugins = QTGMC_gpu_bundle + "plugins\"
@@ -45,13 +45,23 @@ Import(QTGMC_gpu_bundle + "scripts\QTGMC_gpu.avsi")
 function QTGMC_gpu_on()
 {
 	global QTGMC_gpu = true
+	# QTGMC_searchp = true of the script, put aside by QTGMC_gpu_off()
+	if (VarExist("QTGMC_gpu_off_searchp") && QTGMC_gpu_off_searchp) {
+		global QTGMC_searchp = true
+		global QTGMC_gpu_off_searchp = false
+	}
 	return true
 }
 
-# every GPU switch off: QTGMC is the stock CPU QTGMC
+# every GPU switch off: QTGMC is the stock CPU QTGMC. QTGMC_searchp = true (the GPU tile search) is off until
+# QTGMC_gpu_on(), else the CPU QTGMC would stop with an error.
 function QTGMC_gpu_off()
 {
 	global QTGMC_gpu = false
 	global QTGMC_gpu_out_tokens = false
+	if (VarExist("QTGMC_searchp") && QTGMC_searchp) {
+		global QTGMC_searchp = false
+		global QTGMC_gpu_off_searchp = true
+	}
 	return true
 }

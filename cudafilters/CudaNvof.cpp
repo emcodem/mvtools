@@ -1,20 +1,19 @@
-// CudaNVOFAnalyse(clip, isb, delta, blksize, blksizeV, overlap, overlapV, pel, hpad, vpad, chroma, preset): motion vectors
+// CudaNVOFAnalyse(clip, isb, delta, blksize, blksizeV, overlap, overlapV, pel, hpad, vpad, chroma, preset, sessions,
+// session_wait): motion vectors
 // from NVIDIA's optical flow accelerator (NVOFA) as a vector clip in MAnalyse's format, for MRecalculate, MFlowFps,
 // MDegrain, MCompensate. It takes the plain clip: no MSuper pyramid is searched. One level
 // (nLvCount 1), vectors at 1/pel pixel, clamped to the area MAnalyse's search reaches with the given padding (hpad / vpad
 // must be those of the MSuper used downstream). NOT MAnalyse's search, and not bit-exact with anything on the CPU.
 // CudaNVOFAvailable() tells a script whether NVOFA can be used.
 //
-// Fallback: without NVOFA the filter is MAnalyse(MSuper(c, pel, hpad, vpad, chroma), isb, delta, blksize, blksizeV,
-// overlap, overlapV, truemotion=true, chroma) (mvtools2.dll must be loaded); when NVOFA fails on a single frame, that
-// frame's vectors are level 0 of that MAnalyse.
+// No CPU fallback: without NVOFA the filter is not created (CudaNVOFAvailable lets a script pick another search), and a
+// frame NVOFA cannot make (no session within session_wait seconds, an accelerator error) stops with an error.
 
 #include "CudaCommon.h"
 
 #include "../Sources/MVAnalysisData.h"
 
 #include <cstdint>
-#include <mutex>
 
 using namespace cf;
 
@@ -28,23 +27,29 @@ namespace
     return k | 1ull;
   }
 
-  PClip make_manalyse(PClip c, bool isb, int delta, int bx, int by, int ox, int oy, int pel, int hpad, int vpad, bool chroma,
-    IScriptEnvironment *env)
+  // one user of the GPU library's hardware engines for the filter's lifetime: the last one gone closes the flow sessions
+  // while the process still runs normally (never left to the driver at process end)
+  struct NvhwUser
   {
-    if (!env->FunctionExists("MSuper") || !env->FunctionExists("MAnalyse"))
-      env->ThrowError("CudaNVOFAnalyse: NVOFA is not available and its fallback needs mvtools2.dll (MSuper / MAnalyse): load it");
-    AVSValue sargs[5] = { cpu_input(c, env), pel, hpad, vpad, chroma };
-    const char *snames[5] = { nullptr, "pel", "hpad", "vpad", "chroma" };
-    PClip sup = env->Invoke("MSuper", AVSValue(sargs, 5), snames).AsClip();
-    AVSValue aargs[10] = { sup, isb, delta, bx, by, ox, oy, true, chroma, 0 };
-    const char *anames[10] = { nullptr, "isb", "delta", "blksize", "blksizeV", "overlap", "overlapV", "truemotion", "chroma", "scaleCSAD" };
-    return env->Invoke("MAnalyse", AVSValue(aargs, 10), anames).AsClip();
-  }
+    bool on;
+    NvhwUser() : on(CudaLib::get().ok)
+    {
+      if (on)
+        CudaLib::get().nvhw_ref();
+    }
+    ~NvhwUser()
+    {
+      if (on)
+        CudaLib::get().nvhw_unref();
+    }
+    NvhwUser(const NvhwUser &) = delete;
+    NvhwUser &operator=(const NvhwUser &) = delete;
+  };
 
   class CudaNVOFAnalyse : public GenericVideoFilter
   {
+    NvhwUser _user; // first member: released last
     MVAnalysisData _ad = {}; // vi's pointer hack points here (MVClip), valid for the filter's lifetime
-    PClip _fallback;         // MAnalyse, built on first use
     bool _isb, _chroma;
     int _delta, _pel, _hpad, _vpad;
     int _words = 0;          // payload words (one level)
@@ -53,18 +58,8 @@ namespace
     MvCudaSuperParams _sp = {};
     MvCudaNvofParams _np = {};
     VideoInfo _src_vi;
-    std::mutex _fb_m;
 
     static const int HEADER = 256; // max(4 + sizeof(MVAnalysisData), 256), as MAnalyse
-
-    PClip fallback(IScriptEnvironment *env)
-    {
-      std::lock_guard<std::mutex> lk(_fb_m);
-      if (!_fallback)
-        _fallback = make_manalyse(child, _isb, _delta, _ad.nBlkSizeX, _ad.nBlkSizeY, _ad.nOverlapX, _ad.nOverlapY, _pel, _hpad, _vpad,
-          _chroma, env);
-      return _fallback;
-    }
 
     // the token of frame n of the child: its own token, or the picture uploaded under its key
     int token_of(const PVideoFrame &f, int n, unsigned long long &tok)
@@ -108,23 +103,9 @@ namespace
       });
     }
 
-    // level 0 of MAnalyse's frame n (its finest level is the last in the payload) as this filter's payload
-    void from_fallback(int n, int *payload, IScriptEnvironment *env)
-    {
-      PVideoFrame f = fallback(env)->GetFrame(n, env);
-      const int *src = reinterpret_cast<const int *>(f->GetReadPtr());
-      const int hs = src[0];
-      const int *p = src + hs / 4;
-      const int total = p[0];
-      const int lvl0 = 3 * _ad.nBlkX * _ad.nBlkY + 1;
-      payload[0] = _words;
-      payload[1] = p[1];
-      std::memcpy(payload + 2, p + total - lvl0, (size_t)lvl0 * sizeof(int));
-    }
-
   public:
     CudaNVOFAnalyse(PClip c, bool isb, int delta, int bx, int by, int ox, int oy, int pel, int hpad, int vpad, bool chroma, int preset,
-      IScriptEnvironment *env)
+      int sessions, int wait_ms, IScriptEnvironment *env)
       : GenericVideoFilter(c), _isb(isb), _chroma(chroma), _delta(delta), _pel(pel), _hpad(hpad), _vpad(vpad), _src_vi(c->GetVideoInfo())
     {
       const VideoInfo &svi = _src_vi;
@@ -193,6 +174,8 @@ namespace
         _np.chroma_sad_scale = 2 - (lx + ly);
       }
       _np.preset = preset;
+      _np.sessions = sessions;
+      _np.wait_ms = wait_ms;
 
       // the vector clip: BGR32, one row of header + payload (ClipFnc::format_vector_clip(vi, true, ..., "rgb32", ...))
       vi.pixel_type = VideoInfo::CS_BGR32;
@@ -231,12 +214,12 @@ namespace
         return dst;
       }
       const int rc = gpu(n, nref, payload, env);
+      // no CPU fallback: vectors from another search would differ from the neighbouring frames'
       if (rc != 0)
-      {
-        if (log_enabled())
-          std::fprintf(stderr, "CudaNVOFAnalyse: frame %d: NVOFA failed (%d), MAnalyse's level 0 instead\n", n, rc);
-        from_fallback(n, payload, env);
-      }
+        env->ThrowError("CudaNVOFAnalyse (isb=%s, delta=%d): frame %d: %s (code %d)", _isb ? "true" : "false", _delta, n,
+          rc == MVCUDA_TOKEN_GONE ? "an input frame was evicted and could not be made again"
+          : rc == -4 ? "bad arguments"
+          : "NVOFA failed or no session could be had (the mvcuda nvof line on stderr says which)", rc);
       return dst;
     }
 
@@ -256,6 +239,7 @@ namespace
   bool nvof_usable()
   {
     CudaLib &lib = CudaLib::get();
+    NvhwUser probe; // a probe with no filter built after it closes what it opened
     return lib.ok && lib.nvof_available() == 1;
   }
 }
@@ -270,6 +254,12 @@ AVSValue __cdecl Create_CudaNVOFAnalyse(AVSValue args, void *, IScriptEnvironmen
   const int pel = args[7].AsInt(2), hpad = args[8].AsInt(16), vpad = args[9].AsInt(16);
   const bool chroma = args[10].AsBool(true);
   const int preset = args[11].AsInt(2);
+  const int sessions = args[12].AsInt(0);
+  const double wait = args[13].AsFloat(10.0f);
+  if (sessions < 0 || sessions > 64)
+    env->ThrowError("CudaNVOFAnalyse: sessions must be 0 (no limit) .. 64");
+  if (wait < 0 || wait > 3600)
+    env->ThrowError("CudaNVOFAnalyse: session_wait must be 0..3600 seconds");
   bool found = false;
   for (const auto &b : g_blksizes)
     found = found || (b[0] == bx && b[1] == by);
@@ -292,13 +282,16 @@ AVSValue __cdecl Create_CudaNVOFAnalyse(AVSValue args, void *, IScriptEnvironmen
     if (ox % xr || oy % yr)
       env->ThrowError("CudaNVOFAnalyse: wrong overlap for the colorspace subsampling");
   }
+  MvCudaFrameFormat fmt;
+  const bool fmt_ok = make_format(svi, fmt);
+  if (!fmt_ok)
+    env->ThrowError("CudaNVOFAnalyse: only planar YUV or Y, 8..16 bit, chroma subsampling 1 or 2, at least 68 bytes wide");
+  NvhwUser hold; // keeps what the probe opened until the filter holds its own reference
   if (!nvof_usable())
-  {
-    // with cuda_cpu_fallback: MAnalyse with the same block layout
-    gpu_decide("CudaNVOFAnalyse", "MAnalyse", false, "no NVIDIA optical flow accelerator (Turing or newer GPU and its driver)", env);
-    return make_manalyse(c, isb, delta, bx, by, ox, oy, pel, hpad, vpad, chroma, env);
-  }
-  return new CudaNVOFAnalyse(c, isb, delta, bx, by, ox, oy, pel, hpad, vpad, chroma, preset, env);
+    env->ThrowError("CudaNVOFAnalyse: no NVIDIA optical flow accelerator (Turing or newer GPU and its driver). "
+                    "CudaNVOFAvailable() tells a script beforehand");
+  return new CudaNVOFAnalyse(c, isb, delta, bx, by, ox, oy, pel, hpad, vpad, chroma, preset, sessions,
+    (int)(wait * 1000.0 + 0.5), env);
 }
 
 AVSValue __cdecl Create_CudaNVOFAvailable(AVSValue, void *, IScriptEnvironment *)

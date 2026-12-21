@@ -5,6 +5,52 @@ Experiments and dead ends, newest first. Each entry is short: goal, what was tri
 folders stay where they are; this file only points to them. Choices that later work must respect go to
 `DECISIONS.md`; this file keeps the reasons and numbers behind them, and the things that did not work.
 
+## E6. NVENC process stuck in the driver on session="fresh" (2026-12-16 .. 12-17, fixed)
+
+**Problem.** `CudaNVENCAnalyse(session="fresh")` with `Prefetch(8)` left an ffmpeg process stuck inside the NVIDIA
+driver for good (taskkill does not end it, Windows shutdown hangs; on the desktop the RTX 5090 came back disabled
+after the forced power-off). Driver 616.92 only: 610.88 never hung (3000+ runs, also 10 parallel streams). Seen on the
+desktop 5090 and the 4060 Ti box, mostly in the first few NVENC processes after a boot.
+
+**Cause found.** Full dumps of the hung processes: one Prefetch thread inside `nvEncInitializeEncoder` (kernel escape
+that never returns) on the re-open path of `nvhw_enc::run()`: session="fresh" destroys the encoder and opens and
+initialises a new one on the same CUDA context for every call (~240 times per process) while the other threads run
+their own sessions. Not the first frame, not the teardown of the previous process (a 2 s pause between processes
+still hung). Closing all sessions at exit (branch nvenc-session-close, mvcuda_nvhw_ref / _unref) is correct but did
+not cure it.
+
+**Tried (4060 Ti box, driver 616.92, 120 frames HD fresh + Prefetch(8), 25 sequential runs per fresh Windows boot).**
+- Baseline destroy -> open -> initialise: 4 hangs in 346 runs.
+- Open the new encoder, initialise it and register the pictures, then destroy the old one: 0 hangs in 400 runs
+  (+ 346 earlier exploratory runs, 746 in all), same speed (2.7-3.0 s per run), md5 unchanged.
+- One process-wide mutex around open / initialise / destroy: 0 hangs too, but about 2x slower.
+- `nvEncReconfigureEncoder(resetEncoder)` instead of a new encoder: NVENCSTATUS 22 (unsupported in ME-only mode).
+
+**Kept.** Open-first in `nvhw_enc::run()` (rel-1217). It needs one more driver session for a moment; when that open
+fails (session limit, memory) the old encoder is destroyed first and the open is tried again (the old order). Checks:
+NVENC md5 isb true/false x Prefetch 1/8 x session fresh/reset equal to gpu-2026-12-15 on the box, NVOF md5 equal on
+the desktop; 0 hangs in 4 x 25 runs after fresh boots; 10 parallel streams (sessions=1) + a long co-tenant for
+5 min: 895 runs, 0 hangs, the failures all "no free session" (NVENCSTATUS 21, same share as the build before:
+driver 616.92 grants fewer sessions than the streams ask for).
+Logs: profile\tdr\nvenc_exit\logs (proof, 616, exp), profile\rel1217\e5.
+
+**Linux regression of open-first (2026-12-17, box Linux, driver 580.196.07).** The extra encoder was not counted in
+the pool: with sessions=6/8 + Prefetch 8/16 every thread opened one more encoder at once, the driver refused it
+(NVENCSTATUS 21) and then the threads closing encoders deadlocked on one driver-internal mutex (8 of 9 runs; killable,
+no Xid). Default 4 sessions + Prefetch(8): 2 segfaults in 50 runs, three threads inside `nvEncDestroyEncoder` at the
+same moment. Fix: the extra encoder counts in the pool's
+sessions and stays within a budget of max(sessions, 8) (8 = GeForce driver session limit); a thread waits while other
+re-opens hold the spare places, and a pool as large as the budget uses the old order. Encoders are destroyed one at a
+time (process mutex around unregister / destroy).
+Check (98bc314, same box, 120 frames HD, 90 s timeout): sessions 4/6/8 x Prefetch 8/16 x 20 runs + 50 runs default
+sessions + Prefetch(8): 170/170 OK, checksum unchanged, 4.9-5.8 s per run (765f6db 4.65 s). rel37c (old order, no
+destroy mutex) on the same matrix (10 / 25 runs): 71/85 OK, 9 hangs (every hang stack: threads in close_enc), 4
+segfaults, 1 heap corruption - the Linux driver is not safe with concurrent encoder destroys in either order.
+Windows box (driver 616.92, 98bc314): NVENC md5 8 cases = gpu-2026-12-15; 4 x 25 fresh_p8 runs after fresh boots 0
+hangs (2.8-3.0 s per run, 765f6db 2.65-2.70 s); sessions=8 + Prefetch(16) fresh 20/20 OK; 10 parallel streams + long
+co-tenant 5 min: 904 runs, 0 hangs, failures all NVENCSTATUS 21 (as e5: 895 runs, 0 hangs).
+Logs: profile\release_tools\rel38\linux (nvdiag), profile\rel1217\e5b.
+
 ## E2. Content-adaptive interlace pre-filter for CudaConvolution (2026-12-14, stopped)
 
 **Goal.** CudaConvolution's vertical low-pass (`balanced`, design preset `aperture`) blurs every pixel before
@@ -95,8 +141,43 @@ is about 2.0 ms and the output chain (compensation, degrain, sharpen, limit) 1.4
   4060 Ti) if that is ever worth the work.
 
 **Where.**
-- Branch `fixed-deint` (worktree `wt_fdi`, local, tag `archive/fixed-deint`): plan `docs/dev/FIXED_DEINT_PLAN.md`;
+- Branch `fixed-deint` (worktree `wt_fdi`, local, tag `archive/fixed-deint`): plan `docs/dev/FIXED_DEINT_PLAN.md` (on that branch only);
   kernels `Sources/slang/fdi.slang`, `fdis.slang`; test `Sources/vulkan/tests/vk_fdi_test.cpp` (modes time, chain,
   gcheck, qcheck, qchain, qctime).
 - Data and reports: `profile\fdi\` (s2 search prototype `s2.py`, eye files and the chain port `eye\fdq.py`, task
   plans and results `s3\*.md`, especially `s3\KNEE_ROUNDS.md` and `s3\OPT2_PLAN.md`).
+
+## E3. NVENC motion estimator as a MAnalyse replacement (2026-10-31, negative; became a research plugin)
+
+Goal: vectors from the video encoder's ME-only mode, for cards without an optical flow engine. A throwaway filter put
+the NVENC vectors into the FRC chain in place of MAnalyse (MRecalculate 16/8 + MFlowFps unchanged). Judged by eye:
+"extremely bad", also after every fix. Outlier score against NVOFA medium 0.009 and the exact search 0.038: NVENC SDK
+H.264 ME-only 0.096-0.108 (intra off 0.086, hinted pyramid 0.12, colour mixed into luma worse); the D3D12 video motion
+estimator (DTL's DX12_ME API, own reimplementation) 8x8 0.059, about 10x NVOFA. The engine ignores chroma through both
+APIs; AV1 has no ME-only mode and HEVC ME-only output is broken; NVENC SDK sessions keep state between calls (output
+depends on the thread order under Prefetch), the D3D12 estimator does not. Cause: the encoder picks the cheapest match
+per block (low SAD, incoherent fields), not the true motion, and neither API has a smoothness control. DTL's own DX12_ME
+build gave the same vectors. On the 5090 slower than the exact search in the whole chain and -0.1..-0.5 dB against
+ground truth; it only matters for cards without OFA. Outcome: the research plugin nvencmv.dll / `CudaNVENCAnalyse`
+([Documentation/nvencmv.md](../../Documentation/nvencmv.md)); the planned standalone `NVENCMEAnalyse` was dropped.
+Experiment folders: `compare/nvencme_frc`, `compare/nvencme_colour`, `compare/dtl_dx12_frc`.
+
+## E4. GPU-native motion search: first plan and the pass-based engine (2026-11-30 .. 12-05, replaced)
+
+The plan proposed a search built for the GPU from the start (candidate lists, shared 8x8 cell SADs, wide search only
+where the cheap one fails, a target of about 50 us per HD search against 337 us for the exact search). A CPU prototype
+(`MAnalyseP`, C++) and a pass-based GPU engine ("engine 0") were built first; the quality gate showed the C++ version
+was not needed and the pass-based engine lost to the tile search, so both were removed (2026-12-05) and the tile search
+became `CudaMAnalyseP` (design: ARCHITECTURE.md, "CudaMAnalyseP"). Lessons that stay: the search must be deterministic
+run to run; quality is judged against MAnalyse at the same settings, never forced candidates; one motion engine can serve
+QTGMC and SplatFps (QTGMC's delta-1 search at double rate measures the pairs SplatFps interpolates; open idea, a short
+candidate list per 4x4 cell instead of 25); several independent searches in one dispatch and branch-free Vulkan helpers
+speed up the exact search without changing its md5. DTL's overlap-interpolation and data-source proposals are items
+32 and 33 of DTL_COMMENTS_TODO.md. The analysis of QTGMC's Fast / Slow search settings stays in `docs/dev/gns/`.
+
+## E5. Finished merge and predictor-clip plans (history)
+
+Upstream mvtools-pfmod 2.7.49 was merged into the GPU branch as 3360915 (2026-11-25). DTL's predictor clips
+(`super_przero`, `super_prglobal`, `przero_radius`, `pglobal_coarse`, MDegrainN `SkipFrame`) landed on CPU and GPU on
+2026-11-26 (wavefront trymany 54f7bcf, przero_radius 966c821); rule kept: the CPU filter is the reference and the GPU
+matches it bit for bit. The built-in global predictor clip was not built (user decision, DTL_COMMENTS_TODO.md item 29).

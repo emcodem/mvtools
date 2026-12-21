@@ -111,8 +111,8 @@ __device__ __forceinline__ void mvc_poll_pause()
 #endif
 }
 
-// launch bounds of the trymany kernels (slangc writes none for [numthreads]): as the hand-written k_search,
-// __launch_bounds__(256, 1)
+// launch bounds of the trymany kernels (slangc writes none for [numthreads]): __launch_bounds__(256, 1), one group of
+// 256 threads per slice
 #define k_stm_e0_u8(...) __launch_bounds__(256, 1) k_stm_e0_u8(__VA_ARGS__)
 #define k_stm_e0_u16(...) __launch_bounds__(256, 1) k_stm_e0_u16(__VA_ARGS__)
 #define k_stm_e0l_u8(...) __launch_bounds__(256, 1) k_stm_e0l_u8(__VA_ARGS__)
@@ -132,9 +132,9 @@ __device__ __forceinline__ void mvc_poll_pause()
 #define k_stm_e8_u8(...) __launch_bounds__(256, 1) k_stm_e8_u8(__VA_ARGS__)
 #define k_stm_e8_u16(...) __launch_bounds__(256, 1) k_stm_e8_u16(__VA_ARGS__)
 
-// Register cap of the wavefront kernels of search_wave.slang (as the hand-written fixed-plan wavefront kernel: 96
-// registers measured 17-19 % faster than the compiler's choice in QTGMC, more groups resident with several analyses
-// in flight); function-like macros, so only the kernel definitions expand (see above).
+// Register cap of the wavefront kernels of search_wave.slang (96 registers measured 17-19 % faster than the compiler's
+// choice in QTGMC, more groups resident with several analyses in flight); function-like macros, so only the kernel
+// definitions expand (see above).
 #define k_wave4_0_0_u8(...) __maxnreg__(96) k_wave4_0_0_u8(__VA_ARGS__)
 #define k_wave4_0_0_u16(...) __maxnreg__(96) k_wave4_0_0_u16(__VA_ARGS__)
 #define k_wave8_0_0_u8(...) __maxnreg__(96) k_wave8_0_0_u8(__VA_ARGS__)
@@ -177,9 +177,9 @@ __device__ __forceinline__ int mvc_ip_sum(int w1, int w2, int w3, int w4, int s1
   return (int)(t >> sh);
 }
 
-// Launch bounds of the other slice-search instances (as the hand-written k_search_fix<EV, false> and k_search<false>:
-// (256, 1)): without them ptxas picks the register count by its own heuristics, which flipped between 64 and 96+
-// registers from small source changes (k_sfix_e5_u8 96 -> 64: +25 % kernel time).
+// Launch bounds of the other slice-search instances ((256, 1), one group of 256 threads per slice): without them ptxas
+// picks the register count by its own heuristics, which flipped between 64 and 96+ registers from small source changes
+// (k_sfix_e5_u8 96 -> 64: +25 % kernel time).
 #define k_sfix_e0_u16(...) __launch_bounds__(256, 1) k_sfix_e0_u16(__VA_ARGS__)
 #define k_sfix_e0_u8(...) __launch_bounds__(256, 1) k_sfix_e0_u8(__VA_ARGS__)
 #define k_sfix_e0l_u16(...) __launch_bounds__(256, 1) k_sfix_e0l_u16(__VA_ARGS__)
@@ -215,7 +215,7 @@ __device__ __forceinline__ int mvc_ip_sum(int w1, int w2, int w3, int w4, int s1
 #define k_sgen_e8_u16(...) __launch_bounds__(256, 1) k_sgen_e8_u16(__VA_ARGS__)
 #define k_sgen_e8_u8(...) __launch_bounds__(256, 1) k_sgen_e8_u8(__VA_ARGS__)
 
-// launch bounds of the exhaustive-radius > 3 kernels: as the hand-written k_search, __launch_bounds__(256, 1)
+// launch bounds of the exhaustive-radius > 3 kernels: __launch_bounds__(256, 1), as the other slice-search instances
 #define k_sgx_e0_u8(...) __launch_bounds__(256, 1) k_sgx_e0_u8(__VA_ARGS__)
 #define k_sgx_e0_u16(...) __launch_bounds__(256, 1) k_sgx_e0_u16(__VA_ARGS__)
 #define k_sgx_e0l_u8(...) __launch_bounds__(256, 1) k_sgx_e0l_u8(__VA_ARGS__)

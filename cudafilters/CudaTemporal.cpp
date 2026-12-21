@@ -1,6 +1,7 @@
 // CudaTemporalSoften(clip, radius, luma_threshold, chroma_threshold, scenechange, mode): AviSynth+ TemporalSoften on the GPU
 // bit for bit; mode is ignored as by the CPU filter. Returns token frames. The
-// CPU TemporalSoften with the same arguments is built too (VideoInfo, exact fallback).
+// CPU TemporalSoften with the same arguments is built too (VideoInfo, exact fallback). radius and the thresholds are
+// named only so that they can be passed by name; they are required as in TemporalSoften.
 
 #include "CudaCommon.h"
 
@@ -47,15 +48,15 @@ namespace
       vi = _cpu->GetVideoInfo();
       // as the TemporalSoften constructor
       _radius = std::min((unsigned)radius, 7u);
-      _luma = (int)std::min((unsigned)luma, 255u);
-      _chroma = (int)std::min((unsigned)chroma, 255u);
+      const bool thr_ok = ts_threshold(luma, _luma) && ts_threshold(chroma, _chroma);
       _scenechange = scenechange >= 255 ? 0 : scenechange;
       _scenechange *= ((vi.width / 32) * 32) * vi.height;
       CudaLib &lib = CudaLib::get();
-      _ok = lib.ok && make_format(vi, _fmt) && _radius > 0 && (_luma > 0 || _chroma > 0);
+      _ok = lib.ok && make_format(vi, _fmt) && _radius > 0 && (luma != 0 || chroma != 0) && thr_ok;
       _ok = gpu_decide("CudaTemporalSoften", "TemporalSoften", _ok,
-        make_format(vi, _fmt) ? "radius 0 or both thresholds 0 (TemporalSoften returns the clip unchanged): leave the filter out"
-                              : "only planar Y / YUV 8 to 16 bit", env);
+        !make_format(vi, _fmt) ? "only planar Y / YUV 8 to 16 bit"
+        : !thr_ok ? "a threshold that is a multiple of 256 (TemporalSoften cuts it to a byte: threshold 0) has no GPU path"
+                  : "radius 0 or both thresholds 0 (TemporalSoften returns the clip unchanged): leave the filter out", env);
       if (_ok)
         _producer = lib.producer_register(&CudaTemporalSoften::regen, this);
     }
@@ -68,15 +69,8 @@ namespace
 
     PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
     {
-      if (!_ok)
-        return _cpu->GetFrame(n, env);
-      MvCudaTokenHeader h;
-      if (make(n, env, h) != 0)
-        return cpu_token(_cpu->GetFrame(n, env), vi, _fmt, _producer, n, env); // exact CPU result, uploaded
-      PVideoFrame src = child->GetFrame(n, env);
-      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-      write_token(dst, h);
-      return dst;
+      return token_or_cpu("CudaTemporalSoften", _ok, _cpu, child, vi, _fmt, _producer, n, env,
+        [&](MvCudaTokenHeader &h) { return make(n, env, h); });
     }
 
     int __stdcall SetCacheHints(int cachehints, int frame_range) override
@@ -88,5 +82,6 @@ namespace
 
 AVSValue __cdecl Create_CudaTemporalSoften(AVSValue args, void *, IScriptEnvironment *env)
 {
+  require_args(args, 1, 4, "CudaTemporalSoften", "radius, luma_threshold and chroma_threshold are", env);
   return new CudaTemporalSoften(args[0].AsClip(), args[1].AsInt(), args[2].AsInt(), args[3].AsInt(), args[4].AsInt(0), args[5].AsInt(1), env);
 }

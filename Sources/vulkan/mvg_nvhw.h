@@ -35,7 +35,7 @@ namespace mvc_hw
   // 0, or NVHW_UNAVAILABLE (why)
   int nvof_begin(int W, int H, OfLease &l, std::string &why);
   // the grey pictures are complete (the stream that wrote them was waited for); returns when the flow is in the lease
-  int nvof_run(OfLease &l, int preset, std::string &err);
+  int nvof_run(OfLease &l, int preset, int sessions, int wait_ms, std::string &err);
   void nvof_end(OfLease &l);
   // 1 when the helper library is there, the device is a CUDA device and the accelerator can make a session
   int nvof_available(std::string &why);
@@ -47,4 +47,9 @@ namespace mvc_hw
   void nvenc_end(EncLease &l);
   // 1 when the helper library is there, the device is a CUDA device and the encoder can make a motion-estimation session
   int nvenc_available(int hevc, std::string &why);
+
+  // users of the engines (mvcuda_nvhw_ref / _unref): the last unref (or the end of a run still in flight then) closes
+  // every session, the exchange buffers and the helper library's CUDA context; the next use opens them again
+  void ref();
+  void unref();
 }

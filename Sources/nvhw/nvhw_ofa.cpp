@@ -15,6 +15,10 @@
 
 #include "dyn_lib.h"
 
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -33,10 +37,15 @@ namespace nvhw_ofa
     };
 
     std::mutex g_mutex;
+    std::condition_variable g_cv; // a session went idle / the pool was shut down
     NV_OF_CUDA_API_FUNCTION_LIST g_f;
     int g_loaded = 0; // 0 not tried, 1 ok, -1 failed
     std::string g_load_err;
-    std::vector<Session *> g_pool;
+    std::vector<Session *> g_pool; // oldest first
+    const size_t kKeep = 8;        // sessions of other sizes / levels than the one asked for are kept up to this pool size
+    int g_cap = 0;                 // the largest session count a call asked for; 0: no limit
+    int g_avail = -1;              // available() (under g_mutex; reset by shutdown)
+    std::string g_avail_why;
 
     bool load_locked()
     {
@@ -153,31 +162,79 @@ namespace nvhw_ofa
     }
   }
 
-  Session *acquire(int width, int height, int preset, std::string &err)
+  Session *acquire(int width, int height, int preset, int sessions, int wait_ms, std::string &err)
   {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms > 0 ? wait_ms : 0);
     const int level = perf_level(preset);
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::unique_lock<std::mutex> lk(g_mutex);
     if (!load_locked())
     {
       err = g_load_err;
       return nullptr;
     }
-    for (Session *s : g_pool)
+    if (sessions > g_cap)
+      g_cap = sessions;
+    auto same = [&](const Session *s) {
+      return s->width == width && s->height == height && ((const Priv *)s->priv)->level == level;
+    };
+    for (;;)
     {
-      Priv *p = (Priv *)s->priv;
-      if (!p->busy && s->width == width && s->height == height && p->level == level)
+      for (Session *s : g_pool)
       {
-        p->busy = true;
+        Priv *p = (Priv *)s->priv;
+        if (!p->busy && same(s))
+        {
+          p->busy = true;
+          return s;
+        }
+      }
+      // a new session: the oldest idle ones of other sizes / levels go while the pool is large or at the cap
+      const size_t keep = g_cap > 0 ? std::min(kKeep, (size_t)g_cap) : kKeep;
+      for (size_t i = 0; i < g_pool.size() && g_pool.size() >= keep;)
+        if (!((Priv *)g_pool[i]->priv)->busy && !same(g_pool[i]))
+        {
+          destroy(g_pool[i]);
+          g_pool.erase(g_pool.begin() + (std::ptrdiff_t)i);
+        }
+        else
+          i++;
+      // at the cap with every session busy: wait for one to come free
+      if (g_cap > 0 && g_pool.size() >= (size_t)g_cap)
+      {
+        g_cv.wait(lk);
+        continue;
+      }
+      Session *s = create_session(width, height, level, err);
+      if (s)
+      {
+        ((Priv *)s->priv)->busy = true;
+        g_pool.push_back(s);
         return s;
       }
+      // the driver refused one more session while sessions of this size and level are open: this call waits for one
+      // of them
+      bool any = false;
+      for (Session *o : g_pool)
+        any = any || same(o);
+      if (any)
+      {
+        g_cv.wait(lk);
+        continue;
+      }
+      // none of this size and level at all: try again until the caller's wait time is over
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline)
+      {
+        if (wait_ms > 0)
+        {
+          char t[32];
+          std::snprintf(t, sizeof t, "%.1f", wait_ms / 1000.0);
+          err = std::string("no NVOFA session within ") + t + " s: " + err;
+        }
+        return nullptr;
+      }
+      g_cv.wait_until(lk, std::min(deadline, now + std::chrono::milliseconds(200)));
     }
-    Session *s = create_session(width, height, level, err);
-    if (s)
-    {
-      ((Priv *)s->priv)->busy = true;
-      g_pool.push_back(s);
-    }
-    return s;
   }
 
   int execute(Session *s, std::string &err)
@@ -206,8 +263,8 @@ namespace nvhw_ofa
 
   int available(std::string &err)
   {
-    static int result = -1; // under g_mutex: -1 not tested, 0 no, 1 yes
-    static std::string why;
+    int &result = g_avail; // under g_mutex: -1 not tested, 0 no, 1 yes
+    std::string &why = g_avail_why;
     {
       std::lock_guard<std::mutex> lk(g_mutex);
       if (result >= 0)
@@ -217,10 +274,13 @@ namespace nvhw_ofa
       }
     }
     std::string e;
-    Session *s = acquire(160, 128, 2, e);
+    Session *s = acquire(160, 128, 2, 0, 0, e);
     std::lock_guard<std::mutex> lk(g_mutex);
     if (s)
+    {
       ((Priv *)s->priv)->busy = false;
+      g_cv.notify_all();
+    }
     result = s ? 1 : 0;
     why = e;
     err = e;
@@ -230,12 +290,15 @@ namespace nvhw_ofa
   void shutdown()
   {
     std::lock_guard<std::mutex> lk(g_mutex);
+    g_avail = -1;
+    g_avail_why.clear();
     if (g_pool.empty())
       return;
     nvhw::CtxGuard cg;
     for (Session *s : g_pool)
       destroy(s);
     g_pool.clear();
+    g_cv.notify_all();
   }
 
   void release(Session *s)
@@ -244,5 +307,6 @@ namespace nvhw_ofa
       return;
     std::lock_guard<std::mutex> lk(g_mutex);
     ((Priv *)s->priv)->busy = false;
+    g_cv.notify_all();
   }
 }

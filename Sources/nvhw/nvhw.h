@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NVHW_API_VERSION 1
+#define NVHW_API_VERSION 2
 
 enum { NVHW_OK = 0, NVHW_UNAVAILABLE = -1, NVHW_FAILED = -2, NVHW_BAD_ARGS = -4, NVHW_UNKNOWN_ID = -5 };
 enum { NVHW_KIND_NVOF = 0, NVHW_KIND_NVENC_H264 = 1, NVHW_KIND_NVENC_HEVC = 2 };
@@ -50,10 +50,13 @@ typedef struct {
   NvhwPlane in[2];             // [0] input frame (source), [1] reference: 8-bit grey, width x height
   NvhwPlane flow;              // out: gw x gh (int16 x, int16 y) S10.5, 4-byte cells
   NvhwSync sync;
+  int sessions;                // at most this many NVOFA sessions in the process (all calls; the largest asked
+                               // wins, 0 = no limit)
+  int wait_ms;                 // how long a call waits for a session the driver refuses (other programs), then fails
 } NvhwNvofCall;
 
 typedef struct {
-  int width, height;           // ME picture size (even)
+  int width, height;           // ME picture size (even; odd: NVHW_BAD_ARGS)
   int hevc, preset, qp, no_intra, p16, hints;   // as mvc_nvenc::Config
   int channels;                // grey pictures per frame: 1 or 3 (nch)
   int fresh;                   // 0, 1, 2 (MvCudaNvencParams::fresh)
@@ -61,7 +64,9 @@ typedef struct {
   NvhwPlane pic[6];            // [f * nch + k]: frame f (0 cur, 1 ref), channel k; 8-bit grey width x height
   const int16_t *hint_xy;      // hints * mbw * mbh (x, y) pairs or NULL (forward runs only, as today)
   int16_t *fields;             // out (host): (nch + swap) * gw * gh (x, y) pairs, quarter pel, raw (swap run NOT negated)
-  int fields_words;            // capacity in int16 pairs
+  int fields_words;            // capacity of fields in int16 values (2 per (x, y) pair)
+  int sessions;                // at most this many encoder sessions in the process (all calls; the largest asked wins)
+  int wait_ms;                 // how long a call waits for a session the driver refuses (other programs), then fails
 } NvhwNvencCall;
 
 typedef struct {
@@ -73,9 +78,12 @@ typedef struct {
   int (*available)(int kind, char *why, int why_len);
   // Imports / releases memory under the caller's id (unique per memory object for the process lifetime).
   int (*import_mem)(uint64_t mem_id, const NvhwMemDesc *d);
-  int (*release_mem)(uint64_t mem_id);   // caller guarantees no call using it is pending
+  // caller guarantees no call using it is pending; NVHW_FAILED: kept (no CUDA context), close frees it
+  int (*release_mem)(uint64_t mem_id);
   int (*import_sem)(uint64_t sem_id, const NvhwSemDesc *d);
   int (*release_sem)(uint64_t sem_id);
+  // runs: NVHW_UNKNOWN_ID when a plane's mem_id is not imported (import it and call again), NVHW_BAD_ARGS when a
+  // plane does not fit in its imported memory or the call's values are invalid
   int (*nvof_run)(const NvhwNvofCall *c, char *err, int err_len);
   int (*nvenc_run)(const NvhwNvencCall *c, int *grid_w, int *grid_h, char *err, int err_len);
   void (*close)(void);         // frees sessions, imports, the context (process exit / tests)

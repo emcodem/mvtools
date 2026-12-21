@@ -269,6 +269,8 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
     nc.hint_xy = (hints && cfg.hints > 0) ? (const int16_t *)hints : nullptr;
     nc.fields = fields.data();
     nc.fields_words = (int)fields.size();
+    nc.sessions = ep->sessions;
+    nc.wait_ms = ep->wait_ms;
     int rgw = 0, rgh = 0;
     const int r = mvc_hw::nvenc_run(lease, nc, rgw, rgh, err);
     if (r)

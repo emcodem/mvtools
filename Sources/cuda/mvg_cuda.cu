@@ -1,4 +1,4 @@
-// mvg CUDA backend: the MVC_SLANG module switch and the launch dump (see mvg.h)
+// mvg CUDA backend: the launch dump (MVC_SLANG_DUMP, see mvg.h)
 #include "mvg.h"
 
 #include <atomic>
@@ -6,20 +6,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <string>
 #include <vector>
 
 namespace mvg
 {
-  bool slang_on(const char *module)
-  {
-    static const std::string list = [] {
-      const char *s = std::getenv("MVC_SLANG");
-      return "," + std::string(s ? s : "") + ",";
-    }();
-    return list.find(",all,") != std::string::npos || list.find("," + std::string(module) + ",") != std::string::npos;
-  }
-
   namespace
   {
     struct DumpState

@@ -15,6 +15,16 @@ Any other ratio (e.g. 1080 -> 576 lines, 720p -> 1080i, 1920 -> 1440 columns) us
 (windowed-sinc low-passes whose cut-off follows the ratio; for interlaced output one vertical filter per field does
 the scaling and the interlace low-pass together), see "Any ratio" below.
 
+Which filters run (`CUDACONVOLUTION_LOG=1` prints the choice and the reason on stderr):
+
+| case | filters |
+|---|---|
+| both axes have an integer factor with a table in the preset (`balanced`: 1..8), chroma siting fits the tables | integer tables |
+| 4:2:2 / 4:2:0 at a factor above 1 whose chroma siting the tables do not fit (see "Chroma siting" below) | designed filters (`design`) |
+| any other ratio, or `aperture` / `h_alias` / `v_alias` given | designed filters (`design`) |
+| own kernels (`kernel`, `kernel_h`, `kernel_v`, `kernel_chroma`) | the given kernels (integer ratios only) |
+| no table for the ratio and no `design` in the preset | error naming the valid sizes |
+
 Runs on the GPU (CUDA or Vulkan) by default, or on the CPU with `cpu=true`; both give identical output.
 
 ## Requirements
@@ -62,7 +72,7 @@ float[] "kernel_v", float[] "kernel_chroma", int "divisor", string "aperture", f
 
 | parameter | default | meaning |
 |---|---|---|
-| `width`, `height` | input size | output size, any size up or down. If only one is given, the other axis uses the same integer factor when it fits, else keeps the aspect ratio (rounded to even) |
+| `width`, `height` | input size | output size, any size up or down. If only one is given, the other axis uses the same integer factor when it fits, else keeps the aspect ratio (rounded to even); the aspect-ratio fallback needs a preset with `design` (otherwise an error asks for the other size) |
 | `preset` | built-in `balanced` | a built-in preset name, preset JSON text in the script, or the path of a preset JSON file (see "Own presets") |
 | `field_order` | `"tff"` | `"tff"` or `"bff"` |
 | `clip_min`, `clip_max` | none | output limits for all planes, in the input's bit depth (e.g. 10 bit: `clip_min=64, clip_max=940`). Without them only the storage range applies (0..1023 at 10 bit) |
@@ -72,7 +82,7 @@ float[] "kernel_v", float[] "kernel_chroma", int "divisor", string "aperture", f
 | `token_out` | false | true: return GPU token frames (see "GPU token frames" below); needs the GPU engine (not `cpu=true`) |
 | `scan` | from the preset | `"interlaced"` or `"progressive"`: replaces the preset's `target.scan` |
 | `kernel`, `kernel_h`, `kernel_v`, `kernel_chroma`, `divisor` | none | own filter kernel without a preset file, see "Own presets" and "Sharpen and blur" (integer ratios only) |
-| `aperture` | `"normal"` | any ratio: `"sharp"`, `"normal"` or `"soft"` (see "Any ratio"); giving `aperture`, `h_alias` or `v_alias` uses the designed filters for integer ratios too |
+| `aperture` | `"normal"` | any ratio: `"sharp"`, `"normal"` or `"soft"` (see "Any ratio"); giving `aperture`, `h_alias` or `v_alias` uses the designed filters for integer ratios too; they need a preset with `design` and cannot be combined with the kernel parameters (both: an error) |
 | `h_alias`, `v_alias` | 0 | any ratio: -1..1, moves the cut-off of the horizontal / vertical filter down (+, less alias, softer) or up (-, sharper, more alias) by up to 25 % |
 
 The GPU is the one of the whole process: to use another than the automatic choice, put `GpuDevice(N)` (number,
@@ -92,7 +102,7 @@ Without it nothing changes, except that a token frame CudaConvolution cannot rea
   `CudaDownload()` chain. Every frame is checked (clips may mix token and ordinary frames), also before the automatic
   format conversion.
 - **Output:** `token_out=true` returns token frames; put `CudaDownload()` after the last GPU stage that follows it.
-- **Zero-copy:** with a library that offers it (token interface 1, `mvcuda_frame_run`), token input frames of 8, 10,
+- **Zero-copy:** with a library that offers it (token interface 1, `mvcuda_conv_run` with token inputs), token input frames of 8, 10,
   12 or 16 bit on CudaConvolution's GPU are read in place, and with `token_out=true` the result stays on the GPU: no copies
   between GPU and CPU for CudaConvolution at all. Otherwise (older library, RGB, another GPU, an input evicted meanwhile)
   the frames are copied as above; the output is identical either way.
@@ -111,7 +121,7 @@ Without it nothing changes, except that a token frame CudaConvolution cannot rea
 
 Sizes without an integer table in the preset (non-integer ratios, upscaling, factors above 8) use the preset's
 `design`: per axis a Kaiser-windowed sinc low-pass computed for the two sizes. Its cut-off follows the ratio (just
-below the Nyquist frequency of the coarser grid), its length follows the cut-off (8..30 taps); sample positions are
+below the Nyquist frequency of the coarser grid), its length follows the cut-off (at least 8 taps, no fixed cap); sample positions are
 exact rationals (e.g. 8 filter phases for 1080 -> 576 lines), frame centres stay aligned, 4:2:2 / 4:2:0 chroma is
 resampled on its own grid. Interlaced output: each field gets one vertical filter that scales and does the interlace
 low-pass together (`aperture`: -6 dB at about 0.70 / 0.60 / 0.45 of the frame Nyquist frequency for sharp / normal /
@@ -119,7 +129,9 @@ soft). Progressive output: `aperture` sets the vertical sharpness. Horizontally 
 sinc (all detail up to the output Nyquist frequency, about 7 % step overshoot); `soft` is a short, strongly windowed
 sinc with little ringing (2:1: -6 dB at 0.68 of the output Nyquist frequency, 3 % overshoot) for material where halos
 matter more than the finest detail (downscales only: upscales always use the long sinc, whose gain stays the same
-at every output position). The plugin never changes the aspect on its own:
+at every output position). The filter gets longer as the downscale grows (horizontal 2:1 34 taps, 8:1 130 taps)
+while the output gets smaller by the same factor, so the work per input sample stays about the same at any ratio and
+large downscales do not alias (up to 4096 taps, about 250:1). The plugin never changes the aspect on its own:
 crop or pad first when the shape should change. A preset without `design` keeps the integer rules and names the valid
 sizes, e.g. `width 4096 -> 1920 is not an integer ratio (2.133); use width=2048 (factor 2), or crop the input width to
 3840 (factor 2)`.
@@ -148,8 +160,10 @@ CudaConvolution(width=1920, height=1080, clip_min=1, clip_max=1020)
 
   RGB stays RGB and YUV stays YUV: no colour matrix is guessed. For other targets (e.g. 4:2:0 -> 4:4:4, or a
   specific chroma resampler) convert explicitly before CudaConvolution.
-- 8-bit input gives 8-bit output computed with the 10-bit arithmetic: identical to
-  `ConvertBits(10).CudaConvolution(...).ConvertBits(8)` (rounded, no dither). The GPU engine reads and writes the 8-bit frames as they are
+- 8-bit input gives 8-bit output computed with the 10-bit arithmetic (8-bit code x 4 in, rounded / 4 out): for
+  limited-range YUV identical to `ConvertBits(10).CudaConvolution(...).ConvertBits(8)` (rounded, no dither). RGB and
+  full-range YUV take the same x 4 route, while AviSynth+ `ConvertBits` scales them by 1023 / 255, so there the
+  results of that chain differ slightly. The GPU engine reads and writes the 8-bit frames as they are
   (half the transfer of 10 bit; no conversion on the CPU). `clip_min` / `clip_max` are then
   8-bit codes. If the source is 10-bit, feed it to CudaConvolution before any reduction to 8 bit (e.g. a `ConvertBits(8)`
   added by a workflow tool): reducing UHD with error-diffusion dither is slow, and the dither noise then goes
@@ -161,7 +175,18 @@ CudaConvolution(width=1920, height=1080, clip_min=1, clip_max=1020)
   handled).
 - Output: same format, size from `width` / `height`, frame rate halved, frame count halved (a trailing odd frame is
   dropped), audio unchanged. Output frame k = top field from input frame 2k, bottom field from input frame 2k+1 (TFF; BFF swapped).
-- Frame properties: `_FieldBased` = 2 (TFF) / 1 (BFF); others passed through.
+- Frame properties: `_FieldBased` = 2 (TFF) / 1 (BFF), 0 for progressive output; `_DurationNum` / `_DurationDen` are
+  removed for interlaced output (one output frame holds two source frames); others passed through, `_ChromaLocation`
+  included.
+- Chroma siting: read from `_ChromaLocation` of frame 0 (`left`, `center`, `top_left`, `top`, `bottom_left`,
+  `bottom`); without it `left` (MPEG-2: horizontally co-sited with the even luma samples, 4:2:0 vertically centred
+  between two luma rows). The designed filters place the chroma for every siting. The integer tables are made for
+  chroma co-sited with the even luma samples on both axes (4:2:2 `left`, 4:2:0 `top_left`); at a factor above 1 any
+  other siting (e.g. ordinary 4:2:0 `left`) uses the designed filters instead, so chroma stays on its luma. Factor 1
+  keeps the tables for every siting (exact). A preset without `design` keeps its tables and prints a warning on
+  stderr. `_ChromaLocation` is passed on unchanged.
+- Interlaced input: frames are taken as progressive pictures (only field-separated clips are refused). Deinterlace
+  interlaced sources first.
 - Errors are never silent: if the GPU engine cannot run, `CudaConvolution()` stops with the reason and suggests `cpu=true`.
 - `CudaConvolution_Version()` returns the version and the detected GPU / driver; `CudaConvolution_SelfTest()` runs the 51 built-in
   test vectors (factors 1..8 and any-ratio sizes, all formats) on all engines.
@@ -176,6 +201,12 @@ Three ways, from simple to complete:
    `kernel_v` (vertical) set the parts separately, and a part without a list keeps the preset's kernel. Parts with own
    kernels round half up with the level offset 0 (a kernel whose sum is not 1 scales the levels from black), without
    an intermediate clip. Examples (sharpen / blur at the input size): see "Sharpen and blur".
+   Own kernels are applied as given, each plane on its own sample grid; the chroma siting is not corrected. On
+   4:2:2 / 4:2:0 a kernel shared with chroma keeps chroma on its luma only at factor 1 with an odd tap count
+   (sharpen / blur). With scaling (factor above 1) or an even tap count the chroma moves against the luma by up to
+   half an output luma sample (e.g. factor 2 on 4:2:0 `left`: a quarter output row vertically; an even tap count at
+   factor 1: half a luma sample). The kernel is still applied, with a warning on stderr; for correct chroma give
+   `kernel_chroma`, or scale with the designed filters (`aperture`, no kernel parameters).
 
 2. **Preset JSON text in the script.** `preset` takes the JSON itself when it starts with `{` (after blanks and
    comments). AviSynth's triple-quoted strings take the quotes of JSON as they are; `//` and `/* */` comments are
@@ -205,11 +236,12 @@ A preset contains:
 
 - `target`: `scan` (`interlaced` / `progressive`) and `field_order`;
 - `profiles`: arithmetic sets (`arith` = `f32_fma_trunc` or `round_half_up`, `offset_code`, `intermediate_clip`,
-  `output_clip`, `border`), e.g. `measured` and `designed`;
+  `border`), e.g. `measured` and `designed`; output clipping is not a preset key (`clip_min` / `clip_max` parameters);
 - `h`: per factor (`"1"`..`"8"`) a `profile` and the kernels `luma` and `chroma`;
 - `v`: per factor a `profile` and the `kernel`;
 - `design` (optional): enables any ratio for sizes without an `h` / `v` entry. `{}` uses the defaults; every key is
-  optional: `phases` (most filter phases per table, 64), `min_taps` / `max_taps` (even, 8 / 30), `k_full` (cut-off for
+  optional: `phases` (most filter phases per table, 64), `min_taps` (even, 8) / `max_taps` (0 = no cap, else even up to 4096; a cap shortens long filters for speed
+  and makes large downscales alias), `k_full` (cut-off for
   upscales and the same size, 0.99), `alias_shift` (cut-off shift of `h_alias` / `v_alias` = +-1, 0.25), `cap_beta`
   (window increase when `max_taps` cuts a filter, 0), and per filter role `horizontal`, `progressive` (vertical,
   progressive output) and `field` (vertical, per field of interlaced output) the apertures `sharp` / `normal` / `soft`,

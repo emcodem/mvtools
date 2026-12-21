@@ -8,7 +8,34 @@
 
 include("Files.cmake")
 
+# AVX-512 as in upstream / AviSynth+: only for x64 builds with a compiler supporting it (MSVC 19.22 or newer,
+# GCC / Clang 9.0 or newer); otherwise the *_avx512.cpp, *_avx512b.cpp files are left out (their dispatch is
+# guarded by INTEL_INTRINSICS_AVX512). MSVC: types.h defines INTEL_INTRINSICS_AVX512 itself; GCC / Clang: below.
+set(MV_AVX512 FALSE)
+if(ENABLE_INTEL_SIMD AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+  if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang|Intel")
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 19.22)
+      set(MV_AVX512 TRUE)
+    endif()
+  elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 9.0)
+      set(MV_AVX512 TRUE)
+    endif()
+  else()
+    set(MV_AVX512 TRUE)
+  endif()
+  if(NOT MV_AVX512)
+    message(STATUS "mvtools2: AVX-512 disabled, ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} is too old")
+  endif()
+endif()
+if(NOT MV_AVX512)
+  list(FILTER MvTools2_Sources EXCLUDE REGEX ".*_avx512b?\\.(cpp|hpp|h)$")
+endif()
+
 add_library(mvtools2 SHARED ${MvTools2_Sources})
+if(MV_AVX512 AND NOT MSVC)
+  target_compile_definitions(mvtools2 PRIVATE INTEL_INTRINSICS_AVX512)
+endif()
 set_target_properties(mvtools2 PROPERTIES OUTPUT_NAME "mvtools2")
 mv_windows_names(mvtools2)
 
@@ -30,6 +57,10 @@ foreach(FILE ${MvTools2_Sources})
 endforeach()
 
 file(GLOB SRCS_AVX2 RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "*_avx2.cpp")
+# AVX-512 "FAST" (*_avx512.cpp, dispatched on CPUF_AVX512_FAST) and "BASE" (*_avx512b.cpp: F, CD, BW, DQ, VL;
+# dispatched on CPUF_AVX512_BASE), as in AviSynth+
+file(GLOB SRCS_AVX512 RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "*_avx512.cpp")
+file(GLOB SRCS_AVX512B RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "*_avx512b.cpp")
 
 if(MSVC)
   # --- mvtools.vcxproj, Release|x64 -----------------------------------------------------------------------------------
@@ -37,6 +68,10 @@ if(MSVC)
     $<$<COMPILE_LANGUAGE:C,CXX>:_SILENCE_CXX17_ALLOCATOR_VOID_DEPRECATION_WARNING;_SILENCE_CXX17_OLD_ALLOCATOR_MEMBERS_DEPRECATION_WARNING;FORCE_INLINE;WIN32;_WINDOWS;_USRDLL;MVTOOLS_EXPORTS;_CRT_SECURE_NO_WARNINGS;_MBCS>)
   mv_msvc_release_flags(mvtools2)
   set_source_files_properties(${SRCS_AVX2} PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  if(MV_AVX512)
+    # MSVC has one option for both AVX-512 sets
+    set_source_files_properties(${SRCS_AVX512} ${SRCS_AVX512B} PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  endif()
 
   # NASM (x264 / mvtools asm). nasm.exe: on the PATH, in NASMPATH, or -DCMAKE_ASM_NASM_COMPILER=...
   if(NOT CMAKE_ASM_NASM_COMPILER)
@@ -88,10 +123,21 @@ else()
   # GCC / Clang (Linux, MinGW, llvm-mingw): -msse2 + INTEL_INTRINSICS or NEON_INTRINSICS come from the top level
   if(ENABLE_INTEL_SIMD)
     set_source_files_properties(${SRCS_AVX2} PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    if(MV_AVX512)
+      set_source_files_properties(${SRCS_AVX512} PROPERTIES COMPILE_OPTIONS
+        "-mfma;-mbmi2;-mavx512f;-mavx512cd;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni;-mavx512vbmi;-mavx512vbmi2;-mavx512bitalg;-mavx512vpopcntdq")
+      set_source_files_properties(${SRCS_AVX512B} PROPERTIES COMPILE_OPTIONS
+        "-mfma;-mbmi2;-mavx512f;-mavx512cd;-mavx512bw;-mavx512dq;-mavx512vl")
+    endif()
   elseif(ENABLE_NEON_SIMD)
     file(GLOB SRCS_NEON RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "*_neon.cpp")
     set_source_files_properties(${SRCS_NEON} PROPERTIES COMPILE_OPTIONS "-march=armv8-a")
   endif()
+  # The flow interpolation kernels, the vector / mask upsizer and the masks (occlusion, SAD, MMask): no fused
+  # multiply-add on any platform, so the results are the same on x86 and aarch64. A file option, not a pragma:
+  # Clang with -ffp-contract=fast (aarch64) ignores the pragma.
+  set_property(SOURCE MaskFun.cpp MaskFun_flow.cpp MaskFun_neon.cpp SimpleResize.cpp SimpleResize_neon.cpp MVMask.cpp
+    APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
   if(WIN32)
     target_link_libraries(mvtools2 PRIVATE winmm)
   else()

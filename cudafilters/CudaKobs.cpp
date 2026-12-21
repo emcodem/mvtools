@@ -100,14 +100,14 @@ unsigned long long cf::lut_from_frame(const PVideoFrame &f, int bits)
 }
 
 // the table of mt_lutxy(x, y, expr, use_expr=...) as the installed masktools computes it: table[x * n + y]
-unsigned long long cf::lut_from_cpu(const char *expr, int use_expr, IScriptEnvironment *env, int bits)
+unsigned long long cf::lut_from_cpu(const char *filter, const char *expr, int use_expr, IScriptEnvironment *env, int bits)
 {
   if (bits != 8 && bits != 10)
     return 0;
   PClip px = new PatternClip(false, bits), py = new PatternClip(true, bits);
   AVSValue args[6] = { px, py, expr, use_expr, 3, 3 };
   const char *names[6] = { nullptr, nullptr, "expr", "use_expr", "U", "V" };
-  PClip lut = invoke_cpu(env, "CudaKeepOnlyBobShimmerFixes", "mt_lutxy", "masktools2", AVSValue(args, 6), names).AsClip();
+  PClip lut = invoke_cpu(env, filter, "mt_lutxy", "masktools2", AVSValue(args, 6), names).AsClip();
   return lut_from_frame(lut->GetFrame(0, env), bits);
 }
 
@@ -160,8 +160,8 @@ namespace
       if (_ok)
       {
         // the restore expressions of QTGMC_KeepOnlyBobShimmerFixes (QTGMC.avsi), with the use_expr values it passes
-        _lut1 = lut_from_cpu("x 129 scalef < x y range_half < range_half y ? ?", 2, env, _fmt.bits_per_sample);
-        _lut2 = lut_from_cpu("x 127 scalef > x y range_half > range_half y ? ?", 1, env, _fmt.bits_per_sample);
+        _lut1 = lut_from_cpu("CudaKeepOnlyBobShimmerFixes", "x 129 scalef < x y range_half < range_half y ? ?", 2, env, _fmt.bits_per_sample);
+        _lut2 = lut_from_cpu("CudaKeepOnlyBobShimmerFixes", "x 127 scalef > x y range_half > range_half y ? ?", 1, env, _fmt.bits_per_sample);
         _ok = _lut1 && _lut2;
       }
       _ok = gpu_decide("CudaKeepOnlyBobShimmerFixes", "QTGMC_KeepOnlyBobShimmerFixes", _ok,
@@ -184,15 +184,8 @@ namespace
 
     PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
     {
-      if (!_ok)
-        return _cpu->GetFrame(n, env);
-      MvCudaTokenHeader h;
-      if (make(n, env, h) != 0)
-        return cpu_token(_cpu->GetFrame(n, env), vi, _fmt, _producer, n, env); // exact CPU result, uploaded
-      PVideoFrame src = child->GetFrame(n, env);
-      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-      write_token(dst, h);
-      return dst;
+      return token_or_cpu("CudaKeepOnlyBobShimmerFixes", _ok, _cpu, child, vi, _fmt, _producer, n, env,
+        [&](MvCudaTokenHeader &h) { return make(n, env, h); });
     }
 
     int __stdcall SetCacheHints(int cachehints, int frame_range) override
@@ -255,15 +248,8 @@ namespace
 
     PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
     {
-      if (!_ok)
-        return _cpu->GetFrame(n, env);
-      MvCudaTokenHeader h;
-      if (make(n, env, h) != 0)
-        return cpu_token(_cpu->GetFrame(n, env), vi, _fmt, _producer, n, env); // exact CPU result, uploaded
-      PVideoFrame src = child->GetFrame(n, env);
-      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-      write_token(dst, h);
-      return dst;
+      return token_or_cpu("CudaRemoveGrain", _ok, _cpu, child, vi, _fmt, _producer, n, env,
+        [&](MvCudaTokenHeader &h) { return make(n, env, h); });
     }
 
     int __stdcall SetCacheHints(int cachehints, int frame_range) override

@@ -2,10 +2,10 @@
 Motion estimation and compensation plugin for Avisynth+ and Avisynth v2.6 family.\
 Supporting Y, YUV 4:2:0, 4:2:2, 4:4:4 (also 4:1:0, 4:1:1, 4:4:0, with or without alpha) at native 8, 10, 12, 14 and 16 bit depths,
 32 bit float and planar RGB in selected filters, YUY2 (converted to YV16 internally).\
-Upstream (pinterf/mvtools) also builds Windows XP (v141_xp), x86 and ARM64 versions with its Visual Studio solution.\
+Upstream (pinterf/mvtools) also builds Windows XP (v141_xp), x86 and ARM64 versions with its Visual Studio solution, and since 2.7.50 macOS universal dylibs (build_macos.bat, not part of this branch's CMake build).\
 From December 20, 2020: Linux port; since 2.7.48 also Linux aarch64 (ARM64) with NEON optimizations.
 
-This branch (slang-port): NVIDIA GPU paths for AviSynth+ on Windows x64 and Linux (the `Cuda*` functions such as
+This branch (slang-port): GPU paths (Vulkan: NVIDIA, AMD, Intel) for AviSynth+ on Windows x64 and Linux (the `Cuda*` functions such as
 `CudaMAnalyse`, the `cudafilters` plugin and
 QTGMC on the GPU, see "GPU" below); VapourSynth support for mvtools2 and cudafilters through `mvtools_vsbridge`
 (namespaces `mvpf` and `cuda`, output bit-identical with AviSynth+; Linux and Windows; see "VapourSynth" below). It is
@@ -34,6 +34,8 @@ For more information see also documents folder.
   - Windows: libfftw3f-3.dll (or fftw3.dll) from http://www.fftw.org/ or look at ICL builds at http://forum.doom9.org/showthread.php?t=173229.
     Windows on ARM64 needs an ARM64 build of the dll, e.g. from the MSYS2 package mingw-w64-clang-aarch64-fftw (not tested).
   - Linux: libfftw3f_threads.so.3, package libfftw3-single3 (deb) or fftw-devel (rpm), x86-64 and aarch64 alike.
+  - macOS: libfftw3f_threads.3.dylib or libfftw3f.3.dylib (Homebrew: brew install fftw; found in /opt/homebrew/lib,
+    /usr/local/lib and MacPorts' /opt/local/lib).
   
 - MSVC builds of upstream's solution may require Microsoft Visual C++ Redistributables https://www.visualstudio.com/downloads/
   (this branch's CMake build links the C runtime statically; the Windows ARM64 llvm-mingw build links its C++ runtime
@@ -54,22 +56,21 @@ This is the only build this branch maintains and tests.
 | `cudafilters.dll` / `libcudafilters.so` | GPU filters (AviSynth+; VapourSynth `cuda`) | nothing extra (`-DMVTOOLS_GPU=OFF` skips it) |
 | `MovingPattern.dll` / `libmovingpattern.so` | synthetic moving test clips (AviSynth+ source filter; `-DMVTOOLS_MOVINGPATTERN=OFF` skips it) | C++17 compiler |
 | `mvtools_gpu.dll` / `libmvtools_gpu.so` | the GPU library, Vulkan (default for every GPU, CudaConvolution included) (`-DMVTOOLS_VULKAN=ON`) | slangc, Python 3; Vulkan headers and volk are fetched (`MVTOOLS_VULKAN_ROOT`), no Vulkan SDK |
-| `mvtools_nvhw.dll` / `libmvtools_nvhw.so` | optional NVIDIA hardware helper for `CudaNVOFAnalyse` and nvencmv's `CudaNVENCAnalyse`; talks to the NVIDIA driver directly (R525+), no CUDA toolkit | nothing extra |
+| `mvtools_nvhw.dll` / `libmvtools_nvhw.so` | optional NVIDIA hardware helper for `CudaNVOFAnalyse` and nvencmv's `CudaNVENCAnalyse`; talks to the NVIDIA driver directly (R525+; R570+ for CudaNVENCAnalyse), no CUDA toolkit | nothing extra |
 | `mvtools_cuda.dll` / `libmvtools_cuda.so` | local CUDA reference build, not shipped in releases (`-DMVTOOLS_CUDA=ON`; `build_windows.ps1 -CudaReference`, `CUDA_REFERENCE=1 ./build_linux.sh`); `MVTOOLS_GPU_BACKEND=cuda` forces it | CUDA 12.8 .. 12.x, 12.9 recommended (`CMAKE_CUDA_COMPILER`); Windows: MSVC 14.4x (v143) as host compiler; slangc (see below) |
 | `CudaConvolution.dll` | interlacing scaler, any ratio, CPU or GPU (AviSynth+, VapourSynth via mvtools_vsbridge) | none of its own: its GPU engine is in mvtools_gpu (and the local mvtools_cuda reference build) |
 
-The GPU kernels are written in Slang (`Sources/slang`, CudaConvolution's in `Sources/slang/conv.slang`) and compiled to CUDA C++ by
-`slangc` at build time; nothing of Slang is needed at run time (no extra DLL). CMake takes slangc from
+The GPU kernels are written in Slang (`Sources/slang`, CudaConvolution's in `Sources/slang/conv.slang`) and compiled by
+`slangc` at build time to SPIR-V for mvtools_gpu (to CUDA C++ only for the local mvtools_cuda reference build); nothing of Slang is needed at run time (no extra DLL). CMake takes slangc from
 `-DSLANGC_EXECUTABLE=...`, `SLANG_DIR` (CMake variable or environment variable: the release folder with `bin/slangc`) or
 the PATH; when none has it, it downloads the pinned release (`MVTOOLS_SLANG_VERSION`, 2026.23, Windows x64 / Linux x64,
 hash-checked) from https://github.com/shader-slang/slang/releases into the build folder (`-DMVTOOLS_SLANG_DOWNLOAD=OFF`
 turns that off). Another slangc version works but gives a warning: the kernels are tested with the pinned one.
 
-The CUDA part is built with CUDA 12 only: CUDA 13 has no Pascal (GTX 10xx) or Volta targets any more. CMake checks the
-toolkit (and on Windows the MSVC version) and builds everything else without mvtools_cuda, with a warning, when they do
-not fit.
+The optional local CUDA reference build (`-DMVTOOLS_CUDA=ON`, off by default) uses CUDA 12 only: CUDA 13 has no Pascal (GTX 10xx) or Volta targets any more. CMake checks the
+toolkit (and on Windows the MSVC version) and stops with an error when they do not fit (without `-DMVTOOLS_CUDA=ON` none of this is needed).
 
-Options: `MVTOOLS_CUDA_ARCH` (CUDA architectures, e.g. `120-real` for a fast build for the local RTX 50xx only,
+Options of the local CUDA reference build: `MVTOOLS_CUDA_ARCH` (CUDA architectures, e.g. `120-real` for a fast build for the local RTX 50xx only,
 `61-virtual` for the Pascal code paths only, JIT-compiled by the driver for the local GPU; default: the list of
 `MVTOOLS_CUDA_ARCH_SET`), `MVTOOLS_CUDA_ARCH_SET` (`nightly`, the default: machine code for compute capability 6.0,
 7.0, 8.0, 9.0 and 12.0 plus PTX for newer GPUs, the other GPUs run the code of the nearest lower version of their
@@ -85,13 +86,13 @@ aarch64 (Windows ARM64, Linux aarch64). Every SIMD path has a C equivalent with 
 ### Windows (CMake + Ninja + MSVC, x64)
 
 Prerequisites: Visual Studio 2022 / 2026 or the Build Tools with the C++ workload (includes CMake and Ninja), NASM
-(https://www.nasm.us/), and for mvtools_cuda the CUDA toolkit 12.9 (12.8 or newer 12.x; only the components "nvcc" and
+(https://www.nasm.us/), and only for the optional local mvtools_cuda reference build (`-CudaReference`) the CUDA toolkit 12.9 (12.8 or newer 12.x; only the components "nvcc" and
 "cudart" are needed, not the driver of the installer) with the MSVC 14.4x toolset (v143): VS 2022, or in the VS 2026
 installer the component "MSVC v143 - VS 2022 C++ x64/x86 build tools". CUDA 12 does not compile with the VS 2026 STL
 (14.5x).
 
-    .\build_windows.ps1                                    # Release, everything it finds -> build\win-x64\bin, about 2.5 min
-    .\build_windows.ps1 -NoCuda                            # CPU plugins + bridge + cudafilters, about 20 s
+    .\build_windows.ps1                                    # Release, everything but the CUDA reference library -> build\win-x64\bin
+    .\build_windows.ps1 -CudaReference                     # + the local mvtools_cuda reference library (needs CUDA 12)
     .\build_windows.ps1 -BuildDir C:\b -Nasm C:\tools\nasm\nasm.exe -CudaArch 120-real   # local RTX 50xx only
 
 `build_windows.ps1` finds Visual Studio with vswhere, takes nvcc from `-Nvcc` / `CUDA_PATH_V12_9` / `CUDA_PATH_V12_8` / the
@@ -103,7 +104,7 @@ toolset.
 
 The build folder (`-BuildDir`) is reused: a second build rebuilds only the changed sources. After each successful build
 the script writes `build_stamp.txt` into the folder: source tree, arguments (`-Config`, `-CudaArch`, `-CudaArchSet`,
-`-NoCuda`, `-NoVapourSynth`, `-Out`, `-CMakeArgs`) and the versions of cl / the MSVC toolset, nvcc, slangc, CMake, Ninja
+`-CudaReference`, `-NoVapourSynth`, `-Out`, `-CMakeArgs`) and the versions of cl / the MSVC toolset, nvcc, slangc, CMake, Ninja
 and NASM. When the stamp is missing (a new folder, a folder of an older script, an interrupted first build) or anything
 in it differs, the folder's contents are wiped and the build starts fresh; the output says which with one line
 `build folder: incremental` or `build folder: fresh (<reason>)`, listing the changed entries. `-Fresh` (old name
@@ -149,15 +150,15 @@ or by hand:
   output says which (`build folder: incremental` / `build folder: fresh (<reason>)`). `FRESH=1 ./build_linux.sh`
   wipes it anyway. A folder that is `/`, holds the source tree, contains `.git`, or is not empty without being a build
   folder is never wiped.
-* GPU part: `libmvtools_cuda.so` is built when a CUDA 12.8 .. 12.x compiler is found (CUDA 12.9 recommended; CUDA 13 is
-  not used, it has no Pascal / Volta targets), `libcudafilters.so` always. CUDA 12.9 accepts GCC 14 and older as host
+* GPU part: `libmvtools_gpu.so` (Vulkan) and `libcudafilters.so` are always built. The local CUDA reference library
+  `libmvtools_cuda.so` is built only with `-DMVTOOLS_CUDA=ON` (`CUDA_REFERENCE=1 ./build_linux.sh`) and a CUDA 12.8 .. 12.x
+  compiler (CUDA 12.9 recommended; CUDA 13 is not used, it has no Pascal / Volta targets). CUDA 12.9 accepts GCC 14 and older as host
   compiler: with a newer default g++ pass `-DCMAKE_CUDA_HOST_COMPILER=g++-14` (build_linux.sh: `CUDA_HOST_CXX=g++-14`).
-  Point CMake at nvcc if it is not on the PATH, or switch it off:
+  Point CMake at nvcc if it is not on the PATH:
 
-        cmake -B build -S . -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc
-        cmake -B build -S . -DMVTOOLS_CUDA=OFF                     # no libmvtools_cuda.so
+        cmake -B build -S . -DMVTOOLS_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc
         cmake -B build -S . -DMVTOOLS_GPU=OFF                      # CPU plugins only
-        cmake -B build -S . -DMVTOOLS_CUDA_ARCH=120-real           # development: local RTX 50xx only, faster
+        cmake -B build -S . -DMVTOOLS_CUDA=ON -DMVTOOLS_CUDA_ARCH=120-real   # CUDA reference, development: local RTX 50xx only, faster
 
   `libmvtools_gpu.so` must sit in the same folder as `libmvtools2.so` / `libcudafilters.so`; it needs only a Vulkan
   driver at run time. Without the library, the driver or a usable GPU, the `Cuda*` functions stop
@@ -260,7 +261,7 @@ the CPU filter instead, with the same output. Needs a GPU with a Vulkan 1.3 driv
 `mvtools2.dll`. Vulkan is the default backend for every GPU since 2026-12-13 (same output as the CPU, tested on an
 RTX 5090 and an Intel integrated GPU, not yet on AMD); `mvtools_cuda` is no longer shipped and exists only as a local
 reference build (`MVTOOLS_GPU_BACKEND=cuda` forces it). `CudaNVOFAnalyse` and nvencmv need the optional
-`mvtools_nvhw.dll` and an NVIDIA driver R525 or newer. Classic `CudaMAnalyse` with `meander=false` is slower on Vulkan
+`mvtools_nvhw.dll` and an NVIDIA driver R525 or newer (R570 or newer for CudaNVENCAnalyse). Classic `CudaMAnalyse` with `meander=false` is slower on Vulkan
 than it was with CUDA (about half; use `CudaMAnalyseP`), see `Documentation/known_issues.md`. On Windows, turn on hardware-accelerated GPU scheduling (Settings > System >
 Display > Graphics): with it off, the GPU work of parallel frames runs one after another and is several times slower. See `Documentation/gpu.md` "Vulkan".
 The GPU is chosen automatically (the first suitable discrete GPU); `GpuDeviceList()` shows the devices with their free

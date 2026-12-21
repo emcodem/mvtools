@@ -17,7 +17,7 @@
 #                   reference library, only with MVTOOLS_CUDA=ON (CUDA 12, on Windows with MSVC 14.4x)
 #   splatfps        splatfps.dll (MVTOOLS_SPLATFPS)
 #   nvencmv         nvencmv.dll (MVTOOLS_NVENCMV; needs mvtools_gpu + mvtools_nvhw at run time)
-#   CudaConvolution CudaConvolution.dll / libCudaConvolution.so (MVTOOLS_CUDACONVOLUTION, x64; cudaconvolution/README.md)
+#   CudaConvolution CudaConvolution.dll / libCudaConvolution.so (MVTOOLS_CUDACONVOLUTION, x64; sources in cudaconvolution/)
 #   movingpattern   MovingPattern.dll / libmovingpattern.so (MVTOOLS_MOVINGPATTERN; synthetic test clips)
 # This CMake build is the one we maintain and test. The Visual Studio solution (mvtools.sln / .slnx) is upstream's,
 # unchanged: it builds upstream's CPU plugins only (without the GPU and VapourSynth parts).
@@ -243,7 +243,7 @@ if(MVTOOLS_SPLATFPS)
   mv_plugin_exports(splatfps)
 endif()
 
-# nvencmv (CudaNVENCAnalyse: motion vectors from NVENC ME-only), its own plugin; plain C++, device code in mvtools_cuda.
+# nvencmv (CudaNVENCAnalyse: motion vectors from NVENC ME-only), its own plugin; plain C++, device code in mvtools_gpu + mvtools_nvhw.
 option(MVTOOLS_NVENCMV "Build nvencmv (CudaNVENCAnalyse)" ON)
 if(MVTOOLS_NVENCMV)
   add_subdirectory("nvencmv")

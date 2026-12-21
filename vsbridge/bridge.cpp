@@ -501,6 +501,33 @@ bool avs_video_info(const VSVideoInfo &vsvi, VideoInfo &vi, std::string &why)
   return true;
 }
 
+// The field order of a VS clip that did not come from the bridge, from the properties of its frame 0 (as AviSynth
+// sources set it once for the clip): _Field (std.SeparateFields: 1 top, 0 bottom) makes the clip field-based with the
+// parity of frame 0 as IT_TFF / IT_BFF; else _FieldBased 2 / 1 gives IT_TFF / IT_BFF. No frame or no property:
+// frame-based without an order, as before.
+void set_field_order(VSNode *node, VideoInfo &vi)
+{
+  char err[256] = {};
+  const VSFrame *f = g_vsapi->getFrame(0, node, err, sizeof(err));
+  if (!f)
+    return;
+  const VSMap *p = g_vsapi->getFramePropertiesRO(f);
+  int e = 0;
+  const int64_t field = g_vsapi->mapGetInt(p, "_Field", 0, &e);
+  if (!e)
+  {
+    vi.SetFieldBased(true);
+    vi.Set(field ? VideoInfo::IT_TFF : VideoInfo::IT_BFF);
+  }
+  else
+  {
+    const int64_t fb = g_vsapi->mapGetInt(p, "_FieldBased", 0, &e);
+    if (!e && (fb == 1 || fb == 2))
+      vi.Set(fb == 2 ? VideoInfo::IT_TFF : VideoInfo::IT_BFF);
+  }
+  g_vsapi->freeFrame(f);
+}
+
 // An AviSynth frame over a VS frame. Takes over the reference f. Zero-copy when the plane distances fit AviSynth's int
 // offsets, else a contiguous copy.
 PVideoFrame wrap_vs_frame(const VSFrame *f, bool writable, const VideoInfo &vi)
@@ -620,7 +647,8 @@ public:
     g_vsapi->freeNode(node);
   }
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override;
-  bool __stdcall GetParity(int) override { return vi.IsTFF(); }
+  // field-based: the fields alternate from the parity of frame 0 (AviSynth's SeparateFields), else the field order
+  bool __stdcall GetParity(int n) override { return vi.IsTFF() != (vi.IsFieldBased() && (n & 1) != 0); }
   void __stdcall GetAudio(void *, int64_t, int64_t, IScriptEnvironment *) override {}
   int __stdcall SetCacheHints(int cachehints, int) override
   {
@@ -798,6 +826,7 @@ struct FuncDef
 {
   std::string name;
   std::string params;
+  const void *owner = nullptr; // AvisynthPluginInit3 of the plugin that registered it
   IScriptEnvironment::ApplyFunc apply;
   void *user_data;
   std::vector<ArgDef> args;
@@ -830,7 +859,7 @@ const FuncDef *find_func(const char *name)
 class BridgeEnv : public IScriptEnvironment
 {
   std::mutex strings_m;
-  std::deque<std::unique_ptr<char[]>> strings;
+  std::unordered_set<std::string> strings; // node-based: the texts do not move when the set grows
   std::mutex locks_m;
   std::map<std::string, std::unique_ptr<std::mutex>> locks;
 
@@ -838,6 +867,7 @@ public:
   // set while a plugin's AvisynthPluginInit3 runs; its functions are registered with VS after it returns
   VSPlugin *reg_plugin = nullptr;
   const VSPLUGINAPI *reg_api = nullptr;
+  const void *reg_init3 = nullptr;
   std::vector<FuncDef *> reg_pending;
 
   ~BridgeEnv() override {}
@@ -850,12 +880,10 @@ public:
     if (!s)
       return nullptr;
     const size_t len = length < 0 ? strlen(s) : (size_t)length;
-    std::unique_ptr<char[]> p(new char[len + 1]);
-    memcpy(p.get(), s, len);
-    p[len] = 0;
+    // kept for the life of the process (plugins may hold the pointer), so each distinct text is stored once: script
+    // reloads and repeated arguments do not grow the pool
     std::lock_guard<std::mutex> l(strings_m);
-    strings.push_back(std::move(p));
-    return strings.back().get();
+    return const_cast<char *>(strings.emplace(s, len).first->c_str());
   }
   char *__stdcall VSprintf(const char *fmt, va_list val) override
   {
@@ -879,11 +907,27 @@ public:
   }
   void ThrowError(const char *fmt, ...) override
   {
-    va_list val;
+    // Error texts often carry a frame number, so they would grow the string pool on every failing frame. They live in
+    // a per-thread ring instead: every catcher copies the text at once (into the VS error, or into a new ThrowError,
+    // which reads it before it takes the next slot), on the thread that threw it.
+    static thread_local std::string ring[16];
+    static thread_local unsigned next = 0;
+    va_list val, copy;
     va_start(val, fmt);
-    char *msg = VSprintf(fmt, val);
+    va_copy(copy, val);
+    const int len = vsnprintf(nullptr, 0, fmt, copy);
+    va_end(copy);
+    std::string &msg = ring[next++ % 16];
+    if (len < 0)
+      msg = fmt;
+    else
+    {
+      std::vector<char> buf((size_t)len + 1);
+      vsnprintf(buf.data(), buf.size(), fmt, val);
+      msg.assign(buf.data(), (size_t)len);
+    }
     va_end(val);
-    throw AvisynthError(msg);
+    throw AvisynthError(msg.c_str());
   }
 
   void __stdcall AddFunction(const char *name, const char *params, ApplyFunc apply, void *user_data) override;
@@ -1138,14 +1182,18 @@ public:
   int __stdcall propNumKeys(const AVSMap *map) override { return map ? g_vsapi->mapNumKeys(map->get()) : 0; }
   const char *__stdcall propGetKey(const AVSMap *map, int index) override
   {
+    if (!map || index < 0 || index >= g_vsapi->mapNumKeys(map->get()))
+      return nullptr;
     return g_vsapi->mapGetKey(map->get(), index);
   }
   int __stdcall propNumElements(const AVSMap *map, const char *key) override
   {
-    return g_vsapi->mapNumElements(map->get(), key);
+    return map ? g_vsapi->mapNumElements(map->get(), key) : -1; // -1: no such key
   }
   char __stdcall propGetType(const AVSMap *map, const char *key) override
   {
+    if (!map)
+      return PROPTYPE_UNSET;
     switch (g_vsapi->mapGetType(map->get(), key))
     {
     case ptInt: return PROPTYPE_INT;
@@ -1210,14 +1258,18 @@ public:
   }
   int __stdcall propSetInt(AVSMap *map, const char *key, int64_t i, int append) override
   {
-    if (!map->rw || append == PROPAPPENDMODE_TOUCH)
+    if (!map->rw)
       return 0;
+    if (append == PROPAPPENDMODE_TOUCH)
+      return touch(map, key, ptInt);
     return g_vsapi->mapSetInt(map->rw, key, i, append);
   }
   int __stdcall propSetFloat(AVSMap *map, const char *key, double d, int append) override
   {
-    if (!map->rw || append == PROPAPPENDMODE_TOUCH)
+    if (!map->rw)
       return 0;
+    if (append == PROPAPPENDMODE_TOUCH)
+      return touch(map, key, ptFloat);
     return g_vsapi->mapSetFloat(map->rw, key, d, append);
   }
   int __stdcall propSetData(AVSMap *map, const char *key, const char *d, int length, int append) override
@@ -1226,9 +1278,18 @@ public:
   }
   int __stdcall propSetDataH(AVSMap *map, const char *key, const char *d, int length, int type, int append) override
   {
-    if (!map->rw || append == PROPAPPENDMODE_TOUCH)
+    if (!map->rw)
       return 0;
+    if (append == PROPAPPENDMODE_TOUCH)
+      return touch(map, key, ptData);
     return g_vsapi->mapSetData(map->rw, key, d, length, type, append);
+  }
+  // PROPAPPENDMODE_TOUCH: an empty key of the type when it is missing, an existing key stays as it is
+  static int touch(AVSMap *map, const char *key, int type)
+  {
+    if (g_vsapi->mapNumElements(map->rw, key) >= 0)
+      return 0;
+    return g_vsapi->mapSetEmpty(map->rw, key, type);
   }
   int __stdcall propSetClip(AVSMap *, const char *, PClip &, int) override { return 1; }
   int __stdcall propSetFrame(AVSMap *, const char *, const PVideoFrame &, int) override { return 1; }
@@ -1326,10 +1387,14 @@ VSNode *clip_node(const PClip &c, const std::string &name, VSCore *core, std::st
 VSClip *node_clip(VSNode *node, std::string &err)
 {
   VideoInfo vi;
-  if (!registry_get(node, vi) && !avs_video_info(*g_vsapi->getVideoInfo(node), vi, err))
+  if (!registry_get(node, vi))
   {
-    g_vsapi->freeNode(node);
-    return nullptr;
+    if (!avs_video_info(*g_vsapi->getVideoInfo(node), vi, err))
+    {
+      g_vsapi->freeNode(node);
+      return nullptr;
+    }
+    set_field_order(node, vi);
   }
   return acquire_vsclip(node, vi);
 }
@@ -2025,6 +2090,17 @@ IClip *acquire(BridgeFilter &f)
     // per filter, not global: the constructor may fetch frames synchronously, and a worker that computes them may need
     // a new instance of another filter
     std::lock_guard<std::mutex> l(f.create_m);
+    // the constructor's own fetches (e.g. frame 0) say nothing about which input frames output frame n needs: run it
+    // without the filter in the call context, so VSClip::GetFrame learns no prefetch offset from them
+    CallCtx *outer = t_call;
+    CallCtx quiet{nullptr, outer ? outer->ctx : nullptr, outer ? outer->n : 0, outer ? outer->core : nullptr};
+    struct Restore
+    {
+      CallCtx *c;
+      ~Restore() { t_call = c; }
+    } restore{outer};
+    if (outer)
+      t_call = &quiet;
     AVSValue r = f.def->apply(f.args, f.def->user_data, &g_env);
     if (!r.IsClip())
       g_env.ThrowError("%s: a new instance returned no clip", f.name.c_str());
@@ -2147,6 +2223,7 @@ bool vs_arg(const VSMap *in, const ArgDef &a, VSCore *core, std::vector<VSClip *
           err = "argument " + a.name + ": " + why;
           return false;
         }
+        set_field_order(node, vi);
       }
       VSClip *c = acquire_vsclip(node, vi);
       clips.push_back(c);
@@ -2177,6 +2254,14 @@ bool set_output_info(BridgeFilter &f, const VideoInfo &vi, VSCore *core, std::st
   memset(&v, 0, sizeof(v));
   if (!vs_format(f.avs_vi, core, v.format, v.width, v.height, why))
     return false;
+  // VapourSynth aborts the process on an invalid VideoInfo in createVideoFilter2: refuse it here with an error
+  if (f.avs_vi.num_frames < 1 || v.width <= 0 || v.height <= 0 || v.width % (1 << v.format.subSamplingW) != 0 ||
+      v.height % (1 << v.format.subSamplingH) != 0)
+  {
+    why = "the clip has no frames or a size VapourSynth cannot carry (" + std::to_string(v.width) + "x" +
+          std::to_string(v.height) + ", " + std::to_string(f.avs_vi.num_frames) + " frames)";
+    return false;
+  }
   v.numFrames = f.avs_vi.num_frames;
   v.fpsNum = f.avs_vi.fps_numerator;
   v.fpsDen = f.avs_vi.fps_denominator;
@@ -2198,7 +2283,8 @@ bool set_output_info(BridgeFilter &f, const VideoInfo &vi, VSCore *core, std::st
 
 void VS_CC create_filter(const VSMap *in, VSMap *out, void *user_data, VSCore *core, const VSAPI *vsapi)
 {
-  g_vsapi = vsapi;
+  static std::once_flag vsapi_once; // one write, synchronised: create calls of several threads may come at once
+  std::call_once(vsapi_once, [vsapi] { g_vsapi = vsapi; });
   const FuncDef &def = *static_cast<const FuncDef *>(user_data);
   VSCore *prev_core = t_core;
   t_core = core;
@@ -2314,7 +2400,11 @@ void VS_CC create_filter(const VSMap *in, VSMap *out, void *user_data, VSCore *c
   }
   clips.clear(); // released by ~BridgeFilter from here on
 
-  const int mode = f->mtmode == MT_NICE_FILTER || f->mtmode == MT_MULTI_INSTANCE ? fmParallel : fmParallelRequests;
+  // fmParallelRequests serialises only arAllFramesReady. A filter without VS clip inputs computes at arInitial, which
+  // runs on several threads at once, so a shared (not NICE) instance gets fmUnordered: one call at a time.
+  const int mode = f->mtmode == MT_NICE_FILTER || f->mtmode == MT_MULTI_INSTANCE ? fmParallel
+                   : deps.empty()                                                 ? fmUnordered
+                                                                                  : fmParallelRequests;
   BridgeFilter *fp = f.get();
   VSNode *node = vsapi->createVideoFilter2(def.name.c_str(), &fp->vs_vi, filter_get_frame, filter_free, mode,
                                            deps.data(), (int)deps.size(), fp, core);
@@ -2350,8 +2440,8 @@ VSNode *clip_node(const PClip &c, const std::string &name, VSCore *core, std::st
   f->all.push_back(c);
   BridgeFilter *fp = f.get();
   VSNode *node = g_vsapi->createVideoFilter2(name.c_str(), &fp->vs_vi, filter_get_frame, filter_free,
-                                             fp->mtmode == MT_NICE_FILTER ? fmParallel : fmParallelRequests, nullptr,
-                                             0, fp, core);
+                                             fp->mtmode == MT_NICE_FILTER ? fmParallel : fmUnordered, nullptr, 0, fp,
+                                             core); // no inputs: computed at arInitial, fmUnordered serialises it
   if (!node)
   {
     err = "VapourSynth refused the clip";
@@ -2390,12 +2480,54 @@ std::vector<std::string> positional_names(const std::string &fname, size_t count
       {"mstorevect", {"clips"}},
       {"mrestorevect", {"clip"}},
       {"mscalevect", {"vectors"}},
+      {"manalysep", {"super"}},
+      {"msplatvectors", {"mvbw", "mvfw"}},
+      // cudafilters (no name may equal another argument of the same function in any casing: the bridge unifies the
+      // casing of a plugin's argument names, so mt_lutxy's x / y are clipx / clipy next to the plane argument Y)
+      {"cudaupload", {"clip"}},
+      {"cudadownload", {"clip"}},
+      {"cudabob", {"clip"}},
+      {"cudatemporalsoften", {"clip", "radius", "luma_threshold", "chroma_threshold"}},
+      {"cudamerge", {"clip", "clip2"}},
+      {"cudamergeluma", {"clip", "clip2"}},
+      {"cudamergechroma", {"clip", "clip2"}},
+      {"cudaextracty", {"clip"}},
+      {"cudacombineplanes", {"clip"}},
+      {"cudakeeponlybobshimmerfixes", {"input", "ref"}},
+      {"cudaremovegrain", {"clip"}},
+      {"cudannedi3", {"clip"}},
+      {"cudalogic", {"a", "b"}},
+      {"cudaclamp", {"c", "bright", "dark"}},
+      {"cudaexpand", {"clip"}},
+      {"cudainpand", {"clip"}},
+      {"cudalutxy", {"clipx", "clipy"}},
+      {"cudaqtgmcsharplimit", {"edi", "degrain1", "fComp1", "bComp1", "resharpExpr", "rgBlur", "sovs"}},
+      {"cudaqtgmcbackblend", {"thin", "lossed", "src_width", "src_height"}},
+      {"cudaqtgmcaddnoise", {"c", "noise", "expr"}},
+      {"cudaqtgmcbinomial0", {"b"}},
+      {"cudanvofanalyse", {"c"}},
+      // nvencmv, CudaConvolution, splatfps
+      {"cudanvencanalyse", {"c"}},
+      {"cudaconvolution", {"c"}},
+      {"splatfps", {"clip", "num", "den"}},
+      {"cudasplatfps", {"clip", "num", "den"}},
+      {"splatanalyse", {"clip"}},
   };
-  const std::string l = lower(fname);
+  std::string l = lower(fname);
   std::vector<std::string> names;
   auto it = table.find(l);
+  // the Cuda twins of the mvtools functions (CudaMSuper, CudaMAnalyse, CudaMDegrain1, ...) take the plain names
+  if (it == table.end() && l.compare(0, 5, "cudam") == 0)
+  {
+    l.erase(0, 4);
+    it = table.find(l);
+  }
+  // cudafilters' resizers: (clip, width, height, ...)
+  const bool resizer = l.size() > 10 && l.compare(0, 4, "cuda") == 0 && l.compare(l.size() - 6, 6, "resize") == 0;
   if (it != table.end())
     names = it->second;
+  else if (resizer)
+    names = {"clip", "width", "height"};
   else if (l.size() == 9 && l.compare(0, 8, "mdegrain") == 0 && l[8] >= '1' && l[8] <= '9')
   {
     names = {"clip", "super"};
@@ -2406,6 +2538,10 @@ std::vector<std::string> positional_names(const std::string &fname, size_t count
       names.push_back("mvfw" + s);
     }
   }
+  // a signature that names some of the table's arguments itself keeps fewer unnamed (leading) ones: use the first
+  // `count` table names then (callers only ask when the unnamed arguments are a prefix of the signature)
+  if (names.size() > count && count > 0)
+    names.resize(count);
   if (names.size() != count)
   {
     names.clear();
@@ -2425,6 +2561,7 @@ bool parse_params(const std::string &fname, const char *params, std::vector<ArgD
   };
   std::vector<Raw> raw;
   size_t unnamed = 0;
+  bool unnamed_prefix = true; // all unnamed arguments come before the named ones
   for (const char *p = params; *p;)
   {
     Raw r{"", 0, false, false};
@@ -2453,10 +2590,19 @@ bool parse_params(const std::string &fname, const char *params, std::vector<ArgD
       ++p;
     }
     if (r.name.empty())
+    {
+      if (unnamed != raw.size())
+        unnamed_prefix = false;
       ++unnamed;
+    }
     raw.push_back(r);
   }
-  const std::vector<std::string> names = positional_names(fname, unnamed);
+  std::vector<std::string> names;
+  if (unnamed_prefix)
+    names = positional_names(fname, unnamed);
+  else
+    for (size_t i = 0; i < unnamed; ++i)
+      names.push_back("arg" + std::to_string(i + 1));
   size_t k = 0;
   for (const Raw &r : raw)
     args.push_back({r.name.empty() ? names[k++] : r.name, r.type, r.array, !r.optional});
@@ -2499,15 +2645,23 @@ void __stdcall BridgeEnv::AddFunction(const char *name, const char *params, Appl
     fprintf(stderr, "mvtools_vsbridge: %s not registered: %s\n", name, err.c_str());
     return;
   }
+  d->owner = reg_init3;
   FuncDef *dp = d.get();
   {
     std::lock_guard<std::mutex> l(g_funcs_mutex);
     auto &slot = g_funcs[lower(name)];
     if (slot)
-      return; // first registration wins (Invoke target); VS functions are per plugin anyway
-    slot = d.release();
+    {
+      // first registration wins (Invoke target). The same plugin registers its functions again for every further VS
+      // core of the process: they go to that core with the first definition (also kept by the core before).
+      if (!reg_init3 || slot->owner != reg_init3)
+        return;
+      dp = slot;
+    }
+    else
+      slot = d.release();
   }
-  if (reg_api && reg_plugin)
+  if (reg_api && reg_plugin && std::find(reg_pending.begin(), reg_pending.end(), dp) == reg_pending.end())
     reg_pending.push_back(dp);
 }
 
@@ -2567,6 +2721,7 @@ MVBRIDGE_EXPORT int mvbridge_register_functions(int abi, VSPlugin *plugin, const
   install_crash_handler();
   g_env.reg_plugin = plugin;
   g_env.reg_api = vspapi;
+  g_env.reg_init3 = init3;
   int r = 0;
   g_env.reg_pending.clear();
   try
@@ -2586,6 +2741,7 @@ MVBRIDGE_EXPORT int mvbridge_register_functions(int abi, VSPlugin *plugin, const
   }
   g_env.reg_plugin = nullptr;
   g_env.reg_api = nullptr;
+  g_env.reg_init3 = nullptr;
   g_env.reg_pending.clear();
   return r;
 }

@@ -44,8 +44,7 @@ MVFlowBlur::MVFlowBlur(PClip _child, PClip super, PClip _mvbw, PClip _mvfw, int 
   CheckSimilarity(mvClipB, "mvbw", env);
   CheckSimilarity(mvClipF, "mvfw", env);
 
-  if (mvClipB.GetDeltaFrame() <= 0 || mvClipF.GetDeltaFrame() <= 0)
-    env->ThrowError("MFlowBlur: cannot use motion vectors with absolute frame references.");
+  CheckDeltaPair(mvClipB, mvClipF, env);
 
   const SuperParams params = GetSuperParams(super->GetVideoInfo());
   MV_REJECT_LITE_SUPER(params, "MFlowBlur", env);
@@ -84,6 +83,16 @@ MVFlowBlur::MVFlowBlur(PClip _child, PClip super, PClip _mvbw, PClip _mvfw, int 
   pixelsize_super = super->GetVideoInfo().ComponentSize();
   bits_per_pixel_super = super->GetVideoInfo().BitsPerComponent();
   pixelsize_super_shift = ilog2(pixelsize_super);
+  // 16 bit float (half): the input frames are widened to float, the float code writes a float work frame that is
+  // rounded to half once at the end: the float result of the widened clips, rounded (FLOAT16_PLAN.md)
+  half_flag = super->GetVideoInfo().IsFloat16();
+  if (half_flag) {
+    pixelsize_super = sizeof(float);
+    bits_per_pixel_super = 32;
+    pixelsize_super_shift = ilog2(pixelsize_super);
+    vi_work = ClipFnc::float_twin(vi);
+    vi_in_work = ClipFnc::float_twin(finest->GetVideoInfo());
+  }
 
   planecount = ClipFnc::nbr_planes_processed(vi);
 
@@ -210,64 +219,30 @@ void MVFlowBlur::FlowBlur(BYTE * pdst8, int dst_pitch, const BYTE *pref8, int re
   pixel_t *pdst = reinterpret_cast<pixel_t *>(pdst8);
   const pixel_t *pref = reinterpret_cast<const pixel_t *>(pref8);
 
-  // type for sum of pixel_t pixels
-  typedef typename std::conditional < sizeof(pixel_t) == 4, float, int>::type accum_t;
+#ifdef INTEL_INTRINSICS
+  if constexpr (sizeof(pixel_t) <= 2) {
+    // the same results as the C (MaskFun_avx2.cpp, MaskFun_avx512b.cpp)
+#ifdef INTEL_INTRINSICS_AVX512
+    if ((cpuFlags & CPUF_AVX512_BASE) == CPUF_AVX512_BASE) {
+      FlowBlur_avx512b<pixel_t, nLOGPEL>(pdst8, dst_pitch * (int)sizeof(pixel_t), pref8, ref_pitch * (int)sizeof(pixel_t),
+        VXFullB, VXFullF, VYFullB, VYFullF, VPitch, width, height, blur256, prec);
+      return;
+    }
+#endif
+    if (cpuFlags & CPUF_AVX2) {
+      FlowBlur_avx2<pixel_t, nLOGPEL>(pdst8, dst_pitch * (int)sizeof(pixel_t), pref8, ref_pitch * (int)sizeof(pixel_t),
+        VXFullB, VXFullF, VYFullB, VYFullF, VPitch, width, height, blur256, prec);
+      return;
+    }
+  }
+#endif
+  // aarch64: C (a NEON kernel gave no gain, see MaskFun_neon.cpp)
 
   // very slow, but precise motion blur
   for (int h = 0; h < height; h++)
   {
     for (int w = 0; w < width; w++)
-    {
-      int rel_x, rel_y;
-
-      accum_t bluredsum = pref[w << nLOGPEL];
-
-      // forward
-      rel_x = VXFullF[w];
-      rel_y = VYFullF[w];
-
-      int vxF0 = (rel_x * blur256);
-      int vyF0 = (rel_y * blur256);
-
-      int mF = (std::max(abs(vxF0), abs(vyF0)) / prec) >> 8;
-      if (mF > 0)
-      {
-        vxF0 /= mF;
-        vyF0 /= mF;
-        int vxF = vxF0;
-        int vyF = vyF0;
-        for (int i = 0; i < mF; i++)
-        {
-          pixel_t dstF = pref[(vyF >> 8)*ref_pitch + (vxF >> 8) + (w << nLOGPEL)];
-          bluredsum += dstF;
-          vxF += vxF0;
-          vyF += vyF0;
-        }
-      }
-
-      // backward
-      rel_x = VXFullB[w];
-      rel_y = VYFullB[w];
-
-      int vxB0 = (rel_x * blur256);
-      int vyB0 = (rel_y * blur256);
-      int mB = (std::max(abs(vxB0), abs(vyB0)) / prec) >> 8;
-      if (mB > 0)
-      {
-        vxB0 /= mB;
-        vyB0 /= mB;
-        int vxB = vxB0;
-        int vyB = vyB0;
-        for (int i = 0; i < mB; i++)
-        {
-          pixel_t dstB = pref[(vyB >> 8)*ref_pitch + (vxB >> 8) + (w << nLOGPEL)];
-          bluredsum += dstB;
-          vxB += vxB0;
-          vyB += vyB0;
-        }
-      }
-      pdst[w] = bluredsum / (mF + mB + 1);
-    }
+      pdst[w] = FlowBlurPixel<pixel_t, nLOGPEL>(pref, ref_pitch, w, VXFullF[w], VYFullF[w], VXFullB[w], VYFullB[w], blur256, prec);
     pdst += dst_pitch;
     pref += (ref_pitch << nLOGPEL); // ref_pitch is already doubled e.g. for nLogPel=2 (nPel=2), but vertically we have to step by 2 to reach the same height
     VXFullB += VPitch;
@@ -284,11 +259,8 @@ PVideoFrame __stdcall MVFlowBlur::GetFrame(int n, IScriptEnvironment* env)
   const BYTE *pRef[3];
   int nDstPitches[3], nRefPitches[3];
 
-  int off = mvClipB.GetDeltaFrame(); // integer offset of reference frame
-  if (off <= 0)
-  {
-    env->ThrowError("MFlowBlur: cannot use motion vectors with absolute frame references.");
-  }
+  int off = mvClipB.GetDeltaFrame(); // integer offset of reference frame, > 0 (CheckDeltaPair in the constructor)
+  // swapped mvbw / mvfw: the frames are swapped as well, the two blur halves are symmetric (same output)
   if (!mvClipB.IsBackward())
     off = -off;
 
@@ -304,6 +276,13 @@ PVideoFrame __stdcall MVFlowBlur::GetFrame(int n, IScriptEnvironment* env)
   {
     PVideoFrame ref = finest->GetFrame(n, env);//  ref for  compensation
     dst = has_at_least_v8 ? env->NewVideoFrameP(vi, &ref) : env->NewVideoFrame(vi); // frame property support
+    // half: the input frames widened, the float work frame (with the frame properties), rounded at the end
+    PVideoFrame dstHalf;
+    if (half_flag) {
+      ref = ClipFnc::widen_half_frame(ref, vi_in_work, env, cpuFlags);
+      dstHalf = dst;
+      dst = has_at_least_v8 ? env->NewVideoFrameP(vi_work, &dstHalf) : env->NewVideoFrame(vi_work);
+    }
 
     int planes_y[4] = { PLANAR_Y, PLANAR_U, PLANAR_V, PLANAR_A };
     int planes_r[4] = { PLANAR_G, PLANAR_B, PLANAR_R, PLANAR_A };
@@ -480,6 +459,11 @@ PVideoFrame __stdcall MVFlowBlur::GetFrame(int n, IScriptEnvironment* env)
       }
     }
 
+    if (half_flag) {
+      if (has_at_least_v8) env->copyFrameProps(dst, dstHalf);
+      ClipFnc::narrow_to_half(dstHalf, dst, vi, cpuFlags);
+      dst = dstHalf;
+    }
     ClipFnc::copy_alpha_from(dst, child, n, vi, env); // alpha of the current frame
     return dst;
   }

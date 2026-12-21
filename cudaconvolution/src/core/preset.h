@@ -64,6 +64,10 @@ struct Preset {
 // Throws std::runtime_error naming the offending key or listing the available factors.
 Preset parse_preset(const nlohmann::json& j, int factor_h, int factor_v);
 
+// The preset's target: scan ("interlaced" / "progressive", default interlaced) and field_order ("tff" / "bff",
+// default tff). Throws std::runtime_error on any other value.
+void parse_target(const nlohmann::json& j, bool& interlaced, bool& tff);
+
 // Factors (1..kMaxFactor) the preset has kernels for, per axis.
 std::vector<int> preset_factors(const nlohmann::json& j, const char* axis);
 

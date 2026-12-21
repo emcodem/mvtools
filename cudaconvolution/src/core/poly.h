@@ -25,6 +25,9 @@ namespace cudaconvolution {
 struct PolyOptions {
   int aperture = 1;                     // 0 sharp, 1 normal, 2 soft (design.h)
   double h_alias = 0.0, v_alias = 0.0;  // -1..1 (+ narrower band, less alias; - wider)
+  // chroma siting of 4:2:2 / 4:2:0 as design::chroma_grid sites: horizontal 1 (left) or 2 (centre); vertical, 4:2:0
+  // only: 1 (top), 2 (between two luma rows, the MPEG-2 default) or 3 (bottom)
+  int chroma_h = 1, chroma_v = 2;
 };
 
 struct PolyPlan {

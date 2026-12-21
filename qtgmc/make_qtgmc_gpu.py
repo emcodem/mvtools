@@ -1,6 +1,9 @@
-"""Makes QTGMC_gpu.avsi from QTGMC.avsi 3.393s (realfinder AVS-Stuff, Community branch, `avs 2.6 and up/QTGMC.avsi`,
-https://github.com/realfinder/AVS-Stuff): the motion analysis (MSuper of the search clip, MAnalyse,
-MRecalculate) goes through wrappers that call the Cuda* filters of mvtools2 with QTGMC_gpu, the CPU filters without.
+"""Makes QTGMC_gpu.avsi from QTGMC.avsi 3.395s mod of the Community branch of https://github.com/realfinder/AVS-Stuff
+(`avs 2.6 and up/QTGMC.avsi`, commit 0134248: QTGMC 3.394s with the luma-only search clip of pull request #222; it
+needs `avs 2.5 and up/Zs_RF_Shared.avsi` V1.166 or newer for sh_isy / sh_ConvertToY / sh_CombineLC; the older
+3.393s / 3.394s fail the srchy_combine pattern): the motion
+analysis (MSuper of the search clip, MAnalyse, MRecalculate) goes through wrappers that call the Cuda* filters of
+mvtools2 with QTGMC_gpu, the CPU filters without.
 
 python -I make_qtgmc_gpu.py source.avsi dest.avsi
 
@@ -8,7 +11,10 @@ The source is read only. The global QTGMC_gpu (default false) is declared at the
 `global QTGMC_gpu = true` after Import to run everything on the GPU (QTGMC_gpu_search, QTGMC_gpu_edi, QTGMC_gpu_out follow it
 unless the script sets one of them to false). A Cuda* filter that cannot run on the GPU stops with an
 error unless `global cuda_cpu_fallback = true` (then it runs on the CPU). The other mvtools calls of QTGMC are
-untouched; the GPU output side (QTGMC_gpu_out) replaces them as a whole.
+untouched; the GPU output side (QTGMC_gpu_out) replaces them as a whole. With every GPU switch off the copy is the
+stock CPU QTGMC (unless the script sets `global QTGMC_cpu_wave = true`: then the CPU MAnalyse runs meander=false,
+mt=false, the CPU twin of the GPU wavefront search CudaMAnalyse, for md5 checks); its analysis wrappers pass
+every MAnalyse / MRecalculate argument by name, which needs mvtools2 2.7.48 or newer (this fork or the stock one).
 
 Every pattern must match as often as expected, else the script stops: a pattern that misses silently would leave that
 part on the CPU. The line ends of the source (CRLF or LF) are kept.
@@ -52,15 +58,22 @@ def main():
     # KeepOnlyBobShimmerFixes, RemoveGrain 12, Gauss / Bilinear resize, the SrchClipPP 3 mt_lutxy pair as Cuda* filters,
     # bit-exact; for every preset's pre-filter (TR0 0..2, SrchClipPP 0..3, with or without chroma motion), 4:2:2 / 4:4:4 /
     # Y input, 4:2:0 without chroma motion (with it, Slower / Very Slow / Placebo differ from the CPU chain; cause not found
-    # yet), 8 to 16 bit (stages without a GPU path at a bit depth fall back to their CPU
-    # filters inside). Not with PhosphorSoft (reduceflicker + Overlay) or xflateMaTo with Rep0 (mt_inflate / mt_deflate
-    # in the repair); with MEus the search clip is downloaded (the upsizing LanczosResize runs on the CPU)
+    # yet), 8 to 16 bit (a stage without a GPU path at a bit depth stops with an error naming it, or runs its CPU
+    # filter with global cuda_cpu_fallback = true). Not with PhosphorSoft (reduceflicker + Overlay) or xflateMaTo with
+    # Rep0 (mt_inflate / mt_deflate in the repair); with MEus the search clip is downloaded (the upsizing LanczosResize runs on the CPU)
+    # (3.395s mod: without ChromaMotion the CPU chain runs on the luma of the bob (srchY, sh_ConvertToY) and is recombined
+    # with the bob chroma by sh_CombineLC (CombinePlanes on AviSynth+) before MSuper.) The GPU chain does the same where
+    # srchY holds: CudaExtractY of the GPU bob, the chain on that Y clip, CudaCombinePlanes with the bob chroma before
+    # CudaMSuper (MSuper of a Y clip would build other hierarchical levels); the CPU sh_CombineLC lines are skipped for it.
     sub('srchclip_gpu', r'(\n\tsrchClip    = srchcheck         \? srchClip : \\\n(?:[^\n]*\\\n)*[^\n]*\n)',
-        lambda m: m.group(1) + '\tsrchClip    = (QTGMC_gpu_use_search() && !srchcheck && InputType == 0 && UseEdiExt == 0 && TR0 >= 0 && TR0 <= 2 \\\n'
+        lambda m: m.group(1) + '\tQTGMC_gpuSrch = QTGMC_gpu_use_search() && !srchcheck && InputType == 0 && UseEdiExt == 0 && TR0 >= 0 && TR0 <= 2 \\\n'
         '\t               && SrchClipPP >= 0 && SrchClipPP <= 3 && !yuy2 && !Border && !tv_range \\\n'
-        '\t               && !(Is420(planarClip) && ChromaMotion) && !CRTSoft && !(xflateMaTo && Rep0 > 0)) \\\n'
+        '\t               && !(Is420(planarClip) && ChromaMotion) && !CRTSoft && !(xflateMaTo && Rep0 > 0)\n'
+        '\tsrchClip    = QTGMC_gpuSrch \\\n'
         '\t               ? QTGMC_gpu_srchclip( QTGMC_gpu_in, TR0, Rep0, SrchClipPP, ChromaMotion, RepChroma, w, h, epsilon, \\\n'
-        '\t               !QTGMC_gpu_tokens || MEus || ProgSADMask > 0.0 || (ShutterBlur > 0 && SBlurLimit > 0) || (sbpc > 8 && FastMA) ) : srchClip\n', 1)
+        '\t               !QTGMC_gpu_tokens || MEus || ProgSADMask > 0.0 || (ShutterBlur > 0 && SBlurLimit > 0) || (sbpc > 8 && FastMA), srchY ) : srchClip\n', 1)
+    # the luma-only recombine (srchFmt / sh_CombineLC, both lines) only for the CPU search clip (the GPU one recombines itself)
+    sub('srchy_combine', r'(\n\tsrch(?:Fmt|Clip) +=) srchY \?', r'\1 srchY && !QTGMC_gpuSrch ?', 2)
     # NNEDI3 interpolation (both calls) through QTGMC_gpu_nnedi3: CudaNNEDI3 (bit-exact port of plugins_JPSDR nnedi3, falls
     # back to the plugin itself where it is not exact) with QTGMC_gpu_edi. It reads the shared upload of the input
     # (QTGMC_gpu_in, below) where QTGMC_Interpolate gets the plain input (gpuInUse)
@@ -73,7 +86,8 @@ def main():
         '\t                         gpuIn=QTGMC_gpu_in, gpuInUse=QTGMC_gpu_in_ok && NoiseProcess != 1 )', 1)
     # The input uploaded once for every GPU filter that reads it (CudaBob of the search clip, CudaNNEDI3): each of them
     # would otherwise upload the source frame itself, for each of the two output frames made from it. Only where the
-    # input is the plain clip both read (InputType 0, no Border, not YUY2) and CudaUpload takes the format.
+    # input is the plain clip both read (InputType 0, no Border, not YUY2) and CudaUpload takes the format (planar Y / YUV
+    # up to 16 bit, at least 68 bytes wide: Width >= 68).
     sub('gpu_in', r'(\n\tplanarClip = yuy2 \? clip\.nonyuy2clipin\(true\) : clip\n)',
         lambda m: m.group(1) + '\tQTGMC_gpu_in_ok = (QTGMC_gpu_use_search() || QTGMC_gpu_use_edi()) && InputType == 0 && !Border && !yuy2 \\\n'
         '\t                  && (Is420(Input) || Is422(Input) || Is444(Input) || IsY(Input)) && BitsPerComponent(Input) <= 16 && Width(Input) >= 68\n'
@@ -90,6 +104,7 @@ def main():
         '\t               && TR1 <= 2 && TR2 <= 3 && Rep1 == 0 && SourceMatch == 0 && Lossless == 0 && SMode <= 2 && SVThin <= 0.0 && Sbb <= 3 \\\n'
         '\t               && (SLMode == 0 || SLMode == 2) && !lsb && !n16 && SubPel <= 2 && SubPelInterp == 2 && ProgSADMask <= 0.0 \\\n'
         '\t               && !(xflateMaTo && Rep2 > 0)\n'
+        '\t# QTGMC_gpuMem is not read: FrameMemNeed is called for its side effect (SetMemoryMax)\n'
         '\tQTGMC_gpuMem = QTGMC_gpu && !QTGMC_gpu_mem_counted ? FrameMemNeed( Input, 0, 0, 80.0 * QTGMC_gpu_mem_threads ) : 0\n'
         '\tglobal QTGMC_gpu_edi_token = QTGMC_gpuOut && QTGMC_gpu_use_edi() && EdiMode == "NNEDI3"' + m.group(1), 1)
     sub('gpu_out_addnoise2', r'(\n\taddNoise2 = \(NoiseRestore <= 0\.0\) \? lossed2 : \\\n[^\n]*\n)',
@@ -162,19 +177,27 @@ def main():
                 '\t       && FunctionExists("CudaNVENCAvailable") && CudaNVENCAvailable()\n'
                 '\tsp = VarExist("QTGMC_searchp") ? QTGMC_searchp : QTGMC_gpu\n'
                 '\tAssert(!sp || QTGMC_gpu, \\\n\t       "QTGMC: QTGMC_searchp = true needs the GPU (QTGMC_gpu = true): the new search has no CPU version")\n'
+                # the tile search takes only the arguments in pp (+ chroma, scaleCSAD; mt / isse / meander only change
+                # how the CPU filter runs); the others would be dropped without a word
+                '\tAssert(nvof || nvenc || !sp || !(Defined(blksizeV) || Defined(overlapV) || Defined(outfile) || Defined(sadx264) \\\n'
+                '\t       || Defined(multi) || Defined(trymanyall)), "QTGMC: the GPU tile search (CudaMAnalyseP) does not take blksizeV, " \\\n'
+                '\t       + "overlapV, outfile, sadx264, multi or trymanyall; set global QTGMC_searchp = false for CudaMAnalyse")\n'
                 '\treturn nvof ? %s \\\n\t     : nvenc ? %s \\\n\t             : sp ? %s \\\n'
-                '\t             : QTGMC_gpu ? %s \\\n\t                       : %s\n}\n'
+                '\t             : QTGMC_gpu ? %s \\\n'
+                '\t                       : QTGMC_cpu_wave_on() ? %s \\\n'
+                '\t                                             : %s\n}\n'
                 % (decl, nv, ne, pcall('CudaMAnalyseP'),
-                   call('CudaMAnalyse', {'meander': 'QTGMC_gpu_wave_only()'}), call('MAnalyse', {})))
+                   call('CudaMAnalyse', {'meander': 'QTGMC_gpu_wave_only()'}),
+                   call('MAnalyse', {'meander': 'false', 'mt': 'false'}), call('MAnalyse', {})))
 
-    def wrapper(name, clips, params, gpu_extra=None):
+    def wrapper(name, clips, params):
         decl = ', '.join('%s "%s"' % (types[p.split()[1]], p.split()[0]) for p in params)
         def call(fn, extra):
             args = ', '.join('%s=%s' % (p.split()[0], extra.get(p.split()[0], p.split()[0])) for p in params)
             return 'c.%s( %s%s )' % (fn, ''.join(x + ', ' for x in clips[1:]), args)
         cdecl = ', '.join(['clip c'] + ['clip ' + x for x in clips[1:]])
         return ('function QTGMC_%s( %s, %s )\n{\n\treturn QTGMC_gpu ? %s \\\n\t                 : %s\n}\n'
-                % (name, cdecl, decl, call('Cuda' + name, gpu_extra or {}), call(name, {})))
+                % (name, cdecl, decl, call('Cuda' + name, {}), call(name, {})))
     text += ('\n\n# A GPU part is on with QTGMC_gpu unless the script set its switch (global QTGMC_gpu_search / _edi / _out) to false\n'
              'function QTGMC_gpu_use_search()\n{\n\ton = QTGMC_gpu && (VarExist("QTGMC_gpu_search") ? QTGMC_gpu_search : true)\n'
              '\tAssert(!on || FunctionExists("CudaUpload"), "QTGMC: the GPU search clip (QTGMC_gpu = true) needs cudafilters.dll (LoadPlugin it); set global QTGMC_gpu_search = false to make the search clip on the CPU")\n'
@@ -182,7 +205,9 @@ def main():
              'function QTGMC_gpu_use_edi()\n{\n\ton = QTGMC_gpu && (VarExist("QTGMC_gpu_edi") ? QTGMC_gpu_edi : true)\n'
              '\tAssert(!on || FunctionExists("CudaNNEDI3"), "QTGMC: the GPU NNEDI3 (QTGMC_gpu = true) needs cudafilters.dll (LoadPlugin it); set global QTGMC_gpu_edi = false to run NNEDI3 on the CPU")\n'
              '\treturn on\n}\n'
-             'function QTGMC_gpu_use_out()\n{\n\treturn QTGMC_gpu && (VarExist("QTGMC_gpu_out") ? QTGMC_gpu_out : true)\n}\n'
+             'function QTGMC_gpu_use_out()\n{\n\ton = QTGMC_gpu && (VarExist("QTGMC_gpu_out") ? QTGMC_gpu_out : true)\n'
+             '\tAssert(!on || FunctionExists("CudaQtgmcSharpLimit"), "QTGMC: the GPU output side (QTGMC_gpu = true) needs cudafilters.dll (LoadPlugin it); set global QTGMC_gpu_out = false to run it on the CPU")\n'
+             '\treturn on\n}\n'
              '\n# Adds the frame memory of a chain (frames x the larger of the clip\'s and w x h\'s frame size) to frame_mem_need_mb and\n'
              '# raises SetMemoryMax to the total; never lowers it (AviSynth+ caps the value at the physical RAM minus 1 GB). Also\n'
              '# used by UConvertClip, so both share one total.\n'
@@ -198,31 +223,40 @@ def main():
              '\tAssert(!VarExist("QTGMC_gpu_meander") || !QTGMC_gpu_meander, \\\n'
              '\t       "QTGMC: QTGMC_gpu_meander = true (slice search) is not supported any more; the GPU always uses meander=false")\n'
              '\treturn false\n}\n'
+             '# global QTGMC_cpu_wave = true (not declared here, default false): the CPU MAnalyse also runs meander=false, mt=false,\n'
+             '# the CPU twin of the GPU wavefront search (global QTGMC_searchp = false); for md5 checks of the GPU search. Off: stock QTGMC.\n'
+             'function QTGMC_cpu_wave_on()\n{\n'
+             '\treturn VarExist("QTGMC_cpu_wave") ? QTGMC_cpu_wave : false\n}\n'
              + wrapper('MSuper', ['c'], sup_p)
              + nvof_wrapper(ana_p)
              + wrapper('MRecalculate', ['c', 'vectors'], rec_p))
     text += ('\n\n# GPU version of the search clip pre-filter (QTGMC "Motion Analysis" from bobbed to srchClip), equal to the CPU lines it\n'
              '# replaces; where those leave chroma undefined (masktools U=V=1, RemoveGrain -1 without ChromaMotion) the GPU copies it\n'
-             '# (the luma-only analysis does not read it). download=false: token frames (only the Cuda* filters may consume them)\n'
+             '# (the luma-only analysis does not read it). download=false: token frames (only the Cuda* filters may consume them).\n'
+             '# srchY (QTGMC\'s srchY: no ChromaMotion, YUV input): the chain runs on the luma of the bob only and the result gets\n'
+             '# the bob chroma back before MSuper, as the CPU lines (sh_ConvertToY ... sh_CombineLC); the merges are Merge there\n'
              'function QTGMC_gpu_srchclip( clip c, int TR0, int Rep0, int SrchClipPP, bool ChromaMotion, bool RepChroma, int w, int h, \\\n'
-             '                             float epsilon, bool download )\n'
+             '                             float epsilon, bool download, bool srchY )\n'
              '{\n'
              '\tCMts  = ChromaMotion ? 255 : 0\n'
              '\tCMrg  = ChromaMotion ? 12  : -1\n'
              '\tCMgpu = ChromaMotion ? 3   : 2\n'
+             '\tMall  = ChromaMotion || srchY\n'
              '\tb   = c.CudaBob( 0, 0.5 )\n'
              '\tb   = GetParity(c) ? b.AssumeTFF() : b.AssumeBFF()  # sh_Bob\n'
-             '\tts1 = TR0 == 1 ? b.CudaTemporalSoften( 1, 255, CMts, 28, 2 ) : NOP()\n'
+             '\tsb0 = srchY ? b.CudaExtractY() : b  # sbob\n'
+             '\tts1 = TR0 == 1 ? sb0.CudaTemporalSoften( 1, 255, CMts, 28, 2 ) : NOP()\n'
              '\t# TR0 2: TemporalSoften 1 and 2 and the two merges in one step\n'
-             '\tbin = TR0 == 0 ? b : TR0 == 1 ? (ChromaMotion ? ts1.CudaMerge( b, 0.25 ) : ts1.CudaMergeLuma( b, 0.25 )) : \\\n'
-             '\t                                b.CudaQtgmcBinomial0( 255, CMts, 28, chroma=ChromaMotion )\n'
-             '\tr0  = Rep0 == 0 ? bin : CudaKeepOnlyBobShimmerFixes( bin, b, Rep0, RepChroma && ChromaMotion )\n'
+             '\tbin = TR0 == 0 ? sb0 : TR0 == 1 ? (Mall ? ts1.CudaMerge( sb0, 0.25 ) : ts1.CudaMergeLuma( sb0, 0.25 )) : \\\n'
+             '\t                                  sb0.CudaQtgmcBinomial0( 255, CMts, 28, chroma=ChromaMotion )\n'
+             '\tr0  = Rep0 == 0 ? bin : CudaKeepOnlyBobShimmerFixes( bin, sb0, Rep0, RepChroma && ChromaMotion )\n'
              '\tsb  = SrchClipPP == 1 ? r0.CudaBilinearResize( w/2, h/2 ).CudaRemoveGrain( 12, CMrg ).CudaBilinearResize( w, h ) : \\\n'
              '\t      SrchClipPP >= 2 ? r0.CudaRemoveGrain( 12, CMrg ).CudaGaussResize( w,h, 0,0, w+epsilon,h+epsilon, p=2 ) : NOP()\n'
-             '\tsb  = SrchClipPP >= 2 ? (ChromaMotion ? sb.CudaMerge( r0, 0.1 ) : sb.CudaMergeLuma( r0, 0.1 )) : sb\n'
-             '\ttw  = SrchClipPP == 3 ? CudaLutxy( r0, b, "x 3 scalef + y < x 3 scalef + x 3 scalef - y > x 3 scalef - y ? ?", use_expr=2, U=CMgpu,V=CMgpu ) : NOP()\n'
+             '\tsb  = SrchClipPP >= 2 ? (Mall ? sb.CudaMerge( r0, 0.1 ) : sb.CudaMergeLuma( r0, 0.1 )) : sb\n'
+             '\ttw  = SrchClipPP == 3 ? CudaLutxy( r0, sb0, "x 3 scalef + y < x 3 scalef + x 3 scalef - y > x 3 scalef - y ? ?", use_expr=2, U=CMgpu,V=CMgpu ) : NOP()\n'
              '\ts   = SrchClipPP == 0 ? r0 : SrchClipPP < 3 ? sb : \\\n'
              '\t      CudaLutxy( sb, tw, "x 7 scalef + y < x 2 scalef + x 7 scalef - y > x 2 scalef - x 51 * y 49 * + 100 / ? ?", use_expr=2, U=CMgpu,V=CMgpu )\n'
+             '\ts   = srchY ? CudaCombinePlanes( s, b, planes="YUV", source_planes="YUV", sample_clip=b ) : s\n'
              '\treturn download ? s.CudaDownload() : s\n'
              '}\n'
              '\n# NNEDI3 for QTGMC: the GPU port (its frames downloaded for the CPU filters that follow) or the plugin\n'

@@ -35,7 +35,7 @@ the input format).
    set); where one side matches much worse than the other (an object covers or uncovers the background), that side
    takes the other side's vector.
 3. **Fallbacks.** Where the vector field is locally inconsistent, the cells are blended towards the plain pictures. At
-   a scene cut (the two pictures do not match at all) the output repeats the nearer source picture. Where the vectors
+   a scene cut (the two pictures do not match at all) the nearer source frame is passed on unchanged. Where the vectors
    of a pair match badly over the middle of the picture (fast, detailed content: sport, crowds, water), a temporal
    fallback moves the output time towards the nearer picture: a picture close to a real one is cleaner than a wrong
    in-between.
@@ -83,8 +83,10 @@ The CPU path.
   the same float result except in a few cases in 10^8, which can (rarely) change a motion decision and with it a few
   output samples. In the tests so far every frame was identical with `exact = true`.
 - `exact = true`: the exact path: the deterministic scalar path: float32 in a fixed evaluation order, no
-  contraction, IEEE division and sqrt, exp through double; the fast CPU path and CUDA (exact=true) are checked bit for
-  bit against it. Scalar C++, mostly one thread, about 1 frame per second at 1080p. Use it for checks.
+  contraction, IEEE division and sqrt, exp through double; the fast CPU path and the CUDA reference build
+  (`MVTOOLS_GPU_BACKEND=cuda`, exact=true) are checked bit for bit against it. On Vulkan (the default backend)
+  `CudaSplatFps(exact = true)` is not bit-identical: see `CudaSplatFps` below. Scalar C++, mostly one thread, about
+  1 frame per second at 1080p. Use it for checks.
 
 Speed, 1920 x 1080 4:2:2 10 bit, 50 -> 59.94 fps, built-in vectors, decoding included, 300 source pictures (360 output
 frames; `exact = true` over 60 source pictures), Core Ultra 9 285K (24 cores, 24 threads), High priority:
@@ -95,7 +97,11 @@ frames; `exact = true` over 60 source pictures), Core Ultra 9 285K (24 cores, 24
 The GPU path; same parameters as `SplatFps`, returns normal frames.
 
 - `exact = false` (default): fast arithmetic; a few output samples per frame differ from `SplatFps` by one code.
-- `exact = true`: bit-identical with `SplatFps(exact = true)` (about half the speed of the fast mode).
+- `exact = true`: about half the speed of the fast mode. Bit-identical with `SplatFps(exact = true)` only in the CUDA
+  reference build (`MVTOOLS_GPU_BACKEND=cuda`). On Vulkan (the default backend) it runs the same operations in the same
+  order without contraction, but exp, division and sqrt are the driver's approximations: about 0.1-0.3 % of the
+  samples of a built frame differ by one code (about half as many as with `exact = false`); copied source frames are
+  identical. See [known_issues.md](known_issues.md).
 - `vectors`: as for `SplatFps`; candidate frames are uploaded per source picture.
 
 Speed, 1920 x 1080 4:2:2 10 bit, 50 -> 59.94 fps, RTX 5090, fast mode, decoding included; output frames per second
@@ -201,7 +207,8 @@ block measures motions up to about a quarter of its size reliably (half in theor
 pixels) missed pans of a few hundred pixels per frame, and the picture came apart into speckle there; scale 8 (blocks
 up to 1024 pixels) follows them. On UHD clips with modest motion scale 4 was a few per cent more precise. When you set
 `me_scale` or `pyramid_levels`, the borders, block size, stride limit and filters that you do not set follow the
-rules for your values.
+rules for your values. For the settings whose default is "by size" (or derived from `me_scale`), the value 0 means
+the same as leaving the setting out; not for `pad_x` / `pad_y`, where 0 is a border of 0.
 
 ### Geometry
 

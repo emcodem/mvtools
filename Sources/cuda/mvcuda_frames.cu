@@ -1287,8 +1287,13 @@ extern "C" int mvcuda_frame_upload_keyed(const MvCudaFrameFormat *f, const void 
     if (it != mvc::g_frames.end())
     {
       const MvCudaFrameFormat &g = it->second.fr->f;
-      if (g.width == f->width && g.height == f->height && g.planes == f->planes && g.bytes_per_sample == f->bytes_per_sample
-        && g.bits_per_sample == f->bits_per_sample && (g.planes == 1 || (g.x_ratio_uv == f->x_ratio_uv && g.y_ratio_uv == f->y_ratio_uv)))
+      // a luma-only request is also served by the full picture held under the key (its plane 0 is that luma): the
+      // searches on a chroma=false super read plane 0 only (super_fits takes 3-plane frames), while MDegrain and the
+      // other chroma readers of the same super ask for all three planes. The header then names the frame as it is.
+      const bool luma_of_full = f->planes == 1 && g.planes == 3;
+      if (g.width == f->width && g.height == f->height && (g.planes == f->planes || luma_of_full)
+        && g.bytes_per_sample == f->bytes_per_sample && g.bits_per_sample == f->bits_per_sample
+        && (f->planes == 1 || (g.x_ratio_uv == f->x_ratio_uv && g.y_ratio_uv == f->y_ratio_uv)))
       {
         // a hit counts as a use of the frame (LRU order, budget growth) and stays reachable for this thread
         mvc::g_lru.splice(mvc::g_lru.begin(), mvc::g_lru, it->second.lru);
@@ -1477,19 +1482,42 @@ extern "C" int mvcuda_token_regenerate(unsigned long long producer, int frame, v
     mvc::g_prod_running[producer]++;
   }
   // called outside the lock: the producer makes the frame through the normal upload / kernel paths. The running count
-  // keeps mvcuda_producer_unregister (the filter's destructor) waiting until the call has returned.
-  mvc::t_regen_depth++; // lookups inside a regeneration do not count for the budget (budget_on_miss)
-  mvc::t_regen_producers.push_back(producer);
-  const int rc = pr.fn(pr.user, frame, env, out);
-  mvc::t_regen_producers.pop_back();
-  mvc::t_regen_depth--;
+  // keeps mvcuda_producer_unregister (the filter's destructor) waiting until the call has returned. The guard restores
+  // the counters on every way out: a C++ exception from the callback (e.g. a host filter error while the producer
+  // fetches its input) must not leave the count raised (the destructor would wait forever) nor cross this C interface,
+  // so it becomes an error return (-2, the producer could not make the frame).
+  int rc = -2;
   {
-    std::lock_guard<std::mutex> lk(mvc::g_prod_mutex);
-    auto it = mvc::g_prod_running.find(producer);
-    if (--it->second == 0)
+    struct Running
     {
-      mvc::g_prod_running.erase(it);
-      mvc::g_prod_cv.notify_all();
+      unsigned long long producer;
+      bool on_thread; // t_regen_depth / t_regen_producers raised
+      ~Running()
+      {
+        if (on_thread)
+        {
+          mvc::t_regen_producers.pop_back();
+          mvc::t_regen_depth--;
+        }
+        std::lock_guard<std::mutex> lk(mvc::g_prod_mutex);
+        auto it = mvc::g_prod_running.find(producer);
+        if (it != mvc::g_prod_running.end() && --it->second == 0)
+        {
+          mvc::g_prod_running.erase(it);
+          mvc::g_prod_cv.notify_all();
+        }
+      }
+    } running{ producer, false };
+    try
+    {
+      mvc::t_regen_producers.push_back(producer);
+      mvc::t_regen_depth++; // lookups inside a regeneration do not count for the budget (budget_on_miss)
+      running.on_thread = true;
+      rc = pr.fn(pr.user, frame, env, out);
+    }
+    catch (...)
+    {
+      rc = -2;
     }
   }
   if (rc == 0)
@@ -1531,4 +1559,50 @@ extern "C" void mvcuda_frame_stats(MvCudaFrameStats *s)
   s->bytes = mvc::g_bytes;
   s->budget = mvc::budget();
   s->frames = mvc::g_frames.size();
+}
+
+extern "C" int mvcuda_frame_planes(const unsigned long long *in_tokens, int n_in, const int src_frame[3], const int src_plane[3],
+  const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out)
+{
+  if (!in_tokens || n_in < 1 || n_in > 3 || !src_frame || !src_plane || !out_fmt || !out)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  std::shared_ptr<mvc::DevFrame> in[3];
+  for (int i = 0; i < n_in; i++)
+  {
+    in[i] = mvc::frame_get(in_tokens[i]);
+    if (!in[i])
+      return MVCUDA_TOKEN_GONE;
+    if (in[i]->f.bytes_per_sample != out_fmt->bytes_per_sample || in[i]->f.bits_per_sample != out_fmt->bits_per_sample)
+      return -4;
+  }
+  auto dst = mvc::frame_alloc(*out_fmt);
+  if (!dst)
+    return -4;
+  struct Copy
+  {
+    void *d;
+    const void *s;
+    size_t bytes;
+  } cp[3] = {};
+  const int np = out_fmt->planes;
+  for (int p = 0; p < np; p++)
+  {
+    const int fi = src_frame[p], sp = src_plane[p];
+    if (fi < 0 || fi >= n_in || sp < 0 || sp >= in[fi]->f.planes)
+      return -4;
+    const mvc::DevFrame &s = *in[fi];
+    // planes are packed (pitch = width * bytes per sample): equal sizes give equal layouts, one linear copy per plane
+    if (s.w[sp] != dst->w[p] || s.h[sp] != dst->h[p] || s.pitch[sp] != dst->pitch[p])
+      return -4;
+    cp[p] = Copy{ dst->plane[p], s.plane[sp], dst->pitch[p] * (size_t)dst->h[p] };
+  }
+  // the input buffers go back to their pools only once the pipeline stream has passed this op (stream-ordered reuse)
+  mvc::pipe_submit([cp, np](cudaStream_t st) {
+    for (int p = 0; p < np; p++)
+      cudaMemcpyAsync(cp[p].d, cp[p].s, cp[p].bytes, cudaMemcpyDeviceToDevice, st);
+  });
+  mvc::frame_put(dst, producer, frame, *out);
+  return 0;
 }

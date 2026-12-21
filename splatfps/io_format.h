@@ -13,7 +13,7 @@ namespace splat
   inline IoFormat io_format(const VideoInfo &vi, IScriptEnvironment *env, const char *fname)
   {
     const int bits = vi.BitsPerComponent();
-    const bool ok_type = vi.IsPlanar() && vi.IsYUV() && !vi.IsYUVA() && !vi.IsY() && bits >= 8 && bits <= 16 &&
+    const bool ok_type = vi.IsPlanar() && vi.IsYUV() && !vi.IsYUVA() && !vi.IsY() && bits >= 8 && bits <= 16 && !vi.IsFloat16() &&
       (vi.Is444() || vi.Is422() || vi.Is420());
     if (!ok_type)
       env->ThrowError("%s: the clip must be planar YUV 4:4:4, 4:2:2 or 4:2:0 with 8 to 16 bit integer samples (no "

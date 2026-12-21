@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Any ratio: the designed filters are no longer capped at 30 taps; their length follows the downscale (`design.max_taps`
+  default 0 = no cap, up to 4096). Before, downscales of 8:1 and more aliased (about -23 dB at 8:1, almost no
+  low-pass at 30:1) and 3:1 / 4:1 were softer than designed near the output Nyquist frequency (-3.3 dB instead of
+  -1.2 dB at 90 % of it, 4:1). Output changes where a filter wants more than 30 taps: horizontal downscales from
+  about 1.9:1, progressive vertical from about 1.7:1 (e.g. 1080 -> 576 lines), interlaced output from about 4:1.
+  Integer factors with tables are unchanged; work per input sample stays about the same.
+
+- Chroma siting: `_ChromaLocation` of frame 0 is read (default `left`). The designed filters place the chroma for
+  every siting. The integer tables are made for chroma co-sited with the even luma samples (4:2:2 `left`, 4:2:0
+  `top_left`); at factors above 1 other sitings now use the designed filters. Output changes for 4:2:0 `left`
+  (the usual MPEG-2 siting) with progressive output at integer factors above 1 (its chroma was a quarter output row
+  too high at factor 2), and for sources tagged with another siting than `left`. 4:2:2 `left` (e.g. UHD -> 1080i)
+  is unchanged. Own kernels that move chroma against luma (factor above 1 or an even tap count, shared with chroma)
+  are applied as before with a warning on stderr. `CUDACONVOLUTION_LOG=1` prints which filters run and why.
+
+- Stricter checks: a preset's `target.scan` / `target.field_order` is validated at any ratio too (before, e.g.
+  `"Interlaced"` silently gave progressive output there); `aperture` / `h_alias` / `v_alias` with a preset without
+  `design` is an error (before: ignored); kernel parameters together with `aperture` / `h_alias` / `v_alias` get
+  their own error message; an input clip without frames is an error. Progressive output keeps `_DurationNum` /
+  `_DurationDen` (only interlaced output removes them).
+
 - Any ratio, up and down: sizes without an integer table (e.g. 1080p -> 576i, 720p -> 1080i, UHD -> 1440x1080)
   use Kaiser-windowed sinc filters designed for the two sizes (preset object `design`, now part of `balanced`); for
   interlaced output one vertical filter per field scales and low-passes together. Options `aperture`

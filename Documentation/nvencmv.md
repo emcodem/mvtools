@@ -12,7 +12,7 @@ optional candidate selection of our own. It is meant for experiments: every engi
   with NVENC ME-only mode: Pascal (GTX 10xx) or newer. Driver with NVENC API 13.0 or newer (R570+). Tested only on an
   RTX 5090 so far.
 - **Not bit-exact with anything.** With `session="reset"` or `"fresh"` (default `"reset"`) the output does not depend
-  on thread order (stable md5 under Prefetch).
+  on thread order (stable md5 under Prefetch, also with `temporal=true`).
 
 ## Known problems
 
@@ -24,6 +24,13 @@ optional candidate selection of our own. It is meant for experiments: every engi
   (luma / red) run, so motion that is only in the chroma is pulled back to the luma's vectors.
 - **`session="kept"` is not deterministic** under Prefetch (the encoder uses the previous call's field as predictors,
   and the calls come in thread order). Use `"reset"` (default) or `"fresh"`.
+- **`temporal=true` is slow under Prefetch.** Its hint-less pre-pass and the main call use two
+  encoder configurations, which compete for the 4 pooled sessions: idle encoders of the other configuration are closed
+  and opened again. Measured (RTX 5090 + Core Ultra 9 285K, Vulkan library, 300 frames of a 1080i25 XDCAM clip as 8 bit
+  4:2:2, ffmpeg framemd5 pull, default SetMemoryMax, release 2026-12-14):
+  Prefetch(8) 8.2 s against 7.0 s with Prefetch(1) and 2.1 s for `temporal=false` with Prefetch(8). Since the reset run
+  also precedes the first call of every new or re-opened encoder, the output is the same with Prefetch(8) and
+  Prefetch(1) (before, the md5 differed from run to run under Prefetch(8)).
 - **NVENC ignores chroma** in its own search (H.264 SDK and D3D12 alike): colour reaches it only through `channels`.
 - Tested on an RTX 5090 only; Pascal / Turing, Linux and VapourSynth (through the bridge) are untested.
 
@@ -38,7 +45,7 @@ to them.
 `CudaNVENCAnalyse(clip c, bool "isb", int "delta", int "blksize", int "blksizeV", int "overlap", int "overlapV",
 int "pel", int "hpad", int "vpad", bool "chroma", string "codec", int "preset", int "qp", bool "intra", bool "p16",
 string "session", bool "half", string "channels", bool "swap", bool "neighbours", int "lambda", int "fbpenalty",
-bool "temporal", clip "hintclip", string "stats")`
+bool "temporal", clip "hintclip", string "stats", int "sessions", float "session_wait")`
 
 How a frame is made:
 1. Grey 8-bit pictures of the frame and of its reference (n ± delta): the luma, or three channels (`channels`),
@@ -57,7 +64,7 @@ How a frame is made:
 |---|---|---|
 | `isb` | false | backward vectors (reference n + delta) |
 | `delta` | 1 | frame distance |
-| `blksize`, `blksizeV` | 16, = blksize | MAnalyse's block sizes up to 64 |
+| `blksize`, `blksizeV` | 16, = blksize | MAnalyse's block sizes up to 64; with `chroma=true` a multiple of the chroma subsampling (as MAnalyse) |
 | `overlap`, `overlapV` | 0, = overlap | at most half the block size |
 | `pel` | 2 | 1 or 2 |
 | `hpad`, `vpad` | 8 | MSuper's defaults; **must be those of the MSuper used downstream**: the MVTools filters do not check it, and a mismatch makes MCompensate / MDegrain read outside the frame and crash |
@@ -74,16 +81,24 @@ How a frame is made:
 | `qp` | 10 | constant QP 0..51, or -1 for the preset's rate control. The encoder's cost is SAD + λ(QP) · vector bits: high QP gives smoother but less accurate fields, low QP the most accurate. `qp=0` behaved like -1 in our tests |
 | `intra` | true | false: no intra search (H.264) |
 | `p16` | false | true: 16x16 partitions only (H.264) |
-| `session` | `"reset"` | the encoder keeps the previous field as predictors. `"reset"`: one run on a flat picture before each real run (same output as `"fresh"`, about 4x faster); `"fresh"`: a new encoder per run; `"kept"`: neither (fastest, but the output depends on the thread order) |
+| `session` | `"reset"` | the encoder keeps the previous field as predictors. `"reset"`: one run on a flat picture before each real run (stable under Prefetch like `"fresh"`, about 4x faster, but not the same vectors: a fresh encoder starts from other internal state); `"fresh"`: a new encoder per run; `"kept"`: neither (fastest, but the output depends on the thread order) |
 | `half` | false | ME on the picture downscaled 2x2: twice the search range, cells of 16 pixels |
 
-Sessions: at most 4 encoder sessions per process (all CudaNVENCAnalyse instances together); a call waits for a free
-one. `MVTOOLS_NVENC_SESSIONS=<n>` changes the limit. The NVIDIA driver also limits open NVENC sessions (GeForce: a few to
-about a dozen, depending on the driver), counted over all programs (ffmpeg, OBS ...), and the API cannot tell how many
-are left. Too high a value does not make it faster: more sessions only open when that many calls run at once (about
-the number of Prefetch threads), idle ones stay open until the process ends (picture buffers on the GPU: about 37 MB
-per UHD session with luma, 87 MB with `channels="yuv"`), and once the driver refuses a session the frame falls back
-to MAnalyse (see Logging) and another program's NVENC encode may fail to start. Up to the Prefetch thread count is safe.
+### Sessions
+
+| parameter | default | |
+|---|---|---|
+| `sessions` | 4 | at most this many encoder sessions in the process (1..64), for all CudaNVENCAnalyse instances together: the largest value any instance asks for counts. A call waits for a free one |
+| `session_wait` | 10 | seconds a call keeps trying when the driver refuses a new session and none of this configuration is open (another program holds the driver's sessions); then the script stops with an error. 0: fail at once |
+
+The NVIDIA driver also limits open NVENC sessions (GeForce: a few to about a dozen, depending on the driver), counted
+over all programs (ffmpeg, OBS ...), and the API cannot tell how many are left. Our own sessions normally come free
+within milliseconds; `session_wait` only matters when other programs use the driver's sessions. More sessions do not
+make it faster: they only open when that many calls run at once (about the number of Prefetch threads), idle ones stay
+open until the process ends (picture buffers on the GPU: about 37 MB per UHD session with luma, 87 MB with
+`channels="yuv"`), and every one of them is one session less for other programs' NVENC encodes. Up to the Prefetch
+thread count is safe; `sessions=1` leaves the most to other programs. When the driver refuses a session while sessions
+of this configuration are open, the call waits for one of them instead.
 
 ### Candidates
 
@@ -110,23 +125,11 @@ to MAnalyse (see Logging) and another program's NVENC encode may fail to start. 
 
 ## CudaNVENCAvailable(string "codec")
 
-True when NVENC ME-only can be used for that codec (`"h264"` default). Without it, `CudaNVENCAnalyse` stops with the
-reason, unless `global cuda_cpu_fallback = true` (or the environment variable `CUDA_CPU_FALLBACK`): then it returns
-`MAnalyse(MSuper(c, pel, hpad, vpad, chroma), isb, delta, blksize, blksizeV, overlap, overlapV, truemotion=true, chroma)`
-(mvtools2 must be loaded). A single frame NVENC fails on gets that MAnalyse's level-0 vectors.
-
-### Logging (stderr)
-
-- Replaced as a whole at load time (`cuda_cpu_fallback`): one line with the reason.
-- Every frame that falls back to MAnalyse: one line with the frame number and the reason (no session could be opened,
-  NVENC failed, CUDA error, input evicted); the library adds the driver's message.
-- When the filter closes, if any frame fell back: `N of M frames used MAnalyse instead of NVENC` with the reasons. With
-  `stats`, the file line ends with `frames=M manalyse_frames=N`.
-
-stderr is shown by ffmpeg and avs2pipemod; some hosts drop it.
-
-`MVTOOLS_GPU_FORCE_FALLBACK` (environment, as for mvtools2) sends every frame through the per-frame fallback: a
-test of that path.
+True when NVENC ME-only can be used for that codec (`"h264"` default). Use it to choose another search in the script:
+there is no CPU fallback. Without NVENC, `CudaNVENCAnalyse` stops at creation with the reason (`cuda_cpu_fallback` does
+not change that), and a frame NVENC cannot make (no encoder session within `session_wait`, an encoder error, GPU out
+of memory) stops the script with an error naming the frame. The library's line on stderr (`mvcuda nvenc: ...`) carries
+the driver's message. With `stats`, the file line ends with `frames=M`.
 
 ## Examples
 

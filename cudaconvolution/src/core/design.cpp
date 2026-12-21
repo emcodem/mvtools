@@ -80,7 +80,7 @@ void make_row(const Spec& s, int taps, double frac, float* out) {
     h[t] = kernel(s, static_cast<double>(t - c) - frac);
     sum += h[t];
   }
-  long long q[64];
+  std::vector<long long> q(taps);
   long long qs = 0;
   int big = 0;
   for (int t = 0; t < taps; ++t) {
@@ -151,8 +151,9 @@ Params parse_params(const nlohmann::json& j) {
       throw std::runtime_error("design: unknown key '" + k + "'");
   }
   if (p.phases < 1 || p.phases > 256) throw std::runtime_error("design: phases must be 1..256");
-  if (p.max_taps < 2 || p.max_taps > 64 || p.max_taps % 2) throw std::runtime_error("design: max_taps must be even, 2..64");
-  if (p.min_taps < 2 || p.min_taps > p.max_taps || p.min_taps % 2)
+  if (p.max_taps != 0 && (p.max_taps < 2 || p.max_taps > kMaxPolyTaps || p.max_taps % 2))
+    throw std::runtime_error("design: max_taps must be 0 (no cap) or even, 2.." + std::to_string(kMaxPolyTaps));
+  if (p.min_taps < 2 || p.min_taps > (p.max_taps ? p.max_taps : kMaxPolyTaps) || p.min_taps % 2)
     throw std::runtime_error("design: min_taps must be even, 2..max_taps");
   if (!(p.k_full > 0.0) || p.k_full > 1.0) throw std::runtime_error("design: k_full must be in (0, 1]");
   if (!(p.alias_shift >= 0.0) || p.alias_shift > 0.9) throw std::runtime_error("design: alias_shift must be within 0..0.9");
@@ -177,7 +178,7 @@ Spec make_spec(const Params& prm, Kind kind, int aperture, double r, double alia
   const double kr = ro.k - ro.slope * (1.0 - std::min(r, 1.0));
   s.fc = std::min(std::min(kr * r, prm.k_full) * (1.0 - prm.alias_shift * alias), 1.0);
   const int want = std::max(prm.min_taps, 2 * static_cast<int>(std::ceil(ro.zeros / s.fc - 1e-9)));
-  s.taps = std::max(2, std::min(prm.max_taps, want));
+  s.taps = std::max(2, std::min(prm.max_taps ? prm.max_taps : kMaxPolyTaps, want));
   s.beta = ro.beta;
   if (want > s.taps) s.beta += prm.cap_beta * (static_cast<double>(want) / s.taps - 1.0);
   return s;
@@ -195,8 +196,9 @@ double kernel(const Spec& s, double x) {
 }
 
 Grid frame_grid(int in, int out) { return {static_cast<long long>(in) - out, 2LL * in, 2LL * out}; }
-Grid chroma_grid(int in_luma, int out_luma) {
-  return {static_cast<long long>(in_luma) - out_luma, 4LL * in_luma, 4LL * out_luma};
+Grid chroma_grid(int in_luma, int out_luma, int site) {
+  if (site < 1 || site > 3) throw std::runtime_error("design: chroma site must be 1..3");
+  return {site * (static_cast<long long>(in_luma) - out_luma), 4LL * in_luma, 4LL * out_luma};
 }
 Grid field_grid(int in, int out_frame, int par) {
   return {(2LL * par + 1) * in - out_frame, 4LL * in, 2LL * out_frame};

@@ -15,7 +15,7 @@ pixels (normal frames pass through); the `Cuda*` functions of mvtools2 (`CudaMSu
 `CudaMRecalculate`, `CudaMFlowFps`, `CudaMCompensate`, `CudaMDegrain1..6` / `CudaMDegrainN`) read them directly and
 return token frames too, apart from the vector clips (see `..\Documentation\gpu.md`). Design: `..\docs\dev\ARCHITECTURE.md`.
 
-Filters: `CudaUpload`, `CudaDownload`, `CudaBob`, `CudaTemporalSoften`, `CudaMerge`, `CudaMergeLuma`, `CudaMergeChroma`,
+Filters: `CudaUpload`, `CudaDownload`, `CudaBob`, `CudaTemporalSoften`, `CudaMerge`, `CudaMergeLuma`, `CudaMergeChroma`, `CudaExtractY`, `CudaCombinePlanes`,
 `CudaKeepOnlyBobShimmerFixes`, `CudaRemoveGrain`, the AviSynth+ core resizers (`CudaGaussResize`, `CudaBilinearResize`,
 `CudaPointResize`, `CudaBicubicResize`, `CudaLanczosResize`, `CudaLanczos4Resize`, `CudaBlackmanResize`,
 `CudaSpline16Resize`, `CudaSpline36Resize`, `CudaSpline64Resize`, `CudaSincResize`, `CudaSinPowerResize`,

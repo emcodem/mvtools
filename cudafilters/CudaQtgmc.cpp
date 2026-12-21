@@ -59,27 +59,6 @@ namespace
     return rg_blur == 12 || (rg_blur == 11 && (env->GetCPUFlags() & CPUF_SSE4_1));
   }
 
-  // the GPU output frame of a token-producing filter, or the CPU result
-  template <class Make>
-  PVideoFrame token_or_cpu(const char *who, bool ok, const PClip &cpu, const PClip &child, const VideoInfo &vi,
-    const MvCudaFrameFormat &fmt, unsigned long long producer, int n, IScriptEnvironment *env, Make make)
-  {
-    if (!ok)
-      return cpu->GetFrame(n, env);
-    MvCudaTokenHeader h;
-    if (const int rc = make(h))
-    {
-      if (log_enabled())
-        std::fprintf(stderr, "%s: frame %d rc=%d -> CPU filters\n", who, n, rc);
-      // exact CPU result (its inputs go through CudaDownload), uploaded: the output stays a token clip
-      return cpu_token(cpu->GetFrame(n, env), vi, fmt, producer, n, env);
-    }
-    PVideoFrame src = child->GetFrame(n, env);
-    PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-    write_token(dst, h);
-    return dst;
-  }
-
   class CudaSharpLimit : public GenericVideoFilter
   {
   public:
@@ -96,8 +75,9 @@ namespace
       PVideoFrame frames[8];
       int k = 0;
       frames[k++] = child->GetFrame(n, env);
-      frames[k++] = _d1->GetFrame(n, env);
-      frames[k++] = _d2->GetFrame(n, env);
+      // degrain1 / degrain2 only where tr1 reads them (the kernel ignores their slots otherwise)
+      frames[k++] = (_q.tr1 > 0 ? _d1 : child)->GetFrame(n, env);
+      frames[k++] = (_q.tr1 > 1 ? _d2 : child)->GetFrame(n, env);
       for (int j = 0; j < _q.nref; j++)
         frames[k++] = _refs[j]->GetFrame(n, env);
       return with_inputs(frames, k, vi, _fmt, env, [&](const unsigned long long *tok) {
@@ -178,9 +158,9 @@ namespace
       for (PClip c : { d1, d2, fc1, bc1, fc3, bc3 })
         _ok = _ok && make_format(c->GetVideoInfo(), f2) && same_format(_fmt, f2);
       if (_ok && smode)
-        _ok = (_q.lut = lut_from_cpu(expr, 1, env, bits)) != 0;
+        _ok = (_q.lut = lut_from_cpu("CudaQtgmcSharpLimit", expr, 1, env, bits)) != 0;
       if (_ok && smode == 2 && precise)
-        _ok = (_q.lut_precise = lut_from_cpu(precise_expr, 2, env, bits)) != 0;
+        _ok = (_q.lut_precise = lut_from_cpu("CudaQtgmcSharpLimit", precise_expr, 2, env, bits)) != 0;
       _ok = gpu_decide("CudaQtgmcSharpLimit", "the QTGMC CPU filter chain", _ok,
         "these settings or this format are not supported (smode 1 / 2 up to 10 bit, smode 0 below 16 bit, sovs 0..255, all clips in one format)", env);
       if (_ok)
@@ -399,6 +379,7 @@ namespace
 AVSValue __cdecl Create_CudaQtgmcSharpLimit(AVSValue args, void *, IScriptEnvironment *env)
 {
   // edi, degrain1, fComp1, bComp1, resharpExpr, rgBlur, Sovs, degrain2, fComp3, bComp3, tr1, smode, precise, nref
+  require_args(args, 1, 7, "CudaQtgmcSharpLimit", "degrain1, fComp1, bComp1, resharpExpr, rgBlur and Sovs are", env);
   const PClip edi = args[0].AsClip();
   auto opt = [&](int i) { return args[i].Defined() ? args[i].AsClip() : edi; };
   return new CudaSharpLimit(edi, args[1].AsClip(), opt(7), args[2].AsClip(), args[3].AsClip(), opt(8), opt(9), args[4].AsString(),
@@ -408,6 +389,7 @@ AVSValue __cdecl Create_CudaQtgmcSharpLimit(AVSValue args, void *, IScriptEnviro
 AVSValue __cdecl Create_CudaQtgmcBackBlend(AVSValue args, void *, IScriptEnvironment *env)
 {
   // thin, lossed, src_width, src_height, edi, fComp1, bComp1, fComp3, bComp3, nref, sovs
+  require_args(args, 1, 4, "CudaQtgmcBackBlend", "lossed, src_width and src_height are", env);
   PClip refs[5];
   for (int j = 0; j < 5; j++)
     refs[j] = args[4 + j].Defined() ? args[4 + j].AsClip() : nullptr;
@@ -417,6 +399,7 @@ AVSValue __cdecl Create_CudaQtgmcBackBlend(AVSValue args, void *, IScriptEnviron
 AVSValue __cdecl Create_CudaQtgmcAddNoise(AVSValue args, void *, IScriptEnvironment *env)
 {
   // c, noise, expr, use_expr, clamp_float, lutUV, addUV
+  require_args(args, 1, 3, "CudaQtgmcAddNoise", "noise and expr are", env);
   return new CudaAddNoise(args[0].AsClip(), args[1].AsClip(), args[2].AsString(), args[3].AsInt(0), args[4].AsBool(false),
     args[5].AsInt(1), args[6].AsInt(2), env);
 }
@@ -471,8 +454,7 @@ namespace
       _cpu = env->Invoke(merge, AVSValue(m2_args, 3), m_names).AsClip();
       vi = _cpu->GetVideoInfo();
       // as the TemporalSoften constructor and CudaMerge (weighted mode)
-      _luma = (int)std::min((unsigned)luma, 255u);
-      _chroma = (int)std::min((unsigned)chroma, 255u);
+      const bool thr_ok = ts_threshold(luma, _luma) && ts_threshold(chroma, _chroma);
       _scenechange = scenechange >= 255 ? 0 : scenechange;
       _scenechange *= ((vi.width / 32) * 32) * vi.height;
       _w1 = (int)(0.357f * 32767.0f + 0.5f);
@@ -480,12 +462,13 @@ namespace
       _w2 = (int)(0.125f * 32767.0f + 0.5f);
       _inv2 = 32767 - _w2;
       CudaLib &lib = CudaLib::get();
-      _ok = lib.ok && make_format(vi, _fmt);
+      _ok = lib.ok && make_format(vi, _fmt) && thr_ok;
       _tail = _ok ? (_fmt.width * _fmt.bytes_per_sample / 16 * 16) / _fmt.bytes_per_sample : 0;
       const int wc = _ok && _fmt.planes == 3 ? _fmt.width / _fmt.x_ratio_uv : 0;
       _tail_c = (wc * _fmt.bytes_per_sample / 16 * 16) / (_fmt.bytes_per_sample ? _fmt.bytes_per_sample : 1);
       _ok = gpu_decide("CudaQtgmcBinomial0", "the QTGMC CPU filter chain", _ok,
-        "only planar Y / YUV 8 to 16 bit", env);
+        thr_ok ? "only planar Y / YUV 8 to 16 bit"
+               : "a threshold that is a multiple of 256 (TemporalSoften cuts it to a byte: threshold 0) has no GPU path", env);
       if (_ok)
         _producer = lib.producer_register(&CudaBinomial0::regen, this);
     }
@@ -498,15 +481,8 @@ namespace
 
     PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
     {
-      if (!_ok)
-        return _cpu->GetFrame(n, env);
-      MvCudaTokenHeader h;
-      if (make(n, env, h) != 0)
-        return cpu_token(_cpu->GetFrame(n, env), vi, _fmt, _producer, n, env); // exact CPU result, uploaded
-      PVideoFrame src = child->GetFrame(n, env);
-      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-      write_token(dst, h);
-      return dst;
+      return token_or_cpu("CudaQtgmcBinomial0", _ok, _cpu, child, vi, _fmt, _producer, n, env,
+        [&](MvCudaTokenHeader &h) { return make(n, env, h); });
     }
 
     int __stdcall SetCacheHints(int cachehints, int frame_range) override

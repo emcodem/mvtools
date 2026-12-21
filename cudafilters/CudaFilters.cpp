@@ -43,7 +43,8 @@ namespace cf
     void *lib = dynlib::open_gpu(dir, &lib_name);
     if (!lib)
     {
-      why = !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error().c_str()
+      why_text = dynlib::gpu_open_error(); // a later open_gpu (GpuDevice) clears that string
+      why = !why_text.empty() ? why_text.c_str()
         : std::strcmp(lib_name, dynlib::gpu_lib_name) == 0
           ? "mvtools_gpu was not found or could not be loaded from the plugin folder"
           : "mvtools_cuda was not found or could not be loaded from the plugin folder";
@@ -84,9 +85,12 @@ namespace cf
     CF_LOAD(upload_keyed, "mvcuda_frame_upload_keyed");
     CF_LOAD(nvof_token, "mvcuda_nvof_token");
     CF_LOAD(nvof_available, "mvcuda_nvof_available");
+    CF_LOAD(frame_planes, "mvcuda_frame_planes");
+    CF_LOAD(nvhw_ref, "mvcuda_nvhw_ref");
+    CF_LOAD(nvhw_unref, "mvcuda_nvhw_unref");
 #undef CF_LOAD
     const bool exports_ok = version && count && upload && download && producer_register && producer_unregister && regenerate && stats
-      && resample_program_create && resample_program_free && resample_v && resample_2d && temporal_soften && merge && lut2_create && lut2_create_bits && lut2_free && kobs && removegrain && pin && unpin && nnedi3_create && nnedi3_free && nnedi3 && mt && qtgmc_sharp && qtgmc_backblend && temporal_binomial && upload_keyed && nvof_token && nvof_available;
+      && resample_program_create && resample_program_free && resample_v && resample_2d && temporal_soften && merge && lut2_create && lut2_create_bits && lut2_free && kobs && removegrain && pin && unpin && nnedi3_create && nnedi3_free && nnedi3 && mt && qtgmc_sharp && qtgmc_backblend && temporal_binomial && upload_keyed && nvof_token && nvof_available && frame_planes && nvhw_ref && nvhw_unref;
     if (!exports_ok || version() != MVCUDA_API_VERSION)
       why = "the GPU library does not match this cudafilters build (API version): use the DLLs of one release together";
     else if (count() <= 0)
@@ -216,7 +220,7 @@ namespace cf
   bool make_format(const VideoInfo &vi, MvCudaFrameFormat &f)
   {
     std::memset(&f, 0, sizeof(f));
-    if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.width <= 0 || vi.height <= 0)
+    if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.IsFloat16() || vi.width <= 0 || vi.height <= 0) // 16 bit float (half) is not 16 bit integer
       return false;
     f.width = vi.width;
     f.height = vi.height;
@@ -296,7 +300,7 @@ using namespace cf;
 
 namespace
 {
-  // ---- CudaUpload(clip): device frame + token for every frame (normal frames if the GPU is unavailable) --------------
+  // ---- CudaUpload(clip): device frame + token for every frame (normal frames if the GPU is unavailable and cuda_cpu_fallback is set)
   class CudaUpload : public GenericVideoFilter
   {
     MvCudaFrameFormat _fmt;
@@ -458,7 +462,8 @@ AVSValue cf::invoke_cpu(IScriptEnvironment *env, const char *filter, const char 
     if (env->FunctionExists(fn))
       env->ThrowError("%s: %s() does not take the arguments %s passes to it: an incompatible version of %s is loaded.", filter,
         fn, filter, plugin);
-    env->ThrowError("%s needs %s() from %s, also on the GPU (it is the CPU fallback): load %s.", filter, fn, plugin, plugin);
+    env->ThrowError("%s needs %s() from %s, also on the GPU (its CPU fallback, or the tables it builds): load %s.", filter, fn,
+      plugin, plugin);
     return AVSValue();
   }
 }
@@ -483,6 +488,8 @@ AVSValue __cdecl Create_CudaQtgmcBackBlend(AVSValue args, void *, IScriptEnviron
 AVSValue __cdecl Create_CudaQtgmcAddNoise(AVSValue args, void *, IScriptEnvironment *env);
 AVSValue __cdecl Create_CudaNVOFAnalyse(AVSValue args, void *, IScriptEnvironment *env); // CudaNvof.cpp
 AVSValue __cdecl Create_CudaNVOFAvailable(AVSValue args, void *, IScriptEnvironment *env);
+AVSValue __cdecl Create_CudaExtractY(AVSValue args, void *, IScriptEnvironment *env); // CudaPlanes.cpp
+AVSValue __cdecl Create_CudaCombinePlanes(AVSValue args, void *, IScriptEnvironment *env);
 
 const AVS_Linkage *AVS_linkage = 0;
 
@@ -496,7 +503,7 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   env->AddFunction("CudaUpload", "c", Create_CudaUpload, 0);
   env->AddFunction("CudaDownload", "c", Create_CudaDownload, 0);
   env->AddFunction("CudaBob", "c[b]f[c]f[height]i", Create_CudaBob, 0);
-  env->AddFunction("CudaTemporalSoften", "ciii[scenechange]i[mode]i", Create_CudaTemporalSoften, 0);
+  env->AddFunction("CudaTemporalSoften", "c[radius]i[luma_threshold]i[chroma_threshold]i[scenechange]i[mode]i", Create_CudaTemporalSoften, 0);
   env->AddFunction("CudaMerge", "cc[weight]f", Create_CudaMerge, 0);
   env->AddFunction("CudaMergeLuma", "cc[weight]f", Create_CudaMergeLuma, 0);
   env->AddFunction("CudaMergeChroma", "cc[weight]f", Create_CudaMergeChroma, 0);
@@ -509,12 +516,14 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   env->AddFunction("CudaExpand", "c[mode]s[Y]i[U]i[V]i", Create_CudaExpand, 0);
   env->AddFunction("CudaInpand", "c[mode]s[Y]i[U]i[V]i", Create_CudaInpand, 0);
   env->AddFunction("CudaLutxy", "cc[expr]s[use_expr]i[Y]i[U]i[V]i", Create_CudaLutxy, 0);
-  env->AddFunction("CudaQtgmcSharpLimit", "ccccsii[degrain2]c[fComp3]c[bComp3]c[tr1]i[smode]i[precise]b[nref]i", Create_CudaQtgmcSharpLimit, 0);
-  env->AddFunction("CudaQtgmcBackBlend", "ccff[edi]c[fComp1]c[bComp1]c[fComp3]c[bComp3]c[nref]i[sovs]i", Create_CudaQtgmcBackBlend, 0);
-  env->AddFunction("CudaQtgmcAddNoise", "ccs[use_expr]i[clamp_float]b[lutUV]i[addUV]i", Create_CudaQtgmcAddNoise, 0);
+  env->AddFunction("CudaQtgmcSharpLimit", "c[degrain1]c[fComp1]c[bComp1]c[resharpExpr]s[rgBlur]i[Sovs]i[degrain2]c[fComp3]c[bComp3]c[tr1]i[smode]i[precise]b[nref]i", Create_CudaQtgmcSharpLimit, 0);
+  env->AddFunction("CudaQtgmcBackBlend", "c[lossed]c[src_width]f[src_height]f[edi]c[fComp1]c[bComp1]c[fComp3]c[bComp3]c[nref]i[sovs]i", Create_CudaQtgmcBackBlend, 0);
+  env->AddFunction("CudaQtgmcAddNoise", "c[noise]c[expr]s[use_expr]i[clamp_float]b[lutUV]i[addUV]i", Create_CudaQtgmcAddNoise, 0);
   env->AddFunction("CudaQtgmcBinomial0", "c[luma_threshold]i[chroma_threshold]i[scenechange]i[chroma]b", Create_CudaQtgmcBinomial0, 0);
-  env->AddFunction("CudaNVOFAnalyse", "c[isb]b[delta]i[blksize]i[blksizeV]i[overlap]i[overlapV]i[pel]i[hpad]i[vpad]i[chroma]b[preset]i", Create_CudaNVOFAnalyse, 0);
+  env->AddFunction("CudaNVOFAnalyse", "c[isb]b[delta]i[blksize]i[blksizeV]i[overlap]i[overlapV]i[pel]i[hpad]i[vpad]i[chroma]b[preset]i[sessions]i[session_wait]f", Create_CudaNVOFAnalyse, 0);
   env->AddFunction("CudaNVOFAvailable", "", Create_CudaNVOFAvailable, 0);
+  env->AddFunction("CudaExtractY", "c", Create_CudaExtractY, 0);
+  env->AddFunction("CudaCombinePlanes", "c[clip2]c[clip3]c[planes]s[source_planes]s[pixel_type]s[sample_clip]c", Create_CudaCombinePlanes, 0);
   gpudev::register_functions(env); // GpuDevice, GpuDeviceList (as mvtools2: the GPU of the process)
   return "cudafilters: GPU filters for AviSynth+ (token frames through mvtools_cuda.dll)";
 }

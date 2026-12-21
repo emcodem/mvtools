@@ -128,6 +128,17 @@ MV_FORCEINLINE T Median3r(T a, T b, T c)
   else return b;
 }
 
+// The flow blends of 8-16 bit pixels are computed in float, the formulas of the float pixels with this order of the
+// operations (the same in MaskFun_avx2.cpp, no fused multiply-add), the masks (8 bit at every bit depth) as m / 255,
+// the time as t / 256, then rounded once, half up: (int)(v + 0.5f).
+// No fused multiply-add on any platform: the files instantiating these kernels are compiled with
+// -ffp-contract=off (MaskFun_flow.cpp, MaskFun_neon.cpp; CMake) or switch contraction off with a pragma
+// (MaskFun_avx2.cpp, MaskFun_avx512b.cpp: x86, where Clang obeys it). MSVC does not contract (/fp:precise).
+// So the C, the x86 SIMD and the NEON kernels give the same results on x86 and aarch64.
+// Up to 2.7.49 integer with (... + 255) >> 8 for the scale-255 mask weights: 10-16 bit was scaled by 255/256.
+// An exact integer version (rounded divisions by 65280, 65025 and 510) was measured in 2.7.50: FlowInter rounded
+// twice there (8-9 % of the pixels 1 off), float rounds once and is as fast or faster in AVX2.
+
 template <typename pixel_t, int NPELL2>
 static void FlowInter_NPel(
   uint8_t * pdst8, int dst_pitch, const uint8_t *prefB8, const uint8_t *prefF8, int ref_pitch,
@@ -165,11 +176,15 @@ static void FlowInter_NPel(
           (dstB*(1.0f - MaskB_f) + MaskB_f * (dstF*(1.0f - MaskF_f) + MaskF_f * dstB0))*        time256_f;
       }
       else {
-        // avoid possible 8*16*8bit int32 overflow
-        typedef typename std::conditional < sizeof(pixel_t) == 1, int, int64_t>::type calc_t;
-
-        pdst[w] = (pixel_t)((((dstF*(255 - MaskF[w]) + (((calc_t)MaskF[w] * (dstB*(255 - MaskB[w]) + MaskB[w] * dstF0) + 255) >> 8) + 255) >> 8)*(256 - time256) +
-          ((dstB*(255 - MaskB[w]) + (((calc_t)MaskB[w] * (dstF*(255 - MaskF[w]) + MaskF[w] * dstB0) + 255) >> 8) + 255) >> 8)*     time256) >> 8);
+        // float inside, the operations in this order (the same in the SIMD code), rounded half up
+        const float mF = MaskF[w] * (1.0f / 255.0f), mB = MaskB[w] * (1.0f / 255.0f);
+        const float a = 1.0f - mF, c = 1.0f - mB, it = 1.0f - time256_f;
+        const float fF = dstF, fB = dstB;
+        const float x1 = fB * c + mB * (float)dstF0;
+        const float x2 = fF * a + mF * (float)dstB0;
+        const float sF = fF * a + mF * x1;
+        const float sB = fB * c + mB * x2;
+        pdst[w] = (pixel_t)(int)(sF * it + sB * time256_f + 0.5f);
       }
     }
     pdst += dst_pitch;
@@ -241,10 +256,10 @@ static void FlowInterExtra_NPel(
           ;
       }
       else {
-        pdst[w] = (
-          ((Median3r(minfb, dstBB, maxfb)*MaskF[w] + dstF * (255 - MaskF[w]) + 255) >> 8)*(256 - time256) +
-          ((Median3r(minfb, dstFF, maxfb)*MaskB[w] + dstB * (255 - MaskB[w]) + 255) >> 8)*     time256
-          ) >> 8;
+        const float mF = MaskF[w] * (1.0f / 255.0f), mB = MaskB[w] * (1.0f / 255.0f);
+        const float sF = (float)Median3r(minfb, dstBB, maxfb) * mF + (float)dstF * (1.0f - mF);
+        const float sB = (float)Median3r(minfb, dstFF, maxfb) * mB + (float)dstB * (1.0f - mB);
+        pdst[w] = (pixel_t)(int)(sF * (1.0f - time256_f) + sB * time256_f + 0.5f);
       }
     }
     pdst += dst_pitch;
@@ -303,15 +318,9 @@ static void FlowInterSimple_NPel(
           pdst[w] = (((dstF + dstB)) + (dstB - dstF)*(MaskF_f - MaskB_f)) * 0.5f;
         }
         else {
-          pdst[w] = (((dstF + dstB) << 8) + (dstB - dstF)*(MaskF[w] - MaskB[w])) >> 9;
-          /*
-          256*F + 256*B + B*MF - F*MF - B*MB + F*MB
-          // Inaccurate when mask 0..255 is used. 0..256 would be correct.
-          256*F + 256*B + B*256 - F*256 - B*0 + F*0 =     B*(256+256) // MF=256 MB=0
-          256*F + 256*B + B*255 - F*255 - B*0 + F*0 = F + B*(255+256) // MF=255 MB=0
-          256*F + 256*B + B*256 - F*256 - B*256 + F*256 = 2*256*B = B*256 + F*256 = 256*(B+F) // MF=256 MB=256
-          256*F + 256*B + B*256 - F*256 - B*256 + F*256 = 2*256*B = B*256 + F*256 = 256*(B+F) // MF=256 MB=256
-          */
+          const float mF = MaskF[w] * (1.0f / 255.0f), mB = MaskB[w] * (1.0f / 255.0f);
+          const float fF = dstF, fB = dstB;
+          pdst[w] = (pixel_t)(int)(((fF + fB) + (fB - fF) * (mF - mB)) * 0.5f + 0.5f);
         }
       }
       pdst += dst_pitch;
@@ -352,18 +361,11 @@ static void FlowInterSimple_NPel(
             (dstB*(1.0f - MaskB_f) + dstF * MaskB_f)*        time256_f;
         }
         else {
-          pdst[w] =
-            (
-            ((dstF*(255 - MaskF[w]) + dstB * MaskF[w] + 255) >> 8)*(256 - time256) +
-              ((dstB*(255 - MaskB[w]) + dstF * MaskB[w] + 255) >> 8)*     time256
-              ) >> 8;
-          /*
-          Reason for +255: keep B or F as 255 when masks are extreme 0 and 255
-          test for time256 = 0
-          Inaccurate when mask 0..255 is used. 0..256 would be correct.
-          F(255-MF) + B*MF + 255 = 255*F -F*255 + B*255 + 255 = B*255 + 255 = (B+1)*255 // MF=255 MB=0 : incorrect
-          F(256-MF) + B*MF       = 256*F -F*256 + B*256                     =   B  *256 // MF=256 MB=0 (no +255 addition) : correct
-          */
+          const float mF = MaskF[w] * (1.0f / 255.0f), mB = MaskB[w] * (1.0f / 255.0f);
+          const float fF = dstF, fB = dstB;
+          const float p1 = fF * (1.0f - mF) + fB * mF;
+          const float p2 = fB * (1.0f - mB) + fF * mB;
+          pdst[w] = (pixel_t)(int)(p1 * (1.0f - time256_f) + p2 * time256_f + 0.5f);
         }
       }
       pdst += dst_pitch;
@@ -379,118 +381,44 @@ static void FlowInterSimple_NPel(
   }
 }
 
-template<typename pixel_t>
-static void FlowInterSimple_Pel1(
-  uint8_t * pdst8, int dst_pitch, const uint8_t *prefB8, const uint8_t *prefF8, int ref_pitch,
-  short *VXFullB, short *VXFullF, short *VYFullB, short *VYFullF, uint8_t *MaskB, uint8_t *MaskF,
-  int VPitch, int width, int height, int time256)
+// MFlowBlur, one pixel (prow: the reference row, x: the pixel column): the average of the centre and the samples
+// along the forward and backward vector, scaled by blur256 / 256. The C kernel (MVFlowBlur::FlowBlur), the row tails
+// of the SIMD kernels and their fallback for huge vectors (MaskFun_avx2.cpp, MaskFun_avx512b.cpp).
+template<typename pixel_t, int nLOGPEL>
+static MV_FORCEINLINE pixel_t FlowBlurPixel(const pixel_t *prow, int ref_pitch, int x,
+  int vxFull_F, int vyFull_F, int vxFull_B, int vyFull_B, int blur256, int prec)
 {
-  dst_pitch /= sizeof(pixel_t);
-  ref_pitch /= sizeof(pixel_t);
-  pixel_t *pdst = reinterpret_cast<pixel_t *>(pdst8);
-  const pixel_t *prefB = reinterpret_cast<const pixel_t *>(prefB8);
-  const pixel_t *prefF = reinterpret_cast<const pixel_t *>(prefF8);
-
-  const float time256_f = time256 / 256.0f;
-
-  if (time256 == 128) // special case double fps - fastest
-  {
-    for (int h = 0; h < height; h++)
+  // type for sum of pixel_t pixels
+  typedef typename std::conditional < sizeof(pixel_t) == 4, float, int>::type accum_t;
+  const pixel_t *p = prow + (x << nLOGPEL);
+  accum_t bluredsum = p[0];
+  int nSamples = 1;
+  // one side: m samples at the steps v * blur256 / m (8 bit fraction), m from the larger component
+  auto side = [&](int rel_x, int rel_y) {
+    int vx0 = rel_x * blur256;
+    int vy0 = rel_y * blur256;
+    const int m = (std::max(abs(vx0), abs(vy0)) / prec) >> 8;
+    if (m > 0)
     {
-      for (int w = 0; w < width; w += 2) // paired for speed
+      vx0 /= m;
+      vy0 /= m;
+      int vx = vx0;
+      int vy = vy0;
+      for (int i = 0; i < m; i++)
       {
-        int vxF = (VXFullF[w]) >> 1; // 2.5.11.22
-        int vyF = (VYFullF[w]) >> 1; // 2.5.11.22
-        int addrF = vyF * ref_pitch + vxF + w;
-        pixel_t dstF = prefF[addrF];
-        pixel_t dstF1 = prefF[addrF + 1]; // approximation for speed
-        int vxB = (VXFullB[w]) >> 1; // 2.5.11.22
-        int vyB = (VYFullB[w]) >> 1; // 2.5.11.22
-        int addrB = vyB * ref_pitch + vxB + w;
-        pixel_t dstB = prefB[addrB];
-        pixel_t dstB1 = prefB[addrB + 1];
-
-        if constexpr (sizeof(pixel_t) == 4) {
-          constexpr float maskScale = 1.0f / 255.0f;
-          const float MaskF_f = MaskF[w] * maskScale;
-          const float MaskB_f = MaskB[w] * maskScale;
-          pdst[w] = ((dstF + dstB) + (dstB - dstF)*(MaskF_f - MaskB_f)) * 0.5f;
-          const float MaskF1_f = MaskF[w + 1] * maskScale;
-          const float MaskB1_f = MaskB[w + 1] * maskScale;
-          pdst[w + 1] = ((dstF1 + dstB1) + (dstB1 - dstF1)*(MaskF1_f - MaskB1_f)) * 0.5f;
-        }
-        else {
-          pdst[w] = (((dstF + dstB) << 8) + (dstB - dstF)*(MaskF[w] - MaskB[w])) >> 9; // /2 >>8
-          pdst[w + 1] = (((dstF1 + dstB1) << 8) + (dstB1 - dstF1)*(MaskF[w + 1] - MaskB[w + 1])) >> 9;
-        }
+        bluredsum += p[(vy >> 8) * ref_pitch + (vx >> 8)];
+        vx += vx0;
+        vy += vy0;
       }
-      pdst += dst_pitch;
-      prefB += ref_pitch;
-      prefF += ref_pitch;
-      VXFullB += VPitch;
-      VYFullB += VPitch;
-      VXFullF += VPitch;
-      VYFullF += VPitch;
-      MaskB += VPitch;
-      MaskF += VPitch;
+      nSamples += m;
     }
-  }
-
-  else // general case
-  {
-    // avoid "uint16*uint16 can't get into int32" overflows
-    typedef typename std::conditional < sizeof(pixel_t) == 1, int, typename std::conditional < sizeof(pixel_t) == 2, int64_t, float>::type >::type result_t;
-
-    for (int h = 0; h < height; h++)
-    {
-      for (int w = 0; w < width; w += 2) // paired for speed
-      {
-        int vxF = (VXFullF[w]) >> 1; // 2.5.11.22
-        int vyF = (VYFullF[w]) >> 1; // 2.5.11.22
-        int addrF = vyF * ref_pitch + vxF + w;
-        pixel_t dstF = prefF[addrF];
-        pixel_t dstF1 = prefF[addrF + 1]; // approximation for speed
-        int vxB = (VXFullB[w] * (256 - time256)) >> 8; // 2.5.11.22
-        int vyB = (VYFullB[w] * (256 - time256)) >> 8; // 2.5.11.22
-        int addrB = vyB * ref_pitch + vxB + w;
-        pixel_t dstB = prefB[addrB];
-        pixel_t dstB1 = prefB[addrB + 1];
-
-        if constexpr (sizeof(pixel_t) == 4)
-        {
-          constexpr float maskScale = 1.0f / 255.0f;
-          const float MaskF_f = MaskF[w] * maskScale;
-          const float MaskB_f = MaskB[w] * maskScale;
-          pdst[w] =
-            (dstF * 1.0f + (dstB - dstF)*MaskF_f)*(1.0f - time256_f) +
-            (dstB * 1.0f - (dstB - dstF)*MaskB_f)*        time256_f;
-          const float MaskF1_f = MaskF[w + 1] * maskScale;
-          const float MaskB1_f = MaskB[w + 1] * maskScale;
-          pdst[w + 1] =
-            (dstF1 * 1.0f + (dstB1 - dstF1)*MaskF1_f)*(1.0f - time256_f) +
-            (dstB1 * 1.0f - (dstB1 - dstF1)*MaskB1_f)*        time256_f;
-        }
-        else {
-          // possible overflow for 16 bit
-          pdst[w] = (
-            ((result_t)(dstF * 255 + (dstB - dstF)*MaskF[w] + 255))*(256 - time256) +
-            ((result_t)(dstB * 255 - (dstB - dstF)*MaskB[w] + 255))*       time256
-            ) >> 16;
-          pdst[w + 1] = (
-            ((result_t)(dstF1 * 255 + (dstB1 - dstF1)*MaskF[w + 1] + 255))*(256 - time256) +
-            ((result_t)(dstB1 * 255 - (dstB1 - dstF1)*MaskB[w + 1] + 255))*       time256
-            ) >> 16;
-        }
-      }
-      pdst += dst_pitch;
-      prefB += ref_pitch;
-      prefF += ref_pitch;
-      VXFullB += VPitch;
-      VYFullB += VPitch;
-      VXFullF += VPitch;
-      VYFullF += VPitch;
-      MaskB += VPitch;
-      MaskF += VPitch;
-    }
-  }
+  };
+  side(vxFull_F, vyFull_F); // forward
+  side(vxFull_B, vyFull_B); // backward
+  // average of the centre and the mF + mB path samples; integer: rounded (+ half divisor), float: exact
+  // (16 bit sum: <= 65535 * (mF + mB + 1), the samples are limited to the frame: fits int)
+  if constexpr (sizeof(pixel_t) == 4)
+    return bluredsum / nSamples;
+  else
+    return (pixel_t)((bluredsum + nSamples / 2) / nSamples);
 }

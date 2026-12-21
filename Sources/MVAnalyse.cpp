@@ -177,7 +177,10 @@ MVAnalyse::MVAnalyse(
     const char *name = k == 0 ? "super_przero" : "super_prglobal";
     const VideoInfo &pvi = _pr_clip[k]->GetVideoInfo();
     const SuperParams pp = GetSuperParams(pvi);
-    if (!vi.IsSameColorspace(pvi) || pvi.width != vi.width || pvi.height != vi.height || pvi.num_frames != vi.num_frames
+    // a lite super (CudaMSuper) is only as high as the padded picture: a lite / full mix is fine (each is completed or
+    // read on its own), the heights are compared only between supers of the same kind
+    if (!vi.IsSameColorspace(pvi) || pvi.width != vi.width
+      || (MV_SUPER_IS_LITE(pp) == _super_lite && pvi.height != vi.height) || pvi.num_frames != vi.num_frames
       || pp.nWidth != params.nWidth || pp.nHeight != params.nHeight || pp.nHPad != params.nHPad || pp.nVPad != params.nVPad
       || pp.nPel != params.nPel || pp.nLevels != params.nLevels || pp.nModeYUV != params.nModeYUV
       || pp.nEdgePadX != params.nEdgePadX || pp.nEdgePadY != params.nEdgePadY)
@@ -560,7 +563,9 @@ MVAnalyse::MVAnalyse(
         "search radius too large (exhaustive up to 64, other search types up to 24)")
       .need(nSuperPel == 1 || nSuperPel == 2 || nSuperPel == 4, "only pel 1, 2 or 4")
       .need(analysisData.nBlkSizeX <= 32, "block sizes above 32 are not supported")
-      .need(!chroma || ((xr == 1 || xr == 2) && (yr == 1 || yr == 2)), "chroma=true needs 4:2:0, 4:2:2, 4:4:0 or 4:4:4")
+      // the GPU reads the super's chroma planes whenever the super has them, also for a luma-only search
+      .need((!chroma && (params.nModeYUV & UPLANE) == 0) || ((xr == 1 || xr == 2) && (yr == 1 || yr == 2)),
+        "4:1:1 and 4:1:0 need chroma=false and a super clip made with chroma=false; chroma=true needs 4:2:0, 4:2:2, 4:4:0 or 4:4:4")
       .need(lstrlen(_outfilename) == 0, "outfile is not supported")
       .need(analysisData.nLvCount <= 12, "more than 12 levels are not supported");
     _gpu_ok = c.decide(env);
@@ -905,15 +910,18 @@ PVideoFrame __stdcall MVAnalyse::GetFrame(int n, IScriptEnvironment* env)
         pr_frame[k] = MVSuper::CompleteLite(pr_frame[k], _pr_clip[k]->GetVideoInfo(), _mt_flag, env);
       load_src_frame(*_pr_gof[k], pr_frame[k], srd._analysis_data);
     }
-    if (_prz_radius > 0)
-      make_przero(nsrc, nref, env, pr_frame[0]); // built-in zero predictor clip into _pr_gof[0]
+    // built-in zero predictor clip into _pr_gof[0]; none for a frame without any other frame in its window (static
+    // mode on a 1-frame clip)
+    MVGroupOfFrames *pr_zero_gof = _pr_gof[0];
+    if (_prz_radius > 0 && !make_przero(nsrc, nref, env, pr_frame[0]))
+      pr_zero_gof = nullptr;
     _vectorfields_aptr->SearchMVs(
       pSrcGOF, pRefGOF,
       searchType, nSearchParam, nPelSearch, nLambda, lsad, pnew, plevel,
       global, srd._analysis_data.nFlags, reinterpret_cast<int*>(pDst),
       outfilebuf, fieldShift, pzero, pglobal, badSAD, badrange,
       meander, pVecPrevOrNull, tryMany, searchTypeCoarse, tryManyAll,
-      pglobal_coarse, _pr_gof[0], _pr_adj[0], _pr_gof[1], _pr_adj[1]
+      pglobal_coarse, pr_zero_gof, _pr_adj[0], _pr_gof[1], _pr_adj[1]
     );
     }
 
@@ -1123,6 +1131,8 @@ bool MVAnalyse::make_przero(int nsrc, int nref, IScriptEnvironment *env, PVideoF
     frames.push_back(f);
     c++;
   }
+  if (c == 0)
+    return false; // the window holds only the reference frame (static mode, 1-frame clip): no zero predictor
   // the full super layout: with a lite super (CudaMSuper, picture only) the clip's height is that of the picture, the
   // completed frames have the height of the whole super
   VideoInfo fvi = child->GetVideoInfo();

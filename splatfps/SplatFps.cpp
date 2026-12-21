@@ -4,7 +4,7 @@
 // picture (1/128 by default), the output is that picture (put through the output rounding); otherwise it is built
 // from the two source pictures around it (P before, N after): both are splatted along their motion vectors into a
 // Laplacian pyramid and blended, with fallbacks where the vectors are unreliable. The stages are in core/ (CPU) and
-// in mvtools_cuda (GPU).
+// in mvtools_gpu (GPU; mvtools_cuda with MVTOOLS_GPU_BACKEND=cuda).
 //
 // Per source picture: input conversion and ME pictures (source()). Per centre picture c: phase-correlation
 // candidates of the pairs (c, c+1) and (c-1, c), Lucas-Kanade refinement, match errors, forward / backward
@@ -24,7 +24,8 @@
 // except the transcendental functions, which can differ in the last bit in rare places; the phase-correlation
 // candidates of a pair are kept for the next centre picture instead of being computed twice. exact = true: the exact
 // path, the deterministic scalar path: float32 in a fixed evaluation order, no contraction, IEEE division and sqrt,
-// exp through double; the fast CPU path and CUDA (exact=true) are checked bit for bit against it. It runs one thread
+// exp through double; the fast CPU path and the CUDA reference build (exact=true) are checked bit for bit against it
+// (Vulkan exact=true: within one code on about 0.1-0.3 % of the samples). It runs one thread
 // for most stages (about a second per built frame).
 
 #include "avisynth.h"
@@ -42,6 +43,8 @@
 #include "io_format.h"
 
 #include <algorithm>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -49,8 +52,6 @@
 #include <deque>
 #include <map>
 #include <memory>
-#include <mutex>
-#include <numeric>
 #include <string>
 #include <vector>
 
@@ -97,6 +98,9 @@ namespace
     std::map<int, std::shared_ptr<Source>> src_;
     std::map<int, std::shared_ptr<Fields>> fields_;
     std::map<int, PVideoFrame> held_; // source frames near the last request (src_frame)
+    // the sources of the copy frames between a built frame and the next started one (GPU path), read before the
+    // look-ahead moves held_ past them; replaced on every built frame, so at most 3
+    std::vector<std::pair<int, PVideoFrame>> ahead_;
     // fast path (exact = false): the engine, and the phase-correlation candidates of the pair (q, q + 1) by q
     std::unique_ptr<FastEngine> fast_;
     std::map<int, std::shared_ptr<VecSet>> pairs_;
@@ -122,9 +126,9 @@ namespace
         costs_.assign(b, b + pcorr_costs(cfg_, g.MW, g.MH, b));
       }
       if (num <= 0 || den <= 0)
-        env->ThrowError("SplatFps: num and den must be positive");
+        env->ThrowError("%s: num and den must be positive", name_);
       if (vi.fps_numerator <= 0 || vi.fps_denominator <= 0)
-        env->ThrowError("SplatFps: the clip has no valid frame rate");
+        env->ThrowError("%s: the clip has no valid frame rate", name_);
       int64_t on = num, od = den, g = gcd64(on, od);
       on /= g;
       od /= g;
@@ -133,6 +137,16 @@ namespace
       in /= g;
       id /= g;
       n_src_ = vi.num_frames;
+      {
+        // the schedule is exact int64 arithmetic: its largest products (frame count, source time of the last frame,
+        // the copy_snap test) must fit, and the frame count must fit an int
+        const double lim = 9.0e18, frames = std::ceil((double)n_src_ * on * id / ((double)od * in));
+        if ((double)n_src_ * on * id > lim || frames * in * od > lim ||
+            (double)std::max(cfg_.copy_snap, 1) * id * on > lim)
+          env->ThrowError("%s: the frame rates are too large (numerator x denominator products overflow)", name_);
+        if (frames > (double)INT_MAX)
+          env->ThrowError("%s: the output would have more than %d frames", name_, INT_MAX);
+      }
       plan_ = plan(n_src_, in, id, on, od, cfg_.copy_snap);
       strength_ = phase_pull_strength(in, id, on, od, cfg_);
       vi.num_frames = (int)plan_.size();
@@ -142,9 +156,9 @@ namespace
         const VideoInfo &v = vectors_->GetVideoInfo();
         const Geometry g(vi.width, vi.height, cfg_);
         if (v.pixel_type != VideoInfo::CS_Y32 || v.width != g.MW)
-          env->ThrowError("SplatFps: vectors must be a candidate clip of this clip (SplatAnalyse or MSplatVectors)");
+          env->ThrowError("%s: vectors must be a candidate clip of this clip (SplatAnalyse or MSplatVectors)", name_);
         if (v.num_frames != n_src_)
-          env->ThrowError("SplatFps: vectors has %d frames, the clip %d", v.num_frames, n_src_);
+          env->ThrowError("%s: vectors has %d frames, the clip %d", name_, v.num_frames, n_src_);
       }
     }
 
@@ -162,6 +176,13 @@ namespace
       auto it = held_.find(q);
       if (it != held_.end())
         return it->second;
+      for (const auto &a : ahead_)
+        if (a.first == q)
+        {
+          held_[q] = a.second;
+          trim(held_, q);
+          return a.second;
+        }
       PVideoFrame f = child->GetFrame(q, env);
       check_siting(f, fmt_, q, env, name_);
       held_[q] = f;
@@ -322,18 +343,18 @@ namespace
       CandInfo ci;
       const char *why = "";
       if (!cand_read_props(env, f, ci, why))
-        env->ThrowError("SplatFps: frame %d of vectors: %s", c, why);
+        env->ThrowError("%s: frame %d of vectors: %s", name_, c, why);
       const Geometry g(vi.width, vi.height, cfg_);
       if (ci.gw != g.MW || ci.gh != g.MH)
-        env->ThrowError("SplatFps: frame %d of vectors is for another picture size or ME grid (me_scale, pad_x, pad_y "
-          "must match)", c);
+        env->ThrowError("%s: frame %d of vectors is for another picture size or ME grid (me_scale, pad_x, pad_y "
+          "must match)", name_, c);
       if (ci.scale > 0 && (ci.scale != cfg_.scale || ci.pad_x != cfg_.pad_x || ci.pad_y != cfg_.pad_y))
-        env->ThrowError("SplatFps: frame %d of vectors is for me_scale %d, pad %d x %d; this filter uses %d, %d x %d", c,
+        env->ThrowError("%s: frame %d of vectors is for me_scale %d, pad %d x %d; this filter uses %d, %d x %d", name_, c,
           ci.scale, ci.pad_x, ci.pad_y, cfg_.scale, cfg_.pad_x, cfg_.pad_y);
       if (ci.n + 1 > CFG_MAX_COSTS)
-        env->ThrowError("SplatFps: frame %d of vectors has more than %d candidates", c, CFG_MAX_COSTS - 1);
+        env->ThrowError("%s: frame %d of vectors has more than %d candidates", name_, c, CFG_MAX_COSTS - 1);
       if (2 * ci.n * ci.gh > vectors_->GetVideoInfo().height / (ci.bwd == 1 || ci.bwd == 2 ? 2 : 1))
-        env->ThrowError("SplatFps: frame %d of vectors holds fewer rows than its properties say", c);
+        env->ThrowError("%s: frame %d of vectors holds fewer rows than its properties say", name_, c);
       return ci;
     }
 
@@ -344,7 +365,7 @@ namespace
       PVideoFrame f = vectors_->GetFrame(c, env);
       const CandInfo ci = cand_info(f, c, env);
       if (!ci.fwd)
-        env->ThrowError("SplatFps: frame %d of vectors has no forward candidates", c);
+        env->ThrowError("%s: frame %d of vectors has no forward candidates", name_, c);
       const VecSet cf = cand_load(f, 0, ci);
       VecSet cb;
       CandSet sf, sb;
@@ -358,7 +379,7 @@ namespace
         PVideoFrame fp = vectors_->GetFrame(c - 1, env);
         const CandInfo cp = cand_info(fp, c - 1, env);
         if (cp.n != ci.n || !cp.fwd)
-          env->ThrowError("SplatFps: frames %d and %d of vectors do not match", c - 1, c);
+          env->ThrowError("%s: frames %d and %d of vectors do not match", name_, c - 1, c);
         cb = cand_load(fp, 0, cp);
         sb.toward = false;
       }
@@ -380,11 +401,15 @@ namespace
       return r;
     }
 
-    // pair statistic, build and output conversion of an in-between frame: forward field of P, backward field of N, adjusted phase, build, codes
+    // pair statistic, build and output conversion of an in-between frame: forward field of P, backward field of N,
+    // adjusted phase, build, codes. At a scene cut the nearer source frame is passed on unchanged, like a copy frame.
     virtual PVideoFrame built(const PlanEntry &e, IScriptEnvironment *env)
     {
       const std::shared_ptr<Fields> fp = fields(e.p, env), fn = fields(e.p + 1, env);
-      const double d = phase_pull_adjust(fp->fwd, fn->bwd, (double)e.dnum / (double)e.dden, strength_, cfg_);
+      PullInfo pi;
+      const double d = phase_pull_adjust(fp->fwd, fn->bwd, (double)e.dnum / (double)e.dden, strength_, cfg_, &pi);
+      if (pi.cut)
+        return src_frame(d > 0.5 ? e.p + 1 : e.p, env);
       const std::shared_ptr<Source> P = source(e.p, env), N = source(e.p + 1, env);
       Pic3 built_exact;
       if (fast_)
@@ -412,25 +437,35 @@ namespace
 
     PVideoFrame __stdcall GetFrame(int k, IScriptEnvironment *env) override
     {
+      // an empty clip: the child's answer for frame 0, like other filters (no error: hosts such as ffmpeg read frame
+      // 0 while opening the script and crash on an error there, even when the clip has no frames)
+      if (plan_.empty())
+        return child->GetFrame(0, env);
       k = k < 0 ? 0 : (k >= vi.num_frames ? vi.num_frames - 1 : k);
       const PlanEntry &e = plan_[k];
+      const int q = copy_source(e);
+      return q >= 0 ? src_frame(q, env) : built(e, env);
+    }
+
+    // the source picture a copy frame passes on, or -1 for a built frame
+    int copy_source(const PlanEntry &e) const
+    {
       switch (e.kind)
       {
       case PlanEntry::CopyP: // source pictures pass unchanged
-        return src_frame(e.p, env);
+        return e.p;
       case PlanEntry::CopyN:
-        return src_frame(e.p + 1, env);
+        return e.p + 1;
       case PlanEntry::EosPlaceholder:
         // the end of the clip is not handled yet: the nearest source picture
-        return src_frame(std::min(n_src_ - 1, e.p + (2 * e.dnum > e.dden ? 1 : 0)), env);
+        return std::min(n_src_ - 1, e.p + (2 * e.dnum > e.dden ? 1 : 0));
       default:
-        break;
+        return -1;
       }
-      return built(e, env);
     }
   };
 
-  // mvtools_cuda.dll next to this plugin (the same file mvtools2 and cudafilters load)
+  // the GPU library next to this plugin, mvtools_gpu.dll or mvtools_cuda.dll (the same file mvtools2 and cudafilters load)
   struct CudaLib
   {
     decltype(&mvcuda_splat_ctx_create) create = nullptr;
@@ -491,8 +526,10 @@ namespace
     }
   };
 
-  // The GPU filter: the same frames as SplatFps (exact = true: bit-identical; false: fast arithmetic, a few codes +-1),
-  // built in a device context of mvtools_cuda. Copy frames are the source frames, passed on.
+  // The GPU filter: the same frames as SplatFps (exact = false: fast arithmetic, a few codes +-1; exact = true:
+  // bit-identical only with the CUDA reference library mvtools_cuda; on Vulkan exp, division and sqrt are the driver's
+  // approximations, so about 0.1-0.3 % of the samples differ by one code, about half as many as with exact = false),
+  // built in a device context of the GPU library (CudaLib). Copy frames are the source frames, passed on.
   class CudaSplatFps : public SplatFps
   {
     void *ctx_ = nullptr;
@@ -530,7 +567,7 @@ namespace
       int pitch[3];
       planes_of(f, ptr, pitch);
       if (lib.source(ctx_, q, ptr, pitch))
-        env->ThrowError("CudaSplatFps: CUDA error while uploading source frame %d", q);
+        env->ThrowError("CudaSplatFps: %s error while uploading source frame %d", lib.lib_name.c_str(), q);
     }
 
     // the fields of picture c on the device from the candidate clip (sources c-1 .. c+1 must be there)
@@ -565,7 +602,7 @@ namespace
       const int rc = lib.candidates(ctx_, c, reinterpret_cast<const float *>(f->GetReadPtr()), f->GetPitch(), bwd,
         bwd_pitch, ci.n, toward ? 1 : 0, ci.refine ? 1 : 0, ci.bias.data());
       if (rc)
-        env->ThrowError("CudaSplatFps: CUDA error %d with the candidates of picture %d", rc, c);
+        env->ThrowError("CudaSplatFps: %s error %d with the candidates of picture %d", lib.lib_name.c_str(), rc, c);
     }
 
     // the sources and fields frame e needs, then its start on the device
@@ -581,7 +618,7 @@ namespace
       }
       const int rc = lib.frame_start(ctx_, e.p, (double)e.dnum / (double)e.dden, strength_, nullptr);
       if (rc)
-        env->ThrowError("CudaSplatFps: CUDA error %d while building frame %d", rc, e.k);
+        env->ThrowError("CudaSplatFps: %s error %d while building frame %d", lib.lib_name.c_str(), rc, e.k);
     }
 
     std::deque<int> started_; // output frames started on the device and not finished yet, oldest first (at most 2)
@@ -600,10 +637,21 @@ namespace
         start(e, env);
         started_.push_back(e.k);
       }
+      // picture P (the properties of the output) before the look-ahead: on a down-conversion the look-ahead reads
+      // sources up to p + 5 and more, which would drop P from the held frames and make this a step back in the source
+      PVideoFrame src = src_frame(e.p, env), srcN = src_frame(e.p + 1, env); // N: passed on at a scene cut
+      // the same for the copy frames up to the next built one (asked for right after this frame)
+      ahead_.clear();
+      for (int j = e.k + 1; j <= std::min(e.k + 3, vi.num_frames - 1) && plan_[j].kind != PlanEntry::Built; j++)
+      {
+        const int q = copy_source(plan_[j]);
+        ahead_.emplace_back(q, src_frame(q, env));
+      }
       const PlanEntry *last = &e;
       for (int j = e.k + 1; j <= std::min(e.k + 3, vi.num_frames - 1); j++)
         if (plan_[j].kind == PlanEntry::Built)
         {
+          // already started when an error after this start (upload below) made the caller ask for frame e again
           if (started_.size() < 2)
           {
             start(plan_[j], env);
@@ -618,7 +666,6 @@ namespace
         if (vectors_)
           cand_fields(last->p + 2, env); // the next frames' fields, queued behind the started frames
       }
-      PVideoFrame src = src_frame(e.p, env);
       PVideoFrame dst = env->NewVideoFrameP(vi, &src);
       void *ptr[3];
       int pitch[3];
@@ -626,8 +673,11 @@ namespace
       // the oldest started frame is e (frames are finished in the order they were started)
       started_.pop_front();
       const int rc = lib.frame_finish(ctx_, ptr, pitch);
+      // 1 / 2: a scene cut, nothing was built; source P / N passes on unchanged (as a copy frame)
+      if (rc == 1 || rc == 2)
+        return rc == 1 ? src : srcN;
       if (rc)
-        env->ThrowError("CudaSplatFps: CUDA error %d while building frame %d", rc, e.k);
+        env->ThrowError("CudaSplatFps: %s error %d while building frame %d", lib.lib_name.c_str(), rc, e.k);
       return dst;
     }
   };

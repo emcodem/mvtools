@@ -25,13 +25,12 @@ namespace
     {
       const bool top = child->GetParity(n >> 1) ^ ((n & 1) != 0); // SeparateFields::GetParity
       PVideoFrame src = child->GetFrame(n >> 1, env);
-      unsigned long long tok = 0;
-      int rc = input_token(src, _src_vi, _src_fmt, tok);
-      if (rc)
-        return rc;
       const int start = top ? 0 : 1; // the bottom field starts at row 1 (SeparateFields: Subframe offset one pitch)
       const int row_start[3] = { start, start, start }, row_step[3] = { 2, 2, 2 };
-      return CudaLib::get().resample_v(_prog[top ? 1 : 0], tok, row_start, row_step, &_out_fmt, _producer, n, &h);
+      // an evicted source is made again by its producer (with_inputs)
+      return with_inputs(&src, 1, _src_vi, _src_fmt, env, [&](const unsigned long long *tok) {
+        return CudaLib::get().resample_v(_prog[top ? 1 : 0], tok[0], row_start, row_step, &_out_fmt, _producer, n, &h);
+      });
     }
 
     static int regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
@@ -91,15 +90,8 @@ namespace
 
     PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
     {
-      if (!_ok)
-        return _cpu->GetFrame(n, env);
-      MvCudaTokenHeader h;
-      if (make(n, env, h) != 0)
-        return cpu_token(_cpu->GetFrame(n, env), vi, _out_fmt, _producer, n, env); // exact CPU result, uploaded
-      PVideoFrame src = child->GetFrame(n >> 1, env);
-      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-      write_token(dst, h);
-      return dst;
+      return token_or_cpu("CudaBob", _ok, _cpu, child, vi, _out_fmt, _producer, n, env,
+        [&](MvCudaTokenHeader &h) { return make(n, env, h); }, n >> 1);
     }
 
     bool __stdcall GetParity(int n) override

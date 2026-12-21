@@ -63,8 +63,9 @@ namespace splat
   // sums in float64 in a fixed order: rows left to right, then the rows top to bottom
   double sum64(const Plane &a, int x0 = 0, int y0 = 0, int x1 = -1, int y1 = -1);
 
-  // pair-statistic diagnostics: m mean capped error, p (unused, 0), f smooth step of m, g2 fallback amount, d adjusted phase
-  struct PullInfo { double m, p, f, g2, d; };
+  // pair-statistic diagnostics: m mean capped error, p (unused, 0), f smooth step of m, g2 fallback amount, d adjusted
+  // phase, cut: a scene cut (the output is source picture P when d is 0, N when d is 1)
+  struct PullInfo { double m, p, f, g2, d; bool cut; };
   // per-row error sums of the two fields (the input of phase_pull_from_rows in splat_phase_pull.h)
   PullSums phase_pull_rows(const Field4 &fP, const Field4 &fN, const Config &cfg);
   // fP: forward field of P (vx, vy, err, ...), fN: backward field of N; returns the adjusted phase

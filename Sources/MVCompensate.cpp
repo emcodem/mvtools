@@ -33,6 +33,8 @@
 #include "Time256ProviderCst.h"
 
 #include "types.h"
+#include "MDegrain_float.h"
+#include "float16.h"
 #ifdef INTEL_INTRINSICS
 #include	<mmintrin.h>
 #endif
@@ -70,6 +72,16 @@ MVCompensate::MVCompensate(
   // actual format can differ from the base clip of vectors
   pixelsize_super = super->GetVideoInfo().ComponentSize();
   bits_per_pixel_super = super->GetVideoInfo().BitsPerComponent();
+  half_super = super->GetVideoInfo().IsFloat16(); // float tmp buffer
+  // half with recursion: processed as float from widened super frames (the recursion value as set below)
+  half_widen = half_super && std::max(0, std::min(256, int(_recursionPercent / 100 * 256))) > 0;
+  if (half_widen) {
+    half_super = false; // no half paths: everything float
+    pixelsize_super = sizeof(float);
+    bits_per_pixel_super = 32;
+    vi_work = ClipFnc::float_twin(vi);
+    vi_super_work = ClipFnc::float_twin(super->GetVideoInfo());
+  }
   pixelsize_super_shift = ilog2(pixelsize_super);
   ovrBufferElementSize = pixelsize_super == 1 ? sizeof(short) : sizeof(int); // for 10-16 bits and float: 32 bit int or float tmp buffer
   ovrBufferElementSize_shift = ilog2(ovrBufferElementSize);
@@ -124,6 +136,7 @@ MVCompensate::MVCompensate(
 
   scBehavior = sc;
   recursion = std::max(0, std::min(256, int(_recursionPercent / 100 * 256))); // convert to int scaled 0 to 256
+  loop_valid = false;
   fields = _fields;
 
   if (_time100 < 0 || _time100 > 100)
@@ -184,9 +197,22 @@ MVCompensate::MVCompensate(
 
   OVERSLUMA16 = get_overlaps_function(nBlkSizeX, nBlkSizeY, sizeof(uint16_t), arch);
   OVERSCHROMA16 = get_overlaps_function(nBlkSizeX >> nLogxRatioUVs[1], nBlkSizeY >> nLogyRatioUVs[1], sizeof(uint16_t), arch);
+  if (half_super) { // the 2 byte overlap path with half samples and a float accumulator
+    OVERSLUMA16 = get_overlaps_function_half(nBlkSizeX, nBlkSizeY);
+    OVERSCHROMA16 = get_overlaps_function_half(nBlkSizeX >> nLogxRatioUVs[1], nBlkSizeY >> nLogyRatioUVs[1]);
+    if (OverlapsFunction *f = get_overlaps_half_simd(nBlkSizeX, nBlkSizeY, cpuFlags))
+      OVERSLUMA16 = f;
+    if (OverlapsFunction *f = get_overlaps_half_simd(nBlkSizeX >> nLogxRatioUVs[1], nBlkSizeY >> nLogyRatioUVs[1], cpuFlags))
+      OVERSCHROMA16 = f;
+  }
 
   OVERSLUMA32 = get_overlaps_function(nBlkSizeX, nBlkSizeY, sizeof(float), arch);
   OVERSCHROMA32 = get_overlaps_function(nBlkSizeX >> nLogxRatioUVs[1], nBlkSizeY >> nLogyRatioUVs[1], sizeof(float), arch);
+  // float sources: the AVX2 overlap accumulation (NEON: already in the get_overlaps_function table)
+  if (OverlapsFunction *f = get_overlaps_float_simd(nBlkSizeX, nBlkSizeY, cpuFlags))
+    OVERSLUMA32 = f;
+  if (OverlapsFunction *f = get_overlaps_float_simd(nBlkSizeX >> nLogxRatioUVs[1], nBlkSizeY >> nLogyRatioUVs[1], cpuFlags))
+    OVERSCHROMA32 = f;
 
   if (nBlkSizeX % xRatioUVs[1] || nBlkSizeY % yRatioUVs[1])
     env_ptr->ThrowError("MCompensate: block size %dx%d is not a multiple of the chroma subsampling (%dx%d)", nBlkSizeX, nBlkSizeY, xRatioUVs[1], yRatioUVs[1]);
@@ -217,7 +243,8 @@ MVCompensate::MVCompensate(
     env_ptr->ThrowError("MCompensate : source and super clip video format is different!");
 
   // the super planes are built for the layout size: the frame plus the MSuper edgepad extension (SuperParams.h)
-  pRefGOF = new MVGroupOfFrames(nSuperLevels, params.LayoutWidth(), params.LayoutHeight(), nSuperPel, nSuperHPad, nSuperVPad, nSuperModeYUV, cpuFlags, xRatioUVs[1], yRatioUVs[1], pixelsize_super, bits_per_pixel_super, mt_flag);
+  // the real size: recursion pads the loop frame from the real area, as MSuper (edgepad)
+  pRefGOF = new MVGroupOfFrames(nSuperLevels, params.LayoutWidth(), params.LayoutHeight(), nSuperPel, nSuperHPad, nSuperVPad, nSuperModeYUV, cpuFlags, xRatioUVs[1], yRatioUVs[1], pixelsize_super, bits_per_pixel_super, mt_flag, params.nWidth, params.nHeight);
   pSrcGOF = new MVGroupOfFrames(nSuperLevels, params.LayoutWidth(), params.LayoutHeight(), nSuperPel, nSuperHPad, nSuperVPad, nSuperModeYUV, cpuFlags, xRatioUVs[1], yRatioUVs[1], pixelsize_super, bits_per_pixel_super, mt_flag);
   nSuperWidth = super->GetVideoInfo().width;
   nSuperHeight = super->GetVideoInfo().height;
@@ -252,7 +279,7 @@ MVCompensate::MVCompensate(
     }
     nWidthP = edge_ext ? grid_w : nWidth;
     nHeightP = edge_ext ? grid_h : nHeight;
-    vi_dst_ext = vi;
+    vi_dst_ext = half_widen ? vi_work : vi;
     vi_dst_ext.width = nWidthP;
     vi_dst_ext.height = nHeightP;
   }
@@ -284,14 +311,14 @@ MVCompensate::MVCompensate(
   if (gpu_flag)
   {
     GpuCheck c("CudaMCompensate", "MCompensate");
-    c.need(_super_lite, "the super clip must come from CudaMSuper")
+    // as CudaMSuper (the super must have the clip's format), checked first so that the message names the format
+    c.need(vi.IsPlanar() && vi.IsYUV() && !vi.IsY(), "only planar YUV formats (no Y-only, no alpha)")
+      .need(_super_lite, "the super clip must come from CudaMSuper")
       .need(!_edge_blocks, "vectors of an MSuper with edgepad are not supported")
-      .need(pixelsize_super == 1 || pixelsize_super == 2, "only 8 to 16 bit integer formats")
+      .need((pixelsize_super == 1 || pixelsize_super == 2) && !super->GetVideoInfo().IsFloat16(), "only 8 to 16 bit integer formats")
       .need(nPel == 1 || nPel == 2, "only pel 1 or 2")
       .need(recursion == 0, "recursion is not supported")
       .need(!fields, "fields=true is not supported")
-      .need(!_multi_flag, "multi-vector clips (tr > 0) are not supported")
-      .need(vi.IsPlanar() && !vi.IsYUY2() && !vi.IsRGB() && (vi.IsY() || planecount == 3), "only planar Y or YUV formats")
       .need(vi.width >= (int)sizeof(MvCudaTokenHeader), "the clip is too narrow for a GPU frame header (68 pixels)");
     _gpu_ok = c.decide(env_ptr);
     if (_gpu_ok)
@@ -352,11 +379,12 @@ int MVCompensate::gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader 
   MVCompensate *self = static_cast<MVCompensate *>(user);
   IScriptEnvironment *e = static_cast<IScriptEnvironment *>(env);
   std::lock_guard<std::mutex> lk(self->_gpu_mutex);
-  if (self->gpu_make(frame, e, *out, nullptr) == 0)
-    return 0;
-  // a frame the GPU cannot make (as in GetFrame): the CPU result, uploaded
+  // inside the try: the library calls this through its C interface, which no exception may cross
   try
   {
+    if (self->gpu_make(frame, e, *out, nullptr) == 0)
+      return 0;
+    // a frame the GPU cannot make (as in GetFrame): the CPU result, uploaded
     return GpuBackend::instance().upload_cpu_result(self->cpu_frame(frame, e), self->vi, self->_producer, frame, *out);
   }
   catch (...)
@@ -385,11 +413,13 @@ int MVCompensate::gpu_make(int n, IScriptEnvironment* env, MvCudaTokenHeader &h,
   const void *sclip = (const void *)super.operator->();
   PVideoFrame src = super->GetFrame(nsrc, env);
   bool usable = clip->IsUsable();
-  int nref;
+  // use_ref_frame sets nref only for usable vectors: -1 (no reference) on a scene change, so scbehavior=false copies
+  // the source frame there, as with scbehavior=true (the CPU and the GPU path alike)
+  int nref = -1;
   clip->use_ref_frame(nref, usable, super, nsrc, env);
   GpuBackend::Input in[3];
   // a host picture is uploaded with the super's planes: all of the output's planes must be there
-  if (!GpuBackend::super_input(src, svi, sclip, nsrc, in[0]) || (in[0].host && in[0].fmt.planes != (vi.IsY() ? 1 : 3)))
+  if (!GpuBackend::super_input(src, svi, sclip, nsrc, in[0], true) || (in[0].host && in[0].fmt.planes != (vi.IsY() ? 1 : 3)))
     return -1;
   if (props_src)
     *props_src = src;
@@ -400,7 +430,7 @@ int MVCompensate::gpu_make(int n, IScriptEnvironment* env, MvCudaTokenHeader &h,
     if (!scBehavior && nref < vi.num_frames && nref >= 0)
     {
       PVideoFrame r = super->GetFrame(nref, env);
-      if (!GpuBackend::super_input(r, svi, sclip, nref, in[0]) || (in[0].host && in[0].fmt.planes != (vi.IsY() ? 1 : 3)))
+      if (!GpuBackend::super_input(r, svi, sclip, nref, in[0], true) || (in[0].host && in[0].fmt.planes != (vi.IsY() ? 1 : 3)))
         return -1;
       if (props_src)
         *props_src = r;
@@ -412,7 +442,7 @@ int MVCompensate::gpu_make(int n, IScriptEnvironment* env, MvCudaTokenHeader &h,
     });
   }
   PVideoFrame ref = super->GetFrame(nref, env);
-  if (!GpuBackend::super_input(ref, svi, sclip, nref, in[1]))
+  if (!GpuBackend::super_input(ref, svi, sclip, nref, in[1], true))
     return -1;
   const int nb = nBlkX * nBlkY;
   // kept per filter (used under _gpu_mutex): a fresh multi-MB vector per call is mapped and page-faulted in again at UHD
@@ -503,9 +533,11 @@ PVideoFrame MVCompensate::cpu_frame(int n, IScriptEnvironment* env_ptr)
   PVideoFrame src = super->GetFrame(nsrc, env_ptr);
   if (_super_lite)
     src = MVSuper::CompleteLite(src, super->GetVideoInfo(), _mt_flag, env_ptr);
-  PVideoFrame dst = env_ptr->NewVideoFrame(vi); // frame property support later
+  PVideoFrame dst = env_ptr->NewVideoFrame(half_widen ? vi_work : vi); // frame property support later
   bool usable_flag = _mv_clip_ptr->IsUsable();
-  int nref;
+  // use_ref_frame sets nref only for usable vectors: -1 (no reference) on a scene change, so scbehavior=false copies
+  // the source frame there, as with scbehavior=true (the CPU and the GPU path alike)
+  int nref = -1;
   _mv_clip_ptr->use_ref_frame(nref, usable_flag, super, nsrc, env_ptr);
 
   const int planes_y[4] = { PLANAR_Y, PLANAR_U, PLANAR_V, PLANAR_A };
@@ -515,6 +547,8 @@ PVideoFrame MVCompensate::cpu_frame(int n, IScriptEnvironment* env_ptr)
   if (usable_flag)
   {
     if (has_at_least_v8) env_ptr->copyFrameProps(src, dst); // frame property copy V8
+    if (half_widen) // after the property copy: the widened frame has none
+      src = ClipFnc::widen_half_frame(src, vi_super_work, env_ptr, cpuFlags);
     // edge_ext: the blocks are written into a frame of the block grid size, cropped back into dst below.
     // A reference, not a copy: a second PVideoFrame of dst would make it non-writable (GetWritePtr returns 0).
     PVideoFrame dstExt;
@@ -533,6 +567,8 @@ PVideoFrame MVCompensate::cpu_frame(int n, IScriptEnvironment* env_ptr)
     if (_super_lite)
       ref = MVSuper::CompleteLite(ref, super->GetVideoInfo(), _mt_flag, env_ptr);
 
+    if (half_widen)
+      ref = ClipFnc::widen_half_frame(ref, vi_super_work, env_ptr, cpuFlags);
 
     for (int p = 0; p < planecount; ++p) {
       const int plane = planes[p];
@@ -542,13 +578,20 @@ PVideoFrame MVCompensate::cpu_frame(int n, IScriptEnvironment* env_ptr)
 
     if (recursion > 0)
     {
+      // The reference of the compensation: recursion/256 of the previous result + the rest of the reference frame.
+      // Blend weight t is of the second (ref) frame. Before the first result: the reference frame itself.
+      const int t256 = 256 - recursion;
       for (int i = 0; i < planecount; i++) {
-        if (pixelsize == 1)
-          Blend<uint8_t>(pLoop[i], pLoop[i], pRef[i], nSuperHeight >> nLogyRatioUVs[i], nSuperWidth >> nLogxRatioUVs[i], nLoopPitches[i], nLoopPitches[i], nRefPitches[i], time256, cpuFlags);
-        else if (pixelsize == 2)
-          Blend<uint16_t>(pLoop[i], pLoop[i], pRef[i], nSuperHeight >> nLogyRatioUVs[i], nSuperWidth >> nLogxRatioUVs[i], nLoopPitches[i], nLoopPitches[i], nRefPitches[i], time256, cpuFlags);
-        else // pixelsize == 4
-          Blend<float>(pLoop[i], pLoop[i], pRef[i], nSuperHeight >> nLogyRatioUVs[i], nSuperWidth >> nLogxRatioUVs[i], nLoopPitches[i], nLoopPitches[i], nRefPitches[i], time256, cpuFlags);
+        const int h = nSuperHeight >> nLogyRatioUVs[i];
+        const int w = nSuperWidth >> nLogxRatioUVs[i];
+        if (!loop_valid)
+          env_ptr->BitBlt(pLoop[i], nLoopPitches[i], pRef[i], nRefPitches[i], w << pixelsize_super_shift, h);
+        else if (pixelsize_super == 1)
+          Blend<uint8_t>(pLoop[i], pLoop[i], pRef[i], h, w, nLoopPitches[i], nLoopPitches[i], nRefPitches[i], t256, cpuFlags);
+        else if (pixelsize_super == 2)
+          Blend<uint16_t>(pLoop[i], pLoop[i], pRef[i], h, w, nLoopPitches[i], nLoopPitches[i], nRefPitches[i], t256, cpuFlags);
+        else
+          Blend<float>(pLoop[i], pLoop[i], pRef[i], h, w, nLoopPitches[i], nLoopPitches[i], nRefPitches[i], t256, cpuFlags);
       }
       pRefGOF->Update(YUVPLANES, (BYTE*)pLoop[0], nLoopPitches[0], (BYTE*)pLoop[1], nLoopPitches[1], (BYTE*)pLoop[2], nLoopPitches[2]);
     }
@@ -636,6 +679,16 @@ PVideoFrame MVCompensate::cpu_frame(int n, IScriptEnvironment* env_ptr)
             Short2Bytes(pDst[2], nDstPitches[2], (uint16_t *)DstShortV, dstShortPitchUV, nWidth_B >> nLogxRatioUVs[2], nHeight_B >> nLogyRatioUVs[2]);
         }
       }
+      else if (half_super)
+      {
+        // the float accumulator rounded to half (pitches of the buffers: float units)
+        const HalfFloatPlaneFn narrow = get_float_to_half_plane_function(cpuFlags);
+        narrow(pDst[0], nDstPitches[0], DstShort, dstShortPitch * (int)sizeof(float), nWidth_B, nHeight_B);
+        if (pPlanes[1])
+          narrow(pDst[1], nDstPitches[1], DstShortU, dstShortPitchUV * (int)sizeof(float), nWidth_B >> nLogxRatioUVs[1], nHeight_B >> nLogyRatioUVs[1]);
+        if (pPlanes[2])
+          narrow(pDst[2], nDstPitches[2], DstShortV, dstShortPitchUV * (int)sizeof(float), nWidth_B >> nLogxRatioUVs[2], nHeight_B >> nLogyRatioUVs[2]);
+      }
       else if (pixelsize_super == 2)
       {
 #ifdef INTEL_INTRINSICS
@@ -701,6 +754,10 @@ PVideoFrame MVCompensate::cpu_frame(int n, IScriptEnvironment* env_ptr)
         if (pLoop[i])
           env_ptr->BitBlt(pLoop[i] + nOffset[i], nLoopPitches[i], pDst[i], nDstPitches[i], (nWidthP >> nLogxRatioUVs[i]) << pixelsize_super_shift, nHeightP >> nLogyRatioUVs[i]);
       }
+      // padded as a super: the vectors of the next frame may point into the padding
+      pRefGOF->Update(YUVPLANES, (BYTE*)pLoop[0], nLoopPitches[0], (BYTE*)pLoop[1], nLoopPitches[1], (BYTE*)pLoop[2], nLoopPitches[2]);
+      pRefGOF->Pad(YUVPLANES); // the planes of the super (the GOF's mode)
+      loop_valid = true;
     }
 
     if (edge_ext)
@@ -725,6 +782,8 @@ PVideoFrame MVCompensate::cpu_frame(int n, IScriptEnvironment* env_ptr)
     if (_super_lite)
       src = MVSuper::ResolveToken(src, super->GetVideoInfo(), env_ptr); // only the picture is read below
     if (has_at_least_v8) env_ptr->copyFrameProps(src, dst); // frame property support v8
+    if (half_widen)
+      src = ClipFnc::widen_half_frame(src, vi_super_work, env_ptr, cpuFlags);
 
     for (int p = 0; p < planecount; ++p) {
       const int plane = planes[p];
@@ -744,19 +803,24 @@ PVideoFrame MVCompensate::cpu_frame(int n, IScriptEnvironment* env_ptr)
 
     if (recursion > 0)
     {
+      // the output frame as the previous result: its whole super frame, padded
       for (int i = 0; i < planecount; i++) {
         if (pLoop[i])
-          env_ptr->BitBlt(pLoop[i], nLoopPitches[i], pSrc[i], nSrcPitches[i], (nWidth >> nLogxRatioUVs[i]) << pixelsize_super_shift, nHeight >> nLogyRatioUVs[i]);
+          env_ptr->BitBlt(pLoop[i], nLoopPitches[i], pSrc[i], nSrcPitches[i], (nSuperWidth >> nLogxRatioUVs[i]) << pixelsize_super_shift, nSuperHeight >> nLogyRatioUVs[i]);
       }
+      loop_valid = true;
     }
   }
 
-#if defined(INTEL_INTRINSICS) && !defined(_M_X64)
-  _mm_empty(); // (we may use double-float somewhere) Fizick
-#endif
 
   _mv_clip_ptr = 0;
 
+  if (half_widen) {
+    PVideoFrame dstHalf = env_ptr->NewVideoFrame(vi);
+    if (has_at_least_v8) env_ptr->copyFrameProps(dst, dstHalf);
+    ClipFnc::narrow_to_half(dstHalf, dst, vi, cpuFlags);
+    dst = dstHalf;
+  }
   ClipFnc::copy_alpha_from(dst, _cclip_sptr, nsrc, vi, env_ptr); // alpha of the current frame
   return dst;
 }
@@ -1105,6 +1169,7 @@ bool MVCompensate::compute_src_frame(int &nsrc, int &nvec, int &vindex, int n) c
     else
     {
       nsrc = n / tbsize;
+      nvec = nsrc;
       vindex = n % tbsize;
     }
   }
