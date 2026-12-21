@@ -54,7 +54,7 @@
  *     bridge_release_buffer, the frame buffer with the VapourSynth frame behind it;
  *   - VideoFrame::IsWritable / GetWritePtr: also false for buffers that wrap a VapourSynth frame the bridge does not own
  *     for writing (input frames, frames already handed to VapourSynth);
- *   - GetAvsEnv / PNeoEnv: no INeoEnv under VapourSynth (nullptr);
+ *   - GetAvsEnv: no INeoEnv under VapourSynth (nullptr);
  *   - the table is not exported (bridge_linkage()).
  */
 
@@ -1142,11 +1142,8 @@ INeoEnv* __stdcall GetAvsEnv(IScriptEnvironment* env) { return static_cast<Inter
 PNeoEnv::PNeoEnv(IScriptEnvironment* env) : p(static_cast<InternalEnvironment*>(env)) { }
 PNeoEnv::operator IScriptEnvironment2* () { return static_cast<InternalEnvironment*>(p); }
    AviSynth+ ********************/
-// Bridge: the VapourSynth host has no Neo environment
+// Bridge: the VapourSynth host has no Neo environment (PNeoEnv is no longer part of the plugin header)
 INeoEnv* __stdcall GetAvsEnv(IScriptEnvironment*) { return nullptr; }
-
-PNeoEnv::PNeoEnv(IScriptEnvironment*) : p(nullptr) { }
-PNeoEnv::operator IScriptEnvironment2* () { return nullptr; }
 
 /**********************************************************************/
 
