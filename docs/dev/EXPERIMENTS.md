@@ -5,6 +5,27 @@ Experiments and dead ends, newest first. Each entry is short: goal, what was tri
 folders stay where they are; this file only points to them. Choices that later work must respect go to
 `DECISIONS.md`; this file keeps the reasons and numbers behind them, and the things that did not work.
 
+## E7. Fewer slice search kernels for CudaMAnalyse (2026-12-20 .. 12-21, stopped)
+
+**Goal.** Cut the 72 Vulkan slice search entries (k_sfix / k_sgen / k_stm / k_sgx x 9 block-layout evaluators x
+u8/u16, 27.4 MB SPIR-V) to ~20 general entries for size and build time, without losing speed on common settings.
+
+**Tried.** (1) Run every setting on the any-geometry evaluator (EV 0): identical vectors (63/63), but 33-66 % slower on
+1080p / 576 and 15-18 % on UHD 32x32 (4060 Ti, Vulkan, Prefetch 8, CudaMDegrain1 chain; trymany -66 %). (2) Keep the
+evaluator, choose the search form (fixed / general / trymany / exhaustive) at run time by a specialization constant,
+probe on the 16x16 4:2:0 evaluator: identical vectors, SPIR-V 0.55x of the four entries, but 5-30 % slower (fixed form
+1080p -30 %, general -25 %, trymany -19 %, exhaustive -16 %). The driver keeps the larger register count (fixed form
+80 -> 135, general 80 -> 177) and all group-shared arrays (10.6 KB -> 37.6 KB) of the forms the constant switches off.
+
+**Why stopped.** Both shapes miss the speed limits (common settings unchanged, rare ones <= 10 % loss); the size gain
+alone does not pay for that. The 72 entries stay.
+
+**Lesson.** A specialization constant does not shrink group-shared memory or registers to the selected branch; forms
+with different shared-memory needs must stay separate entries (or share one aliased array, not tried).
+
+**Where.** Tag archive/slice-kernel-general (test hooks MVG_SFIX_FORCE_E0, MVG_SFIX_GENERAL, entry k_sgn_e2);
+profile\slices\STEP2_PLAN.md (section 7), profile\slices\step2\LOG.md.
+
 ## E6. NVENC process stuck in the driver on session="fresh" (2026-12-16 .. 12-17, fixed)
 
 **Problem.** `CudaNVENCAnalyse(session="fresh")` with `Prefetch(8)` left an ffmpeg process stuck inside the NVIDIA

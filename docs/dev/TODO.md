@@ -104,7 +104,7 @@ DTL_COMMENTS_TODO.md.
 - **CudaMAnalyse slice search, follow-ups of DECISIONS.md D23** (handoff profile\slices\HANDOFF.md): (1b, the removal of the
   `meander=false`-only kernels, is done; left from it: the dead `WF` template branches in search_fix.slang
   `fix_kernel` / `fix_slice`, the dead fixed-plan (G = 0) branches in search_wave.slang `wave_body`, and the Vulkan chain
-  merger `run_chain` + `mvg::dispatch_seq*` that only the removed anti-diagonal search used); 2 generalize the 72 slice entry points (hot + general kernels as gn-size);
+  merger `run_chain` + `mvg::dispatch_seq*` that only the removed anti-diagonal search used); (2, fewer slice entry points, stopped: EXPERIMENTS.md E7);
   3 the wide bad-vector search in the slice kernels (today such a frame runs on the CPU: up to 7 % of the searches
   at UHD).
 - Exhaustive / UMH / hex refine: trymany could share the first (start-vector-only) batch of hex / UMH Refines like
