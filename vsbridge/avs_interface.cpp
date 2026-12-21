@@ -59,6 +59,8 @@
  */
 
 #include "bridge_core.h"
+#include <cstring>
+#include <utility>
 
 /**********************************************************************/
 
