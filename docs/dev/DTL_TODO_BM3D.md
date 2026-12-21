@@ -268,6 +268,17 @@ Then a new pre-release for DTL (CUDA arch 61).
   r3 / group 16 / thSAD_nl 50: cut drops 14 %. Without thSAD_nl 28-41 % of the members are neighbour-frame blocks
   found from same-frame matches. profile\bm3d\stats\RESULTS.md. Not done: CUDA build (pre-release), CudaMDegrain3D
   counters, distances / overlap (item 4).
+- 2026-12-21: items 2c / 2d / 2e done (02add22, 7de5b71): `min_dist` (DTL post 22, instead of max_overlap),
+  `thSAD_dup` (tiers: kept / copies / rejected-later), `sigma_spatial` (engine 2 + CudaMDegrain3D basic pass), stats
+  t_dup / md_removed / unique / dist. Gates: options off byte-identical to 12-16 (Vulkan vs build_vk of 683d61e, CUDA
+  vs the published 12-16 bundle, 11 cases each), on = deterministic; rel1216 gate chain identical. DTL clip
+  (profile\bm3d\b2cde\RESULTS.md): min_dist best detail / noise trade (84 % / 65 % of members 1 sample from a
+  same-frame member without it), thSAD_dup ~no effect there, sigma_spatial steady trade. Merged origin/slang-port
+  cd8529c (43a8850; API 42, brings CudaMCompensate tr > 0). Pre-release bm3d-dtl-2026-12-21 (CUDA arch 61, zip
+  148360764 B md5 6f8f3f77; scripts profile\bm3d\rel1221).
+- 2026-12-21 user: CUDA build questioned (engine 2 + CudaMDegrain3D run on Vulkan); proposal: merge engine 2 +
+  CudaMDegrain3D into slang-port, delete engine 1 after 2b (ref, chroma=true, bm_range > 24 in engine 2). User agreed
+  to the merge direction; order (2b first or merge first) open.
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
   codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc
