@@ -5,6 +5,22 @@ Experiments and dead ends, newest first. Each entry is short: goal, what was tri
 folders stay where they are; this file only points to them. Choices that later work must respect go to
 `DECISIONS.md`; this file keeps the reasons and numbers behind them, and the things that did not work.
 
+## E8. Wide bad-vector search on the GPU slice path (2026-12-21, stopped before coding)
+
+**Goal.** Frames with a block above the bad-SAD threshold run their whole CudaMAnalyse search on the CPU (exact
+fallback). Plan: a separate resume kernel per level that re-searches only the affected slices with the wide search
+(profile\slices\STEP3_PLAN.md).
+
+**Measured first** (upper bound): default badSAD vs badSAD=1000000 (no block is bad), 4060 Ti, Vulkan, Prefetch 8,
+8-bit 4:2:0, CudaMDegrain1 chain, 3 rounds median. Share of frames on the CPU 1-7 % at 16x16 / 32x32 (Dancers UHD
+6.8 %), 13 % for 8x8 on Sewpan. Gain: 16x16 and 32x32 -1.4..+1.3 % (noise), 8x8 defaults +3.3..+4.1 %. The CPU frames
+overlap with the GPU work of the other Prefetch threads, so they barely cost throughput.
+
+**Why stopped.** Below the 5 % go limit; not worth ~8 new kernels and the exactness risk. Not re-measured on the 5090
+(desk in use); a faster GPU makes the CPU frames relatively dearer, so re-check there before reopening.
+
+**Where.** profile\slices\STEP3_PLAN.md, profile\slices\step3\ (LOG.md, s3_measure.ps1, gain_box.csv, cpu_box.csv).
+
 ## E7. Fewer slice search kernels for CudaMAnalyse (2026-12-20 .. 12-21, stopped)
 
 **Goal.** Cut the 72 Vulkan slice search entries (k_sfix / k_sgen / k_stm / k_sgx x 9 block-layout evaluators x
