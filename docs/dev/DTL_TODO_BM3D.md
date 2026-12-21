@@ -277,8 +277,10 @@ Then a new pre-release for DTL (CUDA arch 61).
   cd8529c (43a8850; API 42, brings CudaMCompensate tr > 0). Pre-release bm3d-dtl-2026-12-21 (CUDA arch 61, zip
   148360764 B md5 6f8f3f77; scripts profile\bm3d\rel1221).
 - 2026-12-21 user: CUDA build questioned (engine 2 + CudaMDegrain3D run on Vulkan); proposal: merge engine 2 +
-  CudaMDegrain3D into slang-port, delete engine 1 after 2b (ref, chroma=true, bm_range > 24 in engine 2). User agreed
-  to the merge direction; order (2b first or merge first) open.
+  CudaMDegrain3D into slang-port, delete engine 1 after 2b (ref, chroma=true, bm_range > 24 in engine 2).
+  DECIDED (user 12-21): in this order 1. item 2b, 2. delete engine 1 entirely (code, build, CUDA-only parts; git
+  history and the recorded md5 values stay the reference), engine 2 the default, 3. merge into slang-port; done
+  with narrow sub-agents, one step each.
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
   codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc
