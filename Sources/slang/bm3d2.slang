@@ -51,6 +51,9 @@ static const int B2_UNION = B2_TILE_CAP + 8;
 static const float B2_INF = asfloat(0x7f800000u);
 static const float B2_RS2 = 0.70710678118654752f;
 static const uint B2_PAD = 0x40000000u; // candidate indices of the empty list entries (above every real index)
+// list distance of a demoted entry (thSAD_dup): behind every real distance, before the empty entries (B2_INF); demoted
+// entries keep their list order among themselves
+static const float B2_DEMOTE = 1.0e30f;
 
 // the plain values of a launch (Bm3d2Args in the launcher)
 struct Bm3d2Args
@@ -66,6 +69,10 @@ struct Bm3d2Args
     int pow2;                  // ADMIT: 1 = the admitted members cut to the largest power of two (before 2026-12-15),
                                // 0 = every admitted member (b2_haar_any_thr for the other sizes)
     int athr;                  // adaptive_thr 0..2 (b2_athr, b2_aweight); full group = K
+    float thr0;                // hard threshold of the group-mean slice m = 0 (sigma_spatial; = thr by default)
+    int min_dist;              // ADMIT: same-frame members at least this far apart (max(|dx|, |dy|)); <= 1: off
+    float thsad_dup;           // ADMIT + TEMPORAL: temporal matches of the reference with SAD <= this are demoted
+                               // behind every other entry (thSAD_dup, float sample units); 0: off
 };
 
 groupshared float b2_u[B2_UNION];             // phase 1-2: tile, 2-3: team lists, 5: group data
@@ -93,7 +100,12 @@ static const int B2_ST_KEPT = 9;     // coefficients kept by the hard threshold 
 static const int B2_ST_REFT = 10;    // members that are temporal matches of the reference (the b2_out rule)
 static const int B2_ST_NLS = 11;     // members from the reference's frame other than the reference (non-local)
 static const int B2_ST_NLT = 12;     // members from other frames that are not temporal matches of the reference
-static const int B2_NSTAT = 13;
+static const int B2_ST_TDUP = 13;    // members that are demoted temporal matches of the reference (thSAD_dup)
+static const int B2_ST_MDREJ = 14;   // entries admitted by thSAD_nl but removed by min_dist
+static const int B2_ST_UNIQ = 15;    // samples covered by the members, per frame of the group (union of the 8x8 blocks)
+static const int B2_ST_D1 = 16;      // members whose nearest other member of the same frame is 1, 2-3, 4-7, >= 8 samples
+                                     // away (max(|dx|, |dy|)): B2_ST_D1 + 0..3; members alone in their frame: none
+static const int B2_NSTAT = 20;
 groupshared uint b2_st[B2_NSTAT];               // the counters of the workgroup
 
 // where a launch's counters go: nowhere (B2NoStats) or 64-bit counters in a buffer (B2Stats)
@@ -117,14 +129,44 @@ struct B2Stats : IB2Stats
     }
 }
 
-// the workgroup counters of one reference's final group (positions b2_gp[gl .. gl + n - 1])
-void b2_stat_group(int gl, int n, int listed, int admitted, int radius, int rx, int ry, int ps_range)
+// the workgroup counters of one reference's final group (positions b2_gp[gl .. gl + n - 1]); tdup, mdrej: see
+// B2_ST_TDUP / B2_ST_MDREJ
+void b2_stat_group(int gl, int n, int listed, int admitted, int radius, int rx, int ry, int ps_range, int tdup,
+    int mdrej)
 {
     const uint rpos = b2_pos(radius, ry, rx);
-    uint reft = 0, nls = 0, nlt = 0;
+    uint reft = 0, nls = 0, nlt = 0, uniq = 0;
+    uint dh[4] = { 0, 0, 0, 0 };
     for (int j = 0; j < n; ++j)
     {
-        const uint p = b2_gp[gl + j];
+        // distance to the nearest other member of the same frame; samples of this block not covered by the earlier
+        // members of its frame (8x8 bit mask, rows 0-3 in lo, 4-7 in hi)
+        const uint pj = b2_gp[gl + j];
+        int nd = 0x7fffffff;
+        uint clo = 0, chi = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            const uint pi = b2_gp[gl + i];
+            if (i == j || b2_pz(pi) != b2_pz(pj))
+                continue;
+            const int dx = b2_px(pi) - b2_px(pj), dy = b2_py(pi) - b2_py(pj);
+            nd = min(nd, max(abs(dx), abs(dy)));
+            if (i < j && abs(dx) < 8 && abs(dy) < 8)
+            {
+                const uint cm = ((0xffu << uint(max(dx, 0))) & (0xffu >> uint(max(-dx, 0)))) & 0xffu;
+                for (int r = max(dy, 0); r < min(8, 8 + dy); ++r)
+                {
+                    if (r < 4)
+                        clo |= cm << uint(8 * r);
+                    else
+                        chi |= cm << uint(8 * (r - 4));
+                }
+            }
+        }
+        uniq += 64u - countbits(clo) - countbits(chi);
+        if (nd != 0x7fffffff)
+            ++dh[nd <= 1 ? 0 : nd <= 3 ? 1 : nd <= 7 ? 2 : 3];
+        const uint p = pj;
         if (p == rpos)
             continue;
         const int dz = abs(b2_pz(p) - radius);
@@ -144,6 +186,12 @@ void b2_stat_group(int gl, int n, int listed, int admitted, int radius, int rx, 
     InterlockedAdd(b2_st[B2_ST_REFT], reft);
     InterlockedAdd(b2_st[B2_ST_NLS], nls);
     InterlockedAdd(b2_st[B2_ST_NLT], nlt);
+    InterlockedAdd(b2_st[B2_ST_TDUP], uint(tdup));
+    InterlockedAdd(b2_st[B2_ST_MDREJ], uint(mdrej));
+    InterlockedAdd(b2_st[B2_ST_UNIQ], uniq);
+    [ForceUnroll]
+    for (int i = 0; i < 4; ++i)
+        InterlockedAdd(b2_st[B2_ST_D1 + i], dh[i]);
 }
 
 
@@ -238,8 +286,8 @@ void b2_haar_inv<let K : int, let LOGK : int>(inout float v[K])
 }
 
 // 3rd dimension of reference rl of a batch at coefficient position pos for a group of N = 2^LOGN members stored with
-// stride KS: Haar-N, hard threshold, inverse; kept count
-int b2_haar_thr<let N : int, let LOGN : int, let KS : int>(int rl, int pos, float thr)
+// stride KS: Haar-N, hard threshold (thr0 on the group-mean slice m = 0, thr on the others), inverse; kept count
+int b2_haar_thr<let N : int, let LOGN : int, let KS : int>(int rl, int pos, float thr, float thr0)
 {
     float v[N];
     [ForceUnroll]
@@ -250,7 +298,7 @@ int b2_haar_thr<let N : int, let LOGN : int, let KS : int>(int rl, int pos, floa
     [ForceUnroll]
     for (int m = 0; m < N; ++m)
     {
-        const bool keep = abs(v[m]) >= thr || (m == 0 && pos == 0);
+        const bool keep = abs(v[m]) >= (m == 0 ? thr0 : thr) || (m == 0 && pos == 0);
         v[m] = keep ? v[m] : 0.0f;
         kept += keep ? 1 : 0;
     }
@@ -325,7 +373,7 @@ void b2_haar_any_inv<let K : int, let LOGK : int>(inout float v[K], int n)
 }
 
 // b2_haar_thr for a group of any size n <= K (members stored with stride KS)
-int b2_haar_any_thr<let K : int, let LOGK : int, let KS : int>(int rl, int pos, float thr, int n)
+int b2_haar_any_thr<let K : int, let LOGK : int, let KS : int>(int rl, int pos, float thr, float thr0, int n)
 {
     float v[K];
     [ForceUnroll]
@@ -336,7 +384,7 @@ int b2_haar_any_thr<let K : int, let LOGK : int, let KS : int>(int rl, int pos, 
     [ForceUnroll]
     for (int m = 0; m < K; ++m)
     {
-        const bool keep = m < n && (abs(v[m]) >= thr || (m == 0 && pos == 0));
+        const bool keep = m < n && (abs(v[m]) >= (m == 0 ? thr0 : thr) || (m == 0 && pos == 0));
         v[m] = keep ? v[m] : 0.0f;
         kept += keep ? 1 : 0;
     }
@@ -607,7 +655,14 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
             for (int q = 0; q < 4; ++q)
             {
                 const int cx = cx0 + q;
-                if (rowok & (jx0 + q < w) & (cx >= 0) & (cx <= width - 8))
+                // min_dist: no candidate closer than min_dist to the reference (the reference itself stays)
+                bool tooclose = false;
+                if (ADMIT)
+                {
+                    const int dd = max(abs(jx0 + q - bm), abs(jy - bm));
+                    tooclose = dd > 0 && dd < a.min_dist;
+                }
+                if (rowok & (jx0 + q < w) & (cx >= 0) & (cx <= width - 8) & !tooclose)
                     b2_insert<K>(ld, li, e0[q] + e1[q], uint(jy * w + jx0 + q));
             }
         }
@@ -697,6 +752,64 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
                 GroupMemoryBarrierWithGroupSync();
                 b2_team_merge<K, LOGK>(ld, li, team, lane, true, gb, false, z, rx, ry, bm, pr, width, height);
                 GroupMemoryBarrierWithGroupSync();
+                // thSAD_dup: the entries of this frame list on the reference's own trajectory (at most t * ps_range from
+                // the reference position) with SAD <= thsad_dup against the reference (likely fallback copies of the
+                // reference block in a motion-compensated input) move behind every other entry, with the distance
+                // B2_DEMOTE; they stay in the group only while it has room. The seeds of the next frame are taken
+                // first, from the list as found, so that the search keeps following the trajectory.
+                if (ADMIT && a.thsad_dup > 0.0f)
+                {
+                    if (lane < psn)
+                        b2_seed[team * 8 + lane] = b2_fp[gb + lane];
+                    for (int j = lane; j < K; j += 8)
+                    {
+                        float dup = 0.0f;
+                        if (b2_fd[gb + j] < B2_INF)
+                        {
+                            const uint p = b2_fp[gb + j];
+                            if (max(abs(b2_px(p) - rx), abs(b2_py(p) - ry)) <= t * pr)
+                            {
+                                const int sp = fb + b2_py(p) * stride + b2_px(p);
+                                float sad = 0.0f;
+                                for (int i = 0; i < 8; ++i)
+                                {
+                                    [ForceUnroll]
+                                    for (int k = 0; k < 8; ++k)
+                                        sad += abs(rp[i * 8 + k] - src[sp + i * stride + k]);
+                                }
+                                dup = sad <= a.thsad_dup ? 1.0f : 0.0f;
+                            }
+                        }
+                        b2_u[team * K + j] = dup; // the team lists are dead until the next frame's b2_dump
+                    }
+                    GroupMemoryBarrierWithGroupSync();
+                    if (lane == 0)
+                    {
+                        float od[K];
+                        uint op[K];
+                        [ForceUnroll]
+                        for (int j = 0; j < K; ++j)
+                        {
+                            od[j] = b2_fd[gb + j];
+                            op[j] = b2_fp[gb + j];
+                        }
+                        int c = 0;
+                        for (int pass = 0; pass < 3; ++pass)
+                        {
+                            for (int j = 0; j < K; ++j)
+                            {
+                                const bool valid = od[j] < B2_INF, dup = b2_u[team * K + j] != 0.0f;
+                                if (pass == 0 ? (valid && !dup) : pass == 1 ? dup : !valid)
+                                {
+                                    b2_fd[gb + c] = pass == 1 ? B2_DEMOTE : od[j];
+                                    b2_fp[gb + c] = op[j];
+                                    ++c;
+                                }
+                            }
+                        }
+                    }
+                    GroupMemoryBarrierWithGroupSync();
+                }
                 // group list (cur) + frame list -> group list (cur ^ 1); the group list wins ties
                 {
                     const int gc = cur * B2_REFS * K + gb, gn = (cur ^ 1) * B2_REFS * K + gb;
@@ -719,7 +832,7 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
                             b2_gp[gn + rf] = b2_fp[gb + j];
                         }
                     }
-                    if (lane < psn)
+                    if (lane < psn && !(ADMIT && a.thsad_dup > 0.0f))
                         b2_seed[team * 8 + lane] = b2_fp[gb + lane];
                 }
                 cur ^= 1;
@@ -753,7 +866,7 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
             int listed = 0;
             for (int j = 0; j < K; ++j)
                 listed += b2_gd[gl + j] < B2_INF ? 1 : 0;
-            b2_stat_group(gl, K, listed, listed, radius, rx, ry, a.ps_range);
+            b2_stat_group(gl, K, listed, listed, radius, rx, ry, a.ps_range, 0, 0);
         }
     }
     GroupMemoryBarrierWithGroupSync(); // also: the tile and the team lists are dead from here
@@ -762,8 +875,11 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
     // frame at most |frame distance| * ps_range from the reference position (the temporal search walks +-ps_range per
     // frame from the previous frame's best positions, so the reference's trajectory stays inside that range; with
     // ps_range = 0 the reference position itself). Every other member (same-frame matches, and neighbour-frame matches
-    // that come from them) is non-local and leaves the group with SAD >= thsad against the reference. List order kept,
-    // the reference first, the group is cut to the largest power of two; empty list entries are never admitted
+    // that come from them) is non-local and leaves the group with SAD >= thsad against the reference. min_dist > 1:
+    // then a non-local entry also leaves when it lies closer than min_dist (max(|dx|, |dy|)) to a member of its own
+    // frame admitted before it: the reference, the reference's temporal matches (never removed themselves) and the
+    // non-local entries kept earlier in the list. List order kept, the reference first, the group is cut to the largest
+    // power of two with pow2; empty list entries are never admitted
     if (ADMIT)
     {
         for (int j = lane; j < K; j += 8)
@@ -775,7 +891,7 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
                 const int dz = abs(b2_pz(p) - radius);
                 const int dd = max(abs(b2_px(p) - rx), abs(b2_py(p) - ry));
                 if (dz > 0 && dd <= dz * a.ps_range)
-                    adm = 1.0f; // a temporal match of the reference
+                    adm = 2.0f; // a temporal match of the reference
                 else
                 {
                     const int sp = b2_pz(p) * plane + b2_py(p) * stride + b2_px(p);
@@ -801,8 +917,34 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
                 if (b2_gp[gl + j] == rpos)
                     jr = j;
             }
+            int mdrej = 0;
+            if (a.min_dist > 1)
+            {
+                for (int j = 0; j < K; ++j)
+                {
+                    if (j == jr || b2_u[team * K + j] != 1.0f)
+                        continue;
+                    const uint pj = b2_gp[gl + j];
+                    bool ok = true;
+                    for (int i = 0; i < K; ++i)
+                    {
+                        const float ai = b2_u[team * K + i];
+                        if (i == j || !(i == jr || ai == 2.0f || (i < j && ai != 0.0f)))
+                            continue;
+                        const uint pi = b2_gp[gl + i];
+                        if (b2_pz(pi) == b2_pz(pj)
+                            && max(abs(b2_px(pi) - b2_px(pj)), abs(b2_py(pi) - b2_py(pj))) < a.min_dist)
+                            ok = false;
+                    }
+                    if (!ok)
+                    {
+                        b2_u[team * K + j] = 0.0f;
+                        ++mdrej;
+                    }
+                }
+            }
             b2_fp[gb] = b2_gp[gl + jr];
-            int c = 1;
+            int c = 1, tdup = 0;
             for (int j = 0; j < K; ++j)
             {
                 if (j != jr && b2_u[team * K + j] != 0.0f)
@@ -818,16 +960,31 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
                 while (n * 2 <= c)
                     n *= 2;
             }
+            if (STATS)
+            {
+                // demoted members that the group keeps (in the list order, as the copy above)
+                int c2 = 1;
+                for (int j = 0; j < K; ++j)
+                {
+                    if (j != jr && b2_u[team * K + j] != 0.0f)
+                    {
+                        if (c2 < n && b2_gd[gl + j] >= B2_DEMOTE)
+                            ++tdup;
+                        ++c2;
+                    }
+                }
+            }
+            int listed = 0;
+            if (STATS)
+            {
+                for (int j = 0; j < K; ++j)
+                    listed += b2_gd[gl + j] < B2_INF ? 1 : 0;
+            }
             for (int j = 0; j < n; ++j)
                 b2_gp[gl + j] = b2_fp[gb + j];
             b2_gn[team] = n;
             if (STATS && active)
-            {
-                int listed = 0;
-                for (int j = 0; j < K; ++j)
-                    listed += b2_gd[gl + j] < B2_INF ? 1 : 0;
-                b2_stat_group(gl, n, listed, c, radius, rx, ry, a.ps_range);
-            }
+                b2_stat_group(gl, n, listed, c + mdrej, radius, rx, ry, a.ps_range, tdup, mdrej);
         }
         GroupMemoryBarrierWithGroupSync();
     }
@@ -889,20 +1046,20 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
             if (ADMIT)
             {
                 const int n = b2_gn[b0 + r];
-                const float gt = b2_athr(thr, a.athr, n, K);
+                const float gt = b2_athr(thr, a.athr, n, K), gt0 = b2_athr(a.thr0, a.athr, n, K);
                 int kept = 1;
                 if (!b2_is_pow2(n))
-                    kept = b2_haar_any_thr<K, LOGK, K>(r, pos, gt, n);
+                    kept = b2_haar_any_thr<K, LOGK, K>(r, pos, gt, gt0, n);
                 else if (K > 8 && n == 16)
-                    kept = b2_haar_thr<16, 4, K>(r, pos, gt);
+                    kept = b2_haar_thr<16, 4, K>(r, pos, gt, gt0);
                 else if (n == 8)
-                    kept = b2_haar_thr<8, 3, K>(r, pos, gt);
+                    kept = b2_haar_thr<8, 3, K>(r, pos, gt, gt0);
                 else if (n == 4)
-                    kept = b2_haar_thr<4, 2, K>(r, pos, gt);
+                    kept = b2_haar_thr<4, 2, K>(r, pos, gt, gt0);
                 else if (n == 2)
-                    kept = b2_haar_thr<2, 1, K>(r, pos, gt);
+                    kept = b2_haar_thr<2, 1, K>(r, pos, gt, gt0);
                 else
-                    kept = b2_haar_thr<1, 0, K>(r, pos, gt);
+                    kept = b2_haar_thr<1, 0, K>(r, pos, gt, gt0);
                 InterlockedAdd(b2_cnt[r], kept);
             }
             else
@@ -912,12 +1069,12 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
             for (int m = 0; m < K; ++m)
                 v[m] = b2_u[(r * K + m) * B2_GSTR + pos];
             b2_haar_fwd<K, LOGK>(v);
-            const float gt = b2_athr(thr, a.athr, K, K);
+            const float gt = b2_athr(thr, a.athr, K, K), gt0 = b2_athr(a.thr0, a.athr, K, K);
             int kept = 0;
             [ForceUnroll]
             for (int m = 0; m < K; ++m)
             {
-                const bool keep = abs(v[m]) >= gt || (m == 0 && pos == 0);
+                const bool keep = abs(v[m]) >= (m == 0 ? gt0 : gt) || (m == 0 && pos == 0);
                 v[m] = keep ? v[m] : 0.0f;
                 kept += keep ? 1 : 0;
             }
@@ -1252,6 +1409,7 @@ struct Md3dArgs
                                      // admitted member (md_haar_any_thr / md_wiener_any for the other sizes)
     int athr;                        // adaptive_thr 0..2 of the hard-threshold pass (b2_athr, b2_aweight); full
                                      // group = min(nslots + 1, B2_KMAX); the Wiener pass ignores it
+    float thr0;                      // hard threshold of the group-mean slice m = 0 (sigma_spatial; = thr by default)
 };
 
 groupshared float md_cd[B2_REFS * MD_CMAX]; // candidates: SSD
@@ -1315,7 +1473,7 @@ void md_row(StructuredBuffer<float> pic, StructuredBuffer<float> sub, Md3dArgs a
 }
 
 // 3rd dimension of reference rl of a batch at coefficient position pos: Haar-K, hard threshold, inverse; kept count
-int md_haar_thr<let K : int, let LOGK : int>(int rl, int pos, float thr)
+int md_haar_thr<let K : int, let LOGK : int>(int rl, int pos, float thr, float thr0)
 {
     float v[K];
     [ForceUnroll]
@@ -1326,7 +1484,7 @@ int md_haar_thr<let K : int, let LOGK : int>(int rl, int pos, float thr)
     [ForceUnroll]
     for (int m = 0; m < K; ++m)
     {
-        const bool keep = abs(v[m]) >= thr || (m == 0 && pos == 0);
+        const bool keep = abs(v[m]) >= (m == 0 ? thr0 : thr) || (m == 0 && pos == 0);
         v[m] = keep ? v[m] : 0.0f;
         kept += keep ? 1 : 0;
     }
@@ -1669,19 +1827,20 @@ void md3d_filter<let STATS : bool>(int tid, int bx, int by, RWStructuredBuffer<f
             const int rl = task >> 6, pos = task & 63;
             const int n = md_n[b0 + rl];
             const float gt = b2_athr(a.thr, a.athr, n, min(a.nslots + 1, B2_KMAX));
+            const float gt0 = b2_athr(a.thr0, a.athr, n, min(a.nslots + 1, B2_KMAX));
             int kept = 0;
             if (n > 0 && !b2_is_pow2(n))
-                kept = b2_haar_any_thr<B2_KMAX, 4, B2_KMAX>(rl, pos, gt, n);
+                kept = b2_haar_any_thr<B2_KMAX, 4, B2_KMAX>(rl, pos, gt, gt0, n);
             else if (n == 16)
-                kept = md_haar_thr<16, 4>(rl, pos, gt);
+                kept = md_haar_thr<16, 4>(rl, pos, gt, gt0);
             else if (n == 8)
-                kept = md_haar_thr<8, 3>(rl, pos, gt);
+                kept = md_haar_thr<8, 3>(rl, pos, gt, gt0);
             else if (n == 4)
-                kept = md_haar_thr<4, 2>(rl, pos, gt);
+                kept = md_haar_thr<4, 2>(rl, pos, gt, gt0);
             else if (n == 2)
-                kept = md_haar_thr<2, 1>(rl, pos, gt);
+                kept = md_haar_thr<2, 1>(rl, pos, gt, gt0);
             else if (n == 1)
-                kept = md_haar_thr<1, 0>(rl, pos, gt);
+                kept = md_haar_thr<1, 0>(rl, pos, gt, gt0);
             if (n > 0)
                 InterlockedAdd(b2_cnt[rl], kept);
             if (STATS && n > 0)

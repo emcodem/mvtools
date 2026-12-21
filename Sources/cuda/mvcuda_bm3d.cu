@@ -117,6 +117,7 @@ namespace
     float *res_ = nullptr;
     float *res_lo_ = nullptr;  // engine 2: the fine parts, laid out as res_ (both go into acc_ with bm3d2_acc)
     float thr_[3] = {};        // engine 2: hard threshold on the orthonormal coefficients (float units)
+    float thr0_[3] = {};       // engine 2: the same for the group-mean slice (sigma_spatial)
     float *acc_ = nullptr;     // [window][acc_floats]
     // engine 2 statistics: per plane [MVCUDA_BM3D_NSTAT][2] uints (64-bit counters, low word first), each plane's part
     // 256 bytes from the previous one (buffer offsets aligned for every backend)
@@ -203,6 +204,7 @@ namespace
       sigma_k_[q] = p_.sigma[q] * ((3.0f / 4.0f) / 255.0f * 64.0f * (p_.final_ ? 1.0f : 2.7f));
       // the same strength on the orthonormal transform: lambda 0.75 * 2.7 = 2.025 times sigma (8-bit scale)
       thr_[q] = p_.sigma[q] * ((3.0f / 4.0f) * 2.7f / 255.0f);
+      thr0_[q] = (p_.sigma_spatial[q] > 0.0f ? p_.sigma_spatial[q] : p_.sigma[q]) * ((3.0f / 4.0f) * 2.7f / 255.0f);
       const bool chroma_plane = q > 0;
       const bool full = p_.full_range != 0;
       conv_constants(chroma_plane, full, full, f_.bits_per_sample, 32, to_f_[q]);
@@ -288,7 +290,8 @@ namespace
         if (const int rc = mvc_slang_bm3d::bm3d2(st, res, lo, win_, plane_w(q), plane_h(q), stride_, thr_[q],
               p_.block_step[q], p_.bm_range[q], p_.radius, p_.ps_num[q], p_.ps_range[q], p_.group, p_.remap != 0,
               p_.thsad_nl / 255.0f, // one 8-bit step is 1/255 in the float units of the converted planes
-              stats_ ? stats_ + q * stats_plane : nullptr, p_.pow2 != 0, p_.athr))
+              stats_ ? stats_ + q * stats_plane : nullptr, p_.pow2 != 0, p_.athr, thr0_[q], p_.min_dist,
+              p_.thsad_dup / 255.0f))
           return rc;
         continue;
       }
@@ -666,6 +669,8 @@ namespace
         l.stride = stride;
         // basic: the hard threshold; final: the sigma of the gains, 0.5 * sigma (best on test clips)
         l.thr = (p_.wiener ? 0.5f : 2.7f) * (q == 0 ? p_.sigma : p_.sigma_uv[q - 1]) / 255.0f;
+        // basic pass: the hard threshold of the group-mean slice (sigma_spatial; 0: as thr)
+        l.thr0 = p_.wiener ? 0.0f : 2.7f * p_.sigma_spatial[q] / 255.0f;
         // luma: the admission of candidates; chroma: the chroma check of the luma group's members (0: none)
         l.thsad = static_cast<float>(q == 0 ? p_.thsad : p_.thsad_uv[q - 1]) / 255.0f;
         l.block_step = p_.block_step;

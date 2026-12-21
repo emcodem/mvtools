@@ -22,6 +22,13 @@
 // only) admits a non-local member (a same-frame match, or a neighbour-frame match that comes from one) only when
 // its 8x8 SAD against the reference is below it (8-bit scale, any bit depth; list order kept, group cut to a power
 // of two); the reference's own temporal matches always stay. 0 = off.
+// Engine 2 also: sigma_spatial (per plane as sigma, default = sigma) is the threshold of the group-mean slice of the
+// 3rd-dimension transform (the other slices keep sigma). min_dist > 1: members of one frame at least min_dist samples
+// apart (max(|dx|, |dy|)): same-frame candidates closer to the reference are not matched, and a non-local member
+// closer to an earlier member of its frame leaves the group; the reference's temporal matches always stay. 0 / 1 =
+// off. thSAD_dup > 0 (radius > 0): temporal matches of the reference with an 8x8 SAD against it at or below thSAD_dup
+// (8-bit scale; likely fallback copies of the reference in a motion-compensated input) are demoted behind every
+// other match, so they stay only while the group has room. 0 = off.
 //
 // stats = true (engine 2): every output frame gets the statistics of the group building of its centre frame as frame
 // properties, per processed plane P (Y, U, V), counted over the reference blocks: BM3D_P_refs (references),
@@ -29,7 +36,10 @@
 // BM3D_P_members (members filtered), BM3D_P_groups (array: groups of 1, 2, 4, 8, 16 members), BM3D_P_kept (3-D
 // coefficients kept by the hard threshold, of members * 64), BM3D_P_ref_temporal (members that are temporal matches of
 // the reference), BM3D_P_nl_same (non-local members from the reference's frame), BM3D_P_nl_other (non-local members
-// from other frames). members = refs + ref_temporal + nl_same + nl_other. The picture is the same as with stats = false.
+// from other frames), BM3D_P_t_dup (members that are demoted temporal matches, thSAD_dup), BM3D_P_md_removed (entries
+// removed by min_dist), BM3D_P_unique (samples covered by the members, per frame of a group: unique share =
+// unique / (64 * members)), BM3D_P_dist (array: members whose nearest member of the same frame is 1, 2-3, 4-7, >= 8
+// samples away). members = refs + ref_temporal + nl_same + nl_other. The picture is the same as with stats = false.
 // With the environment variable CUDABM3D_LOG set, one line per centre frame goes to stderr as well.
 
 #include "Bm3dFilter.h"
@@ -194,12 +204,17 @@ namespace
         const double mem = c[MVCUDA_BM3D_ST_MEMBERS] ? double(c[MVCUDA_BM3D_ST_MEMBERS]) : 1.0;
         std::fprintf(stderr, "CudaBM3D stats frame %d plane %c: refs %llu, per ref listed %.2f admitted %.2f members "
           "%.2f, groups 1/2-3/4-7/8-15/16 %.1f/%.1f/%.1f/%.1f/%.1f %%, kept %.2f %%, members ref-temporal %.1f %% "
-          "nl-same %.1f %% nl-other %.1f %%\n", o, "YUV"[q], c[MVCUDA_BM3D_ST_REFS], c[MVCUDA_BM3D_ST_LISTED] / refs,
+          "nl-same %.1f %% nl-other %.1f %% t-dup %.1f %%, md-removed per ref %.2f, unique %.1f %%, nearest same-frame "
+          "1/2-3/4-7/8+ %.1f/%.1f/%.1f/%.1f %%\n", o, "YUV"[q], c[MVCUDA_BM3D_ST_REFS], c[MVCUDA_BM3D_ST_LISTED] / refs,
           c[MVCUDA_BM3D_ST_ADMITTED] / refs, c[MVCUDA_BM3D_ST_MEMBERS] / refs, 100.0 * c[MVCUDA_BM3D_ST_N1] / refs,
           100.0 * c[MVCUDA_BM3D_ST_N1 + 1] / refs, 100.0 * c[MVCUDA_BM3D_ST_N1 + 2] / refs,
           100.0 * c[MVCUDA_BM3D_ST_N1 + 3] / refs, 100.0 * c[MVCUDA_BM3D_ST_N1 + 4] / refs,
           100.0 * c[MVCUDA_BM3D_ST_KEPT] / (64.0 * mem), 100.0 * c[MVCUDA_BM3D_ST_REFT] / mem,
-          100.0 * c[MVCUDA_BM3D_ST_NLS] / mem, 100.0 * c[MVCUDA_BM3D_ST_NLT] / mem);
+          100.0 * c[MVCUDA_BM3D_ST_NLS] / mem, 100.0 * c[MVCUDA_BM3D_ST_NLT] / mem,
+          100.0 * c[MVCUDA_BM3D_ST_TDUP] / mem, c[MVCUDA_BM3D_ST_MDREJ] / refs,
+          100.0 * c[MVCUDA_BM3D_ST_UNIQ] / (64.0 * mem), 100.0 * c[MVCUDA_BM3D_ST_D1] / mem,
+          100.0 * c[MVCUDA_BM3D_ST_D1 + 1] / mem, 100.0 * c[MVCUDA_BM3D_ST_D1 + 2] / mem,
+          100.0 * c[MVCUDA_BM3D_ST_D1 + 3] / mem);
       }
     }
 
@@ -216,7 +231,9 @@ namespace
       }
       AVSMap *props = env->getFramePropsRW(dst);
       static const char *kNames[] = { "refs", "listed", "admitted", "members", nullptr, nullptr, nullptr, nullptr,
-        nullptr, "kept", "ref_temporal", "nl_same", "nl_other" };
+        nullptr, "kept", "ref_temporal", "nl_same", "nl_other", "t_dup", "md_removed", "unique", nullptr, nullptr,
+        nullptr, nullptr };
+      static_assert(sizeof(kNames) / sizeof(kNames[0]) == MVCUDA_BM3D_NSTAT, "one name per counter");
       for (int q = 0; q < tf_.planes; ++q)
       {
         if (!(p_.sigma[q] > 0.0f))
@@ -235,6 +252,11 @@ namespace
           groups[i] = static_cast<int64_t>(c[MVCUDA_BM3D_ST_N1 + i]);
         std::snprintf(key, sizeof(key), "BM3D_%c_groups", "YUV"[q]);
         env->propSetIntArray(props, key, groups, 5);
+        int64_t dist[4];
+        for (int i = 0; i < 4; ++i)
+          dist[i] = static_cast<int64_t>(c[MVCUDA_BM3D_ST_D1 + i]);
+        std::snprintf(key, sizeof(key), "BM3D_%c_dist", "YUV"[q]);
+        env->propSetIntArray(props, key, dist, 4);
       }
     }
 
@@ -689,6 +711,31 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
     env->ThrowError("CudaBM3D: \"adaptive_thr\" must be 0, 1 or 2.");
   if (p.athr && p.engine != 2)
     env->ThrowError("CudaBM3D: \"adaptive_thr\" needs engine=2.");
+  // sigma_spatial: per plane as sigma; missing values repeat the last one; not given: sigma
+  if (args[19].Defined())
+  {
+    if (!plane_array(args[19], 3.0f, p.sigma_spatial, as_f))
+      env->ThrowError("CudaBM3D: \"sigma_spatial\" takes up to 3 values.");
+    if (p.engine != 2)
+      env->ThrowError("CudaBM3D: \"sigma_spatial\" needs engine=2.");
+    for (int i = 0; i < 3; ++i)
+      if (!(p.sigma_spatial[i] > 0.0f))
+        env->ThrowError("CudaBM3D: \"sigma_spatial\" must be above 0.");
+  }
+  else
+    for (int i = 0; i < 3; ++i)
+      p.sigma_spatial[i] = p.sigma[i];
+  p.min_dist = args[20].AsInt(0);
+  if (p.min_dist < 0 || p.min_dist > 64)
+    env->ThrowError("CudaBM3D: \"min_dist\" must be 0 to 64.");
+  if (p.min_dist > 1 && p.engine != 2)
+    env->ThrowError("CudaBM3D: \"min_dist\" needs engine=2.");
+  const int thsad_dup = args[21].AsInt(0);
+  if (thsad_dup < 0)
+    env->ThrowError("CudaBM3D: \"thSAD_dup\" must be >= 0.");
+  if (thsad_dup > 0 && p.engine != 2)
+    env->ThrowError("CudaBM3D: \"thSAD_dup\" needs engine=2.");
+  p.thsad_dup = static_cast<float>(thsad_dup);
   const bool stats = args[16].AsBool(false);
   if (stats && (p.engine != 2 || !g.bm3d_stats))
     env->ThrowError(p.engine != 2 ? "CudaBM3D: \"stats\" needs engine=2."

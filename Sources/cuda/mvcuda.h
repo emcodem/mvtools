@@ -789,6 +789,13 @@ typedef struct
                       // 2026-12-15), 0 = every admitted member
   int athr;           // engine 2: adaptive_thr, the hard threshold per group of n members (full group: group): 0 fixed,
                       // 1 times sqrt(n / group), 2 times sqrt(n); 1 / 2 also weight the group's estimates by n / group
+  float sigma_spatial[3]; // engine 2: sigma of the hard threshold on the group-mean slice of the 3rd-dimension
+                      // transform (8-bit scale as sigma); the other slices use sigma. Set it equal to sigma for the
+                      // classic rule
+  int min_dist;       // engine 2: members of one frame at least this far apart (max(|dx|, |dy|), samples); the
+                      // reference's temporal matches are never removed; 0 / 1: off
+  float thsad_dup;    // engine 2, radius > 0: temporal matches of the reference with an 8x8 SAD against it at or below
+                      // this (8-bit scale) are demoted behind every other match (kept only while the group has room); 0: off
 } MvCudaBm3dParams;
 // a new context for frames of format f (device memory allocated here); nullptr on failure. bytes (or null): its size
 MVCUDA_API void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);
@@ -808,7 +815,7 @@ MVCUDA_API int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsi
 // computed centre frame collects them (call before the first mvcuda_bm3d_centre). out given: the counters of the last
 // computed centre frame, out[plane * MVCUDA_BM3D_NSTAT + i], 0 for planes not processed; i: MVCUDA_BM3D_ST_*.
 // -4 when the context is not engine 2 or collection is off.
-#define MVCUDA_BM3D_NSTAT 13
+#define MVCUDA_BM3D_NSTAT 20
 #define MVCUDA_BM3D_ST_REFS 0      // references (blocks on the block_step grid)
 #define MVCUDA_BM3D_ST_LISTED 1    // valid entries of the matched lists (group size before the admission)
 #define MVCUDA_BM3D_ST_ADMITTED 2  // entries admitted by thSAD_nl (= listed without it), before the power-of-two cut
@@ -818,6 +825,11 @@ MVCUDA_API int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsi
 #define MVCUDA_BM3D_ST_REFT 10     // members that are temporal matches of the reference
 #define MVCUDA_BM3D_ST_NLS 11      // non-local members from the reference's frame
 #define MVCUDA_BM3D_ST_NLT 12      // non-local members from other frames
+#define MVCUDA_BM3D_ST_TDUP 13     // members that are demoted temporal matches of the reference (thsad_dup)
+#define MVCUDA_BM3D_ST_MDREJ 14    // entries admitted by thsad_nl but removed by min_dist
+#define MVCUDA_BM3D_ST_UNIQ 15     // samples covered by the members (per frame of the group, union of the 8x8 blocks)
+#define MVCUDA_BM3D_ST_D1 16       // members whose nearest other member of the same frame is 1, 2-3, 4-7, >= 8 samples
+                                   // away: MVCUDA_BM3D_ST_D1 + 0..3 (members alone in their frame: not counted)
 MVCUDA_API int mvcuda_bm3d_stats(void *ctx, unsigned long long *out);
 
 // ---- CudaMDegrain3D: BM3D groups from motion vectors (mvcuda_bm3d.cu) -------------------------------------------------
@@ -850,6 +862,9 @@ typedef struct
                       // 0: every admitted member
   int athr;           // adaptive_thr of the basic pass (as MvCudaBm3dParams; full group min(2 tr + 1, 16)); the
                       // final pass ignores it
+  float sigma_spatial[3]; // basic pass: sigma of the hard threshold on the group-mean slice of the 3rd-dimension
+                      // transform, Y, U, V (8-bit scale as sigma; the other slices use sigma / sigma_uv). Set it equal
+                      // to sigma for the classic rule; the final pass ignores it
 } MvCudaMd3dParams;
 MVCUDA_API void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);
 MVCUDA_API void mvcuda_md3d_free(void *ctx);
