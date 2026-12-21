@@ -569,6 +569,77 @@ void b2_acc(RWStructuredBuffer<float> hi, RWStructuredBuffer<float> lo, int i, f
     atomic_addf(lo, uint(i), l);
 }
 
+// thSAD_dup: reorders one list (the spatial group list at b2_gd / b2_gp + base, or the frame list of frame z at b2_fd /
+// b2_fp + base) of a team in tiers, each in its order: the entries that the admission keeps, then the temporal matches
+// of the reference (at most |z - radius| * ps_range from the reference position) with SAD <= thsad_dup against it
+// (likely fallback copies of the reference block in a motion-compensated input; distance B2_DEMOTE), then the
+// non-local entries that the admission (step 4b, the same SAD) will reject (B2_DEMOTE2), then the empty entries. So
+// every candidate the group can use comes before the copies, and the copies before the candidates it cannot use: the
+// copies stay while the group has room. Ends with a workgroup barrier.
+static const float B2_DEMOTE2 = 2.0e30f;
+void b2_tiers<let K : int>(bool frame_list, int base, int team, int lane, int z, int radius, int rx, int ry, int pr,
+    int plane, int stride, StructuredBuffer<float> src, float rp[64], Bm3d2Args a)
+{
+    const int dz = abs(z - radius);
+    for (int j = lane; j < K; j += 8)
+    {
+        float tier = 0.0f;
+        const float d = frame_list ? b2_fd[base + j] : b2_gd[base + j];
+        if (d < B2_INF)
+        {
+            const uint p = frame_list ? b2_fp[base + j] : b2_gp[base + j];
+            const bool traj = dz > 0 && max(abs(b2_px(p) - rx), abs(b2_py(p) - ry)) <= dz * pr;
+            const int sp = b2_pz(p) * plane + b2_py(p) * stride + b2_px(p);
+            float sad = 0.0f;
+            for (int i = 0; i < 8; ++i)
+            {
+                [ForceUnroll]
+                for (int k = 0; k < 8; ++k)
+                    sad += abs(rp[i * 8 + k] - src[sp + i * stride + k]);
+            }
+            tier = traj ? (sad <= a.thsad_dup ? 1.0f : 0.0f) : (sad < a.thsad ? 0.0f : 2.0f);
+        }
+        b2_u[team * K + j] = tier; // the team lists are dead until the next b2_dump
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0)
+    {
+        float od[K];
+        uint op[K];
+        [ForceUnroll]
+        for (int j = 0; j < K; ++j)
+        {
+            od[j] = frame_list ? b2_fd[base + j] : b2_gd[base + j];
+            op[j] = frame_list ? b2_fp[base + j] : b2_gp[base + j];
+        }
+        int c = 0;
+        for (int pass = 0; pass < 4; ++pass)
+        {
+            for (int j = 0; j < K; ++j)
+            {
+                const bool valid = od[j] < B2_INF;
+                const int tj = int(b2_u[team * K + j]);
+                if (pass < 3 ? (valid && tj == pass) : !valid)
+                {
+                    const float nd = pass == 1 ? B2_DEMOTE : pass == 2 ? B2_DEMOTE2 : od[j];
+                    if (frame_list)
+                    {
+                        b2_fd[base + c] = nd;
+                        b2_fp[base + c] = op[j];
+                    }
+                    else
+                    {
+                        b2_gd[base + c] = nd;
+                        b2_gp[base + c] = op[j];
+                    }
+                    ++c;
+                }
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
 void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bool, let STATS : bool, S : IB2Stats>(
     int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo,
     StructuredBuffer<float> src, Bm3d2Args a, S st)
@@ -681,6 +752,11 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
         const int ncand = psn * wp * wp;
         if (lane < psn)
             b2_sseed[team * 8 + lane] = b2_gp[gb + lane];
+        if (ADMIT && a.thsad_dup > 0.0f)
+        {
+            GroupMemoryBarrierWithGroupSync(); // the seeds are read before the list moves
+            b2_tiers<K>(false, gb, team, lane, radius, radius, rx, ry, pr, plane, stride, src, rp, a);
+        }
         for (int dir = -1; dir <= 1; dir += 2)
         {
             if (lane < psn)
@@ -752,63 +828,13 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
                 GroupMemoryBarrierWithGroupSync();
                 b2_team_merge<K, LOGK>(ld, li, team, lane, true, gb, false, z, rx, ry, bm, pr, width, height);
                 GroupMemoryBarrierWithGroupSync();
-                // thSAD_dup: the entries of this frame list on the reference's own trajectory (at most t * ps_range from
-                // the reference position) with SAD <= thsad_dup against the reference (likely fallback copies of the
-                // reference block in a motion-compensated input) move behind every other entry, with the distance
-                // B2_DEMOTE; they stay in the group only while it has room. The seeds of the next frame are taken
-                // first, from the list as found, so that the search keeps following the trajectory.
+                // thSAD_dup: tiers of the frame list (b2_tiers); the seeds of the next frame are taken first, from the
+                // list as found, so that the search keeps following the trajectory
                 if (ADMIT && a.thsad_dup > 0.0f)
                 {
                     if (lane < psn)
                         b2_seed[team * 8 + lane] = b2_fp[gb + lane];
-                    for (int j = lane; j < K; j += 8)
-                    {
-                        float dup = 0.0f;
-                        if (b2_fd[gb + j] < B2_INF)
-                        {
-                            const uint p = b2_fp[gb + j];
-                            if (max(abs(b2_px(p) - rx), abs(b2_py(p) - ry)) <= t * pr)
-                            {
-                                const int sp = fb + b2_py(p) * stride + b2_px(p);
-                                float sad = 0.0f;
-                                for (int i = 0; i < 8; ++i)
-                                {
-                                    [ForceUnroll]
-                                    for (int k = 0; k < 8; ++k)
-                                        sad += abs(rp[i * 8 + k] - src[sp + i * stride + k]);
-                                }
-                                dup = sad <= a.thsad_dup ? 1.0f : 0.0f;
-                            }
-                        }
-                        b2_u[team * K + j] = dup; // the team lists are dead until the next frame's b2_dump
-                    }
-                    GroupMemoryBarrierWithGroupSync();
-                    if (lane == 0)
-                    {
-                        float od[K];
-                        uint op[K];
-                        [ForceUnroll]
-                        for (int j = 0; j < K; ++j)
-                        {
-                            od[j] = b2_fd[gb + j];
-                            op[j] = b2_fp[gb + j];
-                        }
-                        int c = 0;
-                        for (int pass = 0; pass < 3; ++pass)
-                        {
-                            for (int j = 0; j < K; ++j)
-                            {
-                                const bool valid = od[j] < B2_INF, dup = b2_u[team * K + j] != 0.0f;
-                                if (pass == 0 ? (valid && !dup) : pass == 1 ? dup : !valid)
-                                {
-                                    b2_fd[gb + c] = pass == 1 ? B2_DEMOTE : od[j];
-                                    b2_fp[gb + c] = op[j];
-                                    ++c;
-                                }
-                            }
-                        }
-                    }
-                    GroupMemoryBarrierWithGroupSync();
+                    b2_tiers<K>(true, gb, team, lane, z, radius, rx, ry, pr, plane, stride, src, rp, a);
                 }
                 // group list (cur) + frame list -> group list (cur ^ 1); the group list wins ties
                 {
@@ -968,7 +994,7 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
                 {
                     if (j != jr && b2_u[team * K + j] != 0.0f)
                     {
-                        if (c2 < n && b2_gd[gl + j] >= B2_DEMOTE)
+                        if (c2 < n && b2_gd[gl + j] == B2_DEMOTE)
                             ++tdup;
                         ++c2;
                     }

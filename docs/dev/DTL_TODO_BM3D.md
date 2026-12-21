@@ -58,6 +58,33 @@ Items 2c and 2d - the one new pre-release bundle:
 
 Then the pre-release (CUDA arch 61). After that, 2b (engine 2 replaces engine 1) in the next one.
 
+2026-12-20 / 12-21 DTL replies in the post-17 thread (full text in DTL_POSTS_AND_RESULTS.md, posts 21 to 23):
+- Post 21 (12-20 15:13): shape distortion of small details (wall fittings) with non-local members, against
+  thSAD_nl=1 / MDegrainN; hypothesis: grain-matched blocks shifted by 1 to 3 samples. Covered by 2c.
+- Post 22 (12-20 15:39): `max_overlap` 0 would mean "no overlap", not "off", and depends on the block size; asks for
+  `min_dist` in samples instead (0 / 1 = off, 2..4 against grain shifts, >= block size = no overlap). Taken: 2c is
+  built as `min_dist` (the 12-20 reply had said max_overlap; the pre-release notes say so).
+- Post 23 (12-21 15:30): two more ideas against the same distortion: (1) `bm_ref`, a cleaner clip (e.g. MDegrainN
+  output) only for the block matching distances of the reference block, filtering still on the source; (2)
+  shift-sensitive metrics (`bm_metric`: SAD + gradient SAD, SSIM covariance term, high-frequency-weighted DCT
+  distance / census). Proposed as new items 2f (bm_ref, engine 2; like the `ref` route of engine 1 but for matching
+  only) and 2g (gradient-SAD metric first, the cheapest), after the 2c-2e pre-release and DTL's feedback on
+  min_dist. Waits for the user's OK.
+
+2c as built (2026-12-21): `min_dist` (int, 0 / 1 = off). (a) the spatial block matching skips centre-frame candidates
+closer than min_dist to the reference (so the list fills with blocks further away); (b) step 4b removes a non-local
+entry closer than min_dist to a member of its own frame admitted before it (reference, the reference's temporal
+matches, earlier non-local entries); no refill. Lives in the admission (`_a`) kernels; without thSAD_nl the launcher
+uses them with a SAD limit that admits everything. Stats: md_removed, unique (union of 8x8 per frame), dist (nearest
+same-frame member 1 / 2-3 / 4-7 / 8+).
+2d as built: with thSAD_dup on, the spatial list and every temporal frame list are put in tiers before the merge
+(b2_tiers): entries the admission keeps (distance order), then reference-trajectory entries with SAD <= thSAD_dup
+(distance 1e30), then non-local entries that thSAD_nl will reject (2e30), then empty ones; the next frame's seeds are
+taken from the list as found. The group list is K long, so the tiers decide who stays (no longer pool exists). First
+version had only the copy tier: rejected-later entries pushed the copies out (t_dup 0 % on DTL's clip). Stats: t_dup.
+2e as built: `sigma_spatial` (per plane) -> threshold of Haar slice m = 0, also the non-admission kernels and the
+CudaMDegrain3D basic pass; default = sigma (thr0 = thr, same arithmetic).
+
 ## Priority order (2026-12-14, after DTL's discussion #6 posts 7 to 12 and issue #7; accepted by the user 12-14)
 
 Way of working (user 12-14): keep working on this branch as it is (no rebase now); build and test with the Vulkan

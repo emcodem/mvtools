@@ -1211,6 +1211,125 @@ Frame crops with stats
 
 ---
 
+## Post 21
+
+DTL2020, 2026-12-20T15:13:18Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20569741
+(reply in the post-17 thread)
+
+### Original text
+
+I found another detail-distortion issue when non-local spatial blocks are enabled in `CudaBM3D` (compared to `MDegrain3D`, which uses temporal-only blocks along the motion trajectory).
+
+### Shape Distortion of Small Details (Wall Fixtures / Fittings) with Non-Local Blocks
+
+When non-local spatial blocks are admitted into the group, small geometric features (such as wall fixtures/fittings) show visible **shape distortion** compared to `MDegrain3D` or `MDegrainN` or `CudaBM3D` with non-local blocks disabled (`thSAD_nl=1`).
+
+Comparative calls to reproduce this behavior:
+
+```avisynth
+my_sigma=2.0
+# 1. Non-local blocks ENABLED (shows shape distortion on wall fixtures)
+bm_nl_on = CudaBM3D(noised_mci_r3, sigma=[my_sigma, my_sigma, my_sigma], radius=3, block_step=2, bm_range=16, ps_num=8, mc_centre_only=true, ps_range=0, chroma=false, mc_interleaved=true, thSAD_nl=50, group=16, adaptive_thr=1, engine=2, stats=true) 
+
+# 2. Non-local blocks DISABLED via thSAD_nl=1 (preserves true shape, matching MDegrain3D/MDegrainN)
+bm_nl_off = CudaBM3D(noised_mci_r3, sigma=[my_sigma, my_sigma, my_sigma], radius=3, block_step=2, bm_range=1, ps_num=1, mc_centre_only=true, ps_range=0, chroma=false, mc_interleaved=true, thSAD_nl=1, group=16, adaptive_thr=1, engine=2, stats=true)
+
+# 3. Reference temporal-only baseline (MDegrainN)
+mvm3_2=Interleave(mv_zg_b1, mv_zg_f1, mv_zg_b2, mv_zg_f2, mv_zg_b3, mv_zg_f3)
+mdg3_match = CudaMDegrainN(noised, cs, mvm3_2, 3, thSAD=400, thSCD1=700)
+```
+
+### Hypothesis: Why This Happens & How `max_overlap` / Minimum Distance Can Help
+
+- **Analogy to noise-corrupted MVs in `MAnalyse` + `MDegrainN`:** Visually and physically, this distortion behaves very similarly to what happens when `MAnalyse` runs on a noisy source without proper pre-filtering: random grain fluctuations bias the block matching toward false, noisy motion vectors `(±1–3 px)` on a static object, and `MDegrainN` then blends those slightly shifted blocks together, warping the object's shape.
+- **Close-range shifted matches (`±1–3 px`, smaller than typical film grain size):** During a 1-pixel step `bm_range` search on grainy footage, slightly shifted spatial neighbors close to `(0, 0)` can achieve lower SAD than `(0, 0)`-aligned matches due to accidental grain alignment and pass `thSAD_nl`.
+- **Asymmetric contour warping:** Collaboratively averaging and thresholding 1–3 px shifted copies of a small feature (like a wall fixture) alongside the unshifted block shifts or warps its apparent geometry—whereas `MDegrain3D` and `thSAD_nl=1` average only aligned blocks along the motion trajectory.
+- **Why forbidding nearby non-local blocks is the main hypothesis:** Partially or completely excluding non-local candidates that are closer than the typical film grain clump size (via low `max_overlap` or a minimum spatial distance rule) should prevent these grain-induced `1–3 px` shifted duplicates from entering the group while still letting genuinely independent non-local patches further away suppress grain.
+
+Testing `max_overlap` with the member-distance histogram in the next build will help verify whether blocking these close-range non-local shifts removes the shape distortion.
+
+### What we did and the result
+
+- 2026-12-21: covered by item 2c (`min_dist`, built as post 22 asks). Measured with his two calls on his clip
+  (profile\bm3d\b2cde\RESULTS.md).
+
+---
+
+## Post 22
+
+DTL2020, 2026-12-20T15:39:08Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20570215
+(reply in the post-17 thread)
+
+### Original text
+
+### 2. Parameterizing Spatial Spacing: `min_dist` (Default `0`) vs. `max_overlap`
+
+In `DTL_TODO_BM3D.md` (item 2c), `max_overlap` is noted as `default 0 = disabled` with `max(|dx|, |dy|) >= 8 - max_overlap`. Because block coordinates in `bm3d2.slang` are top-left corners of an `8×8` block:
+- `max_overlap = 0` yields `max(|dx|, |dy|) >= 8` (**strictly non-overlapping**, not disabled).
+- To disable overlap filtering (allowing `1 px` shifts), `max_overlap` would need to default to `blksize - 1` (`7` for `8×8`, `15` for `16×16`), which changes whenever `blksize` changes in future filters (like `MDegrain4D`).
+
+Instead of `max_overlap`, defining the parameter as **minimum spatial distance** (e.g., `min_dist` or `nl_min_dist`, in pixels) with the rule:
+```text
+max(|x - xa|, |y - ya|) >= min_dist
+```
+solves both issues cleanly:
+- **`min_dist = 0` (or `1`) is always disabled (same MD5 as today)** regardless of block size (`8×8`, `16×16`, etc.).
+- **`min_dist = 2..4`** directly excludes sub-grain shifted copies (`±1–3 px`) that cause shape distortion, without depending on `blksize`.
+- **`min_dist >= blksize` (e.g., `8` for `8×8`, `16` for `16×16`)** enforces strictly non-overlapping blocks.
+
+### What we did and the result
+
+- 2026-12-21: taken. Item 2c is built as `min_dist` (samples, 0 / 1 = off) instead of `max_overlap`: the
+  spatial search skips candidates closer than min_dist to the reference, step 4b removes non-local entries closer
+  than min_dist to an earlier admitted member of their frame (the reference trajectory always stays).
+
+---
+
+## Post 23
+
+DTL2020, 2026-12-21T15:30:01Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20598785
+(reply in the post-17 thread)
+
+### Original text
+
+### Alternative / Complementary Solutions for Non-Local Shape Distortion (#discussioncomment-20569741)
+
+In addition to `min_dist` / `max_overlap`, two complementary mechanisms can prevent grain-biased block matching and shape distortion on small geometric features:
+
+---
+
+#### 1. Noise-Free Reference Clip (`bm_ref`) for Block-Matching Distance Evaluation
+Add an optional reference clip input (`bm_ref`, default = none) specifically for computing block-matching distances (SAD / MSE / structural metrics):
+
+* **Asymmetric Distance Evaluation (`bm_ref` vs. `src`):** When `bm_ref` is provided (for example, the output of a temporal-only denoiser such as `CudaMDegrainN` or `CudaMDegrain3D`), the **current reference block** is fetched from `bm_ref`, while all **spatial and temporal candidate blocks** are still fetched from the main input clip (`src` / `mc_interleaved`).
+* **Unmodified 3-D Filtering:** Once candidates are ranked and admitted via `thSAD_nl`, the actual 3-D collaborative transform and thresholding operate **strictly on blocks from the main input clip (`src`)**—preserving full spatial sharpness without inheriting temporal smoothing from `bm_ref`.
+* **Why It Helps:**
+  1. **Eliminates self-grain overfitting:** Random grain peaks on a noisy reference block can accidentally correlate with shifted spatial neighbors (`±1–3 px`), lowering their SAD. Matching against a temporally cleaned `bm_ref` block removes this bias.
+  2. **Higher penalty for shifted/distorted edges:** Clean, well-defined edges in `bm_ref` produce a consistently higher mismatch penalty against `1–2 px` shifted or warped candidates—improving both candidate ordering in the group and rejection by `thSAD_nl`.
+
+---
+
+#### 2. Shift-Sensitive / Edge-Aware Block-Matching Metrics (Beyond Raw Pixel SAD / MSE)
+Standard pixel-domain **SAD** and **MSE** average differences uniformly across all 64 pixels of an `8×8` block. When a small high-contrast feature (1–2 px wide) shifts by 1 pixel, the flat background pixels dilute the error, making `1–2 px` shifted blocks score nearly as well as aligned matches.
+
+To increase the separation between aligned blocks and partially misregistered (`1–3 px` shifted) candidates on GPU, we could test an optional matching metric mode (`bm_metric`)—especially effective when paired with `bm_ref`:
+
+1. **Gradient / Edge-Weighted SAD (`SAD + α · GradSAD`):**
+   * Compute simple finite differences ($\Delta_x I = I_{x+1} - I_x$, $\Delta_y I = I_{y+1} - I_y$) within the `8×8` patch and combine pixel SAD with gradient SAD.
+   * **Why it works:** Flat areas contribute zero gradient difference, whereas a `1 px` shift of a thin line doubles the error across the edge boundary. Very fast in CUDA/Slang registers with no divisions or square roots, and maps cleanly onto the `thSAD_nl` scale.
+2. **8×8 Structural Similarity / Covariance Penalty (SSIM-based):**
+   * Evaluate local structural correlation $\sigma_{xy}$ (the contrast/structure term of SSIM, combined with mean/DC difference so brightness shifts are still penalized).
+   * **Why it works:** When a thin detail shifts by `1–2 px`, the feature peak in one block overlaps the flat background of the other, causing local covariance $\sigma_{xy}$ to drop much more sharply than pixel-wise SAD/MSE increases.
+3. **High-Frequency Weighted 2D-DCT Distance (or Census / Rank Bitmask):**
+   * Weighting differences in high-frequency 2D-DCT AC coefficients ($u + v$)—or comparing local binary rank patterns via hardware `popcnt`—strongly penalizes phase/sub-pixel shifts and geometric warping while remaining compact on GPU.
+
+### What we did and the result
+
+- 2026-12-21: logged; proposed as items 2f (`bm_ref`: matching distances of the reference block on a cleaner
+  clip) and 2g (gradient-weighted SAD first) after the 2c-2e pre-release. Waits for the user's OK.
+
+---
+
 ## Issue 7
 
 DTL2020, 2026-12-13T08:23:35Z: https://github.com/emcodem/mvtools/issues/7
