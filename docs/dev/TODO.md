@@ -215,11 +215,13 @@ Speed steps: todo_performance.md.
   `std::min(nBlkXold - 1, std::max(0, blkxold))` became `cmovl rax, qword ptr [rsp+120h]` + `mov r10d,[rax]`, a load
   through the stack slot of an unrelated int (deltaX). The same source built with 14.44 is correct on the same box.
   Worked around in ff4db21 (clamp by value); `build_windows.ps1` now builds with the newest 14.4x. Not documented
-  anywhere found (14.52 notes only say min/max expressions simplify in more cases). To do: a minimal stand-alone repro
-  (same function shape, 14.52 vs 14.44, /O2, compare the asm and run it). Reproduces -> compiler bug (the user decides
-  about a report to Microsoft), then check the ~40 other nested std::min / std::max sites in Sources/ or move them to
-  a by-value clamp. Does not reproduce -> look for undefined behaviour in recalculate_mv_slice and its inputs that a
-  newer optimiser exploits. Lift the 14.4x pin only after that.
+  anywhere found (14.52 notes only say min/max expressions simplify in more cases).
+  Repro done (2026-12-22): a stand-alone ~90-line loop of the same shape, free of undefined behaviour, crashes when
+  built with 14.52 (19.52.37032) at /O1 and /O2 and is correct with 14.44, 14.51, 14.52 /Od and 14.52 with the
+  by-value clamp; the 14.52 asm loads 8 bytes from the temporary's stack slot (`cmovl rcx, qword ptr $T[rsp]`)
+  where it should take its address. -> Compiler bug, not our code. Open: the user decides about a report to
+  Microsoft; keep the 14.4x pin until a fixed toolset is out, or move the ~40 other nested std::min / std::max
+  sites in Sources/ to a by-value clamp before lifting it.
 
 - Release build critical path (2026-12-10): `search_fix`'s CUDA slangc is one process for the whole module and ends
   last (~1400-1500 s of a ~1550 s fresh build). Split it into parallel `-entry` jobs (as the Vulkan SPIR-V build).
