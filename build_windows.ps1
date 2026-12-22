@@ -259,7 +259,11 @@ $configure = @('-G', 'Ninja', '-S', $PSScriptRoot, '-B', $BuildDir,
   "-DCMAKE_BUILD_TYPE=$Config",
   '-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl',
   "-DCMAKE_ASM_NASM_COMPILER=$($Nasm -replace '\\','/')",
-  "-DMVTOOLS_DIST_DIR=$($Out -replace '\\','/')") + $cudaArgs + $vsArgs + $CMakeArgs
+  "-DMVTOOLS_DIST_DIR=$($Out -replace '\\','/')",
+  # the kernel lists are cache entries, so a reused folder would keep an old branch's list (missing kernel files,
+  # stale split units, LNK2005); reset them to the CMakeLists defaults on every configure (same list -> same
+  # build.ninja, nothing rebuilds). A -D for one of them in -CMakeArgs comes later and still wins.
+  '-UMVTOOLS_VULKAN_SLANG', '-UMVTOOLS_VULKAN_PRECISE', '-UMVTOOLS_SLANG_SPLIT') + $cudaArgs + $vsArgs + $CMakeArgs
 
 Write-Host "cmake $($configure -join ' ')"
 & $cmake @configure
