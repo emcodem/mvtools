@@ -2110,7 +2110,10 @@ namespace
       return true;
     if (e && std::strcmp(e, "0") == 0)
       return false;
-    if (std::strncmp(name, "k_wavg", 6) == 0)
+    // k_sfix*: the group that finishes a level's last slice makes the global vector of the next level from the vectors
+    // of every slice. Older values from a stale cache line change that average, and with it the global vector where the
+    // average is close to a rounding step
+    if (std::strncmp(name, "k_wavg", 6) == 0 || std::strncmp(name, "k_sfix", 6) == 0)
       return true;
     return false;
   }
