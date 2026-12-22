@@ -3,7 +3,7 @@
 This page covers the GPU part of this mvtools build (Vulkan by default; the function names keep the `Cuda*` prefix):
 
 - the `Cuda*` functions of mvtools2 (`CudaMSuper`, `CudaMAnalyse`, `CudaMRecalculate`, `CudaMCompensate`,
-  `CudaMDegrain1..6`, `CudaMDegrainN`, `CudaMFlowFps`)
+  `CudaMDegrain1..6`, `CudaMDegrainN`, `CudaMFlowFps`), and the GPU-only denoisers `CudaBM3D` and `CudaMDegrain3D`
 - the `cudafilters` plugin, with GPU versions of the AviSynth core, MaskTools2, RgTools and NNEDI3 filters that QTGMC uses,
   plus fused QTGMC stages
 - the CPU fallback switch `cuda_cpu_fallback` and the environment variables
@@ -241,8 +241,10 @@ the result does not change. There is no per-call fallback parameter.
 | `CudaMDegrain1..6` | `MDegrain1..6` | Degraining | token frames |
 | `CudaMDegrainN` | `MDegrainN` | as CudaMDegrain1..6, for `tr` 1 to 6 with `thSAD2` = `thSAD` and `thSADC2` = `thSADC` (the cases MDegrainN hands to MDegrain1..6) | token frames |
 | `CudaMFlowFps` | `MFlowFps` | Flow interpolation (`mask=2`) | token frames |
+| `CudaBM3D` | none (GPU only) | BM3D / V-BM3D denoising, see "CudaBM3D" below and [cudabm3d.md](cudabm3d.md) | token frames |
+| `CudaMDegrain3D` | none (GPU only) | Motion-compensated BM3D on `CudaMDegrainN`'s inputs, see "CudaMDegrain3D" below and [cudamdegrain3d.md](cudamdegrain3d.md) | token frames |
 
-Each takes exactly the parameters and defaults of its CPU filter. `MTempDir()` (no GPU part, no arguments) returns the
+Each one with a CPU filter takes exactly the parameters and defaults of that filter. `MTempDir()` (no GPU part, no arguments) returns the
 operating system's temp folder with a trailing separator, for scripts that need a place for index or cache files
 (AviSynth scripts cannot read environment variables). `MFlow`, `MFlowInter`, `MFlowBlur`, `MBlockFps`,
 `MMask`, `MSCDetection`, `MShow`, `MDepan`, `MScaleVect`, `MStoreVect` and `MRestoreVect` have no GPU version.

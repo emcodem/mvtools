@@ -247,7 +247,8 @@ GPU versions of MSuper / MAnalyse / MRecalculate / MCompensate / MDegrain1..6 / 
 names (`CudaMSuper`, `CudaMAnalyse`, `CudaMRecalculate`, `CudaMCompensate`, `CudaMDegrain1..6`, `CudaMDegrainN`,
 `CudaMFlowFps`; same parameters as the CPU filter), bit-exact with the CPU result. The M* functions stay pure CPU, as
 upstream. The `Cuda*` functions return frames that stay on the GPU (token frames): end the GPU part with `CudaDownload`
-of `cudafilters`. Vector clips are normal clips.
+of `cudafilters`. Vector clips are normal clips. GPU-only denoisers without a CPU filter: `CudaBM3D` (BM3D / V-BM3D,
+`Documentation/cudabm3d.md`) and `CudaMDegrain3D` (motion-compensated BM3D, `Documentation/cudamdegrain3d.md`).
 
     sup = CudaMSuper(c, pel=2)
     bv = CudaMAnalyse(sup, isb=true, blksize=16, overlap=8)

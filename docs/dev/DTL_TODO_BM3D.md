@@ -1,8 +1,9 @@
-# BM3D side project for DTL (branch bm3d-dtl2) - start here
+# BM3D work for DTL - start here
 
-This branch is a separate side project, not part of slang-port. Filters: CudaBM3D (BM3D on token frames, engine 1 =
-the original CUDA kernel, engine 2 = portable Slang kernel) and CudaMDegrain3D (mvtools vectors build the BM3D groups;
-CUDA and Vulkan). Worktree C:\dev\wt_bm3d; test notes profile\bm3d (RESULTS.md files per step). The sections below
+Developed on branch bm3d-dtl2 and merged into slang-port 2026-12-22 (API 43), after engine 1 was removed. Filters:
+CudaBM3D (BM3D on token frames; engine 2 = the portable Slang kernel, the only engine now; engine 1, the original CUDA
+kernel, was removed) and CudaMDegrain3D (mvtools vectors build the BM3D groups; CUDA and Vulkan). Test notes
+profile\bm3d (RESULTS.md files per step). The sections below
 this history keep the full request, design steps and measurements.
 
 ## Priority order (2026-12-20, after DTL's discussion #6 posts 16 to 19; accepted by the user 12-20)
@@ -290,6 +291,8 @@ Then a new pre-release for DTL (CUDA arch 61).
   without effect). Gates: Vulkan md5 unchanged through all steps; CUDA build_120 = published 12-16 CUDA bundle on the
   11 old cases; CUDA vs Vulkan 82-126 dB PSNR; CUDA final chroma=true Y differs from chroma=false Y by <= 1 LSB (16 bit)
   in 0.08 % of samples (fma rounding, documented).
+- 2026-12-22: merged into slang-port (local branch slang-port-bm3d off origin/slang-port cd8529c, merge --no-ff of
+  bm3d-dtl2), library API 42 -> 43 (mvcuda.h gained the BM3D / MDegrain3D structs and exports since cd8529c).
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
   codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc

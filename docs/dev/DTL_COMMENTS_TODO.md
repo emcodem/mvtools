@@ -2,8 +2,8 @@
 
 Open requests from DTL, by topic, with the post numbers. Item numbers stay stable (other files and replies cite
 them); new items get the next free number. A done item moves to "Done" at the end as one line. Not decided by the
-user = idea only. General open work: [TODO.md](TODO.md). BM3D items live on the side branch bm3d-dtl2
-(`docs/dev/DTL_TODO_BM3D.md`). Cleaned up 2026-12-11; the full analyses written before (UMH batch limits, predictor
+user = idea only. General open work: [TODO.md](TODO.md). BM3D items live in `docs/dev/DTL_TODO_BM3D.md`
+(developed on branch bm3d-dtl2, merged into slang-port 2026-12-22). Cleaned up 2026-12-11; the full analyses written before (UMH batch limits, predictor
 order, NVENC research, his a.32 script) are in this file at fe4773d.
 
 Posts read up to #63 (2026-12-11; #60-#63: #61 is DTL's, items 29-31 and G) and GitHub discussion
@@ -160,10 +160,10 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
 21. "Broadcast downsizer" (#23: look presets, one sharpness knob, more ringing coefficients, better 4:4:4 -> 4:2:x,
    gamma vs linear): research only, not planned. Ask him which t=186356 kernels he would use for HD -> SD i.
 
-## G. BM3D / MDegrain3D / MDegrain4D (side branch bm3d-dtl2)
+## G. BM3D / MDegrain3D / MDegrain4D
 
 All BM3D items (DTL #40-#61 and GitHub discussion emcodem/mvtools#6: CudaBM3D, CudaMDegrain3D, MDegrain4D, the
-x264 crash) are kept only in `docs/dev/DTL_TODO_BM3D.md` on bm3d-dtl2, history list at its top. Shared with this
+x264 crash) are kept only in `docs/dev/DTL_TODO_BM3D.md`, history list at its top. Shared with this
 file: item 30 (auto thSAD, also for CudaBM3D / MDegrain3D) and item 15 (tests with predictor-clip vectors).
 
 ## Done (for replies)
