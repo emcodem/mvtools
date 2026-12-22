@@ -2,7 +2,7 @@
 // kernel per centre frame (Sources/slang/bm3d.slang, the kernel of VapourSynth-BM3DCUDA), and the temporal aggregation
 // of the estimates into output frames (bm3d_io.slang). The float conversion and back equal AviSynth+ ConvertBits(32)
 // and ConvertBits(bits) (same range, no dither), so the result equals ConvertBits(32), the float filter and its
-// VAggregate, ConvertBits(bits). Engine 2 (hidden, basic step only) runs the portable kernel instead
+// VAggregate, ConvertBits(bits). Engine 2 (basic and final step, no chroma group) runs the portable kernel instead
 // (Sources/slang/bm3d2.slang: Haar 3rd dimension, group 8 or 16, deterministic split pre-rounding, optional remap of
 // all members into the centre frame); the rest is shared.
 //
@@ -203,7 +203,8 @@ namespace
       // upstream: assumes grayscale input, hard threshold 2.7
       sigma_k_[q] = p_.sigma[q] * ((3.0f / 4.0f) / 255.0f * 64.0f * (p_.final_ ? 1.0f : 2.7f));
       // the same strength on the orthonormal transform: lambda 0.75 * 2.7 = 2.025 times sigma (8-bit scale)
-      thr_[q] = p_.sigma[q] * ((3.0f / 4.0f) * 2.7f / 255.0f);
+      // (final step: the Wiener sigma on the orthonormal transform, 0.75 times sigma, the upstream kernel's strength)
+      thr_[q] = p_.sigma[q] * ((3.0f / 4.0f) * (p_.final_ ? 1.0f : 2.7f) / 255.0f);
       thr0_[q] = (p_.sigma_spatial[q] > 0.0f ? p_.sigma_spatial[q] : p_.sigma[q]) * ((3.0f / 4.0f) * 2.7f / 255.0f);
       const bool chroma_plane = q > 0;
       const bool full = p_.full_range != 0;
@@ -287,11 +288,14 @@ namespace
         const int n2 = static_cast<int>(static_cast<size_t>(win) * 2 * n);
         if (cudaMemsetAsync(lo, 0, static_cast<size_t>(n2) * sizeof(float), st) != cudaSuccess)
           return -2;
-        if (const int rc = mvc_slang_bm3d::bm3d2(st, res, lo, win_, plane_w(q), plane_h(q), stride_, thr_[q],
+        // final step: the groups are found on the reference clip (the basic estimate, the second half of win_) and
+        // the clip's own frames (the first half) are filtered
+        const float *msrc = p_.final_ ? win_ + static_cast<size_t>(win) * n : win_;
+        if (const int rc = mvc_slang_bm3d::bm3d2(st, res, lo, msrc, plane_w(q), plane_h(q), stride_, thr_[q],
               p_.block_step[q], p_.bm_range[q], p_.radius, p_.ps_num[q], p_.ps_range[q], p_.group, p_.remap != 0,
               p_.thsad_nl / 255.0f, // one 8-bit step is 1/255 in the float units of the converted planes
               stats_ ? stats_ + q * stats_plane : nullptr, p_.pow2 != 0, p_.athr, thr0_[q], p_.min_dist,
-              p_.thsad_dup / 255.0f))
+              p_.thsad_dup / 255.0f, p_.final_ ? win_ : nullptr))
           return rc;
         continue;
       }
@@ -370,9 +374,9 @@ extern "C" void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrame
     return nullptr;
   if (p->engine == 2)
   {
-    // engine 2: basic step, planes on their own, group 8 / 16, a search strip of one window row that fits, positions
-    // in 13 bits
-    if (p->chroma || p->final_ || (p->group != 8 && p->group != 16) || f->width > 8192 || f->height > 8192)
+    // engine 2: basic and final step, planes on their own, group 8 / 16, a search strip of one window row that fits,
+    // positions in 13 bits
+    if (p->chroma || (p->group != 8 && p->group != 16) || f->width > 8192 || f->height > 8192)
       return nullptr;
     for (int q = 0; q < 3; ++q)
       if (p->sigma[q] > 0.0f

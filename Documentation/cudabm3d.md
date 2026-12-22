@@ -29,7 +29,7 @@ CudaBM3D(clip, clip "ref", float[] "sigma", int[] "block_step", int[] "bm_range"
 | Parameter | Default | Meaning |
 |---|---|---|
 | clip | | Planar Y or YUV, 8 to 16 bit integer, chroma subsampling 1 or 2. Normal or token frames |
-| ref | none | Reference clip (same format and length), e.g. a first CudaBM3D pass: block matching on it and the Wiener filter step (upstream "final" / "VFinal"). Normal or token frames |
+| ref | none | Reference clip (same format and length), e.g. a first CudaBM3D pass: block matching on it and the Wiener filter step (upstream "final" / "VFinal"). Normal or token frames. Engine 2: see "Final step with engine 2" (engine 1 swaps the roles of clip and ref, see there) |
 | sigma | 3, 3, 3 | Strength per plane (Y, U, V), on the 8-bit scale as upstream. 0: the plane is copied |
 | block_step | 8 | 1 to 8, per plane. Smaller: fewer block artefacts, slower |
 | bm_range | 9 | Search radius of the block matching, per plane |
@@ -39,7 +39,7 @@ CudaBM3D(clip, clip "ref", float[] "sigma", int[] "block_step", int[] "bm_range"
 | extractor_exp | 0 | 0: fastest, the float sums depend on the GPU's order (output may vary in the last bit from run to run). 3 or more (e.g. 6): deterministic output |
 | mc_interleaved | false | The clip is motion-compensated windows interleaved frame by frame: every 2 * radius + 1 frames are the centre frame (in the middle) and its radius backward and radius forward compensated neighbours. Output: one frame per window (the centres, frame rate / (2 * radius + 1)). See "Motion-compensated neighbours" |
 | mc_centre_only | false | With mc_interleaved: false adds the estimates of every frame of the window into the output (the members found in the aligned neighbours too), true only those of the centre frame's own blocks (weaker, for comparison) |
-| engine | 1 | 1: the original CUDA kernel (CUDA build only; basic and final step, chroma=true). 2: the portable kernel, runs on CUDA and Vulkan; basic step only: no `ref` (final / Wiener step) and no `chroma=true` yet (the planes are filtered separately). Its 3rd-dimension transform is Haar, the 2-D transform DCT-8; sigma keeps the strength of engine 1. The output is deterministic on both backends (Vulkan and CUDA results are close but not bit-identical) |
+| engine | 1 | 1: the original CUDA kernel (CUDA build only; basic and final step, chroma=true). 2: the portable kernel, runs on CUDA and Vulkan; basic and final (`ref`) step, no `chroma=true` yet (the planes are filtered separately). Its 3rd-dimension transform is Haar, the 2-D transform DCT-8; sigma keeps the strength of engine 1. The output is deterministic on both backends (Vulkan and CUDA results are close but not bit-identical) |
 | group | 8 | 8 or 16, engine 2 only: members per group |
 | kremap | 0 | 0 or 1, engine 2 only. 1: every member's estimate goes into the centre frame (instead of the member's own frame): the reference block's own temporal matches (neighbour-frame blocks at most (frame distance) x ps_range from the reference position) at the reference block's position, every other member (same-frame matches and the neighbour-frame blocks found from them) at its own position. With `mc_interleaved` it gives the same result as 0 (all frames are aligned and every slot's estimates already go into the output). On plain input it is a trade: a little more low-contrast detail, a little less high-contrast detail (the neighbour-frame blocks line up with the centre only to the integer search position); 0 is the safe choice. (In the 2026-12-12 test build every member went to the reference position, which shifted or doubled high-contrast details when bm_range > 0, GitHub issue #7.) |
 | thSAD_nl | 0 | Engine 2 only, 0 = off. Admission threshold for the non-local members of a group (nl = non-local). Non-local members are the blocks that block matching finds in the centre frame away from the reference block, and the neighbour-frame blocks found from them. The reference block's own temporal matches always stay: the neighbour-frame blocks at most (frame distance) x ps_range from the reference position (with ps_range=0, e.g. with `mc_interleaved`, the reference position itself). Each non-local member is compared with the reference block by SAD over the 8x8 block, on the 8-bit scale like thSAD in MDegrainN (the same value for every bit depth). Members with SAD >= thSAD_nl leave the group; the reference block and its temporal matches always stay; the remaining members keep their order and the group is cut to the largest power of two (1, 2, 4, 8, 16). With few similar blocks the group gets smaller and filters less, instead of averaging in blocks that differ (texture blur). The SAD includes the noise of both blocks, so the useful value depends on the noise level: on a clip that is already denoised by MDegrainN (film, 16 bit) 50 .. 100 lifted the texture of radius 1 / ps_num 4 close to radius 3 / ps_num 2 and still denoised flat areas; 200 and above changed nothing there, 25 over-filtered. On a noisier source start near the MDegrainN thSAD and lower it until textures stop blurring. |
@@ -58,7 +58,25 @@ block_step 1 .. 8 the whole search area fits in one tile; above that the search 
 grows with (2 x bm_range + 1)^2: see "Speed and memory". The temporal search (ps_num, ps_range) does not depend on
 bm_range.
 
-Engine 2 lacks (for now): the `ref` clip (final / Wiener step) and `chroma=true`. The output is token frames: end the GPU part with `CudaDownload()`.
+Engine 2 lacks (for now): `chroma=true`. The output is token frames: end the GPU part with `CudaDownload()`.
+
+Final step with engine 2 (`ref`, normally the basic estimate of a first `CudaBM3D` pass with the same settings): the
+groups are found on `ref` (block matching, predictive temporal search, thSAD_nl, min_dist and thSAD_dup all compare
+blocks of `ref`; thSAD_nl / thSAD_dup values therefore act on a denoised picture and may need lower values than in
+the basic pass), the 3-D spectrum of each `ref` group is the pilot, and the clip's own blocks at the same positions
+are Wiener-filtered: each coefficient times p^2 / (p^2 + s^2) (p: the pilot coefficient, s = 0.75 x sigma on the
+orthonormal transform, the strength of engine 1's final step; the group's DC is kept). Every member is aggregated
+with the weight 1 / (sum of the squared gains of its group). group, kremap, radius, ps_num, ps_range, bm_range,
+block_step, pow2 and stats apply as in the basic step; the groups hold every matched block when thSAD_nl is off.
+sigma_spatial and adaptive_thr do not apply (they shape the hard threshold; the Wiener gains already follow the pilot),
+and `BM3D_P_kept` stays 0 (no hard threshold). With `mc_interleaved` there is no `ref` (as in engine 1). Quality on
+Dancers 960x540 with Gaussian noise of sigma 5 (8-bit), sigma=6.67, luma PSNR: noisy 34.14 dB; radius 0: basic 36.17,
+final 36.67 dB; radius 2: basic 39.08, final 39.44 dB. With sigma equal to the noise sigma (5) the final step gains
+nothing on that test (sigma in this filter is 0.75 x the noise sigma it assumes), for engine 1 as well.
+
+Engine 1 note: engine 1 swaps the roles of the clip and `ref` against upstream (it matches on the clip and filters
+`ref` with the clip as pilot: `n.CudaBM3D(ref=b)` with engine 1 equals upstream `BM3D(b, ref=n)`); engine 2 follows
+upstream (match on `ref`, filter the clip).
 
 ## What it computes
 

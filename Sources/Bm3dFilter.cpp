@@ -16,7 +16,7 @@
 // input: no search in the neighbour frames, each takes the blocks at the ps_num seed positions (the best matches of
 // the previous frame; with ps_num = 1 the reference block's own position).
 //
-// Engine switch (engine = 2, CUDA and Vulkan): the portable kernel (basic step, no chroma group) with
+// Engine switch (engine = 2, CUDA and Vulkan): the portable kernel (basic and final step, no chroma group) with
 // group = 8 / 16 members and kremap = 1 (every member's estimate into the centre frame: the reference's temporal
 // matches at the reference position, the other members at their own position) instead of the upstream kernel; sigma keeps the upstream kernel's strength. thSAD_nl > 0 (engine 2
 // only) admits a non-local member (a same-frame match, or a neighbour-frame match that comes from one) only when
@@ -29,6 +29,12 @@
 // off. thSAD_dup > 0 (radius > 0): temporal matches of the reference with an 8x8 SAD against it at or below thSAD_dup
 // (8-bit scale; likely fallback copies of the reference in a motion-compensated input) are demoted behind every
 // other match, so they stay only while the group has room. 0 = off.
+// Final step (ref, engine 2): the groups are found on ref (the basic estimate: matching, thSAD_nl, min_dist and
+// thSAD_dup compare ref's blocks), ref's 3-D spectrum is the pilot of a Wiener filter on the clip's blocks at the same
+// positions (sigma 0.75 x sigma on the orthonormal transform, as engine 1's final step), weight 1 / (sum of the squared
+// gains of the group). sigma_spatial and adaptive_thr do not apply; stats count as in the basic step, kept stays 0.
+// Engine 1 has the roles of clip and ref swapped against upstream (it matches on the clip and filters ref); engine 2
+// follows upstream.
 //
 // stats = true (engine 2): every output frame gets the statistics of the group building of its centre frame as frame
 // properties, per processed plane P (Y, U, V), counted over the reference blocks: BM3D_P_refs (references),
@@ -746,8 +752,8 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   {
     if (!g.has_feature(MVCUDA_FEAT_BM3D2))
       env->ThrowError("CudaBM3D: the GPU library loaded has no engine 2.");
-    if (p.final_ || p.chroma)
-      env->ThrowError("CudaBM3D: engine 2 has no \"ref\" (final step) and no chroma=true yet.");
+    if (p.chroma)
+      env->ThrowError("CudaBM3D: engine 2 has no chroma=true yet.");
     if (p.group != 8 && p.group != 16)
       env->ThrowError("CudaBM3D: \"group\" must be 8 or 16.");
     if (p.remap < 0 || p.remap > 1)
@@ -767,7 +773,7 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
       env->ThrowError("CudaBM3D: \"group\" and \"kremap\" need engine=2.");
     if (!g.has_feature(MVCUDA_FEAT_BM3D1))
       env->ThrowError("CudaBM3D: engine 1 (the default) runs on the CUDA library only; the GPU library loaded "
-        "(mvtools_gpu, Vulkan) has engine=2 (basic step, no ref, no chroma=true).");
+        "(mvtools_gpu, Vulkan) has engine=2 (no chroma=true).");
   }
   return new CudaBM3D(child, ref, p, tf, mc, !mc_centre_only, stats);
 }

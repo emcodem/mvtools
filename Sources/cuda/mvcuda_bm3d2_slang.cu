@@ -39,7 +39,7 @@ namespace mvc_slang_bm3d
 
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
     float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap, float thsad,
-    unsigned *stats, bool pow2, int athr, float thr0, int min_dist, float thsad_dup)
+    unsigned *stats, bool pow2, int athr, float thr0, int min_dist, float thsad_dup, const float *fsrc)
   {
     const int s = block_step;
     const int nx = (width - 8 + 2 * s - 1) / s, ny = (height - 8 + 2 * s - 1) / s;
@@ -64,7 +64,25 @@ namespace mvc_slang_bm3d
       tw, th, thsad > 0.0f ? thsad : 3.0e38f, pow2 ? 1 : 0, athr,
       thr0 > 0.0f ? thr0 : thr, min_dist, thsad_dup };
     mvg::Kernel k;
-    if (!strip)
+    if (fsrc)
+    {
+      // the final step: always with the admission (every listed entry passes when thSAD_nl is off)
+      if (group == 8 && !stats)
+        k = strip ? (radius ? MVG_KERNEL(k_bm3d2_final_k8_t_b) : MVG_KERNEL(k_bm3d2_final_k8_b))
+                  : (radius ? MVG_KERNEL(k_bm3d2_final_k8_t) : MVG_KERNEL(k_bm3d2_final_k8));
+      else if (group == 16 && !stats)
+        k = strip ? (radius ? MVG_KERNEL(k_bm3d2_final_k16_t_b) : MVG_KERNEL(k_bm3d2_final_k16_b))
+                  : (radius ? MVG_KERNEL(k_bm3d2_final_k16_t) : MVG_KERNEL(k_bm3d2_final_k16));
+      else if (group == 8)
+        k = strip ? (radius ? MVG_KERNEL(k_bm3d2_final_k8_t_s_b) : MVG_KERNEL(k_bm3d2_final_k8_s_b))
+                  : (radius ? MVG_KERNEL(k_bm3d2_final_k8_t_s) : MVG_KERNEL(k_bm3d2_final_k8_s));
+      else if (group == 16)
+        k = strip ? (radius ? MVG_KERNEL(k_bm3d2_final_k16_t_s_b) : MVG_KERNEL(k_bm3d2_final_k16_s_b))
+                  : (radius ? MVG_KERNEL(k_bm3d2_final_k16_t_s) : MVG_KERNEL(k_bm3d2_final_k16_s));
+      else
+        return -4;
+    }
+    else if (!strip)
     {
       if (group == 8 && !stats)
         k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_a) : MVG_KERNEL(k_bm3d2_basic_k8_a))
@@ -100,7 +118,10 @@ namespace mvc_slang_bm3d
     }
     const dim3 grid((nx + 7) / 8, (ny + 1) / 2);
     mvg::Args a;
-    a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("src", src).val("a", ba);
+    a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("src", src);
+    if (fsrc)
+      a.ro("fsrc", fsrc);
+    a.val("a", ba);
     if (stats)
       a.rw("stats", stats);
     return mvg::dispatch(k, grid, dim3(128), st, a) == cudaSuccess ? 0 : -2;
