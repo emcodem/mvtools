@@ -11,7 +11,7 @@ This page covers the GPU part of this mvtools build (Vulkan by default; the func
 Until 2026-11-02 the mvtools2 GPU paths were switched on with a `gpu=true` parameter on MSuper, MAnalyse, ...; that
 parameter is gone. MSuper, MAnalyse and the other M* functions are the CPU filters, as upstream.
 
-This page describes what the functions do now (library API version 43). Design notes for developers:
+This page describes what the functions do now (library API version 44). Design notes for developers:
 `docs/dev/ARCHITECTURE.md`.
 
 ## Principles
@@ -90,6 +90,7 @@ Requirements:
   CudaQtgmcSharpLimit's `Sovs` is `sovs` (VapourSynth needs names that stay unique when the bridge unifies their case).
   Scripts that used the bridge's former fallback names (`arg1=`, `arg2=`, ...) for these functions must switch to the
   names or to positional arguments.
+  For GPU clips of VapourSynth R82 see "VapourSynth GPU clips" under CudaUpload / CudaDownload.
 - A GPU with Vulkan 1.3 (NVIDIA, AMD or Intel; for NVIDIA driver R525 or newer). A device that lacks a feature the kernels
   need counts as "no usable device". The first suitable device is used; `GpuDevice()` or `MVG_VK_DEVICE` picks another
   (see "Choosing the GPU"). Only for the local CUDA reference build: an NVIDIA GPU with compute capability 6.0 or newer
@@ -149,6 +150,8 @@ GpuDevice(log="stderr")     # keep the automatic / environment choice, only prin
   Listing does not fix the choice: `GpuDeviceList()` before `GpuDevice()` is fine.
 - `GpuDeviceList` also writes the list to stderr (ffmpeg and vspipe show it; stdout is left alone, it may carry the
   video).
+- Under VapourSynth R82 or newer the automatic choice of the Vulkan library is the discrete GPU with the most memory
+  (VapourSynth prefers that kind too). For sharing GPU clips with VapourSynth see "VapourSynth GPU clips".
 - VapourSynth: `core.mvpf.GpuDevice("02:00.0")` or `core.mvpf.GpuDevice("5090", log="stderr")` (the device is
   always a string there, so a part of the name or a PCI address; a device number is not possible, use the PCI address
   or the environment variable; a number given from Python, `GpuDevice(1)`, is taken as the text `"1"`, a name part) and
@@ -506,8 +509,57 @@ needed.
 
 #### CudaDownload(clip)
 
+Under VapourSynth it also has `vs_gpu` (int, default 0), see "VapourSynth GPU clips" below.
+
 Turns token frames into normal frames and lets normal frames of any format pass through (it never stops at creation).
 An evicted frame is made again by its producer. It stops with an error when a token is of another format than the clip, or when the GPU library is not loaded.
+
+#### VapourSynth GPU clips (R82 and newer)
+
+The pictures can pass between VapourSynth's GPU filters and the `Cuda*` filters without going through host memory:
+
+- `core.cuda.CudaUpload(gpu_clip)` takes a GPU clip.
+- `core.cuda.CudaDownload(clip, vs_gpu=1)` returns a GPU clip. Without `vs_gpu=1` it returns a CPU clip, as before.
+
+In both cases the picture is copied once on the GPU.
+
+```
+import vapoursynth as vs
+core = vs.core
+
+src = core.std.BlankClip(format=vs.YUV420P8, width=1920, height=1080)   # your source
+gpu = core.std.GPUUpload(src)
+gpu = core.std.BoxBlur(gpu, hradius=2, vradius=2)    # VapourSynth, on the GPU
+
+c = core.cuda.CudaUpload(gpu)                        # GPU clip in
+c = core.cuda.CudaRemoveGrain(c, 11)
+gpu = core.cuda.CudaDownload(c, vs_gpu=1)            # GPU clip out
+
+gpu = core.std.BoxBlur(gpu, hradius=1, vradius=1)    # VapourSynth, on the GPU
+gpu.set_output()
+```
+
+- **Only CudaUpload takes GPU clips.** Put it in front of the other `Cuda*` filters. If you give one of them a GPU clip,
+  VapourSynth inserts `std.GPUDownload` itself, and the picture goes through host memory.
+- **Mixing.** VapourSynth filters that combine the pictures of several clips need them all on the same side: all GPU or
+  all CPU.
+- **Output.** vspipe and other programs that use VapourSynth's script interface in the normal way get a CPU clip:
+  VapourSynth downloads a GPU output by itself. If CudaDownload is the last filter, leave `vs_gpu` out, which saves a
+  copy. To read pixels of a GPU clip in Python, add `std.GPUDownload` first.
+- **Needed:** VapourSynth R82 or newer and the Vulkan library (`mvtools_gpu`) next to `mvtools_vsbridge`. A VapourSynth
+  with a newer plugin API than 4.3 is not used this way either.
+- **When sharing is not possible** (see above, another GPU, or a format that is not listed below), the script still runs
+  through host memory, and each filter prints one message with the reason on stderr. `vs_gpu=1` then returns a CPU clip.
+  A script that needs to know can test `getattr(clip, "gpu_resident", False)`.
+- **Formats:** Gray and YUV 4:2:0, 4:2:2, 4:4:4, 8 to 16 bit integer. No RGB, float, 4:1:1 or 4:4:0.
+- **Same GPU.** VapourSynth and mvtools must use the same GPU. Normally nothing has to be set. To pick another one, set
+  both before the first GPU filter: `core.set_vulkan_device(index)` for VapourSynth, and `GpuDevice()` (see "Choosing
+  the GPU") or `MVG_VK_DEVICE` for mvtools. The two have their own device lists (`core.vulkan_devices`,
+  `GpuDeviceList()`), so a number in one need not be the same card in the other.
+- **GPU memory.** mvtools keeps VapourSynth's GPU memory blocks that it has opened, up to a quarter of the card's memory
+  (at least 1 GB). It tells VapourSynth about its GPU memory. `core.max_vram_cache_size` (MB) limits VapourSynth's own
+  GPU cache.
+- Not tested yet: Linux, and cards with little memory.
 
 ### AviSynth+ core
 
