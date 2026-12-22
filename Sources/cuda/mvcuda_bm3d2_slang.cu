@@ -24,6 +24,7 @@ namespace mvc_slang_bm3d
       float thr0;
       int min_dist;
       float thsad_dup;
+      float thr_u, thr_v, thr0_u, thr0_v;
     };
   }
 
@@ -39,7 +40,8 @@ namespace mvc_slang_bm3d
 
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
     float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap, float thsad,
-    unsigned *stats, bool pow2, int athr, float thr0, int min_dist, float thsad_dup, const float *fsrc)
+    unsigned *stats, bool pow2, int athr, float thr0, int min_dist, float thsad_dup, const float *fsrc,
+    const float *chroma)
   {
     const int s = block_step;
     const int nx = (width - 8 + 2 * s - 1) / s, ny = (height - 8 + 2 * s - 1) / s;
@@ -62,9 +64,46 @@ namespace mvc_slang_bm3d
     }
     const Bm3d2Args ba = { width, height, stride, thr, s, bm_range, radius, ps_num, ps_range, remap ? 1 : 0, nx, ny,
       tw, th, thsad > 0.0f ? thsad : 3.0e38f, pow2 ? 1 : 0, athr,
-      thr0 > 0.0f ? thr0 : thr, min_dist, thsad_dup };
+      thr0 > 0.0f ? thr0 : thr, min_dist, thsad_dup, chroma ? chroma[0] : 0.0f, chroma ? chroma[1] : 0.0f,
+      chroma ? (chroma[2] > 0.0f ? chroma[2] : chroma[0]) : 0.0f,
+      chroma ? (chroma[3] > 0.0f ? chroma[3] : chroma[1]) : 0.0f };
     mvg::Kernel k;
-    if (fsrc)
+    if (chroma)
+    {
+      // joint groups of a 4:4:4 clip: always with the admission (every listed entry passes when thSAD_nl is off)
+      const bool t = radius != 0;
+      if (fsrc)
+      {
+        if (group == 8)
+          k = stats ? (strip ? (t ? MVG_KERNEL(k_bm3d2_final_k8_t_c_s_b) : MVG_KERNEL(k_bm3d2_final_k8_c_s_b))
+                             : (t ? MVG_KERNEL(k_bm3d2_final_k8_t_c_s) : MVG_KERNEL(k_bm3d2_final_k8_c_s)))
+                    : (strip ? (t ? MVG_KERNEL(k_bm3d2_final_k8_t_c_b) : MVG_KERNEL(k_bm3d2_final_k8_c_b))
+                             : (t ? MVG_KERNEL(k_bm3d2_final_k8_t_c) : MVG_KERNEL(k_bm3d2_final_k8_c)));
+        else if (group == 16)
+          k = stats ? (strip ? (t ? MVG_KERNEL(k_bm3d2_final_k16_t_c_s_b) : MVG_KERNEL(k_bm3d2_final_k16_c_s_b))
+                             : (t ? MVG_KERNEL(k_bm3d2_final_k16_t_c_s) : MVG_KERNEL(k_bm3d2_final_k16_c_s)))
+                    : (strip ? (t ? MVG_KERNEL(k_bm3d2_final_k16_t_c_b) : MVG_KERNEL(k_bm3d2_final_k16_c_b))
+                             : (t ? MVG_KERNEL(k_bm3d2_final_k16_t_c) : MVG_KERNEL(k_bm3d2_final_k16_c)));
+        else
+          return -4;
+      }
+      else
+      {
+        if (group == 8)
+          k = stats ? (strip ? (t ? MVG_KERNEL(k_bm3d2_basic_k8_t_c_s_b) : MVG_KERNEL(k_bm3d2_basic_k8_c_s_b))
+                             : (t ? MVG_KERNEL(k_bm3d2_basic_k8_t_c_s) : MVG_KERNEL(k_bm3d2_basic_k8_c_s)))
+                    : (strip ? (t ? MVG_KERNEL(k_bm3d2_basic_k8_t_c_b) : MVG_KERNEL(k_bm3d2_basic_k8_c_b))
+                             : (t ? MVG_KERNEL(k_bm3d2_basic_k8_t_c) : MVG_KERNEL(k_bm3d2_basic_k8_c)));
+        else if (group == 16)
+          k = stats ? (strip ? (t ? MVG_KERNEL(k_bm3d2_basic_k16_t_c_s_b) : MVG_KERNEL(k_bm3d2_basic_k16_c_s_b))
+                             : (t ? MVG_KERNEL(k_bm3d2_basic_k16_t_c_s) : MVG_KERNEL(k_bm3d2_basic_k16_c_s)))
+                    : (strip ? (t ? MVG_KERNEL(k_bm3d2_basic_k16_t_c_b) : MVG_KERNEL(k_bm3d2_basic_k16_c_b))
+                             : (t ? MVG_KERNEL(k_bm3d2_basic_k16_t_c) : MVG_KERNEL(k_bm3d2_basic_k16_c)));
+        else
+          return -4;
+      }
+    }
+    else if (fsrc)
     {
       // the final step: always with the admission (every listed entry passes when thSAD_nl is off)
       if (group == 8 && !stats)

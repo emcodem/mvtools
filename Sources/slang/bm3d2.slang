@@ -78,6 +78,8 @@ struct Bm3d2Args
     int min_dist;              // ADMIT: same-frame members at least this far apart (max(|dx|, |dy|)); <= 1: off
     float thsad_dup;           // ADMIT + TEMPORAL: temporal matches of the reference with SAD <= this are demoted
                                // behind every other entry (thSAD_dup, float sample units); 0: off
+    float thr_u, thr_v;        // CHROMA: thr of the U and V planes (0: plane not filtered; thr 0: Y not filtered)
+    float thr0_u, thr0_v;      // CHROMA: thr0 of the U and V planes
 };
 
 groupshared float b2_u[B2_UNION];             // phase 1-2: tile, 2-3: team lists, 5: group data
@@ -719,15 +721,16 @@ float b2_wiener_any<let K : int, let LOGK : int>(int rl, int pos, float s2, int 
     return gs;
 }
 
-// step 5 of the final step: the groups of the 16 references (positions b2_gp[lbase ..], sizes b2_gn with ADMIT)
+// step 5 of the final step: the groups of the 16 references (positions b2_gp[lbase ..], sizes b2_gn with ADMIT); sb:
+// offset of the filtered plane in src / fsrc, rb: in res_hi / res_lo (CHROMA; else 0); thr: the Wiener sigma
 void b2_wiener_filter<let K : int, let LOGK : int, let ADMIT : bool>(int tid, int bx, int by,
     RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo, StructuredBuffer<float> src,
-    StructuredBuffer<float> fsrc, int lbase, int radius, Bm3d2Args a)
+    StructuredBuffer<float> fsrc, int lbase, int radius, Bm3d2Args a, int sb, int rb, float thr)
 {
     const int width = a.width, height = a.height, stride = a.stride, s = a.block_step;
     const int plane = height * stride;
     const int R = B2_WNS / K;
-    const float s2 = a.thr * a.thr;
+    const float s2 = thr * thr;
     for (int b0 = 0; b0 < B2_REFS; b0 += R)
     {
         // a. rows of both groups: task = (member slot, row); slots below B2_WNS from src, the others from fsrc
@@ -740,7 +743,7 @@ void b2_wiener_filter<let K : int, let LOGK : int, let ADMIT : bool>(int tid, in
             if (!ADMIT || (sl & (K - 1)) < b2_gn[b0 + sl / K])
             {
                 const uint p = b2_gp[lbase + b0 * K + sl];
-                const int sp = b2_pz(p) * plane + (b2_py(p) + row) * stride + b2_px(p);
+                const int sp = sb + b2_pz(p) * plane + (b2_py(p) + row) * stride + b2_px(p);
                 float v[8];
                 [ForceUnroll]
                 for (int k = 0; k < 8; ++k)
@@ -851,8 +854,8 @@ void b2_wiener_filter<let K : int, let LOGK : int, let ADMIT : bool>(int tid, in
                 if ((row == 0) & (tkx < a.nx) & (tky < a.ny))
                 {
                     const uint p = b2_gp[lbase + b0 * K + sl];
-                    const int o = b2_out(p, a.remap != 0, radius, min(tkx * s, width - 8), min(tky * s, height - 8),
-                        a.ps_range, plane, stride);
+                    const int o = rb + b2_out(p, a.remap != 0, radius, min(tkx * s, width - 8),
+                        min(tky * s, height - 8), a.ps_range, plane, stride);
                     b2_acc(res_hi, res_lo, o + plane, w);
                 }
             }
@@ -871,7 +874,7 @@ void b2_wiener_filter<let K : int, let LOGK : int, let ADMIT : bool>(int tid, in
             if ((tkx < a.nx) & (tky < a.ny))
             {
                 const uint p = b2_gp[lbase + b0 * K + sl];
-                const int o = b2_out(p, a.remap != 0, radius, min(tkx * s, width - 8), min(tky * s, height - 8),
+                const int o = rb + b2_out(p, a.remap != 0, radius, min(tkx * s, width - 8), min(tky * s, height - 8),
                     a.ps_range, plane, stride);
                 b2_acc(res_hi, res_lo, o + row * stride + k, b2_u[(B2_WNS + sl) * B2_GSTR + row * 8 + k]);
             }
@@ -881,9 +884,14 @@ void b2_wiener_filter<let K : int, let LOGK : int, let ADMIT : bool>(int tid, in
 }
 
 // FINAL (the final step, Wiener filtering): src holds the basic estimate (block matching, admission and the pilot
-// groups all use it), fsrc the noisy frames that are filtered (b2_wiener_filter); the basic step reads src only
+// groups all use it), fsrc the noisy frames that are filtered (b2_wiener_filter); the basic step reads src only.
+// CHROMA (the three planes of a 4:4:4 clip): src (and fsrc) hold [3][2 * radius + 1][height][stride], res_hi / res_lo
+// [3][2 * radius + 1][2][height][stride]; the groups are found on Y only (plane 0: matching, admission, statistics),
+// then every plane with a threshold above 0 (a.thr, a.thr_u, a.thr_v; a.thr0 / thr0_u / thr0_v for the group-mean
+// slice) filters its own blocks at the group's positions with its own threshold and aggregation weight into its own
+// slice of res_hi / res_lo. The statistics count the groups once (KEPT: the Y plane's coefficients).
 void bm3d2_core<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bool, let STATS : bool, let STRIP : bool,
-    let FINAL : bool, S : IB2Stats>(
+    let FINAL : bool, let CHROMA : bool, S : IB2Stats>(
     int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo,
     StructuredBuffer<float> src, StructuredBuffer<float> fsrc, Bm3d2Args a, S st)
 {
@@ -1280,183 +1288,205 @@ void bm3d2_core<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
 
     // 5. group filtering, R references per batch
     const int lbase = cur * B2_REFS * K;
+    // CHROMA: floats per plane of src / fsrc (res_hi / res_lo: twice that)
+    const int psrc = (2 * a.radius + 1) * plane;
     if (FINAL)
     {
-        b2_wiener_filter<K, LOGK, ADMIT>(tid, bx, by, res_hi, res_lo, src, fsrc, lbase, radius, a);
+        if (CHROMA)
+        {
+            for (int q = 0; q < 3; ++q)
+            {
+                const float wt = q == 0 ? a.thr : q == 1 ? a.thr_u : a.thr_v;
+                if (wt > 0.0f)
+                    b2_wiener_filter<K, LOGK, ADMIT>(tid, bx, by, res_hi, res_lo, src, fsrc, lbase, radius, a,
+                        q * psrc, 2 * q * psrc, wt);
+            }
+        }
+        else
+            b2_wiener_filter<K, LOGK, ADMIT>(tid, bx, by, res_hi, res_lo, src, fsrc, lbase, radius, a, 0, 0, a.thr);
         if (STATS && tid < B2_NSTAT && b2_st[tid] != 0u)
             st.add(tid, b2_st[tid]);
         return;
     }
     const int R = B2_PATCHES / K;
-    const float thr = a.thr;
-    for (int b0 = 0; b0 < B2_REFS; b0 += R)
+    for (int q = 0; q < (CHROMA ? 3 : 1); ++q)
     {
-        if (tid < R)
-            b2_cnt[tid] = 0;
-        // a. rows: task = (member slot, row)
-        [ForceUnroll]
-        for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
+        // the plane's thresholds, its offsets in src (sb) and in res_hi / res_lo (rb); KEPT counts Y only
+        const float thr = !CHROMA || q == 0 ? a.thr : q == 1 ? a.thr_u : a.thr_v;
+        const float thr0 = !CHROMA || q == 0 ? a.thr0 : q == 1 ? a.thr0_u : a.thr0_v;
+        const int sb = CHROMA ? q * psrc : 0, rb = CHROMA ? 2 * q * psrc : 0;
+        const bool kstat = q == 0;
+        if (CHROMA && !(thr > 0.0f))
+            continue;
+        for (int b0 = 0; b0 < B2_REFS; b0 += R)
         {
-            const int task = tid + B2_WG * i;
-            const int slot = task >> 3, row = task & 7;
-            if (!ADMIT || (slot & (K - 1)) < b2_gn[b0 + slot / K])
-            {
-                const uint p = b2_gp[lbase + b0 * K + slot];
-                const int sp = b2_pz(p) * plane + (b2_py(p) + row) * stride + b2_px(p);
-                float v[8];
-                [ForceUnroll]
-                for (int k = 0; k < 8; ++k)
-                    v[k] = src[sp + k];
-                b2_dct_fwd(v);
-                [ForceUnroll]
-                for (int k = 0; k < 8; ++k)
-                    b2_u[slot * B2_GSTR + row * 8 + k] = v[k];
-            }
-        }
-        GroupMemoryBarrierWithGroupSync();
-        // b. columns
-        [ForceUnroll]
-        for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
-        {
-            const int task = tid + B2_WG * i;
-            const int slot = task >> 3, col = task & 7;
-            if (!ADMIT || (slot & (K - 1)) < b2_gn[b0 + slot / K])
-            {
-                float v[8];
-                [ForceUnroll]
-                for (int k = 0; k < 8; ++k)
-                    v[k] = b2_u[slot * B2_GSTR + k * 8 + col];
-                b2_dct_fwd(v);
-                [ForceUnroll]
-                for (int k = 0; k < 8; ++k)
-                    b2_u[slot * B2_GSTR + k * 8 + col] = v[k];
-            }
-        }
-        GroupMemoryBarrierWithGroupSync();
-        // c. 3rd dimension: task = (reference of the batch, coefficient position)
-        [ForceUnroll]
-        for (int i = 0; i < R * 64 / B2_WG; ++i)
-        {
-            const int task = tid + B2_WG * i;
-            const int r = task >> 6, pos = task & 63;
-            if (ADMIT)
-            {
-                const int n = b2_gn[b0 + r];
-                const float gt = b2_athr(thr, a.athr, n, K), gt0 = b2_athr(a.thr0, a.athr, n, K);
-                int kept = 1;
-                if (!b2_is_pow2(n))
-                    kept = b2_haar_any_thr<K, LOGK, K>(r, pos, gt, gt0, n);
-                else if (K > 8 && n == 16)
-                    kept = b2_haar_thr<16, 4, K>(r, pos, gt, gt0);
-                else if (n == 8)
-                    kept = b2_haar_thr<8, 3, K>(r, pos, gt, gt0);
-                else if (n == 4)
-                    kept = b2_haar_thr<4, 2, K>(r, pos, gt, gt0);
-                else if (n == 2)
-                    kept = b2_haar_thr<2, 1, K>(r, pos, gt, gt0);
-                else
-                    kept = b2_haar_thr<1, 0, K>(r, pos, gt, gt0);
-                InterlockedAdd(b2_cnt[r], kept);
-            }
-            else
-            {
-            float v[K];
+            if (tid < R)
+                b2_cnt[tid] = 0;
+            // a. rows: task = (member slot, row)
             [ForceUnroll]
-            for (int m = 0; m < K; ++m)
-                v[m] = b2_u[(r * K + m) * B2_GSTR + pos];
-            b2_haar_fwd<K, LOGK>(v);
-            const float gt = b2_athr(thr, a.athr, K, K), gt0 = b2_athr(a.thr0, a.athr, K, K);
-            int kept = 0;
-            [ForceUnroll]
-            for (int m = 0; m < K; ++m)
+            for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
             {
-                const bool keep = abs(v[m]) >= (m == 0 ? gt0 : gt) || (m == 0 && pos == 0);
-                v[m] = keep ? v[m] : 0.0f;
-                kept += keep ? 1 : 0;
-            }
-            b2_haar_inv<K, LOGK>(v);
-            [ForceUnroll]
-            for (int m = 0; m < K; ++m)
-                b2_u[(r * K + m) * B2_GSTR + pos] = v[m];
-            InterlockedAdd(b2_cnt[r], kept);
-            }
-        }
-        GroupMemoryBarrierWithGroupSync();
-        if (STATS && tid < R)
-        {
-            const int rteam = b0 + tid;
-            if ((bx * 8 + (rteam & 7) < a.nx) & (by * 2 + (rteam >> 3) < a.ny))
-                InterlockedAdd(b2_st[B2_ST_KEPT], uint(b2_cnt[tid]));
-        }
-        // d. inverse columns
-        [ForceUnroll]
-        for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
-        {
-            const int task = tid + B2_WG * i;
-            const int slot = task >> 3, col = task & 7;
-            if (!ADMIT || (slot & (K - 1)) < b2_gn[b0 + slot / K])
-            {
-                float v[8];
-                [ForceUnroll]
-                for (int k = 0; k < 8; ++k)
-                    v[k] = b2_u[slot * B2_GSTR + k * 8 + col];
-                b2_dct_inv(v);
-                [ForceUnroll]
-                for (int k = 0; k < 8; ++k)
-                    b2_u[slot * B2_GSTR + k * 8 + col] = v[k];
-            }
-        }
-        GroupMemoryBarrierWithGroupSync();
-        // e. inverse rows, weighting (the weighted rows go back to group-shared memory); the weight once per patch, at
-        // its top-left sample (k_bm3d2_acc spreads it over the 8x8)
-        [ForceUnroll]
-        for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
-        {
-            const int task = tid + B2_WG * i;
-            const int slot = task >> 3, row = task & 7;
-            if (!ADMIT || (slot & (K - 1)) < b2_gn[b0 + slot / K])
-            {
-                float v[8];
-                [ForceUnroll]
-                for (int k = 0; k < 8; ++k)
-                    v[k] = b2_u[slot * B2_GSTR + row * 8 + k];
-                b2_dct_inv(v);
-                const float w = b2_aweight(1.0f / float(b2_cnt[slot / K]), a.athr, ADMIT ? b2_gn[b0 + slot / K] : K, K);
-                [ForceUnroll]
-                for (int k = 0; k < 8; ++k)
-                    b2_u[slot * B2_GSTR + row * 8 + k] = w * v[k];
-                const int rteam = b0 + slot / K;
-                const int tkx = bx * 8 + (rteam & 7), tky = by * 2 + (rteam >> 3);
-                if ((row == 0) & (tkx < a.nx) & (tky < a.ny))
+                const int task = tid + B2_WG * i;
+                const int slot = task >> 3, row = task & 7;
+                if (!ADMIT || (slot & (K - 1)) < b2_gn[b0 + slot / K])
                 {
                     const uint p = b2_gp[lbase + b0 * K + slot];
-                    const int o = b2_out(p, a.remap != 0, radius, min(tkx * s, width - 8), min(tky * s, height - 8),
-                        a.ps_range, plane, stride);
-                    b2_acc(res_hi, res_lo, o + plane, w);
+                    const int sp = sb + b2_pz(p) * plane + (b2_py(p) + row) * stride + b2_px(p);
+                    float v[8];
+                    [ForceUnroll]
+                    for (int k = 0; k < 8; ++k)
+                        v[k] = src[sp + k];
+                    b2_dct_fwd(v);
+                    [ForceUnroll]
+                    for (int k = 0; k < 8; ++k)
+                        b2_u[slot * B2_GSTR + row * 8 + k] = v[k];
                 }
             }
-        }
-        GroupMemoryBarrierWithGroupSync();
-        // f. aggregation: task = (member slot, row, column), so that 8 neighbouring threads add one row of 8 samples
-        // (few memory sectors per atomic instruction)
-        [ForceUnroll]
-        for (int i = 0; i < B2_PATCHES * 64 / B2_WG; ++i)
-        {
-            const int task = tid + B2_WG * i;
-            const int slot = task >> 6, row = (task >> 3) & 7, k = task & 7;
-            if (ADMIT && (slot & (K - 1)) >= b2_gn[b0 + slot / K])
-                continue;
-            const int rteam = b0 + slot / K;
-            const int tkx = bx * 8 + (rteam & 7), tky = by * 2 + (rteam >> 3);
-            if ((tkx < a.nx) & (tky < a.ny))
+            GroupMemoryBarrierWithGroupSync();
+            // b. columns
+            [ForceUnroll]
+            for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
             {
-                const uint p = b2_gp[lbase + b0 * K + slot];
-                const int o = b2_out(p, a.remap != 0, radius, min(tkx * s, width - 8), min(tky * s, height - 8),
-                    a.ps_range, plane, stride);
-                b2_acc(res_hi, res_lo, o + row * stride + k, b2_u[slot * B2_GSTR + row * 8 + k]);
+                const int task = tid + B2_WG * i;
+                const int slot = task >> 3, col = task & 7;
+                if (!ADMIT || (slot & (K - 1)) < b2_gn[b0 + slot / K])
+                {
+                    float v[8];
+                    [ForceUnroll]
+                    for (int k = 0; k < 8; ++k)
+                        v[k] = b2_u[slot * B2_GSTR + k * 8 + col];
+                    b2_dct_fwd(v);
+                    [ForceUnroll]
+                    for (int k = 0; k < 8; ++k)
+                        b2_u[slot * B2_GSTR + k * 8 + col] = v[k];
+                }
             }
+            GroupMemoryBarrierWithGroupSync();
+            // c. 3rd dimension: task = (reference of the batch, coefficient position)
+            [ForceUnroll]
+            for (int i = 0; i < R * 64 / B2_WG; ++i)
+            {
+                const int task = tid + B2_WG * i;
+                const int r = task >> 6, pos = task & 63;
+                if (ADMIT)
+                {
+                    const int n = b2_gn[b0 + r];
+                    const float gt = b2_athr(thr, a.athr, n, K), gt0 = b2_athr(thr0, a.athr, n, K);
+                    int kept = 1;
+                    if (!b2_is_pow2(n))
+                        kept = b2_haar_any_thr<K, LOGK, K>(r, pos, gt, gt0, n);
+                    else if (K > 8 && n == 16)
+                        kept = b2_haar_thr<16, 4, K>(r, pos, gt, gt0);
+                    else if (n == 8)
+                        kept = b2_haar_thr<8, 3, K>(r, pos, gt, gt0);
+                    else if (n == 4)
+                        kept = b2_haar_thr<4, 2, K>(r, pos, gt, gt0);
+                    else if (n == 2)
+                        kept = b2_haar_thr<2, 1, K>(r, pos, gt, gt0);
+                    else
+                        kept = b2_haar_thr<1, 0, K>(r, pos, gt, gt0);
+                    InterlockedAdd(b2_cnt[r], kept);
+                }
+                else
+                {
+                float v[K];
+                [ForceUnroll]
+                for (int m = 0; m < K; ++m)
+                    v[m] = b2_u[(r * K + m) * B2_GSTR + pos];
+                b2_haar_fwd<K, LOGK>(v);
+                const float gt = b2_athr(thr, a.athr, K, K), gt0 = b2_athr(thr0, a.athr, K, K);
+                int kept = 0;
+                [ForceUnroll]
+                for (int m = 0; m < K; ++m)
+                {
+                    const bool keep = abs(v[m]) >= (m == 0 ? gt0 : gt) || (m == 0 && pos == 0);
+                    v[m] = keep ? v[m] : 0.0f;
+                    kept += keep ? 1 : 0;
+                }
+                b2_haar_inv<K, LOGK>(v);
+                [ForceUnroll]
+                for (int m = 0; m < K; ++m)
+                    b2_u[(r * K + m) * B2_GSTR + pos] = v[m];
+                InterlockedAdd(b2_cnt[r], kept);
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (STATS && kstat && tid < R)
+            {
+                const int rteam = b0 + tid;
+                if ((bx * 8 + (rteam & 7) < a.nx) & (by * 2 + (rteam >> 3) < a.ny))
+                    InterlockedAdd(b2_st[B2_ST_KEPT], uint(b2_cnt[tid]));
+            }
+            // d. inverse columns
+            [ForceUnroll]
+            for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
+            {
+                const int task = tid + B2_WG * i;
+                const int slot = task >> 3, col = task & 7;
+                if (!ADMIT || (slot & (K - 1)) < b2_gn[b0 + slot / K])
+                {
+                    float v[8];
+                    [ForceUnroll]
+                    for (int k = 0; k < 8; ++k)
+                        v[k] = b2_u[slot * B2_GSTR + k * 8 + col];
+                    b2_dct_inv(v);
+                    [ForceUnroll]
+                    for (int k = 0; k < 8; ++k)
+                        b2_u[slot * B2_GSTR + k * 8 + col] = v[k];
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+            // e. inverse rows, weighting (the weighted rows go back to group-shared memory); the weight once per patch, at
+            // its top-left sample (k_bm3d2_acc spreads it over the 8x8)
+            [ForceUnroll]
+            for (int i = 0; i < B2_PATCHES * 8 / B2_WG; ++i)
+            {
+                const int task = tid + B2_WG * i;
+                const int slot = task >> 3, row = task & 7;
+                if (!ADMIT || (slot & (K - 1)) < b2_gn[b0 + slot / K])
+                {
+                    float v[8];
+                    [ForceUnroll]
+                    for (int k = 0; k < 8; ++k)
+                        v[k] = b2_u[slot * B2_GSTR + row * 8 + k];
+                    b2_dct_inv(v);
+                    const float w = b2_aweight(1.0f / float(b2_cnt[slot / K]), a.athr, ADMIT ? b2_gn[b0 + slot / K] : K, K);
+                    [ForceUnroll]
+                    for (int k = 0; k < 8; ++k)
+                        b2_u[slot * B2_GSTR + row * 8 + k] = w * v[k];
+                    const int rteam = b0 + slot / K;
+                    const int tkx = bx * 8 + (rteam & 7), tky = by * 2 + (rteam >> 3);
+                    if ((row == 0) & (tkx < a.nx) & (tky < a.ny))
+                    {
+                        const uint p = b2_gp[lbase + b0 * K + slot];
+                        const int o = rb + b2_out(p, a.remap != 0, radius, min(tkx * s, width - 8), min(tky * s, height - 8),
+                            a.ps_range, plane, stride);
+                        b2_acc(res_hi, res_lo, o + plane, w);
+                    }
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+            // f. aggregation: task = (member slot, row, column), so that 8 neighbouring threads add one row of 8 samples
+            // (few memory sectors per atomic instruction)
+            [ForceUnroll]
+            for (int i = 0; i < B2_PATCHES * 64 / B2_WG; ++i)
+            {
+                const int task = tid + B2_WG * i;
+                const int slot = task >> 6, row = (task >> 3) & 7, k = task & 7;
+                if (ADMIT && (slot & (K - 1)) >= b2_gn[b0 + slot / K])
+                    continue;
+                const int rteam = b0 + slot / K;
+                const int tkx = bx * 8 + (rteam & 7), tky = by * 2 + (rteam >> 3);
+                if ((tkx < a.nx) & (tky < a.ny))
+                {
+                    const uint p = b2_gp[lbase + b0 * K + slot];
+                    const int o = rb + b2_out(p, a.remap != 0, radius, min(tkx * s, width - 8), min(tky * s, height - 8),
+                        a.ps_range, plane, stride);
+                    b2_acc(res_hi, res_lo, o + row * stride + k, b2_u[slot * B2_GSTR + row * 8 + k]);
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
         }
-        GroupMemoryBarrierWithGroupSync();
     }
     if (STATS && tid < B2_NSTAT && b2_st[tid] != 0u)
         st.add(tid, b2_st[tid]);
@@ -1468,7 +1498,15 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
     int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo,
     StructuredBuffer<float> src, Bm3d2Args a, S st)
 {
-    bm3d2_core<K, LOGK, TEMPORAL, ADMIT, STATS, STRIP, false, S>(tid, bx, by, res_hi, res_lo, src, src, a, st);
+    bm3d2_core<K, LOGK, TEMPORAL, ADMIT, STATS, STRIP, false, false, S>(tid, bx, by, res_hi, res_lo, src, src, a, st);
+}
+
+// the basic step on the three planes of a 4:4:4 clip (CHROMA, see bm3d2_core)
+void bm3d2_body_c<let K : int, let LOGK : int, let TEMPORAL : bool, let STATS : bool, let STRIP : bool, S : IB2Stats>(
+    int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo,
+    StructuredBuffer<float> src, Bm3d2Args a, S st)
+{
+    bm3d2_core<K, LOGK, TEMPORAL, true, STATS, STRIP, false, true, S>(tid, bx, by, res_hi, res_lo, src, src, a, st);
 }
 
 // ---- accumulation of one frame slice: estimates hi + lo, weights spread from the patch positions over 8x8 ---------
@@ -1823,7 +1861,7 @@ void k_bm3d2_final_k8(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, unifo
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
     uniform Bm3d2Args a)
 {
-    bm3d2_core<8, 3, false, true, false, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<8, 3, false, true, false, false, true, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1831,7 +1869,7 @@ void k_bm3d2_final_k8_t(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uni
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
     uniform Bm3d2Args a)
 {
-    bm3d2_core<8, 3, true, true, false, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<8, 3, true, true, false, false, true, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1839,7 +1877,7 @@ void k_bm3d2_final_k16(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, unif
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
     uniform Bm3d2Args a)
 {
-    bm3d2_core<16, 4, false, true, false, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<16, 4, false, true, false, false, true, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1847,7 +1885,7 @@ void k_bm3d2_final_k16_t(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, un
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
     uniform Bm3d2Args a)
 {
-    bm3d2_core<16, 4, true, true, false, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<16, 4, true, true, false, false, true, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1855,7 +1893,7 @@ void k_bm3d2_final_k8_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uni
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
     uniform Bm3d2Args a)
 {
-    bm3d2_core<8, 3, false, true, false, true, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<8, 3, false, true, false, true, true, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1863,7 +1901,7 @@ void k_bm3d2_final_k8_t_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, u
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
     uniform Bm3d2Args a)
 {
-    bm3d2_core<8, 3, true, true, false, true, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<8, 3, true, true, false, true, true, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1871,7 +1909,7 @@ void k_bm3d2_final_k16_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, un
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
     uniform Bm3d2Args a)
 {
-    bm3d2_core<16, 4, false, true, false, true, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<16, 4, false, true, false, true, true, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1879,7 +1917,7 @@ void k_bm3d2_final_k16_t_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform RWStructuredBuffer<float> res_hi, uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src,
     uniform StructuredBuffer<float> fsrc, uniform Bm3d2Args a)
 {
-    bm3d2_core<16, 4, true, true, false, true, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<16, 4, true, true, false, true, true, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1889,7 +1927,7 @@ void k_bm3d2_final_k8_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uni
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_core<8, 3, false, true, true, false, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<8, 3, false, true, true, false, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1899,7 +1937,7 @@ void k_bm3d2_final_k8_t_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, u
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_core<8, 3, true, true, true, false, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<8, 3, true, true, true, false, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1909,7 +1947,7 @@ void k_bm3d2_final_k16_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, un
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_core<16, 4, false, true, true, false, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<16, 4, false, true, true, false, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1919,7 +1957,7 @@ void k_bm3d2_final_k16_t_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_core<16, 4, true, true, true, false, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<16, 4, true, true, true, false, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1929,7 +1967,7 @@ void k_bm3d2_final_k8_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, u
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_core<8, 3, false, true, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<8, 3, false, true, true, true, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1939,7 +1977,7 @@ void k_bm3d2_final_k8_t_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_core<8, 3, true, true, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<8, 3, true, true, true, true, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1949,7 +1987,7 @@ void k_bm3d2_final_k16_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_core<16, 4, false, true, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<16, 4, false, true, true, true, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1959,7 +1997,315 @@ void k_bm3d2_final_k16_t_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_core<16, 4, true, true, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+    bm3d2_core<16, 4, true, true, true, true, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, st);
+}
+
+// chroma variants (_c, joint groups of a 4:4:4 clip, see bm3d2_core): k_bm3d2_basic_k<K>[_t]_c[_s][_b] and
+// k_bm3d2_final_k<K>[_t]_c[_s][_b]; always with the group admission (a.thsad above every SAD when thSAD_nl is off),
+// buffers as bm3d2_core describes for CHROMA. grid ((nx + 7) / 8, (ny + 1) / 2) of the Y plane
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_c(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body_c<8, 3, false, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_c_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body_c<8, 3, false, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_c_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body_c<8, 3, false, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_c_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body_c<8, 3, false, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_t_c(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body_c<8, 3, true, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_t_c_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body_c<8, 3, true, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_t_c_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body_c<8, 3, true, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_t_c_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body_c<8, 3, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_c(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body_c<16, 4, false, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_c_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body_c<16, 4, false, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_c_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body_c<16, 4, false, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_c_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body_c<16, 4, false, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_t_c(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body_c<16, 4, true, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_t_c_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body_c<16, 4, true, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_t_c_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body_c<16, 4, true, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_t_c_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body_c<16, 4, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo, src, a,
+        st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k8_c(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a)
+{
+    bm3d2_core<8, 3, false, true, false, false, true, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k8_c_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a)
+{
+    bm3d2_core<8, 3, false, true, false, true, true, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k8_c_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_core<8, 3, false, true, true, false, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k8_c_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_core<8, 3, false, true, true, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k8_t_c(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a)
+{
+    bm3d2_core<8, 3, true, true, false, false, true, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k8_t_c_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a)
+{
+    bm3d2_core<8, 3, true, true, false, true, true, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k8_t_c_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_core<8, 3, true, true, true, false, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k8_t_c_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_core<8, 3, true, true, true, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k16_c(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a)
+{
+    bm3d2_core<16, 4, false, true, false, false, true, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k16_c_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a)
+{
+    bm3d2_core<16, 4, false, true, false, true, true, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k16_c_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_core<16, 4, false, true, true, false, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k16_c_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_core<16, 4, false, true, true, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k16_t_c(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a)
+{
+    bm3d2_core<16, 4, true, true, false, false, true, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k16_t_c_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a)
+{
+    bm3d2_core<16, 4, true, true, false, true, true, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k16_t_c_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_core<16, 4, true, true, true, false, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
+        src, fsrc, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_final_k16_t_c_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform StructuredBuffer<float> fsrc,
+    uniform Bm3d2Args a, uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_core<16, 4, true, true, true, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi, res_lo,
         src, fsrc, a, st);
 }
 

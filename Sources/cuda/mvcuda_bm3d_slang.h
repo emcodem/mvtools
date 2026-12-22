@@ -33,6 +33,11 @@ namespace mvc_slang_bm3d
   // fsrc (or null): the final step (Wiener filtering, the k_bm3d2_final_* kernels): src is the basic estimate (block
   // matching, admission, pilot groups), fsrc the noisy frames (same layout) that are filtered; thr is then the Wiener
   // sigma on the orthonormal coefficients; athr and thr0 do not apply; the kept count of the statistics stays 0.
+  // chroma (or null): the three planes of a 4:4:4 clip in one launch (the _c variants, always with the admission):
+  // src / fsrc hold [3][2 * radius + 1][height][stride], res_hi / res_lo [3][2 * radius + 1][2][height][stride]; the
+  // groups are found on Y, every plane filters its own blocks at the group positions; thr / thr0 are Y's, chroma[0..3]
+  // = thr of U, thr of V, thr0 of U, thr0 of V (a thr of 0: the plane is not filtered, Y's too); the statistics count
+  // the groups once, the kept coefficients of Y.
   constexpr int bm3d2_tile_cap = 128 * 65 - 128 * 16 * 2;
   constexpr int bm3d2_nstat = 20;
   int bm3d2_tile_floats(int block_step, int bm_range);
@@ -40,7 +45,7 @@ namespace mvc_slang_bm3d
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
     float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap,
     float thsad = 0.0f, unsigned *stats = nullptr, bool pow2 = false, int athr = 0, float thr0 = 0.0f,
-    int min_dist = 0, float thsad_dup = 0.0f, const float *fsrc = nullptr);
+    int min_dist = 0, float thsad_dup = 0.0f, const float *fsrc = nullptr, const float *chroma = nullptr);
   // acc ([2][height][stride]) += the frame slice at element offset off of res_hi / res_lo (estimates hi + lo; the
   // weights spread from the patch positions over their 8x8 samples)
   int bm3d2_acc(cudaStream_t st, float *acc, const float *res_hi, const float *res_lo, int off, int width, int height,

@@ -2,7 +2,7 @@
 // kernel per centre frame (Sources/slang/bm3d.slang, the kernel of VapourSynth-BM3DCUDA), and the temporal aggregation
 // of the estimates into output frames (bm3d_io.slang). The float conversion and back equal AviSynth+ ConvertBits(32)
 // and ConvertBits(bits) (same range, no dither), so the result equals ConvertBits(32), the float filter and its
-// VAggregate, ConvertBits(bits). Engine 2 (basic and final step, no chroma group) runs the portable kernel instead
+// VAggregate, ConvertBits(bits). Engine 2 (basic and final step, chroma groups too) runs the portable kernel instead
 // (Sources/slang/bm3d2.slang: Haar 3rd dimension, group 8 or 16, deterministic split pre-rounding, optional remap of
 // all members into the centre frame); the rest is shared.
 //
@@ -252,6 +252,8 @@ namespace
     const int win = window();
     const int refs = p_.final_ ? 2 : 1;
     auto frame = [&](int o, int z) { return ring_ + (static_cast<size_t>(o) * win + slots[z]) * frame_floats_; };
+    if (stats_ && cudaMemsetAsync(stats_, 0, stats_bytes, st) != cudaSuccess)
+      return -2;
     if (p_.chroma)
     {
       const size_t n = static_cast<size_t>(f_.height) * stride_;
@@ -263,12 +265,24 @@ namespace
               return -2;
       if (cudaMemsetAsync(res_, 0, 3 * static_cast<size_t>(win) * 2 * n * sizeof(float), st) != cudaSuccess)
         return -2;
+      if (p_.engine == 2)
+      {
+        // one launch for the three planes: groups found on Y (matching parameters of Y), every processed plane
+        // filtered with its own threshold; final step: matched on the reference clip (second half of win_), the clip
+        // (first half) filtered
+        if (cudaMemsetAsync(res_lo_, 0, 3 * static_cast<size_t>(win) * 2 * n * sizeof(float), st) != cudaSuccess)
+          return -2;
+        const float thc[4] = { processed(1) ? thr_[1] : 0.0f, processed(2) ? thr_[2] : 0.0f, thr0_[1], thr0_[2] };
+        const float *msrc = p_.final_ ? win_ + 3 * static_cast<size_t>(win) * n : win_;
+        return mvc_slang_bm3d::bm3d2(st, res_, res_lo_, msrc, f_.width, f_.height, stride_,
+          processed(0) ? thr_[0] : 0.0f, p_.block_step[0], p_.bm_range[0], p_.radius, p_.ps_num[0], p_.ps_range[0],
+          p_.group, p_.remap != 0, p_.thsad_nl / 255.0f, stats_, p_.pow2 != 0, p_.athr, thr0_[0], p_.min_dist,
+          p_.thsad_dup / 255.0f, p_.final_ ? win_ : nullptr, thc);
+      }
       return mvc_slang_bm3d::bm3d(st, res_, win_, f_.width, f_.height, stride_, sigma_k_[0], p_.block_step[0],
         p_.bm_range[0], p_.radius, p_.ps_num[0], p_.ps_range[0], true, sigma_k_[1], sigma_k_[2], p_.final_ != 0,
         extractor_);
     }
-    if (stats_ && cudaMemsetAsync(stats_, 0, stats_bytes, st) != cudaSuccess)
-      return -2;
     for (int q = 0; q < f_.planes; ++q)
     {
       if (!processed(q))
@@ -374,12 +388,14 @@ extern "C" void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrame
     return nullptr;
   if (p->engine == 2)
   {
-    // engine 2: basic and final step, planes on their own, group 8 / 16, a search strip of one window row that fits,
-    // positions in 13 bits
-    if (p->chroma || (p->group != 8 && p->group != 16) || f->width > 8192 || f->height > 8192)
+    // engine 2: basic and final step, planes on their own or (chroma) the three planes of a 4:4:4 clip with the
+    // groups of Y, group 8 / 16, a search strip of one window row that fits, positions in 13 bits
+    if ((p->group != 8 && p->group != 16) || f->width > 8192 || f->height > 8192)
+      return nullptr;
+    if (p->chroma && (f->planes != 3 || f->x_ratio_uv != 1 || f->y_ratio_uv != 1))
       return nullptr;
     for (int q = 0; q < 3; ++q)
-      if (p->sigma[q] > 0.0f
+      if ((p->chroma ? q == 0 : p->sigma[q] > 0.0f)
         && !mvc_slang_bm3d::bm3d2_supported(p->block_step[q], p->bm_range[q]))
         return nullptr;
   }

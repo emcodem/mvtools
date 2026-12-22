@@ -16,7 +16,7 @@
 // input: no search in the neighbour frames, each takes the blocks at the ps_num seed positions (the best matches of
 // the previous frame; with ps_num = 1 the reference block's own position).
 //
-// Engine switch (engine = 2, CUDA and Vulkan): the portable kernel (basic and final step, no chroma group) with
+// Engine switch (engine = 2, CUDA and Vulkan): the portable kernel (basic and final step, chroma = true too) with
 // group = 8 / 16 members and kremap = 1 (every member's estimate into the centre frame: the reference's temporal
 // matches at the reference position, the other members at their own position) instead of the upstream kernel; sigma keeps the upstream kernel's strength. thSAD_nl > 0 (engine 2
 // only) admits a non-local member (a same-frame match, or a neighbour-frame match that comes from one) only when
@@ -35,6 +35,16 @@
 // gains of the group). sigma_spatial and adaptive_thr do not apply; stats count as in the basic step, kept stays 0.
 // Engine 1 has the roles of clip and ref swapped against upstream (it matches on the clip and filters ref); engine 2
 // follows upstream.
+// chroma = true (engine 2, YUV 4:4:4, as engine 1 and upstream): the groups are found on Y only (block matching,
+// thSAD_nl, min_dist, thSAD_dup; final step: on ref's Y), and U and V take their blocks at the same positions as
+// their own groups: each plane is filtered with its own sigma / sigma_spatial (basic: hard threshold; final: Wiener
+// with that plane's ref spectrum as pilot) and its own aggregation weight. The matching parameters (block_step,
+// bm_range, ps_num, ps_range) are Y's, the values given for U / V are not used. A plane with sigma 0 is copied (Y too:
+// its groups still drive U and V). The chroma=true kernels always use the admission path; Y's output equals that of
+// chroma = false except when a group list holds fewer valid matches than group (a search window smaller than the
+// group with thSAD_nl off: chroma = false then repeats the reference block, chroma = true filters the smaller group).
+// stats with chroma = true: one set of counters for the groups, as BM3D_Y_* (kept: Y's coefficients); no U / V
+// properties.
 //
 // stats = true (engine 2): every output frame gets the statistics of the group building of its centre frame as frame
 // properties, per processed plane P (Y, U, V), counted over the reference blocks: BM3D_P_refs (references),
@@ -189,6 +199,8 @@ namespace
     };
     static constexpr int kAhead = 16; // outputs made ahead of a request before the window starts anew
     using Stats = std::array<unsigned long long, 3 * MVCUDA_BM3D_NSTAT>;
+    // stats: the planes with counters (chroma: one set for the groups of all planes, under Y)
+    bool stat_plane(int q) const { return p_.chroma ? q == 0 : p_.sigma[q] > 0.0f; }
 
     // stats: the counters of the centre frame just computed, kept for output frame o
     void keep_stats(int o, IScriptEnvironment *env)
@@ -203,7 +215,7 @@ namespace
         return;
       for (int q = 0; q < tf_.planes; ++q)
       {
-        if (!(p_.sigma[q] > 0.0f))
+        if (!stat_plane(q))
           continue;
         const unsigned long long *c = s.data() + q * MVCUDA_BM3D_NSTAT;
         const double refs = c[MVCUDA_BM3D_ST_REFS] ? double(c[MVCUDA_BM3D_ST_REFS]) : 1.0;
@@ -242,7 +254,7 @@ namespace
       static_assert(sizeof(kNames) / sizeof(kNames[0]) == MVCUDA_BM3D_NSTAT, "one name per counter");
       for (int q = 0; q < tf_.planes; ++q)
       {
-        if (!(p_.sigma[q] > 0.0f))
+        if (!stat_plane(q))
           continue;
         const unsigned long long *c = s.data() + q * MVCUDA_BM3D_NSTAT;
         char key[64];
@@ -752,15 +764,13 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   {
     if (!g.has_feature(MVCUDA_FEAT_BM3D2))
       env->ThrowError("CudaBM3D: the GPU library loaded has no engine 2.");
-    if (p.chroma)
-      env->ThrowError("CudaBM3D: engine 2 has no chroma=true yet.");
     if (p.group != 8 && p.group != 16)
       env->ThrowError("CudaBM3D: \"group\" must be 8 or 16.");
     if (p.remap < 0 || p.remap > 1)
       env->ThrowError("CudaBM3D: \"kremap\" must be 0 or 1.");
     if (tf.width > 8192 || tf.height > 8192)
       env->ThrowError("CudaBM3D: engine 2 takes frames up to 8192 x 8192.");
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < (p.chroma ? 1 : 3); ++i) // chroma: the matching parameters of Y only
       // the search area of 16 references goes through a 4224-float tile, in horizontal strips when it is larger; one
       // strip needs at least one window row: (7 * block_step + 8 + 2 * bm_range) * (block_step + 8) <= 4224
       if ((7 * p.block_step[i] + 8 + 2 * p.bm_range[i]) * (p.block_step[i] + 8) > 128 * 65 - 4096)
@@ -773,7 +783,7 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
       env->ThrowError("CudaBM3D: \"group\" and \"kremap\" need engine=2.");
     if (!g.has_feature(MVCUDA_FEAT_BM3D1))
       env->ThrowError("CudaBM3D: engine 1 (the default) runs on the CUDA library only; the GPU library loaded "
-        "(mvtools_gpu, Vulkan) has engine=2 (no chroma=true).");
+        "(mvtools_gpu, Vulkan) has engine=2.");
   }
   return new CudaBM3D(child, ref, p, tf, mc, !mc_centre_only, stats);
 }
