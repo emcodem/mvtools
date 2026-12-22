@@ -1,9 +1,9 @@
-"""Cross-check of the embedded self-test vector "balanced/h2v2 YUV422P10" with the python reference model
+"""Cross-check of the embedded self-test vector "balanced/h2v2 YUV422P10" with the python model of factor 2 (tools/balanced_model.py)
 (independent of the C++ engines). Reproduces cudaconvolution::selftest_fill.  usage: python -I tools/selftest_check.py"""
 import sys, os, json, hashlib, pathlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
-from ref_model import frame
+from balanced_model import frame
 def fill(w, h, f, pl, bits):
     x = (0x9E3779B9 ^ (((f * 3 + pl + 1) * 0x85EBCA6B) & 0xFFFFFFFF)) & 0xFFFFFFFF; out = np.empty(w * h, np.int64)
     for i in range(w * h):

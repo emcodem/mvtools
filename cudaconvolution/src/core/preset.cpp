@@ -144,7 +144,7 @@ Preset parse_preset(const json& j, int factor_h, int factor_v) {
   p.chroma_h = get_kernel(need(h, "chroma", hk + "."), hk + ".chroma", true);
   p.v = get_kernel(need(v, "kernel", vk + "."), vk + ".kernel", false);
 
-  // the measured arithmetic belongs to the measured H+V combination only
+  // profile "measured" (f32_fma_trunc + intermediate clip) applies to the factor-2 H+V combination only
   const std::string hp = need(h, "profile", hk + ".").get<std::string>();
   const std::string vp = need(v, "profile", vk + ".").get<std::string>();
   const std::string profile = hp == vp ? hp : "designed";

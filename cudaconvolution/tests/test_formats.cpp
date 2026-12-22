@@ -15,7 +15,7 @@ using cudaconvolution::test::TestFrame;
 
 namespace {
 
-Preset preset(const char* mode) {  // "uhd": factor 2 (measured), "hd": factor 1
+Preset preset(const char* mode) {  // "uhd": factor 2 (profile "measured"), "hd": factor 1
   const int f = std::string(mode) == "uhd" ? 2 : 1;
   return parse_preset(load_preset("balanced"), f, f);
 }

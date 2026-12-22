@@ -1,6 +1,6 @@
 {
   "name": "balanced",
-  "description": "Progressive -> interlaced (R p -> R/2 i) with scaling: tables for the integer downscale factors 1..8 per axis, any other ratio (up or down) with the filters of \"design\" computed for the sizes. Factor 2 is the measured reference filter, factor 1 the hd interlace filter, factors 3..8 designed with the same look (tools/design_taps.py).",
+  "description": "Progressive -> interlaced (R p -> R/2 i) with scaling: tables for the integer downscale factors 1..8 per axis, any other ratio (up or down) with the filters of \"design\" computed for the sizes. Factor 2 is the 2:1 filter (31-tap luma, float32 chroma with own edge kernels, 17-tap V), factor 1 the hd interlace filter, factors 3..8 designed with the same look as factor 2 (tools/design_taps.py).",
   "target": {
     "scan": "interlaced",
     "field_order": "tff"
@@ -42,10 +42,10 @@
     "2": {
       "profile": "measured",
       "provenance": {
-        "type": "measured",
-        "reference": "reference output on the measurement probe (709 in/out)",
+        "type": "fixed table",
+        "source": "2:1 luma, chroma and V tables of mode uhd (709 in/out)",
         "date": "2026-10-14",
-        "verified": "50p: luma bit-exact 207,360,000 samples incl. borders; chroma interior fitted on the chroma probe. Other rates: same taps assumed"
+        "verified": "CPU scalar, CPU AVX2 and GPU engines bit-exact to each other; self-test vectors in selftest/vectors.json"
       },
       "luma": {
         "first": -15,
@@ -53,12 +53,12 @@
         "divisor": 16384
       },
       "chroma": {
-        "note": "float32 taps (divisor 1): maximum-margin fit on the chroma probe (tools/chroma_fit.py), exact on 100 % of 1,336,352 interior samples in float64; asymmetric (a symmetric filter reaches 97.3 %)",
+        "note": "float32 taps (divisor 1), slightly asymmetric 29-tap 2:1 chroma low-pass",
         "divisor": 1,
         "first": -14,
         "taps": [-9.54695679e-06, 2.57447227e-05, -8.8138604e-06, -1.51358327e-05, -8.86785419e-05, 0.000271320168, -0.000763531367, -0.00673273206, 0.00524438173, 0.0260295942, -0.011459575, -0.0785842165, 0.017279746, 0.308475286, 0.480875999, 0.308474451, 0.0172216669, -0.0786675066, -0.0114824707, 0.0260162186, 0.00514709717, -0.00668991962, -0.000726952741, 0.00026072035, -8.35501487e-05, -1.78862538e-05, -7.24383699e-06, 2.49123368e-05, -9.30444548e-06],
         "edges": {
-          "note": "output columns 0..3 and 956..959: own kernels, maximum-margin fit on the chroma probe edge/random frames plus the even noise frames of the main probe with the V pass folded in (tools/chroma_edges.py 4 16 150-174:2)",
+          "note": "output columns 0..3 and 956..959: own kernels that use only the source columns inside the picture",
           "left": [
             {
               "src_first": 0,
@@ -102,7 +102,7 @@
       "profile": "designed",
       "provenance": {
         "type": "designed",
-        "method": "tools/design_taps.py: LS fit to the measured 2:1 response on the output grid",
+        "method": "tools/design_taps.py: LS fit to the factor-2 response on the output grid",
         "date": "2026-10-15"
       },
       "luma": {
@@ -120,7 +120,7 @@
       "profile": "designed",
       "provenance": {
         "type": "designed",
-        "method": "tools/design_taps.py: LS fit to the measured 2:1 response on the output grid",
+        "method": "tools/design_taps.py: LS fit to the factor-2 response on the output grid",
         "date": "2026-10-15"
       },
       "luma": {
@@ -138,7 +138,7 @@
       "profile": "designed",
       "provenance": {
         "type": "designed",
-        "method": "tools/design_taps.py: LS fit to the measured 2:1 response on the output grid",
+        "method": "tools/design_taps.py: LS fit to the factor-2 response on the output grid",
         "date": "2026-10-15"
       },
       "luma": {
@@ -156,7 +156,7 @@
       "profile": "designed",
       "provenance": {
         "type": "designed",
-        "method": "tools/design_taps.py: LS fit to the measured 2:1 response on the output grid",
+        "method": "tools/design_taps.py: LS fit to the factor-2 response on the output grid",
         "date": "2026-10-15"
       },
       "luma": {
@@ -174,7 +174,7 @@
       "profile": "designed",
       "provenance": {
         "type": "designed",
-        "method": "tools/design_taps.py: LS fit to the measured 2:1 response on the output grid",
+        "method": "tools/design_taps.py: LS fit to the factor-2 response on the output grid",
         "date": "2026-10-15"
       },
       "luma": {
@@ -192,7 +192,7 @@
       "profile": "designed",
       "provenance": {
         "type": "designed",
-        "method": "tools/design_taps.py: LS fit to the measured 2:1 response on the output grid",
+        "method": "tools/design_taps.py: LS fit to the factor-2 response on the output grid",
         "date": "2026-10-15"
       },
       "luma": {
@@ -224,10 +224,10 @@
     "2": {
       "profile": "measured",
       "provenance": {
-        "type": "measured",
-        "reference": "reference output on the measurement probe (709 in/out)",
+        "type": "fixed table",
+        "source": "2:1 luma, chroma and V tables of mode uhd (709 in/out)",
         "date": "2026-10-14",
-        "verified": "50p: luma bit-exact 207,360,000 samples incl. borders; chroma interior fitted on the chroma probe. Other rates: same taps assumed"
+        "verified": "CPU scalar, CPU AVX2 and GPU engines bit-exact to each other; self-test vectors in selftest/vectors.json"
       },
       "kernel": {
         "first": -8,
@@ -239,7 +239,7 @@
       "profile": "designed",
       "provenance": {
         "type": "designed",
-        "method": "tools/design_taps.py: LS fit to the measured 2:1 response on the output grid",
+        "method": "tools/design_taps.py: LS fit to the factor-2 response on the output grid",
         "date": "2026-10-15"
       },
       "kernel": {
@@ -252,7 +252,7 @@
       "profile": "designed",
       "provenance": {
         "type": "designed",
-        "method": "tools/design_taps.py: LS fit to the measured 2:1 response on the output grid",
+        "method": "tools/design_taps.py: LS fit to the factor-2 response on the output grid",
         "date": "2026-10-15"
       },
       "kernel": {
@@ -265,7 +265,7 @@
       "profile": "designed",
       "provenance": {
         "type": "designed",
-        "method": "tools/design_taps.py: LS fit to the measured 2:1 response on the output grid",
+        "method": "tools/design_taps.py: LS fit to the factor-2 response on the output grid",
         "date": "2026-10-15"
       },
       "kernel": {
@@ -278,7 +278,7 @@
       "profile": "designed",
       "provenance": {
         "type": "designed",
-        "method": "tools/design_taps.py: LS fit to the measured 2:1 response on the output grid",
+        "method": "tools/design_taps.py: LS fit to the factor-2 response on the output grid",
         "date": "2026-10-15"
       },
       "kernel": {
@@ -291,7 +291,7 @@
       "profile": "designed",
       "provenance": {
         "type": "designed",
-        "method": "tools/design_taps.py: LS fit to the measured 2:1 response on the output grid",
+        "method": "tools/design_taps.py: LS fit to the factor-2 response on the output grid",
         "date": "2026-10-15"
       },
       "kernel": {
@@ -304,7 +304,7 @@
       "profile": "designed",
       "provenance": {
         "type": "designed",
-        "method": "tools/design_taps.py: LS fit to the measured 2:1 response on the output grid",
+        "method": "tools/design_taps.py: LS fit to the factor-2 response on the output grid",
         "date": "2026-10-15"
       },
       "kernel": {

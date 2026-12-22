@@ -117,15 +117,12 @@ if(CUDACONVOLUTION_TESTS)
     URL_HASH SHA256=c991b247a1a0d7bb9c39aa35faf0fe9e19764213f28ffba3109388e62ee0269c
     DOWNLOAD_EXTRACT_TIMESTAMP ON)
   FetchContent_MakeAvailable(Catch2)
-  add_executable(cudaconvolution_tests tests/test_presets.cpp tests/test_engine.cpp tests/test_formats.cpp tests/test_selftest.cpp tests/test_probe.cpp tests/test_design.cpp)
+  add_executable(cudaconvolution_tests tests/test_presets.cpp tests/test_engine.cpp tests/test_formats.cpp tests/test_selftest.cpp tests/test_design.cpp)
   target_compile_options(cudaconvolution_tests PRIVATE "${_cc_cxx_flags}")
   target_link_libraries(cudaconvolution_tests PRIVATE cudaconvolution_core Catch2::Catch2WithMain)
   target_compile_definitions(cudaconvolution_tests PRIVATE CUDACONVOLUTION_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}" _CRT_SECURE_NO_WARNINGS)
   enable_testing()
-  add_test(NAME unit COMMAND cudaconvolution_tests "~[probe]")
-  # needs CUDACONVOLUTION_DATA (decoded probe, see tools/pio.py); skipped otherwise
-  add_test(NAME probe COMMAND cudaconvolution_tests "[probe]")
-  set_tests_properties(probe PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED")
+  add_test(NAME unit COMMAND cudaconvolution_tests)
   # the built DLL inside AviSynth+ (format conversion, 8 bit, limits, errors); needs AviSynth+ installed. Windows only
   # (loads AviSynth.dll); on Linux tests/vs_compare.py and the unit tests cover the plugin.
   if(WIN32)

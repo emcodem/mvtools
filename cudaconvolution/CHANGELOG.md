@@ -75,7 +75,7 @@
 
 - Renamed from ConvCuda to **CudaConvolution**, without aliases: `CudaConvolution()`, `CudaConvolution_Version()`,
   `CudaConvolution_SelfTest()`, `CudaConvolution.dll`; environment variables `CUDACONVOLUTION_NO_TOKENS`,
-  `CUDACONVOLUTION_LOG` (dev: `CUDACONVOLUTION_DATA`). Scripts calling `ConvCuda()` must be updated. Output unchanged.
+  `CUDACONVOLUTION_LOG`. Scripts calling `ConvCuda()` must be updated. Output unchanged.
 
 ## 0.9.3 - 2026-11-12
 
@@ -98,7 +98,7 @@
 
 - 8-bit input: YUV422P8, YUV444P8, RGBP8 -> 8-bit output, computed with the 10-bit arithmetic (samples x 4, result
   rounded to 8 bit): identical to `ConvertBits(10).ConvCuda(...).ConvertBits(8)`, no extra cost. Native 8-bit
-  arithmetic is not used: the measured trunc rule would lift every value below the offset by up to a full 8-bit code.
+  arithmetic is not used: the f32_fma_trunc rule would lift every value below the offset by up to a full 8-bit code.
   `clip_min` / `clip_max` are 8-bit codes for 8-bit input.
 - `ConvCuda_SelfTest()`: 30 vectors (6 new 8-bit cases).
 
@@ -109,18 +109,18 @@ First release candidate.
 - Progressive -> interlaced for any input size and frame rate (R p -> R/2 i), optional integer downscale 1..8 per
   axis via `width` / `height` (default: same size). Non-integer ratios and upscaling are rejected with the valid
   alternatives in the message.
-- Built-in preset `balanced`: factor 2 = measured reference filter (UHD -> 1080i luma bit-exact), factor 1 = interlace
-  filter matched to its vertical response, factors 3..8 designed with the same look. `preset=` takes an own preset file.
+- Built-in preset `balanced`: factor 2 = 2:1 filter (31-tap luma, 17-tap V), factor 1 = interlace
+  filter fitted to its vertical response, factors 3..8 designed with the same look. `preset=` takes an own preset file.
 - GPU engine (CUDA, built into the DLL, NVIDIA driver R525+) and CPU engine (scalar + AVX2/FMA3), bit-identical.
 - Input YUV422P10/12/16, YUV444P10/12/16, RGBP10/12/16.
 - Runtime checks of AviSynth version, NVIDIA driver, GPU and memory with explicit error messages; no silent fallback.
 - `ConvCuda_SelfTest()` (24 built-in vectors on all engines), `ConvCuda_Version()`.
-- Factor 2 chroma from a dedicated chroma probe: asymmetric float32 H filter and own kernels for the 4 outermost
-  output columns per side; chroma matches the reference except +-1 on 0.002 % of samples.
+- Factor 2 chroma: slightly asymmetric float32 H filter and own kernels for the 4 outermost output columns per side
+  (they use only source columns inside the picture).
 - Preset format: float taps (`"divisor": 1`) and edge kernels (`edges`) for H filters.
 - CPU engine: internal worker threads (persistent pool, `threads`, default all), 3.1 -> 26.6 fps UHD -> 1080i;
   results identical for any thread count.
 - Recommended script: `Prefetch(1)` directly after the source (a `Prefetch(N)` at the end makes ffms2 seek: 5x
   slower). 60 s UHD ProRes -> ProRes HQ 1080i25: 68 s (previous fmtconv solution 369 s).
-- No output clipping by default; `clip_min` / `clip_max` (input bit depth, all planes). The reference match needs
-  `clip_min=1, clip_max=1020`; its intermediate clip is part of the measured factor-2 arithmetic.
+- No output clipping by default; `clip_min` / `clip_max` (input bit depth, all planes). The factor-2 arithmetic
+  has its own intermediate clip (0..1020); `clip_min=1, clip_max=1020` clips the output as well.

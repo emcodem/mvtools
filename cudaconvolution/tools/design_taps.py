@@ -1,10 +1,10 @@
 """Design the per-factor kernel tables of preset balanced and write presets/balanced.json.
 
-Factor 2 (H and V) is the measured reference filter, factor 1 is the hd filter (H identity, V 9 taps). Factors 3..8 are
-designed here so that every factor has the same look: the target response, relative to the OUTPUT grid, is the measured
+Factor 2 (H and V) is the fixed 2:1 filter table, factor 1 is the hd filter (H identity, V 9 taps). Factors 3..8 are
+designed here so that every factor has the same look: the target response, relative to the OUTPUT grid, is the factor-2
 2:1 response. A factor-n kernel acts on input samples (frequency f, cycles/input sample); output-relative frequency is
-F = n f, the measured 2:1 kernel sees F / 2, so the target is T(f) = R2(n f / 2) for n f / 2 <= 0.5, else 0.
-Symmetric FIR (the measured chroma kernel is symmetrised for the target), +-K taps with K = ceil(K2 * n / 2), DC gain
+F = n f, the 2:1 kernel sees F / 2, so the target is T(f) = R2(n f / 2) for n f / 2 <= 0.5, else 0.
+Symmetric FIR (the slightly asymmetric factor-2 chroma kernel is symmetrised for the target), +-K taps with K = ceil(K2 * n / 2), DC gain
 exactly 1 (least squares on a dense grid), integer taps / 65536. Frozen in the JSON: no floating-point design at run time.
 usage: python -I tools/design_taps.py            (rewrites presets/balanced.json, prints the fit quality)"""
 import json, math, pathlib, re
@@ -19,7 +19,7 @@ def response(taps, first, f):
     return (np.asarray(taps)[None, :] * np.cos(2 * np.pi * f[:, None] * j[None, :])).sum(1)
 
 def design(ref, ref_first, n):
-    """ref: measured 2:1 kernel (float values), offsets ref_first.. ; returns (first, integer taps / DIV, rms error)"""
+    """ref: factor-2 (2:1) kernel (float values), offsets ref_first.. ; returns (first, integer taps / DIV, rms error)"""
     ref = np.asarray(ref, dtype=np.float64)
     sym = 0.5 * (ref + ref[::-1]) if ref_first == -(len(ref) // 2) else ref
     k2 = len(ref) // 2
@@ -51,13 +51,13 @@ def main():
               "2": {"profile": "measured", "provenance": u["provenance"], "kernel": dict(u["taps"]["v"], divisor=16384)}}
         j = {"name": j["name"],
              "description": "Progressive -> interlaced (R p -> R/2 i) with optional integer downscale. Factor 2 is the "
-                            "measured reference filter, factor 1 the hd interlace filter, factors 3..8 designed with the "
+                            "2:1 filter, factor 1 the hd interlace filter, factors 3..8 designed with the "
                             "same look (tools/design_taps.py).",
              "target": {"scan": j["target"]["scan"], "field_order": j["target"]["field_order"]},
              "profiles": {"measured": prof(u), "designed": prof(h)},
              "h": hv, "v": vv}
     H2, V2 = j["h"]["2"], j["v"]["2"]
-    prov = {"type": "designed", "method": "tools/design_taps.py: LS fit to the measured 2:1 response on the output grid",
+    prov = {"type": "designed", "method": "tools/design_taps.py: LS fit to the factor-2 response on the output grid",
             "date": "2026-10-15"}
     print("factor  axis    taps  rms error")
     for n in range(3, 9):
@@ -70,8 +70,8 @@ def main():
         j["v"][str(n)] = {"profile": "designed", "provenance": prov, "kernel": {"divisor": DIV, "first": vk[0], "taps": vk[1]}}
         for name, d in (("H luma", hl), ("H chroma", hc), ("V", vk)):
             print(f"  {n}     {name:8s} {len(d[1]):4d}  {d[2]:.5f}")
-    # sanity: the method applied at factor 2 / factor 1 reproduces the measured / hd filters closely
-    for n, ref, label in ((2, V2["kernel"], "V 2 vs measured"), (1, j["v"]["1"]["kernel"], "V 1 vs hd")):
+    # sanity: the method applied at factor 2 / factor 1 comes close to the factor-2 / hd filters
+    for n, ref, label in ((2, V2["kernel"], "V 2 vs factor-2 table"), (1, j["v"]["1"]["kernel"], "V 1 vs hd")):
         d = design(kernel_values(V2["kernel"], 1), V2["kernel"]["first"], n)
         diff = np.abs(response(np.array(d[1]) / DIV, d[0], F) - response(kernel_values(ref, 1), ref["first"], F)).max()
         print(f"  check {label}: max response difference {diff:.4f}")

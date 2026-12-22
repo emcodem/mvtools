@@ -39,7 +39,7 @@ TEST_CASE("md5 known vectors") {
   CHECK(c.hex() == "9e107d9d372bb6826bd81d3542a419d6");
 }
 
-TEST_CASE("flat fields: measured reference level transfer (+1 below 512, intermediate clip at 1020)") {
+TEST_CASE("flat fields: f32_fma_trunc level transfer (+1 below 512, intermediate clip at 1020)") {
   const Preset p = uhd();
   for (int v = 0; v < 1024; ++v) {
     TestFrame src(64, 32);

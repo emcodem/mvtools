@@ -3,12 +3,12 @@
 One self-contained 64-bit DLL. It converts progressive material of any size and any frame rate R into interlaced
 material at R/2 (50p -> 25i, 59.94p -> 29.97i, ...): field assembly plus a vertical interlace (anti-twitter) filter.
 Optionally it scales in the same step, up or down, at any ratio. For the integer downscale factors 1..8 per axis the
-built-in preset `balanced` holds measured / fitted filters:
+built-in preset `balanced` holds fixed filter tables:
 
 | factor (input / output) | horizontal | vertical | origin |
 |---|---|---|---|
 | 1 | none | interlace filter, 9 taps | designed to match the factor-2 vertical response |
-| 2 | measured filter | measured filter | matches the measured reference (UHD -> 1080i: luma bit-exact) |
+| 2 | 2:1 filter, 31 taps luma, 29 float taps chroma + own edge kernels | 2:1 + interlace filter, 17 taps | fixed tables (`presets/balanced.json`), arithmetic profile `measured` |
 | 3..8 | designed | designed | same look as factor 2, transferred to the factor (`tools/design_taps.py`) |
 
 Any other ratio (e.g. 1080 -> 576 lines, 720p -> 1080i, 1920 -> 1440 columns) uses filters designed for the two sizes
@@ -50,7 +50,7 @@ line says why (no driver, driver too old, unsupported GPU, ...).
 ```
 FFVideoSource("uhd50p.mov", threads=0)  # or LWLibavVideoSource, ...; e.g. YUV422P10 3840x2160 progressive
 Prefetch(1)                             # directly after the source: decode ahead, in order (see below)
-CudaConvolution(width=1920, height=1080)       # -> 1920x1080i25 TFF (factor 2: measured filter)
+CudaConvolution(width=1920, height=1080)       # -> 1920x1080i25 TFF (factor 2: 2:1 table filter)
 
 FFVideoSource("hd1080p50.mov", threads=0)
 Prefetch(1)
@@ -140,13 +140,13 @@ No colour or range conversion happens inside: YUV stays YUV, RGB stays RGB, fram
 ...) pass through, and nothing is clipped unless `clip_min` / `clip_max` are given. Per-plane legal ranges can be
 applied afterwards with `Limiter()`.
 
-To reproduce the measured reference exactly (UHD -> 1080i, YUV422P10):
+To clip the output to 1..1020 as well (the factor-2 arithmetic already clips its intermediate H result to 0..1020):
 
 ```
 CudaConvolution(width=1920, height=1080, clip_min=1, clip_max=1020)
 ```
 
-- Input formats: YUV422P8/10/12/16 (bit-exact path: YUV422P10), YUV444P8/10/12/16, RGBP8/10/12/16, and
+- Input formats: YUV422P8/10/12/16 (native format of the factor-2 arithmetic: YUV422P10), YUV444P8/10/12/16, RGBP8/10/12/16, and
   YUV420P8/10/12/16 for progressive output (preset `target.scan` = `progressive`) (planar, no alpha). 4:2:0: the
   chroma planes get the chroma H kernel (as 4:2:2) and the normal V kernel on their half height. Anything else is converted to the nearest of these with the AviSynth+ built-ins (with `convert=false` it
   is an error naming the format):
@@ -297,7 +297,7 @@ CudaConvolution()                                                               
 `aperture="normal"` makes the scaling step use the designed progressive filters. Without it, the factor-2 table is
 used, and its vertical kernel is made for interlaced output, so the last step would low-pass a second time. The
 output differs from the one-step `CudaConvolution(width=1920, height=1080)`: that call scales and interlaces with one
-vertical filter, and its factor-2 tables are the measured reference.
+vertical filter, the 17-tap factor-2 V table.
 
 ## Speed
 
@@ -311,7 +311,7 @@ Dev PC (24-thread Xeon, RTX 5050 on PCIe Gen3 x8), UHD 50p -> 1080i25, real time
 | ffms2 + `Prefetch(1)` + CudaConvolution CPU | 21.1 |
 | full encode 60 s UHD ProRes -> ProRes HQ 1080i25 with audio | 68 s (0.88x real time; previous fmtconv solution: 369 s) |
 
-Details and the comparison with the reference on real material: `validation.md` (repo `docs/`).
+Details on real material: `validation.md` (repo `docs/`).
 
 ## Encoding with ffmpeg
 
@@ -339,14 +339,14 @@ Without `-flags +ildct` prores_ks writes progressive pictures even though the co
 
 ## Accuracy
 
-- Factor 2, YUV422P10 (UHD -> 1080i) with `clip_min=1, clip_max=1020`, against the reference output on two
-  measurement probes (6 s, 311 million samples): luma identical (0 differences incl. borders); chroma identical except
-  +-1 on 0.002 % of samples (float rounding cases near .5), edge columns included. Without the clip parameters only
-  values beyond the reference's limits differ. Only 50p was measured; other rates use the same filter.
-- ProRes sources: Apple and ffmpeg ProRes decoders differ slightly, so on ProRes input the match is limited by the
-  decoder, not the filter.
-- Factor 2 is the measured filter for any input size; factors 1 and 3..8 and the other formats use the same contract
-  with designed filters (no reference measurement).
+- All engines (CPU scalar, CPU AVX2, GPU on CUDA and Vulkan) give bit-identical output for every format, factor and
+  ratio; `CudaConvolution_SelfTest()` checks this against embedded MD5 vectors.
+- Factor 2, YUV422P10 (arithmetic profile `measured`, `f32_fma_trunc`): float32 FMA per tap in ascending tap order, H
+  pass then V pass, intermediate clip 0..1020, output = 512 + trunc(o + 0.5). On flat fields this gives +1 code below
+  512 and the input value at and above 512 (up to the 1020 clip). Output clipping only with `clip_min` / `clip_max`.
+- The other factors and ratios round half up (`round_half_up`); the other formats use the same filters with the
+  levels scaled to their bit depth.
+- Factor 2 uses the same tables for any input size and frame rate.
 
 ## VapourSynth
 

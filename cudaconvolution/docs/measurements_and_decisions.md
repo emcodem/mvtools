@@ -21,11 +21,11 @@ Factor = input size / output size per axis; non-integer ratios stop with an erro
 | factor | horizontal | vertical | origin |
 |---|---|---|---|
 | 1 | none (1 tap) | 9-tap interlace filter | designed: least-squares fit of the factor-2 vertical response on the HD grid |
-| 2 | 31 taps luma, 29 float taps chroma + own edge kernels | 17 taps | measured filter (UHD -> 1080i: luma bit-exact on the probes, chroma exact on the probe interior) |
-| 3..8 | 47 -> 121 taps | 25 -> 65 taps | designed: least-squares fit to the measured 2:1 response on each factor's output grid (`tools/design_taps.py`) |
+| 2 | 31 taps luma, 29 float taps chroma + own edge kernels | 17 taps | fixed 2:1 table (UHD -> 1080i), own arithmetic profile `measured` |
+| 3..8 | 47 -> 121 taps | 25 -> 65 taps | designed: least-squares fit to the factor-2 response on each factor's output grid (`tools/design_taps.py`) |
 
-Factor 2 uses the measured arithmetic (float32 FMA, truncation, intermediate clip 0..1020); the other factors
-round half up.
+Factor 2 uses profile `measured` (`f32_fma_trunc`: float32 FMA, offset + trunc(o + 0.5), +1 code below the offset on flat
+fields, intermediate clip 0..1020); the other factors round half up.
 
 ## Low-pass comparison with the Doom9 recommendations (2026-12-12)
 
@@ -38,7 +38,7 @@ the scale factor: a brick-wall low-pass at the output Nyquist with a 5-term pass
 
 | filter | gain @0.20 | @0.35 | @0.45 | @0.50 | -6 dB at | step overshoot |
 |---|---|---|---|---|---|---|
-| balanced H, factor 2 (measured) | 1.005 | 1.004 | 0.847 | 0.444 | 0.494 | 7.0 % |
+| balanced H, factor 2 | 1.005 | 1.004 | 0.847 | 0.444 | 0.494 | 7.0 % |
 | balanced V, factor 2 (scaling + interlace) | 0.853 | 0.297 | 0.051 | 0.013 | 0.299 | 4.7 % |
 | UD2 b=121 c=19 s=2.3 (defaults) | 0.635 | 0.218 | 0.057 | 0.017 | 0.245 | 0 % |
 | UD2 b=102 c=2 s=3 (recommended for /2) | 0.815 | 0.349 | 0.091 | 0.026 | 0.305 | 3.1 % |
@@ -63,7 +63,7 @@ practice around 0.7; the strength depends on the playback deinterlacer.
 
 ### Conclusions
 
-- Vertical / interlace: our filters agree with Doom9. The measured factor-2 V (-6 dB at 0.30 of the UHD Nyquist)
+- Vertical / interlace: our filters agree with Doom9. The factor-2 V (-6 dB at 0.30 of the UHD Nyquist)
   is nearly the same as UD2 b=102 c=2 (0.31) and close to the "quarter height per field" recipe (0.25..0.27); the
   factor-1 interlace filter (0.60) sits between the 1-2-1 (0.50) and cvlpf (0.71).
 - Horizontal: two philosophies. Ours is the brick wall at the output Nyquist (flat to 0.35, alias leak ~0.003 beyond
@@ -93,7 +93,7 @@ its own CUDA code):
 - Exact rational phases (1 for 2:1, 2 for 3:2, 8 for 1080 -> 576), otherwise a 64-phase grid; each phase normalised
   to DC 1 and quantised to 2^-20 with the row sum exactly 1. Frame centres aligned; 4:2:2 chroma on its own grid.
 - Two separable float32 FMA passes, no clamp in between; CPU and GPU bit-identical (randomised tests).
-- 25 of 25 distinct filters within tolerance of the measured target responses (f50 +-2 %, h45 >= -0.02,
+- 25 of 25 distinct filters within tolerance of their target responses (f50 +-2 %, h45 >= -0.02,
   alias <= +0.002, overshoot <= +0.01, flicker <= +0.01). RTX 5090: 0.07..0.15 ms per frame.
 - Not yet checked: shimmer on non-integer ratios (no zone-plate / temporal test), the 64-phase rounding error, the
   8-tap floor for upscales, linear light vs gamma.
@@ -122,8 +122,8 @@ its own CUDA code):
   `ph_pass` / `pv_pass` in `Sources/slang/conv.slang` (CUDA and Vulkan), C API `mvcuda_conv_poly_create`. 4:2:0
   progressive added (chroma on its own grid, vertically centred). GPU == CPU bit-exact on 11 cases (8/10/16 bit,
   4:2:2 / 4:4:4 / RGB / 4:2:0, interlaced TFF / BFF, progressive, up and down, identity axes).
-- Decided: the design is part of `balanced` (object `design`). Integer factors with a table keep the tables (measured
-  factor 2); every other size uses the design; `aperture` / `h_alias` / `v_alias` force the design.
+- Decided: the design is part of `balanced` (object `design`). Integer factors with a table keep the tables (factor 2
+  included); every other size uses the design; `aperture` / `h_alias` / `v_alias` force the design.
 - Design filter response (`tools/design_response.py`), gains in units of the output Nyquist:
 
 | ratio | role | fc (in. Nyq.) | taps | @0.7 | @0.9 | @1.0 | -6 dB | alias > 1.2 | overshoot |
@@ -134,7 +134,7 @@ its own CUDA code):
 | 0.533 (1080 -> 576) | horizontal sharp / normal | 0.528 | 30 | 0.999 | 0.858 | 0.455 | 0.991 | 0.0031 | 7.9 % |
 | 0.75 | horizontal sharp / normal | 0.742 | 22 | 0.999 | 0.867 | 0.453 | 0.990 | 0.0032 | 9.8 % |
 
-  The horizontal design at 2:1 equals the measured factor-2 filter in practice (-6 dB 0.99 vs 0.988, overshoot
+  The horizontal design at 2:1 equals the factor-2 table filter in practice (-6 dB 0.99 vs 0.988, overshoot
   6.8 vs 7.0 %).
 - Low-ringing sweep (`tools/lowring_sweep.py`, 2:1, alias leak above 1.2 of the output Nyquist <= 0.02): lowest
   overshoot of a short Kaiser-windowed sinc at the sharpness of the UserDefined2 settings:
@@ -193,8 +193,8 @@ its own CUDA code):
 | 576p -> 1080i (up) | - | 56 us |
 
   The any-ratio engine picks the cheaper pass order (V first when it shrinks the rows: H then runs on 270 instead of
-  1080 rows per field). The table path always runs H first (its arithmetic, measured bit-exact against the
-  reference, depends on that order), so it is not changed.
+  1080 rows per field). The table path always runs H first (its `f32_fma_trunc` arithmetic with the
+  intermediate clip depends on that order: other orders change the output), so it is not changed.
 - Whole chain (2 uploads + kernels + download per output frame), Prefetch 4: kernels are < 2 % of the time; the
   copies decide. Short runs mislead: Vulkan needs ~0.55 s more start-up per process than CUDA (instance + device
   ~0.33 s, allocations and pipelines ~0.2 s; implicit layers not the cause). 1080p -> 576i, 2 / 3000 / 12000 input

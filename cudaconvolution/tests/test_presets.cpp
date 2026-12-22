@@ -25,14 +25,14 @@ TEST_CASE("built-in preset 'balanced': kernels for factors 1..8 on both axes") {
     for (int fv : all) CHECK_NOTHROW(parse_preset(j, fh, fv));
 }
 
-TEST_CASE("arithmetic profile: measured only for the measured H+V combination") {
+TEST_CASE("arithmetic profile: \"measured\" only for the factor-2 H+V combination") {
   const auto j = load_preset("balanced");
   const Preset m = parse_preset(j, 2, 2);
   CHECK(m.name == "balanced/h2v2");
   CHECK(m.arith == Arith::F32FmaTrunc);
   CHECK(m.output_lo == 0);  // no output clipping by default (CudaConvolution clip_min / clip_max)
   CHECK(m.output_hi == 1023);
-  CHECK(m.has_intermediate_clip);  // part of the measured arithmetic
+  CHECK(m.has_intermediate_clip);  // part of the f32_fma_trunc profile
   CHECK(m.intermediate_lo == 0);
   CHECK(m.intermediate_hi == 1020);
   for (auto [fh, fv] : {std::pair{1, 1}, {2, 1}, {1, 2}, {3, 3}, {2, 4}}) {
@@ -45,7 +45,7 @@ TEST_CASE("arithmetic profile: measured only for the measured H+V combination") 
   }
 }
 
-TEST_CASE("measured factor-2 taps: support and DC gain") {
+TEST_CASE("factor-2 taps: support and DC gain") {
   const auto j = load_preset("balanced");
   const auto& luma = j["h"]["2"]["luma"];
   const auto& v = j["v"]["2"]["kernel"];

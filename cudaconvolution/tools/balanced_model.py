@@ -1,16 +1,16 @@
-"""Python model of the measured reference UHD p -> 1080i (mode "uhd" of preset balanced), derived from the bit-exact
-probe (2026-10-14); taps are read from presets/balanced.json (single source of truth).
+"""Python model of factor 2 of preset balanced (UHD p -> 1080i), independent of the C++ engines; taps are read from
+presets/balanced.json (single source of truth).
 Per output frame k: field p (p = output row parity) comes from progressive frame 2k+p; output row y <- UHD row 2y, col x <- UHD col 2x.
 Arithmetic: float32, d = x - 512, H pass then V pass, each tap accumulated with FMA in ascending tap order,
-intermediate clip [-512, 508], output 512 + trunc(o + 0.5), output clip 1..1020 (the reference's; CudaConvolution applies it
-only with clip_min=1, clip_max=1020; out_clip=(0, 1023) models the default)."""
+intermediate clip [-512, 508], output 512 + trunc(o + 0.5), output clip out_clip (default 1..1020 = CudaConvolution
+with clip_min=1, clip_max=1020; out_clip=(0, 1023) models the plugin default, no output clipping)."""
 import json, pathlib
 import numpy as np
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
-from preset_io import measured
+from preset_io import factor2
 f32 = np.float32
-_P = measured()
+_P = factor2()
 def _taps(k):
     """taps as float64 (integer / divisor, or float32 values with divisor 1), offsets"""
     t = _P["taps"][k]; d = t.get("divisor", _P["taps"]["divisor"])
@@ -25,7 +25,7 @@ HC, HCR = _taps("chroma_h")
 HCE = _edges("chroma_h")
 def fma_acc(acc, c, x):
     # float32 FMA emulated exactly: the float64 product of two float32 values is exact, one rounding to float32
-    # (double rounding float64 -> float32 is harmless here, see p_f32b.py: 0 mismatches)
+    # (double rounding float64 -> float32 is harmless for these tap sums)
     return (acc.astype(np.float64) + np.float64(c) * x.astype(np.float64)).astype(f32)
 def pad_idx(n, lo, hi, mode):
     i = np.arange(lo, hi)

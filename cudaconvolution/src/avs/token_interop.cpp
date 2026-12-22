@@ -55,9 +55,9 @@ int library_instances(const char* lib_name) {
 
 // changes whenever a module is loaded or unloaded
 unsigned long long module_generation() {
-  HMODULE probe[1];
+  HMODULE mods[1];
   DWORD bytes = 0;
-  K32EnumProcessModules(GetCurrentProcess(), probe, sizeof(probe), &bytes);
+  K32EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &bytes);
   return bytes;
 }
 #else

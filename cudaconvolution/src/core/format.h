@@ -31,7 +31,7 @@ int chroma_height(SampleFormat f, int height);
 //   (e.g. 10-bit 4..1019 -> 16-bit 256..65279; the default output range 0..1023 -> 0..65535);
 // - YUV444 / RGB: chroma planes use the luma H filter (YUV422 / YUV420: the chroma H filter);
 // - RGB: no offset, no intermediate clip, round_half_up.
-// The measured reference arithmetic applies to YUV422P10; everything else is the same contract, not measured.
+// The factor-2 arithmetic (profile "measured") is defined on 10-bit codes; other formats scale it as above.
 Preset adapt_preset(Preset p, SampleFormat f);
 
 // 8-bit input runs the 10-bit arithmetic: samples x 4 in, out rounded to 8 bit = ConvertBits(10) ... ConvertBits(8)

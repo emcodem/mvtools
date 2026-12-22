@@ -54,7 +54,7 @@ if (Test-Path $info) { Get-Content $info | ForEach-Object { Out-Log "  $_" } } e
 Out-Log ""
 
 $cases = [ordered]@{
-  '1 ordinary frames -> CudaConvolution (reference)'       = 'CudaConvolution(src, width=1920, height=1080)'
+  '1 ordinary frames -> CudaConvolution (baseline)'        = 'CudaConvolution(src, width=1920, height=1080)'
   '2 tokens -> CudaDownload -> CudaConvolution (copy)'     = 'CudaConvolution(CudaDownload(up), width=1920, height=1080)'
   '3 tokens -> CudaConvolution (zero-copy)'                = 'CudaConvolution(up, width=1920, height=1080)'
   '4 tokens in + out, copy path'                    = 'CudaUpload(CudaConvolution(CudaDownload(up), width=1920, height=1080)).CudaDownload()'

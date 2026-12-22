@@ -24,8 +24,8 @@ def row(name,h):
     r=resp(h,fr); R=resp(h,ff); i=np.argmax(R<0.5); al=R[ff>=0.5].max() if False else R[ff>=0.55].max()
     o,u=overshoot(h)
     print("%-34s"%name+"".join("%7.3f"%v for v in r)+"  %5.3f  %5.3f  %5.1f  %5.1f"%(ff[i],al,o,u))
-row("balanced f2 H (measured, 31 taps)",bal_h)
-row("balanced f2 V (measured, 17 taps)",bal_v)
+row("balanced f2 H (31 taps)",bal_h)
+row("balanced f2 V (17 taps)",bal_v)
 for b,c,s in [(121,19,2.3),(102,2,3),(90,-7,3),(80,-20,3),(80,-20,2.3),(50,-42,3)]:
     row("UD2 b=%d c=%d s=%.1f"%(b,c,s),ud2(b,c,s))
 print()

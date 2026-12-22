@@ -28,12 +28,12 @@ struct Kernel {
 };
 
 enum class Arith {
-  F32FmaTrunc,      // output = offset + trunc(o + 0.5)  (C cast: "+1 below offset" on flat fields), measured reference
+  F32FmaTrunc,      // output = offset + trunc(o + 0.5)  (C cast: "+1 below offset" on flat fields), factor-2 tables
   RoundHalfUp,      // output = offset + floor(o + 0.5)
 };
 
 enum class Border {
-  Replicate,  // edge sample repeated (measured reference)
+  Replicate,  // edge sample repeated (factor-2 tables)
   Mirror,     // reflect without repeating the edge sample
 };
 
@@ -55,12 +55,12 @@ struct Preset {
 // Preset JSON:
 //   {"name", "target": {"scan", "field_order"},
 //    "profiles": {"<profile>": {"arith", "offset_code", "intermediate_clip", "border"}, ...},
-//    (the intermediate clip is part of the measured arithmetic; output clipping is not a preset property)
+//    (the intermediate clip is part of the f32_fma_trunc arithmetic of profile "measured"; output clipping is not a preset property)
 //    "h": {"<factor>": {"profile", "luma": kernel, "chroma": kernel}, ...},
 //    "v": {"<factor>": {"profile", "kernel": kernel}, ...}}
 // kernel = {"first", "taps", "divisor" (default 1), H only: "edges": {"left": [...], "right": [...]}}.
 // The H and V entries for the requested factors are combined; the arithmetic profile is "measured" only if both
-// entries use it (the measured reference was measured as one H+V filter), otherwise "designed".
+// entries use it (the factor-2 H and V tables and their arithmetic form one H+V filter), otherwise "designed".
 // Throws std::runtime_error naming the offending key or listing the available factors.
 Preset parse_preset(const nlohmann::json& j, int factor_h, int factor_v);
 

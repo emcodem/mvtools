@@ -6,8 +6,7 @@ decisions: [DECISIONS.md](DECISIONS.md), experiments and dead ends: [EXPERIMENTS
 Where else open work is kept (nowhere else):
 - [DTL_COMMENTS_TODO.md](DTL_COMMENTS_TODO.md): DTL's requests from doom9 t=187172, by topic, with post numbers.
 - [todo_performance.md](todo_performance.md): SplatFps speed steps (the plan of 2026-12-22 first, then history).
-- BM3D (CudaBM3D, CudaMDegrain3D): side branch bm3d-dtl2, its `docs/dev/DTL_TODO_BM3D.md` (not merged, user decision
-  2026-12-09).
+- [DTL_TODO_BM3D.md](DTL_TODO_BM3D.md): BM3D (CudaBM3D, CudaMDegrain3D), merged into slang-port 2026-12-22.
 
 Rules: delete an item when it is done (the commit message says what was done; old versions are in git history);
 **User** = needs a decision by the user, collected in the section "Decisions for the user" at the end. Direction since
@@ -217,18 +216,18 @@ Speed steps: todo_performance.md.
 
 ## Build / code hygiene
 
-- **MSVC 14.52: compiler bug or our code?** (2026-12-22) A 14.52 /O2 build (4060 box) crashed (8 bit) or gave wrong
-  vectors (16 bit) in the CPU path of MRecalculate / CudaMRecalculate: `PlaneOfBlocks.cpp` recalculate_mv_slice,
-  `std::min(nBlkXold - 1, std::max(0, blkxold))` became `cmovl rax, qword ptr [rsp+120h]` + `mov r10d,[rax]`, a load
+- **MSVC 14.52 compiler bug: the other nested std::min / std::max sites** (low priority; 2026-12-22) A 14.52 /O2
+  build (4060 box) crashed (8 bit) or gave wrong vectors (16 bit) in the CPU path of MRecalculate / CudaMRecalculate:
+  `PlaneOfBlocks.cpp` recalculate_mv_slice, `std::min(nBlkXold - 1, std::max(0, blkxold))` became `cmovl rax, qword ptr [rsp+120h]` + `mov r10d,[rax]`, a load
   through the stack slot of an unrelated int (deltaX). The same source built with 14.44 is correct on the same box.
   Worked around in ff4db21 (clamp by value); `build_windows.ps1` now builds with the newest 14.4x. Not documented
   anywhere found (14.52 notes only say min/max expressions simplify in more cases).
   Repro done (2026-12-22): a stand-alone ~90-line loop of the same shape, free of undefined behaviour, crashes when
   built with 14.52 (19.52.37032) at /O1 and /O2 and is correct with 14.44, 14.51, 14.52 /Od and 14.52 with the
   by-value clamp; the 14.52 asm loads 8 bytes from the temporary's stack slot (`cmovl rcx, qword ptr $T[rsp]`)
-  where it should take its address. -> Compiler bug, not our code. Open: the user decides about a report to
-  Microsoft; keep the 14.4x pin until a fixed toolset is out, or move the ~40 other nested std::min / std::max
-  sites in Sources/ to a by-value clamp before lifting it.
+  where it should take its address. -> Compiler bug, not our code; no report to Microsoft (user decision). Open, low
+  priority: the 14.4x pin stays until a fixed toolset is out; to build with 14.52 before that, move the ~40 other
+  nested std::min / std::max sites in Sources/ to a by-value clamp first (repro: profile\msvc1452, outside git).
 
 - Release build critical path (2026-12-10): `search_fix`'s CUDA slangc is one process for the whole module and ends
   last (~1400-1500 s of a ~1550 s fresh build). Split it into parallel `-entry` jobs (as the Vulkan SPIR-V build).

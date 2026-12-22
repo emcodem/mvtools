@@ -2,7 +2,7 @@
 
 AviSynth+ and VapourSynth plugin: progressive -> interlaced (R p -> R/2 i) for any size, with optional scaling at any
 ratio, up or down (or progressive output with `scan="progressive"`). The built-in preset `balanced` holds tables for
-the integer downscale factors 1..8 per axis (factor 2 is the measured reference filter, UHD -> 1080i: luma bit-exact;
+the integer downscale factors 1..8 per axis (factor 2 is the 2:1 filter, UHD -> 1080i;
 factor 1 the interlace filter; 3..8 designed with the same look) and a `design` object for every other ratio
 (Kaiser-windowed sinc filters computed for the two sizes, one vertical filter per field for scaling + interlace
 low-pass; `aperture`, `h_alias`, `v_alias`). One x64 DLL with the CPU engines
@@ -10,10 +10,10 @@ low-pass; `aperture`, `h_alias`, `v_alias`). One x64 DLL with the CPU engines
 plugins (`mvtools_gpu.dll` on Vulkan, the default; the local `mvtools_cuda.dll` reference build on CUDA; next to the DLL),
 opened at run time with the same backend choice as the other GPU plugins (`MVTOOLS_GPU_BACKEND`, else Vulkan), so GPU
 token frames pass between all of them. User
-documentation: `docs/usage.md`; validation on real material: `docs/validation.md`.
+documentation: `docs/usage.md`; speed on real material: `docs/validation.md`.
 
-Status: CPU and GPU engines (CUDA and Vulkan) done and bit-identical, integer tables and any ratio; factor 2 luma
-bit-exact to the reference on the probes, chroma +-1 on 0.002 % of samples. Windows x64 tested on AviSynth+ and
+Status: CPU and GPU engines (CUDA and Vulkan) done and bit-identical, integer tables and any ratio; self-test
+vectors embedded (`CudaConvolution_SelfTest()`). Windows x64 tested on AviSynth+ and
 VapourSynth; Linux x64 builds and passes the unit tests, not yet run inside a host. Measurements and design
 decisions: `docs/measurements_and_decisions.md`; open items: `TODO.md`.
 
@@ -42,7 +42,6 @@ The build script runs CMake + Ninja inside the VS x64 environment and then the t
 | test | what |
 |---|---|
 | `unit` | engines without AviSynth: CPU scalar = AVX2 = GPU, integer tables and any ratio, filter design, self-test vectors, presets, formats |
-| `probe` | bit-exact against the reference output (needs `CUDACONVOLUTION_DATA`, skipped otherwise) |
 | `avisynth` | the built DLL inside AviSynth+: automatic format conversion, 8-bit route, `clip_min` / `clip_max`, output clip and frame properties, parameter errors, `CudaConvolution_SelfTest()`; needs AviSynth+ installed (fails otherwise) |
 | `dll_dependencies` | the DLL imports nothing besides system DLLs |
 
@@ -57,7 +56,7 @@ See `docs/usage.md`. In short:
 FFVideoSource("uhd50p.mov", threads=0)  # e.g. YUV422P10 3840x2160, any rate R
 Prefetch(1)                             # decode ahead; not a Prefetch(N) at the end (ffms2 then seeks, 5x slower)
 CudaConvolution(width=1920, height=1080)       # -> 1920x1080 interlaced R/2, TFF, GPU (default output size = input size)
-# bit-exact to the measured reference: CudaConvolution(width=1920, height=1080, clip_min=1, clip_max=1020)
+# output clipped to 1..1020 (intermediate clip of factor 2 included): CudaConvolution(width=1920, height=1080, clip_min=1, clip_max=1020)
 ```
 
 `CudaConvolution(clip c, int "width", int "height", string "preset", string "field_order", int "clip_min", int "clip_max",
@@ -77,11 +76,10 @@ the DLL).
 | `src/avs` | AviSynth+ wrapper, GPU token interop, VapourSynth entry (`VapourSynthEntry.cpp`, via `mvtools_vsbridge`) |
 | `presets/*.json` | built-in presets, embedded into the DLL at build time |
 | `selftest/vectors.json` | expected MD5 of the self-test vectors, embedded |
-| `tests/` | Catch2 tests (internal), `tests/data` MD5 lists of the probe, `vs_compare.py` (AviSynth+ == VapourSynth) |
-| `tools/` | python reference model (`ref_model.py`), probe generators, fits, low-pass comparisons, verification, build and package scripts, `bench/` speed tools |
+| `tests/` | Catch2 tests (internal), `vs_compare.py` (AviSynth+ == VapourSynth) |
+| `tools/` | python model of factor 2 (`balanced_model.py`, cross-checked against the self-test vectors by `selftest_check.py`), filter design (`design_taps.py`), low-pass comparisons, build and package scripts, `bench/` speed tools |
 | `docs/` | `usage.md` (user documentation, shipped), `validation.md`, `measurements_and_decisions.md` |
 | `examples/` | example scripts (shipped) |
 | `third_party/` | AviSynth+ 3.7.3 headers, nlohmann/json 3.11.3 (Catch2 is fetched by CMake) |
 
-Python verification (needs the decoded probe and reference output, see `tools/pio.py`):
-`CUDACONVOLUTION_DATA=<folder> python -I tools/p_verify.py replicate 0 100`; golden C++ test: `cudaconvolution_tests "[probe]"`.
+Python cross-check of the embedded self-test vector: `python -I tools/selftest_check.py`.
