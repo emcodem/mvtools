@@ -162,7 +162,7 @@ namespace
 
     // gather buffer and estimates
     size_t win_floats = 0, res_floats = 0, acc_floats = 0;
-    const size_t refs = p_.final_ ? 2 : 1;
+    const size_t refs = p_.final_ || p_.bm_ref ? 2 : 1;
     if (p_.chroma)
     {
       const size_t n = static_cast<size_t>(f_.height) * stride_;
@@ -240,7 +240,7 @@ namespace
   int Bm3dCtx::centre(cudaStream_t st, const int *slots)
   {
     const int win = window();
-    const int refs = p_.final_ ? 2 : 1;
+    const int refs = p_.final_ || p_.bm_ref ? 2 : 1;
     auto frame = [&](int o, int z) { return ring_ + (static_cast<size_t>(o) * win + slots[z]) * frame_floats_; };
     if (stats_ && cudaMemsetAsync(stats_, 0, stats_bytes, st) != cudaSuccess)
       return -2;
@@ -265,7 +265,8 @@ namespace
       return mvc_slang_bm3d::bm3d2(st, res_, res_lo_, msrc, f_.width, f_.height, stride_,
         processed(0) ? thr_[0] : 0.0f, p_.block_step[0], p_.bm_range[0], p_.radius, p_.ps_num[0], p_.ps_range[0],
         p_.group, p_.remap != 0, p_.thsad_nl / 255.0f, stats_, p_.pow2 != 0, p_.athr, thr0_[0], p_.min_dist,
-        p_.thsad_dup / 255.0f, p_.final_ ? win_ : nullptr, thc);
+        p_.thsad_dup / 255.0f, p_.final_ ? win_ : nullptr, thc,
+        p_.bm_ref ? win_ + 3 * static_cast<size_t>(win) * n : nullptr, p_.bm_ref); // bm_ref: matched on its Y
     }
     for (int q = 0; q < f_.planes; ++q)
     {
@@ -291,7 +292,8 @@ namespace
             p_.block_step[q], p_.bm_range[q], p_.radius, p_.ps_num[q], p_.ps_range[q], p_.group, p_.remap != 0,
             p_.thsad_nl / 255.0f, // one 8-bit step is 1/255 in the float units of the converted planes
             stats_ ? stats_ + q * stats_plane : nullptr, p_.pow2 != 0, p_.athr, thr0_[q], p_.min_dist,
-            p_.thsad_dup / 255.0f, p_.final_ ? win_ : nullptr))
+            p_.thsad_dup / 255.0f, p_.final_ ? win_ : nullptr, nullptr,
+            p_.bm_ref ? win_ + static_cast<size_t>(win) * n : nullptr, p_.bm_ref))
         return rc;
     }
     return 0;
@@ -360,6 +362,8 @@ extern "C" void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrame
   if (p->engine != 2 || (p->group != 8 && p->group != 16) || f->width > 8192 || f->height > 8192)
     return nullptr;
   if (p->chroma && (f->planes != 3 || f->x_ratio_uv != 1 || f->y_ratio_uv != 1))
+    return nullptr;
+  if (p->bm_ref < 0 || p->bm_ref > 2 || (p->bm_ref && p->final_)) // bm_ref: basic step only
     return nullptr;
   for (int q = 0; q < 3; ++q)
     if ((p->chroma ? q == 0 : p->sigma[q] > 0.0f)

@@ -29,6 +29,10 @@ namespace mvc_slang_bm3d
   // groups are found on Y, every plane filters its own blocks at the group positions; thr / thr0 are Y's, chroma[0..3]
   // = thr of U, thr of V, thr0 of U, thr0 of V (a thr of 0: the plane is not filtered, Y's too); the statistics count
   // the groups once, the kept coefficients of Y.
+  // bref (or null, basic step only, fsrc null): a block-matching reference laid out as src (the k_bm3d2_bref_*
+  // kernels, always with the admission): bref_mode 1 = the reference block of every distance (matching, thsad,
+  // thsad_dup) from bref, the candidates from src; 2 = reference and candidates from bref. The blocks filtered are
+  // src's in both modes; chroma: bref's Y plane is used.
   constexpr int bm3d2_tile_cap = 128 * 65 - 128 * 16 * 2;
   constexpr int bm3d2_nstat = 20;
   int bm3d2_tile_floats(int block_step, int bm_range);
@@ -36,7 +40,8 @@ namespace mvc_slang_bm3d
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
     float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap,
     float thsad = 0.0f, unsigned *stats = nullptr, bool pow2 = false, int athr = 0, float thr0 = 0.0f,
-    int min_dist = 0, float thsad_dup = 0.0f, const float *fsrc = nullptr, const float *chroma = nullptr);
+    int min_dist = 0, float thsad_dup = 0.0f, const float *fsrc = nullptr, const float *chroma = nullptr,
+    const float *bref = nullptr, int bref_mode = 0);
   // acc ([2][height][stride]) += the frame slice at element offset off of res_hi / res_lo (estimates hi + lo; the
   // weights spread from the patch positions over their 8x8 samples)
   int bm3d2_acc(cudaStream_t st, float *acc, const float *res_hi, const float *res_lo, int off, int width, int height,

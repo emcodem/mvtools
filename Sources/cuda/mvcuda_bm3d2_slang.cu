@@ -41,8 +41,10 @@ namespace mvc_slang_bm3d
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
     float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap, float thsad,
     unsigned *stats, bool pow2, int athr, float thr0, int min_dist, float thsad_dup, const float *fsrc,
-    const float *chroma)
+    const float *chroma, const float *bref, int bref_mode)
   {
+    if (bref && (fsrc || (bref_mode != 1 && bref_mode != 2)))
+      return -4;
     const int s = block_step;
     const int nx = (width - 8 + 2 * s - 1) / s, ny = (height - 8 + 2 * s - 1) / s;
     if (!radius)
@@ -68,6 +70,26 @@ namespace mvc_slang_bm3d
       chroma ? (chroma[2] > 0.0f ? chroma[2] : chroma[0]) : 0.0f,
       chroma ? (chroma[3] > 0.0f ? chroma[3] : chroma[1]) : 0.0f };
     mvg::Kernel k;
+    if (bref)
+    {
+      // one kernel per group size for every radius and search area (search strips; a tile that fits is one strip of
+      // th rows), always with the admission
+      if (group == 8)
+        k = chroma ? (stats ? MVG_KERNEL(k_bm3d2_bref_k8_c_s) : MVG_KERNEL(k_bm3d2_bref_k8_c))
+                   : (stats ? MVG_KERNEL(k_bm3d2_bref_k8_s) : MVG_KERNEL(k_bm3d2_bref_k8));
+      else if (group == 16)
+        k = chroma ? (stats ? MVG_KERNEL(k_bm3d2_bref_k16_c_s) : MVG_KERNEL(k_bm3d2_bref_k16_c))
+                   : (stats ? MVG_KERNEL(k_bm3d2_bref_k16_s) : MVG_KERNEL(k_bm3d2_bref_k16));
+      else
+        return -4;
+      const dim3 grid((nx + 7) / 8, (ny + 1) / 2);
+      mvg::Args a;
+      a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("src", bref_mode == 2 ? bref : src).ro("fsrc", src)
+        .ro("pref", bref).val("a", ba);
+      if (stats)
+        a.rw("stats", stats);
+      return mvg::dispatch(k, grid, dim3(128), st, a) == cudaSuccess ? 0 : -2;
+    }
     if (chroma)
     {
       // joint groups of a 4:4:4 clip: always with the admission (every listed entry passes when thSAD_nl is off)

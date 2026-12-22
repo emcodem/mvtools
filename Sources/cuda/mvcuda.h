@@ -60,6 +60,7 @@ MVCUDA_API int mvcuda_selftest();
 #define MVCUDA_FEAT_BM3D2 (1u << 20)     // CudaBM3D engine 2 (the BM3D kernel, MvCudaBm3dParams.engine = 2)
 // (1u << 21): CudaBM3D engine 1 in earlier releases (removed)
 #define MVCUDA_FEAT_MD3D (1u << 22)      // CudaMDegrain3D (mvcuda_md3d_*)
+#define MVCUDA_FEAT_BM3D_BMREF (1u << 23) // CudaBM3D block-matching reference (MvCudaBm3dParams.bm_ref)
 MVCUDA_API unsigned mvcuda_features(void);
 
 
@@ -823,6 +824,10 @@ typedef struct
                       // reference's temporal matches are never removed; 0 / 1: off
   float thsad_dup;    // radius > 0: temporal matches of the reference with an 8x8 SAD against it at or below
                       // this (8-bit scale) are demoted behind every other match (kept only while the group has room); 0: off
+  int bm_ref;         // feature MVCUDA_FEAT_BM3D_BMREF, basic step only (final_ 0): the reference clip (ref = 1 in
+                      // mvcuda_bm3d_convert) is a block-matching reference: 1 = the reference block of every matching
+                      // distance (and thsad_nl / thsad_dup SAD) from it, the candidates from the clip; 2 = reference
+                      // and candidates from it. The clip's blocks are filtered. chroma: its Y plane. 0: none
 } MvCudaBm3dParams;
 // a new context for frames of format f (device memory allocated here); nullptr on failure. bytes (or null): its size
 MVCUDA_API void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);

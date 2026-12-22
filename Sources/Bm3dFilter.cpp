@@ -47,6 +47,15 @@
 // stats with chroma = true: one set of counters for the groups, as BM3D_Y_* (kept: Y's coefficients); no U / V
 // properties.
 //
+// bm_ref (basic step only, not with ref): a block-matching reference clip of the clip's format, size and frame count
+// (e.g. a temporally denoised version of the clip; with mc_interleaved the same interleaved layout). bm_ref_mode 1
+// (default): the reference block of every matching distance is read from bm_ref, the spatial and temporal candidates
+// from the clip; ranking, thSAD_nl and thSAD_dup use these distances (bm_ref block against clip blocks: no noise on the
+// reference side, so the SADs are lower than clip against clip; the reference position itself counts as distance 0,
+// so it stays the first seed of the temporal search). bm_ref_mode 2: reference and candidates from bm_ref
+// (as the final step matches on ref). The 3-D transform, threshold and aggregation use the clip's blocks only.
+// chroma = true: bm_ref's Y. The bm_ref kernels always use the admission path (as chroma = true).
+//
 // stats = true: every output frame gets the statistics of the group building of its centre frame as frame
 // properties, per processed plane P (Y, U, V), counted over the reference blocks: BM3D_P_refs (references),
 // BM3D_P_listed (matched list entries), BM3D_P_admitted (entries admitted by thSAD_nl, before the power-of-two cut),
@@ -748,6 +757,29 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   if (thsad_dup < 0)
     env->ThrowError("CudaBM3D: \"thSAD_dup\" must be >= 0.");
   p.thsad_dup = static_cast<float>(thsad_dup);
+  // bm_ref: block-matching reference of the basic step (see the top of this file); it takes the reference clip's place
+  // in the GPU context (converted like ref, p.final_ stays 0)
+  PClip bm_ref = args[22].Defined() ? args[22].AsClip() : nullptr;
+  p.bm_ref = bm_ref ? args[23].AsInt(1) : 0;
+  if (!bm_ref && args[23].Defined())
+    env->ThrowError("CudaBM3D: \"bm_ref_mode\" needs \"bm_ref\".");
+  if (bm_ref)
+  {
+    if (ref)
+      env->ThrowError("CudaBM3D: \"bm_ref\" works in the basic step only (no \"ref\"): the final step already matches "
+        "on ref.");
+    if (p.bm_ref != 1 && p.bm_ref != 2)
+      env->ThrowError("CudaBM3D: \"bm_ref_mode\" must be 1 (reference block from bm_ref) or 2 (reference and "
+        "candidates from bm_ref).");
+    if (!g.has_feature(MVCUDA_FEAT_BM3D_BMREF))
+      env->ThrowError("CudaBM3D: the GPU library loaded has no \"bm_ref\"; it is of another release.");
+    const VideoInfo &bv = bm_ref->GetVideoInfo();
+    MvCudaFrameFormat bf;
+    if (!make_format(bv, bf) || !same_format(bf, tf) || bv.num_frames != vi.num_frames)
+      env->ThrowError("CudaBM3D: \"bm_ref\" must have the format, size and number of frames of the clip (with "
+        "mc_interleaved: the same interleaved layout).");
+    ref = bm_ref;
+  }
   const bool stats = args[16].AsBool(false);
   if (stats && !g.bm3d_stats)
     env->ThrowError("CudaBM3D: the GPU library loaded has no statistics (\"stats\"); it is of another release.");
