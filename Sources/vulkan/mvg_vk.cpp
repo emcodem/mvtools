@@ -72,6 +72,16 @@ namespace
     return e && *e && std::strcmp(e, "0") != 0;
   }
 
+  // New shader code reaches the GPU while nothing else runs there: pipelines are made on an idle device, and the driver's
+  // own shaders for vkCmdFillBuffer / vkCmdCopyBuffer are loaded when the device is made (warm_up). Against device losses
+  // at process start (INSTRUCTION_POINTER_INVALID, RTX 5090, driver 616.92): crash dumps show that the submission that
+  // first ran a newly loaded shader, one of ours or the driver's, came without the instruction cache invalidation that
+  // follows every other load. MVG_VK_CREATE_IDLE=0 (diagnostics): neither
+  bool load_idle()
+  {
+    return !std::getenv("MVG_VK_CREATE_IDLE") || env_on("MVG_VK_CREATE_IDLE");
+  }
+
   struct Alloc
   {
     VkBuffer buf = VK_NULL_HANDLE;
@@ -1576,6 +1586,34 @@ namespace
     return r;
   }
 
+  // Fills and copies, submitted and waited for before any other work (see load_idle). The driver has one copy shader per
+  // common alignment of the offsets and the size (1, 2, 4, 8, 16 bytes) and two for fills
+  bool warm_up(MvgVkStream *s)
+  {
+    const VkDeviceSize K = 1024;
+    Alloc a;
+    if (!make_buffer(a, 256 * K, false))
+      return false;
+    bool ok = false;
+    {
+      std::lock_guard<std::mutex> lk(s->m);
+      if (const VkCommandBuffer cb = s->rec())
+      {
+        VkBufferCopy rg[6] = { { 0, 128 * K, 64 * K } };
+        for (int i = 0; i < 5; i++)
+          rg[i + 1] = { K * i + (1u << i), 192 * K + K * i + (1u << i), 3u << i };
+        vkCmdFillBuffer(cb, a.buf, 0, 64 * K, 0);
+        vkCmdFillBuffer(cb, a.buf, 64 * K + 4, 20, 0);
+        s->emit_barrier();
+        vkCmdCopyBuffer(cb, a.buf, a.buf, 6, rg);
+        ok = true;
+      }
+    }
+    ok = ok && stream_sync(s) == 0;
+    free_buffer(a);
+    return ok;
+  }
+
   bool init_device()
   {
     Dev &d = D();
@@ -1960,6 +1998,11 @@ namespace
     if (!g_default)
     {
       d.why = "no command pool / timeline semaphore";
+      return false;
+    }
+    if (load_idle() && !warm_up(g_default))
+    {
+      d.why = "the first commands on the device failed";
       return false;
     }
     if (log)
@@ -2593,7 +2636,25 @@ namespace
     fbi.pPipelineCreationFeedback = &fb;
     fbi.pNext = cpi.pNext;
     cpi.pNext = &fbi;
+    // no queue runs while a pipeline is made (load_idle): every queue lock is held and the device is idle.
+    // A submission holds one of these locks and takes no other lock inside it, and only this place takes several,
+    // always in this order. (A submission that waits for a semaphore another application signals only after a later
+    // submission of ours would hang here)
+    static const bool create_idle = load_idle();
+    std::vector<std::unique_lock<std::mutex>> queues;
+    VkResult idle = VK_SUCCESS;
+    if (create_idle)
+    {
+      for (std::mutex &m : d.qmu)
+        queues.emplace_back(m);
+      for (std::mutex &m : d.xmu)
+        queues.emplace_back(m);
+      idle = vkDeviceWaitIdle(d.dev);
+    }
     const VkResult r = vkCreateComputePipelines(d.dev, stats ? VK_NULL_HANDLE : d.pcache, 1, &cpi, nullptr, &P.p);
+    queues.clear();
+    if (idle != VK_SUCCESS)
+      vkfail(idle); // (with the queue locks released: a lost device prints its report)
     vkDestroyShaderModule(d.dev, sm, nullptr);
     if (stats && r == VK_SUCCESS)
       pipe_stats(P.p, k.name);
