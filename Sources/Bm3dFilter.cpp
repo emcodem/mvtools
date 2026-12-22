@@ -81,6 +81,7 @@
 #include "Bm3dFilter.h"
 
 #include "GpuBackend.h"
+#include "cuda/gpu_input.h"
 
 #include <algorithm>
 #include <array>
@@ -92,6 +93,28 @@
 #include <mutex>
 #include <vector>
 
+using namespace gpuin;
+
+// the functions gpu_input.h calls, from the library GpuBackend has loaded
+GpuLib &gpuin::gpu_lib()
+{
+  static struct Table : GpuLib
+  {
+    Table()
+    {
+      const GpuBackend &g = GpuBackend::instance();
+      ok = g.usable();
+      why = g.unusable_reason();
+      frame_upload_keyed = g.frame_upload_keyed;
+      producer_unregister = g.producer_unregister;
+      token_regenerate = g.token_regenerate;
+      token_pin = g.token_pin;
+      token_unpin = g.token_unpin;
+    }
+  } table;
+  return table;
+}
+
 namespace
 {
   bool logging()
@@ -100,60 +123,12 @@ namespace
     return on;
   }
 
-  // the device-frame format of a clip's frames; false when the registry cannot hold it (RGB, alpha, 4:1:1, ...)
-  bool make_format(const VideoInfo &vi, MvCudaFrameFormat &f)
-  {
-    std::memset(&f, 0, sizeof(f));
-    if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.width <= 0 || vi.height <= 0)
-      return false;
-    f.width = vi.width;
-    f.height = vi.height;
-    f.planes = vi.IsY() ? 1 : 3;
-    f.bytes_per_sample = vi.ComponentSize();
-    f.bits_per_sample = vi.BitsPerComponent();
-    if (f.bytes_per_sample != 1 && f.bytes_per_sample != 2)
-      return false;
-    f.x_ratio_uv = f.y_ratio_uv = 1;
-    if (f.planes == 3)
-    {
-      f.x_ratio_uv = 1 << vi.GetPlaneWidthSubsampling(PLANAR_U);
-      f.y_ratio_uv = 1 << vi.GetPlaneHeightSubsampling(PLANAR_U);
-      if (f.x_ratio_uv > 2 || f.y_ratio_uv > 2)
-        return false;
-    }
-    return (size_t)vi.width * f.bytes_per_sample >= sizeof(MvCudaTokenHeader);
-  }
-
-  bool same_format(const MvCudaFrameFormat &a, const MvCudaFrameFormat &b)
-  {
-    return a.width == b.width && a.height == b.height && a.planes == b.planes && a.bytes_per_sample == b.bytes_per_sample
-      && a.bits_per_sample == b.bits_per_sample
-      && (a.planes == 1 || (a.x_ratio_uv == b.x_ratio_uv && a.y_ratio_uv == b.y_ratio_uv));
-  }
-
-  enum class Kind
-  {
-    Picture,       // an ordinary frame
-    Token,         // a token frame of the layout this build knows (h filled)
-    UnknownLayout, // a token frame of another layout: must not be read as picture, cannot be read
-  };
-  Kind classify(const PVideoFrame &f, const VideoInfo &vi, MvCudaTokenHeader &h)
-  {
-    if (!vi.IsPlanar() || vi.IsRGB() || f->GetRowSize(PLANAR_Y) < (int)sizeof(h))
-      return Kind::Picture;
-    std::memcpy(&h, f->GetReadPtr(PLANAR_Y), sizeof(h));
-    if (h.magic != MVCUDA_TOKEN_MAGIC)
-      return Kind::Picture;
-    return h.layout == MVCUDA_TOKEN_LAYOUT ? Kind::Token : Kind::UnknownLayout;
-  }
-
   class CudaBM3D : public GenericVideoFilter
   {
   public:
     CudaBM3D(PClip child, PClip ref, const MvCudaBm3dParams &p, const MvCudaFrameFormat &tf, bool mc, bool remap,
       bool stats)
-      : GenericVideoFilter(child), ref_(ref), p_(p), tf_(tf), win_(2 * p.radius + 1), mc_(mc), remap_(remap),
-        stats_(stats)
+      : GenericVideoFilter(child), p_(p), tf_(tf), win_(2 * p.radius + 1), mc_(mc), remap_(remap), stats_(stats)
     {
       in_frames_ = vi.num_frames;
       if (mc_)
@@ -163,12 +138,13 @@ namespace
       }
       GpuBackend &g = GpuBackend::instance();
       g.add_user();
-      src_user_ = { this, child };
-      ref_user_ = { this, ref };
+      in_[0].set(child);
+      if (ref)
+      {
+        in_[1].set(ref);
+        inputs_ = 2;
+      }
       producer_ = g.producer_register(&CudaBM3D::regen_out, this);
-      src_prod_ = g.producer_register(&CudaBM3D::regen_upload, &src_user_);
-      if (ref_)
-        ref_prod_ = g.producer_register(&CudaBM3D::regen_upload, &ref_user_);
       ring_frame_[0].assign(win_, -1);
       ring_frame_[1].assign(win_, -1);
       acc_owner_.assign(win_, -1);
@@ -183,10 +159,6 @@ namespace
       GpuBackend &g = GpuBackend::instance();
       if (producer_)
         g.producer_unregister(producer_);
-      if (src_prod_)
-        g.producer_unregister(src_prod_);
-      if (ref_prod_)
-        g.producer_unregister(ref_prod_);
       if (ctx_)
         g.bm3d_free(ctx_);
       g.remove_user();
@@ -212,11 +184,6 @@ namespace
     }
 
   private:
-    struct Upload
-    {
-      CudaBM3D *self;
-      PClip clip;
-    };
     static constexpr int kAhead = 16; // outputs made ahead of a request before the window starts anew
     using Stats = std::array<unsigned long long, 3 * MVCUDA_BM3D_NSTAT>;
     // stats: the planes with counters (chroma: one set for the groups of all planes, under Y)
@@ -313,72 +280,21 @@ namespace
       }
     }
 
-    // the registry asks for an uploaded input frame it evicted
-    static int regen_upload(void *user, int n, void *env, MvCudaTokenHeader *out)
+    // frame n of the source (k 0) or reference clip (k 1) as a device frame
+    GpuFrame fetch(int k, int n, IScriptEnvironment *env) const
     {
-      Upload *u = static_cast<Upload *>(user);
-      try
-      {
-        IScriptEnvironment *e = static_cast<IScriptEnvironment *>(env);
-        PVideoFrame f = u->clip->GetFrame(n, e);
-        MvCudaTokenHeader h;
-        if (classify(f, u->clip->GetVideoInfo(), h) != Kind::Picture)
-          return -2;
-        return u->self->upload(f, u == &u->self->ref_user_ ? u->self->ref_prod_ : u->self->src_prod_, n, *out);
-      }
-      catch (...)
-      {
-        return -2;
-      }
-    }
-
-    int upload(const PVideoFrame &f, unsigned long long producer, int n, MvCudaTokenHeader &h) const
-    {
-      static const int kPl[3] = { PLANAR_Y, PLANAR_U, PLANAR_V };
-      const void *planes[3] = {};
-      int pitches[3] = {};
-      for (int q = 0; q < tf_.planes; ++q)
-      {
-        planes[q] = f->GetReadPtr(kPl[q]);
-        pitches[q] = f->GetPitch(kPl[q]);
-      }
-      return GpuBackend::instance().frame_upload(&tf_, planes, pitches, producer, n, &h);
-    }
-
-    // frame f of the source (k 0) or reference clip (k 1) as a pinned device frame
-    MvCudaTokenHeader fetch(int k, int f, IScriptEnvironment *env)
-    {
-      GpuBackend &g = GpuBackend::instance();
-      PClip clip = k ? ref_ : child;
-      PVideoFrame fr = clip->GetFrame(f, env);
-      MvCudaTokenHeader h;
-      const Kind kind = classify(fr, clip->GetVideoInfo(), h);
-      if (kind == Kind::UnknownLayout)
+      GpuFrame f = in_[k].get(n, env);
+      MvCudaTokenHeader h = {};
+      if (f.key) // not a token frame this build can read: it must not be a picture made of another layout's header
+        std::memcpy(&h, f.frame->GetReadPtr(PLANAR_Y), sizeof(h));
+      if (h.magic == MVCUDA_TOKEN_MAGIC)
         env->ThrowError("CudaBM3D: frame %d is a GPU token frame of layout %d, which this mvtools2 cannot read (it knows "
-          "layout %d). Use the GPU plugins of one release together.", f, h.layout, MVCUDA_TOKEN_LAYOUT);
-      if (kind == Kind::Picture)
-      {
-        const int rc = upload(fr, k ? ref_prod_ : src_prod_, f, h);
-        if (rc != 0)
-          env->ThrowError("CudaBM3D: frame %d could not be uploaded to the GPU (code %d).", f, rc);
-      }
-      else if (!same_format(h.format, tf_))
-      {
-        env->ThrowError("CudaBM3D: frame %d is a GPU token frame of another format than the clip announces.", f);
-      }
-      if (g.token_pin(h.token) != 0)
-      {
-        // evicted: its producer makes it again (an uploaded frame: uploaded again)
-        MvCudaTokenHeader fresh = {};
-        int rr = -100;
-        if (h.producer)
-          rr = g.token_regenerate(h.producer, h.frame, env, &fresh);
-        if (rr != 0 || !same_format(fresh.format, tf_) || g.token_pin(fresh.token) != 0)
-          env->ThrowError("CudaBM3D: frame %d: the GPU token frame was evicted and could not be made again (code %d). "
-            "Raise MVCUDA_CACHE_MB.", f, rr);
-        h = fresh;
-      }
-      return h;
+          "layout %d). Use the GPU plugins of one release together.", n, h.layout, MVCUDA_TOKEN_LAYOUT);
+      if (f.rc && f.key)
+        env->ThrowError("CudaBM3D: frame %d could not be uploaded to the GPU (code %d).", n, f.rc);
+      if (f.rc)
+        env->ThrowError("CudaBM3D: frame %d is a GPU token frame of another format than the clip announces.", n);
+      return f;
     }
 
     void ensure_ctx(IScriptEnvironment *env)
@@ -397,6 +313,9 @@ namespace
 
     void check(int rc, int frame, const char *what, IScriptEnvironment *env)
     {
+      if (rc == MVCUDA_TOKEN_GONE)
+        env->ThrowError("CudaBM3D: frame %d (%s): a GPU token frame was evicted and could not be made again. Raise "
+          "MVCUDA_CACHE_MB.", frame, what);
       if (rc != 0)
         env->ThrowError("CudaBM3D: frame %d: the GPU call (%s) failed (code %d).", frame, what, rc);
     }
@@ -416,39 +335,27 @@ namespace
         int k, f;
       };
       std::vector<Need> need;
-      for (int k = 0; k < (ref_ ? 2 : 1); ++k)
+      for (int k = 0; k < inputs_; ++k)
         for (int f = clampi(f0); f <= clampi(f1); ++f)
           if (ring_frame_[k][slot(f)] != f)
             need.push_back({ k, f });
-      GpuBackend &g = GpuBackend::instance();
       for (size_t i = 0; i < need.size(); i += MVCUDA_RUN_MAX_INPUTS)
       {
         const int m = (int)std::min<size_t>(MVCUDA_RUN_MAX_INPUTS, need.size() - i);
-        unsigned long long tokens[MVCUDA_RUN_MAX_INPUTS] = {};
+        std::vector<GpuFrame> in;
         int refs[MVCUDA_RUN_MAX_INPUTS] = {}, slots[MVCUDA_RUN_MAX_INPUTS] = {};
-        int got = 0;
         for (int j = 0; j < m; ++j)
         {
-          // mark unknown first: a failed conversion must not leave a slot that claims a frame
-          ring_frame_[need[i + j].k][slot(need[i + j].f)] = -1;
-          try
-          {
-            tokens[j] = fetch(need[i + j].k, need[i + j].f, env).token;
-          }
-          catch (...)
-          {
-            for (int x = 0; x < got; x++)
-              g.token_unpin(tokens[x]);
-            throw;
-          }
           refs[j] = need[i + j].k;
           slots[j] = slot(need[i + j].f);
-          got++;
+          // mark unknown first: a failed conversion must not leave a slot that claims a frame
+          ring_frame_[refs[j]][slots[j]] = -1;
+          in.push_back(fetch(refs[j], need[i + j].f, env));
         }
         ensure_ctx(env);
-        const int rc = g.bm3d_convert(ctx_, m, tokens, refs, slots);
-        for (int j = 0; j < m; ++j)
-          g.token_unpin(tokens[j]);
+        const int rc = run_inputs(in.data(), m, env, [&](const unsigned long long *tokens) {
+          return GpuBackend::instance().bm3d_convert(ctx_, m, tokens, refs, slots);
+        });
         check(rc, need[i].f, "frame conversion", env);
         for (int j = 0; j < m; ++j)
           ring_frame_[need[i + j].k][slot(need[i + j].f)] = need[i + j].f;
@@ -492,14 +399,13 @@ namespace
 
     void emit(int o, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
-      GpuBackend &g = GpuBackend::instance();
-      unsigned long long src = 0;
+      GpuFrame src = {};
       if (copy_planes_)
-        src = fetch(0, src_index(o), env).token;
+        src = fetch(0, src_index(o), env);
       const int a = slot(o);
-      const int rc = g.bm3d_emit(ctx_, a, src, producer_, o, &h);
-      if (src)
-        g.token_unpin(src);
+      const int rc = run_inputs(&src, copy_planes_ ? 1 : 0, env, [&](const unsigned long long *token) {
+        return GpuBackend::instance().bm3d_emit(ctx_, a, copy_planes_ ? *token : 0, producer_, o, &h);
+      });
       check(rc, o, "output", env);
       acc_owner_[a] = -1;
     }
@@ -590,15 +496,15 @@ namespace
       emit(n, env, h);
     }
 
-    PClip ref_;
+    GpuInput in_[2]; // the source, the reference clip (final step: ref, basic step: bm_ref)
+    int inputs_ = 1; // 2: there is a reference clip
     MvCudaBm3dParams p_;
     MvCudaFrameFormat tf_;
     const int win_;
     const bool mc_, remap_, stats_;
     int in_frames_ = 0;
     bool copy_planes_;
-    Upload src_user_ = {}, ref_user_ = {};
-    unsigned long long producer_ = 0, src_prod_ = 0, ref_prod_ = 0;
+    unsigned long long producer_ = 0;
     void *ctx_ = nullptr;
     std::mutex m_;
     // sliding window: outputs first_live_ .. done_c_ + radius are being accumulated, centres up to done_c_ are in them

@@ -50,13 +50,13 @@
 #include "MVInterface.h"
 #include "MVPlaneSet.h"
 #include "SuperParams.h"
+#include "cuda/gpu_input.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -64,29 +64,6 @@
 
 namespace
 {
-  bool make_format(const VideoInfo &vi, MvCudaFrameFormat &f)
-  {
-    std::memset(&f, 0, sizeof(f));
-    if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.width <= 0 || vi.height <= 0)
-      return false;
-    f.width = vi.width;
-    f.height = vi.height;
-    f.planes = vi.IsY() ? 1 : 3;
-    f.bytes_per_sample = vi.ComponentSize();
-    f.bits_per_sample = vi.BitsPerComponent();
-    if (f.bytes_per_sample != 1 && f.bytes_per_sample != 2)
-      return false;
-    f.x_ratio_uv = f.y_ratio_uv = 1;
-    if (f.planes == 3)
-    {
-      f.x_ratio_uv = 1 << vi.GetPlaneWidthSubsampling(PLANAR_U);
-      f.y_ratio_uv = 1 << vi.GetPlaneHeightSubsampling(PLANAR_U);
-      if (f.x_ratio_uv > 2 || f.y_ratio_uv > 2)
-        return false;
-    }
-    return (size_t)vi.width * f.bytes_per_sample >= sizeof(MvCudaTokenHeader);
-  }
-
   class CudaMDegrain3D : public GenericVideoFilter, public MVFilter
   {
   public:
@@ -99,7 +76,7 @@ namespace
       has_v8_ = true;
       try { env->CheckVersion(8); }
       catch (const AvisynthError &) { has_v8_ = false; }
-      if (!make_format(vi, tf_) || vi.BitsPerComponent() > 16)
+      if (!gpuin::make_format(vi, tf_) || vi.BitsPerComponent() > 16)
         env->ThrowError("CudaMDegrain3D: the clip must be planar Y or YUV (no alpha), 8 to 16 bit integer, chroma "
           "subsampling 1 or 2, at least %d bytes per luma row.", (int)sizeof(MvCudaTokenHeader));
       for (int k = 0; k < 2 * tr_; ++k)
