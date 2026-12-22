@@ -1,8 +1,8 @@
 // VapourSynth GPU frames (R82 and newer) <-> the token frames of the Cuda* filters, without a round trip through host
 // memory. Included by bridge.cpp (inside its anonymous namespace) when the build has the Vulkan headers.
 //
-//   CudaUpload(clip)                  a GPU clip: every frame is copied on the GPU into a device frame, output = tokens
-//   CudaDownload(clip, vs_gpu=1)      every token's device frame is copied on the GPU into a VapourSynth GPU frame
+//   a GPU clip given to a Cuda* filter   every frame is copied on the GPU into a device frame, the filter reads tokens
+//   CudaDownload(clip, vs_gpu=1)         every token's device frame is copied on the GPU into a VapourSynth GPU frame
 //
 // VapourSynth and the GPU library have a Vulkan device each. VapourSynth exports the memory of its planes, the library
 // imports it (cached by memory id) and copies on its own queue; both sides wait on the host, so no frame is handed on
@@ -212,13 +212,6 @@ bool gpu_format(const VSVideoInfo &vi, MvCudaFrameFormat &f)
   return true;
 }
 
-bool gpu_same_format(const MvCudaFrameFormat &a, const MvCudaFrameFormat &b)
-{
-  return a.width == b.width && a.height == b.height && a.planes == b.planes &&
-         a.bytes_per_sample == b.bytes_per_sample && a.bits_per_sample == b.bits_per_sample &&
-         (a.planes == 1 || (a.x_ratio_uv == b.x_ratio_uv && a.y_ratio_uv == b.y_ratio_uv));
-}
-
 // exports every plane of a GPU frame; the handles belong to the caller, who gives them to the library (which takes them
 // in every case)
 bool gpu_export_planes(const GpuCore &gc, const VSFrame *f, int planes, MvCudaExtPlane out[3], std::string &why)
@@ -254,14 +247,14 @@ bool gpu_export_planes(const GpuCore &gc, const VSFrame *f, int planes, MvCudaEx
 
 struct GpuNode
 {
-  std::string name;
+  std::string name; // for error messages
   VSNode *in = nullptr;
   VSNode *self = nullptr;
   VSVideoInfo vi;
   MvCudaFrameFormat fmt;
   std::shared_ptr<GpuCore> gc;
   VSCore *core = nullptr;
-  // CudaUpload
+  // GPU clip -> tokens
   unsigned long long producer = 0; // registered by the clip's node, also used by its gate
   bool is_gate = false;
   std::mutex gate_m;
@@ -414,8 +407,6 @@ const VSFrame *VS_CC gpu_download_frame(int n, int ar, void *instance, void **, 
     }
     rc = a.upload(&d.fmt, pl, pitch, 0, 0, &h);
   }
-  else if (!gpu_same_format(h.format, d.fmt))
-    rc = -4;
   VSFrame *dst = rc ? nullptr : d.gc->vk->newGPUVideoFrame(&d.vi.format, d.vi.width, d.vi.height, src, core);
   if (!rc && !dst)
     why = "VapourSynth could not make a GPU frame";
@@ -456,95 +447,111 @@ const VSFrame *VS_CC gpu_download_frame(int n, int ar, void *instance, void **, 
   return dst;
 }
 
-// makes the node of either direction; takes over `node`. avs: the clip's AviSynth VideoInfo
-void gpu_make_node(const std::string &name, bool upload, VSNode *node, const VideoInfo &avs,
-                   const MvCudaFrameFormat &fmt, VSMap *out, VSCore *core)
+// The node of either direction on `node`, which it takes over; nullptr with the reason in why (`node` stays the caller's)
+// when the pictures cannot be shared.
+VSNode *gpu_make_node(bool upload, VSNode *node, VSCore *core, std::string &why)
 {
   std::unique_ptr<GpuNode> d(new GpuNode);
-  d->name = name;
-  d->in = node;
+  d->name = upload ? "CudaUpload" : "CudaDownload";
   d->vi = *g_vsapi->getVideoInfo(node);
-  d->fmt = fmt;
   d->core = core;
+  if (!gpu_format(d->vi, d->fmt))
+  {
+    why = "only Gray / YUV 8 to 16 bit integer, 4:2:0 / 4:2:2 / 4:4:4, at least 68 bytes wide";
+    return nullptr;
+  }
+  if (!gpu_share_ready(core, d->name.c_str(), why))
+    return nullptr;
+  VideoInfo avs;
+  if (!registry_get(node, avs))
+  {
+    if (!avs_video_info(d->vi, avs, why))
+      return nullptr;
+    set_field_order(node, avs);
+  }
   d->gc = GpuCore::get(core);
   if (upload)
     d->producer = GpuApi::get().producer_register(gpu_upload_regen, d.get());
   const VSFilterDependency dep = {node, rpStrictSpatial};
-  VSNode *r = g_vsapi->createVideoFilterEx2(name.c_str(), &d->vi, upload ? gpu_upload_frame : gpu_download_frame,
+  VSNode *r = g_vsapi->createVideoFilterEx2(d->name.c_str(), &d->vi, upload ? gpu_upload_frame : gpu_download_frame,
                                             gpu_node_free, fmParallel, upload ? 0 : ffGPUOutput, &dep, 1, d.get(), core);
   if (!r)
   {
-    g_vsapi->mapSetError(out, (name + ": VapourSynth refused the clip").c_str());
-    return;
+    why = "VapourSynth refused the clip";
+    return nullptr;
   }
+  d->in = node;
   d->self = r;
-  d.release(); // owned by VS now (gpu_node_free)
+  if (upload)
   {
-    std::lock_guard<std::mutex> l(g_registry_mutex);
-    g_registry[r] = avs;
+    // enough tokens for the filters that read a frame at about the same time; VapourSynth's own choice keeps hundreds,
+    // whose device frames are evicted long before a later reader asks for them and must then be made again one by one
+    g_vsapi->setCacheMode(r, cmForceEnable);
+    g_vsapi->setCacheOptions(r, 1, 32, 0);
   }
-  g_vsapi->mapConsumeNode(out, "clip", r, maAppend);
+  d.release(); // owned by VS now (gpu_node_free)
+  std::lock_guard<std::mutex> l(g_registry_mutex);
+  g_registry[r] = avs;
+  return r;
 }
 
-// CudaUpload / CudaDownload before the normal route. true: done (out holds the clip or an error). false: the normal
-// route; `in` may then be a replaced map (freed through `own` by the caller).
-bool gpu_frames_create(const std::string &fname, const std::string &name, const VSMap *&in, VSMap *&own, VSMap *out,
-                       VSCore *core)
+// (the residency calls exist from API 4.3 on; an older VapourSynth has no GPU clips)
+bool gpu_is_gpu_clip(VSNode *node)
 {
-  const bool upload = fname == "cudaupload";
-  if (!upload && fname != "cudadownload")
-    return false;
-  // (the residency calls exist from API 4.3 on; an older VapourSynth has no GPU clips)
-  const bool api43 = g_vsapi->getAPIVersion() >= VAPOURSYNTH_API_VERSION;
-  int e = 0;
-  if (!upload && (!g_vsapi->mapGetInt(in, "vs_gpu", 0, &e) || e))
-    return false;
-  VSNode *node = g_vsapi->mapGetNode(in, "clip", 0, &e);
-  if (e || !node)
-    return false;
-  if (upload && (!api43 || g_vsapi->getNodeResidency(node) != nrGPU))
+  return g_vsapi->getAPIVersion() >= VAPOURSYNTH_API_VERSION && g_vsapi->getNodeResidency(node) == nrGPU;
+}
+
+// VapourSynth's own download of a GPU clip (takes over `node`); nullptr: err says why
+VSNode *gpu_to_host(VSNode *node, std::string &err)
+{
+  VSMap *m = g_vsapi->createMap();
+  g_vsapi->mapConsumeNode(m, "clip", node, maReplace);
+  return vs_call("com.vapoursynth.std", "GPUDownload", m, err);
+}
+
+// A clip argument as a filter reads it (takes over `node`): a GPU clip becomes a token clip, or, when its pictures cannot
+// be shared, a normal clip; any other clip stays as it is. All filters on one GPU clip share the node (one copy per frame).
+// nullptr: err says why.
+VSNode *gpu_clip_arg(VSNode *node, VSCore *core, std::string &err)
+{
+  if (!gpu_is_gpu_clip(node))
+    return node;
+  if (VSNode *r = find_gpu_reader(node))
   {
-    g_vsapi->freeNode(node);
-    return false;
+    g_vsapi->freeNode(node); // r holds a reference to it
+    return r;
   }
   std::string why;
-  MvCudaFrameFormat fmt;
-  VideoInfo avs;
-  const VSVideoInfo &vi = *g_vsapi->getVideoInfo(node);
-  bool ok = gpu_format(vi, fmt);
-  if (!ok)
-    why = "only Gray / YUV 8 to 16 bit integer, 4:2:0 / 4:2:2 / 4:4:4, at least 68 bytes wide";
-  ok = ok && gpu_share_ready(core, name.c_str(), why);
-  if (ok && !registry_get(node, avs))
+  if (VSNode *r = gpu_make_node(true, node, core, why))
+    return r;
+  gpu_say_once("a GPU clip goes through host memory: " + why);
+  return gpu_to_host(node, err);
+}
+
+// What CudaDownload does not leave to the plugin: a GPU clip as input or output. true: done (out holds the clip or an error)
+bool gpu_download(const VSMap *in, VSMap *out, VSCore *core)
+{
+  int e = 0;
+  const bool vs_gpu = g_vsapi->mapGetInt(in, "vs_gpu", 0, &e) != 0; // (0 when not given)
+  VSNode *node = g_vsapi->mapGetNode(in, "clip", 0, nullptr), *r = node;
+  std::string why;
+  if (gpu_is_gpu_clip(node))
   {
-    ok = avs_video_info(vi, avs, why);
-    if (ok)
-      set_field_order(node, avs);
+    if (!vs_gpu && !(r = gpu_to_host(node, why)))
+    {
+      g_vsapi->mapSetError(out, ("CudaDownload: " + why).c_str());
+      return true;
+    }
   }
-  if (ok)
+  else if (!vs_gpu || !(r = gpu_make_node(false, node, core, why)))
   {
-    gpu_make_node(name, upload, node, avs, fmt, out, core);
-    return true;
-  }
-  gpu_say_once(name + (upload ? ": the GPU clip goes through host memory: " : ": vs_gpu gives a CPU clip: ") + why);
-  if (!upload)
-  {
+    if (vs_gpu)
+      gpu_say_once("CudaDownload: vs_gpu gives a CPU clip: " + why);
     g_vsapi->freeNode(node);
     return false;
   }
-  VSMap *dl = g_vsapi->createMap();
-  g_vsapi->mapConsumeNode(dl, "clip", node, maReplace);
-  VSNode *cpu = vs_call("com.vapoursynth.std", "GPUDownload", dl, why);
-  if (!cpu)
-  {
-    g_vsapi->mapSetError(out, (name + ": " + why).c_str());
-    return true;
-  }
-  own = g_vsapi->createMap();
-  g_vsapi->copyMap(in, own);
-  g_vsapi->mapConsumeNode(own, "clip", cpu, maReplace);
-  in = own;
-  return false;
+  g_vsapi->mapConsumeNode(out, "clip", r, maAppend);
+  return true;
 }
 
 // The first Cuda* filter of a process under VapourSynth R82 or newer: the library's automatic choice follows

@@ -38,7 +38,7 @@ for ns in ('mvpf', 'cuda'):
         continue
     for f in getattr(core, ns).functions():
         check('arg1:' not in f.signature, '%s.%s names (%s)' % (ns, f.name, f.signature[:60]))
-sig = {f.name: f.signature for f in core.mvpf.functions()}
+sig = {f.name: f.signature.replace(':all', '') for f in core.mvpf.functions()}
 for name in ('CudaMDegrain1', 'CudaMSuper', 'CudaMAnalyseP', 'MSplatVectors'):
     if name in sig:
         print('     %s: %s' % (name, sig[name][:70]))

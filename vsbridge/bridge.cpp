@@ -643,8 +643,10 @@ class VSClip : public IClip
 public:
   VSNode *node;
   VideoInfo vi;
+  VSNode *gpu_src; // the GPU clip that node uploads or downloads (node holds a reference to it), else nullptr
 
-  VSClip(VSNode *n, const VideoInfo &v) : node(n), vi(v) {} // only through acquire_vsclip (under g_clips_mutex)
+  // only through acquire_vsclip (under g_clips_mutex)
+  VSClip(VSNode *n, const VideoInfo &v, VSNode *gs) : node(n), vi(v), gpu_src(gs) {}
   ~VSClip() override
   {
     {
@@ -671,13 +673,13 @@ bool is_vsclip(IClip *c)
 }
 
 // The shared VSClip of node, for one more filter. Takes over the node reference.
-VSClip *acquire_vsclip(VSNode *node, const VideoInfo &vi)
+VSClip *acquire_vsclip(VSNode *node, const VideoInfo &vi, VSNode *gpu_src = nullptr)
 {
   std::lock_guard<std::mutex> l(g_clips_mutex);
   NodeClip &e = g_node_clips[node];
   if (e.users++ == 0)
   {
-    VSClip *c = new VSClip(node, vi);
+    VSClip *c = new VSClip(node, vi, gpu_src);
     g_clips.insert(c);
     e.clip = c;
   }
@@ -687,6 +689,17 @@ VSClip *acquire_vsclip(VSNode *node, const VideoInfo &vi)
     fprintf(stderr, "mvtools_vsbridge: node %p -> clip %p, %d users\n", (void *)node, (void *)e.clip.operator->(),
             e.users);
   return static_cast<VSClip *>(e.clip.operator->());
+}
+
+// The node that a live filter already reads the GPU clip src through, with a new reference, or nullptr. An entry of the
+// map keeps its node alive, and the node keeps src alive, so neither pointer can be stale here.
+VSNode *find_gpu_reader(VSNode *src)
+{
+  std::lock_guard<std::mutex> l(g_clips_mutex);
+  for (const auto &e : g_node_clips)
+    if (static_cast<VSClip *>(e.second.clip.operator->())->gpu_src == src)
+      return g_vsapi->addNodeRef(e.first);
+  return nullptr;
 }
 
 // One filter less uses c; the last one drops the map's reference (the clip goes when the plugin's references go).
@@ -2205,6 +2218,10 @@ void VS_CC filter_free(void *instance, VSCore *, const VSAPI *)
   delete f; // may free upstream nodes, whose free callbacks run nested
 }
 
+#ifdef MVBRIDGE_VS_GPU
+#include "gpu_frames.inl"
+#endif
+
 // VS argument -> AviSynth value
 bool vs_arg(const VSMap *in, const ArgDef &a, VSCore *core, std::vector<VSClip *> &clips, AVSValue &out,
             std::string &err)
@@ -2219,7 +2236,11 @@ bool vs_arg(const VSMap *in, const ArgDef &a, VSCore *core, std::vector<VSClip *
     {
     case 'c':
     {
-      VSNode *node = g_vsapi->mapGetNode(in, a.name.c_str(), i, nullptr);
+      VSNode *node = g_vsapi->mapGetNode(in, a.name.c_str(), i, nullptr), *const src = node;
+#ifdef MVBRIDGE_VS_GPU
+      if (!(node = gpu_clip_arg(node, core, err)))
+        return false;
+#endif
       VideoInfo vi;
       if (!registry_get(node, vi))
       {
@@ -2232,7 +2253,7 @@ bool vs_arg(const VSMap *in, const ArgDef &a, VSCore *core, std::vector<VSClip *
         }
         set_field_order(node, vi);
       }
-      VSClip *c = acquire_vsclip(node, vi);
+      VSClip *c = acquire_vsclip(node, vi, node != src ? src : nullptr);
       clips.push_back(c);
       vals.emplace_back(c);
       break;
@@ -2248,7 +2269,6 @@ bool vs_arg(const VSMap *in, const ArgDef &a, VSCore *core, std::vector<VSClip *
     }
   }
   out = a.array ? AVSValue(vals.data(), (int)vals.size()) : vals[0];
-  (void)core;
   return true;
 }
 
@@ -2288,11 +2308,6 @@ bool set_output_info(BridgeFilter &f, const VideoInfo &vi, VSCore *core, std::st
   return true;
 }
 
-VSNode *vs_call(const char *plugin_id, const char *func, VSMap *in, std::string &err);
-#ifdef MVBRIDGE_VS_GPU
-#include "gpu_frames.inl"
-#endif
-
 void VS_CC create_filter(const VSMap *in, VSMap *out, void *user_data, VSCore *core, const VSAPI *vsapi)
 {
   static std::once_flag vsapi_once; // one write, synchronised: create calls of several threads may come at once
@@ -2307,21 +2322,10 @@ void VS_CC create_filter(const VSMap *in, VSMap *out, void *user_data, VSCore *c
   } restore{prev_core};
 
 #ifdef MVBRIDGE_VS_GPU
-  struct OwnMap
-  {
-    VSMap *m = nullptr;
-    ~OwnMap()
-    {
-      if (m)
-        g_vsapi->freeMap(m);
-    }
-  } own;
-  {
-    const std::string fname = lower(def.name);
-    gpu_follow_vs_rule(fname, core);
-    if (gpu_frames_create(fname, def.name, in, own.m, out, core))
-      return;
-  }
+  const std::string fname = lower(def.name);
+  gpu_follow_vs_rule(fname, core);
+  if (fname == "cudadownload" && gpu_download(in, out, core))
+    return;
 #endif
 
   std::vector<AVSValue> a(def.args.size());
@@ -2639,22 +2643,22 @@ bool parse_params(const std::string &fname, const char *params, std::vector<ArgD
   return true;
 }
 
-// gpu_clips: this VapourSynth has GPU clips (CudaUpload takes them, gpu_frames.inl)
-std::string vs_arg_string(const std::string &fname, const std::vector<ArgDef> &args, bool gpu_clips)
+std::string vs_arg_string(const std::string &fname, const std::vector<ArgDef> &args)
 {
+  bool gpu_clips = false;
+#ifdef MVBRIDGE_VS_GPU
+  // Cuda* filters take GPU clips (gpu_clip_arg makes token clips of them); VapourSynth downloads them for all others.
+  // CudaSplatFps and the pelclip of CudaMSuper read pixels only.
+  gpu_clips = g_env.reg_api->getAPIVersion() >= VAPOURSYNTH_API_VERSION && fname.compare(0, 4, "cuda") == 0 &&
+              fname != "cudasplatfps";
+#endif
   std::string s;
   for (const ArgDef &a : args)
   {
     s += a.name + ":";
     switch (a.type)
     {
-    case 'c':
-      s += "vnode";
-#ifdef MVBRIDGE_VS_GPU
-      if (gpu_clips && fname == "cudaupload")
-        s += ":all";
-#endif
-      break;
+    case 'c': s += "vnode"; break;
     case 'i':
     case 'b': s += "int"; break;
     case 'f': s += "float"; break;
@@ -2662,6 +2666,8 @@ std::string vs_arg_string(const std::string &fname, const std::vector<ArgDef> &a
     }
     if (a.array)
       s += "[]";
+    if (gpu_clips && a.type == 'c' && a.name != "pelclip")
+      s += ":all";
     if (!a.required)
       s += ":opt";
     s += ";";
@@ -2670,7 +2676,6 @@ std::string vs_arg_string(const std::string &fname, const std::vector<ArgDef> &a
   if (fname == "cudadownload")
     s += "vs_gpu:int:opt;"; // only here: AviSynth+ has no GPU clips
 #endif
-  (void)gpu_clips;
   return s;
 }
 
@@ -2771,8 +2776,8 @@ MVBRIDGE_EXPORT int mvbridge_register_functions(int abi, VSPlugin *plugin, const
     reinterpret_cast<AvsPluginInit3>(init3)(&g_env, bridge_linkage());
     unify_arg_case(g_env.reg_pending);
     for (FuncDef *d : g_env.reg_pending)
-      vspapi->registerFunction(d->name.c_str(), vs_arg_string(lower(d->name), d->args, vspapi->getAPIVersion() >= VAPOURSYNTH_API_VERSION).c_str(),
-                               "any", create_filter, d, plugin);
+      vspapi->registerFunction(d->name.c_str(), vs_arg_string(lower(d->name), d->args).c_str(), "any", create_filter, d,
+                               plugin);
   }
   catch (const AvisynthError &e)
   {

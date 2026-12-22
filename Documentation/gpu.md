@@ -165,7 +165,7 @@ declared format whose first luma bytes hold a `MvCudaTokenHeader` (magic `MVCUDA
 filter and frame number that produced it, the format). Only the header is written; the rest of the frame is left
 untouched, so its pixels are meaningless until `CudaDownload` turns the token into a normal frame.
 
-- **Readers.** Every `Cuda*` function reads token frames and uses the device frame directly. Of the CPU filters, `MSuper`,
+- **Readers.** Every `Cuda*` function except `CudaSplatFps` reads token frames and uses the device frame directly. Of the CPU filters, `MSuper`,
   `MCompensate`, `MDegrain1..6`, `MAnalyse`, `MRecalculate` and `MFlowFps` accept token frames too and download the
   picture. Any other filter needs `CudaDownload` in front of it.
 - **Other plugins.** Plugins built against `mvtools_gpu.dll` (library API 31 or newer) can read and write token
@@ -518,10 +518,11 @@ An evicted frame is made again by its producer. It stops with an error when a to
 
 The pictures can pass between VapourSynth's GPU filters and the `Cuda*` filters without going through host memory:
 
-- `core.cuda.CudaUpload(gpu_clip)` takes a GPU clip.
+- Every `Cuda*` filter takes GPU clips directly. `CudaUpload` is not needed.
 - `core.cuda.CudaDownload(clip, vs_gpu=1)` returns a GPU clip. Without `vs_gpu=1` it returns a CPU clip, as before.
 
-In both cases the picture is copied once on the GPU.
+The picture is copied on the GPU, once for each GPU clip that goes in (shared by all filters on it) and once for the
+output.
 
 ```
 import vapoursynth as vs
@@ -531,25 +532,24 @@ src = core.std.BlankClip(format=vs.YUV420P8, width=1920, height=1080)   # your s
 gpu = core.std.GPUUpload(src)
 gpu = core.std.BoxBlur(gpu, hradius=2, vradius=2)    # VapourSynth, on the GPU
 
-c = core.cuda.CudaUpload(gpu)                        # GPU clip in
-c = core.cuda.CudaRemoveGrain(c, 11)
+c = core.cuda.CudaRemoveGrain(gpu, 11)               # GPU clip in
 gpu = core.cuda.CudaDownload(c, vs_gpu=1)            # GPU clip out
 
 gpu = core.std.BoxBlur(gpu, hradius=1, vradius=1)    # VapourSynth, on the GPU
 gpu.set_output()
 ```
 
-- **Only CudaUpload takes GPU clips.** Put it in front of the other `Cuda*` filters. If you give one of them a GPU clip,
-  VapourSynth inserts `std.GPUDownload` itself, and the picture goes through host memory.
-- **Mixing.** VapourSynth filters that combine the pictures of several clips need them all on the same side: all GPU or
-  all CPU.
+- **Exceptions.** `CudaSplatFps` and the `pelclip` of `CudaMSuper` read normal frames only: VapourSynth downloads a GPU
+  clip for them by itself.
+- **Mixing.** A `Cuda*` filter takes GPU and CPU clips together. VapourSynth filters that combine the pictures of
+  several clips need them all on the same side: all GPU or all CPU.
 - **Output.** vspipe and other programs that use VapourSynth's script interface in the normal way get a CPU clip:
   VapourSynth downloads a GPU output by itself. If CudaDownload is the last filter, leave `vs_gpu` out, which saves a
   copy. To read pixels of a GPU clip in Python, add `std.GPUDownload` first.
 - **Needed:** VapourSynth R82 or newer and the Vulkan library (`mvtools_gpu`) next to `mvtools_vsbridge`. A VapourSynth
   with a newer plugin API than 4.3 is not used this way either.
 - **When sharing is not possible** (see above, another GPU, or a format that is not listed below), the script still runs
-  through host memory, and each filter prints one message with the reason on stderr. `vs_gpu=1` then returns a CPU clip.
+  through host memory, and each reason is printed once on stderr. `vs_gpu=1` then returns a CPU clip.
   A script that needs to know can test `getattr(clip, "gpu_resident", False)`.
 - **Formats:** Gray and YUV 4:2:0, 4:2:2, 4:4:4, 8 to 16 bit integer. No RGB, float, 4:1:1 or 4:4:0.
 - **Same GPU.** VapourSynth and mvtools must use the same GPU. Normally nothing has to be set. To pick another one, set
@@ -559,7 +559,9 @@ gpu.set_output()
 - **GPU memory.** mvtools keeps VapourSynth's GPU memory blocks that it has opened, up to a quarter of the card's memory
   (at least 1 GB). It tells VapourSynth about its GPU memory. `core.max_vram_cache_size` (MB) limits VapourSynth's own
   GPU cache.
-- Not tested yet: Linux, and cards with little memory.
+- **Linux:** VapourSynth R82 itself needs a Vulkan 1.4 loader (`libvulkan.so.1`) for GPU clips; Ubuntu 24.04 has 1.3.
+  With an older one CudaDownload returns a CPU clip.
+- Not tested yet: cards with little memory.
 
 ### AviSynth+ core
 
