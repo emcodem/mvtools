@@ -281,6 +281,15 @@ Then a new pre-release for DTL (CUDA arch 61).
   DECIDED (user 12-21): in this order 1. item 2b, 2. delete engine 1 entirely (code, build, CUDA-only parts; git
   history and the recorded md5 values stay the reference), engine 2 the default, 3. merge into slang-port; done
   with narrow sub-agents, one step each.
+- 2026-12-22: 2b done with sub-agents, scripts and logs in profile\bm3d\e2b: b1c1836 bm_range > 24 (strip variants
+  _b when the tile does not fit; same result as one tile; 24 -> 32 about -20 % fps), 6e4a40b ref / final step (Wiener,
+  0.75 sigma like upstream; matches on ref, filters the clip as upstream does - FOUND: engine 1 had clip and ref
+  swapped (ring 0 = clip), its ref_check copied the same order; noise-5 test at sigma 6.67: E2 final 36.67 / 39.44 dB
+  vs E1 upstream roles 36.69 / 39.18 (r0 / r2)), 1a0ed1e chroma=true (basic + final; Y matching, U / V own sigma; E2
+  >= E1 on every plane), ac5ec14 engine 1 deleted, engine 2 the default (engine=1 = error, extractor_exp accepted
+  without effect). Gates: Vulkan md5 unchanged through all steps; CUDA build_120 = published 12-16 CUDA bundle on the
+  11 old cases; CUDA vs Vulkan 82-126 dB PSNR; CUDA final chroma=true Y differs from chroma=false Y by <= 1 LSB (16 bit)
+  in 0.08 % of samples (fma rounding, documented).
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
   codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc
