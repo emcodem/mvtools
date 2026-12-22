@@ -3485,10 +3485,13 @@ void	PlaneOfBlocks::recalculate_mv_slice(Slicer::TaskData &td)
       int deltaX = std::max(0, centerX - (nBlkSizeXold / 2 + nStepXold*blkxold)); // distance from old to new
       int deltaY = std::max(0, centerY - (nBlkSizeYold / 2 + nStepYold*blkyold));
 
-      int blkxold1 = std::min(nBlkXold - 1, std::max(0, blkxold));
-      int blkxold2 = std::min(nBlkXold - 1, std::max(0, blkxold + 1));
-      int blkyold1 = std::min(nBlkYold - 1, std::max(0, blkyold));
-      int blkyold2 = std::min(nBlkYold - 1, std::max(0, blkyold + 1));
+      // min(hi, max(0, v)) by value: MSVC 14.52 /O2 turned the nested std::min / std::max (references to
+      // temporaries) here into a load through a stack value (crash in 8 bit, wrong vectors in 16 bit)
+      auto clamp_old = [](int v, int hi) { const int m = (v > 0) ? v : 0; return (hi < m) ? hi : m; };
+      int blkxold1 = clamp_old(blkxold, nBlkXold - 1);
+      int blkxold2 = clamp_old(blkxold + 1, nBlkXold - 1);
+      int blkyold1 = clamp_old(blkyold, nBlkYold - 1);
+      int blkyold2 = clamp_old(blkyold + 1, nBlkYold - 1);
 
       VECTOR vectorOld; // interpolated or nearest
 
