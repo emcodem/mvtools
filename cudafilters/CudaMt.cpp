@@ -15,7 +15,8 @@ namespace
 {
   class CudaMtOp : public GenericVideoFilter
   {
-    PClip _b, _c, _cpu;
+    PClip _cpu;
+    GpuInput _a{ child }, _b, _c;
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _op[3] = { MVCUDA_MT_COPY_A, MVCUDA_MT_COPY_A, MVCUDA_MT_COPY_A };
@@ -25,8 +26,8 @@ namespace
 
     int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
-      PVideoFrame frames[3] = { child->GetFrame(n, env), _b->GetFrame(n, env), _c->GetFrame(n, env) };
-      return with_inputs(frames, 3, vi, _fmt, env, [&](const unsigned long long *tok) {
+      const GpuFrame in[3] = { _a.get(n, env), _b.get(n, env), _c.get(n, env) };
+      return run_inputs(in, 3, env, [&](const unsigned long long *tok) {
         return CudaLib::get().mt(_op, tok[0], tok[1], tok[2], _lut, _p1, _p2, _producer, n, &h);
       });
     }
@@ -43,15 +44,12 @@ namespace
     // op: the operation of a processed plane; modes: masktools Y / U / V; cpu: the CPU filter (same arguments)
     CudaMtOp(PClip a, PClip b, PClip c, int op, const int modes[3], PClip cpu, unsigned long long lut, int p1, int p2, const char *who,
       const char *cpu_name, IScriptEnvironment *env)
-      : GenericVideoFilter(a), _b(b), _c(c), _cpu(cpu), _lut(lut), _p1(p1), _p2(p2), _who(who)
+      : GenericVideoFilter(a), _cpu(cpu), _b(b), _c(c), _lut(lut), _p1(p1), _p2(p2), _who(who)
     {
       vi = _cpu->GetVideoInfo();
       CudaLib &lib = CudaLib::get();
-      MvCudaFrameFormat f2;
-      _ok = lib.ok && make_format(vi, _fmt) && (op != MVCUDA_MT_LUT || lut != 0);
-      // the other clips are uploaded in this format: masktools takes clips of another size or depth
-      for (const PClip &x : { b, c })
-        _ok = _ok && make_format(x->GetVideoInfo(), f2) && same_format(_fmt, f2);
+      // masktools takes clips of another size or depth, the GPU does not
+      _ok = lib.ok && make_format(vi, _fmt) && (op != MVCUDA_MT_LUT || lut != 0) && _b.has_format(_fmt) && _c.has_format(_fmt);
       for (int p = 0; p < _fmt.planes && _ok; p++)
       {
         if (modes[p] == 3)

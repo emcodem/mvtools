@@ -16,9 +16,7 @@
 // No CPU fallback: without NVENC the filter is not created (CudaNVENCAvailable lets a script pick another search), and
 // a frame NVENC cannot make (no encoder session within session_wait seconds, an encoder error) stops with an error.
 
-#include "avisynth.h"
-#include "dyn_lib.h"
-#include "mvcuda.h"
+#include "gpu_input.h"
 
 #include "../Sources/MVAnalysisData.h"
 
@@ -27,11 +25,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <atomic>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #ifndef _WIN32
@@ -39,23 +35,14 @@
 #include <strings.h>
 #endif
 
+using namespace gpuin;
+
 namespace
 {
-  // the process's main GPU library (dynlib::open_gpu: mvtools_gpu, or mvtools_cuda with MVTOOLS_GPU_BACKEND=cuda, the same choice every plugin of the
-  // process makes, so token frames come from its registry)
-  struct CudaLib
+  struct CudaLib : GpuLib
   {
-    decltype(&mvcuda_frame_upload_keyed) upload_keyed = nullptr;
-    decltype(&mvcuda_token_regenerate) regenerate = nullptr;
-    decltype(&mvcuda_token_pin) pin = nullptr;
-    decltype(&mvcuda_token_unpin) unpin = nullptr;
-    decltype(&mvcuda_nvenc_token) nvenc_token = nullptr;
-    decltype(&mvcuda_nvenc_grid) nvenc_grid = nullptr;
-    decltype(&mvcuda_nvenc_available) nvenc_available = nullptr;
-    decltype(&mvcuda_nvhw_ref) nvhw_ref = nullptr;
-    decltype(&mvcuda_nvhw_unref) nvhw_unref = nullptr;
-    std::string why;
-    bool ok = false;
+#define NV_FUNCTIONS(X) X(nvenc_token) X(nvenc_grid) X(nvenc_available)
+    NV_FUNCTIONS(MV_GPU_MEMBER)
     static CudaLib &get()
     {
       static CudaLib lib;
@@ -65,101 +52,22 @@ namespace
   private:
     CudaLib()
     {
-      if (std::getenv("MVTOOLS_GPU_DISABLE"))
-      {
-        why = "disabled by the environment variable MVTOOLS_GPU_DISABLE";
-        return;
-      }
-      const std::filesystem::path dir = dynlib::module_dir(reinterpret_cast<const void *>(&CudaLib::get));
-      const char *main_name = nullptr;
-      void *lib = dir.empty() ? nullptr : dynlib::open_gpu(dir, &main_name);
-      if (!main_name)
-        main_name = "the GPU library";
-      if (!lib)
-      {
-        why = !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error()
-          : "the GPU library (mvtools_gpu) was not found or could not be loaded from the plugin folder";
-        return;
-      }
-      auto version = reinterpret_cast<int (*)()>(dynlib::symbol(lib, "mvcuda_api_version"));
-      if (!version || version() != MVCUDA_API_VERSION)
-      {
-        why = std::string(main_name) + " is from another build (library API version differs)";
-        return;
-      }
-      auto count = reinterpret_cast<int (*)()>(dynlib::symbol(lib, "mvcuda_device_count"));
-#define NV_LOAD(member, name) member = reinterpret_cast<decltype(member)>(dynlib::symbol(lib, name))
-      NV_LOAD(upload_keyed, "mvcuda_frame_upload_keyed");
-      NV_LOAD(regenerate, "mvcuda_token_regenerate");
-      NV_LOAD(pin, "mvcuda_token_pin");
-      NV_LOAD(unpin, "mvcuda_token_unpin");
-      NV_LOAD(nvenc_token, "mvcuda_nvenc_token");
-      NV_LOAD(nvenc_grid, "mvcuda_nvenc_grid");
-      NV_LOAD(nvenc_available, "mvcuda_nvenc_available");
-      NV_LOAD(nvhw_ref, "mvcuda_nvhw_ref");
-      NV_LOAD(nvhw_unref, "mvcuda_nvhw_unref");
-#undef NV_LOAD
-      if (!(upload_keyed && regenerate && pin && unpin && nvenc_token && nvenc_grid && nvenc_available && nvhw_ref && nvhw_unref && count))
-      {
-        why = std::string(main_name) + " lacks the NVENC entry points";
-        return;
-      }
-      if (count() <= 0)
-      {
-        why = "no usable NVIDIA GPU";
-        return;
-      }
-      ok = true;
+      void *lib = open(reinterpret_cast<const void *>(&CudaLib::get));
+      bool all = true;
+      NV_FUNCTIONS(MV_GPU_LOAD)
+      if (lib && !all)
+        fail("the GPU library lacks the NVENC entry points");
     }
   };
+}
 
-  const int g_planes[3] = { PLANAR_Y, PLANAR_U, PLANAR_V };
+GpuLib &gpuin::gpu_lib()
+{
+  return CudaLib::get();
+}
 
-  bool make_format(const VideoInfo &vi, MvCudaFrameFormat &f)
-  {
-    std::memset(&f, 0, sizeof(f));
-    if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.IsFloat16() || vi.width <= 0 || vi.height <= 0) // 16 bit float (half) is not 16 bit integer
-      return false;
-    f.width = vi.width;
-    f.height = vi.height;
-    f.planes = vi.IsY() ? 1 : 3;
-    f.bytes_per_sample = vi.ComponentSize();
-    f.bits_per_sample = vi.BitsPerComponent();
-    if (f.bytes_per_sample != 1 && f.bytes_per_sample != 2)
-      return false;
-    f.x_ratio_uv = f.y_ratio_uv = 1;
-    if (f.planes == 3)
-    {
-      f.x_ratio_uv = 1 << vi.GetPlaneWidthSubsampling(PLANAR_U);
-      f.y_ratio_uv = 1 << vi.GetPlaneHeightSubsampling(PLANAR_U);
-      if (f.x_ratio_uv > 2 || f.y_ratio_uv > 2)
-        return false;
-    }
-    return (size_t)vi.width * f.bytes_per_sample >= sizeof(MvCudaTokenHeader);
-  }
-
-  bool read_token(const PVideoFrame &f, const VideoInfo &vi, MvCudaTokenHeader &h)
-  {
-    if (!vi.IsPlanar() || vi.IsRGB() || f->GetRowSize(PLANAR_Y) < (int)sizeof(h))
-      return false;
-    std::memcpy(&h, f->GetReadPtr(PLANAR_Y), sizeof(h));
-    return h.magic == MVCUDA_TOKEN_MAGIC && h.layout == MVCUDA_TOKEN_LAYOUT;
-  }
-
-  bool same_format(const MvCudaFrameFormat &a, const MvCudaFrameFormat &b)
-  {
-    return a.width == b.width && a.height == b.height && a.planes == b.planes && a.bytes_per_sample == b.bytes_per_sample
-      && a.bits_per_sample == b.bits_per_sample && (a.planes == 1 || (a.x_ratio_uv == b.x_ratio_uv && a.y_ratio_uv == b.y_ratio_uv));
-  }
-
-  // same key as mvtools2's GpuBackend::frame_key: one upload per picture of a clip while it stays in the registry
-  unsigned long long frame_key(const void *clip, int n)
-  {
-    unsigned long long k = (unsigned long long)(uintptr_t)clip * 0x9E3779B97F4A7C15ull;
-    k ^= ((unsigned long long)(n + 1) * 0xC2B2AE3D27D4EB4Full) + (k << 6) + (k >> 2);
-    return k | 1ull;
-  }
-
+namespace
+{
   // lower median of v (reordered)
   int median_of(std::vector<int> &v)
   {
@@ -173,25 +81,6 @@ namespace
     return num >= 0 ? (num + den / 2) / den : -((-num + den / 2) / den);
   }
 
-  // one user of the GPU library's hardware engines for the filter's lifetime: the last one gone closes the encoder sessions
-  // while the process still runs normally (never left to the driver at process end)
-  struct NvhwUser
-  {
-    bool on;
-    NvhwUser() : on(CudaLib::get().ok)
-    {
-      if (on)
-        CudaLib::get().nvhw_ref();
-    }
-    ~NvhwUser()
-    {
-      if (on)
-        CudaLib::get().nvhw_unref();
-    }
-    NvhwUser(const NvhwUser &) = delete;
-    NvhwUser &operator=(const NvhwUser &) = delete;
-  };
-
   class CudaNVENCAnalyse : public GenericVideoFilter
   {
     NvhwUser _user; // first member: released last
@@ -201,7 +90,7 @@ namespace
     int _delta, _pel, _hpad, _vpad;
     int _words = 0, _big_sad = 0;
     int _gw = 0, _gh = 0, _mbw = 0, _mbh = 0, _scale = 1; // ME grid, macroblocks, source pixels per ME pixel
-    MvCudaFrameFormat _fmt = {};
+    GpuInput _src{ child };
     MvCudaSuperParams _sp = {};
     MvCudaNvencParams _ep = {};
     VideoInfo _src_vi;
@@ -224,85 +113,14 @@ namespace
     }
     static const int HEADER = 256;
 
-    // the device token of frame n of the child: its own token, or the picture uploaded under its key
-    int token_of(const PVideoFrame &f, int n, unsigned long long &tok, IScriptEnvironment *env)
-    {
-      MvCudaTokenHeader h;
-      if (read_token(f, _src_vi, h))
-      {
-        if (!same_format(h.format, _fmt))
-          return -4;
-        tok = h.token;
-        return 0;
-      }
-      const void *planes[3] = {};
-      int pitches[3] = {};
-      for (int p = 0; p < _fmt.planes; p++)
-      {
-        planes[p] = f->GetReadPtr(g_planes[p]);
-        pitches[p] = f->GetPitch(g_planes[p]);
-      }
-      const int rc = CudaLib::get().upload_keyed(&_fmt, planes, pitches, frame_key((const void *)child.operator->(), n), &h);
-      if (rc == 0)
-        tok = h.token;
-      return rc;
-    }
-
-    // one library call on frames (a, b); on an evicted input: make both again (regenerate token inputs, upload the
-    // others), pin them, and run once more
+    // one library call on frames (a, b)
     int call(const MvCudaNvencParams &ep, int a, int b, const short *hints, int *payload, short *grid, long long *stats,
       IScriptEnvironment *env)
     {
-      CudaLib &lib = CudaLib::get();
-      PVideoFrame fr[2] = { child->GetFrame(a, env), child->GetFrame(b, env) };
-      const int nn[2] = { a, b };
-      unsigned long long tok[2] = {};
-      MvCudaTokenHeader hdr[2] = {};
-      bool is_tok[2];
-      for (int i = 0; i < 2; i++)
-      {
-        is_tok[i] = read_token(fr[i], _src_vi, hdr[i]);
-        const int rc = token_of(fr[i], nn[i], tok[i], env);
-        if (rc)
-          return rc;
-      }
-      auto op = [&]() {
-        return lib.nvenc_token(&_sp, &ep, tok[0], tok[1], hints, payload, _words, grid, grid ? 2 * _gw * _gh : 0, stats);
-      };
-      int rc = op();
-      if (rc != MVCUDA_TOKEN_GONE)
-        return rc;
-      bool pinned[2] = {};
-      rc = 0;
-      for (int i = 0; i < 2 && rc == 0; i++)
-      {
-        if (lib.pin(tok[i]) == 0)
-        {
-          pinned[i] = true;
-          continue;
-        }
-        MvCudaTokenHeader h;
-        if (is_tok[i])
-        {
-          if (!hdr[i].producer || lib.regenerate(hdr[i].producer, hdr[i].frame, env, &h) != 0)
-            rc = MVCUDA_TOKEN_GONE;
-          else
-            tok[i] = h.token;
-        }
-        else
-          rc = token_of(fr[i], nn[i], tok[i], env); // pixels (also a main library's token, read through it) uploaded again
-        if (rc == 0)
-        {
-          rc = lib.pin(tok[i]) == 0 ? 0 : MVCUDA_TOKEN_GONE;
-          pinned[i] = rc == 0;
-        }
-      }
-      if (rc == 0)
-        rc = op();
-      for (int i = 0; i < 2; i++)
-        if (pinned[i])
-          lib.unpin(tok[i]);
-      return rc;
+      const GpuFrame in[2] = { _src.get(a, env), _src.get(b, env) };
+      return run_inputs(in, 2, env, [&](const unsigned long long *tok) {
+        return CudaLib::get().nvenc_token(&_sp, &ep, tok[0], tok[1], hints, payload, _words, grid, grid ? 2 * _gw * _gh : 0, stats);
+      });
     }
 
     // hints from a grid of the ME picture (quarter pel, 8x8 cells): per macroblock the cell under its centre and the
@@ -390,9 +208,10 @@ namespace
         _vpad(vpad), _ep(ep), _src_vi(c->GetVideoInfo()), _stats_path(stats ? stats : "")
     {
       const VideoInfo &svi = _src_vi;
-      if (!make_format(svi, _fmt))
+      const MvCudaFrameFormat &fmt = _src.fmt;
+      if (!_src.fmt_ok)
         env->ThrowError("CudaNVENCAnalyse: planar YUV or Y, 8..16 bit, chroma subsampling 1 or 2");
-      if (_fmt.planes != 3)
+      if (fmt.planes != 3)
       {
         if (_ep.channels)
           env->ThrowError("CudaNVENCAnalyse: channels=\"yuv\" / \"rgb\" need a YUV clip");
@@ -410,8 +229,8 @@ namespace
       _ad.nWidth = svi.width;
       _ad.nHeight = svi.height;
       _ad.pixelType = svi.pixel_type;
-      _ad.xRatioUV = _fmt.planes == 3 ? _fmt.x_ratio_uv : 1;
-      _ad.yRatioUV = _fmt.planes == 3 ? _fmt.y_ratio_uv : 1;
+      _ad.xRatioUV = fmt.planes == 3 ? fmt.x_ratio_uv : 1;
+      _ad.yRatioUV = fmt.planes == 3 ? fmt.y_ratio_uv : 1;
       _ad.chromaSADScale = 0;
       _ad.pixelsize = svi.ComponentSize();
       _ad.bits_per_pixel = svi.BitsPerComponent();
@@ -443,7 +262,7 @@ namespace
       _sp.levels = 1;
       _sp.bits_per_pixel = _ad.bits_per_pixel;
       // the chroma planes of the super frame: for the SADs (chroma) or for the colour runs (channels)
-      _sp.chroma = (chroma || _ep.channels) && _fmt.planes == 3 ? 1 : 0;
+      _sp.chroma = (chroma || _ep.channels) && fmt.planes == 3 ? 1 : 0;
       _ep.sad_chroma = chroma ? 1 : 0;
       _sp.rfilter = 2;
       _sp.sharp = 2;

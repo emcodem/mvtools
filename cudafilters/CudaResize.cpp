@@ -135,14 +135,15 @@ namespace
     PClip _cpu;
     VideoInfo _src_vi;
     const char *_who; // the filter's name
-    MvCudaFrameFormat _src_fmt = {}, _out_fmt = {};
+    GpuInput _src{ child };
+    MvCudaFrameFormat _out_fmt = {};
     bool _ok = false, _h_first = true;
     unsigned long long _ph[3] = {}, _pv[3] = {}, _producer = 0;
 
     int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
-      PVideoFrame frames[1] = { child->GetFrame(n, env) };
-      return with_inputs(frames, 1, _src_vi, _src_fmt, env, [&](const unsigned long long *tok) {
+      const GpuFrame in = _src.get(n, env);
+      return run_inputs(&in, 1, env, [&](const unsigned long long *tok) {
         return CudaLib::get().resample_2d(_ph, _pv, _h_first ? 1 : 0, tok[0], &_out_fmt, _producer, n, &h);
       });
     }
@@ -178,7 +179,8 @@ namespace
 
       CudaLib &lib = CudaLib::get();
       const char *const fmt_why = "only planar Y / YUV 8 to 16 bit, 4:2:0 / 4:2:2 / 4:4:0 / 4:4:4, at least 68 bytes wide";
-      _ok = lib.ok && make_format(_src_vi, _src_fmt) && make_format(vi, _out_fmt);
+      const MvCudaFrameFormat &src_fmt = _src.fmt;
+      _ok = lib.ok && _src.fmt_ok && make_format(vi, _out_fmt);
       if (!_ok)
       {
         gpu_decide(kind.gpu_name, kind.cpu_name, false, fmt_why, env);
@@ -212,8 +214,8 @@ namespace
       const bool force_h = force == 1 || force == 3, force_v = force == 2 || force == 3;
       _h_first = !(sub_h * target_w < sub_w * target_h);
 
-      const int planes = _src_fmt.planes, bits = _src_fmt.bits_per_sample;
-      const int sx = planes == 3 ? (_src_fmt.x_ratio_uv == 2 ? 1 : 0) : 0, sy = planes == 3 ? (_src_fmt.y_ratio_uv == 2 ? 1 : 0) : 0;
+      const int planes = src_fmt.planes, bits = src_fmt.bits_per_sample;
+      const int sx = planes == 3 ? (src_fmt.x_ratio_uv == 2 ? 1 : 0) : 0, sy = planes == 3 ? (src_fmt.y_ratio_uv == 2 ? 1 : 0) : 0;
       double cp_h_chroma = 0.0, cp_v_chroma = 0.0;
       if (keep_center)
         chroma_center(cplace, sx, sy, cp_h_chroma, cp_v_chroma);

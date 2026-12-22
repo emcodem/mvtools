@@ -14,6 +14,7 @@ namespace
   class CudaMerge : public GenericVideoFilter
   {
     PClip _clip, _cpu;
+    GpuInput _src{ child }, _src2{ _clip };
     Kind _kind;
     float _weight;
     const char *_who = ""; // the filter's name
@@ -24,8 +25,8 @@ namespace
 
     int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
-      PVideoFrame frames[2] = { child->GetFrame(n, env), _clip->GetFrame(n, env) };
-      return with_inputs(frames, 2, vi, _fmt, env, [&](const unsigned long long *tok) {
+      const GpuFrame in[2] = { _src.get(n, env), _src2.get(n, env) };
+      return run_inputs(in, 2, env, [&](const unsigned long long *tok) {
         return CudaLib::get().merge(tok[0], tok[1], _mode, _weight_i, _invweight_i, _tail, _producer, n, &h);
       });
     }
@@ -51,9 +52,8 @@ namespace
       const int merge_mode = (_weight > 0.4961f && _weight < 0.5039f) ? 2 : 1;
       _weight_i = (int)(_weight * 32767.0f + 0.5f);
       _invweight_i = 32767 - _weight_i;
-      MvCudaFrameFormat f2;
       CudaLib &lib = CudaLib::get();
-      _ok = lib.ok && make_format(vi, _fmt) && make_format(c2->GetVideoInfo(), f2) && same_format(_fmt, f2);
+      _ok = lib.ok && make_format(vi, _fmt) && _src2.has_format(_fmt);
       const int planes = _fmt.planes;
       for (int p = 0; p < 3; p++)
         _mode[p] = 0;

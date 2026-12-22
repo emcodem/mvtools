@@ -115,7 +115,8 @@ namespace
 {
   class CudaKobs : public GenericVideoFilter
   {
-    PClip _ref, _cpu;
+    PClip _cpu;
+    GpuInput _src{ child }, _ref;
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _rep, _mask;
@@ -123,8 +124,8 @@ namespace
 
     int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
-      PVideoFrame frames[2] = { child->GetFrame(n, env), _ref->GetFrame(n, env) };
-      return with_inputs(frames, 2, vi, _fmt, env, [&](const unsigned long long *tok) {
+      const GpuFrame in[2] = { _src.get(n, env), _ref.get(n, env) };
+      return run_inputs(in, 2, env, [&](const unsigned long long *tok) {
         return CudaLib::get().kobs(tok[0], tok[1], _rep, _mask, _lut1, _lut2, _producer, n, &h);
       });
     }
@@ -152,9 +153,8 @@ namespace
       }
       vi = _cpu->GetVideoInfo();
       const int ed = rep < 10 ? rep : rep / 10, od = rep < 10 ? 0 : rep % 10;
-      MvCudaFrameFormat f2;
       CudaLib &lib = CudaLib::get();
-      _ok = lib.ok && make_format(vi, _fmt) && make_format(ref->GetVideoInfo(), f2) && same_format(_fmt, f2) && _fmt.bits_per_sample <= 10
+      _ok = lib.ok && make_format(vi, _fmt) && _ref.has_format(_fmt) && _fmt.bits_per_sample <= 10
         && !(ed == 2 || ed == 5 || od >= 3);
       _mask = 1 | ((chroma && _fmt.planes == 3) ? 6 : 0);
       if (_ok)
@@ -197,6 +197,7 @@ namespace
   class CudaRemoveGrain : public GenericVideoFilter
   {
     PClip _cpu;
+    GpuInput _src{ child };
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _mode[3];
@@ -204,8 +205,8 @@ namespace
 
     int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
-      PVideoFrame frames[1] = { child->GetFrame(n, env) };
-      return with_inputs(frames, 1, vi, _fmt, env, [&](const unsigned long long *tok) {
+      const GpuFrame in = _src.get(n, env);
+      return run_inputs(&in, 1, env, [&](const unsigned long long *tok) {
         return CudaLib::get().removegrain(tok[0], _mode, _producer, n, &h);
       });
     }

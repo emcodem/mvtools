@@ -1,6 +1,5 @@
 // cudafilters.dll: AviSynth+ filters that run on the GPU through mvtools_cuda.dll. This file:
-// the library loader, the token-frame helpers every GPU filter of the plugin uses, CudaUpload and CudaDownload
-// and the plugin entry point.
+// the library loader, the GPU / CPU decision, CudaUpload, CudaDownload and the plugin entry point.
 //
 // Token frames: a GPU filter keeps its result in device memory and returns an ordinary frame of the declared format
 // whose first bytes (row 0 of the Y plane) hold a MvCudaTokenHeader. The rest of the frame is left untouched (its
@@ -8,7 +7,6 @@
 // tokens back into normal frames; a normal frame passes through both filters unchanged.
 
 #include "CudaCommon.h"
-#include "dyn_lib.h"
 #include "gpu_device_avs.h"
 
 #include <atomic>
@@ -26,83 +24,14 @@ namespace cf
 
   CudaLib::CudaLib()
   {
-    if (std::getenv("MVTOOLS_GPU_DISABLE"))
-    {
-      why = "disabled by the environment variable MVTOOLS_GPU_DISABLE";
-      return;
-    }
-    const std::filesystem::path dir = dynlib::module_dir(reinterpret_cast<const void *>(&CudaLib::get));
-    if (dir.empty())
-    {
-      why = "the plugin folder could not be determined";
-      return;
-    }
-    // the same file mvtools2 loads: one process-wide instance, so both plugins share one frame registry
-    // (mvtools_gpu, or mvtools_cuda with MVTOOLS_GPU_BACKEND=cuda: dyn_lib.h open_gpu)
-    const char *lib_name = dynlib::gpu_lib_name;
-    void *lib = dynlib::open_gpu(dir, &lib_name);
+    void *lib = open(reinterpret_cast<const void *>(&CudaLib::get));
     if (!lib)
-    {
-      why_text = dynlib::gpu_open_error(); // a later open_gpu (GpuDevice) clears that string
-      why = !why_text.empty() ? why_text.c_str()
-        : std::strcmp(lib_name, dynlib::gpu_lib_name) == 0
-          ? "mvtools_gpu was not found or could not be loaded from the plugin folder"
-          : "mvtools_cuda was not found or could not be loaded from the plugin folder";
-      if (log_enabled())
-        std::fprintf(stderr, "cudafilters: %s not loaded (%s)\n", lib_name,
-          !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error().c_str() : dynlib::last_error().c_str());
       return;
-    }
-    auto version = reinterpret_cast<int (*)()>(dynlib::symbol(lib, "mvcuda_api_version"));
-    auto count = reinterpret_cast<int (*)()>(dynlib::symbol(lib, "mvcuda_device_count"));
-#define CF_LOAD(member, name) member = reinterpret_cast<decltype(member)>(dynlib::symbol(lib, name))
-    CF_LOAD(upload, "mvcuda_frame_upload");
-    CF_LOAD(download, "mvcuda_frame_download");
-    CF_LOAD(producer_register, "mvcuda_producer_register");
-    CF_LOAD(producer_unregister, "mvcuda_producer_unregister");
-    CF_LOAD(regenerate, "mvcuda_token_regenerate");
-    CF_LOAD(stats, "mvcuda_frame_stats");
-    CF_LOAD(resample_program_create, "mvcuda_resample_program_create");
-    CF_LOAD(resample_program_free, "mvcuda_resample_program_free");
-    CF_LOAD(resample_v, "mvcuda_resample_v");
-    CF_LOAD(resample_2d, "mvcuda_resample_2d");
-    CF_LOAD(temporal_soften, "mvcuda_temporal_soften");
-    CF_LOAD(merge, "mvcuda_merge");
-    CF_LOAD(lut2_create, "mvcuda_lut2_create");
-    CF_LOAD(lut2_create_bits, "mvcuda_lut2_create_bits");
-    CF_LOAD(lut2_free, "mvcuda_lut2_free");
-    CF_LOAD(kobs, "mvcuda_kobs");
-    CF_LOAD(removegrain, "mvcuda_removegrain");
-    CF_LOAD(pin, "mvcuda_token_pin");
-    CF_LOAD(unpin, "mvcuda_token_unpin");
-    CF_LOAD(nnedi3_create, "mvcuda_nnedi3_create");
-    CF_LOAD(nnedi3_free, "mvcuda_nnedi3_free");
-    CF_LOAD(nnedi3, "mvcuda_nnedi3");
-    CF_LOAD(mt, "mvcuda_mt");
-    CF_LOAD(qtgmc_sharp, "mvcuda_qtgmc_sharp");
-    CF_LOAD(qtgmc_backblend, "mvcuda_qtgmc_backblend");
-    CF_LOAD(temporal_binomial, "mvcuda_temporal_binomial");
-    CF_LOAD(upload_keyed, "mvcuda_frame_upload_keyed");
-    CF_LOAD(nvof_token, "mvcuda_nvof_token");
-    CF_LOAD(nvof_available, "mvcuda_nvof_available");
-    CF_LOAD(frame_planes, "mvcuda_frame_planes");
-    CF_LOAD(nvhw_ref, "mvcuda_nvhw_ref");
-    CF_LOAD(nvhw_unref, "mvcuda_nvhw_unref");
-#undef CF_LOAD
-    const bool exports_ok = version && count && upload && download && producer_register && producer_unregister && regenerate && stats
-      && resample_program_create && resample_program_free && resample_v && resample_2d && temporal_soften && merge && lut2_create && lut2_create_bits && lut2_free && kobs && removegrain && pin && unpin && nnedi3_create && nnedi3_free && nnedi3 && mt && qtgmc_sharp && qtgmc_backblend && temporal_binomial && upload_keyed && nvof_token && nvof_available && frame_planes && nvhw_ref && nvhw_unref;
-    if (!exports_ok || version() != MVCUDA_API_VERSION)
-      why = "the GPU library does not match this cudafilters build (API version): use the DLLs of one release together";
-    else if (count() <= 0)
-      why = std::strcmp(lib_name, dynlib::gpu_lib_name) == 0
-        ? "no usable GPU (no NVIDIA GPU for mvtools_cuda, no Vulkan 1.3 device with the needed features for mvtools_gpu)"
-        : "no usable NVIDIA GPU (needs compute capability 6.0 or newer and a current driver)";
-    else
-    {
-      ok = true;
-      why = "";
-      features = mvfeat::of_library(dynlib::symbol(lib, "mvcuda_features"));
-    }
+    bool all = true;
+    CF_FUNCTIONS(MV_GPU_LOAD)
+    if (!all)
+      fail("the GPU library lacks functions of this cudafilters build: use the DLLs of one release together");
+    features = mvfeat::of_library(dynlib::symbol(lib, "mvcuda_features"));
   }
 
   namespace
@@ -155,7 +84,7 @@ namespace cf
         std::fprintf(stderr, "%s: GPU\n", name);
       return true;
     }
-    const char *reason = !lib.ok ? lib.why
+    const char *reason = !lib.ok ? lib.why.c_str()
       : !has ? "the GPU library loaded (mvtools_gpu, Vulkan) has no GPU version of this filter yet"
       : (why ? why : "this format or these settings are not supported on the GPU");
     if (cpu_fallback_allowed(env))
@@ -176,16 +105,10 @@ namespace cf
     {
       if (read_token(f, vi, h))
         return 0; // a token frame already
-      const void *planes[3] = {};
-      int pitches[3] = {};
-      for (int p = 0; p < fmt.planes; p++)
-      {
-        planes[p] = f->GetReadPtr(g_planes[p]);
-        pitches[p] = f->GetPitch(g_planes[p]);
-      }
-      const int rc = CudaLib::get().upload(&fmt, planes, pitches, producer, n, &h);
+      const HostPlanes src(f, fmt.planes);
+      const int rc = CudaLib::get().frame_upload(&fmt, src.ptr, src.pitch, producer, n, &h);
       if (log_enabled())
-        std::fprintf(stderr, "cudafilters: CPU result of frame %d uploaded, rc=%d\n", n, rc);
+        std::fprintf(stderr, "cudafilters: CPU frame %d uploaded, rc=%d\n", n, rc);
       return rc;
     }
   }
@@ -197,7 +120,7 @@ namespace cf
     if (read_token(f, vi, h))
       return f;
     if (upload_frame(f, vi, fmt, producer, n, h) != 0)
-      env->ThrowError("cudafilters: the CPU result of frame %d could not be uploaded to the GPU", n);
+      env->ThrowError("cudafilters: frame %d could not be uploaded to the GPU", n);
     PVideoFrame dst = env->NewVideoFrameP(vi, const_cast<PVideoFrame *>(&f));
     write_token(dst, h);
     return dst;
@@ -217,48 +140,11 @@ namespace cf
     }
   }
 
-  bool make_format(const VideoInfo &vi, MvCudaFrameFormat &f)
-  {
-    std::memset(&f, 0, sizeof(f));
-    if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.IsFloat16() || vi.width <= 0 || vi.height <= 0) // 16 bit float (half) is not 16 bit integer
-      return false;
-    f.width = vi.width;
-    f.height = vi.height;
-    f.planes = vi.IsY() ? 1 : 3;
-    f.bytes_per_sample = vi.ComponentSize();
-    f.bits_per_sample = vi.BitsPerComponent();
-    if (f.bytes_per_sample != 1 && f.bytes_per_sample != 2)
-      return false;
-    f.x_ratio_uv = f.y_ratio_uv = 1;
-    if (f.planes == 3)
-    {
-      f.x_ratio_uv = 1 << vi.GetPlaneWidthSubsampling(PLANAR_U);
-      f.y_ratio_uv = 1 << vi.GetPlaneHeightSubsampling(PLANAR_U);
-      if (f.x_ratio_uv > 2 || f.y_ratio_uv > 2)
-        return false;
-    }
-    return (size_t)vi.width * f.bytes_per_sample >= sizeof(MvCudaTokenHeader);
-  }
-
-  bool read_token(const PVideoFrame &f, const VideoInfo &vi, MvCudaTokenHeader &h)
-  {
-    if (!vi.IsPlanar() || vi.IsRGB() || f->GetRowSize(PLANAR_Y) < (int)sizeof(h))
-      return false;
-    std::memcpy(&h, f->GetReadPtr(PLANAR_Y), sizeof(h));
-    return h.magic == MVCUDA_TOKEN_MAGIC && h.layout == MVCUDA_TOKEN_LAYOUT;
-  }
-
   void write_token(PVideoFrame &dst, const MvCudaTokenHeader &h)
   {
     BYTE *y = dst->GetWritePtr(PLANAR_Y);
     // only the header is written; the rest of the frame is left untouched (no memory traffic beyond the header)
     std::memcpy(y, &h, sizeof(h));
-  }
-
-  bool same_format(const MvCudaFrameFormat &a, const MvCudaFrameFormat &b)
-  {
-    return a.width == b.width && a.height == b.height && a.planes == b.planes && a.bytes_per_sample == b.bytes_per_sample
-      && a.bits_per_sample == b.bits_per_sample && (a.planes == 1 || (a.x_ratio_uv == b.x_ratio_uv && a.y_ratio_uv == b.y_ratio_uv));
   }
 
   void print_stats(const char *who)
@@ -267,36 +153,18 @@ namespace cf
     if (!lib.ok || !std::getenv("CUDAFILTERS_STATS"))
       return;
     MvCudaFrameStats s;
-    lib.stats(&s);
+    lib.frame_stats(&s);
     std::fprintf(stderr, "%s: device frames %llu (%.1f of %.1f MB), uploads %llu, downloads %llu, evictions %llu, regenerations %llu, lookups of evicted tokens %llu, redirected %llu\n",
       who, s.frames, s.bytes / 1048576.0, s.budget / 1048576.0, s.uploads, s.downloads, s.evictions, s.regenerations, s.lookups_gone, s.redirects);
-  }
-
-  int input_token(const PVideoFrame &src, const VideoInfo &vi, const MvCudaFrameFormat &f, unsigned long long &token)
-  {
-    MvCudaTokenHeader h;
-    if (read_token(src, vi, h))
-    {
-      if (!same_format(h.format, f))
-        return -4;
-      token = h.token;
-      return 0;
-    }
-    const void *planes[3] = {};
-    int pitches[3] = {};
-    for (int p = 0; p < f.planes; p++)
-    {
-      planes[p] = src->GetReadPtr(g_planes[p]);
-      pitches[p] = src->GetPitch(g_planes[p]);
-    }
-    const int rc = CudaLib::get().upload(&f, planes, pitches, 0, 0, &h);
-    if (rc == 0)
-      token = h.token;
-    return rc;
   }
 }
 
 using namespace cf;
+
+GpuLib &gpuin::gpu_lib()
+{
+  return CudaLib::get();
+}
 
 namespace
 {
@@ -307,24 +175,10 @@ namespace
     bool _ok;
     unsigned long long _producer;
 
-    // uploads src as frame n; 0 on success
-    int upload(const PVideoFrame &src, int n, MvCudaTokenHeader &h)
-    {
-      const void *planes[3] = {};
-      int pitches[3] = {};
-      for (int p = 0; p < _fmt.planes; p++)
-      {
-        planes[p] = src->GetReadPtr(g_planes[p]);
-        pitches[p] = src->GetPitch(g_planes[p]);
-      }
-      return CudaLib::get().upload(&_fmt, planes, pitches, _producer, n, &h);
-    }
-
     static int regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
     {
       CudaUpload *self = static_cast<CudaUpload *>(user);
-      PVideoFrame src = self->child->GetFrame(frame, static_cast<IScriptEnvironment *>(env));
-      return self->upload(src, frame, *out);
+      return cpu_regen(self->child, frame, self->vi, self->_fmt, self->_producer, env, out);
     }
 
   public:
@@ -348,14 +202,7 @@ namespace
     PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
     {
       PVideoFrame src = child->GetFrame(n, env);
-      MvCudaTokenHeader h;
-      if (!_ok || read_token(src, vi, h))
-        return src; // GPU not usable, or already a token
-      if (upload(src, n, h) != 0)
-        env->ThrowError("CudaUpload: frame %d could not be uploaded to the GPU", n);
-      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-      write_token(dst, h);
-      return dst;
+      return _ok ? cpu_token(src, vi, _fmt, _producer, n, env) : src;
     }
 
     int __stdcall SetCacheHints(int cachehints, int frame_range) override
@@ -407,14 +254,14 @@ namespace
         planes[p] = dst->GetWritePtr(g_planes[p]);
         pitches[p] = dst->GetPitch(g_planes[p]);
       }
-      int rc = lib.download(h.token, planes, pitches);
+      int rc = lib.frame_download(h.token, planes, pitches);
       if (rc == MVCUDA_TOKEN_GONE && h.producer)
       {
         // evicted from the device frame registry: the producing filter makes it again
         MvCudaTokenHeader h2;
-        rc = lib.regenerate(h.producer, h.frame, env, &h2);
+        rc = lib.token_regenerate(h.producer, h.frame, env, &h2);
         if (rc == 0)
-          rc = lib.download(h2.token, planes, pitches);
+          rc = lib.frame_download(h2.token, planes, pitches);
       }
       if (rc != 0)
         env->ThrowError("CudaDownload: frame %d could not be read from the GPU (code %d)", n, rc);

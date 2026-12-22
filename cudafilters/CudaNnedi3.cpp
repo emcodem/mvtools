@@ -98,6 +98,7 @@ namespace
   class CudaNnedi3 : public GenericVideoFilter
   {
     PClip _cpu;
+    GpuInput _src{ child };
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _field = 0;     // as the plugin normalises it: 0 / 1 single rate, 2 / 3 double rate (3 = top field first)
@@ -115,8 +116,8 @@ namespace
         x = n >> 1;
         field_n = (n & 1) ? (_field == 3 ? 0 : 1) : (_field == 3 ? 1 : 0);
       }
-      PVideoFrame frames[1] = { child->GetFrame(x, env) };
-      return with_inputs(frames, 1, child->GetVideoInfo(), _fmt, env, [&](const unsigned long long *tok) {
+      const GpuFrame in = _src.get(x, env);
+      return run_inputs(&in, 1, env, [&](const unsigned long long *tok) {
         return CudaLib::get().nnedi3(_net, tok[0], field_n, _mask, _vmin, _vmax, _producer, n, &h);
       });
     }
@@ -345,7 +346,7 @@ namespace
 
       CudaLib &lib = CudaLib::get();
       if (!lib.ok)
-        _why = lib.why;
+        _why = lib.why.c_str();
       else if (!make_format(svi, _fmt) || (_fmt.bits_per_sample != 8 && _fmt.bits_per_sample != 10) || !svi.IsPlanar() || svi.IsRGB())
         _why = "only 8 or 10-bit planar YUV / Y (above 10 bit the plugin takes its C extract; 9 bit untested)";
       else if (dh || field < 0 || field > 3)

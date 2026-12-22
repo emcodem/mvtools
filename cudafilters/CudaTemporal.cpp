@@ -14,6 +14,7 @@ namespace
   class CudaTemporalSoften : public GenericVideoFilter
   {
     PClip _cpu;
+    GpuInput _src{ child };
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _radius, _luma, _chroma, _scenechange;
@@ -21,11 +22,11 @@ namespace
 
     int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
-      PVideoFrame frames[2 * 7 + 1];
+      GpuFrame in[2 * 7 + 1];
       const int count = 2 * _radius + 1;
       for (int k = 0; k < count; k++)
-        frames[k] = child->GetFrame(std::clamp(n - _radius + k, 0, vi.num_frames - 1), env);
-      return with_inputs(frames, count, vi, _fmt, env, [&](const unsigned long long *tok) {
+        in[k] = _src.get(std::clamp(n - _radius + k, 0, vi.num_frames - 1), env);
+      return run_inputs(in, count, env, [&](const unsigned long long *tok) {
         return CudaLib::get().temporal_soften(tok, _radius, _luma, _chroma, _scenechange, _producer, n, &h);
       });
     }

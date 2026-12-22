@@ -62,8 +62,8 @@ namespace
   class CudaSharpLimit : public GenericVideoFilter
   {
   public:
-    PClip _d1, _d2, _cpu;
-    PClip _refs[5];
+    PClip _cpu;
+    GpuInput _src{ child }, _d1, _d2, _refs[5];
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     MvCudaQtgmcSharp _q = {};
@@ -72,15 +72,15 @@ namespace
     int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
       // edi, degrain1, degrain2, refs
-      PVideoFrame frames[8];
+      GpuFrame in[8];
       int k = 0;
-      frames[k++] = child->GetFrame(n, env);
+      in[k++] = _src.get(n, env);
       // degrain1 / degrain2 only where tr1 reads them (the kernel ignores their slots otherwise)
-      frames[k++] = (_q.tr1 > 0 ? _d1 : child)->GetFrame(n, env);
-      frames[k++] = (_q.tr1 > 1 ? _d2 : child)->GetFrame(n, env);
+      in[k++] = (_q.tr1 > 0 ? _d1 : _src).get(n, env);
+      in[k++] = (_q.tr1 > 1 ? _d2 : _src).get(n, env);
       for (int j = 0; j < _q.nref; j++)
-        frames[k++] = _refs[j]->GetFrame(n, env);
-      return with_inputs(frames, k, vi, _fmt, env, [&](const unsigned long long *tok) {
+        in[k++] = _refs[j].get(n, env);
+      return run_inputs(in, k, env, [&](const unsigned long long *tok) {
         return CudaLib::get().qtgmc_sharp(&_q, tok[0], tok[1], tok[2], tok + 3, _producer, n, &h);
       });
     }
@@ -99,11 +99,9 @@ namespace
     {
       if (tr1 < 0 || tr1 > 2 || smode < 0 || smode > 2 || !(nref == 0 || nref == 3 || nref == 5))
         env->ThrowError("CudaQtgmcSharpLimit: tr1 0..2, smode 0..2, nref 0 / 3 / 5");
-      _refs[0] = edi;
-      _refs[1] = fc1;
-      _refs[2] = bc1;
-      _refs[3] = fc3;
-      _refs[4] = bc3;
+      const PClip refs[5] = { edi, fc1, bc1, fc3, bc3 };
+      for (int j = 0; j < 5; j++)
+        _refs[j].set(refs[j]);
       // the CPU chain, as QTGMC.avsi writes it
       const PClip e = cpu_input(edi, env);
       const AVSValue p3 = 3;
@@ -132,7 +130,7 @@ namespace
       {
         PClip cr[5];
         for (int j = 0; j < nref; j++)
-          cr[j] = cpu_input(_refs[j], env);
+          cr[j] = cpu_input(refs[j], env);
         _cpu = cpu_tclamp(resharp, cr, nref, sovs, env);
       }
       else
@@ -150,13 +148,13 @@ namespace
       _q.smode = smode;
       _q.nref = nref;
       CudaLib &lib = CudaLib::get();
-      MvCudaFrameFormat f2;
       _ok = lib.ok && (smode == 0 || rg_blur_ok(rg_blur, env)) && sovs >= 0 && sovs <= 255 && make_format(vi, _fmt);
       const int bits = _fmt.bits_per_sample;
       _ok = _ok && (smode ? bits <= 10 : bits < 16); // tables up to 10 bit; 16-bit Merge rounds differently
       _q.sovs = _ok ? scale_i8(sovs, bits) : 0;   // mt_clamp's overshoot in sample units
-      for (PClip c : { d1, d2, fc1, bc1, fc3, bc3 })
-        _ok = _ok && make_format(c->GetVideoInfo(), f2) && same_format(_fmt, f2);
+      _ok = _ok && _d1.has_format(_fmt) && _d2.has_format(_fmt);
+      for (const GpuInput &r : _refs)
+        _ok = _ok && r.has_format(_fmt);
       if (_ok && smode)
         _ok = (_q.lut = lut_from_cpu("CudaQtgmcSharpLimit", expr, 1, env, bits)) != 0;
       if (_ok && smode == 2 && precise)
@@ -197,8 +195,8 @@ namespace
   class CudaBackBlend : public GenericVideoFilter
   {
   public:
-    PClip _lossed, _cpu;
-    PClip _refs[5];
+    PClip _cpu;
+    GpuInput _src{ child }, _lossed, _refs[5];
     int _nref = 0, _sovs = 0;
     MvCudaFrameFormat _fmt = {};
     bool _ok = false, _h_first = true;
@@ -206,13 +204,13 @@ namespace
 
     int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
-      PVideoFrame frames[7];
+      GpuFrame in[7];
       int k = 0;
-      frames[k++] = child->GetFrame(n, env);
-      frames[k++] = _lossed->GetFrame(n, env);
+      in[k++] = _src.get(n, env);
+      in[k++] = _lossed.get(n, env);
       for (int j = 0; j < _nref; j++)
-        frames[k++] = _refs[j]->GetFrame(n, env);
-      return with_inputs(frames, k, vi, _fmt, env, [&](const unsigned long long *tok) {
+        in[k++] = _refs[j].get(n, env);
+      return run_inputs(in, k, env, [&](const unsigned long long *tok) {
         return CudaLib::get().qtgmc_backblend(tok[0], tok[1], _ph, _pv, _h_first ? 1 : 0, tok + 2, _nref, _sovs, _producer, n, &h);
       });
     }
@@ -231,10 +229,11 @@ namespace
       if (!(nref == 0 || nref == 3 || nref == 5))
         env->ThrowError("CudaQtgmcBackBlend: nref 0 / 3 / 5");
       for (int j = 0; j < nref; j++)
+      {
         if (!refs[j])
           env->ThrowError("CudaQtgmcBackBlend: nref %d needs edi, fComp1, bComp1%s", nref, nref > 3 ? ", fComp3, bComp3" : "");
-      for (int j = 0; j < 5; j++)
-        _refs[j] = refs[j];
+        _refs[j].set(refs[j]);
+      }
       // the CPU chain, as QTGMC.avsi writes it
       const PClip t = cpu_input(thin, env), l = cpu_input(lossed, env);
       const int w = vi.width, h = vi.height;
@@ -254,12 +253,11 @@ namespace
       vi = _cpu->GetVideoInfo();
 
       CudaLib &lib = CudaLib::get();
-      MvCudaFrameFormat f2;
-      _ok = lib.ok && make_format(vi, _fmt) && sovs >= 0 && sovs <= 255 && make_format(lossed->GetVideoInfo(), f2) && same_format(_fmt, f2);
+      _ok = lib.ok && make_format(vi, _fmt) && sovs >= 0 && sovs <= 255 && _lossed.has_format(_fmt);
       const int bits = _fmt.bits_per_sample;
       _sovs = _ok ? scale_i8(sovs, bits) : 0; // mt_clamp's overshoot in sample units
       for (int j = 0; j < nref && _ok; j++)
-        _ok = make_format(refs[j]->GetVideoInfo(), f2) && same_format(_fmt, f2);
+        _ok = _refs[j].has_format(_fmt);
       // the luma programs of GaussResize(w, h, 0, 0, src_w, src_h, p=5) (FilteredResize::CreateResize, see CudaResize.cpp):
       // both passes run (src_w != w), keep_center, the default b / s
       _ok = _ok && src_w != w && src_h != h && src_w > 0 && src_h > 0;
@@ -308,7 +306,8 @@ namespace
   class CudaAddNoise : public GenericVideoFilter
   {
   public:
-    PClip _noise, _cpu;
+    PClip _cpu;
+    GpuInput _src{ child }, _noise;
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _op[3] = { MVCUDA_MT_LUT, MVCUDA_MT_COPY_A, MVCUDA_MT_COPY_A };
@@ -316,8 +315,8 @@ namespace
 
     int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
-      PVideoFrame frames[2] = { child->GetFrame(n, env), _noise->GetFrame(n, env) };
-      return with_inputs(frames, 2, vi, _fmt, env, [&](const unsigned long long *tok) {
+      const GpuFrame in[2] = { _src.get(n, env), _noise.get(n, env) };
+      return run_inputs(in, 2, env, [&](const unsigned long long *tok) {
         return CudaLib::get().mt(_op, tok[0], tok[1], tok[1], _lut, 0, 0, _producer, n, &h);
       });
     }
@@ -341,8 +340,7 @@ namespace
       _cpu = chain(cpu_input(c, env), cpu_input(noise, env));
       vi = _cpu->GetVideoInfo();
       CudaLib &lib = CudaLib::get();
-      MvCudaFrameFormat f2;
-      _ok = lib.ok && make_format(vi, _fmt) && _fmt.bits_per_sample <= 10 && make_format(noise->GetVideoInfo(), f2) && same_format(_fmt, f2)
+      _ok = lib.ok && make_format(vi, _fmt) && _fmt.bits_per_sample <= 10 && _noise.has_format(_fmt)
         && (add_uv == 2 || (add_uv == 3 && lut_uv == 3));
       if (add_uv == 3)
         _op[1] = _op[2] = MVCUDA_MT_LUT;
@@ -413,6 +411,7 @@ namespace
   class CudaBinomial0 : public GenericVideoFilter
   {
     PClip _cpu;
+    GpuInput _src{ child };
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _luma, _chroma, _scenechange, _w1, _inv1, _w2, _inv2, _tail, _merge_chroma, _tail_c;
@@ -420,10 +419,10 @@ namespace
 
     int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
-      PVideoFrame frames[5];
+      GpuFrame in[5];
       for (int k = 0; k < 5; k++)
-        frames[k] = child->GetFrame(std::clamp(n - 2 + k, 0, vi.num_frames - 1), env);
-      return with_inputs(frames, 5, vi, _fmt, env, [&](const unsigned long long *tok) {
+        in[k] = _src.get(std::clamp(n - 2 + k, 0, vi.num_frames - 1), env);
+      return run_inputs(in, 5, env, [&](const unsigned long long *tok) {
         return CudaLib::get().temporal_binomial(tok, _luma, _chroma, _scenechange, _w1, _inv1, _w2, _inv2, _tail, _merge_chroma, _tail_c,
           _producer, n, &h);
       });

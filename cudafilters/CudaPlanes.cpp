@@ -19,9 +19,7 @@ namespace
   class CudaPlanes : public GenericVideoFilter
   {
     PClip _cpu;
-    PClip _in[3];
-    VideoInfo _in_vi[3];
-    MvCudaFrameFormat _in_fmt[3] = {};
+    GpuInput _in[3];
     int _n = 0;                          // input clips
     int _src_frame[3] = {}, _src_plane[3] = {};
     bool _drop_chroma_loc = false;       // ExtractY: _ChromaLocation does not apply to a single plane
@@ -33,15 +31,14 @@ namespace
     // makes frame n into h; first: the first input's frame (its properties go to the result)
     int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h, PVideoFrame *first)
     {
-      PVideoFrame frames[3];
+      GpuFrame in[3];
       for (int i = 0; i < _n; i++)
-        frames[i] = _in[i]->GetFrame(n, env);
+        in[i] = _in[i].get(n, env);
       if (first)
-        *first = frames[0];
-      return with_inputs_each(frames, _n, [&](int i) -> const VideoInfo & { return _in_vi[i]; },
-        [&](int i) -> const MvCudaFrameFormat & { return _in_fmt[i]; }, env, [&](const unsigned long long *tok) {
-          return CudaLib::get().frame_planes(tok, _n, _src_frame, _src_plane, &_fmt, _producer, n, &h);
-        });
+        *first = in[0].frame;
+      return run_inputs(in, _n, env, [&](const unsigned long long *tok) {
+        return CudaLib::get().frame_planes(tok, _n, _src_frame, _src_plane, &_fmt, _producer, n, &h);
+      });
     }
 
     static int regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
@@ -73,11 +70,10 @@ namespace
       _cpu = env->Invoke("ExtractY", AVSValue(args, 1)).AsClip();
       vi = _cpu->GetVideoInfo();
       _n = 1;
-      _in[0] = c;
-      _in_vi[0] = c->GetVideoInfo();
+      _in[0].set(c);
       _drop_chroma_loc = true;
       CudaLib &lib = CudaLib::get();
-      _ok = lib.ok && make_format(_in_vi[0], _in_fmt[0]) && make_format(vi, _fmt) && _fmt.planes == 1;
+      _ok = lib.ok && _in[0].fmt_ok && make_format(vi, _fmt) && _fmt.planes == 1;
       _ok = gpu_decide(_who, "ExtractY", _ok, "only planar Y / YUV 8 to 16 bit", env);
       if (_ok)
         _producer = lib.producer_register(&CudaPlanes::regen, this);
@@ -112,10 +108,9 @@ namespace
       bool all_grey = true;
       for (int i = 0; i < n; i++)
       {
-        _in[i] = clips[i];
-        _in_vi[i] = clips[i]->GetVideoInfo();
-        ok = ok && make_format(_in_vi[i], _in_fmt[i]);
-        all_grey = all_grey && _in_vi[i].IsY();
+        _in[i].set(clips[i]);
+        ok = ok && _in[i].fmt_ok;
+        all_grey = all_grey && clips[i]->GetVideoInfo().IsY();
       }
       // which input plane makes each output plane, as CombinePlanes::CombinePlanes assigns them: target plane i comes
       // from the last clip given at or before position i, source plane from source_planes or the default order (YUVA,
@@ -128,7 +123,7 @@ namespace
         const int ci = i < n ? i : n - 1;
         const char sch = ns > 0 ? source_planes[i] : (all_grey ? 'Y' : "YUVA"[i < 4 ? i : 3]);
         const int s = yuv_index(sch);
-        if (t < 0 || s < 0 || t >= _fmt.planes || s >= _in_fmt[ci].planes)
+        if (t < 0 || s < 0 || t >= _fmt.planes || s >= _in[ci].fmt.planes)
         {
           ok = false;
           break;

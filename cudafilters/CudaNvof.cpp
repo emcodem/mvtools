@@ -19,33 +19,6 @@ using namespace cf;
 
 namespace
 {
-  // same key as mvtools2's GpuBackend::frame_key: one upload per picture of a clip while it stays in the registry
-  unsigned long long frame_key(const void *clip, int n)
-  {
-    unsigned long long k = (unsigned long long)(uintptr_t)clip * 0x9E3779B97F4A7C15ull;
-    k ^= ((unsigned long long)(n + 1) * 0xC2B2AE3D27D4EB4Full) + (k << 6) + (k >> 2);
-    return k | 1ull;
-  }
-
-  // one user of the GPU library's hardware engines for the filter's lifetime: the last one gone closes the flow sessions
-  // while the process still runs normally (never left to the driver at process end)
-  struct NvhwUser
-  {
-    bool on;
-    NvhwUser() : on(CudaLib::get().ok)
-    {
-      if (on)
-        CudaLib::get().nvhw_ref();
-    }
-    ~NvhwUser()
-    {
-      if (on)
-        CudaLib::get().nvhw_unref();
-    }
-    NvhwUser(const NvhwUser &) = delete;
-    NvhwUser &operator=(const NvhwUser &) = delete;
-  };
-
   class CudaNVOFAnalyse : public GenericVideoFilter
   {
     NvhwUser _user; // first member: released last
@@ -54,52 +27,18 @@ namespace
     int _delta, _pel, _hpad, _vpad;
     int _words = 0;          // payload words (one level)
     int _big_sad = 0;        // SAD of frames without a reference (MAnalyse's verybigSAD)
-    MvCudaFrameFormat _fmt = {};
+    GpuInput _src{ child };
     MvCudaSuperParams _sp = {};
     MvCudaNvofParams _np = {};
     VideoInfo _src_vi;
 
     static const int HEADER = 256; // max(4 + sizeof(MVAnalysisData), 256), as MAnalyse
 
-    // the token of frame n of the child: its own token, or the picture uploaded under its key
-    int token_of(const PVideoFrame &f, int n, unsigned long long &tok)
-    {
-      MvCudaTokenHeader h;
-      if (read_token(f, _src_vi, h))
-      {
-        if (!same_format(h.format, _fmt))
-          return -4;
-        tok = h.token;
-        return 0;
-      }
-      const void *planes[3] = {};
-      int pitches[3] = {};
-      for (int p = 0; p < _fmt.planes; p++)
-      {
-        planes[p] = f->GetReadPtr(g_planes[p]);
-        pitches[p] = f->GetPitch(g_planes[p]);
-      }
-      const int rc = CudaLib::get().upload_keyed(&_fmt, planes, pitches, frame_key((const void *)child.operator->(), n), &h);
-      if (rc == 0)
-        tok = h.token;
-      return rc;
-    }
-
     int gpu(int n, int nref, int *payload, IScriptEnvironment *env)
     {
-      CudaLib &lib = CudaLib::get();
-      PVideoFrame frames[2] = { child->GetFrame(n, env), child->GetFrame(nref, env) };
-      unsigned long long tok[2];
-      int rc = token_of(frames[0], n, tok[0]);
-      if (!rc)
-        rc = token_of(frames[1], nref, tok[1]);
-      if (!rc)
-        rc = lib.nvof_token(&_sp, &_np, tok[0], tok[1], payload, _words);
-      if (rc != MVCUDA_TOKEN_GONE)
-        return rc;
-      // evicted: make the inputs again (regenerated / uploaded and pinned) and run once more
-      return with_inputs(frames, 2, _src_vi, _fmt, env, [&](const unsigned long long *t) {
-        return lib.nvof_token(&_sp, &_np, t[0], t[1], payload, _words);
+      const GpuFrame in[2] = { _src.get(n, env), _src.get(nref, env) };
+      return run_inputs(in, 2, env, [&](const unsigned long long *t) {
+        return CudaLib::get().nvof_token(&_sp, &_np, t[0], t[1], payload, _words);
       });
     }
 
@@ -109,9 +48,10 @@ namespace
       : GenericVideoFilter(c), _isb(isb), _chroma(chroma), _delta(delta), _pel(pel), _hpad(hpad), _vpad(vpad), _src_vi(c->GetVideoInfo())
     {
       const VideoInfo &svi = _src_vi;
-      if (!make_format(svi, _fmt))
+      const MvCudaFrameFormat &fmt = _src.fmt;
+      if (!_src.fmt_ok)
         env->ThrowError("CudaNVOFAnalyse: planar YUV or Y, 8..16 bit, chroma subsampling 1 or 2");
-      if (chroma && _fmt.planes != 3)
+      if (chroma && fmt.planes != 3)
         chroma = _chroma = false;
       _ad.nMagicKey = MVAnalysisData::MOTION_MAGIC_KEY;
       _ad.nVersion = MVAnalysisData::VERSION;
@@ -125,8 +65,8 @@ namespace
       _ad.nWidth = svi.width;
       _ad.nHeight = svi.height;
       _ad.pixelType = svi.pixel_type;
-      _ad.xRatioUV = _fmt.planes == 3 ? _fmt.x_ratio_uv : 1;
-      _ad.yRatioUV = _fmt.planes == 3 ? _fmt.y_ratio_uv : 1;
+      _ad.xRatioUV = fmt.planes == 3 ? fmt.x_ratio_uv : 1;
+      _ad.yRatioUV = fmt.planes == 3 ? fmt.y_ratio_uv : 1;
       _ad.chromaSADScale = 0;
       _ad.pixelsize = svi.ComponentSize();
       _ad.bits_per_pixel = svi.BitsPerComponent();

@@ -15,7 +15,8 @@ namespace
   {
     PClip _cpu;
     VideoInfo _src_vi;
-    MvCudaFrameFormat _src_fmt = {}, _out_fmt = {};
+    GpuInput _src{ child };
+    MvCudaFrameFormat _out_fmt = {};
     bool _ok = false;
     unsigned long long _prog[2][3] = {}; // [0]: bottom fields (subrange_top -0.25), [1]: top fields (+0.25)
     unsigned long long _producer = 0;
@@ -24,11 +25,10 @@ namespace
     int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
     {
       const bool top = child->GetParity(n >> 1) ^ ((n & 1) != 0); // SeparateFields::GetParity
-      PVideoFrame src = child->GetFrame(n >> 1, env);
+      const GpuFrame src = _src.get(n >> 1, env);
       const int start = top ? 0 : 1; // the bottom field starts at row 1 (SeparateFields: Subframe offset one pitch)
       const int row_start[3] = { start, start, start }, row_step[3] = { 2, 2, 2 };
-      // an evicted source is made again by its producer (with_inputs)
-      return with_inputs(&src, 1, _src_vi, _src_fmt, env, [&](const unsigned long long *tok) {
+      return run_inputs(&src, 1, env, [&](const unsigned long long *tok) {
         return CudaLib::get().resample_v(_prog[top ? 1 : 0], tok[0], row_start, row_step, &_out_fmt, _producer, n, &h);
       });
     }
@@ -51,17 +51,17 @@ namespace
       vi = _cpu->GetVideoInfo();
 
       CudaLib &lib = CudaLib::get();
-      _ok = lib.ok && !_src_vi.IsFieldBased() && make_format(_src_vi, _src_fmt) && make_format(vi, _out_fmt);
+      _ok = lib.ok && !_src_vi.IsFieldBased() && _src.fmt_ok && make_format(vi, _out_fmt);
       if (_ok)
       {
         const MitchellNetravaliKernel kernel(b, cc);
         const int field_h = _src_vi.height / 2;
         const int bits = _src_vi.BitsPerComponent();
-        const int shift = _src_fmt.planes == 3 ? (_src_fmt.y_ratio_uv == 2 ? 1 : 0) : 0;
+        const int shift = _src.fmt.planes == 3 ? (_src.fmt.y_ratio_uv == 2 ? 1 : 0) : 0;
         for (int t = 0; t < 2 && _ok; t++)
         {
           const double sub_top = t ? +0.25 : -0.25;
-          for (int p = 0; p < _src_fmt.planes && _ok; p++)
+          for (int p = 0; p < _src.fmt.planes && _ok; p++)
           {
             const int sh = p ? shift : 0, div = 1 << sh;
             // GetCenterShiftForResizers: 0.5 for luma, and 0.5 for chroma with the default chroma placement

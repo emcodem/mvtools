@@ -1462,10 +1462,13 @@ extern "C" void mvcuda_producer_unregister(unsigned long long producer)
   std::unique_lock<std::mutex> lk(mvc::g_prod_mutex);
   mvc::g_producers.erase(producer);
   // wait for regenerations already running on other threads (not for one this thread is inside: it would wait for itself)
+  bool inside = false;
   for (unsigned long long p : mvc::t_regen_producers)
-    if (p == producer)
-      return;
-  mvc::g_prod_cv.wait(lk, [&] { return mvc::g_prod_running.find(producer) == mvc::g_prod_running.end(); });
+    inside = inside || p == producer;
+  if (!inside)
+    mvc::g_prod_cv.wait(lk, [&] { return mvc::g_prod_running.find(producer) == mvc::g_prod_running.end(); });
+  lk.unlock();
+  mvc::keyed_clear(); // the clips this filter read may go now: no upload key outlives them (producer 0: only this)
 }
 
 extern "C" int mvcuda_token_regenerate(unsigned long long producer, int frame, void *env, MvCudaTokenHeader *out)
