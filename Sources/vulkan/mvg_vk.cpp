@@ -758,6 +758,7 @@ struct MvgVkStream
       vkDestroySemaphore(d.dev, tl, nullptr);
   }
   // (lock held) completed submissions give back their command buffers and staging
+  bool foreign = false;    // the recording copies foreign memory (stream_own): short work, on an analysis stream too
   void recycle()
   {
     if (inflight.empty())
@@ -911,7 +912,7 @@ struct MvgVkStream
     static const bool roles = !std::getenv("MVG_VK_QROLES") || std::atoi(std::getenv("MVG_VK_QROLES")) != 0;
     if (roles && d.nq >= 2 && merge_lane)
       return d.nq - 1;
-    if (!roles || d.nq < 2 || !analysis)
+    if (!roles || d.nq < 2 || !analysis || foreign)
       return roles && d.nq >= 2 ? 0 : qi.load();
     // with the merger: queues 1 .. nq - 2 (none with 2 queues: queue 0, next to the short work)
     const int last = g_merge_lane.load() ? d.nq - 2 : d.nq - 1;
@@ -1114,6 +1115,7 @@ struct MvgVkStream
     {
       x = xspare.back();
       xspare.pop_back();
+    foreign = false;
     }
     else
     {
@@ -4405,3 +4407,4 @@ namespace mvg
     }
   }
 }
+        s->foreign = true;
