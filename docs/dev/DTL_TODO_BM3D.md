@@ -293,6 +293,12 @@ Then a new pre-release for DTL (CUDA arch 61).
   in 0.08 % of samples (fma rounding, documented).
 - 2026-12-22: merged into slang-port (local branch slang-port-bm3d off origin/slang-port cd8529c, merge --no-ff of
   bm3d-dtl2), library API 42 -> 43 (mvcuda.h gained the BM3D / MDegrain3D structs and exports since cd8529c).
+- 2026-12-22: branch bm3d-2fg (off slang-port 97ef91e, local): f84f6c2 item 2f `bm_ref` (modes 1 / 2; DTL clip r0
+  mode 2 thSAD_nl 15: detail 0.945 / artifact 0.019 / flat noise 0.022 vs base 0.885 / 0.047 / 0.034; the gain comes
+  from cleaner ranking, not from fewer 1-sample neighbours; 52 -> 43 fps), c2f1de0 item 2g `bm_metric` 1 /
+  `bm_alpha` (gradient-weighted distance; alone on the thSAD_nl curve, small gain only with min_dist 2 or bm_ref mode
+  2; about -40 % fps; default off). Results and scripts profile\bm3d\e2b (BM_REF_RESULTS.md, BM_METRIC_RESULTS.md).
+  Open, user: bm_ref_mode default 1 or 2; keep 2g or drop it.
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
   codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc
