@@ -453,6 +453,29 @@ The output is token frames (made again after eviction). Single frames go to the 
 for example frames whose vectors are not usable (scene change; see `thSCD1` / `thSCD2`) and frames at time 0 (the
 source frame); those are uploaded.
 
+### CudaBM3D
+
+BM3D / V-BM3D denoising (block matching and strength as VapourSynth-BM3DCUDA, own kernel) with the float conversion and
+the temporal aggregation built in; GPU only (no CPU path), CUDA and Vulkan library. Normal or token frames in, token
+frames out. Parameters and details: [cudabm3d.md](cudabm3d.md).
+
+Motion-compensated neighbours: interleave the compensated neighbours around the source and make one call,
+`Interleave(bc3, bc2, bc1, c, fc1, fc2, fc3).CudaBM3D(radius=3, ps_num=1, ps_range=1, mc_interleaved=true)`; it
+returns one frame per window (the source's frame count, no `SelectEvery`, no `VAggregate`). `ps_range=0` turns the
+search in the neighbour frames off (for neighbours aligned to the sample).
+
+### CudaMDegrain3D
+
+Motion-compensated BM3D: `CudaMDegrainN`'s inputs (source, `CudaMSuper` clip, `CudaMAnalyse(multi=true)` vectors, `tr`
+1 to 12), but the vector-compensated blocks of each 8x8 reference block form one BM3D group (3-D DCT / Haar, hard
+threshold) instead of a weighted average. `sigma` is the true noise sigma (CudaBM3D sigma s is about 0.75 * s here).
+An optional final pass takes `ref` (the basic output) and filters with Wiener gains from it. GPU only, pel 1 or 2,
+Y / 4:2:0 / 4:2:2 / 4:4:4, 8 to 16 bit. Normal or token frames in, token frames out. Parameters, measurements and
+caveats: [cudamdegrain3d.md](cudamdegrain3d.md).
+
+Two passes, with the same vectors and sigma:
+`basic = CudaMDegrain3D(c, sup, vec, 6, sigma=5)`, then `CudaMDegrain3D(c, sup, vec, 6, sigma=5, ref=basic)`.
+
 ---
 
 ## cudafilters
@@ -731,6 +754,7 @@ Read once per process.
 | `MVTOOLS_GPU_FORCE_FALLBACK` | Every GPU call reports "use the CPU": every frame is computed on the CPU and uploaded (for testing the fallback paths) |
 | `MVTOOLS_GPU_SLICES=n` | Slice count of CudaMAnalyse and CudaMRecalculate (GPU and their CPU path) when the filter's `slices` argument is 0; default 64 (capped per level, see CudaMAnalyse) |
 | `MVTOOLS_GPU_PROFILE` | Wall time per named phase, printed to stderr when the process ends |
+| `CUDABM3D_LOG` | CudaBM3D: print the buffer size and every restart of its temporal window to stderr |
 
 ### cudafilters (`cudafilters.dll`)
 

@@ -362,6 +362,16 @@ GpuBackend::GpuBackend()
   , producer_unregister(nullptr)
   , compensate(nullptr)
   , degrain(nullptr)
+  , bm3d_create(nullptr)
+  , bm3d_free(nullptr)
+  , bm3d_convert(nullptr)
+  , bm3d_centre(nullptr)
+  , bm3d_emit(nullptr)
+  , bm3d_stats(nullptr)
+  , md3d_create(nullptr)
+  , md3d_free(nullptr)
+  , md3d_run(nullptr)
+  , md3d_stats(nullptr)
   , degrain_vec(nullptr)
   , _usable(false)
   , _why("the GPU library was not loaded")
@@ -418,6 +428,16 @@ GpuBackend::GpuBackend()
   producer_unregister = reinterpret_cast<decltype(producer_unregister)>(dynlib::symbol(lib, "mvcuda_producer_unregister"));
   compensate = reinterpret_cast<decltype(compensate)>(dynlib::symbol(lib, "mvcuda_compensate"));
   degrain = reinterpret_cast<decltype(degrain)>(dynlib::symbol(lib, "mvcuda_degrain"));
+  bm3d_create = reinterpret_cast<decltype(bm3d_create)>(dynlib::symbol(lib, "mvcuda_bm3d_create"));
+  bm3d_free = reinterpret_cast<decltype(bm3d_free)>(dynlib::symbol(lib, "mvcuda_bm3d_free"));
+  bm3d_convert = reinterpret_cast<decltype(bm3d_convert)>(dynlib::symbol(lib, "mvcuda_bm3d_convert"));
+  bm3d_centre = reinterpret_cast<decltype(bm3d_centre)>(dynlib::symbol(lib, "mvcuda_bm3d_centre"));
+  bm3d_emit = reinterpret_cast<decltype(bm3d_emit)>(dynlib::symbol(lib, "mvcuda_bm3d_emit"));
+  bm3d_stats = reinterpret_cast<decltype(bm3d_stats)>(dynlib::symbol(lib, "mvcuda_bm3d_stats"));
+  md3d_create = reinterpret_cast<decltype(md3d_create)>(dynlib::symbol(lib, "mvcuda_md3d_create"));
+  md3d_free = reinterpret_cast<decltype(md3d_free)>(dynlib::symbol(lib, "mvcuda_md3d_free"));
+  md3d_run = reinterpret_cast<decltype(md3d_run)>(dynlib::symbol(lib, "mvcuda_md3d_run"));
+  md3d_stats = reinterpret_cast<decltype(md3d_stats)>(dynlib::symbol(lib, "mvcuda_md3d_stats"));
   degrain_vec = reinterpret_cast<decltype(degrain_vec)>(dynlib::symbol(lib, "mvcuda_degrain_vec")); // optional
   const bool exports_ok = version != nullptr && count != nullptr && cache_clear != nullptr && recalc_token != nullptr && flow_token != nullptr
     && frame_upload_keyed != nullptr && frame_upload != nullptr && flow_token_host != nullptr && analyse_token != nullptr && frame_download != nullptr

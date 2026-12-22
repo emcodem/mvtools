@@ -76,6 +76,19 @@ public:
     unsigned long long, int, MvCudaTokenHeader *);
   int (*degrain)(const MvCudaBlockGeom *, int, unsigned long long, const unsigned long long *, const unsigned long long *,
     const int *, int, unsigned long long, int, MvCudaTokenHeader *);
+  // optional exports (CudaBM3D, mvcuda_bm3d_*); null when the library has none
+  void *(*bm3d_create)(const MvCudaBm3dParams *, const MvCudaFrameFormat *, unsigned long long *);
+  void (*bm3d_free)(void *);
+  int (*bm3d_convert)(void *, int, const unsigned long long *, const int *, const int *);
+  int (*bm3d_centre)(void *, int, const int *, int, const int *, const int *, const int *);
+  int (*bm3d_emit)(void *, int, unsigned long long, unsigned long long, int, MvCudaTokenHeader *);
+  int (*bm3d_stats)(void *, unsigned long long *); // null in libraries without it
+  // optional exports (CudaMDegrain3D, mvcuda_md3d_*); null when the library has none
+  void *(*md3d_create)(const MvCudaMd3dParams *, const MvCudaFrameFormat *, unsigned long long *);
+  void (*md3d_free)(void *);
+  int (*md3d_run)(void *, unsigned long long, const unsigned long long *, const unsigned long long *, const int *,
+    unsigned long long, int, MvCudaTokenHeader *);
+  int (*md3d_stats)(void *, int, unsigned long long *); // null in libraries without it
   // the block table made on the device from the vector data (nullptr: a library without it, use degrain)
   int (*degrain_vec)(const MvCudaBlockGeom *, int, unsigned long long, const unsigned long long *, const unsigned long long *,
     const MvCudaDegrainVectors *, int, unsigned long long, int, MvCudaTokenHeader *);
@@ -127,10 +140,10 @@ public:
   template <class Op>
   int with_inputs(Input *in, int count, IScriptEnvironment *env, Op op)
   {
-    // up to 24 inputs: CudaMDegrainN tr 10 = source + 20 references
-    unsigned long long tk[24];
-    bool pinned[24] = {};
-    if (count > 24)
+    // up to 64 inputs: CudaMDegrain3D tr 12 with ref = source + 24 references + their 25 basic estimates
+    unsigned long long tk[64];
+    bool pinned[64] = {};
+    if (count > 64)
       return -4;
     // the pins are released on every way out, also when a regeneration or op throws (a pin left behind keeps the
     // device frame from ever being evicted)

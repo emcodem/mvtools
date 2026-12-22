@@ -180,3 +180,8 @@ file: item 30 (auto thSAD, also for CudaBM3D / MDegrain3D) and item 15 (tests wi
 - smooth=2 / two parameter sets (#5-#7): no action; two chains blended through a motion mask work as a script today.
 - #40 CudaBM3D on token frames, #42 / #47-#49 group size, ps_range 0, mc_interleaved, CudaMDegrain3D: bm3d-dtl2,
   prerelease bm3d-dtl-2026-12-09.
+
+## DTL post #40: BM3D_CUDA on token frames (doom9 t=187172, 2026-11-30)
+
+Second-stage BM3D after CudaMDegrainN on the same GPU (today a separate pass via FFV1). New filter CudaBM3D, branch
+bm3d-cuda. Details, state and TODO: DTL_TODO_BM3D.md (this folder).
