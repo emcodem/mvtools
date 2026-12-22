@@ -293,10 +293,6 @@ CUDA-only ones (marked) are frozen.
 
 ## Decisions for the user
 
-- SplatFps speed plan (todo_performance.md, 2026-12-22): are changes allowed that only reorder float sums on the
-  motion side (one plane instead of three before the refinement, est. 4-6 % of the stage)? Usually at most 1 code,
-  but a near-tie between two vectors can flip (19 codes in 25 pixels in one emulated frame). To be measured on the
-  ground-truth corpus first; picture-side reorderings (at most 1 code) are part of the same question.
 - avstp in the bundle: its threads cost our CPU path 8-10 % speed and 35-50 % CPU time under Prefetch 12 (QTGMC Fast
   PAL 463 vs 513 fps); with `avstp_set_threads(0, 1)` ours = stock exactly. The slice count also decides the vectors
   (the bundle equals stock WITH avstp). Option: avstp threading off in `QTGMC_gpu_off()`.

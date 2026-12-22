@@ -62,28 +62,28 @@ the FRC stage alone on that card (300 output frames: 2023 ms; `k_splat` 20 %, `k
 8. **Border splats** and the tiny kernels that are slow inside the chain (`k_field_reduce2`, `k_splat_prep`,
    `k_blend_err`: 5-10x their stand-alone time): merge or reorder (each below 1 %, chain upper bound 2 %).
 
-### Waiting for the user's decision (see TODO.md, "Decisions for the user")
-Changes that only reorder float sums. Picture side: at most 1 code. Motion side: usually at most 1 code, but a
-near-tie between two vectors can flip (CPU emulation: 19 codes in 25 pixels in one DucksTakeOff frame, 8 on InToTree).
-- One plane q = gx vx + gy vy + d between `k_dfd` and the refinement instead of three (motion side, est. 4-6 %, small
-  to medium; 8 emulated frames: 0 vectors moved by more than 1/8 px, picture max 1 code).
-- `k_boxs_h` with one thread per output and in-order adds (motion side, est. 0.4-1 %, small).
-- Low-pass levels stored instead of bands, the splat forms the band (picture side, est. 1-2 %); later level 0 from
-  the integer codes without `k_s0` and the float grid (est. 2-5 % together, large; kept data 70 -> 26 MB per source).
-
-How the quality effect is measured before the decision (CPU emulation first, GPU when a card is free): the
-ground-truth corpus (68 cases: local block error, worst block, artefact blocks, flicker; +-2 % = equal) for base and
-change; the number of moved vectors and changed samples with their largest size; and as the yardstick the same
-figures for two things that are accepted today: Vulkan against the CUDA reference build, and fast against exact. A
-flipped near-tie picks between two vectors of almost equal match error, so no systematic loss is expected; the corpus
-shows whether that holds (differences in both directions, mean unchanged).
+### Changes that only reorder float sums (allowed by the user 2026-12-22, each with a GPU gate)
+Measured first in a CPU emulation (`profile\frcspeed\keff\roundq\REPORT.md`): all 74 corpus cases equal by the
++-2 % rule, composite score change at most 0.03 % in a single case, no direction (sign test), the same scatter as an
+arbitrary reordering and less than today's difference between the GPU's and the CPU's summation order. "At most 1
+code" does not hold for any reordering: rare near-ties between two vectors flip and change a few pixels by up to 78
+codes (8 bit), in both directions. Not covered by the emulation: multiply-add contraction and the exp / division of the
+GPU. Gate for each item when it is built: the ground-truth corpus on the GPU, base against change, every case equal
+and no direction; plus the speed rules above.
+9. **One plane q = gx vx + gy vy + d** between `k_dfd` and the refinement instead of three (est. 4-6 %, small to
+   medium). Same kernel as the 2-barrier change of step 2: build after it, one A/B each.
+10. **`k_boxs_h` with one thread per output and in-order adds** (est. 0.4-1 %, small).
+11. **Low-pass levels stored instead of bands**, the splat forms the band (picture side, at most 1 code; est. 1-2 %,
+    medium); later level 0 from the integer codes without `k_s0` and the float grid (est. 2-5 % together, large; kept
+    data 70 -> 26 MB per source).
+Order: 9 can go right after step 2; 10 with step 3b (same kernels); 11 after step 5 (same planes).
 
 ### Deinterlace side of the same chain (30 % of the chain's GPU time)
 No new duplicate work found in a launch audit. Known exact items, together about 3 % of the chain: MCompensate (2x)
 and MDegrain1 fetch the same blocks (`k_cb_c`, `k_cb_d1`); `k_ts_sad` computes each pair twice; search-clip chroma.
 
 ### Realistic total
-Steps 1-5 together: roughly 20-30 % of the stage on the 4060 Ti (14-21 % of the chain's GPU time), if the models hold.
+Steps 1-5 and 9 together: roughly 25-35 % of the stage on the 4060 Ti (17-25 % of the chain's GPU time), if the models hold.
 A card with a large L2 gains less (steps 1, 3 and 5 still save work there; 4 and 6 do not).
 
 The sections below are history from the CUDA time (2026-11); their "remaining steps" are replaced by the plan above
