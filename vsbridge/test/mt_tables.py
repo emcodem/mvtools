@@ -10,7 +10,8 @@ from the table the port built.
 usage (Windows, AviSynth+ with masktools2):  python mt_tables.py ref         -> writes mt_tables.md5 next to this file
         env FFMPEG (ffmpeg.exe with AviSynth input), MASKTOOLS (masktools2.dll)
 usage (VapourSynth, the bridge's test setup):  python mt_tables.py [case ...]  -> compares with mt_tables.md5
-        env MVPF_PLUGIN_DIR (libcudafilters.so + libmvtools_vsbridge.so, with or without libmvtools_cuda.so)
+        env MVPF_PLUGIN_DIR (libcudafilters.so + libmvtools_vsbridge.so, with or without libmvtools_cuda.so);
+        CUDA_CPU_FALLBACK defaults to 1 here (cases without a GPU table run the CPU path)
 """
 import hashlib
 import os
@@ -195,6 +196,9 @@ def make_ref():
 # --- VapourSynth (the bridge) -------------------------------------------------------------------------------------
 
 def vs_run(names):
+    # the 12 / 16 bit and RGB cases have no GPU table: their frame is the port's CPU output, which the Cuda* filters
+    # only produce with the CPU path allowed
+    os.environ.setdefault('CUDA_CPU_FALLBACK', '1')
     import numpy as np
     import vapoursynth as vs
     sys.path.insert(0, HERE)
