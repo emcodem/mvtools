@@ -400,6 +400,15 @@ namespace
       ai.pNext = chain;
     }
     const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    // an import has to name the memory type of the exporting allocation; no other type is tried
+    const uint32_t import_type = ext && ext->import_info && ext->mem_type_1 ? ext->mem_type_1 - 1 : UINT32_MAX;
+    if (import_type != UINT32_MAX &&
+        (import_type >= d.mp.memoryTypeCount || !(req.memoryTypeBits & (1u << import_type)) || req.size > ai.allocationSize))
+    {
+      vkDestroyBuffer(d.dev, a.buf, nullptr);
+      a = Alloc();
+      return false;
+    }
     const uint32_t near_type = host && dev_near
       ? mem_type(req.memoryTypeBits, hv | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0) : UINT32_MAX;
     ai.memoryTypeIndex = near_type;
@@ -407,7 +416,8 @@ namespace
     {
       a.mem = VK_NULL_HANDLE;
       ai.memoryTypeIndex = host ? mem_type(req.memoryTypeBits, hv, VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
-                                : mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        : import_type != UINT32_MAX ? import_type
+                                    : mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
     }
     if (!a.mem && (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(d.dev, &ai, nullptr, &a.mem) != VK_SUCCESS))
     {
@@ -415,6 +425,8 @@ namespace
       a = Alloc();
       return false;
     }
+    if (ext && ext->taken)
+      *ext->taken = true;
     if (vkBindBufferMemory(d.dev, a.buf, a.mem, 0) != VK_SUCCESS ||
         (host && vkMapMemory(d.dev, a.mem, 0, VK_WHOLE_SIZE, 0, (void **)&a.host) != VK_SUCCESS))
     {
@@ -1455,8 +1467,22 @@ namespace
     return *c;
   }
 
+  std::atomic<bool> g_pick_largest{ false }; // MVCUDA_DEVSEL_LARGEST
+
   int auto_pick(const std::vector<mvdevsel::Dev> &d, std::string &text)
   {
+    if (g_pick_largest)
+    {
+      int best = -1;
+      for (int i = 0; i < (int)d.size(); i++)
+        if (d[i].why.empty() && d[i].type == MVCUDA_DEVTYPE_DISCRETE && (best < 0 || d[i].total > d[best].total))
+          best = i;
+      if (best >= 0)
+      {
+        text = "discrete GPU with the most memory";
+        return best;
+      }
+    }
     for (int i = 0; i < (int)d.size(); i++)
       if (d[i].why.empty() && d[i].type == MVCUDA_DEVTYPE_DISCRETE)
       {
@@ -3719,11 +3745,67 @@ namespace mvg
     std::vector<VkPhysicalDevice> pds;
     const std::vector<mvdevsel::Dev> d = vk_devices(pds, false);
     std::string e;
+    if (flags & MVCUDA_DEVSEL_LARGEST)
+      g_pick_largest = true;
     const int r = chooser().select(d, spec, flags, who, e);
     if (r != 0 && d.empty() && D().inst == VK_NULL_HANDLE)
       e = std::string(who && *who ? who : "GpuDevice") + ": " + D().why;
     mvdevsel::copy_str(err, err_len > 0 ? (size_t)err_len : 0, e);
     return r;
+  }
+
+  // the device with this deviceUUID: 0 when it is the one in use or chosen, or could be chosen now (nothing named one
+  // before); else -1 with why. name: how the caller calls it
+  int vk_device_select_uuid(const unsigned char uuid[16], const char *name, const char *who, std::string &why)
+  {
+    std::vector<VkPhysicalDevice> pds;
+    const std::vector<mvdevsel::Dev> d = vk_devices(pds, false);
+    int i = -1;
+    for (int k = 0; k < (int)pds.size() && i < 0; k++)
+    {
+      VkPhysicalDeviceIDProperties idp{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+      VkPhysicalDeviceProperties2 p2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+      p2.pNext = &idp;
+      vkGetPhysicalDeviceProperties2(pds[k], &p2);
+      if (std::memcmp(idp.deviceUUID, uuid, 16) == 0)
+        i = k;
+    }
+    if (i < 0)
+    {
+      why = std::string("mvtools does not see VapourSynth's GPU ") + name;
+      return -1;
+    }
+    if (!d[i].why.empty())
+    {
+      why = "mvtools cannot use VapourSynth's GPU " + d[i].name + ": " + d[i].why;
+      return -1;
+    }
+    mvdevsel::Chooser &c = chooser();
+    std::lock_guard<std::mutex> lk(c.m);
+    int cur = c.used >= 0 ? c.used : c.sel;
+    std::string by = c.used >= 0 ? c.used_by : c.sel_by;
+    if (cur < 0 && std::getenv(c.env_name.c_str()) && *std::getenv(c.env_name.c_str()))
+    {
+      std::string err;
+      cur = c.resolve(d, by, err, auto_pick);
+      if (cur < 0)
+      {
+        why = err;
+        return -1;
+      }
+    }
+    if (cur >= 0 && cur != i)
+    {
+      why = "VapourSynth uses " + mvdevsel::describe(d, i) + ", mvtools " + mvdevsel::describe(d, cur) + " (" + by +
+        "); choose one with core.set_vulkan_device() or GpuDevice() before the first GPU filter";
+      return -1;
+    }
+    if (cur < 0)
+    {
+      c.sel = i;
+      c.sel_by = std::string("the GPU of VapourSynth (") + who + ")";
+    }
+    return 0;
   }
 }
 
@@ -3876,7 +3958,8 @@ cudaError_t cudaMalloc(void **p, size_t bytes)
   return cudaSuccess;
 }
 
-cudaError_t cudaFree(void *p)
+// idle: the caller knows that no queued work uses the buffer; else all streams are waited for
+static cudaError_t free_dev(void *p, bool idle)
 {
   if (!p)
     return cudaSuccess;
@@ -3896,12 +3979,14 @@ cudaError_t cudaFree(void *p)
   }
   if (!a)
     return fail(cudaErrorInvalidDevicePointer);
-  if (!D().lost)
+  if (!idle && !D().lost)
     sync_all(); // like cudaFree: no queued work may still use it
   free_buffer(*a);
   delete a;
   return cudaSuccess;
 }
+
+cudaError_t cudaFree(void *p) { return free_dev(p, false); }
 
 cudaError_t cudaHostAlloc(void **p, size_t bytes, unsigned)
 {
@@ -4225,9 +4310,9 @@ namespace mvg
         return true;
       }
 
-      bool free_ext(uint64_t addr)
+      bool free_ext(uint64_t addr, bool idle)
       {
-        return cudaFree((void *)(uintptr_t)addr) == cudaSuccess;
+        return free_dev((void *)(uintptr_t)addr, idle) == cudaSuccess;
       }
 
       bool find(const void *p, Buf &out, size_t &offset)
@@ -4282,6 +4367,37 @@ namespace mvg
         const bool ok = s->submit();
         s->sigs.clear();
         return ok;
+      }
+
+      bool stream_own(cudaStream_t st, void *p, size_t size, bool acquire)
+      {
+        VkDeviceSize off = 0;
+        Alloc *a = ready() ? find_dev(p, off) : nullptr;
+        if (!a || !size || off + size > a->size)
+          return false;
+        const Dev &d = D();
+        MvgVkStream *s = S(st);
+        std::lock_guard<std::mutex> lk(s->m);
+        const VkCommandBuffer cb = s->rec();
+        if (!cb)
+          return false;
+        VkBufferMemoryBarrier b{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
+        // our buffers are shared by two queue families when there are copy engines: then our side is "ignored"
+        const uint32_t ours = d.nxq ? VK_QUEUE_FAMILY_IGNORED : d.qf;
+        b.srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_EXTERNAL : ours;
+        b.dstQueueFamilyIndex = acquire ? ours : VK_QUEUE_FAMILY_EXTERNAL;
+        b.buffer = a->buf;
+        b.offset = off;
+        b.size = size;
+        const VkPipelineStageFlags work = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        if (acquire)
+          b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+            VK_ACCESS_TRANSFER_WRITE_BIT;
+        else
+          b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb, acquire ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : work,
+          acquire ? work : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 1, &b, 0, nullptr);
+        return s->counted();
       }
     }
   }

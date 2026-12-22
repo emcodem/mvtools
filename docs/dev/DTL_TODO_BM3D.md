@@ -6,6 +6,14 @@ kernel, was removed) and CudaMDegrain3D (mvtools vectors build the BM3D groups; 
 profile\bm3d (RESULTS.md files per step). The sections below
 this history keep the full request, design steps and measurements.
 
+## Open: argument names under VapourSynth (found 2026-12-22, noted at the user's request)
+
+CudaBM3D and CudaMDegrain3D show fallback names (`arg1`, `arg2`, ...) for their unnamed AviSynth arguments in the
+VapourSynth bridge. vsbridge/test/fields_names.py reports both as FAIL ("no registered function has bridge fallback
+names"). Unnamed today: the clips after the first one in CudaMDegrain3D (`ccci`: vectors, ...) and any other argument
+without `[name]` in the registration (Sources/Interface.cpp). Give them the names the other filters use (super, mvbw,
+mvfw style, see the bridge's name table) without changing the AviSynth call; gate: fields_names.py passes.
+
 ## Priority order (2026-12-20, after DTL's discussion #6 posts 16 to 19; accepted by the user 12-20)
 
 New input: discussion #6 posts 16 (2026-12-16 16:47), 17 (2026-12-16 19:10), 18 (2026-12-17 23:12), 19 (2026-12-18 09:59).

@@ -13,7 +13,9 @@
 
 #include <cstring>
 #include <atomic>
+#include <iterator>
 #include <list>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 
@@ -28,6 +30,17 @@ namespace mvg
         VkSemaphore sem = VK_NULL_HANDLE;
         bool exportable = false;
         uint64_t id = 0; // key of its driver handle (Win32 exports)
+      };
+
+      // the import of one foreign allocation
+      struct Import
+      {
+        std::pair<uint64_t, uint64_t> key; // exporter, its memory id
+        uint64_t addr;
+        size_t bytes; // the foreign allocation size (a hit with another size is another allocation)
+        int leases;
+        bool retired;
+        bool wait; // queued work may use it: import_buffer gave the address out, or a lease ended with an error
       };
 
       namespace
@@ -108,18 +121,13 @@ namespace mvg
 #endif
         std::atomic<uint64_t> g_timeline_ids{ 0 };
 
-        // imports of foreign allocations, by foreign memory id, most recently used first
-        struct Import
-        {
-          uint64_t foreign_id;
-          uint64_t addr;
-          size_t bytes; // the foreign allocation size (a hit with another size is another allocation)
-        };
+        typedef std::pair<uint64_t, uint64_t> Key; // exporter, its memory id
         struct Cache
         {
           std::mutex m;
-          std::list<Import> lru;
-          std::unordered_map<uint64_t, std::list<Import>::iterator> by_id;
+          std::list<Import> lru; // most recently used first; a list node's address is the lease
+          std::map<Key, std::list<Import>::iterator> by_id;
+          std::list<Import> retired; // dropped while leased: freed with the last lease (still counted in bytes)
           size_t bytes = 0, budget = 0;
           std::function<void(size_t)> hook;
           ImportStats stats{};
@@ -130,13 +138,49 @@ namespace mvg
           return c;
         }
 
-        // (lock held) drops one import; the hook is called by the caller
-        void drop(Cache &c, std::list<Import>::iterator it)
+        // imports taken out of the cache under its lock, freed when this goes out of scope: declared before the lock, so
+        // after it was given back (freeing can wait for the device, other threads go on with their imports)
+        struct Dropped
         {
-          core::free_ext(it->addr);
+          std::list<Import> l;
+          ~Dropped() { free(); }
+          void free()
+          {
+            for (const Import &i : l)
+              core::free_ext(i.addr, !i.wait);
+            l.clear();
+          }
+        };
+
+        // (lock held) drops one import, a leased one with its last lease; the hook is called by the caller
+        void drop(Cache &c, std::list<Import>::iterator it, Dropped &gone)
+        {
+          c.by_id.erase(it->key);
+          if (it->leases)
+          {
+            it->retired = true;
+            c.retired.splice(c.retired.begin(), c.lru, it);
+            return;
+          }
           c.bytes -= it->bytes;
-          c.by_id.erase(it->foreign_id);
-          c.lru.erase(it);
+          gone.l.splice(gone.l.end(), c.lru, it);
+        }
+        // (lock held) the bound: least recently used imports go, not the leased ones and not the first
+        bool trim(Cache &c, Dropped &gone)
+        {
+          bool any = false;
+          if (!c.budget || c.lru.empty())
+            return any;
+          for (auto it = std::prev(c.lru.end()); c.bytes > c.budget && it != c.lru.begin();)
+          {
+            const auto victim = it--;
+            if (victim->leases)
+              continue;
+            drop(c, victim, gone);
+            c.stats.evictions++;
+            any = true;
+          }
+          return any;
         }
       }
 
@@ -247,11 +291,12 @@ namespace mvg
       namespace
       {
         // (lock held) imports a foreign allocation into the cache; takes b.handle; nullptr on failure
-        void *import_locked(Cache &c, const MvgExtBuf &b)
+        void *import_locked(Cache &c, const MvgExtBuf &b, Dropped &gone)
         {
           core::ExtMem em;
           em.vk_handle_type = MEM_TYPE;
           em.import_size = (size_t)b.alloc_size;
+          em.mem_type_1 = b.mem_type_1;
 #ifdef _WIN32
           VkImportMemoryWin32HandleInfoKHR ii{ VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR };
           ii.handleType = MEM_TYPE;
@@ -262,44 +307,45 @@ namespace mvg
           ii.fd = (int)b.handle;
 #endif
           em.import_info = &ii;
+          bool taken = false;
+          em.taken = &taken;
           core::Buf nb;
           const bool ok = core::alloc_ext((size_t)b.alloc_size, em, nb);
 #ifdef _WIN32
           close_handle(b.handle_type, b.handle); // a Win32 import does not take the handle
 #else
-          if (!ok)
-            close_handle(b.handle_type, b.handle); // an fd import takes it on success
+          if (!taken)
+            close_handle(b.handle_type, b.handle); // an accepted fd is the driver's, also when a later step failed
 #endif
           if (!ok)
             return nullptr;
-          c.lru.push_front({ b.mem_id, nb.addr, (size_t)b.alloc_size });
-          c.by_id[b.mem_id] = c.lru.begin();
+          const Key key(b.exporter, b.mem_id);
+          c.lru.push_front(Import{ key, nb.addr, (size_t)b.alloc_size, 0, false, false });
+          c.by_id[key] = c.lru.begin();
           c.bytes += (size_t)b.alloc_size;
           c.stats.imports++;
-          // the bound: least recently used imports go (not the new one)
-          while (c.budget && c.bytes > c.budget && c.lru.size() > 1)
-          {
-            drop(c, std::prev(c.lru.end()));
-            c.stats.evictions++;
-          }
+          trim(c, gone); // (not the new one)
           return (void *)(uintptr_t)(nb.addr + b.offset);
         }
       }
 
-      void *import_buffer(const MvgExtBuf &b)
+      namespace
+      {
+      void *import_any(const MvgExtBuf &b, Import **lease)
       {
         Cache &c = C();
         std::function<void(size_t)> hook; // a copy taken under the lock, called after it when the bytes changed
         size_t total = 0;
         void *res = nullptr;
+        Dropped gone;
         {
           std::lock_guard<std::mutex> lk(c.m);
           bool changed = false;
-          auto it = c.by_id.find(b.mem_id);
+          auto it = c.by_id.find(Key(b.exporter, b.mem_id));
           if (it != c.by_id.end() && it->second->bytes != (size_t)b.alloc_size)
           {
             // the id names another allocation now (the exporter freed the old one and reused the id): stale import
-            drop(c, it->second);
+            drop(c, it->second, gone);
             changed = true;
             it = c.by_id.end();
           }
@@ -313,33 +359,122 @@ namespace mvg
           }
           else if (b.handle_type != OUR_TYPE || !device() || b.offset + b.size > b.alloc_size)
             close_handle(b.handle_type, b.handle);
-          else if ((res = import_locked(c, b)) != nullptr)
+          else if ((res = import_locked(c, b, gone)) != nullptr)
             changed = true;
+          if (res)
+          {
+            Import &im = c.lru.front(); // (a hit was moved to the front, a new import is there)
+            if (lease)
+            {
+              im.leases++;
+              *lease = &im;
+            }
+            else
+              im.wait = true;
+          }
           if (changed)
           {
             total = c.bytes;
             hook = c.hook;
           }
         }
+        gone.free();
         if (hook)
           hook(total);
         return res;
       }
+      }
 
-      bool release_import(uint64_t foreign_mem_id)
+      void *import_buffer(const MvgExtBuf &b) { return import_any(b, nullptr); }
+
+      void *import_acquire(const MvgExtBuf &b, Import *&lease)
+      {
+        lease = nullptr;
+        return import_any(b, &lease);
+      }
+
+      void import_release(Import *lease, bool idle)
+      {
+        if (!lease)
+          return;
+        Cache &c = C();
+        std::function<void(size_t)> hook;
+        size_t total = 0;
+        Dropped gone;
+        {
+          std::lock_guard<std::mutex> lk(c.m);
+          if (!idle)
+            lease->wait = true;
+          if (--lease->leases > 0)
+            return;
+          bool changed = false;
+          if (lease->retired)
+          {
+            for (auto it = c.retired.begin(); it != c.retired.end(); ++it)
+              if (&*it == lease)
+              {
+                c.bytes -= it->bytes;
+                gone.l.splice(gone.l.end(), c.retired, it);
+                changed = true;
+                break;
+              }
+          }
+          else
+            changed = trim(c, gone); // over the bound while it was leased
+          if (!changed)
+            return;
+          total = c.bytes;
+          hook = c.hook;
+        }
+        gone.free();
+        if (hook)
+          hook(total);
+      }
+
+      void release_exporter(uint64_t exporter)
       {
         Cache &c = C();
         std::function<void(size_t)> hook;
         size_t total;
+        Dropped gone;
         {
           std::lock_guard<std::mutex> lk(c.m);
-          auto it = c.by_id.find(foreign_mem_id);
-          if (it == c.by_id.end())
-            return false;
-          drop(c, it->second);
+          bool any = false;
+          for (auto it = c.lru.begin(); it != c.lru.end();)
+          {
+            const auto cur = it++;
+            if (cur->key.first == exporter)
+            {
+              drop(c, cur, gone);
+              any = true;
+            }
+          }
+          if (!any)
+            return;
           total = c.bytes;
           hook = c.hook;
         }
+        gone.free();
+        if (hook)
+          hook(total);
+      }
+
+      bool release_import(uint64_t foreign_mem_id, uint64_t exporter)
+      {
+        Cache &c = C();
+        std::function<void(size_t)> hook;
+        size_t total;
+        Dropped gone;
+        {
+          std::lock_guard<std::mutex> lk(c.m);
+          auto it = c.by_id.find(Key(exporter, foreign_mem_id));
+          if (it == c.by_id.end())
+            return false;
+          drop(c, it->second, gone);
+          total = c.bytes;
+          hook = c.hook;
+        }
+        gone.free();
         if (hook)
           hook(total);
         return true;
@@ -349,16 +484,20 @@ namespace mvg
       {
         Cache &c = C();
         std::function<void(size_t)> hook;
+        size_t total;
+        Dropped gone;
         {
           std::lock_guard<std::mutex> lk(c.m);
           if (c.lru.empty())
             return;
           while (!c.lru.empty())
-            drop(c, c.lru.begin());
+            drop(c, c.lru.begin(), gone);
+          total = c.bytes; // (leased ones are left)
           hook = c.hook;
         }
+        gone.free();
         if (hook)
-          hook(0);
+          hook(total);
       }
 
       void set_import_budget(size_t bytes)
@@ -534,6 +673,9 @@ namespace mvg
       {
         return t && core::stream_signal(st, (void *)t->sem, value);
       }
+
+      bool own_acquire(cudaStream_t st, void *p, size_t size) { return core::stream_own(st, p, size, true); }
+      bool own_release(cudaStream_t st, void *p, size_t size) { return core::stream_own(st, p, size, false); }
 
       bool copy_plane(void *dst, size_t dpitch, const void *src, size_t spitch, size_t width, size_t height,
         cudaStream_t st)

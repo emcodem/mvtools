@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 43
+#define MVCUDA_API_VERSION 44
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -1072,7 +1072,44 @@ MVCUDA_API int mvcuda_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry 
 // more than one matches, the device cannot be used, another device is in use or was chosen): message in err.
 #define MVCUDA_DEVSEL_NUMBER 1
 #define MVCUDA_DEVSEL_LOG 2
+// (API 44, with spec nullptr) the automatic choice takes the discrete GPU with the most memory instead of the first one
+// (VapourSynth's rule); no effect once the device is in use
+#define MVCUDA_DEVSEL_LARGEST 4
 MVCUDA_API int mvcuda_device_select(const char *spec, int flags, const char *who, char *err, int err_len);
+
+// ---- Pictures in GPU memory of another Vulkan user (API 44; mvtools_gpu only, optional) --------------------------------
+// VapourSynth's GPU frames (the bridge, vsbridge/gpu_frames.inl): the other side exports the memory of its planes as
+// opaque handles (Windows: NT handles, else file descriptors); the library imports each allocation once (it keeps
+// up to a quarter of the GPU's memory of them) and copies between it and its device frames on the GPU. All calls return when
+// the GPU work has finished.
+typedef struct
+{
+  unsigned long long handle;      // HANDLE or fd; always taken over by the call it is given to
+  unsigned long long exporter;    // whose memory ids these are (one number per VapourSynth core)
+  unsigned long long memory_id;   // the exporter's number of the allocation, never reused
+  unsigned long long memory_size; // of the whole allocation
+  unsigned long long offset, size; // the plane in it
+  long long pitch;                // bytes per row
+  unsigned memory_type;           // memoryTypeIndex of the allocation
+} MvCudaExtPlane;
+
+// The library uses, or from now on will use, the GPU with this Vulkan device UUID and can share memory with it: 0. It is
+// taken when no device was chosen so far; -1 with the reason in err when another one is in use or was asked for
+// (GpuDevice, MVG_VK_DEVICE) or nothing can be shared. name: the GPU's name and who: the caller, for the message.
+MVCUDA_API int mvcuda_ext_open(const unsigned char uuid[16], const char *name, const char *who, char *err, int err_len);
+// drops the imports of an exporter that goes away
+MVCUDA_API void mvcuda_ext_close(unsigned long long exporter);
+// bytes of foreign allocations imported now
+MVCUDA_API unsigned long long mvcuda_ext_imported(void);
+// A new device frame with a copy of the planes (f->planes of them; finished on the other side), as mvcuda_frame_upload.
+// Returns 0, -1 no device, -2 device error (also: the import failed), -4 bad arguments.
+MVCUDA_API int mvcuda_frame_from_ext(const MvCudaFrameFormat *f, const MvCudaExtPlane planes[3], unsigned long long producer,
+  int frame, MvCudaTokenHeader *out);
+// The device frame of a token (of format *expect, else -4) into the planes. MVCUDA_TOKEN_GONE when evicted.
+MVCUDA_API int mvcuda_frame_to_ext(unsigned long long token, const MvCudaFrameFormat *expect, const MvCudaExtPlane planes[3]);
+// Keeps the frame of a token reachable for the calling thread like one it made itself (for a producer whose frame was
+// made on another thread). MVCUDA_TOKEN_GONE when evicted.
+MVCUDA_API int mvcuda_token_hold(unsigned long long token);
 
 #ifdef __cplusplus
 }

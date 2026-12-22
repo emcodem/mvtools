@@ -76,6 +76,7 @@ namespace
       VkDeviceMemory mem = VK_NULL_HANDLE;
       VkDeviceSize alloc = 0;
       uint8_t *host = nullptr;
+      uint32_t type = 0; // memoryTypeIndex
     };
 
     bool init(const uint8_t uuid[16])
@@ -210,6 +211,7 @@ namespace
       if (!ok || t.vkBindBufferMemory(dev, b.buf, b.mem, 0) != VK_SUCCESS)
         return false;
       b.alloc = ai.allocationSize;
+      b.type = ai.memoryTypeIndex;
       if (host && t.vkMapMemory(dev, b.mem, 0, VK_WHOLE_SIZE, 0, (void **)&b.host) != VK_SUCCESS)
         return false;
       return true;
@@ -649,6 +651,95 @@ int main()
     f.destroy(block2);
   }
 
+  // ---- leases, two exporters with equal memory ids, ownership transfers ---------------------------------------------
+  {
+    const VkDeviceSize SZ = 2u << 20;
+    const size_t N = 64 * 1024;
+    Foreign::Buf b1, b2, b3;
+    check(f.make(b1, SZ, false, true) && f.make(b2, SZ, false, true) && f.make(b3, SZ, false, true),
+      "foreign: three more blocks");
+    for (size_t i = 0; i < BLOCK; i++)
+      stage.host[i] = pattern(i + 99);
+    check(f.copy(stage, 0, b1, 0, SZ) && f.copy(stage, SZ, b2, 0, SZ) && f.copy(stage, 2 * SZ, b3, 0, SZ),
+      "foreign: fill them");
+    auto exported = [&](const Foreign::Buf &b, uint64_t id, uint64_t exporter) {
+      return MvgExtBuf{ ht, f.export_mem(b), id, b.alloc, 0, b.alloc, 0, b.type + 1, exporter };
+    };
+    // N bytes of an import == the pattern of block k; own: with the ownership transfers around the copy
+    auto holds = [&](void *p, size_t k, bool own) {
+      std::vector<uint8_t> h(N);
+      bool ok = p && (!own || ext::own_acquire(s, p, N)) && ext::copy_plane(ours, W, p, W, W, N / W, s) &&
+        (!own || ext::own_release(s, p, N));
+      ok = cudaStreamSynchronize(s) == cudaSuccess && ok;
+      const size_t len = N / W * W;
+      ok = ok && cudaMemcpy(h.data(), ours, len, cudaMemcpyDeviceToHost) == cudaSuccess;
+      for (size_t i = 0; i < len && ok; i++)
+        ok = h[i] == pattern(k * SZ + i + 99);
+      return ok;
+    };
+
+    ext::ImportStats st0 = ext::import_stats();
+    ext::Import *l1 = nullptr, *l1b = nullptr, *l2 = nullptr, *l3 = nullptr;
+    void *p1 = ext::import_acquire(exported(b1, 7, 1), l1);
+    void *p2 = ext::import_acquire(exported(b2, 7, 2), l2);
+    check(p1 && p2 && p1 != p2 && l1 && l2 && l1 != l2 && ext::import_stats().imports == st0.imports + 2,
+      "two exporters with the same mem_id: two imports");
+    check(holds(p1, 0, true) && holds(p2, 1, true), "each has its own bytes (own_acquire / own_release around the copy)");
+    check(ext::import_acquire(exported(b1, 7, 1), l1b) == p1 && l1b == l1 &&
+        ext::import_stats().imports == st0.imports + 2, "second lease of the same import");
+
+    // the budget: both are leased, so nothing goes although the bound is exceeded
+    const uint64_t ev = ext::import_stats().evictions;
+    ext::set_import_budget((size_t)b1.alloc);
+    void *p3 = ext::import_buffer(exported(b3, 8, 1));
+    check(p3 && ext::import_stats().evictions == ev && ext::imported_bytes() == b1.alloc + b2.alloc + b3.alloc,
+      "leased imports survive the budget");
+    ext::import_release(l1b);
+    check(ext::import_stats().evictions == ev && holds(p1, 0, false), "one of two leases released: import kept");
+    ext::import_release(l2);
+    check(ext::import_stats().evictions == ev + 1 && ext::imported_bytes() == b1.alloc + b3.alloc &&
+        hook_total == b1.alloc + b3.alloc, "last lease released over the budget: that import is evicted");
+    ext::set_import_budget(0);
+
+    // clear_imports: the leased one stays usable and counted; its key is free for a new import
+    ext::clear_imports();
+    check(ext::imported_bytes() == b1.alloc && hook_total == b1.alloc && holds(p1, 0, false),
+      "leased import survives clear_imports");
+    check(!ext::release_import(7, 1), "a cleared import is not found any more");
+    void *p1n = ext::import_acquire(exported(b1, 7, 1), l3);
+    check(p1n && l3 != l1 && p1n != p1 && ext::imported_bytes() == 2 * b1.alloc, "the same memory is imported anew");
+    ext::import_release(l1);
+    check(ext::imported_bytes() == b1.alloc && hook_total == b1.alloc && holds(p1n, 0, false),
+      "last lease frees the cleared import only");
+
+    // release_import and release_exporter with a lease
+    check(!ext::release_import(7, 2) && ext::release_import(7, 1) && ext::imported_bytes() == b1.alloc &&
+        holds(p1n, 0, false), "leased import survives release_import");
+    ext::import_release(l3);
+    check(ext::imported_bytes() == 0 && hook_total == 0, "freed after the last lease");
+    p1 = ext::import_acquire(exported(b1, 7, 1), l1);
+    p2 = ext::import_buffer(exported(b2, 7, 2));
+    ext::release_exporter(2);
+    check(p1 && p2 && ext::imported_bytes() == b1.alloc && holds(p1, 0, false), "release_exporter drops its imports only");
+    ext::release_exporter(1);
+    check(ext::imported_bytes() == b1.alloc && holds(p1, 0, false), "leased import survives release_exporter");
+
+    // a write between own_acquire and own_release, seen by the foreign side; bytes outside stay
+    check(ext::own_acquire(s, (char *)p1 + 4096, N) && cudaMemsetAsync((char *)p1 + 4096, 0xC3, N, s) == cudaSuccess &&
+        ext::own_release(s, (char *)p1 + 4096, N) && cudaStreamSynchronize(s) == cudaSuccess, "write with the transfers");
+    std::memset(stage.host, 0, BLOCK);
+    check(f.copy(b1, 0, stage, 0, SZ), "foreign: read back");
+    size_t bad = 0;
+    for (size_t i = 0; i < SZ; i++)
+      bad += stage.host[i] != (i >= 4096 && i < 4096 + N ? (uint8_t)0xC3 : pattern(i + 99));
+    check(bad == 0, "foreign: written range and its surroundings");
+    check(!ext::own_acquire(s, p1, (size_t)b1.alloc + 1) && !ext::own_acquire(s, p1, 0), "transfer outside the memory refused");
+    ext::import_release(l1);
+    check(ext::imported_bytes() == 0 && hook_total == 0, "all freed");
+    f.destroy(b1);
+    f.destroy(b2);
+    f.destroy(b3);
+  }
 #ifdef MVG_EXT_TEST_CUDA
   cuda_test(s, uuid);
 #else

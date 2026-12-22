@@ -31,6 +31,13 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef MVBRIDGE_VS_GPU
+#include "../Sources/cuda/dyn_lib.h"
+#include "../Sources/cuda/mvcuda.h"
+#include <VSVulkan4.h>
+#include <set>
+#endif
+
 #ifdef _WIN32
 #include <malloc.h>
 #define MVBRIDGE_EXPORT extern "C" __declspec(dllexport)
@@ -2281,6 +2288,11 @@ bool set_output_info(BridgeFilter &f, const VideoInfo &vi, VSCore *core, std::st
   return true;
 }
 
+VSNode *vs_call(const char *plugin_id, const char *func, VSMap *in, std::string &err);
+#ifdef MVBRIDGE_VS_GPU
+#include "gpu_frames.inl"
+#endif
+
 void VS_CC create_filter(const VSMap *in, VSMap *out, void *user_data, VSCore *core, const VSAPI *vsapi)
 {
   static std::once_flag vsapi_once; // one write, synchronised: create calls of several threads may come at once
@@ -2293,6 +2305,24 @@ void VS_CC create_filter(const VSMap *in, VSMap *out, void *user_data, VSCore *c
     VSCore *c;
     ~Restore() { t_core = c; }
   } restore{prev_core};
+
+#ifdef MVBRIDGE_VS_GPU
+  struct OwnMap
+  {
+    VSMap *m = nullptr;
+    ~OwnMap()
+    {
+      if (m)
+        g_vsapi->freeMap(m);
+    }
+  } own;
+  {
+    const std::string fname = lower(def.name);
+    gpu_follow_vs_rule(fname, core);
+    if (gpu_frames_create(fname, def.name, in, own.m, out, core))
+      return;
+  }
+#endif
 
   std::vector<AVSValue> a(def.args.size());
   ClipUses uses; // until they belong to the filter
@@ -2609,7 +2639,8 @@ bool parse_params(const std::string &fname, const char *params, std::vector<ArgD
   return true;
 }
 
-std::string vs_arg_string(const std::vector<ArgDef> &args)
+// gpu_clips: this VapourSynth has GPU clips (CudaUpload takes them, gpu_frames.inl)
+std::string vs_arg_string(const std::string &fname, const std::vector<ArgDef> &args, bool gpu_clips)
 {
   std::string s;
   for (const ArgDef &a : args)
@@ -2617,7 +2648,13 @@ std::string vs_arg_string(const std::vector<ArgDef> &args)
     s += a.name + ":";
     switch (a.type)
     {
-    case 'c': s += "vnode"; break;
+    case 'c':
+      s += "vnode";
+#ifdef MVBRIDGE_VS_GPU
+      if (gpu_clips && fname == "cudaupload")
+        s += ":all";
+#endif
+      break;
     case 'i':
     case 'b': s += "int"; break;
     case 'f': s += "float"; break;
@@ -2629,6 +2666,11 @@ std::string vs_arg_string(const std::vector<ArgDef> &args)
       s += ":opt";
     s += ";";
   }
+#ifdef MVBRIDGE_VS_GPU
+  if (fname == "cudadownload")
+    s += "vs_gpu:int:opt;"; // only here: AviSynth+ has no GPU clips
+#endif
+  (void)gpu_clips;
   return s;
 }
 
@@ -2729,7 +2771,8 @@ MVBRIDGE_EXPORT int mvbridge_register_functions(int abi, VSPlugin *plugin, const
     reinterpret_cast<AvsPluginInit3>(init3)(&g_env, bridge_linkage());
     unify_arg_case(g_env.reg_pending);
     for (FuncDef *d : g_env.reg_pending)
-      vspapi->registerFunction(d->name.c_str(), vs_arg_string(d->args).c_str(), "any", create_filter, d, plugin);
+      vspapi->registerFunction(d->name.c_str(), vs_arg_string(lower(d->name), d->args, vspapi->getAPIVersion() >= VAPOURSYNTH_API_VERSION).c_str(),
+                               "any", create_filter, d, plugin);
   }
   catch (const AvisynthError &e)
   {

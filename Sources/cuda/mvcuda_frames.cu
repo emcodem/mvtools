@@ -1550,6 +1550,17 @@ extern "C" void mvcuda_token_unpin(unsigned long long token)
     mvc::g_pins.erase(it);
 }
 
+extern "C" int mvcuda_token_hold(unsigned long long token)
+{
+  auto fr = mvc::frame_get(token);
+  if (!fr)
+    return MVCUDA_TOKEN_GONE;
+  mvc::Held &h = mvc::t_held[mvc::t_held_pos++ % mvc::HOLDS];
+  h.token = token;
+  h.fr = fr;
+  return 0;
+}
+
 extern "C" void mvcuda_frame_stats(MvCudaFrameStats *s)
 {
   if (!s)

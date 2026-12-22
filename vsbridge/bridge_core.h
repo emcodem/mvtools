@@ -18,6 +18,9 @@
 #else
 #include <avs/posix.h>
 #endif
+// the bridge sees API 4.3 (GPU frames) and checks the running version before it uses what is newer than 4.0; the plugins
+// keep asking for 4.0, so older VapourSynth versions still load them
+#define VS_USE_API_43
 #include <VapourSynth4.h>
 
 #include <cassert>
