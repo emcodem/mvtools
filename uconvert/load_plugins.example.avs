@@ -13,6 +13,7 @@ CC = "C:/path/to/CudaConvolution"
 LoadPlugin("C:/path/to/mxfsource.dll")
 LoadPlugin(T + "/lsmash/x64/LSMASHSource.dll")
 LoadPlugin(FF + "/ffms2/x64/ffms2.dll")
+LoadPlugin("C:/path/to/srcbuffer/srcbuffer.dll")   # github.com/emcodem/avisynth_srcbuffer, release folder with LICENSE
 LoadPlugin(G + "/plugins/mvtools2.dll")
 LoadPlugin(G + "/plugins/cudafilters.dll")
 LoadPlugin(G + "/plugins/splatfps.dll")

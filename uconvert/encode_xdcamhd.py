@@ -25,8 +25,7 @@ def main():
     ap.add_argument("input")
     ap.add_argument("output")
     ap.add_argument("--cachedir", default=os.environ.get("TEMP", "."))
-    # -1: UConvert's automatic thread choice (measured per plan; a fixed large pool is several times slower on the
-    # scale + interlace and frame-rate conversion plans)
+    # -1: as UConvert: uc_gpu_threads, on the CPU chain (--uconvert "gpu=false") 3
     ap.add_argument("--threads", type=int, default=-1)
     ap.add_argument("--uconvert", default="", help='extra UConvertClip arguments, e.g. \'sar_num=16, sar_den=15\'')
     ap.add_argument("--pre", default="", help="AviSynth expression applied to the source clip c first, e.g. "
@@ -34,17 +33,21 @@ def main():
     a = ap.parse_args()
     src, out = avs_path(a.input), avs_path(a.output)
     extra = (", " + a.uconvert) if a.uconvert else ""
+    cpu = re.search(r"\bgpu\s*=\s*false\b", a.uconvert, re.I)
+    threads = a.threads if a.threads >= 0 else "3" if cpu else "uc_gpu_threads"
     avs = avs_path(os.path.join(a.cachedir, os.path.splitext(os.path.basename(out))[0] + ".avs"))
     script = f'''Import("{AVSI}")
 c = uc_Source("{src}", cachedir="{avs_path(a.cachedir)}")
 {("c = " + a.pre) if a.pre else ""}
 scan = uc_ScanOf(c)
-# after --pre: Prefetch reads ahead, it must not touch frames that --pre replaces. None for MPEG-2 TS/PS files:
-# their source must be read in order (uc_InOrderOnly). As UConvert(): automatic threads without deinterlacing: 1
-c = uc_InOrderOnly("{src}") || {a.threads} == 0 ? c : c.Prefetch({a.threads} < 0 && scan == "p" ? 1 : 3)
+# as UConvert(): the source is read in order. After --pre: SrcBuffer and Prefetch read ahead, they must not touch
+# frames that --pre replaces
+c = c.SrcBuffer()
+c = {a.threads} == 0 ? c : c.Prefetch(1)
+threads = {threads}
 # XDCAM HD422 is 4:2:2: 4:2:0 -> 4:2:2 before UConvert (per field for interlaced material)
 c = c.Is420 ? to422(c, scan) : c
-c.UConvertClip(1080, 1920, "tff", 25, 1, threads={a.threads}{extra})
+c.UConvertClip(1080, 1920, "tff", 25, 1, threads=threads{extra})
 
 function to422(clip c, string scan) {{
     pt = uc_PT422(c.PixelType)

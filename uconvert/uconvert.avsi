@@ -17,7 +17,7 @@
 # A GPU call sets global cuda_cpu_fallback = true for the rest of the script: AviSynth+ creates further instances of
 # the filters at a later Prefetch and they must decide the same way. The QTGMC switches (QTGMC_gpu ...) are restored.
 #
-# Required plugins: MxfSource, LSMASHSource, ffms2, MVTools fork slang-port (mvtools2 + mvtools_gpu + mvtools_nvhw + avstp, cudafilters,
+# Required plugins: MxfSource, LSMASHSource, ffms2, SrcBuffer, MVTools fork slang-port (mvtools2 + mvtools_gpu + mvtools_nvhw + avstp, cudafilters,
 # splatfps; one build, one folder), CudaConvolution 0.10+, masktools2, RgTools, plugins_JPSDR, NNEDI3CL, avsresize,
 # QTGMC_gpu.avsi + Zs_RF_Shared.avsi. In the redistributable folder (build_dist.py) they sit in dlls\ next to this
 # file and are loaded from there; otherwise the caller loads them (load_plugins.avs).
@@ -87,10 +87,9 @@ global uc_gpu_default = true
 # whole chain 75 -> 131 fps). The deinterlaced output does not depend on it. Costs about 60 MB RAM per thread.
 global uc_gpu_threads = 10
 
-# Without deinterlacing the pool of 10 is slower than a small one (RTX 5050, median of 3, steady-state fps):
-# scale + interlace, UHD 50p -> 25i: 0 threads 26.9, 1 thread 3.8; HD 50p -> 25i: 66 vs 10; 50p -> 29.97i (frame-rate
-# conversion): 35 vs 45; UHD 50p -> 29.97i: 17 vs 27. So automatic = 0 threads (source Prefetch(1) only) without
-# deinterlacing and without frame-rate conversion, 1 thread with GPU frame-rate conversion, uc_gpu_threads with deinterlacing.
+# UConvert uses this pool for every plan: SrcBuffer behind the source makes the source read its file in order, whatever
+# the pool asks for (RTX 4060 Ti, median fps, before -> with it: HD 50p -> 25i 114 -> 163, UHD 50p -> 25i 46 -> 51,
+# UHD 50p -> 29.97i 42 -> 50; RTX 5090, 1080i25 -> 1080p50 from MKV 741 -> 1563).
 
 
 function UConvert(string file, int out_h, int out_w, string "out_interlace", int "out_rate_nom", int "out_rate_den",
@@ -100,16 +99,21 @@ function UConvert(string file, int out_h, int out_w, string "out_interlace", int
 {
     threads = Default(threads, -1)
     c = uc_Source(file, source, cachedir)
-    # automatic threads on the GPU chain without deinterlacing: the source gets Prefetch(1) (see uc_gpu_threads)
-    nodeint = threads < 0 && Default(gpu, uc_gpu_default) && (Defined(scan_in) ? LCase(scan_in) : uc_ScanOf(c)) == "p"
-    c = threads != 0 && !uc_InOrderOnly(file) ? c.Prefetch(nodeint ? 1 : 3) : c
+    # every source is read in order and its frames are kept: no seeks, no wrong frames (ffms2 on MPEG-2 TS/PS after a
+    # seek), the same threads for every source. No Prefetch between the source and SrcBuffer.
+    c = c.SrcBuffer()
+    c = threads != 0 ? c.Prefetch(1) : c
+    threads = threads < 0 && Default(gpu, uc_gpu_default) ? uc_gpu_threads : threads
     return UConvertClip(c, out_h, out_w, out_interlace, out_rate_nom, out_rate_den, scan_in=scan_in,
     \                   sar_num=sar_num, sar_den=sar_den, out_sar_num=out_sar_num, out_sar_den=out_sar_den,
     \                   aspect_mode=aspect_mode, frc_8bit=frc_8bit, threads=threads, gpu=gpu)
 }
 
 
-# threads < 0: automatic (GPU chain: uc_gpu_threads with deinterlacing, else 1 with frame-rate conversion / 0; CPU chain 3; UConvert's default). threads = 0: no thread pool.
+# threads < 0: automatic for a clip whose source may have no buffer (GPU chain: uc_gpu_threads with deinterlacing, else
+# 1 with frame-rate conversion / 0; CPU chain 3). A pool of 10 on a source without buffer makes it seek all the time: open
+# the source with SrcBuffer() directly behind it and Prefetch(1) after that, then threads=uc_gpu_threads is the fastest
+# choice for every plan (what UConvert does). threads = 0: no thread pool.
 # threads > 0: UConvertClip places the thread pool itself - interlaced output: Prefetch(threads) on the progressive
 # chain before the interlace step and Prefetch(3) at the end; progressive output: one Prefetch(threads) at the end,
 # no second pool (a Prefetch behind the pool of the deinterlacer made some runs compute every frame twice or four
@@ -385,14 +389,6 @@ function uc_Source(string file, string "source", string "cachedir")
         info = "video=ffms2 audio=" + (IsClip(a) ? "ffms2" : "none") + info
     }
     return c.propSet("_uc_source", uc_OneLine(info))
-}
-
-# true for MPEG-2 program / transport stream files. ffms2 serves wrong frames there when frames are requested out of
-# order (after a seek); UConvert puts no Prefetch on such a source, so it is read in order.
-function uc_InOrderOnly(string file)
-{
-    ext = LCase(uc_Ext(file))
-    return ext == "ts" || ext == "m2ts" || ext == "mts" || ext == "mpg" || ext == "mpeg" || ext == "vob" || ext == "m2v"
 }
 
 # All audio tracks of a QuickTime/MP4 file via L-SMASH (track numbers start at 1).

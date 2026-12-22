@@ -44,7 +44,7 @@ and `_uc_plan` (the chosen chain), e.g.
 |---|---|---|---|
 | `.mxf` | `MxfSource` | `MxfSource(use_audio="always")`: all tracks merged in track order | audio fails: video from MxfSource, audio from ffms2; open fails: ffms2 for both |
 | `.mov`, `.mp4`, `.m4v` | `LSMASHVideoSource` (container sample tables, no index) | `LSMASHAudioSource`, one call per track, merged | open fails: ffms2 for both; no audio track L-SMASH can open (e.g. big-endian PCM in some cameras' MP4): audio from ffms2 |
-| everything else | `FFVideoSource` (index file); `.ts` `.m2ts` `.mts` `.mpg` `.mpeg` `.vob` `.m2v`: no `Prefetch` on the source | `FFAudioSource`, one call per stream, merged in stream order | - |
+| everything else | `FFVideoSource` (index file) | `FFAudioSource`, one call per stream, merged in stream order | - |
 
 - `source=` forces one of `"mxf"`, `"lsmash"`, `"ffms2"`. LWLibav is not used.
 - Index files (ffms2 `.ffindex`) go to `cachedir=` of the call, else the global `uc_index_dir`,
@@ -57,8 +57,8 @@ and `_uc_plan` (the chosen chain), e.g.
   by ffmpeg, and MP4/TS/MOV copies of it: 875 of 1500 wrong even read linearly) and after any seek in an all-intra
   interlaced MPEG-2 stream in MXF and MKV (exact in TS/MOV/M2V). ffms2 serves wrong frames on MPEG-2 in TS/PS
   after a seek (read in order it is exact; `seekmode=0` is exact but decodes from the start on every backward
-  request: 43-166 s instead of 2.5-4 s for 1500 frames under `Prefetch(3)`), so those files get no `Prefetch` on the
-  source and are read in order.
+  request: 43-166 s instead of 2.5-4 s for 1500 frames under `Prefetch(3)`); `SrcBuffer` (see Threading) reads every
+  source in order, so this does not happen.
 - Audio search: every stream index from 0 is tried until 4 in a row are not audio (with the index file a probe only
   reads that file).
 - Audio is handled as plain PCM streams: never mixed or gain-changed. Streams with different sample types are merged
@@ -66,7 +66,7 @@ and `_uc_plan` (the chosen chain), e.g.
 - Open errors are caught in the script and trigger the fallbacks. Decode errors while frames are fetched cannot be
   caught: they reach the encoder as end of file (ffmpeg exits with code 0 and a short output). The caller must
   compare the output duration with the script's, as `encode_xdcamhd.py` does. A repair such as `FreezeFrame` over
-  undecodable frames must sit before the source's `Prefetch`, which reads ahead.
+  undecodable frames must sit before `SrcBuffer` and the `Prefetch`, which read ahead.
 
 ### 2. Probe
 
@@ -204,8 +204,30 @@ All verified bit-exact as round trips (`tests/run_tests.py exact_`):
 
 ## Threading
 
-`UConvert` puts the source in `Prefetch(3)` (not MPEG-2 TS/PS files, see 1.) and passes `threads` (default -1: automatic) to `UConvertClip`, which
-places the thread pool itself. Automatic means, on the GPU chain, `uc_gpu_threads` (10) when the plan deinterlaces, 1 thread with GPU frame-rate conversion and 0 threads (source `Prefetch(1)` only) otherwise; 3 on the CPU chain. Measured 2026-11-23 on an RTX 5050, median of 3, steady-state fps, old fixed 10 -> new: UHD 50p -> 25i 2.4 -> 44, HD 50p -> 25i 9 -> 89, 50p -> 29.97i 12 -> 48, UHD 50p -> 29.97i 3 -> 36; deinterlacing unchanged (about 25-50; one thread without a pool is 2-3x slower there); 25p -> 25i 169 -> 107 (both far above real time). One thread on a plain scale + interlace plan is much slower than none (UHD 50p -> 25i: 3.8 vs 27). The GPU
+`UConvert` puts `SrcBuffer()` (github.com/emcodem/avisynth_srcbuffer) directly behind every source and `Prefetch(1)`
+after it. SrcBuffer reads the source strictly forward and serves all threads from the frames it keeps (1 GB at most by
+default), so no source seeks under a thread pool and one setting fits every source and plan: `threads` (default -1:
+automatic) is `uc_gpu_threads` (10) on the GPU chain and 3 on the CPU chain. `UConvertClip` places the thread pool
+itself. Measured 2026-12-22 with complete `UConvert(file)` calls, median fps, before (source `Prefetch(3)`, none or 1 and
+0 / 1 / 10 threads by source and plan) -> now:
+
+| plan | RTX 5090 (24 runs) | RTX 4060 Ti (4-5 runs) |
+|---|---|---|
+| 1080i25 -> 1080p50, MXF / MOV / TS / MKV | 995 -> 1006 / 896 -> 1560 / 1236 -> 1405 / 741 -> 1563 | MKV 612 -> 615 |
+| 1080p29.97 -> 1080p50, MKV / TS | 706 -> 738 / 665 -> 740 | MKV 195 -> 195 |
+| UHD 50p -> 1080i25 | 78 -> 86 | 46 -> 51 |
+| HD 50p -> 1080i25 | - | 114 -> 163 |
+| UHD 50p -> 1080i29.97 | - | 42 -> 50 |
+
+Deinterlaced and scaled frames are identical to before. The UHD plans use up to 0.7 GB more memory.
+
+A caller that opens the source itself and calls `UConvertClip` does the same: `source.SrcBuffer().Prefetch(1)`, then
+`threads=uc_gpu_threads`. With `threads=-1` `UConvertClip` assumes a source without buffer and chooses per plan:
+`uc_gpu_threads` with deinterlacing, 1 with GPU frame-rate conversion, 0 otherwise, 3 on the CPU chain (a pool of 10 on
+such a source is up to 10x slower without deinterlacing). SrcBuffer reads on through skipped frames: a `FreezeFrame` over
+undecodable frames goes between the source and SrcBuffer.
+
+The GPU
 needs many frames in flight: one picture's QTGMC motion search (`CudaMAnalyse`, 95 % of the GPU time of deinterlacing)
 occupies only about 24 of an RTX 5090's 170 SMs at 1080p, so with 3 threads most of the chip idles although
 `nvidia-smi` shows it 99 % busy. Measured on the RTX 5090: deinterlacing 1080i25 -> 1080p50 147 -> 353 fps (3 -> 10

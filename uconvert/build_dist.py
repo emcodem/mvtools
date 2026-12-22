@@ -49,6 +49,7 @@ SOURCES = {
     "Zs_RF_Shared": AVS_STUFF_SHARED + "Zs_RF_Shared.avsi (V1.166)",
     "mxfsource": "https://github.com/emcodem/avisynth_mxfsource",
     "ffms2": "https://github.com/FFMS/ffms2 (release 5.0)",
+    "srcbuffer": "https://github.com/emcodem/avisynth_srcbuffer (release v0.1.0)",
 }
 # DLLs a plugin loads at run time from its own folder (not in its import table): copied next to it
 # (mvtools_gpu.dll: the Vulkan GPU library; mvtools_nvhw.dll: the NVIDIA optical flow / NVENC helper; the CUDA reference
