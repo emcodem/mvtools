@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <map>
 #include <mutex>
+#include <optional>
 #if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -145,6 +146,22 @@ namespace mvc
     // Pictures uploaded under a content key (mvcuda_frame_upload_keyed): key -> token of the live frame. The GPU filters of
     // mvtools that read the same host picture (both MAnalyse directions, MRecalculate, MFlowFps, ...) share one upload.
     std::unordered_map<unsigned long long, unsigned long long> *g_keyed = new std::unordered_map<unsigned long long, unsigned long long>;
+    // The keys whose picture a thread is uploading now: other threads that want it wait for that upload
+    std::vector<unsigned long long> *g_uploading = new std::vector<unsigned long long>;
+    std::condition_variable *g_uploading_cv = new std::condition_variable;
+    struct Uploading // (made under g_mutex) one entry of g_uploading, taken out when the upload has ended, also a failed one
+    {
+      unsigned long long key;
+      explicit Uploading(unsigned long long k) : key(k) { g_uploading->push_back(k); }
+      Uploading(const Uploading &) = delete;
+      Uploading &operator=(const Uploading &) = delete;
+      ~Uploading()
+      {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        g_uploading->erase(std::find(g_uploading->begin(), g_uploading->end(), key));
+        g_uploading_cv->notify_all();
+      }
+    };
     std::list<unsigned long long> *g_ghost_order = new std::list<unsigned long long>; // eviction order, oldest first
     const size_t GHOSTS = 65536;
     thread_local int t_regen_depth = 0; // regenerations this thread is inside (mvcuda_token_regenerate)
@@ -1279,9 +1296,12 @@ extern "C" int mvcuda_frame_upload_keyed(const MvCudaFrameFormat *f, const void 
     return -4;
   if (!mvc::use_device())
     return -1;
+  std::optional<mvc::Uploading> mine;
   if (key)
   {
-    std::lock_guard<std::mutex> lk(mvc::g_mutex);
+    std::unique_lock<std::mutex> lk(mvc::g_mutex);
+    mvc::g_uploading_cv->wait(lk, [&] {
+      return std::find(mvc::g_uploading->begin(), mvc::g_uploading->end(), key) == mvc::g_uploading->end(); });
     auto kt = mvc::g_keyed->find(key);
     auto it = kt != mvc::g_keyed->end() ? mvc::g_frames.find(kt->second) : mvc::g_frames.end();
     if (it != mvc::g_frames.end())
@@ -1313,6 +1333,7 @@ extern "C" int mvcuda_frame_upload_keyed(const MvCudaFrameFormat *f, const void 
         return 0;
       }
     }
+    mine.emplace(key);
   }
   const int rc = mvcuda_frame_upload(f, src, src_pitch_bytes, 0, 0, out);
   if (rc == 0 && key)
