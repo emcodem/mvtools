@@ -1,5 +1,94 @@
 # SplatFps performance TODO
 
+## Speed plan 2026-12-22: work that is computed but never used (Vulkan, default fast path)
+
+State: plan only. Nothing is coded and nothing was measured on a GPU; every gain below is an estimate from code
+reading, byte / cache models and CPU emulation, and the gains overlap (do not add them). Data, scripts and the
+detailed reports: `profile\frcspeed\` (`keff\SUMMARY.md` and its five kernel reports, `canddup\RESULTS.md`,
+`blendskip\RESULTS.md`).
+
+Why here: on the RTX 4060 Ti the stage is bound by VRAM bandwidth (L2 32 MB), and in the UConvert chain 1080i29.97 ->
+1080i25 (10 bit) SplatFps is about 70 % of the GPU kernel time, deinterlacing 30 %. "Stage" below = GPU kernel time of
+the FRC stage alone on that card (300 output frames: 2023 ms; `k_splat` 20 %, `k_refine_strip7_l` 16 %, `k_reduce_f`
+9 %, `k_assign` 7 %, `k_dfd` 7 %, `k_norm_mix` 5 %, `k_absdfd` 5 %, box sums 8 %, phase correlation 9 %).
+
+### Rules for every step
+- One branch per step, from slang-port. A/B on the 4060 box: FRC stage alone and the full chain, 10-bit HD; then UHD
+  and the RTX 5090 as a check that nothing got slower. A step stays only if it is faster on the 4060 in both runs and
+  not slower anywhere else; otherwise it is dropped with a short EXPERIMENTS.md entry.
+- EXACT steps: motion fields identical to the base (dump compare; the motion side is deterministic), picture within
+  the run-to-run scatter of the float atomics (+-1 code on about 0.0002 % of the samples), SplatFps suite passes.
+- Earlier attempts to save bytes at the price of recomputed aprons, more barriers or lower occupancy did not pay
+  (fused refine, tile accumulation, fused box, fused min). A step that needs one of those is measured first on a
+  minimal kernel before the full change.
+- Not part of this plan: half-float storage (DECISIONS.md D19); any change with picture drift (no idea with a bound
+  that holds for every input was found: on the motion side an error of 2^-11 in a weight already flips vector
+  decisions, on the picture side shorter filters change 3-44 codes and save almost nothing).
+
+### Steps (in this order)
+0. **Base**: kernel table and memory traffic per output frame on the current slang-port (4060 Ti; FRC stage and chain,
+   HD and UHD). The 1.6 GB per HD frame figure is from before 2026-12-13; estimate now 1.2-1.3 GB.
+1. **Phase correlation once per picture pair** (EXACT, est. 3.7 %, small). `Ctx::fields` runs the pair (c-1, c) for
+   the backward field of c although the forward field of c-1 ran the same pair: keep that look-up result and use it
+   with the sides swapped. About 35 launches fewer per source picture.
+2. **Small exact items** (each 0.3-3 %, small): `k_refine_strip7_l` with 2 barriers per chunk instead of 4 (24-row
+   ring; the emulated schedule was bit-identical on 8 clips); accumulator rows padded to 32 cells; ME pictures before
+   `k_s0` and `k_reduce` from the coarse end; levels 1-3 interleaved.
+3. **Duplicate motion candidates** (EXACT, est. 10-15 %, ceiling 21 %, medium to large). Of the 25 candidates per
+   pixel only 4-14 differ; about 48 % of the (32x64 tile, candidate) pairs are bit-identical to an earlier candidate
+   over the whole tile plus a 16-pixel apron and can never win (ties go to the lower index). CPU check on 13 clips
+   (HD and UHD): 0 changed vectors, 0 changed pixels.
+   - 3a: a table kernel (keep mask per tile and candidate) + skip in the refinement. Gate for the rest.
+   - 3b: the same mask in `k_dfd`, `k_absdfd` and the box sums (remap to the first copy).
+   - 3c: `k_assign` reads the errors first and the vectors only where the bound needs them, with the mask per
+     32x8 group: the pair search shrinks to about a quarter (est. 50-60 % of that kernel).
+4. **Refinement and errors in batches of 5 candidates** on small scratch planes that stay in L2 (EXACT, est. 5-10 %,
+   medium; model: 569 -> 183 MB of VRAM traffic per source picture, about 70 launches more). Measure batch sizes
+   5 / 7 / 9 / 26, also on the 5090 (96 MB L2: may be slower there, then choose the batch from the L2 size). Overlaps
+   with step 3: measure on top of 3, not on the base.
+5. **Unused work of the two-build blend** (EXACT, est. 8-12 %, medium). On 15 clips only 61 % of the level-0 splat
+   work is needed (50-82 %).
+   - 5a: one weight plane for both builds instead of two.
+   - 5b: chroma columns that the output drops (4:2:2 / 4:2:0) are not accumulated: accumulators 8 -> 5 planes,
+     about 70 -> 44 MB at HD level 0.
+   - 5c: colour of a build only where its mix weight is not 0.
+   - 5d: one splat pass for both builds.
+6. **Level-0 splat in 4 stripes**, the fill just before the splat, far pixels in a tail pass (est. 2-4 %, medium).
+   The order of the atomic adds changes, which stays inside today's run-to-run scatter. HD needs 128 rows of reach
+   (largest vertical motion in 17 clips: 57 px), UHD up to 189 px, so the far path is mandatory. This is the gate for
+   7; on a card with a large L2 it gains nothing.
+7. **Full stripes**: fill + both splats + `k_norm_mix` per stripe on ring accumulators (est. 8-12 %, large). Only if
+   6 shows the gain.
+8. **Border splats** and the tiny kernels that are slow inside the chain (`k_field_reduce2`, `k_splat_prep`,
+   `k_blend_err`: 5-10x their stand-alone time): merge or reorder (each below 1 %, chain upper bound 2 %).
+
+### Waiting for the user's decision (see TODO.md, "Decisions for the user")
+Changes that only reorder float sums. Picture side: at most 1 code. Motion side: usually at most 1 code, but a
+near-tie between two vectors can flip (CPU emulation: 19 codes in 25 pixels in one DucksTakeOff frame, 8 on InToTree).
+- One plane q = gx vx + gy vy + d between `k_dfd` and the refinement instead of three (motion side, est. 4-6 %, small
+  to medium; 8 emulated frames: 0 vectors moved by more than 1/8 px, picture max 1 code).
+- `k_boxs_h` with one thread per output and in-order adds (motion side, est. 0.4-1 %, small).
+- Low-pass levels stored instead of bands, the splat forms the band (picture side, est. 1-2 %); later level 0 from
+  the integer codes without `k_s0` and the float grid (est. 2-5 % together, large; kept data 70 -> 26 MB per source).
+
+How the quality effect is measured before the decision (CPU emulation first, GPU when a card is free): the
+ground-truth corpus (68 cases: local block error, worst block, artefact blocks, flicker; +-2 % = equal) for base and
+change; the number of moved vectors and changed samples with their largest size; and as the yardstick the same
+figures for two things that are accepted today: Vulkan against the CUDA reference build, and fast against exact. A
+flipped near-tie picks between two vectors of almost equal match error, so no systematic loss is expected; the corpus
+shows whether that holds (differences in both directions, mean unchanged).
+
+### Deinterlace side of the same chain (30 % of the chain's GPU time)
+No new duplicate work found in a launch audit. Known exact items, together about 3 % of the chain: MCompensate (2x)
+and MDegrain1 fetch the same blocks (`k_cb_c`, `k_cb_d1`); `k_ts_sad` computes each pair twice; search-clip chroma.
+
+### Realistic total
+Steps 1-5 together: roughly 20-30 % of the stage on the 4060 Ti (14-21 % of the chain's GPU time), if the models hold.
+A card with a large L2 gains less (steps 1, 3 and 5 still save work there; 4 and 6 do not).
+
+The sections below are history from the CUDA time (2026-11); their "remaining steps" are replaced by the plan above
+where they touch the same kernels.
+
 ## State 2026-11-11, branch `splatfps-perf` (GPU work per output frame)
 
 Goal: less GPU work per output frame of CudaSplatFps (default fast path), measured against a commercial

@@ -5,7 +5,7 @@ decisions: [DECISIONS.md](DECISIONS.md), experiments and dead ends: [EXPERIMENTS
 
 Where else open work is kept (nowhere else):
 - [DTL_COMMENTS_TODO.md](DTL_COMMENTS_TODO.md): DTL's requests from doom9 t=187172, by topic, with post numbers.
-- [todo_performance.md](todo_performance.md): SplatFps speed steps (measured state and remaining steps).
+- [todo_performance.md](todo_performance.md): SplatFps speed steps (the plan of 2026-12-22 first, then history).
 - BM3D (CudaBM3D, CudaMDegrain3D): side branch bm3d-dtl2, its `docs/dev/DTL_TODO_BM3D.md` (not merged, user decision
   2026-12-09).
 
@@ -293,6 +293,10 @@ CUDA-only ones (marked) are frozen.
 
 ## Decisions for the user
 
+- SplatFps speed plan (todo_performance.md, 2026-12-22): are changes allowed that only reorder float sums on the
+  motion side (one plane instead of three before the refinement, est. 4-6 % of the stage)? Usually at most 1 code,
+  but a near-tie between two vectors can flip (19 codes in 25 pixels in one emulated frame). To be measured on the
+  ground-truth corpus first; picture-side reorderings (at most 1 code) are part of the same question.
 - avstp in the bundle: its threads cost our CPU path 8-10 % speed and 35-50 % CPU time under Prefetch 12 (QTGMC Fast
   PAL 463 vs 513 fps); with `avstp_set_threads(0, 1)` ours = stock exactly. The slice count also decides the vectors
   (the bundle equals stock WITH avstp). Option: avstp threading off in `QTGMC_gpu_off()`.
