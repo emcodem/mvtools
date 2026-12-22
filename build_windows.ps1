@@ -9,9 +9,10 @@
   reference library for developers (needs a CUDA 12 toolkit and the MSVC 14.4x toolset; MVTOOLS_GPU_BACKEND=cuda loads it).
 
   Tools are taken from the parameters, else from the environment, else from the usual install locations:
-    MSVC     newest Visual Studio / Build Tools with the C++ workload (vswhere); vcvars64.bat is run here. With CUDA the
-             toolset is MSVC 14.4x (v143; -VcvarsVer, default: the newest 14.4x installed): CUDA 12 does not accept the
-             VS 2026 STL (14.5x). VS 2026: install the component "MSVC v143 - VS 2022 C++ x64/x86 build tools".
+    MSVC     newest Visual Studio / Build Tools with the C++ workload (vswhere); vcvars64.bat is run here. The toolset is
+             MSVC 14.4x (v143; -VcvarsVer, default: the newest 14.4x installed) for every build: CUDA 12 does not accept
+             the VS 2026 STL (14.5x), and 14.52 miscompiled plugin code. VS 2026: install the component
+             "MSVC v143 - VS 2022 C++ x64/x86 build tools".
     CMake / Ninja  the copies inside Visual Studio, else the PATH
     NASM     -Nasm, %NASMPATH%, the PATH, Visual Studio's VC folder, %ProgramFiles%\NASM
     nvcc     CUDA 12.8 .. 12.x only (12.9 recommended; CUDA 13 has no Pascal / Volta targets): -Nvcc, %CUDA_PATH_V12_9%,
@@ -128,6 +129,24 @@ if (-not $CudaReference) {
     $cudaArgs += "-DCMAKE_CUDA_COMPILER=$($Nvcc -replace '\\','/')"
     if ($CudaArch) { $cudaArgs += "-DMVTOOLS_CUDA_ARCH=$CudaArch" }
     $cudaArgs += "-DMVTOOLS_CUDA_ARCH_SET=$CudaArchSet"
+  }
+}
+
+# --- MSVC toolset: 14.4x for every build ----------------------------------------------------------------------------
+# MSVC 14.52 compiled a clamp in MRecalculate's CPU path into a load through a stack value (crash / wrong vectors), so
+# the plugins are built with the newest 14.4x installed (the toolset every test has run with) unless -VcvarsVer says
+# otherwise.
+if (-not $VcvarsVer) {
+  $msvc = Join-Path $vsPath 'VC\Tools\MSVC'
+  $t = if (Test-Path $msvc) {
+    Get-ChildItem $msvc -Directory | Where-Object { $_.Name -match '^14\.4\d\.' } |
+      Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+  }
+  if ($t) {
+    $VcvarsVer = ([version]$t.Name).ToString(2)
+  } else {
+    Write-Warning ('no MSVC 14.4x toolset installed: building with the default toolset, which is not the tested one. ' +
+      'Visual Studio installer: add "MSVC v143 - VS 2022 C++ x64/x86 build tools".')
   }
 }
 
