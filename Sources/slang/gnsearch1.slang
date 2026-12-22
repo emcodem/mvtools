@@ -4426,7 +4426,13 @@ void bres_body_c<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let
             bres_min(tid, best, bsad);
         }
         if (tid == 0)
-            put_vec(a, pay, b, key_code(best), bsad);
+        {
+            // without the candidate flag (words 0): put_vec would set it in the list count, which groups that start
+            // later still read, and they would take an entry behind the end of the list
+            G1Args aw = a;
+            aw.words = 0;
+            put_vec(aw, pay, b, key_code(best), bsad);
+        }
         GroupMemoryBarrierWithGroupSync();
     }
 }
