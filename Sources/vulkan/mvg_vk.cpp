@@ -53,7 +53,8 @@
 #ifdef _WIN32
 #include <process.h> // _getpid
 #else
-#include <unistd.h> // getpid
+#include <sys/syscall.h> // SYS_gettid
+#include <unistd.h>      // getpid, syscall
 #endif
 
 extern const mvg::vk::KernelTable *const mvg_vk_tables[];
@@ -306,6 +307,71 @@ namespace
 
   std::atomic<uint64_t> g_mem_ids{ 0 };
 
+  // the last events (one ring for all threads, no lock, no allocation), printed only when the device is lost
+  // (report_events). A writer takes the next number and fills that slot; stamp = number + 1 marks it complete, so the
+  // report leaves out a slot that is being written
+  enum EventType : int { EV_PIPE_BEGIN, EV_PIPE_END, EV_SUBMIT, EV_ALLOC, EV_FREE, EV_DISPATCH };
+  struct alignas(64) RecentEvent
+  {
+    std::atomic<uint64_t> stamp{ 0 };
+    std::atomic<int64_t> ns{ 0 };                // since g_t0
+    std::atomic<const char *> name{ nullptr };   // kernel (pipelines, dispatches)
+    std::atomic<uint64_t> sid{ 0 };              // MvgVkStream::id (submissions, dispatches)
+    // submission: timeline value it signals; dispatch: value of the submission it goes into; memory: bytes;
+    // pipeline end: microseconds since its begin
+    std::atomic<uint64_t> value{ 0 };
+    std::atomic<uint32_t> tid{ 0 };
+    std::atomic<int> type{ 0 };
+    std::atomic<int> arg{ 0 }; // submission: queue (copy engine i: -1 - i); allocation: memory type; pipeline end: VkResult
+  };
+  constexpr uint64_t RECENT_N = 4096; // (a power of two)
+  RecentEvent g_recent[RECENT_N];
+  std::atomic<uint64_t> g_recent_n{ 0 };
+  const std::chrono::steady_clock::time_point g_t0 = std::chrono::steady_clock::now(); // the library was loaded
+
+  int64_t since_load_ns()
+  {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_t0).count();
+  }
+  uint32_t os_thread_id()
+  {
+#ifdef _WIN32
+    static thread_local const uint32_t id = (uint32_t)_threadid;
+#else
+    static thread_local const uint32_t id = (uint32_t)syscall(SYS_gettid);
+#endif
+    return id;
+  }
+  void note_event(EventType type, const char *name, uint64_t sid, uint64_t value, int arg)
+  {
+    const auto rx = std::memory_order_relaxed;
+    const int64_t ns = since_load_ns();
+    const uint64_t n = g_recent_n.fetch_add(1, rx);
+    RecentEvent &e = g_recent[n % RECENT_N];
+    e.stamp.store(0, rx);
+    std::atomic_thread_fence(std::memory_order_release);
+    e.ns.store(ns, rx);
+    e.name.store(name, rx);
+    e.sid.store(sid, rx);
+    e.value.store(value, rx);
+    e.tid.store(os_thread_id(), rx);
+    e.type.store(type, rx);
+    e.arg.store(arg, rx);
+    e.stamp.store(n + 1, std::memory_order_release);
+  }
+  // the kernel of the latest dispatch in the ring (null: none)
+  const char *last_dispatch()
+  {
+    const uint64_t n = g_recent_n.load();
+    for (uint64_t i = n; i > 0 && n - i < RECENT_N; i--)
+    {
+      const RecentEvent &e = g_recent[(i - 1) % RECENT_N];
+      if (e.stamp.load(std::memory_order_acquire) == i && e.type.load(std::memory_order_relaxed) == EV_DISPATCH)
+        return e.name.load(std::memory_order_relaxed);
+    }
+    return nullptr;
+  }
+
   // a buffer with a device address; host: host-visible and mapped; dev_near (with host): device-local memory the host
   // can write when there is such (resizable BAR, integrated GPUs), else as host. ext (device memory only): exportable
   // or imported memory of the exchange layer (a dedicated allocation where the handle type needs one)
@@ -425,11 +491,13 @@ namespace
       a = Alloc();
       return false;
     }
+    note_event(EV_ALLOC, nullptr, 0, ai.allocationSize, (int)ai.memoryTypeIndex);
     if (ext && ext->taken)
       *ext->taken = true;
     if (vkBindBufferMemory(d.dev, a.buf, a.mem, 0) != VK_SUCCESS ||
         (host && vkMapMemory(d.dev, a.mem, 0, VK_WHOLE_SIZE, 0, (void **)&a.host) != VK_SUCCESS))
     {
+      note_event(EV_FREE, nullptr, 0, ai.allocationSize, 0);
       vkDestroyBuffer(d.dev, a.buf, nullptr);
       vkFreeMemory(d.dev, a.mem, nullptr);
       a = Alloc();
@@ -448,6 +516,8 @@ namespace
   void free_buffer(Alloc &a)
   {
     Dev &d = D();
+    if (a.mem)
+      note_event(EV_FREE, nullptr, 0, a.mem_size, 0);
     if (a.buf)
       vkDestroyBuffer(d.dev, a.buf, nullptr);
     if (a.mem)
@@ -525,19 +595,24 @@ namespace
     off = a - it->first;
     return it->second;
   }
-  // the last dispatches (kernel, queue, stream timeline value it will signal), for the device-loss report (written by
-  // every launching thread: each field on its own, relaxed; a line may mix two dispatches)
-  struct RecentDispatch
+  const char *fault_address_type(VkDeviceFaultAddressTypeEXT t)
   {
-    std::atomic<const char *> name{ nullptr };
-    std::atomic<int> queue{ 0 };
-    std::atomic<uint64_t> value{ 0 };
-  };
-  RecentDispatch g_recent[64];
-  std::atomic<uint32_t> g_recent_n{ 0 };
+    switch (t)
+    {
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT: return "NONE";
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT: return "READ_INVALID";
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT: return "WRITE_INVALID";
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT: return "EXECUTE_INVALID";
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT: return "INSTRUCTION_POINTER_UNKNOWN";
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_INVALID_EXT: return "INSTRUCTION_POINTER_INVALID";
+    case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT: return "INSTRUCTION_POINTER_FAULT";
+    default: return "?";
+    }
+  }
 
+  void report_events();
   // on device loss (VK_EXT_device_fault): the device's description, the faulting addresses (with the allocation that
-  // contains each, if any) and the vendor infos; then the last dispatches
+  // contains each, if any) and the vendor infos; then the streams and the last events
   void report_device_fault()
   {
     Dev &d = D();
@@ -558,15 +633,15 @@ namespace
           bool data_addr = false;
           for (const auto &a : ai)
           {
-            std::fprintf(stderr, "mvtools_gpu:   address type %d at 0x%llx (precision %llu)", (int)a.addressType,
-              (unsigned long long)a.reportedAddress, (unsigned long long)a.addressPrecision);
+            std::fprintf(stderr, "mvtools_gpu:   address type %d (%s) at 0x%llx (precision %llu)", (int)a.addressType,
+              fault_address_type(a.addressType), (unsigned long long)a.reportedAddress, (unsigned long long)a.addressPrecision);
             // only read / write / execute faults carry a data address; the other types are shader instruction
             // pointers, which never lie in a buffer
             if (a.addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT &&
               a.addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT &&
               a.addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT)
             {
-              std::fprintf(stderr, " shader instruction pointer, not a data address\n");
+              std::fprintf(stderr, " not a data address\n");
               continue;
             }
             data_addr = true;
@@ -585,7 +660,7 @@ namespace
             std::fprintf(stderr, "\n");
           }
           if (!data_addr)
-            std::fprintf(stderr, "mvtools_gpu:   no faulting data address reported (an engine timeout / reset looks like this)\n");
+            std::fprintf(stderr, "mvtools_gpu:   no faulting data address reported\n");
           for (const auto &v : vi)
             std::fprintf(stderr, "mvtools_gpu:   vendor: %s code 0x%llx data 0x%llx\n", v.description,
               (unsigned long long)v.vendorFaultCode, (unsigned long long)v.vendorFaultData);
@@ -594,14 +669,8 @@ namespace
     }
     else
       std::fprintf(stderr, "mvtools_gpu: (no VK_EXT_device_fault on this device)\n");
-    const uint32_t n = g_recent_n.load();
-    for (uint32_t i = n > 64 ? n - 64 : 0; i < n; i++)
-    {
-      const RecentDispatch &r = g_recent[i % 64];
-      const char *nm = r.name.load(std::memory_order_relaxed);
-      std::fprintf(stderr, "mvtools_gpu:   recent dispatch %u: %s queue %d value %llu\n", i, nm ? nm : "?",
-        r.queue.load(std::memory_order_relaxed), (unsigned long long)r.value.load(std::memory_order_relaxed));
-    }
+    std::fflush(stderr);
+    report_events();
     std::fflush(stderr);
   }
 
@@ -689,6 +758,7 @@ struct MvgVkStream
   std::atomic<int> qi{ 0 }; // its queue (Dev::q); with MVG_VK_QROLES chosen per submission
   std::atomic<bool> analysis{ false }; // leased analysis stream (long submissions); the others are short-work streams
   bool merge_lane = false; // the chain merger's stream: the last queue
+  bool foreign = false;    // the recording copies foreign memory (stream_own): short work, on an analysis stream too
   VkCommandPool pool = VK_NULL_HANDLE;
   VkSemaphore tl = VK_NULL_HANDLE;
   std::atomic<uint64_t> submitted{ 0 }; // value signalled by the last submission
@@ -758,7 +828,6 @@ struct MvgVkStream
       vkDestroySemaphore(d.dev, tl, nullptr);
   }
   // (lock held) completed submissions give back their command buffers and staging
-  bool foreign = false;    // the recording copies foreign memory (stream_own): short work, on an analysis stream too
   void recycle()
   {
     if (inflight.empty())
@@ -1046,11 +1115,13 @@ struct MvgVkStream
     VkResult r;
     const int q = pick_queue();
     qi = q;
+    foreign = false;
     {
       // one lock around every vkQueueSubmit of all queues (workaround for a driver problem with concurrent submits to
       // several queues); MVG_VK_SUBMIT_LOCK=0: one lock per queue
       static const bool one_lock = !std::getenv("MVG_VK_SUBMIT_LOCK") || std::atoi(std::getenv("MVG_VK_SUBMIT_LOCK")) != 0;
       std::lock_guard<std::mutex> lk(d.qmu[one_lock ? 0 : q]);
+      note_event(EV_SUBMIT, nullptr, id, value, q);
       r = vkQueueSubmit(d.q[q], 1, &si, VK_NULL_HANDLE);
     }
     if (r != VK_SUCCESS)
@@ -1115,7 +1186,6 @@ struct MvgVkStream
     {
       x = xspare.back();
       xspare.pop_back();
-    foreign = false;
     }
     else
     {
@@ -1192,6 +1262,7 @@ struct MvgVkStream
       // the same lock rule as submit (one lock for all queues unless MVG_VK_SUBMIT_LOCK=0)
       static const bool one_lock = !std::getenv("MVG_VK_SUBMIT_LOCK") || std::atoi(std::getenv("MVG_VK_SUBMIT_LOCK")) != 0;
       std::lock_guard<std::mutex> lk(one_lock ? d.qmu[0] : d.xmu[i]);
+      note_event(EV_SUBMIT, nullptr, id, value, -1 - i);
       r = vkQueueSubmit(d.xq[i], 1, &si, VK_NULL_HANDLE);
     }
     if (r != VK_SUCCESS)
@@ -1224,6 +1295,97 @@ namespace
 
   MvgVkStream *S(cudaStream_t s) { return s ? s : g_default; }
 
+  // (device loss) per stream the submitted and completed timeline values, then the event ring: every pipeline creation,
+  // submission and memory event in it; of the dispatches the last 64 and those known not to have finished
+  void report_events()
+  {
+    Dev &d = D();
+    const double now = since_load_ns() * 1e-6;
+    struct State
+    {
+      uint64_t submitted, done;
+      bool known; // done could be read
+    };
+    std::map<uint64_t, State> st; // by stream id
+    std::fprintf(stderr, "mvtools_gpu: reported %.3f ms after the library was loaded, by thread %u\n", now, os_thread_id());
+    {
+      std::lock_guard<std::mutex> lk(d.stmu);
+      for (MvgVkStream *o : d.streams)
+      {
+        State x{};
+        x.known = vkGetSemaphoreCounterValue(d.dev, o->tl, &x.done) == VK_SUCCESS;
+        x.submitted = o->submitted.load();
+        // a lost device may report any value, e.g. the largest one (+ 1: submitted is set just after the submission)
+        x.known = x.known && x.done <= x.submitted + 1;
+        st[o->id] = x;
+        if (!x.submitted)
+          continue;
+        std::fprintf(stderr, "mvtools_gpu:   stream %llu%s: submitted %llu, completed ", (unsigned long long)o->id,
+          o->legacy ? " (default)" : o->analysis ? " (analysis)" : "", (unsigned long long)x.submitted);
+        if (x.known)
+          std::fprintf(stderr, "%llu\n", (unsigned long long)x.done);
+        else
+          std::fprintf(stderr, "not readable\n");
+      }
+    }
+    const uint64_t n = g_recent_n.load();
+    uint64_t left_out = 0;
+    std::fprintf(stderr, "mvtools_gpu: last events (ms after load, thread):\n");
+    for (uint64_t i = n > RECENT_N ? n - RECENT_N : 0; i < n; i++)
+    {
+      const RecentEvent &e = g_recent[i % RECENT_N];
+      const auto rx = std::memory_order_relaxed;
+      if (e.stamp.load(std::memory_order_acquire) != i + 1)
+        continue; // being written, or already a newer event
+      const double ms = e.ns.load(rx) * 1e-6;
+      const char *nm = e.name.load(rx);
+      const uint64_t sid = e.sid.load(rx);
+      const unsigned long long v = e.value.load(rx);
+      const uint32_t tid = e.tid.load(rx);
+      const int type = e.type.load(rx), arg = e.arg.load(rx);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (e.stamp.load(rx) != i + 1)
+        continue;
+      const char *state = "";
+      bool open = false; // known not to have finished
+      if (type == EV_SUBMIT || type == EV_DISPATCH)
+      {
+        const auto it = st.find(sid);
+        if (it == st.end())
+          state = " (stream destroyed)";
+        else if (it->second.known && v <= it->second.done)
+          state = " finished";
+        else if (v > it->second.submitted)
+          state = " NOT SUBMITTED", open = true;
+        else if (it->second.known)
+          state = " NOT FINISHED", open = true;
+      }
+      if (type == EV_DISPATCH && !open && i + 64 < n)
+      {
+        left_out++;
+        continue;
+      }
+      std::fprintf(stderr, "mvtools_gpu:   %12.3f %6u ", ms, tid);
+      const unsigned long long s = sid;
+      switch (type)
+      {
+      case EV_PIPE_BEGIN: std::fprintf(stderr, "pipeline begin %s\n", nm ? nm : "?"); break;
+      case EV_PIPE_END:
+        std::fprintf(stderr, "pipeline end   %s, %.1f ms, result %d\n", nm ? nm : "?", v * 1e-3, arg);
+        break;
+      case EV_SUBMIT:
+        std::fprintf(stderr, "submit stream %llu value %llu on %s %d%s\n", s, v, arg < 0 ? "copy queue" : "queue",
+          arg < 0 ? -1 - arg : arg, state);
+        break;
+      case EV_ALLOC: std::fprintf(stderr, "memory allocate %llu bytes, type %d\n", v, arg); break;
+      case EV_FREE: std::fprintf(stderr, "memory free %llu bytes\n", v); break;
+      default: std::fprintf(stderr, "dispatch %s stream %llu value %llu%s\n", nm ? nm : "?", s, v, state); break;
+      }
+    }
+    std::fprintf(stderr, "mvtools_gpu: %llu events since load, the ring holds %llu; %llu older dispatches not listed\n",
+      (unsigned long long)n, (unsigned long long)std::min(n, RECENT_N), (unsigned long long)left_out);
+  }
+
   bool wait_value(VkSemaphore tl, uint64_t v)
   {
     if (!v)
@@ -1240,8 +1402,7 @@ namespace
       static std::atomic<bool> told{ false };
       if (!slice && !told.exchange(true))
       {
-        const uint32_t n = g_recent_n.load();
-        const char *nm = n ? g_recent[(n - 1) % 64].name.load(std::memory_order_relaxed) : nullptr;
+        const char *nm = last_dispatch();
         std::fprintf(stderr, "mvtools_gpu: still waiting for the GPU after 20 s (timeline value %llu; last dispatch %s)\n",
           (unsigned long long)v, nm ? nm : "none");
         std::fflush(stderr);
@@ -2682,7 +2843,10 @@ namespace
         queues.emplace_back(m);
       idle = vkDeviceWaitIdle(d.dev);
     }
+    const int64_t begin_ns = since_load_ns();
+    note_event(EV_PIPE_BEGIN, k.name, 0, 0, 0);
     const VkResult r = vkCreateComputePipelines(d.dev, stats ? VK_NULL_HANDLE : d.pcache, 1, &cpi, nullptr, &P.p);
+    note_event(EV_PIPE_END, k.name, 0, (uint64_t)(since_load_ns() - begin_ns) / 1000, (int)r);
     queues.clear();
     if (idle != VK_SUCCESS)
       vkfail(idle); // (with the queue locks released: a lost device prints its report)
@@ -3424,13 +3588,7 @@ namespace mvg
       vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, prof().pool, ps);
     }
     vkCmdDispatch(cb, g.x, g.y, g.z);
-    {
-      const uint32_t ri = g_recent_n.fetch_add(1);
-      RecentDispatch &rd = g_recent[ri % 64];
-      rd.name.store(K.name, std::memory_order_relaxed);
-      rd.queue.store(s->qi.load(std::memory_order_relaxed), std::memory_order_relaxed);
-      rd.value.store(s->submitted.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-    }
+    note_event(EV_DISPATCH, K.name, s->id, s->submitted.load(std::memory_order_relaxed) + 1, 0);
     if (pr.host_wr)
       barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
         VK_ACCESS_HOST_READ_BIT);
@@ -4386,6 +4544,7 @@ namespace mvg
         const VkCommandBuffer cb = s->rec();
         if (!cb)
           return false;
+        s->foreign = true;
         VkBufferMemoryBarrier b{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
         // our buffers are shared by two queue families when there are copy engines: then our side is "ignored"
         const uint32_t ours = d.nxq ? VK_QUEUE_FAMILY_IGNORED : d.qf;
@@ -4407,4 +4566,3 @@ namespace mvg
     }
   }
 }
-        s->foreign = true;
