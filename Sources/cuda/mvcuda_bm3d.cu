@@ -266,7 +266,8 @@ namespace
         processed(0) ? thr_[0] : 0.0f, p_.block_step[0], p_.bm_range[0], p_.radius, p_.ps_num[0], p_.ps_range[0],
         p_.group, p_.remap != 0, p_.thsad_nl / 255.0f, stats_, p_.pow2 != 0, p_.athr, thr0_[0], p_.min_dist,
         p_.thsad_dup / 255.0f, p_.final_ ? win_ : nullptr, thc,
-        p_.bm_ref ? win_ + 3 * static_cast<size_t>(win) * n : nullptr, p_.bm_ref); // bm_ref: matched on its Y
+        p_.bm_ref ? win_ + 3 * static_cast<size_t>(win) * n : nullptr, p_.bm_ref, // bm_ref: matched on its Y
+        p_.bm_metric, p_.bm_alpha);
     }
     for (int q = 0; q < f_.planes; ++q)
     {
@@ -293,7 +294,7 @@ namespace
             p_.thsad_nl / 255.0f, // one 8-bit step is 1/255 in the float units of the converted planes
             stats_ ? stats_ + q * stats_plane : nullptr, p_.pow2 != 0, p_.athr, thr0_[q], p_.min_dist,
             p_.thsad_dup / 255.0f, p_.final_ ? win_ : nullptr, nullptr,
-            p_.bm_ref ? win_ + static_cast<size_t>(win) * n : nullptr, p_.bm_ref))
+            p_.bm_ref ? win_ + static_cast<size_t>(win) * n : nullptr, p_.bm_ref, p_.bm_metric, p_.bm_alpha))
         return rc;
     }
     return 0;
@@ -364,6 +365,8 @@ extern "C" void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrame
   if (p->chroma && (f->planes != 3 || f->x_ratio_uv != 1 || f->y_ratio_uv != 1))
     return nullptr;
   if (p->bm_ref < 0 || p->bm_ref > 2 || (p->bm_ref && p->final_)) // bm_ref: basic step only
+    return nullptr;
+  if (p->bm_metric < 0 || p->bm_metric > 1 || (p->bm_metric == 1 && !(p->bm_alpha >= 0.0f)))
     return nullptr;
   for (int q = 0; q < 3; ++q)
     if ((p->chroma ? q == 0 : p->sigma[q] > 0.0f)

@@ -25,6 +25,7 @@ namespace mvc_slang_bm3d
       int min_dist;
       float thsad_dup;
       float thr_u, thr_v, thr0_u, thr0_v;
+      float galpha;
     };
   }
 
@@ -41,10 +42,19 @@ namespace mvc_slang_bm3d
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
     float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap, float thsad,
     unsigned *stats, bool pow2, int athr, float thr0, int min_dist, float thsad_dup, const float *fsrc,
-    const float *chroma, const float *bref, int bref_mode)
+    const float *chroma, const float *bref, int bref_mode, int metric, float alpha)
   {
     if (bref && (fsrc || (bref_mode != 1 && bref_mode != 2)))
       return -4;
+    if (metric < 0 || metric > 1 || (metric == 1 && !(alpha >= 0.0f)))
+      return -4;
+    // metric 1: the admission distance is SAD + alpha x gradient SAD (b2_gsad). On white noise of one sigma in both
+    // blocks the 112 gradient terms have sqrt(2) x the mean absolute value of a sample difference, so the distance is
+    // (1 + 112 / 64 x sqrt(2) x alpha) x the SAD there: thSAD_nl / thSAD_dup are scaled by that factor and keep their
+    // meaning for noise-only differences; shifted structure gets the larger distance
+    const float gscale = metric == 1 ? 1.0f + 2.4748737f * alpha : 1.0f;
+    thsad *= gscale;
+    thsad_dup *= gscale;
     const int s = block_step;
     const int nx = (width - 8 + 2 * s - 1) / s, ny = (height - 8 + 2 * s - 1) / s;
     if (!radius)
@@ -68,8 +78,36 @@ namespace mvc_slang_bm3d
       tw, th, thsad > 0.0f ? thsad : 3.0e38f, pow2 ? 1 : 0, athr,
       thr0 > 0.0f ? thr0 : thr, min_dist, thsad_dup, chroma ? chroma[0] : 0.0f, chroma ? chroma[1] : 0.0f,
       chroma ? (chroma[2] > 0.0f ? chroma[2] : chroma[0]) : 0.0f,
-      chroma ? (chroma[3] > 0.0f ? chroma[3] : chroma[1]) : 0.0f };
+      chroma ? (chroma[3] > 0.0f ? chroma[3] : chroma[1]) : 0.0f, metric == 1 ? alpha : 0.0f };
     mvg::Kernel k;
+    if (metric == 1)
+    {
+      // the gradient-distance kernels: one per group size and step for every radius and search area, always with the
+      // admission and the block-matching reference path (without bm_ref: src as candidates, filtered and reference
+      // blocks, which equals the plain path)
+      if (group != 8 && group != 16)
+        return -4;
+      const bool k8 = group == 8;
+      if (fsrc)
+        k = chroma ? (stats ? (k8 ? MVG_KERNEL(k_bm3d2_grad_final_k8_c_s) : MVG_KERNEL(k_bm3d2_grad_final_k16_c_s))
+                            : (k8 ? MVG_KERNEL(k_bm3d2_grad_final_k8_c) : MVG_KERNEL(k_bm3d2_grad_final_k16_c)))
+                   : (stats ? (k8 ? MVG_KERNEL(k_bm3d2_grad_final_k8_s) : MVG_KERNEL(k_bm3d2_grad_final_k16_s))
+                            : (k8 ? MVG_KERNEL(k_bm3d2_grad_final_k8) : MVG_KERNEL(k_bm3d2_grad_final_k16)));
+      else
+        k = chroma ? (stats ? (k8 ? MVG_KERNEL(k_bm3d2_grad_k8_c_s) : MVG_KERNEL(k_bm3d2_grad_k16_c_s))
+                            : (k8 ? MVG_KERNEL(k_bm3d2_grad_k8_c) : MVG_KERNEL(k_bm3d2_grad_k16_c)))
+                   : (stats ? (k8 ? MVG_KERNEL(k_bm3d2_grad_k8_s) : MVG_KERNEL(k_bm3d2_grad_k16_s))
+                            : (k8 ? MVG_KERNEL(k_bm3d2_grad_k8) : MVG_KERNEL(k_bm3d2_grad_k16)));
+      const dim3 grid((nx + 7) / 8, (ny + 1) / 2);
+      mvg::Args a;
+      // final step: src = the basic estimate (matched, reference blocks), fsrc = the noisy frames
+      const float *msrc = bref && bref_mode == 2 ? bref : src;
+      a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("src", msrc).ro("fsrc", fsrc ? fsrc : src)
+        .ro("pref", bref ? bref : src).val("a", ba);
+      if (stats)
+        a.rw("stats", stats);
+      return mvg::dispatch(k, grid, dim3(128), st, a) == cudaSuccess ? 0 : -2;
+    }
     if (bref)
     {
       // one kernel per group size for every radius and search area (search strips; a tile that fits is one strip of

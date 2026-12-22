@@ -879,7 +879,7 @@ AvisynthPluginInit3(IScriptEnvironment* env, const AVS_Linkage* const vectors) {
   env->AddFunction("MRestoreVect", "c[index]i", Create_MRestoreVect, 0);
   env->AddFunction("MScaleVect", "c[scale]f[scaleV]f[mode]i[flip]b[adjustSubPel]b[bits]i", Create_MScaleVect, 0);
   env->AddFunction("MTempDir", "", Create_MTempDir, 0);
-  env->AddFunction("CudaBM3D", "c[ref]c[sigma]f*[block_step]i*[bm_range]i*[radius]i[ps_num]i*[ps_range]i*[chroma]b[extractor_exp]i[mc_interleaved]b[mc_centre_only]b[engine]i[group]i[kremap]i[thSAD_nl]i[stats]b[pow2]b[adaptive_thr]i[sigma_spatial]f*[min_dist]i[thSAD_dup]i[bm_ref]c[bm_ref_mode]i",
+  env->AddFunction("CudaBM3D", "c[ref]c[sigma]f*[block_step]i*[bm_range]i*[radius]i[ps_num]i*[ps_range]i*[chroma]b[extractor_exp]i[mc_interleaved]b[mc_centre_only]b[engine]i[group]i[kremap]i[thSAD_nl]i[stats]b[pow2]b[adaptive_thr]i[sigma_spatial]f*[min_dist]i[thSAD_dup]i[bm_ref]c[bm_ref_mode]i[bm_metric]i[bm_alpha]f",
     Create_CudaBM3D, 0);
   env->AddFunction("CudaMDegrain3D", "ccci[sigma]f*[thSAD]i[thSADw]i[thSCD1]i[thSCD2]i[block_step]i[refine]i[plane]i[ref]c[thSADC]i[stats]b[pow2]b[adaptive_thr]i[sigma_spatial]f*",
     Create_CudaMDegrain3D, 0);

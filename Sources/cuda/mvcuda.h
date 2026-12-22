@@ -61,6 +61,7 @@ MVCUDA_API int mvcuda_selftest();
 // (1u << 21): CudaBM3D engine 1 in earlier releases (removed)
 #define MVCUDA_FEAT_MD3D (1u << 22)      // CudaMDegrain3D (mvcuda_md3d_*)
 #define MVCUDA_FEAT_BM3D_BMREF (1u << 23) // CudaBM3D block-matching reference (MvCudaBm3dParams.bm_ref)
+#define MVCUDA_FEAT_BM3D_METRIC (1u << 24) // CudaBM3D gradient matching distance (MvCudaBm3dParams.bm_metric)
 MVCUDA_API unsigned mvcuda_features(void);
 
 
@@ -828,6 +829,11 @@ typedef struct
                       // mvcuda_bm3d_convert) is a block-matching reference: 1 = the reference block of every matching
                       // distance (and thsad_nl / thsad_dup SAD) from it, the candidates from the clip; 2 = reference
                       // and candidates from it. The clip's blocks are filtered. chroma: its Y plane. 0: none
+  int bm_metric;      // feature MVCUDA_FEAT_BM3D_METRIC: 0 = the plain distances (SSD ranking, SAD admission); 1 = every
+                      // distance + bm_alpha x the gradient distance (horizontal and vertical neighbour differences inside
+                      // the 8x8 blocks, reference against candidate, in the norm of the term: squared / absolute);
+                      // thsad_nl and thsad_dup are scaled by 1 + 2.475 x bm_alpha (the ratio on white noise)
+  float bm_alpha;     // bm_metric 1: weight of the gradient distance (>= 0)
 } MvCudaBm3dParams;
 // a new context for frames of format f (device memory allocated here); nullptr on failure. bytes (or null): its size
 MVCUDA_API void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);

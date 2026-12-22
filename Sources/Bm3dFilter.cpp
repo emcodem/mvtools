@@ -56,6 +56,16 @@
 // (as the final step matches on ref). The 3-D transform, threshold and aggregation use the clip's blocks only.
 // chroma = true: bm_ref's Y. The bm_ref kernels always use the admission path (as chroma = true).
 //
+// bm_metric 1 (default 0): a shift-sensitive matching distance. Every distance adds bm_alpha (default 0.5) x a
+// gradient distance: the horizontal and vertical neighbour differences inside the 8x8 blocks (7 x 8 + 8 x 7) of the
+// reference block against those of the candidate, in the norm of the term it is added to (squared in the SSD ranking
+// of the block matching, absolute in the SAD of thSAD_nl / thSAD_dup). Flat areas add nothing; a thin edge shifted by
+// one sample adds on both sides of it. thSAD_nl and thSAD_dup are scaled inside by 1 + 112 / 64 x sqrt(2) x bm_alpha
+// (= the distance / SAD ratio on white noise), so they keep their meaning for noise-only differences (film grain is
+// coarser: lower thSAD_nl a little). min_dist is geometric and does not change. Works with bm_ref (both modes),
+// chroma = true (on Y), ref (the final step: on ref's blocks), stats. The bm_metric 1 kernels always use the
+// admission path (as chroma = true).
+//
 // stats = true: every output frame gets the statistics of the group building of its centre frame as frame
 // properties, per processed plane P (Y, U, V), counted over the reference blocks: BM3D_P_refs (references),
 // BM3D_P_listed (matched list entries), BM3D_P_admitted (entries admitted by thSAD_nl, before the power-of-two cut),
@@ -779,6 +789,20 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
       env->ThrowError("CudaBM3D: \"bm_ref\" must have the format, size and number of frames of the clip (with "
         "mc_interleaved: the same interleaved layout).");
     ref = bm_ref;
+  }
+  // bm_metric / bm_alpha: the matching distance (see the top of this file)
+  p.bm_metric = args[24].AsInt(0);
+  p.bm_alpha = static_cast<float>(args[25].AsFloat(0.5f));
+  if (p.bm_metric != 0 && p.bm_metric != 1)
+    env->ThrowError("CudaBM3D: \"bm_metric\" must be 0 (plain distances) or 1 (+ bm_alpha x gradient distance).");
+  if (p.bm_metric == 0 && args[25].Defined())
+    env->ThrowError("CudaBM3D: \"bm_alpha\" needs \"bm_metric\" = 1.");
+  if (p.bm_metric == 1)
+  {
+    if (!(p.bm_alpha >= 0.0f && p.bm_alpha <= 100.0f))
+      env->ThrowError("CudaBM3D: \"bm_alpha\" must be 0 to 100.");
+    if (!g.has_feature(MVCUDA_FEAT_BM3D_METRIC))
+      env->ThrowError("CudaBM3D: the GPU library loaded has no \"bm_metric\"; it is of another release.");
   }
   const bool stats = args[16].AsBool(false);
   if (stats && !g.bm3d_stats)
