@@ -19,7 +19,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 42
+#define MVCUDA_API_VERSION 43
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -791,7 +791,7 @@ MVCUDA_API int mvcuda_splat_ctx_has_fields(void *ctx, int c); // 1 when the fiel
 MVCUDA_API int mvcuda_splat_ctx_candidates(void *ctx, int c, const float *fwd, int fwd_pitch_bytes, const float *bwd,
   int bwd_pitch_bytes, int n, int bwd_toward, int refine, const float *bias);
 
-// ---- CudaBM3D: BM3D / V-BM3D on device frames (mvcuda_bm3d.cu) --------------------------------------------------------
+// ---- CudaBM3D: BM3D / V-BM3D on device frames (mvcuda_bm3d.cu) (API 43) ----------------------------------------------
 // Optional exports (feature MVCUDA_FEAT_BM3D): a library without them has no CudaBM3D.
 // A context holds the frames of a temporal window as float planes (source and reference clip, slot = frame % window),
 // the estimates of one centre frame and window accumulators (one per output frame being summed). The float conversion
@@ -859,7 +859,7 @@ MVCUDA_API int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsi
                                    // away: MVCUDA_BM3D_ST_D1 + 0..3 (members alone in their frame: not counted)
 MVCUDA_API int mvcuda_bm3d_stats(void *ctx, unsigned long long *out);
 
-// ---- CudaMDegrain3D: BM3D groups from motion vectors (mvcuda_bm3d.cu) -------------------------------------------------
+// ---- CudaMDegrain3D: BM3D groups from motion vectors (mvcuda_bm3d.cu) (API 43) ---------------------------------------
 // Optional exports (feature MVCUDA_FEAT_MD3D). Per reference block of the centre frame's luma the group holds the block
 // itself and the vector-compensated, refined blocks of the 2 tr neighbour frames (admitted by SAD, ranked by SSD),
 // filtered with a 3-D hard threshold; every member's estimate goes back into the centre frame at the reference block's
