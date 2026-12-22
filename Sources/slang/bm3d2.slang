@@ -63,7 +63,9 @@ struct Bm3d2Args
     int block_step, bm_range, radius, ps_num, ps_range;
     int remap;                 // 1: all members into the centre frame (b2_out)
     int nx, ny;                // references per row / column
-    int tw, th;                // tile size: 7 * block_step + 8 + 2 * bm_range, block_step + 8 + 2 * bm_range
+    int tw, th;                // tile size: 7 * block_step + 8 + 2 * bm_range, block_step + 8 + 2 * bm_range; the
+                               // search-strip variants (_b): th = tile rows of the largest strip (window rows +
+                               // block_step + 7)
     float thsad;               // thSAD_nl: admission of the non-local members, SAD of an 8x8 member against the
                                // reference (float sample units), ADMIT only
     int pow2;                  // ADMIT: 1 = the admitted members cut to the largest power of two (before 2026-12-15),
@@ -640,7 +642,8 @@ void b2_tiers<let K : int>(bool frame_list, int base, int team, int lane, int z,
     GroupMemoryBarrierWithGroupSync();
 }
 
-void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bool, let STATS : bool, S : IB2Stats>(
+void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bool, let STATS : bool, let STRIP : bool,
+    S : IB2Stats>(
     int tid, int bx, int by, RWStructuredBuffer<float> res_hi, RWStructuredBuffer<float> res_lo,
     StructuredBuffer<float> src, Bm3d2Args a, S st)
 {
@@ -656,9 +659,11 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
 
     if (STATS && tid < B2_NSTAT)
         b2_st[tid] = 0u;
-    // 1. tile of the centre frame (coordinates clamped; samples outside the frame are never used)
+    // 1. tile of the centre frame (coordinates clamped; samples outside the frame are never used). STRIP: the tile
+    // holds one horizontal strip of the search area at a time (loaded in step 2)
+    const int cb = radius * plane;
+    if (!STRIP)
     {
-        const int cb = radius * plane;
         for (int t = tid; t < tw * th; t += B2_WG)
         {
             const int gy = clamp(ty0 + t / tw, 0, height - 1), gx = clamp(tx0 + t % tw, 0, width - 1);
@@ -672,7 +677,7 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
     float rp[64];
     [ForceUnroll]
     for (int i = 0; i < 64; ++i)
-        rp[i] = b2_u[rt + (i >> 3) * tw + (i & 7)];
+        rp[i] = STRIP ? src[cb + (ry + (i >> 3)) * stride + rx + (i & 7)] : b2_u[rt + (i >> 3) * tw + (i & 7)];
     int cur = 0;
     const int gb = team * K;                      // this reference's lists
 
@@ -689,52 +694,70 @@ void bm3d2_body<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : bo
         // 4 horizontally adjacent candidates per step: each tile row (11 samples) is loaded once for all 4
         const int w = 2 * bm + 1;
         const int gpr = (w + 3) >> 2; // steps per window row
-        for (int g = lane; g < gpr * w; g += 8)
+        // STRIP: window rows j0 .. j0 + nr - 1 per pass, the tile then holds tile rows j0 .. j0 + nr + s + 6 (th =
+        // the strip's tile rows for the largest strip). Each thread still meets its candidates in index order, so with
+        // the (distance, index) order of the lists the result equals that of one tile.
+        const int sr = STRIP ? th - s - 7 : w;
+        for (int j0 = 0; j0 < w; j0 += sr)
         {
-            const int jy = g / gpr, jx0 = (g % gpr) * 4;
-            const int cy = ry + jy - bm, cx0 = rx + jx0 - bm;
-            const int ct = (cy - ty0) * tw + (cx0 - tx0);
-            float e0[4], e1[4];
-            [ForceUnroll]
-            for (int q = 0; q < 4; ++q)
+            const int nr = min(sr, w - j0), sy0 = ty0 + j0;
+            if (STRIP)
             {
-                e0[q] = 0.0f;
-                e1[q] = 0.0f;
+                GroupMemoryBarrierWithGroupSync(); // the previous strip is read
+                for (int t = tid; t < tw * (nr + s + 7); t += B2_WG)
+                {
+                    const int gy = clamp(sy0 + t / tw, 0, height - 1), gx = clamp(tx0 + t % tw, 0, width - 1);
+                    b2_u[t] = src[cb + gy * stride + gx];
+                }
+                GroupMemoryBarrierWithGroupSync();
             }
-            [ForceUnroll]
-            for (int i = 0; i < 8; ++i)
+            for (int g = lane; g < gpr * nr; g += 8)
             {
-                float t[11];
-                [ForceUnroll]
-                for (int k = 0; k < 11; ++k)
-                    t[k] = b2_u[ct + i * tw + k];
+                const int jy = j0 + g / gpr, jx0 = (g % gpr) * 4;
+                const int cy = ry + jy - bm, cx0 = rx + jx0 - bm;
+                const int ct = (cy - sy0) * tw + (cx0 - tx0);
+                float e0[4], e1[4];
                 [ForceUnroll]
                 for (int q = 0; q < 4; ++q)
                 {
+                    e0[q] = 0.0f;
+                    e1[q] = 0.0f;
+                }
+                [ForceUnroll]
+                for (int i = 0; i < 8; ++i)
+                {
+                    float t[11];
                     [ForceUnroll]
-                    for (int k = 0; k < 8; k += 2)
+                    for (int k = 0; k < 11; ++k)
+                        t[k] = b2_u[ct + i * tw + k];
+                    [ForceUnroll]
+                    for (int q = 0; q < 4; ++q)
                     {
-                        const float d0 = rp[i * 8 + k] - t[q + k];
-                        const float d1 = rp[i * 8 + k + 1] - t[q + k + 1];
-                        e0[q] += d0 * d0;
-                        e1[q] += d1 * d1;
+                        [ForceUnroll]
+                        for (int k = 0; k < 8; k += 2)
+                        {
+                            const float d0 = rp[i * 8 + k] - t[q + k];
+                            const float d1 = rp[i * 8 + k + 1] - t[q + k + 1];
+                            e0[q] += d0 * d0;
+                            e1[q] += d1 * d1;
+                        }
                     }
                 }
-            }
-            const bool rowok = (cy >= 0) & (cy <= height - 8);
-            [ForceUnroll]
-            for (int q = 0; q < 4; ++q)
-            {
-                const int cx = cx0 + q;
-                // min_dist: no candidate closer than min_dist to the reference (the reference itself stays)
-                bool tooclose = false;
-                if (ADMIT)
+                const bool rowok = (cy >= 0) & (cy <= height - 8);
+                [ForceUnroll]
+                for (int q = 0; q < 4; ++q)
                 {
-                    const int dd = max(abs(jx0 + q - bm), abs(jy - bm));
-                    tooclose = dd > 0 && dd < a.min_dist;
+                    const int cx = cx0 + q;
+                    // min_dist: no candidate closer than min_dist to the reference (the reference itself stays)
+                    bool tooclose = false;
+                    if (ADMIT)
+                    {
+                        const int dd = max(abs(jx0 + q - bm), abs(jy - bm));
+                        tooclose = dd > 0 && dd < a.min_dist;
+                    }
+                    if (rowok & (jx0 + q < w) & (cx >= 0) & (cx <= width - 8) & !tooclose)
+                        b2_insert<K>(ld, li, e0[q] + e1[q], uint(jy * w + jx0 + q));
                 }
-                if (rowok & (jx0 + q < w) & (cx >= 0) & (cx <= width - 8) & !tooclose)
-                    b2_insert<K>(ld, li, e0[q] + e1[q], uint(jy * w + jx0 + q));
             }
         }
         GroupMemoryBarrierWithGroupSync(); // the team lists go over the tile
@@ -1258,56 +1281,56 @@ void k_bm3d2_acc(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RW
 void k_bm3d2_basic_k8(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
 {
-    bm3d2_body<8, 3, false, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+    bm3d2_body<8, 3, false, false, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
         res_hi, res_lo, src, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
 void k_bm3d2_basic_k8_a(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
 {
-    bm3d2_body<8, 3, false, true, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+    bm3d2_body<8, 3, false, true, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
         res_hi, res_lo, src, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
 void k_bm3d2_basic_k8_t(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
 {
-    bm3d2_body<8, 3, true, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+    bm3d2_body<8, 3, true, false, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
         res_hi, res_lo, src, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
 void k_bm3d2_basic_k8_t_a(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
 {
-    bm3d2_body<8, 3, true, true, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+    bm3d2_body<8, 3, true, true, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
         res_hi, res_lo, src, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
 void k_bm3d2_basic_k16(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
 {
-    bm3d2_body<16, 4, false, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+    bm3d2_body<16, 4, false, false, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
         res_hi, res_lo, src, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
 void k_bm3d2_basic_k16_a(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
 {
-    bm3d2_body<16, 4, false, true, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+    bm3d2_body<16, 4, false, true, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
         res_hi, res_lo, src, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
 void k_bm3d2_basic_k16_t(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
 {
-    bm3d2_body<16, 4, true, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+    bm3d2_body<16, 4, true, false, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
         res_hi, res_lo, src, a, B2NoStats());
 }
 [shader("compute")] [numthreads(128, 1, 1)]
 void k_bm3d2_basic_k16_t_a(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
     uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
 {
-    bm3d2_body<16, 4, true, true, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+    bm3d2_body<16, 4, true, true, false, false, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
         res_hi, res_lo, src, a, B2NoStats());
 }
 // statistics variants (_s): the kernels above plus the counters (stats, see the top of this file)
@@ -1318,7 +1341,7 @@ void k_bm3d2_basic_k8_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uni
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_body<8, 3, false, false, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+    bm3d2_body<8, 3, false, false, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
         res_lo, src, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1328,7 +1351,7 @@ void k_bm3d2_basic_k8_a_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, u
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_body<8, 3, false, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+    bm3d2_body<8, 3, false, true, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
         res_lo, src, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1338,7 +1361,7 @@ void k_bm3d2_basic_k8_t_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, u
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_body<8, 3, true, false, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+    bm3d2_body<8, 3, true, false, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
         res_lo, src, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1349,7 +1372,7 @@ void k_bm3d2_basic_k8_t_a_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_body<8, 3, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+    bm3d2_body<8, 3, true, true, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
         res_lo, src, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1359,7 +1382,7 @@ void k_bm3d2_basic_k16_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, un
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_body<16, 4, false, false, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+    bm3d2_body<16, 4, false, false, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
         res_lo, src, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1369,7 +1392,7 @@ void k_bm3d2_basic_k16_a_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, 
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_body<16, 4, false, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+    bm3d2_body<16, 4, false, true, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
         res_lo, src, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1379,7 +1402,7 @@ void k_bm3d2_basic_k16_t_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, 
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_body<16, 4, true, false, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+    bm3d2_body<16, 4, true, false, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
         res_lo, src, a, st);
 }
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1390,7 +1413,148 @@ void k_bm3d2_basic_k16_t_a_s(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID
 {
     B2Stats st;
     st.buf = stats;
-    bm3d2_body<16, 4, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+    bm3d2_body<16, 4, true, true, true, false, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+        res_lo, src, a, st);
+}
+
+// search-strip variants (_b): the kernels above for search areas whose tile does not fit B2_TILE_CAP; the tile
+// holds one horizontal strip of the search area at a time, a.th = tile rows of the largest strip
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body<8, 3, false, false, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+        res_hi, res_lo, src, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_a_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body<8, 3, false, true, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+        res_hi, res_lo, src, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_t_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body<8, 3, true, false, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+        res_hi, res_lo, src, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_t_a_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body<8, 3, true, true, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+        res_hi, res_lo, src, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body<16, 4, false, false, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+        res_hi, res_lo, src, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_a_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body<16, 4, false, true, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+        res_hi, res_lo, src, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_t_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body<16, 4, true, false, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+        res_hi, res_lo, src, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_t_a_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a)
+{
+    bm3d2_body<16, 4, true, true, false, true, B2NoStats>(int(gt.x), int(gid.x), int(gid.y),
+        res_hi, res_lo, src, a, B2NoStats());
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a,
+    uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body<8, 3, false, false, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+        res_lo, src, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_a_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a,
+    uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body<8, 3, false, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+        res_lo, src, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_t_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a,
+    uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body<8, 3, true, false, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+        res_lo, src, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k8_t_a_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi, uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src,
+    uniform Bm3d2Args a,
+    uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body<8, 3, true, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+        res_lo, src, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a,
+    uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body<16, 4, false, false, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+        res_lo, src, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_a_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a,
+    uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body<16, 4, false, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+        res_lo, src, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_t_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RWStructuredBuffer<float> res_hi,
+    uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src, uniform Bm3d2Args a,
+    uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body<16, 4, true, false, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
+        res_lo, src, a, st);
+}
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_bm3d2_basic_k16_t_a_s_b(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID,
+    uniform RWStructuredBuffer<float> res_hi, uniform RWStructuredBuffer<float> res_lo, uniform StructuredBuffer<float> src,
+    uniform Bm3d2Args a,
+    uniform RWStructuredBuffer<uint> stats)
+{
+    B2Stats st;
+    st.buf = stats;
+    bm3d2_body<16, 4, true, true, true, true, B2Stats>(int(gt.x), int(gid.x), int(gid.y), res_hi,
         res_lo, src, a, st);
 }
 

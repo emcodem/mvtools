@@ -23,7 +23,9 @@ namespace mvc_slang_bm3d
   // member into the centre frame at its reference block's position. thr: hard threshold on the orthonormal 3-D
   // coefficients in float sample units. thsad > 0: group admission (variants _a), SAD of a member's 8x8 block against the
   // reference below thsad (float sample units, list order kept; pow2: the group cut to the largest power of two, else
-  // every admitted member). The search tile must fit: bm3d2_tile_floats() <= bm3d2_tile_cap.
+  // every admitted member). Search tile: when bm3d2_tile_floats() > bm3d2_tile_cap, the search-strip variants (_b)
+  // scan the search area in horizontal strips (same result); bm3d2_supported() tells whether one strip of a single
+  // window row fits.
   // stats (or null): bm3d2_nstat 64-bit counters (two uints each, low word first), zeroed by the caller, that the
   // launch adds to (the _s variants; the estimates are the same): references, listed, admitted, members, groups of
   // 1 / 2 / 4 / 8 / 16 members, kept coefficients, temporal matches of the reference, non-local members of the
@@ -31,6 +33,7 @@ namespace mvc_slang_bm3d
   constexpr int bm3d2_tile_cap = 128 * 65 - 128 * 16 * 2;
   constexpr int bm3d2_nstat = 20;
   int bm3d2_tile_floats(int block_step, int bm_range);
+  bool bm3d2_supported(int block_step, int bm_range);
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
     float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap,
     float thsad = 0.0f, unsigned *stats = nullptr, bool pow2 = false, int athr = 0, float thr0 = 0.0f,

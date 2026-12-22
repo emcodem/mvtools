@@ -32,6 +32,11 @@ namespace mvc_slang_bm3d
     return (7 * block_step + 8 + 2 * bm_range) * (block_step + 8 + 2 * bm_range);
   }
 
+  bool bm3d2_supported(int block_step, int bm_range)
+  {
+    return block_step >= 1 && bm_range >= 1 && (7 * block_step + 8 + 2 * bm_range) * (block_step + 8) <= bm3d2_tile_cap;
+  }
+
   int bm3d2(cudaStream_t st, float *res_hi, float *res_lo, const float *src, int width, int height, int stride,
     float thr, int block_step, int bm_range, int radius, int ps_num, int ps_range, int group, bool remap, float thsad,
     unsigned *stats, bool pow2, int athr, float thr0, int min_dist, float thsad_dup)
@@ -43,24 +48,56 @@ namespace mvc_slang_bm3d
     // the variants with group admission: thSAD_nl, min_dist and thSAD_dup live there (without thSAD_nl every entry
     // passes the SAD check)
     const bool adm = thsad > 0.0f || min_dist > 1 || thsad_dup > 0.0f;
+    // the search tile; when it does not fit, the search-strip variants (_b): the window rows in strips of equal size
+    // (+- 1) that fit, th = tile rows of the largest strip
+    const int w = 2 * bm_range + 1, tw = 7 * s + 8 + 2 * bm_range;
+    const bool strip = bm3d2_tile_floats(s, bm_range) > bm3d2_tile_cap;
+    int th = s + 8 + 2 * bm_range;
+    if (strip)
+    {
+      if (!bm3d2_supported(s, bm_range))
+        return -4;
+      const int nmax = bm3d2_tile_cap / tw - s - 7, ns = (w + nmax - 1) / nmax;
+      th = (w + ns - 1) / ns + s + 7;
+    }
     const Bm3d2Args ba = { width, height, stride, thr, s, bm_range, radius, ps_num, ps_range, remap ? 1 : 0, nx, ny,
-      7 * s + 8 + 2 * bm_range, s + 8 + 2 * bm_range, thsad > 0.0f ? thsad : 3.0e38f, pow2 ? 1 : 0, athr,
+      tw, th, thsad > 0.0f ? thsad : 3.0e38f, pow2 ? 1 : 0, athr,
       thr0 > 0.0f ? thr0 : thr, min_dist, thsad_dup };
     mvg::Kernel k;
-    if (group == 8 && !stats)
-      k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_a) : MVG_KERNEL(k_bm3d2_basic_k8_a))
-              : (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t) : MVG_KERNEL(k_bm3d2_basic_k8));
-    else if (group == 16 && !stats)
-      k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_a) : MVG_KERNEL(k_bm3d2_basic_k16_a))
-              : (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t) : MVG_KERNEL(k_bm3d2_basic_k16));
-    else if (group == 8)
-      k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_a_s) : MVG_KERNEL(k_bm3d2_basic_k8_a_s))
-              : (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_s) : MVG_KERNEL(k_bm3d2_basic_k8_s));
-    else if (group == 16)
-      k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_a_s) : MVG_KERNEL(k_bm3d2_basic_k16_a_s))
-              : (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_s) : MVG_KERNEL(k_bm3d2_basic_k16_s));
+    if (!strip)
+    {
+      if (group == 8 && !stats)
+        k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_a) : MVG_KERNEL(k_bm3d2_basic_k8_a))
+                : (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t) : MVG_KERNEL(k_bm3d2_basic_k8));
+      else if (group == 16 && !stats)
+        k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_a) : MVG_KERNEL(k_bm3d2_basic_k16_a))
+                : (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t) : MVG_KERNEL(k_bm3d2_basic_k16));
+      else if (group == 8)
+        k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_a_s) : MVG_KERNEL(k_bm3d2_basic_k8_a_s))
+                : (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_s) : MVG_KERNEL(k_bm3d2_basic_k8_s));
+      else if (group == 16)
+        k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_a_s) : MVG_KERNEL(k_bm3d2_basic_k16_a_s))
+                : (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_s) : MVG_KERNEL(k_bm3d2_basic_k16_s));
+      else
+        return -4;
+    }
     else
-      return -4;
+    {
+      if (group == 8 && !stats)
+        k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_a_b) : MVG_KERNEL(k_bm3d2_basic_k8_a_b))
+                : (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_b) : MVG_KERNEL(k_bm3d2_basic_k8_b));
+      else if (group == 16 && !stats)
+        k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_a_b) : MVG_KERNEL(k_bm3d2_basic_k16_a_b))
+                : (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_b) : MVG_KERNEL(k_bm3d2_basic_k16_b));
+      else if (group == 8)
+        k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_a_s_b) : MVG_KERNEL(k_bm3d2_basic_k8_a_s_b))
+                : (radius ? MVG_KERNEL(k_bm3d2_basic_k8_t_s_b) : MVG_KERNEL(k_bm3d2_basic_k8_s_b));
+      else if (group == 16)
+        k = adm ? (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_a_s_b) : MVG_KERNEL(k_bm3d2_basic_k16_a_s_b))
+                : (radius ? MVG_KERNEL(k_bm3d2_basic_k16_t_s_b) : MVG_KERNEL(k_bm3d2_basic_k16_s_b));
+      else
+        return -4;
+    }
     const dim3 grid((nx + 7) / 8, (ny + 1) / 2);
     mvg::Args a;
     a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("src", src).val("a", ba);

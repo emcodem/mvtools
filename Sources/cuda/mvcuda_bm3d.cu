@@ -370,12 +370,13 @@ extern "C" void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrame
     return nullptr;
   if (p->engine == 2)
   {
-    // engine 2: basic step, planes on their own, group 8 / 16, a search tile that fits, positions in 13 bits
+    // engine 2: basic step, planes on their own, group 8 / 16, a search strip of one window row that fits, positions
+    // in 13 bits
     if (p->chroma || p->final_ || (p->group != 8 && p->group != 16) || f->width > 8192 || f->height > 8192)
       return nullptr;
     for (int q = 0; q < 3; ++q)
       if (p->sigma[q] > 0.0f
-        && mvc_slang_bm3d::bm3d2_tile_floats(p->block_step[q], p->bm_range[q]) > mvc_slang_bm3d::bm3d2_tile_cap)
+        && !mvc_slang_bm3d::bm3d2_supported(p->block_step[q], p->bm_range[q]))
         return nullptr;
   }
   if (!mvc::use_device())

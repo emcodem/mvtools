@@ -755,8 +755,11 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
     if (tf.width > 8192 || tf.height > 8192)
       env->ThrowError("CudaBM3D: engine 2 takes frames up to 8192 x 8192.");
     for (int i = 0; i < 3; ++i)
-      if ((7 * p.block_step[i] + 8 + 2 * p.bm_range[i]) * (p.block_step[i] + 8 + 2 * p.bm_range[i]) > 128 * 65 - 4096)
-        env->ThrowError("CudaBM3D: engine 2: block_step and bm_range too large (search tile of 16 references).");
+      // the search area of 16 references goes through a 4224-float tile, in horizontal strips when it is larger; one
+      // strip needs at least one window row: (7 * block_step + 8 + 2 * bm_range) * (block_step + 8) <= 4224
+      if ((7 * p.block_step[i] + 8 + 2 * p.bm_range[i]) * (p.block_step[i] + 8) > 128 * 65 - 4096)
+        env->ThrowError("CudaBM3D: engine 2: block_step and bm_range too large (one search strip of 16 references: "
+          "(7 * block_step + 8 + 2 * bm_range) * (block_step + 8) must be <= 4224).");
   }
   else
   {

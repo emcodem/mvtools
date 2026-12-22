@@ -51,8 +51,12 @@ CudaBM3D(clip, clip "ref", float[] "sigma", int[] "block_step", int[] "bm_range"
 | adaptive_thr | 0 | Engine 2 only. Hard threshold per group of N members, K = `group` (8 or 16). 0: the same threshold for every group (classic BM3D: the noise is the same on every coefficient of the orthonormal transform). 1: threshold x sqrt(N / K): sigma keeps its meaning for a full group, smaller groups get a lower threshold. 2: threshold x sqrt(N): sigma is tuned for a single block (radius=0, ps_num=1, bm_range=0 gives N = 1), then K and the radius can change without retuning. A detail common to the N members grows with sqrt(N) in the transform, so 1 and 2 cut detail at the same level in every group, and leave more noise in small groups; in 1 and 2 a group's estimates are also weighted by N / K, so small groups count less where groups overlap. On Gaussian noise (numpy model, each mode at its best sigma) 1 equals 0 when all groups are the same size and loses 0.6..1.0 dB PSNR when admission makes the sizes vary; it is meant for detail-sensitive tuning (GitHub discussion #6). |
 
 Missing per-plane values repeat the previous one. `group`, `kremap`, `thSAD_nl`, `stats`, `pow2`, `adaptive_thr`, `sigma_spatial`, `min_dist` and `thSAD_dup` with `engine=1` stop with an error. (`thSAD_nl` was `thSAD_group` in the 2026-12-12 test build, where it also tested the reference's temporal matches.)
-Engine 2 searches from a tile in group-shared memory, which limits bm_range by block_step: up to 26 / 24 / 22 / 21 /
-19 / 17 / 16 / 14 for block_step 1 .. 8 (a larger value stops with an error).
+Engine 2 searches from a tile in group-shared memory. Up to bm_range 26 / 24 / 22 / 21 / 19 / 17 / 16 / 14 for
+block_step 1 .. 8 the whole search area fits in one tile; above that the search area is scanned in horizontal strips
+(same result: the best `group` blocks by distance over the full search window). The strips reach bm_range 227 / 200 /
+177 / 158 / 140 / 125 / 112 / 100 for block_step 1 .. 8 (a larger value stops with an error). The spatial search time
+grows with (2 x bm_range + 1)^2: see "Speed and memory". The temporal search (ps_num, ps_range) does not depend on
+bm_range.
 
 Engine 2 lacks (for now): the `ref` clip (final / Wiener step) and `chroma=true`. The output is token frames: end the GPU part with `CudaDownload()`.
 
@@ -138,3 +142,6 @@ CudaDownload()                                # the frame count and rate of c
 - Device memory besides the token frames: about (4 * (2 * radius + 1) + 2) float copies of a frame, (8 * (2 * radius +
   1) + 2) with `ref`. HD 4:2:0, radius 1: about 170 MB; radius 3 with ref: about 500 MB.
 - `CUDABM3D_LOG=1` prints the device, the buffer size and every window restart to stderr.
+- Engine 2, bm_range (block_step 2, group 16, 960x540 4:2:0 16 bit, Vulkan, RTX 5090, whole script incl. source):
+  bm_range 16 / 24 / 32 / 64 = 147 / 117 / 91 / 38 fps with radius 0, 77 / 66 / 55 / 29 fps with radius 2
+  (ps_num 2, ps_range 1, thSAD_nl 100).
