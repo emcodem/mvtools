@@ -19,6 +19,11 @@ overlap with the GPU work of the other Prefetch threads, so they barely cost thr
 **Why stopped.** Below the 5 % go limit; not worth ~8 new kernels and the exactness risk. Not re-measured on the 5090
 (desk in use); a faster GPU makes the CPU frames relatively dearer, so re-check there before reopening.
 
+**5090 re-check (2026-12-22).** Same chain, 5 rounds, no core pinning: Dancers UHD 16x16 +22 % (120 -> 147 fps), 32x32
++17 % (163 -> 191 fps), ranges do not overlap; Sewpan 1080 16x16 +4.6 %, 8x8 +7.6 %; other HD cases +1..2 %. So on a
+fast GPU the CPU frames are the UHD bottleneck and the go limit is met there (upper bound; a GPU wide search costs GPU
+time). Reopening = user's decision.
+
 **Where.** profile\slices\STEP3_PLAN.md, profile\slices\step3\ (LOG.md, s3_measure.ps1, gain_box.csv, cpu_box.csv).
 
 ## E7. Fewer slice search kernels for CudaMAnalyse (2026-12-20 .. 12-21, stopped)
