@@ -1,10 +1,14 @@
 // Portable BM3D / V-BM3D kernel (basic step: hard thresholding; final step: Wiener filtering with a basic estimate as
 // the pilot, the k_bm3d2_final_* kernels), group sizes K = 8 and 16 as compile-time variants.
-// Copyright (c) 2026 mvtools authors. Licensed under the GNU General Public License v2 or later (see bm3d.slang for
-// the full notice). The algorithm follows the BM3D kernel of VapourSynth-BM3DCUDA (WolframRhodium, GPL v2+): its
-// reference grid, its block matching order (row-major spatial scan with the best K by (distance, scan index),
-// predictive temporal search around the ps_num best positions of the previous frame), the reference block forced in as
-// entry 0, hard thresholding with the weight 1 / (kept coefficients) and the aggregation into every member's own frame.
+// Copyright (c) 2026 mvtools authors. This program is free software; you can redistribute it and/or modify it under
+// the terms of the GNU General Public License as published by the Free Software Foundation; either version 2 of the
+// License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+// General Public License for more details.
+// The algorithm follows the BM3D kernel of VapourSynth-BM3DCUDA (WolframRhodium, GPL v2+): its reference grid, its
+// block matching order (row-major spatial scan with the best K by (distance, scan index), predictive temporal search
+// around the ps_num best positions of the previous frame), the reference block forced in as entry 0, hard thresholding
+// with the weight 1 / (kept coefficients) and the aggregation into every member's own frame.
 // What differs, by design: the code is new and written for group-shared memory instead of 8-lane warp teams (no wave
 // operations, no lane masks, workgroup barriers only, so it runs on any subgroup size), the 3rd-dimension transform is
 // an orthonormal Haar transform (any power-of-two group size), the 2-D transform an orthonormal DCT-8 (the threshold

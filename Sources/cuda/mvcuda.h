@@ -57,8 +57,8 @@ MVCUDA_API int mvcuda_selftest();
 #define MVCUDA_FEAT_NVENC (1u << 17)      // CudaNVENCAnalyse (NVIDIA encoder hardware)
 #define MVCUDA_FEAT_GNSEARCH (1u << 18)  // CudaMAnalyseP (mvcuda_gnsearch_token)
 #define MVCUDA_FEAT_BM3D (1u << 19)      // CudaBM3D (mvcuda_bm3d_*)
-#define MVCUDA_FEAT_BM3D2 (1u << 20)     // CudaBM3D engine 2 (the portable kernel, MvCudaBm3dParams.engine)
-#define MVCUDA_FEAT_BM3D1 (1u << 21)     // CudaBM3D engine 1 (the CUDA-only kernel; not in mvtools_gpu)
+#define MVCUDA_FEAT_BM3D2 (1u << 20)     // CudaBM3D engine 2 (the BM3D kernel, MvCudaBm3dParams.engine = 2)
+// (1u << 21): CudaBM3D engine 1 in earlier releases (removed)
 #define MVCUDA_FEAT_MD3D (1u << 22)      // CudaMDegrain3D (mvcuda_md3d_*)
 MVCUDA_API unsigned mvcuda_features(void);
 
@@ -795,9 +795,10 @@ MVCUDA_API int mvcuda_splat_ctx_candidates(void *ctx, int c, const float *fwd, i
 // Optional exports (feature MVCUDA_FEAT_BM3D): a library without them has no CudaBM3D.
 // A context holds the frames of a temporal window as float planes (source and reference clip, slot = frame % window),
 // the estimates of one centre frame and window accumulators (one per output frame being summed). The float conversion
-// equals AviSynth+ ConvertBits(32) (range: full_range), the output ConvertBits(bits) after the temporal aggregation of
-// VapourSynth-BM3DCUDA (VAggregate). Every call except create / free runs on a leased stream and returns once its work
-// has finished; 0, -1 no device, -2 CUDA error, -4 bad arguments, MVCUDA_TOKEN_GONE when an input token was evicted.
+// equals AviSynth+ ConvertBits(32) (range: full_range), the output ConvertBits(bits) after the temporal aggregation
+// (estimates and weights summed over the window, then divided). Every call except create / free runs on a leased
+// stream and returns once its work has finished; 0, -1 no device, -2 CUDA error, -4 bad arguments, MVCUDA_TOKEN_GONE
+// when an input token was evicted.
 typedef struct
 {
   float sigma[3];     // as given (8-bit scale); 0: the plane is not processed (copied)
@@ -805,22 +806,22 @@ typedef struct
   int radius;         // 0..16
   int chroma;         // CBM3D (4:4:4): block matching on luma, all planes in one group
   int final_;         // the reference clip is given (Wiener step)
-  int extractor_exp;  // 0: off, else pre-rounding to 2^extractor_exp (deterministic sums)
+  int extractor_exp;  // not used (engine 1's pre-rounding of its sums; the kernel's sums are deterministic)
   int full_range;     // the clip's range for the float conversion
-  int engine;         // 0 / 1: the upstream kernel; 2: the portable kernel (basic step, no chroma group)
-  int group;          // engine 2: members per group, 8 or 16
-  int remap;          // engine 2: every member into the centre frame at the reference position
-  float thsad_nl;     // engine 2: admission of non-local members, SAD of an 8x8 member against the reference (8-bit scale, any depth); 0: off
-  int pow2;           // engine 2 with thsad_nl: 1 = the admitted members cut to the largest power of two (before
+  int engine;         // 2 (the BM3D kernel); create fails with any other value (engine 1 was removed)
+  int group;          // members per group, 8 or 16
+  int remap;          // every member into the centre frame at the reference position
+  float thsad_nl;     // admission of non-local members, SAD of an 8x8 member against the reference (8-bit scale, any depth); 0: off
+  int pow2;           // with thsad_nl: 1 = the admitted members cut to the largest power of two (before
                       // 2026-12-15), 0 = every admitted member
-  int athr;           // engine 2: adaptive_thr, the hard threshold per group of n members (full group: group): 0 fixed,
+  int athr;           // adaptive_thr, the hard threshold per group of n members (full group: group): 0 fixed,
                       // 1 times sqrt(n / group), 2 times sqrt(n); 1 / 2 also weight the group's estimates by n / group
-  float sigma_spatial[3]; // engine 2: sigma of the hard threshold on the group-mean slice of the 3rd-dimension
+  float sigma_spatial[3]; // sigma of the hard threshold on the group-mean slice of the 3rd-dimension
                       // transform (8-bit scale as sigma); the other slices use sigma. Set it equal to sigma for the
                       // classic rule
-  int min_dist;       // engine 2: members of one frame at least this far apart (max(|dx|, |dy|), samples); the
+  int min_dist;       // members of one frame at least this far apart (max(|dx|, |dy|), samples); the
                       // reference's temporal matches are never removed; 0 / 1: off
-  float thsad_dup;    // engine 2, radius > 0: temporal matches of the reference with an 8x8 SAD against it at or below
+  float thsad_dup;    // radius > 0: temporal matches of the reference with an 8x8 SAD against it at or below
                       // this (8-bit scale) are demoted behind every other match (kept only while the group has room); 0: off
 } MvCudaBm3dParams;
 // a new context for frames of format f (device memory allocated here); nullptr on failure. bytes (or null): its size
@@ -837,10 +838,10 @@ MVCUDA_API int mvcuda_bm3d_centre(void *ctx, int compute, const int *slots, int 
 // copied from src (a token of the source frame; 0 when every plane is processed)
 MVCUDA_API int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsigned long long producer, int frame,
   MvCudaTokenHeader *out);
-// Statistics of the group building (engine 2; optional export, absent in older libraries). out null: from now on every
+// Statistics of the group building (optional export, absent in older libraries). out null: from now on every
 // computed centre frame collects them (call before the first mvcuda_bm3d_centre). out given: the counters of the last
 // computed centre frame, out[plane * MVCUDA_BM3D_NSTAT + i], 0 for planes not processed; i: MVCUDA_BM3D_ST_*.
-// -4 when the context is not engine 2 or collection is off.
+// -4 when collection is off.
 #define MVCUDA_BM3D_NSTAT 20
 #define MVCUDA_BM3D_ST_REFS 0      // references (blocks on the block_step grid)
 #define MVCUDA_BM3D_ST_LISTED 1    // valid entries of the matched lists (group size before the admission)

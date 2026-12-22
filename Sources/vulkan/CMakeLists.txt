@@ -66,11 +66,10 @@ endforeach()
 # headers and shared sources the units include (host-only copies next to the units that include them)
 set(_host_headers mvcuda_splat.cuh mvcuda_splat_me.cuh mvcuda_splat_mo.cuh mvcuda_splat_ctx.cuh
   mvcuda_analyse.cu mvcuda_super.cu mvcuda_recalc.cu mvcuda_flow.cu mvcuda_refine.cuh
-  mvc_slang_prelude_search.h mvc_slang_prelude_nnedi3.h mvcuda_nvenc_vec.cu mvcuda_nvof_vec.cu mvc_slang_prelude_bm3d.h)
+  mvc_slang_prelude_search.h mvc_slang_prelude_nnedi3.h mvcuda_nvenc_vec.cu mvcuda_nvof_vec.cu)
 # units: device frames and pools, SplatFps (both variants) and the Slang launchers of SplatFps
 # + the frame pipeline and the search (QTGMC chain) + the encoder motion estimation and the optical flow accelerator (the
-# pictures reach the hardware through mvtools_nvhw, mvg_nvhw.cpp) + CudaBM3D (engine 2; the engine 1 kernel is
-# CUDA-only)
+# pictures reach the hardware through mvtools_nvhw, mvg_nvhw.cpp) + CudaBM3D / CudaMDegrain3D
 file(GLOB _launchers RELATIVE "${_cuda_dir}" CONFIGURE_DEPENDS "${_cuda_dir}/mvcuda_*_slang.cu")
 set(_host_units mvcuda.cu mvcuda_core.cu mvcuda_frames.cu mvcuda_splat.cu mvcuda_splat_fast.cu mvcuda_splat_exact.cu
   mvcuda_resample.cu mvcuda_conv.cu mvcuda_temporal.cu mvcuda_merge.cu mvcuda_kobs.cu mvcuda_nnedi3.cu mvcuda_comp.cu

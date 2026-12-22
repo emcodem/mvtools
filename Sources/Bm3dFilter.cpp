@@ -16,26 +16,27 @@
 // input: no search in the neighbour frames, each takes the blocks at the ps_num seed positions (the best matches of
 // the previous frame; with ps_num = 1 the reference block's own position).
 //
-// Engine switch (engine = 2, CUDA and Vulkan): the portable kernel (basic and final step, chroma = true too) with
-// group = 8 / 16 members and kremap = 1 (every member's estimate into the centre frame: the reference's temporal
-// matches at the reference position, the other members at their own position) instead of the upstream kernel; sigma keeps the upstream kernel's strength. thSAD_nl > 0 (engine 2
-// only) admits a non-local member (a same-frame match, or a neighbour-frame match that comes from one) only when
-// its 8x8 SAD against the reference is below it (8-bit scale, any bit depth; list order kept, group cut to a power
-// of two); the reference's own temporal matches always stay. 0 = off.
-// Engine 2 also: sigma_spatial (per plane as sigma, default = sigma) is the threshold of the group-mean slice of the
+// The kernel (CUDA and Vulkan library alike; basic and final step, chroma = true too) works with group = 8 / 16
+// members; kremap = 1 puts every member's estimate into the centre frame (the reference's temporal matches at the
+// reference position, the other members at their own position). sigma has the strength of the upstream BM3D kernel
+// (VapourSynth-BM3DCUDA). engine: 2 (the default) is this kernel; engine = 1 (the earlier port of the upstream kernel,
+// removed) stops with an error; extractor_exp (that port's deterministic summation) is accepted and has no effect, the
+// sums of this kernel are deterministic. thSAD_nl > 0 admits a non-local member (a same-frame match, or a
+// neighbour-frame match that comes from one) only when its 8x8 SAD against the reference is below it (8-bit scale,
+// any bit depth; list order kept); the reference's own temporal matches always stay. 0 = off.
+// sigma_spatial (per plane as sigma, default = sigma) is the threshold of the group-mean slice of the
 // 3rd-dimension transform (the other slices keep sigma). min_dist > 1: members of one frame at least min_dist samples
 // apart (max(|dx|, |dy|)): same-frame candidates closer to the reference are not matched, and a non-local member
 // closer to an earlier member of its frame leaves the group; the reference's temporal matches always stay. 0 / 1 =
 // off. thSAD_dup > 0 (radius > 0): temporal matches of the reference with an 8x8 SAD against it at or below thSAD_dup
 // (8-bit scale; likely fallback copies of the reference in a motion-compensated input) are demoted behind every
 // other match, so they stay only while the group has room. 0 = off.
-// Final step (ref, engine 2): the groups are found on ref (the basic estimate: matching, thSAD_nl, min_dist and
-// thSAD_dup compare ref's blocks), ref's 3-D spectrum is the pilot of a Wiener filter on the clip's blocks at the same
-// positions (sigma 0.75 x sigma on the orthonormal transform, as engine 1's final step), weight 1 / (sum of the squared
-// gains of the group). sigma_spatial and adaptive_thr do not apply; stats count as in the basic step, kept stays 0.
-// Engine 1 has the roles of clip and ref swapped against upstream (it matches on the clip and filters ref); engine 2
-// follows upstream.
-// chroma = true (engine 2, YUV 4:4:4, as engine 1 and upstream): the groups are found on Y only (block matching,
+// Final step (ref): the groups are found on ref (the basic estimate: matching, thSAD_nl, min_dist and thSAD_dup
+// compare ref's blocks), ref's 3-D spectrum is the pilot of a Wiener filter on the clip's blocks at the same positions
+// (sigma 0.75 x sigma on the orthonormal transform, the upstream kernel's final-step strength), weight 1 / (sum of the
+// squared gains of the group). sigma_spatial and adaptive_thr do not apply; stats count as in the basic step, kept
+// stays 0. The roles of clip and ref are those of upstream.
+// chroma = true (YUV 4:4:4, as upstream): the groups are found on Y only (block matching,
 // thSAD_nl, min_dist, thSAD_dup; final step: on ref's Y), and U and V take their blocks at the same positions as
 // their own groups: each plane is filtered with its own sigma / sigma_spatial (basic: hard threshold; final: Wiener
 // with that plane's ref spectrum as pilot) and its own aggregation weight. The matching parameters (block_step,
@@ -46,7 +47,7 @@
 // stats with chroma = true: one set of counters for the groups, as BM3D_Y_* (kept: Y's coefficients); no U / V
 // properties.
 //
-// stats = true (engine 2): every output frame gets the statistics of the group building of its centre frame as frame
+// stats = true: every output frame gets the statistics of the group building of its centre frame as frame
 // properties, per processed plane P (Y, U, V), counted over the reference blocks: BM3D_P_refs (references),
 // BM3D_P_listed (matched list entries), BM3D_P_admitted (entries admitted by thSAD_nl, before the power-of-two cut),
 // BM3D_P_members (members filtered), BM3D_P_groups (array: groups of 1, 2, 4, 8, 16 members), BM3D_P_kept (3-D
@@ -654,7 +655,7 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   if (!plane_array(args[7], 4, p.ps_range, as_i))
     env->ThrowError("CudaBM3D: \"ps_range\" takes up to 3 values.");
   p.chroma = args[8].AsBool(false) ? 1 : 0;
-  p.extractor_exp = args[9].AsInt(0);
+  // args[9] extractor_exp: accepted for scripts written for engine 1, no effect (see the top of this file)
   p.final_ = ref ? 1 : 0;
   for (int i = 0; i < 3; ++i)
   {
@@ -673,8 +674,6 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   }
   if (p.radius < 0 || p.radius > 16)
     env->ThrowError("CudaBM3D: \"radius\" must be in range [0, 16].");
-  if (p.extractor_exp < 0)
-    env->ThrowError("CudaBM3D: \"extractor_exp\" must be non-negative.");
   if (p.chroma && (tf.planes != 3 || tf.x_ratio_uv != 1 || tf.y_ratio_uv != 1))
     env->ThrowError("CudaBM3D: chroma=true needs a YUV 4:4:4 clip.");
   if (tf.planes == 1)
@@ -711,31 +710,30 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   }
   else if (mc_centre_only)
     env->ThrowError("CudaBM3D: \"mc_centre_only\" needs mc_interleaved=true.");
-  // hidden engine switch (see the top of this file)
-  p.engine = args[12].AsInt(1);
+  // engine: 2 is the only one (see the top of this file)
+  p.engine = args[12].AsInt(2);
+  if (p.engine == 1)
+    env->ThrowError("CudaBM3D: engine 1 was removed; engine 2 (the default) is the BM3D implementation now (basic "
+      "and final step, chroma=true, CUDA and Vulkan). Leave out \"engine\" or set engine=2.");
+  if (p.engine != 2)
+    env->ThrowError("CudaBM3D: \"engine\" must be 2.");
+  if (!g.has_feature(MVCUDA_FEAT_BM3D2))
+    env->ThrowError("CudaBM3D: the GPU library loaded is of another release (no engine 2).");
   p.group = args[13].AsInt(8);
   p.remap = args[14].AsInt(0);
   const int thsad_nl = args[15].AsInt(0);
   if (thsad_nl < 0)
     env->ThrowError("CudaBM3D: \"thSAD_nl\" must be >= 0.");
-  if (thsad_nl > 0 && p.engine != 2)
-    env->ThrowError("CudaBM3D: \"thSAD_nl\" needs engine=2.");
   p.thsad_nl = static_cast<float>(thsad_nl);
   p.pow2 = args[17].AsBool(false) ? 1 : 0;
-  if (p.pow2 && p.engine != 2)
-    env->ThrowError("CudaBM3D: \"pow2\" needs engine=2.");
   p.athr = args[18].AsInt(0);
   if (p.athr < 0 || p.athr > 2)
     env->ThrowError("CudaBM3D: \"adaptive_thr\" must be 0, 1 or 2.");
-  if (p.athr && p.engine != 2)
-    env->ThrowError("CudaBM3D: \"adaptive_thr\" needs engine=2.");
   // sigma_spatial: per plane as sigma; missing values repeat the last one; not given: sigma
   if (args[19].Defined())
   {
     if (!plane_array(args[19], 3.0f, p.sigma_spatial, as_f))
       env->ThrowError("CudaBM3D: \"sigma_spatial\" takes up to 3 values.");
-    if (p.engine != 2)
-      env->ThrowError("CudaBM3D: \"sigma_spatial\" needs engine=2.");
     for (int i = 0; i < 3; ++i)
       if (!(p.sigma_spatial[i] > 0.0f))
         env->ThrowError("CudaBM3D: \"sigma_spatial\" must be above 0.");
@@ -746,44 +744,24 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   p.min_dist = args[20].AsInt(0);
   if (p.min_dist < 0 || p.min_dist > 64)
     env->ThrowError("CudaBM3D: \"min_dist\" must be 0 to 64.");
-  if (p.min_dist > 1 && p.engine != 2)
-    env->ThrowError("CudaBM3D: \"min_dist\" needs engine=2.");
   const int thsad_dup = args[21].AsInt(0);
   if (thsad_dup < 0)
     env->ThrowError("CudaBM3D: \"thSAD_dup\" must be >= 0.");
-  if (thsad_dup > 0 && p.engine != 2)
-    env->ThrowError("CudaBM3D: \"thSAD_dup\" needs engine=2.");
   p.thsad_dup = static_cast<float>(thsad_dup);
   const bool stats = args[16].AsBool(false);
-  if (stats && (p.engine != 2 || !g.bm3d_stats))
-    env->ThrowError(p.engine != 2 ? "CudaBM3D: \"stats\" needs engine=2."
-      : "CudaBM3D: the GPU library loaded has no statistics (\"stats\"); it is of another release.");
-  if (p.engine != 1 && p.engine != 2)
-    env->ThrowError("CudaBM3D: \"engine\" must be 1 or 2.");
-  if (p.engine == 2)
-  {
-    if (!g.has_feature(MVCUDA_FEAT_BM3D2))
-      env->ThrowError("CudaBM3D: the GPU library loaded has no engine 2.");
-    if (p.group != 8 && p.group != 16)
-      env->ThrowError("CudaBM3D: \"group\" must be 8 or 16.");
-    if (p.remap < 0 || p.remap > 1)
-      env->ThrowError("CudaBM3D: \"kremap\" must be 0 or 1.");
-    if (tf.width > 8192 || tf.height > 8192)
-      env->ThrowError("CudaBM3D: engine 2 takes frames up to 8192 x 8192.");
-    for (int i = 0; i < (p.chroma ? 1 : 3); ++i) // chroma: the matching parameters of Y only
-      // the search area of 16 references goes through a 4224-float tile, in horizontal strips when it is larger; one
-      // strip needs at least one window row: (7 * block_step + 8 + 2 * bm_range) * (block_step + 8) <= 4224
-      if ((7 * p.block_step[i] + 8 + 2 * p.bm_range[i]) * (p.block_step[i] + 8) > 128 * 65 - 4096)
-        env->ThrowError("CudaBM3D: engine 2: block_step and bm_range too large (one search strip of 16 references: "
-          "(7 * block_step + 8 + 2 * bm_range) * (block_step + 8) must be <= 4224).");
-  }
-  else
-  {
-    if (p.group != 8 || p.remap != 0)
-      env->ThrowError("CudaBM3D: \"group\" and \"kremap\" need engine=2.");
-    if (!g.has_feature(MVCUDA_FEAT_BM3D1))
-      env->ThrowError("CudaBM3D: engine 1 (the default) runs on the CUDA library only; the GPU library loaded "
-        "(mvtools_gpu, Vulkan) has engine=2.");
-  }
+  if (stats && !g.bm3d_stats)
+    env->ThrowError("CudaBM3D: the GPU library loaded has no statistics (\"stats\"); it is of another release.");
+  if (p.group != 8 && p.group != 16)
+    env->ThrowError("CudaBM3D: \"group\" must be 8 or 16.");
+  if (p.remap < 0 || p.remap > 1)
+    env->ThrowError("CudaBM3D: \"kremap\" must be 0 or 1.");
+  if (tf.width > 8192 || tf.height > 8192)
+    env->ThrowError("CudaBM3D: frames up to 8192 x 8192.");
+  for (int i = 0; i < (p.chroma ? 1 : 3); ++i) // chroma: the matching parameters of Y only
+    // the search area of 16 references goes through a 4224-float tile, in horizontal strips when it is larger; one
+    // strip needs at least one window row: (7 * block_step + 8 + 2 * bm_range) * (block_step + 8) <= 4224
+    if ((7 * p.block_step[i] + 8 + 2 * p.bm_range[i]) * (p.block_step[i] + 8) > 128 * 65 - 4096)
+      env->ThrowError("CudaBM3D: block_step and bm_range too large (one search strip of 16 references: "
+        "(7 * block_step + 8 + 2 * bm_range) * (block_step + 8) must be <= 4224).");
   return new CudaBM3D(child, ref, p, tf, mc, !mc_centre_only, stats);
 }

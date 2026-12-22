@@ -1,5 +1,5 @@
-// Host launchers of the Slang CudaBM3D conversion / aggregation kernels (see mvcuda_bm3d_slang.h), written against the
-// mvg launch layer. This file is compiled with -fmad=false (CMakeLists.txt): the float steps stay in source order.
+// Host launchers of the Slang CudaBM3D / CudaMDegrain3D conversion kernels (see mvcuda_bm3d_slang.h), written against
+// the mvg launch layer. This file is compiled with -fmad=false (CMakeLists.txt): the float steps stay in source order.
 #include "mvcuda_bm3d_slang.h"
 
 #include <cstdint>
@@ -22,13 +22,6 @@ namespace mvc_slang_bm3d
     const dim3 grid((w + 127) / 128, h);
     return mvg::dispatch(bytes == 1 ? MVG_KERNEL(k_bm3d_to_float_u8) : MVG_KERNEL(k_bm3d_to_float_u16), grid, dim3(128),
              st, a) == cudaSuccess ? 0 : -2;
-  }
-
-  int add(cudaStream_t st, float *dst, const float *src, int n)
-  {
-    mvg::Args a;
-    a.rw("dst", dst).ro("src", src).val("n", n);
-    return mvg::dispatch(MVG_KERNEL(k_bm3d_add), dim3((n + 255) / 256), dim3(256), st, a) == cudaSuccess ? 0 : -2;
   }
 
   int from_float(cudaStream_t st, int bytes, const float *acc, int stride, int h_plane, void *dst, int dst_pitch, int w,

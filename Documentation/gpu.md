@@ -450,9 +450,9 @@ source frame); those are uploaded.
 
 ### CudaBM3D
 
-BM3D / V-BM3D denoising (the kernel of VapourSynth-BM3DCUDA) with the float conversion and the temporal aggregation
-built in; GPU only (no CPU path, CUDA library only for now). Normal or token frames in, token frames out. Parameters and
-details: [cudabm3d.md](cudabm3d.md).
+BM3D / V-BM3D denoising (block matching and strength as VapourSynth-BM3DCUDA, own kernel) with the float conversion and
+the temporal aggregation built in; GPU only (no CPU path), CUDA and Vulkan library. Normal or token frames in, token
+frames out. Parameters and details: [cudabm3d.md](cudabm3d.md).
 
 Motion-compensated neighbours: interleave the compensated neighbours around the source and make one call,
 `Interleave(bc3, bc2, bc1, c, fc1, fc2, fc3).CudaBM3D(radius=3, ps_num=1, ps_range=1, mc_interleaved=true)`; it

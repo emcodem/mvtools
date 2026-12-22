@@ -1,7 +1,7 @@
-// CudaBM3D's conversions and temporal aggregation around the BM3D kernel (bm3d.slang), launched by
+// CudaBM3D's (and CudaMDegrain3D's) conversions around the BM3D kernel (bm3d2.slang), launched by
 // Sources/cuda/mvcuda_bm3d_io_slang.cu, which is compiled with -fmad=false: every float step below is rounded on its own
-// (explicit fma only where the original has one), so the results equal AviSynth+ ConvertBits(32) before the kernel,
-// the VapourSynth-BM3DCUDA temporal aggregation (VAggregate) after it, and ConvertBits(bits) (its AVX2 path) at the end.
+// (explicit fma only where the original has one), so the results equal AviSynth+ ConvertBits(32) before the kernel
+// and ConvertBits(bits) (its AVX2 path) after the aggregation (estimate / weight).
 //
 // Float planes: rows of `stride` floats; frames: planes of 8..16-bit samples (pitch in samples), each plane its own
 // buffer (plane starts of device frames are 256-byte aligned).
@@ -34,17 +34,7 @@ void k_bm3d_to_float_u16(uint3 tid : SV_DispatchThreadID, uniform StructuredBuff
     to_float<uint16_t>(int(tid.x), int(tid.y), src, src_pitch, dst, stride, w, h, off_i, mul, doff);
 }
 
-// accumulator += estimate (VAggregate sums the centres' slices in order into a zeroed buffer)
-[shader("compute")] [numthreads(256, 1, 1)]
-void k_bm3d_add(uint3 tid : SV_DispatchThreadID, uniform RWStructuredBuffer<float> dst,
-    uniform StructuredBuffer<float> src, uniform int n)
-{
-    const int i = int(tid.x);
-    if (i < n)
-        dst[i] = dst[i] + src[i];
-}
-
-// value = estimate / weight (VAggregate), then AviSynth+ ConvertBits float -> 8..16 bit as its AVX2 path does it:
+// value = estimate / weight, then AviSynth+ ConvertBits float -> 8..16 bit as its AVX2 path does it:
 // (v - src_offset) [luma limited only], fma with mul and dst_offset + 0.5, clamp in float, truncate
 void from_float<T : IPix>(int x, int y, StructuredBuffer<float> acc, int stride, int h_plane, RWStructuredBuffer<T> dst,
     int dst_pitch, int w, int h, int sub, float soff, float mul, float doff_round, float maxv)
