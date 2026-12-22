@@ -298,7 +298,7 @@ Then a new pre-release for DTL (CUDA arch 61).
   from cleaner ranking, not from fewer 1-sample neighbours; 52 -> 43 fps), c2f1de0 item 2g `bm_metric` 1 /
   `bm_alpha` (gradient-weighted distance; alone on the thSAD_nl curve, small gain only with min_dist 2 or bm_ref mode
   2; about -40 % fps; default off). Results and scripts profile\bm3d\e2b (BM_REF_RESULTS.md, BM_METRIC_RESULTS.md).
-  Open, user: bm_ref_mode default 1 or 2; keep 2g or drop it.
+  User 12-22: bm_ref_mode default 2; bm_metric stays (off) until DTL says whether it helps on his material, else drop.
 - Open, user to decide: thSAD_group in engine 2 + engine 2 public with group 16 (proposed next step); MDegrain4D
   (proposed: park); separate spatial / temporal sigma and same-frame matches in CudaMDegrain3D (#59); separate error
   codes per failure site; tests with predictor-clip vectors as DTL uses them (slang-port DTL item 15); our doc

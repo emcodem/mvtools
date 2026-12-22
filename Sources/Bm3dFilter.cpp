@@ -48,12 +48,12 @@
 // properties.
 //
 // bm_ref (basic step only, not with ref): a block-matching reference clip of the clip's format, size and frame count
-// (e.g. a temporally denoised version of the clip; with mc_interleaved the same interleaved layout). bm_ref_mode 1
-// (default): the reference block of every matching distance is read from bm_ref, the spatial and temporal candidates
+// (e.g. a temporally denoised version of the clip; with mc_interleaved the same interleaved layout). bm_ref_mode 1:
+// the reference block of every matching distance is read from bm_ref, the spatial and temporal candidates
 // from the clip; ranking, thSAD_nl and thSAD_dup use these distances (bm_ref block against clip blocks: no noise on the
 // reference side, so the SADs are lower than clip against clip; the reference position itself counts as distance 0,
-// so it stays the first seed of the temporal search). bm_ref_mode 2: reference and candidates from bm_ref
-// (as the final step matches on ref). The 3-D transform, threshold and aggregation use the clip's blocks only.
+// so it stays the first seed of the temporal search). bm_ref_mode 2 (default): reference and candidates
+// from bm_ref (as the final step matches on ref). The 3-D transform, threshold and aggregation use the clip's blocks only.
 // chroma = true: bm_ref's Y. The bm_ref kernels always use the admission path (as chroma = true).
 //
 // bm_metric 1 (default 0): a shift-sensitive matching distance. Every distance adds bm_alpha (default 0.5) x a
@@ -770,7 +770,7 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   // bm_ref: block-matching reference of the basic step (see the top of this file); it takes the reference clip's place
   // in the GPU context (converted like ref, p.final_ stays 0)
   PClip bm_ref = args[22].Defined() ? args[22].AsClip() : nullptr;
-  p.bm_ref = bm_ref ? args[23].AsInt(1) : 0;
+  p.bm_ref = bm_ref ? args[23].AsInt(2) : 0;
   if (!bm_ref && args[23].Defined())
     env->ThrowError("CudaBM3D: \"bm_ref_mode\" needs \"bm_ref\".");
   if (bm_ref)
