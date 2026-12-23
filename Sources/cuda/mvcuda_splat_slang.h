@@ -33,7 +33,8 @@ namespace mvc_slang
   // plane layout only: wgt false: without the weight plane; cs 1: chroma planes of the even columns; sk.bit != 0:
   // no colour where the map unused says the mix does not take this build
   void splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, Field fp, Field fn,
-    float *acc, bool wgt, int cs, const unsigned *unused, ColSkip sk);
+    float *acc, bool wgt, int cs, const unsigned *unused, ColSkip sk, const float *Pc, const float *Nc, int cw,
+    int ch);
   // Duplicate candidates of a looked-up set: the table of first copies, REP_INTS ints per refinement strip (REP_W x
   // REP_H ME pixels, row-major): entry c = the lowest candidate with the vectors of c over the strip + apron (lead_x,
   // lead_y: more to the left and to the top). A strip of a copy is not refined; the readers of the refined planes
@@ -93,11 +94,12 @@ namespace mvc_slang
     unsigned none, const unsigned *key, const unsigned *idx, float *acc);                                              \
   void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *accw, int vec, const float *P,         \
     const float *N, int w, int h, float d, const float *coarser, int cw, int ch, int clamp, float hole, float *out,   \
-    int ow, int oh, int ox, int oy);                                                                                   \
+    int ow, int oh, int ox, int oy, const float *Pc = nullptr, const float *Nc = nullptr);                            \
   void norm_mix(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *P, const float *N,                  \
     const float *coarser, const float *acc2, const float *P2, const float *N2, const float *coarser2, int vec, int w, \
     int h, float d, int cw, int ch, float hole, float *out, int ow, int oh, int ox, int oy, const float *e, int mw,  \
-    int mh, mvc_slang::BlendArgs a, void *codes, mvc_slang::CodeFmt f, int code_planes, int cs);                    \
+    int mh, mvc_slang::BlendArgs a, void *codes, mvc_slang::CodeFmt f, int code_planes, int cs, const float *Pc,    \
+    const float *Nc, const float *Pc2, const float *Nc2);                                                              \
   void blend_err(dim3 g, dim3 b, cudaStream_t st, const float *fP, const float *fN, int mw, int mh, float *e);     \
   void blend_unused(dim3 g, dim3 b, cudaStream_t st, const float *e, int mw, int mh, mvc_slang::BlendArgs a,        \
     unsigned *unused); /* fast variant */                                                                              \

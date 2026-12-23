@@ -177,16 +177,18 @@ void ordered(dim3 g, dim3 b, cudaStream_t st, const float *pic, int w, int h, mv
 
 void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *accw, int vec, const float *P,
   const float *N, int w, int h, float d, const float *coarser, int cw, int ch, int clamp, float hole, float *out, int ow,
-  int oh, int ox, int oy)
+  int oh, int ox, int oy, const float *Pc, const float *Nc)
 {
   // accw: the accumulator whose weight plane counts (plane layout only; interleaved cells carry their own)
+  // Pc / Nc not null: P / N are low-pass pyramid levels and these the next coarser ones (cw x ch, as coarser)
   mvg::Args a;
   a.ro("acc", acc);
   if (!vec)
     a.ro("accw", accw);
   a.ro("P", P).ro("N", N).val("w", w).val("h", h).val("d", d)
     .ro("coarser", coarser ? coarser : acc).val("has_c", coarser ? 1 : 0).val("cw", cw).val("ch", ch)
-    .val("clamp", clamp).val("hole", hole).rw("out", out).val("ow", ow).val("oh", oh).val("ox", ox).val("oy", oy);
+    .val("clamp", clamp).val("hole", hole).rw("out", out).val("ow", ow).val("oh", oh).val("ox", ox).val("oy", oy)
+    .ro("Pc", Pc ? Pc : P).ro("Nc", Pc ? Nc : N).val("lows", Pc ? 1 : 0);
 #if SPLAT_SL_EXACT
   (void)vec;
   mvg::dispatch(SPLK(k_norm), g, b, st, a);
@@ -199,8 +201,10 @@ void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *accw, 
 void norm_mix(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *P, const float *N, const float *coarser,
   const float *acc2, const float *P2, const float *N2, const float *coarser2, int vec, int w, int h, float d, int cw,
   int ch, float hole, float *out, int ow, int oh, int ox, int oy, const float *e, int mw, int mh, mvc_slang::BlendArgs ba,
-  void *codes, mvc_slang::CodeFmt f, int code_planes, int cs)
+  void *codes, mvc_slang::CodeFmt f, int code_planes, int cs, const float *Pc, const float *Nc, const float *Pc2,
+  const float *Nc2)
 {
+  // Pc .. Nc2 not null: P .. N2 are low-pass pyramid levels and these the next coarser ones (cw x ch, as coarser)
   // without code planes the code buffers are never written (bound to out, which is there)
   unsigned char *cb = code_planes ? (unsigned char *)codes : (unsigned char *)out;
   float *fo = out ? out : (float *)cb;
@@ -212,6 +216,8 @@ void norm_mix(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *P,
     .val("code_planes", code_planes);
   if (!vec)
     a.val("cs", cs); // the chroma column shift of the plane layout
+  a.ro("Pc", Pc ? Pc : P).ro("Nc", Pc ? Nc : N).ro("Pc2", Pc ? Pc2 : P2).ro("Nc2", Pc ? Nc2 : N2)
+    .val("lows", Pc ? 1 : 0);
   mvg::dispatch(vec ? SPLK(k_norm_mix_v) : SPLK(k_norm_mix), g, b, st, a);
 }
 

@@ -158,6 +158,9 @@ namespace SPLAT_NS
     // (luma always; chroma too where k_s11 only takes a sample through: 4:4:4, left siting without vertical
     // subsampling), k_s11 makes the rest from dout_; 0: k_s11 makes all three
     bool fused_ = false;
+    bool lows_ = false; // the source pyramids hold low-pass levels, not bands (the two-build pass)
+    // the second pyramid's buffer then starts at level 1: its level 0 is the main pyramid's
+    int pyr2_first() const { return lows_ ? 1 : 0; }
     int code_planes_ = 0;
     unsigned char *codes_ = nullptr; // Y, U, V codes of one picture (in or out), packed as cf_ says
     float *tmp_ = nullptr, *vf_ = nullptr, *vb_ = nullptr, *dg_ = nullptr, *dout_ = nullptr;
@@ -238,7 +241,7 @@ namespace SPLAT_NS
       mvc::dev_free(s.B, sizeof(float) * np);
       mvc::dev_free(s.pyr, sizeof(float) * BS_.pyr_floats());
       if (blend_)
-        mvc::dev_free(s.pyr2, sizeof(float) * BS2_.pyr_floats());
+        mvc::dev_free(s.pyr2, sizeof(float) * BS2_.pyr_floats(pyr2_first()));
     }
     void free_fld(Fld &f)
     {
@@ -365,6 +368,7 @@ namespace SPLAT_NS
         return;
 #ifndef SPLAT_EXACT
       fused_ = blend_ && blend_fusable(BS_, BS2_);
+      lows_ = fused_;
 #endif
       if (fused_)
         code_planes_ = cf_.sub_h == 0 && (cf_.sub_w == 0 || !cf_.centre) ? 3 : 1;
@@ -467,7 +471,7 @@ namespace SPLAT_NS
         s.B = (float *)mvc::dev_alloc(sizeof(float) * np);
         s.pyr = (float *)mvc::dev_alloc(sizeof(float) * BS_.pyr_floats());
         if (blend_)
-          s.pyr2 = (float *)mvc::dev_alloc(sizeof(float) * BS2_.pyr_floats());
+          s.pyr2 = (float *)mvc::dev_alloc(sizeof(float) * BS2_.pyr_floats(pyr2_first()));
         if (!s.A || !s.B || !s.pyr || (blend_ && !s.pyr2))
         {
           free_src(s);
@@ -493,7 +497,11 @@ namespace SPLAT_NS
       // grid next, while the cache still holds what it can of it
       me_pics_dev(st_, cfg_, nullptr, W, H, w, h, tmp_, s.A, s.B, codes_, cf_.bits);
       // the picture straight into the main pyramid's padded grid (the pyramids start from there; no picture is kept)
-      const PadOut po = { BS_.low[0][0], BS_.GW, BS_.GH, cfg_.pad_x, cfg_.pad_y };
+      // lows: the pyramids keep their low-pass levels (the two-build pass forms the bands in its splats): level 0,
+      // the padded picture, is kept once for both pyramids
+      BS_.pyr_ptrs(s.pyr, s.band);
+      float *const low0 = lows_ ? s.band[0] : BS_.low[0][0];
+      const PadOut po = { low0, BS_.GW, BS_.GH, cfg_.pad_x, cfg_.pad_y };
       mvc_sl::s0(grid(W, H, 3, blk), blk, st_, cf_.bits != 8, codes_, cf_, po.pad, po.GW, po.GH, po.px, po.py);
       if (pad_border_count(po, H))
         mvc_sl::pad_border(dim3(nblk(pad_border_count(po, H)), 3), 256, st_, po.pad, po.GW, po.GH, po.px, po.py, W,
@@ -503,10 +511,9 @@ namespace SPLAT_NS
       bool band2 = false;               // both level-0 bands by k_band2
       bool band0 = false;               // both level-0 bands made with level 1
       {
-        BS_.pyr_ptrs(s.pyr, s.band);
         float *low[MAXL + 1];
         for (int i = 0; i < BS_.L; i++)
-          low[i] = BS_.low[0][i];
+          low[i] = lows_ ? s.band[i] : BS_.low[0][i];
         low[BS_.L] = s.band[BS_.L];
         // two-build blend: level 1 of both pyramids from one read of the padded picture
         const bool v2 = blend_ && BS_.L >= 1 && BS2_.L >= 1 && BS_.GW == BS2_.GW && BS_.GH == BS2_.GH;
@@ -516,11 +523,11 @@ namespace SPLAT_NS
           const RTaps r1 = { c1.pyr_reduce[0], c1.pyr_reduce[1], c1.pyr_reduce[2], c1.pyr_reduce[3] };
           const RTaps r2 = { c2.pyr_reduce[0], c2.pyr_reduce[1], c2.pyr_reduce[2], c2.pyr_reduce[3] };
           const int *lw = BS_.lw, *lh = BS_.lh;
-          BS2_.pyr_ptrs(s.pyr2, s.band2);
-          float *low1b = BS2_.L == 1 ? s.band2[1] : BS2_.low[0][1];
+          BS2_.pyr_ptrs(s.pyr2, s.band2, pyr2_first());
+          float *low1b = BS2_.L == 1 || lows_ ? s.band2[1] : BS2_.low[0][1];
 #ifndef SPLAT_EXACT
           // the fast variant makes both level-0 bands in the same pass
-          mvc_sl::reduce(3, st_, BS_.low[0][0], lw[0], lh[0], low[1], lw[1], lh[1], r1, low1b, r2, s.band[0], s.band2[0]);
+          mvc_sl::reduce(3, st_, low0, lw[0], lh[0], low[1], lw[1], lh[1], r1, low1b, r2, lows_ ? nullptr : s.band[0], lows_ ? nullptr : s.band2[0]);
           band0 = true;
 #else
           mvc_sl::reduce(3, st_, BS_.low[0][0], lw[0], lh[0], low[1], lw[1], lh[1], r1, low1b, r2);
@@ -530,7 +537,7 @@ namespace SPLAT_NS
         // pyramids (UHD); smaller pictures measured faster with two k_band passes
         band2 = v2 && !band0 && (size_t)3 * BS_.GW * BS_.GH * sizeof(float) > l2_bytes();
         // levels >= 1 (config_check): the padded grid is level 0, so the picture is not read
-        pyramid_run(st_, BS_, nullptr, low, s.band, true, v2, !band2 && !band0);
+        pyramid_run(st_, BS_, nullptr, low, lows_ ? nullptr : s.band, true, v2, !band2 && !band0);
         v2_done = v2;
         low1_main = low[1];
       }
@@ -538,14 +545,16 @@ namespace SPLAT_NS
       {
         // made with the picture, so a reused source buffer never keeps another picture's second pyramid
         // from the main pyramid's padded picture (BS_.low[0][0], the same border), so the picture is not padded twice
-        BS2_.pyr_ptrs(s.pyr2, s.band2);
+        BS2_.pyr_ptrs(s.pyr2, s.band2, pyr2_first());
         float *low[MAXL + 1];
         for (int i = 0; i < BS2_.L; i++)
-          low[i] = BS2_.low[0][i];
+          low[i] = lows_ ? s.band2[i] : BS2_.low[0][i];
         low[BS2_.L] = s.band2[BS2_.L];
         // both builds have levels >= 1 (config_check) and the same border
-        low[0] = BS_.low[0][0];
-        pyramid_run(st_, BS2_, nullptr, low, s.band2, true, v2_done, !band2 && !band0);
+        low[0] = low0;
+        pyramid_run(st_, BS2_, nullptr, low, lows_ ? nullptr : s.band2, true, v2_done, !band2 && !band0);
+        if (lows_)
+          s.band2[0] = low0;
         if (band2)
         {
           // both level-0 bands from one read of the padded picture
@@ -607,7 +616,7 @@ namespace SPLAT_NS
 #ifndef SPLAT_EXACT
       if (fused_)
         rc = build_run_blend(st_, BS_, BS2_, nullptr, nullptr, fp.fwd, fn.bwd, (float)dd, dout_, berr_, src_[p].band,
-          src_[p + 1].band, src_[p].band2, src_[p + 1].band2, codes_, cf_, code_planes_);
+          src_[p + 1].band, src_[p].band2, src_[p + 1].band2, codes_, cf_, code_planes_, lows_);
 #endif
       if (!fused_)
         rc = build_run(st_, BS_, nullptr, nullptr, fp.fwd, fn.bwd, (float)dd, dout_, src_[p].band, src_[p + 1].band);

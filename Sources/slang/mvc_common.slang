@@ -34,6 +34,29 @@ public float fast_div(float a, float b)
 public static const float INF = asfloat(0x7f800000u);
 
 public int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+// one output sample of the separable 2x pyramid expand from its 3 x 3 low samples (rows a, b, c): taps (1/8, 3/4, 1/8)
+// around an even output sample and (1/2, 1/2) at an odd one; ox / oy: odd output column / row
+public static const float UP_E0 = 0.75f, UP_E1 = 0.125f, UP_O = 0.5f;
+public float up_sep9(bool ox, bool oy, float a0, float a1, float a2, float b0, float b1, float b2, float c0, float c1,
+    float c2)
+{
+    const float x0 = ox ? 0.0f : UP_E1, x1 = ox ? UP_O : UP_E0, x2 = ox ? UP_O : UP_E1;
+    const float y0 = oy ? 0.0f : UP_E1, y1 = oy ? UP_O : UP_E0, y2 = oy ? UP_O : UP_E1;
+    const float a = x0 * a0 + x1 * a1 + x2 * a2;
+    const float b = x0 * b0 + x1 * b1 + x2 * b2;
+    const float cc = x0 * c0 + x1 * c1 + x2 * c2;
+    return y0 * a + y1 * b + y2 * cc;
+}
+// the same sample (x, y) of the expand of the cw x ch plane at offset o of l, its 3 x 3 low samples loaded directly
+// (edge clamp). All 9 loads, also where a tap has weight 0: leaving those out behind a branch measured slower
+public float up_load_at(StructuredBuffer<float> l, int o, int cw, int ch, int x, int y)
+{
+    const int cx = x >> 1, cy = y >> 1;
+    const int xa = max(cx - 1, 0), xb = min(cx, cw - 1), xc = min(cx + 1, cw - 1);
+    const int r0 = o + max(cy - 1, 0) * cw, r1 = o + min(cy, ch - 1) * cw, r2 = o + min(cy + 1, ch - 1) * cw;
+    return up_sep9((x & 1) != 0, (y & 1) != 0, l[r0 + xa], l[r0 + xb], l[r0 + xc], l[r1 + xa], l[r1 + xb], l[r1 + xc],
+        l[r2 + xa], l[r2 + xb], l[r2 + xc]);
+}
 // a / b and a % b for a >= 0, b > 0, divided as unsigned: a signed division (also by a constant) can compile to a
 // much longer sequence on some GPUs
 public int udiv(int a, int b) { return int(uint(a) / uint(b)); }

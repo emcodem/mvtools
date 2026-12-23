@@ -260,16 +260,17 @@ namespace SPLAT_NS
     {
       return ((size_t)3 * w * h + 63) & ~(size_t)63;
     }
-    size_t pyr_floats() const
+    // first 1: without level 0 (band[0] is left as it is)
+    size_t pyr_floats(int first = 0) const
     {
       size_t n = 0;
-      for (int i = 0; i <= L; i++)
+      for (int i = first; i <= L; i++)
         n += pyr_level_floats(lw[i], lh[i]);
       return n;
     }
-    void pyr_ptrs(float *base, float **band) const
+    void pyr_ptrs(float *base, float **band, int first = 0) const
     {
-      for (int i = 0; i <= L; i++)
+      for (int i = first; i <= L; i++)
       {
         band[i] = base;
         base += pyr_level_floats(lw[i], lh[i]);
@@ -296,7 +297,7 @@ namespace SPLAT_NS
   // (another pyramid of the same picture made it), so P is not read. low1: low[1] is already there (k_reduce with two
   // tap sets, made together with another pyramid of the picture).
   // band0 false: the level-0 band is left out (made together with another pyramid's: k_reduce with two tap sets in
-  // the fast variant, k_band2 in the exact one).
+  // the fast variant, k_band2 in the exact one). band null (fast variant): no bands, the low-pass levels only.
   static void pyramid_run(cudaStream_t st, const BuildScratch &S, const float *P, float *const *low, float *const *band,
     bool padded = false, bool low1 = false, bool band0 = true)
   {
@@ -310,7 +311,7 @@ namespace SPLAT_NS
 #ifndef SPLAT_EXACT
     // the fast variant makes each band in the reduce of its level (low1 always comes with band0 false there)
     for (int i = low1 ? 1 : 0; i < L; i++)
-      mvc_sl::reduce(3, st, low[i], lw[i], lh[i], low[i + 1], lw[i + 1], lh[i + 1], rt, nullptr, rt, band[i]);
+      mvc_sl::reduce(3, st, low[i], lw[i], lh[i], low[i + 1], lw[i + 1], lh[i + 1], rt, nullptr, rt, band ? band[i] : nullptr);
 #else
     const dim3 blk_up = up_cover();
     for (int i = low1 ? 1 : 0; i < L; i++)
@@ -336,13 +337,16 @@ namespace SPLAT_NS
 
   // k_splat (vector accumulation, splat_hot.slang) or k_splat_s (planes). splat_shared_weight() only: wgt false:
   // without the weight plane; cs 1: chroma planes of the even columns only; sk.bit != 0: without the colour of the
-  // pixels whose build the mix does not take (map unused)
+  // pixels whose build the mix does not take (map unused). k_splat only: Pc / Nc not null: P / N are low-pass
+  // pyramid levels and Pc / Nc (cw x ch) the next coarser ones; the splat forms the band
   static void run_splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h,
     const LevelField &fp, const LevelField &fn, float *acc, bool wgt = true, int cs = 0,
-    const unsigned *unused = nullptr, mvc_slang::ColSkip sk = {})
+    const unsigned *unused = nullptr, mvc_slang::ColSkip sk = {}, const float *Pc = nullptr,
+    const float *Nc = nullptr, int cw = 0, int ch = 0)
   {
     if (splat_vec_acc())
-      mvc_slang::splat(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc, wgt, cs, unused, sk);
+      mvc_slang::splat(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc, wgt, cs, unused, sk, Pc, Nc, cw,
+        ch);
     else
       mvc_sl::splat_s(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc);
   }
@@ -498,7 +502,8 @@ namespace SPLAT_NS
   // columns: the even columns).
   static int build_run_blend(cudaStream_t st, BuildScratch &S, BuildScratch &S2, const float *P, const float *N,
     const float *fwdP, const float *bwdN, float d, float *dout, float *e, float *const *pyrP, float *const *pyrN,
-    float *const *pyr2P, float *const *pyr2N, void *codes = nullptr, mvc_slang::CodeFmt cf = {}, int code_planes = 0)
+    float *const *pyr2P, float *const *pyr2N, void *codes = nullptr, mvc_slang::CodeFmt cf = {}, int code_planes = 0,
+    bool lows = false)
   {
     const splat::Config &cfg = S.cfg;
     const int W = S.W, H = S.H, L = S.L;
@@ -556,16 +561,24 @@ namespace SPLAT_NS
       const float *accw2 = w1 ? S.acc : S2.acc;
       cudaMemsetAsync(S.acc, 0, 2 * (pbytes + cbytes), st);
       const mvc_slang::ColSkip sk = { i == 0 && skip ? 1 : 0, splat::ilog2(cfg.scale), S.MW, S.MH };
-      run_splat(grid(w, h, 2, blk), blk, st, band[0][0][i], band[0][1][i], w, h, lf[0][i], lf[1][i], S.acc, true, cs, S.unused, sk);
+      // lows: the pyramids hold low-pass levels; below the coarsest one the splats and the cross-fade at holes form
+      // the band with the next level
+      const bool lw_i = lows && i < L;
+      const float *c[2][2] = { { nullptr, nullptr }, { nullptr, nullptr } }; // [build][side]
+      if (lw_i)
+        for (int k = 0; k < 4; k++)
+          c[k >> 1][k & 1] = band[k >> 1][k & 1][i + 1];
+      const int cw = lw_i ? lw[i + 1] : 0, ch = lw_i ? lh[i + 1] : 0;
+      run_splat(grid(w, h, 2, blk), blk, st, band[0][0][i], band[0][1][i], w, h, lf[0][i], lf[1][i], S.acc, true, cs, S.unused, sk, c[0][0], c[0][1], cw, ch);
       cudaMemsetAsync(S2.acc, 0, (w1 ? 1 : 2) * pbytes + 2 * cbytes, st);
-      run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc, !w1, cs, S.unused, { 2 * sk.bit, sk.sh, sk.mw, sk.mh });
+      run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc, !w1, cs, S.unused, { 2 * sk.bit, sk.sh, sk.mw, sk.mh }, c[1][0], c[1][1], cw, ch);
       if (i == 0)
-        mvc_sl::norm_mix(grid(w, h, 1, blk_up), blk, st, S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc, band[1][0][i], band[1][1][i], prev[1], SPL_VEC, w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e, S.MW, S.MH, ba, codes, cf, code_planes, cs);
+        mvc_sl::norm_mix(grid(w, h, 1, blk_up), blk, st, S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc, band[1][0][i], band[1][1][i], prev[1], SPL_VEC, w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e, S.MW, S.MH, ba, codes, cf, code_planes, cs, c[0][0], c[0][1], c[1][0], c[1][1]);
       else
       {
         float *o = S.rec[i & 1], *o2 = S2.rec[i & 1];
-        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, S.acc, SPL_VEC, band[0][0][i], band[0][1][i], w, h, d, prev[0], pw, ph, 0, cfg.hole_weight, o, w, h, 0, 0);
-        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S2.acc, accw2, SPL_VEC, band[1][0][i], band[1][1][i], w, h, d, prev[1], pw, ph, 0, S2.cfg.hole_weight, o2, w, h, 0, 0);
+        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, S.acc, SPL_VEC, band[0][0][i], band[0][1][i], w, h, d, prev[0], pw, ph, 0, cfg.hole_weight, o, w, h, 0, 0, c[0][0], c[0][1]);
+        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S2.acc, accw2, SPL_VEC, band[1][0][i], band[1][1][i], w, h, d, prev[1], pw, ph, 0, S2.cfg.hole_weight, o2, w, h, 0, 0, c[1][0], c[1][1]);
         prev[0] = o;
         prev[1] = o2;
         pw = w;

@@ -128,16 +128,20 @@ groupshared float4 sp_bot[SPLAT_BH][33];
 // wgt == 0: without the weight plane (acc_add); the weights depend on the fields only, so a second picture splatted
 // with the same fields shares the weight plane of the first. cs: the chroma column shift of the plane layout (AccLay)
 // unused, sk: the colour skip of a build of the two-build blend (ColSkip; sk.bit 0: none)
+// lows != 0: P / N are low-pass pyramid levels instead of Laplacian bands and Pc / Nc (cw x ch) the next coarser
+// levels; a pixel that adds colour forms its band sample level - expand(coarser level) itself (up_load_at)
 [shader("compute")]
 [numthreads(32, SPLAT_BH, 1)]
 void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h,
     uniform StructuredBuffer<float> Gp, uniform LevelField fp, uniform StructuredBuffer<float> Gn,
     uniform LevelField fn, uniform RWStructuredBuffer<float> acc, uniform int wgt, uniform int cs,
-    uniform StructuredBuffer<uint> unused, uniform ColSkip sk)
+    uniform StructuredBuffer<uint> unused, uniform ColSkip sk, uniform StructuredBuffer<float> Pc,
+    uniform StructuredBuffer<float> Nc, uniform int cw, uniform int ch, uniform int lows)
 {
     const int lane = int(gtid.x), wy = int(gtid.y);
     const int x = int(gid.x >> 1) * 32 + lane, y = int(gid.y) * SPLAT_BH + wy, side = int(gid.x & 1u);
+    const StructuredBuffer<float> lc = side != 0 ? Nc : Pc;
     const bool inr = x < w && y < h;
     const AccLay l = acc_lay(w, h, cs);
     const int n = w * h, i = y * w + x;
@@ -177,7 +181,7 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     {
         [ForceUnroll]
         for (int k = 0; k < 3; k++)
-            pv[k] = pic[k * n + i];
+            pv[k] = lows != 0 ? pic[k * n + i] - up_load_at(lc, k * cw * ch, cw, ch, x, y) : pic[k * n + i];
     }
     float4 inpl = float4(0.0f);
     if (inr && t.st != 0.0f)
@@ -278,9 +282,11 @@ void k_splat_nw(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h,
     uniform StructuredBuffer<float> Gp, uniform LevelField fp, uniform StructuredBuffer<float> Gn,
     uniform LevelField fn, uniform RWStructuredBuffer<float> acc, uniform int wgt, uniform int cs,
-    uniform StructuredBuffer<uint> unused, uniform ColSkip sk)
+    uniform StructuredBuffer<uint> unused, uniform ColSkip sk, uniform StructuredBuffer<float> Pc,
+    uniform StructuredBuffer<float> Nc, uniform int cw, uniform int ch, uniform int lows)
 {
     const int x = int(gid.x) * 32 + int(gtid.x), y = int(gid.y) * SPLAT_BH + int(gtid.y), side = int(gid.z);
+    const StructuredBuffer<float> lc = side != 0 ? Nc : Pc;
     if (x >= w || y >= h)
         return;
     const AccLay l = acc_lay(w, h, cs);
@@ -301,7 +307,7 @@ void k_splat_nw(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     {
         [ForceUnroll]
         for (int k = 0; k < 3; k++)
-            pv[k] = pic[k * n + i];
+            pv[k] = lows != 0 ? pic[k * n + i] - up_load_at(lc, k * cw * ch, cw, ch, x, y) : pic[k * n + i];
     }
     if (t.st != 0.0f)
         acc_add(acc, l, x, y, float4(pv[0] * t.st, pv[1] * t.st, pv[2] * t.st, t.st), col, wgt != 0);

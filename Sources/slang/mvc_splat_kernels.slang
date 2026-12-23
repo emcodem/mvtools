@@ -200,12 +200,10 @@ float up_at(StructuredBuffer<float> l, int o, int lw, int lh, int X, int Y)
 }
 
 // Fast variant of up_at for a 32 x 8 thread block covering 32 x 16 outputs (each thread rows y and y + 8): the expand
-// kernel is separable, taps (1/8, 3/4, 1/8) around an even output sample and (1/2, 1/2) at an odd one; each output
-// reads its 3 x 3 low samples from a group-shared tile the block loads once (edge clamp). Tiles are flat arrays of
-// UPT_N floats, tile k of an array at k * UPT_N.
+// kernel is separable (up_sep9); each output reads its 3 x 3 low samples from a group-shared tile the block loads once
+// (edge clamp). Tiles are flat arrays of UPT_N floats, tile k of an array at k * UPT_N.
 static const int UP_BW = 32, UP_TH = 8, UP_BH = 16;
 static const int UPT_W = UP_BW / 2 + 2, UPT_H = UP_BH / 2 + 2, UPT_N = UPT_W * UPT_H;
-static const float UP_E0 = 0.75f, UP_E1 = 0.125f, UP_O = 0.5f;
 
 void up_tile_load<let N : int>(__ref groupshared float tl[N], int tb, StructuredBuffer<float> l, int o, int lw, int lh,
     int gx, int gy, int tid)
@@ -227,14 +225,9 @@ float up_tile_at<let N : int>(__ref groupshared float tl[N], int tb, int tx, int
 float up_tile_at_s<let N : int>(__ref groupshared float tl[N], int tb, int tw, int tx, int ty, int u)
 {
     const int cx = (tx >> 1) + 1, cy = (ty >> 1) + 1 + u * (UP_TH / 2);
-    const bool ox = (tx & 1) != 0, oy = (ty & 1) != 0;
-    const float x0 = ox ? 0.0f : UP_E1, x1 = ox ? UP_O : UP_E0, x2 = ox ? UP_O : UP_E1;
-    const float y0 = oy ? 0.0f : UP_E1, y1 = oy ? UP_O : UP_E0, y2 = oy ? UP_O : UP_E1;
     const int r0 = tb + (cy - 1) * tw + cx, r1 = r0 + tw, r2 = r1 + tw;
-    const float a = x0 * tl[r0 - 1] + x1 * tl[r0] + x2 * tl[r0 + 1];
-    const float b = x0 * tl[r1 - 1] + x1 * tl[r1] + x2 * tl[r1 + 1];
-    const float cc = x0 * tl[r2 - 1] + x1 * tl[r2] + x2 * tl[r2 + 1];
-    return y0 * a + y1 * b + y2 * cc;
+    return up_sep9((tx & 1) != 0, (ty & 1) != 0, tl[r0 - 1], tl[r0], tl[r0 + 1], tl[r1 - 1], tl[r1], tl[r1 + 1],
+        tl[r2 - 1], tl[r2], tl[r2 + 1]);
 }
 
 // Laplacian band = low - up(low1), low1 the next coarser low-pass level (exact variant; the fast variant makes the
@@ -737,6 +730,7 @@ struct AccCells : IAcc
 // has_c == 0 at the coarsest level; clamp at the finest; hole: total weight below this. Exact: one channel per z,
 // block 32 x 8 per sample; fast: block 32 x 8 over 32 x 16 samples, all 3 channels per thread.
 // out: ow x oh planes holding sample (ox + x', oy + y') at (x', y')
+// lows != 0 (with a coarser level only): P / N are low-pass levels, Pc / Nc the next coarser ones (hole_fade)
 // (entry points k_norm: plane accumulator, k_norm_v: interleaved cells)
 groupshared float nm_t[3 * UPT_N];
 // the 32 x 16 sample blocks of a w x h level in reverse launch order: the splat pass before (blocks launched in row
@@ -745,11 +739,27 @@ uint3 rev_up_blocks(uint3 gid, int w, int h)
 {
     return uint3(uint((w + UP_BW - 1) / UP_BW) - 1u - gid.x, uint((h + UP_BH - 1) / UP_BH) - 1u - gid.y, gid.z);
 }
+// the cross-fade of the two pictures' band samples where nothing landed: sample (x, y) of the plane at offset o of
+// the w-wide level. lows: P / N are low-pass pyramid levels instead of bands and Pc / Nc (cw x ch planes, this one at
+// offset co) the next coarser levels: the band sample is level - expand(coarser level)
+float hole_fade(StructuredBuffer<float> P, StructuredBuffer<float> N, StructuredBuffer<float> Pc,
+    StructuredBuffer<float> Nc, bool lows, int o, int w, int co, int cw, int ch, int x, int y, float d)
+{
+    float p = P[o + y * w + x], q = N[o + y * w + x];
+    if (lows)
+    {
+        p = p - up_load_at(Pc, co, cw, ch, x, y);
+        q = q - up_load_at(Nc, co, cw, ch, x, y);
+    }
+    return p * (1.0f - d) + q * d;
+}
 // HASC: a coarser level exists (the body is instantiated for both)
 void norm_body2<A : IAcc, let HASC : bool>(uint3 gt, uint3 gid_in, A acc, StructuredBuffer<float> P,
     StructuredBuffer<float> N, int w, int h, float d, StructuredBuffer<float> coarser, int cw, int ch,
-    int clamp, float hole, RWStructuredBuffer<float> outp, int ow, int oh, int ox, int oy)
+    int clamp, float hole, RWStructuredBuffer<float> outp, int ow, int oh, int ox, int oy, StructuredBuffer<float> Pc,
+    StructuredBuffer<float> Nc, int lows_in)
 {
+    const bool lows = HASC && lows_in != 0;
     const uint3 gid = EX ? gid_in : rev_up_blocks(gid_in, w, h);
     const int x = int(gid.x) * 32 + int(gt.x), c = int(gid.z);
     const int n = w * h;
@@ -758,11 +768,14 @@ void norm_body2<A : IAcc, let HASC : bool>(uint3 gt, uint3 gid_in, A acc, Struct
         const int y = int(gid.y) * 8 + int(gt.y);
         if (x >= w || y >= h || x < ox || x >= ox + ow || y < oy || y >= oy + oh)
             return;
-        const int i = y * w + x;
         const float4 cell = acc.cell(x, y);
         const float av[3] = { cell.x, cell.y, cell.z };
         const float sw = cell.w;
-        float b = sw < hole ? P[c * n + i] * (1.0f - d) + N[c * n + i] * d : av[c] / sw;
+        float b;
+        if (sw < hole)
+            b = hole_fade(P, N, Pc, Nc, lows, c * n, w, c * cw * ch, cw, ch, x, y, d);
+        else
+            b = av[c] / sw;
         if (HASC)
         {
             b = b + up_at(coarser, c * cw * ch, cw, ch, x, y);
@@ -790,14 +803,17 @@ void norm_body2<A : IAcc, let HASC : bool>(uint3 gt, uint3 gid_in, A acc, Struct
         const int y = int(gid.y) * UP_BH + int(gt.y) + u * UP_TH;
         if (uint(y - oy) < uint(oh))
         {
-            const int i = y * w + x;
             const float4 A = acc.cell(x, y);
             const float av[3] = { A.x, A.y, A.z };
             const int o = (y - oy) * ow + (x - ox);
             [ForceUnroll]
             for (int k = 0; k < 3; k++)
             {
-                float b = A.w < hole ? P[k * n + i] * (1.0f - d) + N[k * n + i] * d : fast_div(av[k], A.w);
+                float b;
+                if (A.w < hole)
+                    b = hole_fade(P, N, Pc, Nc, lows, k * n, w, k * cn, cw, ch, x, y, d);
+                else
+                    b = fast_div(av[k], A.w);
                 if (HASC)
                 {
                     b = b + up_tile_at(nm_t, k * UPT_N, int(gt.x), int(gt.y), u);
@@ -812,12 +828,15 @@ void norm_body2<A : IAcc, let HASC : bool>(uint3 gt, uint3 gid_in, A acc, Struct
 
 void norm_body<A : IAcc>(uint3 gt, uint3 gid, A acc, StructuredBuffer<float> P, StructuredBuffer<float> N, int w, int h,
     float d, StructuredBuffer<float> coarser, int has_c, int cw, int ch, int clamp, float hole,
-    RWStructuredBuffer<float> outp, int ow, int oh, int ox, int oy)
+    RWStructuredBuffer<float> outp, int ow, int oh, int ox, int oy, StructuredBuffer<float> Pc,
+    StructuredBuffer<float> Nc, int lows)
 {
     if (has_c != 0) // uniform over the launch
-        norm_body2<A, true>(gt, gid, acc, P, N, w, h, d, coarser, cw, ch, clamp, hole, outp, ow, oh, ox, oy);
+        norm_body2<A, true>(gt, gid, acc, P, N, w, h, d, coarser, cw, ch, clamp, hole, outp, ow, oh, ox, oy, Pc, Nc,
+            lows);
     else
-        norm_body2<A, false>(gt, gid, acc, P, N, w, h, d, coarser, cw, ch, clamp, hole, outp, ow, oh, ox, oy);
+        norm_body2<A, false>(gt, gid, acc, P, N, w, h, d, coarser, cw, ch, clamp, hole, outp, ow, oh, ox, oy, Pc, Nc,
+            lows);
 }
 
 [shader("compute")]
@@ -826,10 +845,10 @@ void KN(k_norm)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform Str
     uniform StructuredBuffer<float> accw, uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h, uniform float d,
     uniform StructuredBuffer<float> coarser, uniform int has_c, uniform int cw, uniform int ch, uniform int clamp,
     uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh, uniform int ox,
-    uniform int oy)
+    uniform int oy, uniform StructuredBuffer<float> Pc, uniform StructuredBuffer<float> Nc, uniform int lows)
 {
     AccPlanes ac = { acc, accw, acc_lay(w, h, 0) };
-    norm_body(gt, gid, ac, P, N, w, h, d, coarser, has_c, cw, ch, clamp, hole, outp, ow, oh, ox, oy);
+    norm_body(gt, gid, ac, P, N, w, h, d, coarser, has_c, cw, ch, clamp, hole, outp, ow, oh, ox, oy, Pc, Nc, lows);
 }
 
 #if !SPLAT_EXACT
@@ -839,10 +858,10 @@ void KN(k_norm_v)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform S
     uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h, uniform float d,
     uniform StructuredBuffer<float> coarser, uniform int has_c, uniform int cw, uniform int ch, uniform int clamp,
     uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh, uniform int ox,
-    uniform int oy)
+    uniform int oy, uniform StructuredBuffer<float> Pc, uniform StructuredBuffer<float> Nc, uniform int lows)
 {
     AccCells ac = { acc, w + 1 };
-    norm_body(gt, gid, ac, P, N, w, h, d, coarser, has_c, cw, ch, clamp, hole, outp, ow, oh, ox, oy);
+    norm_body(gt, gid, ac, P, N, w, h, d, coarser, has_c, cw, ch, clamp, hole, outp, ow, oh, ox, oy, Pc, Nc, lows);
 }
 #endif
 
@@ -986,10 +1005,17 @@ struct NmOut
             c16[i] = uint16_t(k);
     }
 }
+// lows != 0: the builds' pictures (P, N, P2, N2) are low-pass levels, these the next coarser ones (hole_fade)
+struct NmLows
+{
+    StructuredBuffer<float> Pc, Nc, Pc2, Nc2;
+    int lows;
+}
 void norm_mix_body<A : IAcc>(uint3 gt, A acc, StructuredBuffer<float> P,
     StructuredBuffer<float> N, StructuredBuffer<float> coarser, A acc2, StructuredBuffer<float> P2,
     StructuredBuffer<float> N2, StructuredBuffer<float> coarser2, int w, int h, float d, int cw, int ch, float hole,
-    NmOut dst, int ow, int oh, int ox, int oy, StructuredBuffer<float> e, int mw, int mh, BlendArgs a, uint3 gid_in)
+    NmOut dst, int ow, int oh, int ox, int oy, StructuredBuffer<float> e, int mw, int mh, BlendArgs a, uint3 gid_in,
+    NmLows lw)
 {
     const uint3 gid = rev_up_blocks(gid_in, w, h); // the second build's splat ran last: its accumulator lines first
     const int x = int(gid.x) * 32 + int(gt.x);
@@ -1013,7 +1039,6 @@ void norm_mix_body<A : IAcc>(uint3 gt, A acc, StructuredBuffer<float> P,
         const int y = int(gid.y) * UP_BH + int(gt.y) + u * UP_TH;
         if (uint(y - oy) < uint(oh))
         {
-            const int i = y * w + x;
             const float my = clampf_ref((float(y - oy + a.off_y) + 0.5f) / float(a.sc) - 0.5f, 0.0f, float(mh - 1));
             const int ya = int(my), yb = min(ya + 1, mh - 1);
             const float fy = my - float(ya);
@@ -1030,9 +1055,16 @@ void norm_mix_body<A : IAcc>(uint3 gt, A acc, StructuredBuffer<float> P,
             for (int c = 0; c < 3; c++)
             if (c == 0 || acc.has_c(x))
             {
-                float b = A.w < hole ? P[c * n + i] * (1.0f - d) + N[c * n + i] * d : fast_div(av[c], A.w);
+                float b, b2;
+                if (A.w < hole)
+                    b = hole_fade(P, N, lw.Pc, lw.Nc, lw.lows != 0, c * n, w, c * cn, cw, ch, x, y, d);
+                else
+                    b = fast_div(av[c], A.w);
                 b = min(max(b + up_tile_at(nmx_t, c * UPT_N, int(gt.x), int(gt.y), u), VMIN), VMAX);
-                float b2 = A2.w < hole ? P2[c * n + i] * (1.0f - d) + N2[c * n + i] * d : fast_div(av2[c], A2.w);
+                if (A2.w < hole)
+                    b2 = hole_fade(P2, N2, lw.Pc2, lw.Nc2, lw.lows != 0, c * n, w, c * cn, cw, ch, x, y, d);
+                else
+                    b2 = fast_div(av2[c], A2.w);
                 b2 = min(max(b2 + up_tile_at(nmx_t, (3 + c) * UPT_N, int(gt.x), int(gt.y), u), VMIN), VMAX);
                 dst.put(c, x - ox, y - oy, o, on, wm * b + (1.0f - wm) * b2);
             }
@@ -1049,13 +1081,15 @@ void KN(k_norm_mix)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
     uniform int ch, uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh,
     uniform int ox, uniform int oy, uniform StructuredBuffer<float> e, uniform int mw, uniform int mh, uniform BlendArgs a,
     uniform RWStructuredBuffer<uint8_t> c8, uniform RWStructuredBuffer<uint16_t> c16, uniform CodeFmt f,
-    uniform int code_planes, uniform int cs)
+    uniform int code_planes, uniform int cs, uniform StructuredBuffer<float> Pc, uniform StructuredBuffer<float> Nc,
+    uniform StructuredBuffer<float> Pc2, uniform StructuredBuffer<float> Nc2, uniform int lows)
 {
     const AccLay l = acc_lay(w, h, cs);
     AccPlanes ac = { acc, acc, l }, ac2 = { acc2, acc, l };
     NmOut o = { outp, c8, c16, f, code_planes };
+    NmLows lw = { Pc, Nc, Pc2, Nc2, lows };
     norm_mix_body(gt, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, o, ow, oh, ox, oy, e, mw,
-        mh, a, gid);
+        mh, a, gid, lw);
 }
 
 [shader("compute")]
@@ -1067,12 +1101,14 @@ void KN(k_norm_mix_v)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, unifo
     uniform int ch, uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh,
     uniform int ox, uniform int oy, uniform StructuredBuffer<float> e, uniform int mw, uniform int mh, uniform BlendArgs a,
     uniform RWStructuredBuffer<uint8_t> c8, uniform RWStructuredBuffer<uint16_t> c16, uniform CodeFmt f,
-    uniform int code_planes)
+    uniform int code_planes, uniform StructuredBuffer<float> Pc, uniform StructuredBuffer<float> Nc,
+    uniform StructuredBuffer<float> Pc2, uniform StructuredBuffer<float> Nc2, uniform int lows)
 {
     AccCells ac = { acc, w + 1 }, ac2 = { acc2, w + 1 };
     NmOut o = { outp, c8, c16, f, code_planes };
+    NmLows lw = { Pc, Nc, Pc2, Nc2, lows };
     norm_mix_body(gt, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, o, ow, oh, ox, oy, e, mw,
-        mh, a, gid);
+        mh, a, gid, lw);
 }
 #endif
 
