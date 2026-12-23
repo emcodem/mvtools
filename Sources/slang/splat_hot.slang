@@ -71,8 +71,9 @@ static const int SPLAT_BH = 8;
 // scalar float atomics only: planar layout there (AccLay, k_norm's plane form), so the atomics of a wave each go to
 // consecutive words of one plane; on interleaved cells the 4 components hit the same cache lines 4 times
 // (measured: 4 scalar atomics per interleaved cell cost 2.5x the whole kernel time of 1). Planar layout only: the
-// chroma parts go to the columns the layout holds; wgt false: the weight plane is left out (3 planes)
-void acc_add(RWStructuredBuffer<float> acc, AccLay l, int x, int y, float4 v, bool wgt)
+// chroma parts go to the columns the layout holds; wgt false: the weight plane is left out (3 planes); col false:
+// the colour planes are left out (a splat whose colour nothing reads, see ColSkip)
+void acc_add(RWStructuredBuffer<float> acc, AccLay l, int x, int y, float4 v, bool col, bool wgt)
 {
     __target_switch
     {
@@ -80,16 +81,41 @@ void acc_add(RWStructuredBuffer<float> acc, AccLay l, int x, int y, float4 v, bo
         atomic_add4(acc, 4 * uint(l.cell(x, y)), v);
         return;
     default:
-        atomic_addf(acc, uint(l.cell(x, y)), v.x);
-        if (l.has_c(x))
+        if (col)
         {
-            const int ci = l.chroma(x, y);
-            atomic_addf(acc, uint(ci), v.y);
-            atomic_addf(acc, uint(ci + l.anc), v.z);
+            atomic_addf(acc, uint(l.cell(x, y)), v.x);
+            if (l.has_c(x))
+            {
+                const int ci = l.chroma(x, y);
+                atomic_addf(acc, uint(ci), v.y);
+                atomic_addf(acc, uint(ci + l.anc), v.z);
+            }
         }
         if (wgt)
             atomic_addf(acc, uint(l.weight(x, y)), v.w);
         return;
+    }
+}
+
+// Colour skip of a splat pass whose picture is one build of the two-build blend (finest level): `unused` holds per ME
+// cell the builds whose colour the mix does not take (k_blend_unused), bit: this pass's build (0: no skip, the buffer
+// is not read). The mix reads its error map at accumulator cell (x, y) with the ME cell
+// (min(max(x - sc / 2, 0) >> sh, mw - 1), same in y) as the first bilinear corner (its float form
+// (x + 0.5) / sc - 0.5 is exact for a power-of-two scale sc = 1 << sh), and an entry covers the 3 x 3 corners from
+// its cell: the corners of cell (x, y) and of the three cells right of / below it. So one look-up at a splat's first
+// target cell decides its 4 target cells, and one at the source cell its in-place part.
+// A pixel that skips adds no colour anywhere; a pixel that does not skip adds all its parts. A cell the mix reads
+// with a non-zero weight for this build makes every pixel that adds to it (directly, or through the neighbour that
+// carries a merged part: the carrier adds it to one of its own 4 target cells) fail the test, so that cell's sums are
+// complete; the other cells hold partial colour sums that are multiplied by a weight of exactly 0.
+struct ColSkip
+{
+    int bit, sh, mw, mh;
+    bool unused_at(StructuredBuffer<uint> unused, int x, int y)
+    {
+        const int half = (1 << sh) >> 1;
+        const int xa = min(max(x - half, 0) >> sh, mw - 1), ya = min(max(y - half, 0) >> sh, mh - 1);
+        return (unused[ya * mw + xa] & uint(bit)) != 0u;
     }
 }
 groupshared int2 sp_offs[SPLAT_BH];
@@ -101,12 +127,14 @@ groupshared float4 sp_bot[SPLAT_BH][33];
 // side before the N side, measured 33 % slower on a 4060 Ti at HD: the accumulator does not fit L2 there)
 // wgt == 0: without the weight plane (acc_add); the weights depend on the fields only, so a second picture splatted
 // with the same fields shares the weight plane of the first. cs: the chroma column shift of the plane layout (AccLay)
+// unused, sk: the colour skip of a build of the two-build blend (ColSkip; sk.bit 0: none)
 [shader("compute")]
 [numthreads(32, SPLAT_BH, 1)]
 void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h,
     uniform StructuredBuffer<float> Gp, uniform LevelField fp, uniform StructuredBuffer<float> Gn,
-    uniform LevelField fn, uniform RWStructuredBuffer<float> acc, uniform int wgt, uniform int cs)
+    uniform LevelField fn, uniform RWStructuredBuffer<float> acc, uniform int wgt, uniform int cs,
+    uniform StructuredBuffer<uint> unused, uniform ColSkip sk)
 {
     const int lane = int(gtid.x), wy = int(gtid.y);
     const int x = int(gid.x >> 1) * 32 + lane, y = int(gid.y) * SPLAT_BH + wy, side = int(gid.x & 1u);
@@ -140,9 +168,20 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     const int dx = ix - x, dy = iy - y;
     const int dx0 = wave_lane0(dx), dy0 = wave_lane0(dy);
     const bool uni = wave_all(mv && dx == dx0 && dy == dy0);
+    // this pixel's colour (in-place part and the 4 target cells) is added unless nothing reads it (ColSkip)
+    bool col = true;
+    if (sk.bit != 0)
+        col = (inr && t.st != 0.0f && !sk.unused_at(unused, x, y)) || (mv && !sk.unused_at(unused, ix, iy));
+    float pv[3] = { 0.0f, 0.0f, 0.0f };
+    if (inr && col)
+    {
+        [ForceUnroll]
+        for (int k = 0; k < 3; k++)
+            pv[k] = pic[k * n + i];
+    }
     float4 inpl = float4(0.0f);
     if (inr && t.st != 0.0f)
-        inpl = float4(pic[i] * t.st, pic[n + i] * t.st, pic[2 * n + i] * t.st, t.st);
+        inpl = float4(pv[0] * t.st, pv[1] * t.st, pv[2] * t.st, t.st);
     float4 c[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
     if (mv)
     {
@@ -150,7 +189,7 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
         float lt[3];
         [ForceUnroll]
         for (int k = 0; k < 3; k++)
-            lt[k] = pic[k * n + i] * t.mc;
+            lt[k] = pv[k] * t.mc;
         [ForceUnroll]
         for (int k = 0; k < 4; k++)
             c[k] = float4(lt[0] * wa[k], lt[1] * wa[k], lt[2] * wa[k], wa[k] * t.mc);
@@ -195,15 +234,15 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
                 c[1] = c[1] + sp_bot[wy - 1][32];
         }
         if (!fold && t.st != 0.0f)
-            acc_add(acc, l, x, y, inpl, wgt != 0);
-        acc_add(acc, l, ix, iy, c[0], wgt != 0);
+            acc_add(acc, l, x, y, inpl, col, wgt != 0);
+        acc_add(acc, l, ix, iy, c[0], col, wgt != 0);
         if (lane == 31)
-            acc_add(acc, l, ix + 1, iy, c[1], wgt != 0);
+            acc_add(acc, l, ix + 1, iy, c[1], col, wgt != 0);
         if (!down)
         {
-            acc_add(acc, l, ix, iy + 1, c[2], wgt != 0);
+            acc_add(acc, l, ix, iy + 1, c[2], col, wgt != 0);
             if (lane == 31)
-                acc_add(acc, l, ix + 1, iy + 1, c[3], wgt != 0);
+                acc_add(acc, l, ix + 1, iy + 1, c[3], col, wgt != 0);
         }
         return;
     }
@@ -217,15 +256,15 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     if (mv && fold)
         c[0] = c[0] + inpl;
     else if (t.st != 0.0f)
-        acc_add(acc, l, x, y, inpl, wgt != 0);
+        acc_add(acc, l, x, y, inpl, col, wgt != 0);
     if (mv)
     {
-        acc_add(acc, l, ix, iy, c[0], wgt != 0);
-        acc_add(acc, l, ix, iy + 1, c[2], wgt != 0);
+        acc_add(acc, l, ix, iy, c[0], col, wgt != 0);
+        acc_add(acc, l, ix, iy + 1, c[2], col, wgt != 0);
         if (!merger)
         {
-            acc_add(acc, l, ix + 1, iy, c[1], wgt != 0);
-            acc_add(acc, l, ix + 1, iy + 1, c[3], wgt != 0);
+            acc_add(acc, l, ix + 1, iy, c[1], col, wgt != 0);
+            acc_add(acc, l, ix + 1, iy + 1, c[3], col, wgt != 0);
         }
     }
 }
@@ -238,7 +277,8 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
 void k_splat_nw(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h,
     uniform StructuredBuffer<float> Gp, uniform LevelField fp, uniform StructuredBuffer<float> Gn,
-    uniform LevelField fn, uniform RWStructuredBuffer<float> acc, uniform int wgt, uniform int cs)
+    uniform LevelField fn, uniform RWStructuredBuffer<float> acc, uniform int wgt, uniform int cs,
+    uniform StructuredBuffer<uint> unused, uniform ColSkip sk)
 {
     const int x = int(gid.x) * 32 + int(gtid.x), y = int(gid.y) * SPLAT_BH + int(gtid.y), side = int(gid.z);
     if (x >= w || y >= h)
@@ -249,21 +289,30 @@ void k_splat_nw(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     const StructuredBuffer<float> G = side != 0 ? Gn : Gp;
     const LevelField f = side != 0 ? fn : fp;
     const SideSample t = side_at(G, f, x, y);
-    if (t.st != 0.0f)
-        acc_add(acc, l, x, y, float4(pic[i] * t.st, pic[n + i] * t.st, pic[2 * n + i] * t.st, t.st), wgt != 0);
-    if (t.zero)
-        return;
     const float px = float(x) + t.vx, py = float(y) + t.vy;
-    if (!(px >= 0.0f && px <= float(w - 1) && py >= 0.0f && py <= float(h - 1)))
-        return;
+    const bool mv = !t.zero && px >= 0.0f && px <= float(w - 1) && py >= 0.0f && py <= float(h - 1);
     const float fix = floor(px), fiy = floor(py);
     const int ix = int(fix), iy = int(fiy);
+    bool col = true;
+    if (sk.bit != 0)
+        col = (t.st != 0.0f && !sk.unused_at(unused, x, y)) || (mv && !sk.unused_at(unused, ix, iy));
+    float pv[3] = { 0.0f, 0.0f, 0.0f };
+    if (col)
+    {
+        [ForceUnroll]
+        for (int k = 0; k < 3; k++)
+            pv[k] = pic[k * n + i];
+    }
+    if (t.st != 0.0f)
+        acc_add(acc, l, x, y, float4(pv[0] * t.st, pv[1] * t.st, pv[2] * t.st, t.st), col, wgt != 0);
+    if (!mv)
+        return;
     const float fx = px - fix, fy = py - fiy;
     const float wa[4] = { (1.0f - fx) * (1.0f - fy), fx * (1.0f - fy), (1.0f - fx) * fy, fx * fy };
-    const float l0 = pic[i] * t.mc, l1 = pic[n + i] * t.mc, l2 = pic[2 * n + i] * t.mc;
+    const float l0 = pv[0] * t.mc, l1 = pv[1] * t.mc, l2 = pv[2] * t.mc;
     [ForceUnroll]
     for (int k = 0; k < 4; k++)
-        acc_add(acc, l, ix + (k & 1), iy + (k >> 1), float4(l0 * wa[k], l1 * wa[k], l2 * wa[k], wa[k] * t.mc), wgt != 0);
+        acc_add(acc, l, ix + (k & 1), iy + (k >> 1), float4(l0 * wa[k], l1 * wa[k], l2 * wa[k], wa[k] * t.mc), col, wgt != 0);
 }
 
 // ---- k_refine_strip7 -----------------------------------------------------------------------------------------------

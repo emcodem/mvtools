@@ -51,11 +51,14 @@ namespace mvc_slang
   static LevelFieldArg lf(const Field &f) { return { f.gw, f.gh, f.stride, f.sh, f.still }; }
 
   void splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, Field fp, Field fn,
-    float *acc, bool wgt, int cs)
+    float *acc, bool wgt, int cs, const unsigned *unused, ColSkip sk)
   {
+    // without a skip the map is not read (bound to a buffer that is there)
+    if (!sk.bit)
+      unused = (const unsigned *)P;
     mvg::Args a;
     a.ro("P", P).ro("N", N).val("w", w).val("h", h).ro("Gp", fp.G).val("fp", lf(fp)).ro("Gn", fn.G).val("fn", lf(fn))
-      .rw("acc", acc).val("wgt", wgt ? 1 : 0).val("cs", cs);
+      .rw("acc", acc).val("wgt", wgt ? 1 : 0).val("cs", cs).ro("unused", unused).val("sk", sk);
 #ifdef MVG_VULKAN
     // integrated GPUs: k_splat_nw (no 32-lane wave operations; measured faster on an Intel iGPU); MVC_SPLAT_NOWAVE=0/1
     // forces one. CUDA: k_splat (its 4-float atomics make the merging worthwhile)

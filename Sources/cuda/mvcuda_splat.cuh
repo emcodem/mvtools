@@ -183,6 +183,8 @@ namespace SPLAT_NS
     unsigned *keys[2], *idxs[2];
     void *sort_tmp = nullptr;
     size_t sort_bytes = 0;
+#else
+    unsigned *unused; // per ME cell: the builds of the two-build blend the mix does not take (k_blend_unused)
 #endif
     // -4 bad parameters, -2 out of device memory
     int alloc(const splat::Config &c, int width, int height, cudaStream_t st)
@@ -246,6 +248,8 @@ namespace SPLAT_NS
       // or the counting sort of the exact Slang kernels (gpu_sort_cells)
       sort_bytes = std::max(sort_bytes, 4 * mvc_sl::sort_cells_words(npix, (size_t)(GW + 1) * (GH + 1) + 1));
       sort_tmp = B.get((sort_bytes + 3) / 4);
+#else
+      unused = (unsigned *)B.get((size_t)MW * MH);
 #endif
       return B.failed ? -2 : 0;
     }
@@ -331,12 +335,14 @@ namespace SPLAT_NS
   static bool splat_shared_weight() { return splat_vec_acc() && !SPL_VEC; }
 
   // k_splat (vector accumulation, splat_hot.slang) or k_splat_s (planes). splat_shared_weight() only: wgt false:
-  // without the weight plane; cs 1: chroma planes of the even columns only
+  // without the weight plane; cs 1: chroma planes of the even columns only; sk.bit != 0: without the colour of the
+  // pixels whose build the mix does not take (map unused)
   static void run_splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h,
-    const LevelField &fp, const LevelField &fn, float *acc, bool wgt = true, int cs = 0)
+    const LevelField &fp, const LevelField &fn, float *acc, bool wgt = true, int cs = 0,
+    const unsigned *unused = nullptr, mvc_slang::ColSkip sk = {})
   {
     if (splat_vec_acc())
-      mvc_slang::splat(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc, wgt, cs);
+      mvc_slang::splat(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc, wgt, cs, unused, sk);
     else
       mvc_sl::splat_s(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc);
   }
@@ -525,6 +531,12 @@ namespace SPLAT_NS
     mvc_sl::blend_err(grid(S.MW, S.MH, 1, blk), blk, st, fwdP, bwdN, S.MW, S.MH, e);
     const BlendArgs ba = blend_args(cfg);
     const bool cs0 = splat_shared_weight() && code_planes > 0 && cf.sub_w == 1 && !cf.centre && cfg.pad_x % 2 == 0;
+    // The finest splats leave out the colour of a build where the mix weight of that build is exactly 0 (the weight
+    // plane stays complete): with planes, a power-of-two scale and the error map read at the accumulator's own
+    // coordinates (k_norm_mix below: output origin = padding = the map's offset)
+    const bool skip = splat_shared_weight() && (cfg.scale & (cfg.scale - 1)) == 0;
+    if (skip)
+      mvc_sl::blend_unused(grid(S.MW, S.MH, 1, blk), blk, st, e, S.MW, S.MH, ba, S.unused);
     const float *prev[2] = { nullptr, nullptr };
     int pw = 0, ph = 0;
     for (int i = L; i >= 0; i--)
@@ -543,9 +555,10 @@ namespace SPLAT_NS
       const bool w1 = splat_shared_weight();
       const float *accw2 = w1 ? S.acc : S2.acc;
       cudaMemsetAsync(S.acc, 0, 2 * (pbytes + cbytes), st);
-      run_splat(grid(w, h, 2, blk), blk, st, band[0][0][i], band[0][1][i], w, h, lf[0][i], lf[1][i], S.acc, true, cs);
+      const mvc_slang::ColSkip sk = { i == 0 && skip ? 1 : 0, splat::ilog2(cfg.scale), S.MW, S.MH };
+      run_splat(grid(w, h, 2, blk), blk, st, band[0][0][i], band[0][1][i], w, h, lf[0][i], lf[1][i], S.acc, true, cs, S.unused, sk);
       cudaMemsetAsync(S2.acc, 0, (w1 ? 1 : 2) * pbytes + 2 * cbytes, st);
-      run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc, !w1, cs);
+      run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc, !w1, cs, S.unused, { 2 * sk.bit, sk.sh, sk.mw, sk.mh });
       if (i == 0)
         mvc_sl::norm_mix(grid(w, h, 1, blk_up), blk, st, S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc, band[1][0][i], band[1][1][i], prev[1], SPL_VEC, w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e, S.MW, S.MH, ba, codes, cf, code_planes, cs);
       else

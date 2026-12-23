@@ -917,6 +917,36 @@ void KN(k_blend_mix)(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<f
 }
 
 #if !SPLAT_EXACT
+// Where the mix takes nothing from a build, per ME cell (x, y), for the finest splats of the two builds: bit 0 set:
+// the mix weight of the main build is exactly 0, bit 1 set: exactly 1 (the second build's part is 0), at every sample
+// whose bilinear corners all lie in the 3 x 3 window of e from (x, y) (edge clamp, as blend_weight clamps).
+// Why the two tests are safe (corners e >= 0, required here): the bilinear value ev of corners in [mn, mx] lies in
+// [mn (1 - 8 u), mx (1 + 8 u)] (u = 2^-24: three rounded lerps whose weight pairs sum to at most 1 + u).
+// mx 1.0001 <= elo: ev < elo or ev = elo = 0, so t = (ev - elo) einv <= 0, clamped to 0, weight 0.
+// (mn 0.9999 - elo) einv >= 1.0001: ev - elo exceeds the tested difference by more than its rounding, so t >= 1,
+// clamped to 1, weight 1 1 (3 - 2) = 1. A NaN fails both tests.
+[shader("compute")]
+[numthreads(32, 8, 1)]
+void KN(k_blend_unused)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> e, uniform int mw, uniform int mh,
+    uniform BlendArgs a, uniform RWStructuredBuffer<uint> unused)
+{
+    const int x = int(t.x), y = int(t.y);
+    if (x >= mw || y >= mh)
+        return;
+    // both tests are monotone in e, so every corner is tested on its own
+    bool lo = true, hi = true;
+    [ForceUnroll]
+    for (int dy = 0; dy < 3; dy++)
+        [ForceUnroll]
+        for (int dx = 0; dx < 3; dx++)
+        {
+            const float v = e[min(y + dy, mh - 1) * mw + min(x + dx, mw - 1)];
+            lo = lo && v >= 0.0f && v * 1.0001f <= a.elo;
+            hi = hi && v >= 0.0f && (v * 0.9999f - a.elo) * a.einv >= 1.0001f;
+        }
+    unused[y * mw + x] = (lo ? 1u : 0u) | (hi ? 2u : 0u);
+}
+
 // the finest level of both builds and the mix in one pass (fast variant): each build's normalisation plus
 // reconstruction (clamped), then w main + (1 - w) second. Block 32 x 8 over 32 x 16 samples; out W x H at (ox, oy).
 // Planes c < code_planes go out as output codes (the picture's code planes as k_s11 writes them, c8 or c16 by f.bits;

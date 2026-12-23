@@ -214,6 +214,14 @@ void norm_mix(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *P,
     a.val("cs", cs); // the chroma column shift of the plane layout
   mvg::dispatch(vec ? SPLK(k_norm_mix_v) : SPLK(k_norm_mix), g, b, st, a);
 }
+
+void blend_unused(dim3 g, dim3 b, cudaStream_t st, const float *e, int mw, int mh, mvc_slang::BlendArgs ba,
+  unsigned *unused)
+{
+  mvg::Args a;
+  a.ro("e", e).val("mw", mw).val("mh", mh).val("a", ba).rw("unused", unused);
+  mvg::dispatch(SPLK(k_blend_unused), g, b, st, a);
+}
 #endif
 
 void blend_err(dim3 g, dim3 b, cudaStream_t st, const float *fP, const float *fN, int mw, int mh, float *e)
