@@ -51,10 +51,9 @@ NVIDIA-only hardware paths (NVOFA / NVENC) are in mvtools_nvhw. Cleaned up 2026-
   profile 2026-12-05, profile\mcds\ap\stages\RESULTS.md): frame upload / download memcpy (~21-27 % of host time),
   vectors parsed on the host, lock / GPU waits, a driver thread busy with the 6 Vulkan queues; Intel iGPU not
   re-measured. Related: the UConvert chain gap Vulkan vs CUDA (-11 %, 2026-12-10) is outside SplatFps.
-- **Run-to-run md5 change of a small CudaMSuper / CudaMAnalyse / CudaMDegrain1 chain** (2026-12-08, both backends,
-  old and new DLLs alike; profile\gpudev\mv_chain_repeat.out, scripts in profile\gpudev\devtests). Earlier gates of
-  the same filters were deterministic: first check the test script (source decoder, frame count, Prefetch), then the
-  filters. The BM3D side branch sees rare md5 flips of DTL's scripts too (also without MC): maybe the same cause.
+- **Rare md5 flips of DTL's scripts on the BM3D side branch** (also without MC): first check whether the script hashes
+  GPU frames without CudaDownload. That was the cause of the run-to-run md5 change of a small CudaMSuper /
+  CudaMAnalyse / CudaMDegrain1 chain (2026-12-08): 12 of 12 runs identical with CudaDownload.
 - **Race in the GPU QTGMC chain, exact path**: XDCAM HD Fast, `gpu all` (QTGMC_gpu_out = true), 120 frames,
   Prefetch 12: about 1 of 6 runs started after the GPU was idle (20 s pause) gives a different frame 43 (186 luma
   samples in rows 1001..1029, columns 1187..1220, |diff| mostly 1-2, max 14; chroma identical); back-to-back runs
@@ -105,8 +104,12 @@ DTL_COMMENTS_TODO.md.
   branches in search_wave.slang `wave_body`; removing them made k_sfix_e8_u8 about 5 % slower on the 5090 (Dancers UHD,
   blksize 32 / overlap 16, 2026-12-23), likely the driver's code for the flatter loop: remove only with SASS /
   register checks and an A/B); (2, fewer slice entry points, stopped: EXPERIMENTS.md E7);
-  (3, the wide bad-vector search on the GPU: gain <= 4 % on the 4060 Ti, but upper bound +17..22 % at UHD on the
-  5090, EXPERIMENTS.md E8; reopening waits for the user's decision).
+  (3, the wide bad-vector search on the GPU: built, +3 % at most on the 4060 Ti, +21 % at UHD on the 5090, not
+  merged: EXPERIMENTS.md E8).
+- Vulkan host cost per recorded launch (~23 us: arguments, vk_prepare, staged tables) matters at high frame rates
+  (measured with the wide bad-vector search, EXPERIMENTS.md E8): look for launches that can share their preparation.
+- First-use driver compile of the hot slice search kernels (~10-11 s each): one evaluation site instead of inlined
+  copies cut it from 84-160 s to 3-16 s for the bad-vector kernels (E8); check whether the same helps here.
 - Exhaustive / UMH / hex refine: trymany could share the first (start-vector-only) batch of hex / UMH Refines like
   the exhaustive table (trymanyall level 0 5.7 vs 4.0 ms / frame).
 

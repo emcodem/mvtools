@@ -37,7 +37,7 @@ directions, the planned GPU change only the horizontal one.
 **Where.** profile\frcspeed\keff\roundq\ (REPORT.md, sources, scripts; the rebuilt corpus clips in corpus\, 9.1 GB),
 earlier single-frame emulations in profile\frcspeed\keff\refine\ and errors\.
 
-## E8. Wide bad-vector search on the GPU slice path (2026-12-21, stopped before coding)
+## E8. Wide bad-vector search on the GPU slice path (2026-12-21 .. 12-23, built, not merged)
 
 **Goal.** Frames with a block above the bad-SAD threshold run their whole CudaMAnalyse search on the CPU (exact
 fallback). Plan: a separate resume kernel per level that re-searches only the affected slices with the wide search
@@ -56,7 +56,24 @@ overlap with the GPU work of the other Prefetch threads, so they barely cost thr
 fast GPU the CPU frames are the UHD bottleneck and the go limit is met there (upper bound; a GPU wide search costs GPU
 time). Reopening = user's decision.
 
-**Where.** profile\slices\STEP3_PLAN.md, profile\slices\step3\ (LOG.md, s3_measure.ps1, gain_box.csv, cpu_box.csv).
+**Built (2026-12-22 .. 12-23, reopened by the user).** Resume kernels per level that re-run only the blocks whose
+vectors can change: k_sbad* / k_sbtm* (re-run), k_sbadx* (exhaustive pass), u8 / u16, all and luma-only planes =
+12 entries, 12.5 MB SPIR-V, ~700 source lines. Output identical to the CPU path and the old build in every gate case
+(4060 Ti and 5090). Rounds: an indirect launch with a device-side group count (no clean-frame cost); resume at the
+first bad row, then per-block re-run; one evaluation site per kernel (the driver inlined ~42 copies before: first-use
+compile 84-160 s per pipeline -> 3-16 s); a level records the re-run launch only for 64 calls after a bad block,
+otherwise that frame goes to the CPU (each recorded Vulkan launch costs ~23 us host time, which cost PAL 576 on the
+5090 up to -15 %). Result, Vulkan, Prefetch 8, vs the build without it: 5090 Dancers UHD +20.7 %, Sewpan 1080
++6..+11 %, others 0..+3 %, PAL 576 -0.3 % (noise); 4060 Ti Dancers UHD +3.4 %, Sewpan 1080 +2.5 %, others -0.5..+1.8 %
+(noise, B3 re-measured with 10 rounds).
+
+**Why not merged (user, 2026-12-23).** Most users have cards nearer the 4060 Ti than the 5090: a few per cent there
+is not worth the code. The CPU frames overlap with the other Prefetch threads, so only very fast GPUs gain. Lessons:
+each recorded Vulkan launch costs ~23 us on the host (counts at high frame rates); a single evaluation site instead of
+inlined copies cuts the driver's first-use compile a lot (maybe also for the existing hot search kernels, 10-11 s).
+
+**Where.** profile\slices\STEP3_PLAN.md, profile\slices\step3\ (LOG.md, s3_measure.ps1, gain_box.csv, cpu_box.csv,
+speed_s3f_box.csv, g3/g4_s3f_5090.*); code on the local branch gpu-slices-step3 (09630a6).
 
 ## E7. Fewer slice search kernels for CudaMAnalyse (2026-12-20 .. 12-21, stopped)
 
