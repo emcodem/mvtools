@@ -5,6 +5,38 @@ Experiments and dead ends, newest first. Each entry is short: goal, what was tri
 folders stay where they are; this file only points to them. Choices that later work must respect go to
 `DECISIONS.md`; this file keeps the reasons and numbers behind them, and the things that did not work.
 
+## E9. Do reordered float sums on the motion side of SplatFps change the quality? (2026-12-22, measured, allowed)
+
+**Goal.** Several speed steps of SplatFps (todo_performance.md, steps 9-11) only change the order in which float sums
+are formed: one plane q = gx vx + gy vy + d before the refinement instead of three, in-order box sums of the match
+error. Does that change the picture quality, and can it be measured?
+
+**Tried.** CPU emulation in a private copy of the core (no GPU run), fast variant, defaults: G = today's GPU
+summation order (sliding sums), A = q plane, B = in-order box sums, AB = both, each against G; as yardsticks R = an
+arbitrary other order against the CPU base, and G against the CPU base (a difference that exists today). Ground-truth
+corpus, 74 cases (composite score; within +-2 % = equal), plus raw differences on 8-bit and eight 10-bit clips.
+
+**Result.** All 74 cases equal for every variant. Composite change, mean / worst case: A +0.0002 / +0.006 %,
+B +0.0010 / +0.027 %, AB +0.0009 / +0.031 %, R -0.0006 / +0.001 %, G vs base -0.0009 / +0.034 %. No direction (sign
+test p = 0.33 / 0.91 / 0.35). Samples changed: 0.002-0.004 % (G vs base 0.007 %), above 1 code 0.0004-0.0009 %. The
+largest change is 41 / 39 / 78 codes at 8 bit (R: 78), 20 / 32 / 32 at 10 bit (R: 14): a near-tie between two
+candidate vectors flips in the assignment and a few pixels change, in both directions. Worst case: flat graphics at
+4x rate, one block's mean error moves by up to 15 codes.
+
+**Outcome.** The user allowed such changes (2026-12-22), each with a GPU gate when it is built: the ground-truth
+corpus, base against change, every case equal and no direction.
+
+**Lesson.** "At most 1 code" is not a valid gate for anything that touches the motion decisions: any reordering,
+also the one between the CPU and the GPU today, flips rare near-ties. The corpus score and the comparison with an
+arbitrary reordering are the gate. Changes with a real error (not only another order) are a different matter: an
+error of 2^-11 in a weight already moved vectors visibly (half-float motion planes, DECISIONS.md D19).
+
+**Not covered.** Multiply-add contraction and the exp / division of the GPU; no eye test; B changes both box
+directions, the planned GPU change only the horizontal one.
+
+**Where.** profile\frcspeed\keff\roundq\ (REPORT.md, sources, scripts; the rebuilt corpus clips in corpus\, 9.1 GB),
+earlier single-frame emulations in profile\frcspeed\keff\refine\ and errors\.
+
 ## E8. Wide bad-vector search on the GPU slice path (2026-12-21, stopped before coding)
 
 **Goal.** Frames with a block above the bad-SAD threshold run their whole CudaMAnalyse search on the CPU (exact
