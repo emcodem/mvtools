@@ -700,12 +700,14 @@ void KN(k_ordered)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float
 }
 #endif
 
-// one accumulator cell (3 channels, weight): planes, or interleaved cells read as one float4
+// one accumulator cell (3 channels, weight): planes, or interleaved cells read as one float4. Planes: the weight
+// plane is plane 3 of wb, which is b itself or the accumulator of another picture splatted with the same fields
+// (then b has 3 planes)
 interface IAcc { float4 cell(int ai, int an); }
 struct AccPlanes : IAcc
 {
-    StructuredBuffer<float> b;
-    float4 cell(int ai, int an) { return float4(b[ai], b[an + ai], b[2 * an + ai], b[3 * an + ai]); }
+    StructuredBuffer<float> b, wb;
+    float4 cell(int ai, int an) { return float4(b[ai], b[an + ai], b[2 * an + ai], wb[3 * an + ai]); }
 }
 struct AccCells : IAcc
 {
@@ -804,12 +806,12 @@ void norm_body<A : IAcc>(uint3 gt, uint3 gid, A acc, StructuredBuffer<float> P, 
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_norm)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> acc,
-    uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h, uniform float d,
+    uniform StructuredBuffer<float> accw, uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h, uniform float d,
     uniform StructuredBuffer<float> coarser, uniform int has_c, uniform int cw, uniform int ch, uniform int clamp,
     uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh, uniform int ox,
     uniform int oy)
 {
-    AccPlanes ac = { acc };
+    AccPlanes ac = { acc, accw };
     norm_body(gt, gid, ac, P, N, w, h, d, coarser, has_c, cw, ch, clamp, hole, outp, ow, oh, ox, oy);
 }
 
@@ -903,7 +905,8 @@ void KN(k_blend_mix)(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<f
 // Planes c < code_planes go out as output codes (the picture's code planes as k_s11 writes them, c8 or c16 by f.bits;
 // chroma only where k_s11 takes a sample through unfiltered: 4:4:4, left-sited horizontal subsampling without vertical),
 // the others as float samples into outp.
-// (entry points k_norm_mix: plane accumulators, k_norm_mix_v: interleaved cells)
+// (entry points k_norm_mix: plane accumulators, the second one without a weight plane: both builds were splatted
+// with the same fields and share the first one's; k_norm_mix_v: interleaved cells)
 groupshared float nmx_t[6 * UPT_N];
 struct NmOut
 {
@@ -1000,7 +1003,7 @@ void KN(k_norm_mix)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
     uniform RWStructuredBuffer<uint8_t> c8, uniform RWStructuredBuffer<uint16_t> c16, uniform CodeFmt f,
     uniform int code_planes)
 {
-    AccPlanes ac = { acc }, ac2 = { acc2 };
+    AccPlanes ac = { acc, acc }, ac2 = { acc2, acc };
     NmOut o = { outp, c8, c16, f, code_planes };
     norm_mix_body(gt, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, o, ow, oh, ox, oy, e, mw,
         mh, a, gid);

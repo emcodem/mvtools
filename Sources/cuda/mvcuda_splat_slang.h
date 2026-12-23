@@ -27,8 +27,9 @@ namespace mvc_slang
   // candidates)
   struct Cands { const float *v; const int *tab; int nbc; };
 
+  // wgt false (plane layout only): without the weight plane
   void splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, Field fp, Field fn,
-    float *acc);
+    float *acc, bool wgt);
   // Duplicate candidates of a looked-up set: the table of first copies, REP_INTS ints per refinement strip (REP_W x
   // REP_H ME pixels, row-major): entry c = the lowest candidate with the vectors of c over the strip + apron (lead_x,
   // lead_y: more to the left and to the top). A strip of a copy is not refined; the readers of the refined planes
@@ -86,9 +87,9 @@ namespace mvc_slang
     unsigned *idx_out);                                                                                                \
   void ordered(dim3 g, dim3 b, cudaStream_t st, const float *pic, int w, int h, mvc_slang::Field f, int corner,     \
     unsigned none, const unsigned *key, const unsigned *idx, float *acc);                                              \
-  void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, int vec, const float *P, const float *N, int w,       \
-    int h, float d, const float *coarser, int cw, int ch, int clamp, float hole, float *out, int ow, int oh, int ox,  \
-    int oy);                                                                                                           \
+  void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *accw, int vec, const float *P,         \
+    const float *N, int w, int h, float d, const float *coarser, int cw, int ch, int clamp, float hole, float *out,   \
+    int ow, int oh, int ox, int oy);                                                                                   \
   void norm_mix(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *P, const float *N,                  \
     const float *coarser, const float *acc2, const float *P2, const float *N2, const float *coarser2, int vec, int w, \
     int h, float d, int cw, int ch, float hole, float *out, int ow, int oh, int ox, int oy, const float *e, int mw,  \

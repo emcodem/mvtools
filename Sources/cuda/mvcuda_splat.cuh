@@ -326,12 +326,17 @@ namespace SPLAT_NS
 #define SPL_VEC (splat_vec_acc() ? 1 : 0)
 #endif
 
-  // k_splat (vector accumulation, splat_hot.slang) or k_splat_s (planes)
+  // true when a second build splatted with the same fields needs no weight plane of its own (3-plane accumulator,
+  // the first build's weight plane counts for both): k_splat writing planes
+  static bool splat_shared_weight() { return splat_vec_acc() && !SPL_VEC; }
+
+  // k_splat (vector accumulation, splat_hot.slang) or k_splat_s (planes). wgt false (splat_shared_weight() only):
+  // without the weight plane
   static void run_splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h,
-    const LevelField &fp, const LevelField &fn, float *acc)
+    const LevelField &fp, const LevelField &fn, float *acc, bool wgt = true)
   {
     if (splat_vec_acc())
-      mvc_slang::splat(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc);
+      mvc_slang::splat(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc, wgt);
     else
       mvc_sl::splat_s(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc);
   }
@@ -444,11 +449,11 @@ namespace SPLAT_NS
 #endif
       // the finest level goes straight into dout without the border (W x H at pad_x, pad_y)
       if (i == 0)
-        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, SPL_VEC, band[0][i], band[1][i], w, h, d, prev, pw, ph, 1, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y);
+        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, S.acc, SPL_VEC, band[0][i], band[1][i], w, h, d, prev, pw, ph, 1, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y);
       else
       {
         float *o = S.rec[i & 1];
-        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, SPL_VEC, band[0][i], band[1][i], w, h, d, prev, pw, ph, 0, cfg.hole_weight, o, w, h, 0, 0);
+        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, S.acc, SPL_VEC, band[0][i], band[1][i], w, h, d, prev, pw, ph, 0, cfg.hole_weight, o, w, h, 0, 0);
         prev = o;
         pw = w;
         ph = h;
@@ -523,21 +528,25 @@ namespace SPLAT_NS
     for (int i = L; i >= 0; i--)
     {
       const int w = lw[i], h = lh[i];
-      const size_t abytes = sizeof(float) * 4 * (w + 1) * (h + 1);
+      const size_t pbytes = sizeof(float) * (w + 1) * (h + 1);
       // one splat pass per build, each right after its accumulator is cleared (the memset leaves it in L2, where the
       // atomics then hit; clearing it in the previous normalisation instead measured 14 % slower at HD); a single
-      // pass into both accumulators measured slower too (twice the atomic working set in L2 at once)
-      cudaMemsetAsync(S.acc, 0, abytes, st);
+      // pass into both accumulators measured slower too (twice the atomic working set in L2 at once).
+      // The weights depend on the fields only, so with planes the second build goes without a weight plane: both
+      // normalisations read the first build's (the same addends; only the order of the atomics differs)
+      const bool w1 = splat_shared_weight();
+      const float *accw2 = w1 ? S.acc : S2.acc;
+      cudaMemsetAsync(S.acc, 0, 4 * pbytes, st);
       run_splat(grid(w, h, 2, blk), blk, st, band[0][0][i], band[0][1][i], w, h, lf[0][i], lf[1][i], S.acc);
-      cudaMemsetAsync(S2.acc, 0, abytes, st);
-      run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc);
+      cudaMemsetAsync(S2.acc, 0, (w1 ? 3 : 4) * pbytes, st);
+      run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc, !w1);
       if (i == 0)
         mvc_sl::norm_mix(grid(w, h, 1, blk_up), blk, st, S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc, band[1][0][i], band[1][1][i], prev[1], SPL_VEC, w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e, S.MW, S.MH, ba, codes, cf, code_planes);
       else
       {
         float *o = S.rec[i & 1], *o2 = S2.rec[i & 1];
-        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, SPL_VEC, band[0][0][i], band[0][1][i], w, h, d, prev[0], pw, ph, 0, cfg.hole_weight, o, w, h, 0, 0);
-        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S2.acc, SPL_VEC, band[1][0][i], band[1][1][i], w, h, d, prev[1], pw, ph, 0, S2.cfg.hole_weight, o2, w, h, 0, 0);
+        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S.acc, S.acc, SPL_VEC, band[0][0][i], band[0][1][i], w, h, d, prev[0], pw, ph, 0, cfg.hole_weight, o, w, h, 0, 0);
+        mvc_sl::norm(grid(w, h, NORM_Z, blk_up), blk, st, S2.acc, accw2, SPL_VEC, band[1][0][i], band[1][1][i], w, h, d, prev[1], pw, ph, 0, S2.cfg.hole_weight, o2, w, h, 0, 0);
         prev[0] = o;
         prev[1] = o2;
         pw = w;

@@ -175,11 +175,16 @@ void ordered(dim3 g, dim3 b, cudaStream_t st, const float *pic, int w, int h, mv
 }
 #endif
 
-void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, int vec, const float *P, const float *N, int w, int h,
-  float d, const float *coarser, int cw, int ch, int clamp, float hole, float *out, int ow, int oh, int ox, int oy)
+void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *accw, int vec, const float *P,
+  const float *N, int w, int h, float d, const float *coarser, int cw, int ch, int clamp, float hole, float *out, int ow,
+  int oh, int ox, int oy)
 {
+  // accw: the accumulator whose weight plane counts (plane layout only; interleaved cells carry their own)
   mvg::Args a;
-  a.ro("acc", acc).ro("P", P).ro("N", N).val("w", w).val("h", h).val("d", d)
+  a.ro("acc", acc);
+  if (!vec)
+    a.ro("accw", accw);
+  a.ro("P", P).ro("N", N).val("w", w).val("h", h).val("d", d)
     .ro("coarser", coarser ? coarser : acc).val("has_c", coarser ? 1 : 0).val("cw", cw).val("ch", ch)
     .val("clamp", clamp).val("hole", hole).rw("out", out).val("ow", ow).val("oh", oh).val("ox", ox).val("oy", oy);
 #if SPLAT_SL_EXACT
