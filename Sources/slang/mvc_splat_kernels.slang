@@ -81,12 +81,15 @@ groupshared float rd_l[2 * RD_OW * RD_OH];
 void KN(k_reduce)(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> src, uniform int w,
     uniform int h, uniform RWStructuredBuffer<float> dst, uniform RWStructuredBuffer<float> dst2, uniform int ow,
     uniform int oh, uniform RTaps D, uniform RTaps D2, uniform int two, uniform RWStructuredBuffer<float> band,
-    uniform RWStructuredBuffer<float> band2, uniform int bands)
+    uniform RWStructuredBuffer<float> band2, uniform int bands, uniform int planes)
 {
-    const int tid = int(gtid.x), c = int(gid.z);
+    // the tiles in reverse launch order, the planes too: the pass that wrote src (launched in plane and row order)
+    // leaves its last lines in the cache, and reading those first finds them there
+    const int tid = int(gtid.x), c = planes - 1 - int(gid.z);
     const int r = bands != 0 && !EX ? 1 : 0; // ring width
     const int tw = RD_TW + 2 * r, th = RD_TH + 2 * r, sw = 2 * tw + 5;
-    const int i0 = int(gid.x) * RD_TW, j0 = int(gid.y) * RD_TH, xs = 2 * (i0 - r) - 3;
+    const int i0 = ((ow + RD_TW - 1) / RD_TW - 1 - int(gid.x)) * RD_TW;
+    const int j0 = ((oh + RD_TH - 1) / RD_TH - 1 - int(gid.y)) * RD_TH, xs = 2 * (i0 - r) - 3;
     const int s = c * w * h;
     // vertical: shared column k is source column xs + k (edge clamp), row t is output row j0 - r + t (edge clamp)
     for (int it = tid; it < th * sw; it += RD_THREADS)

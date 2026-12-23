@@ -23,7 +23,7 @@ void reduce(int planes, cudaStream_t st, const float *src, int w, int h, float *
   mvg::Args a;
   a.ro("src", src).val("w", w).val("h", h).rw("dst", dst).rw("dst2", dst2 ? dst2 : dst).val("ow", ow).val("oh", oh)
     .val("D", D).val("D2", D2).val("two", dst2 ? 1 : 0).rw("band", band ? band : dst)
-    .rw("band2", band2 ? band2 : band ? band : dst).val("bands", band ? 1 : 0);
+    .rw("band2", band2 ? band2 : band ? band : dst).val("bands", band ? 1 : 0).val("planes", planes);
   mvg::dispatch(SPLK(k_reduce), dim3((ow + 31) / 32, (oh + 15) / 16, planes), dim3(256), st, a);
 }
 
