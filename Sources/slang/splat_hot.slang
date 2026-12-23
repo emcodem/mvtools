@@ -325,6 +325,8 @@ groupshared float rs_T[5 * RS_CH * RAW];
 groupshared float rs_H[5 * RS_RING * RS_W];
 // column sums of a chunk's rows [5][RS_CH][RS_W]
 groupshared float rs_V[5 * RS_CH * RS_W];
+// the planes of the candidate's inputs in the 3 x 3 strips around the group's (row-major)
+groupshared int rs_rep[9];
 
 // signed indices: the CUDA output indexes group-shared arrays with size_t; a sign extension of no-wrap int math lets
 // the compiler split warp-uniform parts (ring slot) from per-thread parts, a zero extension of uint math does not
@@ -344,12 +346,16 @@ int ring(int s) { return s >= RS_RING ? s - RS_RING : s; }
 // plain round loop (smaller code, faster on integrated GPUs, k_refine_strip7_l)
 void refine_strip7_body<let G : int>(uint3 gtid, uint3 gid, StructuredBuffer<float> cur, StructuredBuffer<float> vecs,
     StructuredBuffer<float> d, StructuredBuffer<float> err, int w, int h, int neg, float eps, float wscale,
-    RWStructuredBuffer<float> outp)
+    StructuredBuffer<int> crep, int use_rep, RWStructuredBuffer<float> outp)
 {
     const int tid = int(gtid.y) * 32 + int(gtid.x), c = int(gid.z);
     const int x0 = int(gid.x) * RS_W, y0 = int(gid.y) * RS_H;
     const int np = w * h;
-    const int errc = c * np, dc = c * np, vxc = 2 * c * np, vyc = vxc + np;
+    // the inputs of the apron come from the planes of the candidate's first copies in the 8 strips around
+    if (tid < 9)
+        rs_rep[tid] = cand_rep_at(crep, use_rep, w, clamp(x0 + (tid % 3 - 1) * RS_W, 0, w - 1),
+            clamp(y0 + (tid / 3 - 1) * RS_H, 0, h - 1), c);
+    GroupMemoryBarrierWithGroupSync();
     const float nis = fast_div(-1.0f, wscale);
     const int oxc = 2 * c * np, oyc = oxc + np;
     // chunks up to the one with apron row (last output row inside the picture) + 2 RR
@@ -384,6 +390,8 @@ void refine_strip7_body<let G : int>(uint3 gtid, uint3 gid, StructuredBuffer<flo
             if (x >= 0 && x < w && y >= 0 && y < h)
             {
                 const int i = y * w + x;
+                const int pc = rs_rep[int(uint(y - y0 + RS_H) / uint(RS_H)) * 3 + int(uint(x - x0 + RS_W) / uint(RS_W))];
+                const int errc = pc * np, dc = pc * np, vxc = 2 * pc * np, vyc = vxc + np;
                 const float gx = (cur[i - x + min(x + 1, w - 1)] - cur[i - x + max(x - 1, 0)]) * 0.5f;
                 const float gy = (cur[min(y + 1, h - 1) * w + x] - cur[max(y - 1, 0) * w + x]) * 0.5f;
                 const float ixx = gx * gx, iyy = gy * gy, ixy = gx * gy;
@@ -658,7 +666,7 @@ void k_refine_strip7(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
 {
     if (refine_strip7_skip(gid, crep, use_rep, w))
         return;
-    refine_strip7_body<RS_RING / RS_CH>(gtid, gid, cur, vecs, d, err, w, h, neg, eps, wscale, outp);
+    refine_strip7_body<RS_RING / RS_CH>(gtid, gid, cur, vecs, d, err, w, h, neg, eps, wscale, crep, use_rep, outp);
 }
 
 [shader("compute")]
@@ -670,7 +678,7 @@ void k_refine_strip7_l(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
 {
     if (refine_strip7_skip(gid, crep, use_rep, w))
         return;
-    refine_strip7_body<1>(gtid, gid, cur, vecs, d, err, w, h, neg, eps, wscale, outp);
+    refine_strip7_body<1>(gtid, gid, cur, vecs, d, err, w, h, neg, eps, wscale, crep, use_rep, outp);
 }
 
 // ---- k_assign ------------------------------------------------------------------------------------------------------
@@ -704,7 +712,8 @@ void k_assign(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
 static const int BOX_SEG_H = 7, BOX_H_THREADS = 64;
 
 void boxs_h_body<let CAP : int>(int ltid, int row_i, int plane, StructuredBuffer<float> inp, int w, int h, int size,
-    int average, float max_val, RWStructuredBuffer<float> outp, __ref groupshared float row[CAP])
+    int average, float max_val, StructuredBuffer<int> crep, int use_rep, RWStructuredBuffer<float> outp,
+    __ref groupshared float row[CAP])
 {
     // unsigned indices (see tix)
     const uint r = uint((size - 1) / 2), uw = uint(w);
@@ -714,12 +723,20 @@ void boxs_h_body<let CAP : int>(int ltid, int row_i, int plane, StructuredBuffer
         row[i] = 0.0f;
         row[r + uw + i] = 0.0f;
     }
+    // use_rep: the planes of duplicate candidates (crep: the table of mvc_splat_cands.slang): every sample comes from
+    // the plane of the first copy of its strip, and a segment that lies in copies' strips only is left out (the other
+    // sums of a copy's strip are the first copy's, bit by bit)
+    const uint rowoff = uint(row_i * w), unp = uint(w * h);
+    const int sb = cand_rep_strip(w, 0, row_i) + plane;
     for (uint i = uint(ltid); i < uw; i += BOX_H_THREADS)
-        row[r + i] = inp[off + i];
+        row[r + i] = inp[(use_rep != 0 ? uint(crep[sb + int(i / uint(REP_W)) * B2P_C]) * unp + rowoff : off) + i];
     GroupMemoryBarrierWithGroupSync();
     const float inv = 1.0f / float(size * size);
     for (uint x0 = uint(ltid) * BOX_SEG_H; x0 < uw; x0 += BOX_H_THREADS * BOX_SEG_H)
     {
+        if (use_rep != 0 && crep[sb + int(x0 / uint(REP_W)) * B2P_C] != plane &&
+            crep[sb + int(min(x0 + uint(BOX_SEG_H - 1), uw - 1u) / uint(REP_W)) * B2P_C] != plane)
+            continue;
         float s = 0.0f;
         for (uint i = 0; i < uint(size); i++)
             s += row[x0 + i];
@@ -760,27 +777,27 @@ groupshared float bh_row12k[12288];
 [numthreads(BOX_H_THREADS, 1, 1)]
 void k_boxs_h_1k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp,
     uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
-    uniform RWStructuredBuffer<float> outp)
+    uniform StructuredBuffer<int> crep, uniform int use_rep, uniform RWStructuredBuffer<float> outp)
 {
-    boxs_h_body<1088>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, outp, bh_row1k);
+    boxs_h_body<1088>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, crep, use_rep, outp, bh_row1k);
 }
 
 [shader("compute")]
 [numthreads(BOX_H_THREADS, 1, 1)]
 void k_boxs_h_2k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp,
     uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
-    uniform RWStructuredBuffer<float> outp)
+    uniform StructuredBuffer<int> crep, uniform int use_rep, uniform RWStructuredBuffer<float> outp)
 {
-    boxs_h_body<2112>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, outp, bh_row2k);
+    boxs_h_body<2112>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, crep, use_rep, outp, bh_row2k);
 }
 
 [shader("compute")]
 [numthreads(BOX_H_THREADS, 1, 1)]
 void k_boxs_h_4k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp,
     uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
-    uniform RWStructuredBuffer<float> outp)
+    uniform StructuredBuffer<int> crep, uniform int use_rep, uniform RWStructuredBuffer<float> outp)
 {
-    boxs_h_body<4160>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, outp, bh_row4k);
+    boxs_h_body<4160>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, crep, use_rep, outp, bh_row4k);
 }
 
 // rows up to 12288 floats (48 KB of group-shared memory; wide ME pictures)
@@ -788,7 +805,7 @@ void k_boxs_h_4k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
 [numthreads(BOX_H_THREADS, 1, 1)]
 void k_boxs_h_12k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp,
     uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
-    uniform RWStructuredBuffer<float> outp)
+    uniform StructuredBuffer<int> crep, uniform int use_rep, uniform RWStructuredBuffer<float> outp)
 {
-    boxs_h_body<12288>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, outp, bh_row12k);
+    boxs_h_body<12288>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, crep, use_rep, outp, bh_row12k);
 }

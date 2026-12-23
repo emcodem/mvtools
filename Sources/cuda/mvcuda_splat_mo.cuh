@@ -532,30 +532,40 @@ namespace SPLAT_NS
   static mvc_slang::Cands planes(const float *v) { return { v, nullptr, 0 }; }
 
   // rep: room for the table of first copies (mvc_slang::cand_rep_ints(w, h) ints), or null. Returns the table when the
-  // refinement left the copies out (looked-up candidates in the strip kernel): the planes of out are then valid only
-  // where a candidate is its own first copy, and the readers take the table. Otherwise null (all of out is valid).
+  // copies were left out (looked-up candidates in the strip kernel): the planes of out, and then those of errors_dev,
+  // are valid only where a candidate is its own first copy, and the readers take the table. Otherwise null (all of out
+  // is valid).
   static const int *refine_dev(cudaStream_t st, const splat::Config &cfg, RefTmp &R, const float *cur, const float *other,
     int w, int h, mvc_slang::Cands cands, int n, bool neg, float *out, int *rep = nullptr)
   {
     const dim3 blk(32, 8);
     // looked-up candidates: k_dfd writes them as planes into T2 (2 np n of its 5 np n floats; T2 is scratch only from
     // the box sums after the last read of the planes on)
-    mvc_sl::dfd(grid(w, h, 1, blk), blk, st, cur, other, w, h, cands, n, neg ? -1.0f : 1.0f, R.d, R.T2);
-    const float *vecs = cands.tab ? R.T2 : cands.v;
-    box_sum(st, R.d, R.t1, R.t0, w, h, n, cfg.error_box, 1, -1.0f, true);
+    const int *copies = nullptr;
 #ifndef SPLAT_EXACT
     const int r = (cfg.refine_box - 1) / 2;
-    if (r == REFINE_R_FIXED)
+    if (r == REFINE_R_FIXED && cands.tab && rep)
     {
       static_assert(RS_W == mvc_slang::REP_W && RS_H == mvc_slang::REP_H, "the table's strips are the kernel's strips");
-      // a refined vector depends on the candidate over the refinement box, widened by the error box (the weights),
-      // whose sliding sums start up to a segment earlier
-      const int apron = r + (cfg.error_box - 1) / 2, lead_x = mvc_slang::BOXS_H_SEG - 1, lead_y = BOX_SEG_V - 1;
-      const bool fits = RS_W + 2 * apron + lead_x <= mvc_slang::REP_SPAN &&
-                        RS_H + 2 * apron + lead_y <= mvc_slang::REP_SPAN;
-      const int *copies = cands.tab && fits ? rep : nullptr;
-      if (copies)
+      // The match error of a pixel (errors_dev) depends on the candidate over: the neighbours of the edge filter, their
+      // error boxes, the refinement box of every vector in them and the error box behind its weights; both box sums
+      // slide and start up to a segment earlier.
+      const int eb = (cfg.error_box - 1) / 2;
+      const int apron = cfg.error_edge_dist + eb + r + eb, lead_x = 2 * (mvc_slang::BOXS_H_SEG - 1),
+                lead_y = 2 * (BOX_SEG_V - 1);
+      if (RS_W + 2 * apron + lead_x <= mvc_slang::REP_SPAN && RS_H + 2 * apron + lead_y <= mvc_slang::REP_SPAN)
+      {
         mvc_slang::cand_rep(st, cands, n, w, h, apron, lead_x, lead_y, rep);
+        copies = rep;
+      }
+    }
+#endif
+    mvc_sl::dfd(grid(w, h, 1, blk), blk, st, cur, other, w, h, cands, n, neg ? -1.0f : 1.0f, copies, R.d, R.T2);
+    const float *vecs = cands.tab ? R.T2 : cands.v;
+    box_sum(st, R.d, R.t1, R.t0, w, h, n, cfg.error_box, 1, -1.0f, true, copies);
+#ifndef SPLAT_EXACT
+    if (r == REFINE_R_FIXED)
+    {
       mvc_slang::refine_strip7(dim3((w + RS_W - 1) / RS_W, (h + RS_H - 1) / RS_H, n), blk, st, cur, vecs, R.d, R.t0, w, h,
         neg ? 1 : 0, cfg.refine_reg, cfg.refine_err_scale, copies, out);
       return copies;
@@ -579,8 +589,9 @@ namespace SPLAT_NS
   {
     const dim3 blk(32, 8);
     mvc_sl::absdfd(grid(w, h, 1, blk), blk, st, cur, other, w, h, vecs, n, rep, R.T);
-    box_sum(st, R.T, R.T2, R.T, w, h, n + 1, cfg.error_box, 1, -1.0f);
-    mvc_sl::oppmin(grid(w, h, 1, blk), blk, st, R.T, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist, cfg.error_edge_mode, errs);
+    box_sum(st, R.T, R.T2, R.T, w, h, n + 1, cfg.error_box, 1, -1.0f, false, rep);
+    mvc_sl::oppmin(grid(w, h, 1, blk), blk, st, R.T, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist,
+      cfg.error_edge_mode, rep, errs);
   }
 
   // ---- assignment --------------------------------------------------------------------------------------------------

@@ -1296,8 +1296,8 @@ float tex_bilinear(StructuredBuffer<float> img, int w, int h, float x, float y)
 
 #include "mvc_splat_cands.slang"
 
-// |dfd| of every candidate (vecs: n x (vx, vy) planes; with use_rep the planes of the first copies, crep: the table of
-// mvc_splat_cands.slang) and of the zero vector (plane n); one thread per pixel
+// |dfd| of every candidate (vecs: n x (vx, vy) planes; with use_rep only where the candidate is its own first copy,
+// crep: the table of mvc_splat_cands.slang) and of the zero vector (plane n); one thread per pixel
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_absdfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> other,
@@ -1312,6 +1312,8 @@ void KN(k_absdfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float>
     for (int c = 0; c < n; c++)
     {
         const int p = cand_rep_at(crep, use_rep, w, x, y, c);
+        if (p != c)
+            continue;
         outp[c * np + i] = abs(cv - tex_bilinear(other, w, h, fx + vecs[2 * p * np + i], fy + vecs[(2 * p + 1) * np + i]));
     }
     outp[n * np + i] = abs(cv - tex_bilinear(other, w, h, fx + 0.0f, fy + 0.0f));
@@ -1371,38 +1373,55 @@ void KN(k_box_h)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform S
     outp[off + x] = s;
 }
 #else
-// sliding vertical box sums (fast variant): thread = (column x, segment of BOX_SEG_V rows); planes along z
+// sliding vertical box sums (fast variant): thread = (column x, segment of BOX_SEG_V rows); planes along z.
+// use_rep: the planes are those of duplicate candidates (crep: the table of mvc_splat_cands.slang), the input holds
+// them only where a candidate is its own first copy: every row comes from the plane of the first copy of its strip,
+// and a copy's segment is left out. A segment lies in one
+// strip and the box radius is below the strip height.
 static const int BOX_SEG_V = 4;
 [shader("compute")]
 [numthreads(32, 4, 1)]
 void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform StructuredBuffer<float> inp, uniform int w, uniform int h,
-    uniform int size, uniform int take_abs, uniform RWStructuredBuffer<float> outp)
+    uniform int size, uniform int take_abs, uniform StructuredBuffer<int> crep, uniform int use_rep,
+    uniform RWStructuredBuffer<float> outp)
 {
     const int x = int(t.x), y0 = int(t.y) * BOX_SEG_V;
     if (x >= w || y0 >= h)
         return;
-    const int off = int(gz.z) * w * h + x;
+    const int z = int(gz.z), np = w * h;
     const int r = (size - 1) / 2, y1 = min(y0 + BOX_SEG_V, h);
-    int o = off + y0 * w;
+    // the planes of the rows above, in and below the strip of the segment
+    const int ys = y0 - y0 % REP_H;
+    int za = z, zs = z, zb = z;
+    if (use_rep != 0)
+    {
+        zs = crep[cand_rep_strip(w, x, y0) + z];
+        if (zs != z)
+            return;
+        za = crep[cand_rep_strip(w, x, max(y0 - r, 0)) + z];
+        zb = crep[cand_rep_strip(w, x, min(y1 - 1 + r, h - 1)) + z];
+    }
+    const int off = zs * np + x, offa = za * np + x, offb = zb * np + x;
+    int o = z * np + x + y0 * w;
     if (y0 - r >= 0 && y1 + r <= h)
     {
         // the whole window inside the picture: no checks
-        int p = off + (y0 - r) * w;
+        int ye = y0 - r; // the row that enters
         float s = 0.0f;
-        for (int i = 0; i <= 2 * r; i++, p += w)
-            s += box_ld(inp, p, take_abs);
+        for (int i = 0; i <= 2 * r; i++, ye++)
+            s += box_ld(inp, (ye < ys ? offa : ye >= ys + REP_H ? offb : off) + ye * w, take_abs);
         outp[o] = s;
-        int q = off + (y0 - r) * w; // the row that leaves
         [ForceUnroll]
         for (int k = 1; k < BOX_SEG_V; k++)
         {
             if (y0 + k < y1)
             {
+                const int yl = ye - 2 * r - 1; // the row that leaves
                 o += w;
-                s += box_ld(inp, p, take_abs) - box_ld(inp, q, take_abs);
+                s += box_ld(inp, (ye >= ys + REP_H ? offb : off) + ye * w, take_abs) -
+                    box_ld(inp, (yl < ys ? offa : off) + yl * w, take_abs);
                 outp[o] = s;
-                p += w;
-                q += w;
+                ye++;
             }
         }
         return;
@@ -1411,15 +1430,15 @@ void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform 
     for (int i = -r; i <= r; i++)
     {
         const int yy = y0 + i;
-        s += (yy < 0 || yy >= h) ? 0.0f : box_ld(inp, off + yy * w, take_abs);
+        s += (yy < 0 || yy >= h) ? 0.0f : box_ld(inp, (yy < ys ? offa : yy >= ys + REP_H ? offb : off) + yy * w, take_abs);
     }
     outp[o] = s;
     for (int y = y0 + 1; y < y1; y++)
     {
         o += w;
         const int ya = y + r, yb = y - r - 1;
-        s += ((ya < 0 || ya >= h) ? 0.0f : box_ld(inp, off + ya * w, take_abs)) -
-            ((yb < 0 || yb >= h) ? 0.0f : box_ld(inp, off + yb * w, take_abs));
+        s += ((ya < 0 || ya >= h) ? 0.0f : box_ld(inp, (ya >= ys + REP_H ? offb : off) + ya * w, take_abs)) -
+            ((yb < 0 || yb >= h) ? 0.0f : box_ld(inp, (yb < ys ? offa : off) + yb * w, take_abs));
         outp[o] = s;
     }
 }
@@ -1430,24 +1449,51 @@ void KN(k_boxs_v)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform 
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_oppmin)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> e, uniform int w, uniform int h,
-    uniform int nplanes, uniform float wq, uniform int D, uniform int mode, uniform RWStructuredBuffer<float> outp)
+    uniform int nplanes, uniform float wq, uniform int D, uniform int mode, uniform StructuredBuffer<int> crep,
+    uniform int use_rep, uniform RWStructuredBuffer<float> outp)
 {
     const int x = int(t.x), y = int(t.y);
     if (x >= w || y >= h)
         return;
     const int np = w * h;
-    const int xl = max(x - D, 0), xr = min(x + D, w - 1), ry = y * w, ru = max(y - D, 0) * w, rd = min(y + D, h - 1) * w;
+    const int xl = max(x - D, 0), xr = min(x + D, w - 1), yu = max(y - D, 0), yd = min(y + D, h - 1);
+    const int ry = y * w, ru = yu * w, rd = yd * w;
     const float half = wq * 0.5f, keep = 1.0f - wq;
+    // use_rep: the planes of duplicate candidates (crep: the table of mvc_splat_cands.slang): a copy is left out and a
+    // neighbour in another strip comes from the plane of the first copy there
+    const int sc = cand_rep_strip(w, x, y), sl = cand_rep_strip(w, xl, y), sr = cand_rep_strip(w, xr, y);
+    const int su = cand_rep_strip(w, x, yu) - sc, sd = cand_rep_strip(w, x, yd) - sc;
+    const bool inner = use_rep == 0 || (sl == sr && su == 0 && sd == 0);
     for (int z = 0; z < nplanes; z++)
     {
         const int p = z * np;
+        int pl = p, pr = p, pu = p, pd = p, pul = p, pur = p, pdl = p, pdr = p;
+        if (use_rep != 0 && crep[sc + z] != z)
+            continue;
+        if (!inner)
+        {
+            if (mode == 1)
+            {
+                pul = crep[sl + su + z] * np;
+                pur = crep[sr + su + z] * np;
+                pdl = crep[sl + sd + z] * np;
+                pdr = crep[sr + sd + z] * np;
+            }
+            else
+            {
+                pl = crep[sl + z] * np;
+                pr = crep[sr + z] * np;
+                pu = crep[sc + su + z] * np;
+                pd = crep[sc + sd + z] * np;
+            }
+        }
         if (mode == 1)
         {
-            const float m = min(min(e[p + ru + xl], e[p + ru + xr]), min(e[p + rd + xl], e[p + rd + xr]));
+            const float m = min(min(e[pul + ru + xl], e[pur + ru + xr]), min(e[pdl + rd + xl], e[pdr + rd + xr]));
             outp[p + ry + x] = keep * e[p + ry + x] + wq * m;
             continue;
         }
-        const float l = e[p + ry + xl], r = e[p + ry + xr], u = e[p + ru + x], dd = e[p + rd + x];
+        const float l = e[pl + ry + xl], r = e[pr + ry + xr], u = e[pu + ru + x], dd = e[pd + rd + x];
         outp[p + ry + x] = keep * e[p + ry + x] + half * (min(l, r) + min(u, dd));
     }
 }
@@ -1495,13 +1541,14 @@ void KN(k_lf_d)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform St
 // signed difference d = cur - other(x + s v) of every candidate (the box of |d| takes abs() on load). The candidates:
 // per-pixel planes (vecs, 2 per candidate; nbc < 0), or the phase-correlation set looked up through the
 // block-to-pixel map gtab (vecs: the looked-up vector buffer, nbc block candidates; see mvc_splat_cands.slang), then
-// also written as planes to vout for the refinement
+// also written as planes to vout for the refinement; with use_rep (looked-up candidates only) a candidate is left out
+// where it is not its own first copy in the table crep
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_dfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> other,
     uniform int w, uniform int h, uniform StructuredBuffer<float> vecs, uniform StructuredBuffer<int> gtab,
-    uniform int nbc, uniform int n, uniform float s, uniform RWStructuredBuffer<float> d,
-    uniform RWStructuredBuffer<float> vout)
+    uniform int nbc, uniform int n, uniform float s, uniform StructuredBuffer<int> crep, uniform int use_rep,
+    uniform RWStructuredBuffer<float> d, uniform RWStructuredBuffer<float> vout)
 {
     const int x = int(t.x), y = int(t.y);
     if (x >= w || y >= h)
@@ -1521,6 +1568,8 @@ void KN(k_dfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cu
                 cx = cand_cover_x(m, x);
                 cy = cand_cover_y(m, y);
             }
+            if (cand_rep_at(crep, use_rep, w, x, y, c) != c)
+                continue;
             const int o = cand_index(m, cx, cy);
             vx = vecs[o];
             vy = vecs[o + 1];

@@ -122,7 +122,7 @@ namespace mvc_slang
     mvg::dispatch(MVG_KERNEL(k_assign), g, b, st, a);
   }
 
-  bool boxs_h(cudaStream_t st, const float *in, int w, int h, int planes, int size, int average, float max_val,
+  bool boxs_h(cudaStream_t st, const float *in, int w, int h, int planes, int size, int average, float max_val, const int *rep,
     float *out)
   {
     // one entry point per row capacity (w + size - 1 floats in group-shared memory)
@@ -133,7 +133,7 @@ namespace mvc_slang
                         : need <= 4160 ? MVG_KERNEL(k_boxs_h_4k) : MVG_KERNEL(k_boxs_h_12k);
     mvg::Args a;
     a.ro("in", in).val("w", w).val("h", h).val("size", size).val("average", average).val("max_val", max_val)
-      .rw("out", out);
+      .ro("crep", rep ? rep : (const int *)in).val("use_rep", rep ? 1 : 0).rw("out", out);
     mvg::dispatch(k, dim3(h, planes), dim3(64), st, a);
     return true;
   }

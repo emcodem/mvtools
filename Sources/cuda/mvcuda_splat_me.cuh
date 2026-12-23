@@ -19,9 +19,10 @@ namespace SPLAT_NS
 #endif
 
   // separable zero-padded box over `planes` planes: in -> tmp (vertical) -> out (horizontal); out may be in;
-  // take_abs: sum |in| (abs on load, in stays signed)
+  // take_abs: sum |in| (abs on load, in stays signed); rep (fast variant): the planes are those of duplicate candidates,
+  // valid and computed only where a candidate is its own first copy in this table (mvc_slang::cand_rep)
   static void box_sum(cudaStream_t st, const float *in, float *tmp, float *out, int w, int h, int planes, int size,
-    int average, float max_val, bool take_abs = false)
+    int average, float max_val, bool take_abs = false, const int *rep = nullptr)
   {
 #ifdef SPLAT_EXACT
     const dim3 blk(32, 8);
@@ -31,8 +32,8 @@ namespace SPLAT_NS
     const dim3 bv(32, 4);
     const int segs = (h + BOX_SEG_V - 1) / BOX_SEG_V;
     mvc_sl::boxs_v(dim3((w + bv.x - 1) / bv.x, (segs + bv.y - 1) / bv.y, planes), bv, st, in, w, h, size,
-      take_abs ? 1 : 0, tmp);
-    SPL_MUST(mvc_slang::boxs_h(st, tmp, w, h, planes, size, average, max_val, out));
+      take_abs ? 1 : 0, rep, tmp);
+    SPL_MUST(mvc_slang::boxs_h(st, tmp, w, h, planes, size, average, max_val, rep, out));
 #endif
   }
 
@@ -142,7 +143,7 @@ namespace SPLAT_NS
       cudaMemcpyAsync(dv, vecs, sizeof(float) * 2 * np * n, cudaMemcpyHostToDevice, st);
     mvc_sl::absdfd(grid(w, h, 1, blk), blk, st, dc, dn, w, h, dv, n, nullptr, t0);
     box_sum(st, t0, t1, t0, w, h, n + 1, cfg.error_box, 1, -1.0f);
-    mvc_sl::oppmin(grid(w, h, 1, blk), blk, st, t0, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist, cfg.error_edge_mode, t1);
+    mvc_sl::oppmin(grid(w, h, 1, blk), blk, st, t0, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist, cfg.error_edge_mode, nullptr, t1);
     cudaMemcpyAsync(errs, t1, sizeof(float) * np * (n + 1), cudaMemcpyDeviceToHost, st);
     return finish(st);
   }

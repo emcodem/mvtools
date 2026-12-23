@@ -8,7 +8,7 @@ static const float NO_SIDE_ERROR = 1.0e4f;
 struct Bias { float b[MAX_COSTS]; }
 
 groupshared float as_sb[MAX_COSTS];
-// the plane that holds the vectors of candidate c: forward side as_pl[c], backward side as_pl[MAX_COSTS + c]. Filled
+// the plane that holds the vectors and the error of candidate c: forward side as_pl[c], backward side as_pl[MAX_COSTS + c]. Filled
 // by the entry point before assign_body (all threads pass its first barrier before they read).
 groupshared int as_pl[2 * MAX_COSTS];
 
@@ -63,7 +63,7 @@ void assign_pairs<let p0 : int>(StructuredBuffer<float> rf, StructuredBuffer<flo
         const int pp = as_pl[MAX_COSTS + pc];
         ox[j] = select(p < n - 1, rb[2 * pp * np + k], 0.0f);
         oy[j] = select(p < n - 1, rb[(2 * pp + 1) * np + k], 0.0f);
-        lp[j] = select(p < n, eb[pe * np + k] + lenc * (abs(ox[j]) + abs(oy[j])), INF);
+        lp[j] = select(p < n, eb[as_pl[MAX_COSTS + pe] * np + k] + lenc * (abs(ox[j]) + abs(oy[j])), INF);
     }
     float lpmin = INF, bmin = INF;
     [ForceUnroll]
@@ -76,7 +76,7 @@ void assign_pairs<let p0 : int>(StructuredBuffer<float> rf, StructuredBuffer<flo
     {
         const int ic = as_pl[clamp(i, 0, max(n - 2, 0))];
         const float cx = select(i < n - 1, rf[2 * ic * np + k], 0.0f), cy = select(i < n - 1, rf[(2 * ic + 1) * np + k], 0.0f);
-        const float ei = ef[i * np + k];
+        const float ei = ef[as_pl[i] * np + k];
         const float li = ei + lenc * (abs(cx) + abs(cy));
         const float bi = as_sb[i];
         if (prune)
@@ -147,7 +147,7 @@ void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBu
         {
             const int ip = as_pl[i];
             const float sx = i < n - 1 ? rf[2 * ip * np + k] : 0.0f, sy = i < n - 1 ? rf[(2 * ip + 1) * np + k] : 0.0f;
-            const float ei = ef[i * np + k];
+            const float ei = ef[as_pl[i] * np + k];
             const float c = (ei + lenc * (abs(sx) + abs(sy))) + as_sb[i];
             if (c < best)
             {
@@ -168,7 +168,7 @@ void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBu
         {
             const int ip = as_pl[i];
             const float cx = i < n - 1 ? rf[2 * ip * np + k] : 0.0f, cy = i < n - 1 ? rf[(2 * ip + 1) * np + k] : 0.0f;
-            const float ei = ef[i * np + k];
+            const float ei = ef[as_pl[i] * np + k];
             const float c = (ei + lenc * (abs(cx) + abs(cy))) + as_sb[i];
             if (c < best)
             {
@@ -180,7 +180,7 @@ void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBu
         {
             const int pp = as_pl[MAX_COSTS + p];
             const float ox = p < n - 1 ? rb[2 * pp * np + k] : 0.0f, oy = p < n - 1 ? rb[(2 * pp + 1) * np + k] : 0.0f;
-            const float ep = eb[p * np + k];
+            const float ep = eb[as_pl[MAX_COSTS + p] * np + k];
             const float c = (ep + lenc * (abs(ox) + abs(oy))) + as_sb[p];
             if (c < bb)
             {
@@ -200,7 +200,7 @@ void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBu
             const int pp = as_pl[MAX_COSTS + pb];
             ovx = pb < n - 1 ? rb[2 * pp * np + k] : 0.0f;
             ovy = pb < n - 1 ? rb[(2 * pp + 1) * np + k] : 0.0f;
-            oe = eb[pb * np + k];
+            oe = eb[as_pl[MAX_COSTS + pb] * np + k];
         }
     }
     occlusion_switch(vx, vy, e, ovx, ovy, oe, thresh, ratio);

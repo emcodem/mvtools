@@ -53,7 +53,7 @@ namespace mvc_slang
     int w, int h, const float *bias32, float lam, float thresh, float ratio, float lenc, const int *repf,
     const int *repb, float *fwd, float *bwd);
   // false: the row (w + size - 1 floats) does not fit any entry point (more than 12288)
-  bool boxs_h(cudaStream_t st, const float *in, int w, int h, int planes, int size, int average, float max_val,
+  bool boxs_h(cudaStream_t st, const float *in, int w, int h, int planes, int size, int average, float max_val, const int *rep,
     float *out);
 
   // plain argument structs (field by field the Slang structs of mvc_splat_kernels.slang)
@@ -114,8 +114,8 @@ namespace mvc_slang
   void box_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out);  \
   void box_h(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int average, float max_val,  \
     float *out);                                                                                                       \
-  void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out); \
-  void oppmin(dim3 g, dim3 b, cudaStream_t st, const float *e, int w, int h, int nplanes, float wq, int D, int mode, \
+  void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, const int *rep, float *out); \
+  void oppmin(dim3 g, dim3 b, cudaStream_t st, const float *e, int w, int h, int nplanes, float wq, int D, int mode, const int *rep, \
     float *out);                                                                                                       \
   void g3(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int horizontal, float h0, float h1,       \
     float *out);                                                                                                       \
@@ -123,7 +123,7 @@ namespace mvc_slang
     const float *e0, const float *e1, float *out);                                                                     \
   /* vout: the candidates as planes when vecs is looked up (2 np n floats), else unused */                        \
   void dfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h,                    \
-    mvc_slang::Cands vecs, int n, float s, float *d, float *vout);                                                     \
+    mvc_slang::Cands vecs, int n, float s, const int *rep, float *d, float *vout);                                                     \
   void terms(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d, const float *err, \
     int w, int h, int neg, float eps, float wscale, float *T);                                                         \
   void solve(dim3 g, dim3 b, cudaStream_t st, const float *Bs, int w, int h, float *out);                          \

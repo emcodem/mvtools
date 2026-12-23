@@ -13,10 +13,12 @@
 // offsets count from there).
 
 // Duplicate candidates: many candidates of the set carry the same vectors over a whole refinement strip (REP_W x REP_H
-// ME pixels) and the apron the refinement's sums read. Refining such a strip would repeat the result of the first of
-// them bit by bit, so it is left out and the readers of the refined planes take the plane of the first copy there. The
-// table (k_cand_rep): per strip (row-major) B2P_C ints, entry c = the lowest candidate whose vectors equal those of c
-// over the strip + apron (c itself: the strip is refined).
+// ME pixels) and the apron that the refinement and the match errors of the strip read. Everything computed there for
+// such a candidate (difference, its box sums, refined vector, match error) would repeat the result of the first of
+// them bit by bit, so the kernels leave it out: the planes of a copy stay unwritten in the strip, and every reader
+// takes the plane of the first copy of the strip that the pixel it reads lies in. The table (k_cand_rep): per strip
+// (row-major) B2P_C ints, entry c = the lowest candidate whose vectors equal those of c over the strip + apron (c
+// itself: computed; always so for the entries from the candidate count on).
 
 static const int B2P_G = 12, B2P_C = 32;
 static const int REP_W = 32, REP_H = 64;
@@ -88,10 +90,13 @@ int cand_index(CandMap m, int2 cx, int2 cy)
 
 int cand_rep_strips_x(int w) { return (w + REP_W - 1) / REP_W; }
 
+// the table index of the strip of ME pixel (x, y) (+ c: the entry of candidate c)
+int cand_rep_strip(int w, int x, int y) { return ((y / REP_H) * cand_rep_strips_x(w) + x / REP_W) * B2P_C; }
+
 // the first copy of candidate c at ME pixel (x, y); use_rep == 0: no table, every candidate is its own
 int cand_rep_at(StructuredBuffer<int> crep, int use_rep, int w, int x, int y, int c)
 {
     if (use_rep == 0)
         return c;
-    return crep[((y / REP_H) * cand_rep_strips_x(w) + x / REP_W) * B2P_C + c];
+    return crep[cand_rep_strip(w, x, y) + c];
 }

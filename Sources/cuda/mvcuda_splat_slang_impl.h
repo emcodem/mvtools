@@ -333,20 +333,22 @@ void box_h(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int s
   mvg::dispatch(SPLK(k_box_h), g, b, st, a);
 }
 #else
-void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out)
+void boxs_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, const int *rep,
+  float *out)
 {
   mvg::Args a;
-  a.ro("in", in).val("w", w).val("h", h).val("size", size).val("take_abs", take_abs).rw("out", out);
+  a.ro("in", in).val("w", w).val("h", h).val("size", size).val("take_abs", take_abs)
+    .ro("crep", rep ? rep : (const int *)in).val("use_rep", rep ? 1 : 0).rw("out", out);
   mvg::dispatch(SPLK(k_boxs_v), g, b, st, a);
 }
 #endif
 
 void oppmin(dim3 g, dim3 b, cudaStream_t st, const float *e, int w, int h, int nplanes, float wq, int D, int mode,
-  float *out)
+  const int *rep, float *out)
 {
   mvg::Args a;
   a.ro("e", e).val("w", w).val("h", h).val("nplanes", nplanes).val("wq", wq).val("D", D).val("mode", mode)
-    .rw("out", out);
+    .ro("crep", rep ? rep : (const int *)e).val("use_rep", rep ? 1 : 0).rw("out", out);
   mvg::dispatch(SPLK(k_oppmin), g, b, st, a);
 }
 
@@ -367,12 +369,12 @@ void lf_d(dim3 g, dim3 b, cudaStream_t st, const float *v, const float *sm, int 
 }
 
 void dfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h, mvc_slang::Cands vecs,
-  int n, float s, float *d, float *vout)
+  int n, float s, const int *rep, float *d, float *vout)
 {
   mvg::Args a;
   a.ro("cur", cur).ro("other", other).val("w", w).val("h", h).ro("vecs", vecs.v)
     .ro("gtab", vecs.tab ? vecs.tab : (const int *)vecs.v).val("nbc", vecs.tab ? vecs.nbc : -1).val("n", n).val("s", s)
-    .rw("d", d).rw("vout", vecs.tab ? vout : d);
+    .ro("crep", rep ? rep : (const int *)vecs.v).val("use_rep", rep ? 1 : 0).rw("d", d).rw("vout", vecs.tab ? vout : d);
   mvg::dispatch(SPLK(k_dfd), g, b, st, a);
 }
 
