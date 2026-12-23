@@ -561,6 +561,10 @@ MVAnalyse::MVAnalyse(
       .need(!temporal_flag, "temporal=true is not supported")
       .need((!_pr_clip[0] && !_pr_clip[1] && _prz_radius == 0) || !meander,
         "temporal predictor clips (super_przero, super_prglobal, przero_radius) need meander=false")
+      // without the feature every frame of the search would run on the CPU: an explicit fallback instead
+      .need((!_pr_clip[0] && !_pr_clip[1] && _prz_radius == 0) || GpuBackend::instance().has_feature(MVCUDA_FEAT_ANALYSE_PRED),
+        "temporal predictor clips (super_przero, super_prglobal, przero_radius) are not supported by the GPU library "
+        "loaded (they need a cooperative launch, which the Vulkan library does not have)")
       .need(pr_super_ok(0) && pr_super_ok(1),
         "the predictor clips' supers must come from CudaMSuper (or MSuper of this build) with the super clip's rfilter, sharp 2 and no pelclip")
       .need(GpuBackend::search_supported((int)searchType, nPelSearch, nSearchParam, analysisData.nLvCount, (int)searchTypeCoarse),

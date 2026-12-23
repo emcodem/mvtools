@@ -62,6 +62,8 @@ MVCUDA_API int mvcuda_selftest();
 #define MVCUDA_FEAT_MD3D (1u << 22)      // CudaMDegrain3D (mvcuda_md3d_*)
 #define MVCUDA_FEAT_BM3D_BMREF (1u << 23) // CudaBM3D block-matching reference (MvCudaBm3dParams.bm_ref)
 #define MVCUDA_FEAT_BM3D_METRIC (1u << 24) // CudaBM3D gradient matching distance (MvCudaBm3dParams.bm_metric)
+#define MVCUDA_FEAT_ANALYSE_PRED (1u << 25) // CudaMAnalyse temporal predictor clips (the wavefront search: groups wait
+                                           // for other groups, which needs a cooperative launch)
 MVCUDA_API unsigned mvcuda_features(void);
 
 

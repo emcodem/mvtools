@@ -57,7 +57,8 @@ the plugins, `MVTOOLS_GPU_BACKEND=cuda` forces it and `MVTOOLS_GPU_BACKEND=vulka
 - Minimum NVIDIA driver: a Vulkan 1.3 driver (R525 or newer for `mvtools_nvhw`, R570 or newer for its NVENC path). A card or driver that cannot provide the
   Vulkan features the kernels need is an error at creation, with the missing feature named.
 - Searches without a Vulkan kernel compute those frames on the CPU, with the same vectors. The only Vulkan-only case is
-  `CudaMAnalyse` with temporal predictor clips (they need `meander=false`), see [known_issues.md](known_issues.md).
+  `CudaMAnalyse` with temporal predictor clips (they need `meander=false`): it needs `cuda_cpu_fallback = true`, else
+  it stops with an error, see [known_issues.md](known_issues.md).
   QTGMC with `QTGMC_gpu=true` uses `CudaMAnalyseP` by default (no CPU frames), and so does UConvert.
   ChromaMotion on 4:2:0 / 4:2:2 runs on the GPU.
 - Speed on the same NVIDIA card (RTX 5090, release 12-13 package, Prefetch(8), frames from RAM, 4:2:2 10-bit QTGMC full
@@ -311,7 +312,8 @@ neighbouring super frames:
 
 The predictor clips' supers must come from `CudaMSuper` (or this build's `MSuper`) with the same `rfilter` as the main
 super, `sharp=2` and no `pelclip`; a `dct` mode cannot be used with them. With the GPU, predictor clips need
-`meander=false` (they search in one slice); with the Vulkan backend they run on the CPU (the same vectors, see
+`meander=false` (they search in one slice); with the Vulkan backend they run on the CPU only with
+`cuda_cpu_fallback = true` (the same vectors), else `CudaMAnalyse` stops with an error (see
 [known_issues.md](known_issues.md)).
 
 Single frames run on the CPU when the clip is field-based (a field shift is needed), when `delta` is 0 or less (static

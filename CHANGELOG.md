@@ -1,5 +1,7 @@
 Change log
 - Unreleased (GPU, review fixes)
+  - Mod: Vulkan: CudaMAnalyse with temporal predictor clips (super_przero, super_prglobal, przero_radius) stops with an
+    error unless cuda_cpu_fallback = true; before, it ran every frame on the CPU without asking for it.
   - Add: VapourSynth R82 or newer: the Cuda* filters take GPU clips (std.GPUUpload, other GPU filters) directly, without a
     way through host memory; CudaDownload(vs_gpu=1) returns one. Exceptions and conditions: gpu.md, "VapourSynth GPU
     clips". Older VapourSynth versions: as before.
