@@ -700,19 +700,37 @@ void KN(k_ordered)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float
 }
 #endif
 
-// one accumulator cell (3 channels, weight): planes, or interleaved cells read as one float4. Planes: the weight
-// plane is plane 3 of wb, which is b itself or the accumulator of another picture splatted with the same fields
-// (then b has 3 planes)
-interface IAcc { float4 cell(int ai, int an); }
+// one accumulator cell (3 channels, weight): planes (layout l), or interleaved cells read as one float4. Planes: the
+// weight plane is that of wb, which is b itself or the accumulator of another picture splatted with the same fields
+// (then b has no weight plane). has_c(x): column x has chroma (else cell() gives 0 there)
+interface IAcc
+{
+    float4 cell(int x, int y);
+    bool has_c(int x);
+}
 struct AccPlanes : IAcc
 {
     StructuredBuffer<float> b, wb;
-    float4 cell(int ai, int an) { return float4(b[ai], b[an + ai], b[2 * an + ai], wb[3 * an + ai]); }
+    AccLay l;
+    bool has_c(int x) { return l.has_c(x); }
+    float4 cell(int x, int y)
+    {
+        float u = 0.0f, v = 0.0f;
+        if (l.has_c(x))
+        {
+            const int ci = l.chroma(x, y);
+            u = b[ci];
+            v = b[ci + l.anc];
+        }
+        return float4(b[l.cell(x, y)], u, v, wb[l.weight(x, y)]);
+    }
 }
 struct AccCells : IAcc
 {
     StructuredBuffer<float4> b;
-    float4 cell(int ai, int an) { return b[ai]; }
+    int aw;
+    bool has_c(int x) { return true; }
+    float4 cell(int x, int y) { return b[y * aw + x]; }
 }
 
 // normalisation (or cross-fade where nothing landed) plus the reconstruction step: out = built + up(coarser out);
@@ -734,15 +752,14 @@ void norm_body2<A : IAcc, let HASC : bool>(uint3 gt, uint3 gid_in, A acc, Struct
 {
     const uint3 gid = EX ? gid_in : rev_up_blocks(gid_in, w, h);
     const int x = int(gid.x) * 32 + int(gt.x), c = int(gid.z);
-    const int aw = w + 1, ah = h + 1;
-    const int an = aw * ah, n = w * h;
+    const int n = w * h;
     if (EX)
     {
         const int y = int(gid.y) * 8 + int(gt.y);
         if (x >= w || y >= h || x < ox || x >= ox + ow || y < oy || y >= oy + oh)
             return;
-        const int ai = y * aw + x, i = y * w + x;
-        const float4 cell = acc.cell(ai, an);
+        const int i = y * w + x;
+        const float4 cell = acc.cell(x, y);
         const float av[3] = { cell.x, cell.y, cell.z };
         const float sw = cell.w;
         float b = sw < hole ? P[c * n + i] * (1.0f - d) + N[c * n + i] * d : av[c] / sw;
@@ -773,8 +790,8 @@ void norm_body2<A : IAcc, let HASC : bool>(uint3 gt, uint3 gid_in, A acc, Struct
         const int y = int(gid.y) * UP_BH + int(gt.y) + u * UP_TH;
         if (uint(y - oy) < uint(oh))
         {
-            const int ai = y * aw + x, i = y * w + x;
-            const float4 A = acc.cell(ai, an);
+            const int i = y * w + x;
+            const float4 A = acc.cell(x, y);
             const float av[3] = { A.x, A.y, A.z };
             const int o = (y - oy) * ow + (x - ox);
             [ForceUnroll]
@@ -811,7 +828,7 @@ void KN(k_norm)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform Str
     uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh, uniform int ox,
     uniform int oy)
 {
-    AccPlanes ac = { acc, accw };
+    AccPlanes ac = { acc, accw, acc_lay(w, h, 0) };
     norm_body(gt, gid, ac, P, N, w, h, d, coarser, has_c, cw, ch, clamp, hole, outp, ow, oh, ox, oy);
 }
 
@@ -824,7 +841,7 @@ void KN(k_norm_v)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform S
     uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh, uniform int ox,
     uniform int oy)
 {
-    AccCells ac = { acc };
+    AccCells ac = { acc, w + 1 };
     norm_body(gt, gid, ac, P, N, w, h, d, coarser, has_c, cw, ch, clamp, hole, outp, ow, oh, ox, oy);
 }
 #endif
@@ -906,7 +923,8 @@ void KN(k_blend_mix)(uint3 t : SV_DispatchThreadID, uniform RWStructuredBuffer<f
 // chroma only where k_s11 takes a sample through unfiltered: 4:4:4, left-sited horizontal subsampling without vertical),
 // the others as float samples into outp.
 // (entry points k_norm_mix: plane accumulators, the second one without a weight plane: both builds were splatted
-// with the same fields and share the first one's; k_norm_mix_v: interleaved cells)
+// with the same fields and share the first one's; cs: the chroma column shift of their layout, 1 only where no
+// chroma sample of an odd output column is used (those are not written then); k_norm_mix_v: interleaved cells)
 groupshared float nmx_t[6 * UPT_N];
 struct NmOut
 {
@@ -945,8 +963,7 @@ void norm_mix_body<A : IAcc>(uint3 gt, A acc, StructuredBuffer<float> P,
 {
     const uint3 gid = rev_up_blocks(gid_in, w, h); // the second build's splat ran last: its accumulator lines first
     const int x = int(gid.x) * 32 + int(gt.x);
-    const int aw = w + 1, ah = h + 1;
-    const int an = aw * ah, n = w * h, cn = cw * ch, on = ow * oh;
+    const int n = w * h, cn = cw * ch, on = ow * oh;
     const int tid = int(gt.y) * 32 + int(gt.x);
     [ForceUnroll]
     for (int c = 0; c < 3; c++)
@@ -966,7 +983,7 @@ void norm_mix_body<A : IAcc>(uint3 gt, A acc, StructuredBuffer<float> P,
         const int y = int(gid.y) * UP_BH + int(gt.y) + u * UP_TH;
         if (uint(y - oy) < uint(oh))
         {
-            const int ai = y * aw + x, i = y * w + x;
+            const int i = y * w + x;
             const float my = clampf_ref((float(y - oy + a.off_y) + 0.5f) / float(a.sc) - 0.5f, 0.0f, float(mh - 1));
             const int ya = int(my), yb = min(ya + 1, mh - 1);
             const float fy = my - float(ya);
@@ -976,11 +993,12 @@ void norm_mix_body<A : IAcc>(uint3 gt, A acc, StructuredBuffer<float> P,
             float tt = (ev - a.elo) * a.einv;
             tt = clampf_ref(tt, 0.0f, 1.0f);
             const float wm = tt * tt * (3.0f - 2.0f * tt);
-            const float4 A = acc.cell(ai, an), A2 = acc2.cell(ai, an);
+            const float4 A = acc.cell(x, y), A2 = acc2.cell(x, y);
             const float av[3] = { A.x, A.y, A.z }, av2[3] = { A2.x, A2.y, A2.z };
             const int o = (y - oy) * ow + (x - ox);
             [ForceUnroll]
             for (int c = 0; c < 3; c++)
+            if (c == 0 || acc.has_c(x))
             {
                 float b = A.w < hole ? P[c * n + i] * (1.0f - d) + N[c * n + i] * d : fast_div(av[c], A.w);
                 b = min(max(b + up_tile_at(nmx_t, c * UPT_N, int(gt.x), int(gt.y), u), VMIN), VMAX);
@@ -1001,9 +1019,10 @@ void KN(k_norm_mix)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
     uniform int ch, uniform float hole, uniform RWStructuredBuffer<float> outp, uniform int ow, uniform int oh,
     uniform int ox, uniform int oy, uniform StructuredBuffer<float> e, uniform int mw, uniform int mh, uniform BlendArgs a,
     uniform RWStructuredBuffer<uint8_t> c8, uniform RWStructuredBuffer<uint16_t> c16, uniform CodeFmt f,
-    uniform int code_planes)
+    uniform int code_planes, uniform int cs)
 {
-    AccPlanes ac = { acc, acc }, ac2 = { acc2, acc };
+    const AccLay l = acc_lay(w, h, cs);
+    AccPlanes ac = { acc, acc, l }, ac2 = { acc2, acc, l };
     NmOut o = { outp, c8, c16, f, code_planes };
     norm_mix_body(gt, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, o, ow, oh, ox, oy, e, mw,
         mh, a, gid);
@@ -1020,7 +1039,7 @@ void KN(k_norm_mix_v)(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, unifo
     uniform RWStructuredBuffer<uint8_t> c8, uniform RWStructuredBuffer<uint16_t> c16, uniform CodeFmt f,
     uniform int code_planes)
 {
-    AccCells ac = { acc }, ac2 = { acc2 };
+    AccCells ac = { acc, w + 1 }, ac2 = { acc2, w + 1 };
     NmOut o = { outp, c8, c16, f, code_planes };
     norm_mix_body(gt, ac, P, N, coarser, ac2, P2, N2, coarser2, w, h, d, cw, ch, hole, o, ow, oh, ox, oy, e, mw,
         mh, a, gid);

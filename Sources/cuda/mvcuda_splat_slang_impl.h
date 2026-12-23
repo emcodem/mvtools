@@ -199,7 +199,7 @@ void norm(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *accw, 
 void norm_mix(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *P, const float *N, const float *coarser,
   const float *acc2, const float *P2, const float *N2, const float *coarser2, int vec, int w, int h, float d, int cw,
   int ch, float hole, float *out, int ow, int oh, int ox, int oy, const float *e, int mw, int mh, mvc_slang::BlendArgs ba,
-  void *codes, mvc_slang::CodeFmt f, int code_planes)
+  void *codes, mvc_slang::CodeFmt f, int code_planes, int cs)
 {
   // without code planes the code buffers are never written (bound to out, which is there)
   unsigned char *cb = code_planes ? (unsigned char *)codes : (unsigned char *)out;
@@ -210,6 +210,8 @@ void norm_mix(dim3 g, dim3 b, cudaStream_t st, const float *acc, const float *P,
     .val("hole", hole).rw("out", fo).val("ow", ow).val("oh", oh).val("ox", ox).val("oy", oy).ro("e", e).val("mw", mw)
     .val("mh", mh).val("a", ba).rw("c8", (uint8_t *)cb).rw("c16", (uint16_t *)cb).val("f", f)
     .val("code_planes", code_planes);
+  if (!vec)
+    a.val("cs", cs); // the chroma column shift of the plane layout
   mvg::dispatch(vec ? SPLK(k_norm_mix_v) : SPLK(k_norm_mix), g, b, st, a);
 }
 #endif

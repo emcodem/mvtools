@@ -87,6 +87,30 @@ public void atomic_addf(RWStructuredBuffer<float> acc, uint i, float v)
     }
 }
 
+// ---- splat accumulator, plane layout ---------------------------------------------------------------------------------
+// (w + 1) x (h + 1) cells per plane: plane 0, the two chroma planes, the weight plane. cs == 1: the chroma planes hold
+// the even columns only ((w + 2) / 2 cells per row; for outputs that take no chroma sample from an odd column), cs == 0:
+// all columns (4 equal planes)
+public struct AccLay
+{
+    public int aw, an, awc, anc, cs;
+    public int cell(int x, int y) { return y * aw + x; }
+    public bool has_c(int x) { return (x & cs) == 0; }
+    // the cell of column x (has_c(x)) in the first chroma plane; + anc: in the second
+    public int chroma(int x, int y) { return an + y * awc + (x >> cs); }
+    public int weight(int x, int y) { return an + 2 * anc + y * aw + x; }
+}
+public AccLay acc_lay(int w, int h, int cs)
+{
+    AccLay l;
+    l.aw = w + 1;
+    l.an = l.aw * (h + 1);
+    l.awc = (l.aw + cs) >> cs;
+    l.anc = l.awc * (h + 1);
+    l.cs = cs;
+    return l;
+}
+
 // ---- wave (32 lanes, all active) -----------------------------------------------------------------------------------
 public int wave_lane() { return int(WaveGetLaneIndex()); }
 

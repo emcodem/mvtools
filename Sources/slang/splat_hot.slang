@@ -67,24 +67,28 @@ SideSample side_at(StructuredBuffer<float> G, LevelField f, int x, int y)
 
 static const int SPLAT_BH = 8;
 
-// accumulator cell `cell` += v. CUDA: interleaved cells (4 floats each) and one 4-float atomic. Other targets have
-// scalar float atomics only: planar layout there (plane c at c * an, k_norm's plane form), so the 4 atomics of a wave
-// each go to consecutive words of one plane; on interleaved cells the 4 components hit the same cache lines 4 times
-// (measured: 4 scalar atomics per interleaved cell cost 2.5x the whole kernel time of 1). wgt false (planar layout
-// only): the weight plane is left out, the accumulator has 3 planes
-void acc_add(RWStructuredBuffer<float> acc, int cell, int an, float4 v, bool wgt)
+// accumulator cell (x, y) += v. CUDA: interleaved cells (4 floats each) and one 4-float atomic. Other targets have
+// scalar float atomics only: planar layout there (AccLay, k_norm's plane form), so the atomics of a wave each go to
+// consecutive words of one plane; on interleaved cells the 4 components hit the same cache lines 4 times
+// (measured: 4 scalar atomics per interleaved cell cost 2.5x the whole kernel time of 1). Planar layout only: the
+// chroma parts go to the columns the layout holds; wgt false: the weight plane is left out (3 planes)
+void acc_add(RWStructuredBuffer<float> acc, AccLay l, int x, int y, float4 v, bool wgt)
 {
     __target_switch
     {
     case cuda:
-        atomic_add4(acc, 4 * uint(cell), v);
+        atomic_add4(acc, 4 * uint(l.cell(x, y)), v);
         return;
     default:
-        atomic_addf(acc, uint(cell), v.x);
-        atomic_addf(acc, uint(an + cell), v.y);
-        atomic_addf(acc, uint(2 * an + cell), v.z);
+        atomic_addf(acc, uint(l.cell(x, y)), v.x);
+        if (l.has_c(x))
+        {
+            const int ci = l.chroma(x, y);
+            atomic_addf(acc, uint(ci), v.y);
+            atomic_addf(acc, uint(ci + l.anc), v.z);
+        }
         if (wgt)
-            atomic_addf(acc, uint(3 * an + cell), v.w);
+            atomic_addf(acc, uint(l.weight(x, y)), v.w);
         return;
     }
 }
@@ -96,18 +100,18 @@ groupshared float4 sp_bot[SPLAT_BH][33];
 // next to each other and add into the same accumulator lines while those are in L2 (side as blockIdx.z, the whole P
 // side before the N side, measured 33 % slower on a 4060 Ti at HD: the accumulator does not fit L2 there)
 // wgt == 0: without the weight plane (acc_add); the weights depend on the fields only, so a second picture splatted
-// with the same fields shares the weight plane of the first
+// with the same fields shares the weight plane of the first. cs: the chroma column shift of the plane layout (AccLay)
 [shader("compute")]
 [numthreads(32, SPLAT_BH, 1)]
 void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h,
     uniform StructuredBuffer<float> Gp, uniform LevelField fp, uniform StructuredBuffer<float> Gn,
-    uniform LevelField fn, uniform RWStructuredBuffer<float> acc, uniform int wgt)
+    uniform LevelField fn, uniform RWStructuredBuffer<float> acc, uniform int wgt, uniform int cs)
 {
     const int lane = int(gtid.x), wy = int(gtid.y);
     const int x = int(gid.x >> 1) * 32 + lane, y = int(gid.y) * SPLAT_BH + wy, side = int(gid.x & 1u);
     const bool inr = x < w && y < h;
-    const int aw = w + 1, an = aw * (h + 1);
+    const AccLay l = acc_lay(w, h, cs);
     const int n = w * h, i = y * w + x;
     const StructuredBuffer<float> pic = side != 0 ? N : P;
     const StructuredBuffer<float> G = side != 0 ? Gn : Gp;
@@ -191,15 +195,15 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
                 c[1] = c[1] + sp_bot[wy - 1][32];
         }
         if (!fold && t.st != 0.0f)
-            acc_add(acc, y * aw + x, an, inpl, wgt != 0);
-        acc_add(acc, iy * aw + ix, an, c[0], wgt != 0);
+            acc_add(acc, l, x, y, inpl, wgt != 0);
+        acc_add(acc, l, ix, iy, c[0], wgt != 0);
         if (lane == 31)
-            acc_add(acc, iy * aw + ix + 1, an, c[1], wgt != 0);
+            acc_add(acc, l, ix + 1, iy, c[1], wgt != 0);
         if (!down)
         {
-            acc_add(acc, (iy + 1) * aw + ix, an, c[2], wgt != 0);
+            acc_add(acc, l, ix, iy + 1, c[2], wgt != 0);
             if (lane == 31)
-                acc_add(acc, (iy + 1) * aw + ix + 1, an, c[3], wgt != 0);
+                acc_add(acc, l, ix + 1, iy + 1, c[3], wgt != 0);
         }
         return;
     }
@@ -213,15 +217,15 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     if (mv && fold)
         c[0] = c[0] + inpl;
     else if (t.st != 0.0f)
-        acc_add(acc, y * aw + x, an, inpl, wgt != 0);
+        acc_add(acc, l, x, y, inpl, wgt != 0);
     if (mv)
     {
-        acc_add(acc, iy * aw + ix, an, c[0], wgt != 0);
-        acc_add(acc, (iy + 1) * aw + ix, an, c[2], wgt != 0);
+        acc_add(acc, l, ix, iy, c[0], wgt != 0);
+        acc_add(acc, l, ix, iy + 1, c[2], wgt != 0);
         if (!merger)
         {
-            acc_add(acc, iy * aw + ix + 1, an, c[1], wgt != 0);
-            acc_add(acc, (iy + 1) * aw + ix + 1, an, c[3], wgt != 0);
+            acc_add(acc, l, ix + 1, iy, c[1], wgt != 0);
+            acc_add(acc, l, ix + 1, iy + 1, c[3], wgt != 0);
         }
     }
 }
@@ -234,19 +238,19 @@ void k_splat(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
 void k_splat_nw(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform StructuredBuffer<float> P, uniform StructuredBuffer<float> N, uniform int w, uniform int h,
     uniform StructuredBuffer<float> Gp, uniform LevelField fp, uniform StructuredBuffer<float> Gn,
-    uniform LevelField fn, uniform RWStructuredBuffer<float> acc, uniform int wgt)
+    uniform LevelField fn, uniform RWStructuredBuffer<float> acc, uniform int wgt, uniform int cs)
 {
     const int x = int(gid.x) * 32 + int(gtid.x), y = int(gid.y) * SPLAT_BH + int(gtid.y), side = int(gid.z);
     if (x >= w || y >= h)
         return;
-    const int aw = w + 1, an = aw * (h + 1);
+    const AccLay l = acc_lay(w, h, cs);
     const int n = w * h, i = y * w + x;
     const StructuredBuffer<float> pic = side != 0 ? N : P;
     const StructuredBuffer<float> G = side != 0 ? Gn : Gp;
     const LevelField f = side != 0 ? fn : fp;
     const SideSample t = side_at(G, f, x, y);
     if (t.st != 0.0f)
-        acc_add(acc, y * aw + x, an, float4(pic[i] * t.st, pic[n + i] * t.st, pic[2 * n + i] * t.st, t.st), wgt != 0);
+        acc_add(acc, l, x, y, float4(pic[i] * t.st, pic[n + i] * t.st, pic[2 * n + i] * t.st, t.st), wgt != 0);
     if (t.zero)
         return;
     const float px = float(x) + t.vx, py = float(y) + t.vy;
@@ -257,10 +261,9 @@ void k_splat_nw(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     const float fx = px - fix, fy = py - fiy;
     const float wa[4] = { (1.0f - fx) * (1.0f - fy), fx * (1.0f - fy), (1.0f - fx) * fy, fx * fy };
     const float l0 = pic[i] * t.mc, l1 = pic[n + i] * t.mc, l2 = pic[2 * n + i] * t.mc;
-    const int cells[4] = { iy * aw + ix, iy * aw + ix + 1, (iy + 1) * aw + ix, (iy + 1) * aw + ix + 1 };
     [ForceUnroll]
     for (int k = 0; k < 4; k++)
-        acc_add(acc, cells[k], an, float4(l0 * wa[k], l1 * wa[k], l2 * wa[k], wa[k] * t.mc), wgt != 0);
+        acc_add(acc, l, ix + (k & 1), iy + (k >> 1), float4(l0 * wa[k], l1 * wa[k], l2 * wa[k], wa[k] * t.mc), wgt != 0);
 }
 
 // ---- k_refine_strip7 -----------------------------------------------------------------------------------------------

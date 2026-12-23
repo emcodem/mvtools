@@ -330,13 +330,13 @@ namespace SPLAT_NS
   // the first build's weight plane counts for both): k_splat writing planes
   static bool splat_shared_weight() { return splat_vec_acc() && !SPL_VEC; }
 
-  // k_splat (vector accumulation, splat_hot.slang) or k_splat_s (planes). wgt false (splat_shared_weight() only):
-  // without the weight plane
+  // k_splat (vector accumulation, splat_hot.slang) or k_splat_s (planes). splat_shared_weight() only: wgt false:
+  // without the weight plane; cs 1: chroma planes of the even columns only
   static void run_splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h,
-    const LevelField &fp, const LevelField &fn, float *acc, bool wgt = true)
+    const LevelField &fp, const LevelField &fn, float *acc, bool wgt = true, int cs = 0)
   {
     if (splat_vec_acc())
-      mvc_slang::splat(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc, wgt);
+      mvc_slang::splat(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc, wgt, cs);
     else
       mvc_sl::splat_s(g, b, st, P, N, w, h, slang_field(fp), slang_field(fn), acc);
   }
@@ -488,7 +488,8 @@ namespace SPLAT_NS
   // into dout. pyr / pyr2: the pictures' pyramids of the two builds (null: made here,
   // the second from the first one's padded picture). e: the error map (S.MW x S.MH). code_planes > 0: planes
   // 0 .. code_planes - 1 go straight into the output code planes codes (format cf, as k_s11 writes them), only the
-  // others into dout.
+  // others into dout, which is then read only the way the format takes its samples (chroma of 2:1 left-sited
+  // columns: the even columns).
   static int build_run_blend(cudaStream_t st, BuildScratch &S, BuildScratch &S2, const float *P, const float *N,
     const float *fwdP, const float *bwdN, float d, float *dout, float *e, float *const *pyrP, float *const *pyrN,
     float *const *pyr2P, float *const *pyr2N, void *codes = nullptr, mvc_slang::CodeFmt cf = {}, int code_planes = 0)
@@ -523,12 +524,17 @@ namespace SPLAT_NS
     level_fields(st, S, fwdP, bwdN, d, lf);
     mvc_sl::blend_err(grid(S.MW, S.MH, 1, blk), blk, st, fwdP, bwdN, S.MW, S.MH, e);
     const BlendArgs ba = blend_args(cfg);
+    const bool cs0 = splat_shared_weight() && code_planes > 0 && cf.sub_w == 1 && !cf.centre && cfg.pad_x % 2 == 0;
     const float *prev[2] = { nullptr, nullptr };
     int pw = 0, ph = 0;
     for (int i = L; i >= 0; i--)
     {
       const int w = lw[i], h = lh[i];
-      const size_t pbytes = sizeof(float) * (w + 1) * (h + 1);
+      // The finest level with planes, where the output takes its chroma from the even columns only (code planes
+      // with left-sited 2:1 columns; the padding is even, so the parity is that of the padded grid): the chroma
+      // planes hold those columns only, and k_norm_mix writes no chroma sample of an odd column
+      const int cs = i == 0 && cs0 ? 1 : 0;
+      const size_t pbytes = sizeof(float) * (w + 1) * (h + 1), cbytes = sizeof(float) * ((w + 1 + cs) >> cs) * (h + 1);
       // one splat pass per build, each right after its accumulator is cleared (the memset leaves it in L2, where the
       // atomics then hit; clearing it in the previous normalisation instead measured 14 % slower at HD); a single
       // pass into both accumulators measured slower too (twice the atomic working set in L2 at once).
@@ -536,12 +542,12 @@ namespace SPLAT_NS
       // normalisations read the first build's (the same addends; only the order of the atomics differs)
       const bool w1 = splat_shared_weight();
       const float *accw2 = w1 ? S.acc : S2.acc;
-      cudaMemsetAsync(S.acc, 0, 4 * pbytes, st);
-      run_splat(grid(w, h, 2, blk), blk, st, band[0][0][i], band[0][1][i], w, h, lf[0][i], lf[1][i], S.acc);
-      cudaMemsetAsync(S2.acc, 0, (w1 ? 3 : 4) * pbytes, st);
-      run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc, !w1);
+      cudaMemsetAsync(S.acc, 0, 2 * (pbytes + cbytes), st);
+      run_splat(grid(w, h, 2, blk), blk, st, band[0][0][i], band[0][1][i], w, h, lf[0][i], lf[1][i], S.acc, true, cs);
+      cudaMemsetAsync(S2.acc, 0, (w1 ? 1 : 2) * pbytes + 2 * cbytes, st);
+      run_splat(grid(w, h, 2, blk), blk, st, band[1][0][i], band[1][1][i], w, h, lf[0][i], lf[1][i], S2.acc, !w1, cs);
       if (i == 0)
-        mvc_sl::norm_mix(grid(w, h, 1, blk_up), blk, st, S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc, band[1][0][i], band[1][1][i], prev[1], SPL_VEC, w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e, S.MW, S.MH, ba, codes, cf, code_planes);
+        mvc_sl::norm_mix(grid(w, h, 1, blk_up), blk, st, S.acc, band[0][0][i], band[0][1][i], prev[0], S2.acc, band[1][0][i], band[1][1][i], prev[1], SPL_VEC, w, h, d, pw, ph, cfg.hole_weight, dout, W, H, cfg.pad_x, cfg.pad_y, e, S.MW, S.MH, ba, codes, cf, code_planes, cs);
       else
       {
         float *o = S.rec[i & 1], *o2 = S2.rec[i & 1];
