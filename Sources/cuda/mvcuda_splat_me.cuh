@@ -140,7 +140,7 @@ namespace SPLAT_NS
     cudaMemcpyAsync(dn, other, sizeof(float) * np, cudaMemcpyHostToDevice, st);
     if (n > 0)
       cudaMemcpyAsync(dv, vecs, sizeof(float) * 2 * np * n, cudaMemcpyHostToDevice, st);
-    mvc_sl::absdfd(grid(w, h, 1, blk), blk, st, dc, dn, w, h, dv, n, t0);
+    mvc_sl::absdfd(grid(w, h, 1, blk), blk, st, dc, dn, w, h, dv, n, nullptr, t0);
     box_sum(st, t0, t1, t0, w, h, n + 1, cfg.error_box, 1, -1.0f);
     mvc_sl::oppmin(grid(w, h, 1, blk), blk, st, t0, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist, cfg.error_edge_mode, t1);
     cudaMemcpyAsync(errs, t1, sizeof(float) * np * (n + 1), cudaMemcpyDeviceToHost, st);

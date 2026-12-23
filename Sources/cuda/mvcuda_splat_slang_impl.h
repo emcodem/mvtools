@@ -291,11 +291,13 @@ bool me_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int mw, int H, const
   return true;
 }
 
+// rep: the table of first copies of the candidates (mvc_slang::cand_rep), or null
 void absdfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h, const float *vecs, int n,
-  float *out)
+  const int *rep, float *out)
 {
   mvg::Args a;
-  a.ro("cur", cur).ro("other", other).val("w", w).val("h", h).ro("vecs", vecs).val("n", n).rw("out", out);
+  a.ro("cur", cur).ro("other", other).val("w", w).val("h", h).ro("vecs", vecs).val("n", n)
+    .ro("crep", rep ? rep : (const int *)vecs).val("use_rep", rep ? 1 : 0).rw("out", out);
   mvg::dispatch(SPLK(k_absdfd), g, b, st, a);
 }
 

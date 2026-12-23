@@ -1242,11 +1242,15 @@ float tex_bilinear(StructuredBuffer<float> img, int w, int h, float x, float y)
     return r;
 }
 
-// |dfd| of every candidate (vecs: n x (vx, vy) planes) and of the zero vector (plane n); one thread per pixel
+#include "mvc_splat_cands.slang"
+
+// |dfd| of every candidate (vecs: n x (vx, vy) planes; with use_rep the planes of the first copies, crep: the table of
+// mvc_splat_cands.slang) and of the zero vector (plane n); one thread per pixel
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void KN(k_absdfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> other,
-    uniform int w, uniform int h, uniform StructuredBuffer<float> vecs, uniform int n, uniform RWStructuredBuffer<float> outp)
+    uniform int w, uniform int h, uniform StructuredBuffer<float> vecs, uniform int n, uniform StructuredBuffer<int> crep,
+    uniform int use_rep, uniform RWStructuredBuffer<float> outp)
 {
     const int x = int(t.x), y = int(t.y);
     if (x >= w || y >= h)
@@ -1254,7 +1258,10 @@ void KN(k_absdfd)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float>
     const int np = w * h, i = y * w + x;
     const float cv = cur[i], fx = float(x), fy = float(y);
     for (int c = 0; c < n; c++)
-        outp[c * np + i] = abs(cv - tex_bilinear(other, w, h, fx + vecs[2 * c * np + i], fy + vecs[(2 * c + 1) * np + i]));
+    {
+        const int p = cand_rep_at(crep, use_rep, w, x, y, c);
+        outp[c * np + i] = abs(cv - tex_bilinear(other, w, h, fx + vecs[2 * p * np + i], fy + vecs[(2 * p + 1) * np + i]));
+    }
     outp[n * np + i] = abs(cv - tex_bilinear(other, w, h, fx + 0.0f, fy + 0.0f));
 }
 
@@ -1433,8 +1440,6 @@ void KN(k_lf_d)(uint3 t : SV_DispatchThreadID, uint3 gz : SV_GroupID, uniform St
 }
 
 // ---- refinement ----------------------------------------------------------------------------------------------------
-#include "mvc_splat_cands.slang"
-
 // signed difference d = cur - other(x + s v) of every candidate (the box of |d| takes abs() on load). The candidates:
 // per-pixel planes (vecs, 2 per candidate; nbc < 0), or the phase-correlation set looked up through the
 // block-to-pixel map gtab (vecs: the looked-up vector buffer, nbc block candidates; see mvc_splat_cands.slang), then
@@ -2058,6 +2063,7 @@ void KN(k_assign)(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform Bias bias, uniform float lam, uniform float thresh, uniform float ratio, uniform float lenc,
     uniform RWStructuredBuffer<float> fwd, uniform RWStructuredBuffer<float> bwd)
 {
+    assign_own_planes(int(gtid.y) * 32 + int(gtid.x));
     assign_body(gtid, gid, rf, ef, rb, eb, has_b, n, w, h, bias, lam, thresh, ratio, lenc, fwd, bwd);
 }
 #endif

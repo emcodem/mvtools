@@ -531,8 +531,11 @@ namespace SPLAT_NS
   // candidates as per-pixel planes (2 per candidate)
   static mvc_slang::Cands planes(const float *v) { return { v, nullptr, 0 }; }
 
-  static void refine_dev(cudaStream_t st, const splat::Config &cfg, RefTmp &R, const float *cur, const float *other, int w,
-    int h, mvc_slang::Cands cands, int n, bool neg, float *out)
+  // rep: room for the table of first copies (mvc_slang::cand_rep_ints(w, h) ints), or null. Returns the table when the
+  // refinement left the copies out (looked-up candidates in the strip kernel): the planes of out are then valid only
+  // where a candidate is its own first copy, and the readers take the table. Otherwise null (all of out is valid).
+  static const int *refine_dev(cudaStream_t st, const splat::Config &cfg, RefTmp &R, const float *cur, const float *other,
+    int w, int h, mvc_slang::Cands cands, int n, bool neg, float *out, int *rep = nullptr)
   {
     const dim3 blk(32, 8);
     // looked-up candidates: k_dfd writes them as planes into T2 (2 np n of its 5 np n floats; T2 is scratch only from
@@ -544,27 +547,38 @@ namespace SPLAT_NS
     const int r = (cfg.refine_box - 1) / 2;
     if (r == REFINE_R_FIXED)
     {
+      static_assert(RS_W == mvc_slang::REP_W && RS_H == mvc_slang::REP_H, "the table's strips are the kernel's strips");
+      // a refined vector depends on the candidate over the refinement box, widened by the error box (the weights),
+      // whose sliding sums start up to a segment earlier
+      const int apron = r + (cfg.error_box - 1) / 2, lead_x = mvc_slang::BOXS_H_SEG - 1, lead_y = BOX_SEG_V - 1;
+      const bool fits = RS_W + 2 * apron + lead_x <= mvc_slang::REP_SPAN &&
+                        RS_H + 2 * apron + lead_y <= mvc_slang::REP_SPAN;
+      const int *copies = cands.tab && fits ? rep : nullptr;
+      if (copies)
+        mvc_slang::cand_rep(st, cands, n, w, h, apron, lead_x, lead_y, rep);
       mvc_slang::refine_strip7(dim3((w + RS_W - 1) / RS_W, (h + RS_H - 1) / RS_H, n), blk, st, cur, vecs, R.d, R.t0, w, h,
-        neg ? 1 : 0, cfg.refine_reg, cfg.refine_err_scale, out);
-      return;
+        neg ? 1 : 0, cfg.refine_reg, cfg.refine_err_scale, copies, out);
+      return copies;
     }
     // the fused tiles cover radii up to 12 (one entry point per radius, while the tile fits the shared memory); larger
     // radii take the plane-wise path below
     if (mvc_sl::refine_fused(dim3((w + 15) / 16, (h + 15) / 16, n), blk, st, cur, vecs, R.d, R.t0, w, h, neg ? 1 : 0,
           cfg.refine_reg, cfg.refine_err_scale, r, out))
-      return;
+      return nullptr;
 #endif
     mvc_sl::terms(grid(w, h, n, blk), blk, st, cur, vecs, R.d, R.t0, w, h, neg ? 1 : 0, cfg.refine_reg, cfg.refine_err_scale, R.T);
     box_sum(st, R.T, R.T2, R.T, w, h, 5 * n, cfg.refine_box, 0, -1.0f);
     mvc_sl::solve(grid(w, h, n, blk), blk, st, R.T, w, h, out);
+    return nullptr;
   }
 
   // ---- match errors for a set (n candidates + the zero vector) -----------------------------------------------------
+  // rep: the table of first copies that belongs to vecs (refine_dev), or null
   static void errors_dev(cudaStream_t st, const splat::Config &cfg, RefTmp &R, const float *cur, const float *other, int w,
-    int h, const float *vecs, int n, float *errs)
+    int h, const float *vecs, int n, const int *rep, float *errs)
   {
     const dim3 blk(32, 8);
-    mvc_sl::absdfd(grid(w, h, 1, blk), blk, st, cur, other, w, h, vecs, n, R.T);
+    mvc_sl::absdfd(grid(w, h, 1, blk), blk, st, cur, other, w, h, vecs, n, rep, R.T);
     box_sum(st, R.T, R.T2, R.T, w, h, n + 1, cfg.error_box, 1, -1.0f);
     mvc_sl::oppmin(grid(w, h, 1, blk), blk, st, R.T, w, h, n + 1, cfg.error_edge_weight, cfg.error_edge_dist, cfg.error_edge_mode, errs);
   }
@@ -599,9 +613,13 @@ namespace SPLAT_NS
   {
     RefTmp R;
     float *rf, *rb, *ef, *eb, *lf;
+    int *repf, *repb; // the tables of first copies of the two sides
     bool alloc(Bufs &B, int w, int h, int n)
     {
       const size_t np = (size_t)w * h;
+      static_assert(sizeof(int) == sizeof(float), "the tables come from the float pool");
+      repf = (int *)B.get(mvc_slang::cand_rep_ints(w, h));
+      repb = (int *)B.get(mvc_slang::cand_rep_ints(w, h));
       rf = B.get(2 * np * n);
       rb = B.get(2 * np * n);
       ef = B.get(np * (n + 1));
@@ -620,20 +638,21 @@ namespace SPLAT_NS
   {
     const dim3 blk(32, 8);
     const size_t np = (size_t)w * h;
+    const int *repf = nullptr, *repb = nullptr;
     if (refine)
-      refine_dev(st, cfg, F.R, cur, nxt, w, h, cf, n, false, F.rf);
+      repf = refine_dev(st, cfg, F.R, cur, nxt, w, h, cf, n, false, F.rf, F.repf);
     else
       cudaMemcpyAsync(F.rf, cf.v, sizeof(float) * 2 * np * n, cudaMemcpyDeviceToDevice, st);
-    errors_dev(st, cfg, F.R, cur, nxt, w, h, F.rf, n, F.ef);
+    errors_dev(st, cfg, F.R, cur, nxt, w, h, F.rf, n, repf, F.ef);
     if (prv)
     {
       if (refine)
-        refine_dev(st, cfg, F.R, cur, prv, w, h, cb, n, !toward_b, F.rb);
+        repb = refine_dev(st, cfg, F.R, cur, prv, w, h, cb, n, !toward_b, F.rb, F.repb);
       else if (toward_b)
         cudaMemcpyAsync(F.rb, cb.v, sizeof(float) * 2 * np * n, cudaMemcpyDeviceToDevice, st);
       else
         mvc_sl::neg(nblk(2 * np * n), 256, st, cb.v, 2 * np * n, F.rb);
-      errors_dev(st, cfg, F.R, cur, prv, w, h, F.rb, n, F.eb);
+      errors_dev(st, cfg, F.R, cur, prv, w, h, F.rb, n, repb, F.eb);
     }
 #ifdef SPLAT_EXACT
     // exact variant: k_assign_x (splat_exact.slang); fast variant: k_assign (splat_hot.slang)
@@ -641,7 +660,8 @@ namespace SPLAT_NS
       cfg.speed_change_cost, cfg.occlusion_error, cfg.occlusion_error_factor, cfg.vector_length_cost, fwd, bwd);
 #else
     mvc_slang::assign(grid(w, h, 1, blk), blk, st, F.rf, F.ef, prv ? F.rb : nullptr, F.eb, n + 1, w, h, bias.b,
-      cfg.speed_change_cost, cfg.occlusion_error, cfg.occlusion_error_factor, cfg.vector_length_cost, fwd, bwd);
+      cfg.speed_change_cost, cfg.occlusion_error, cfg.occlusion_error_factor, cfg.vector_length_cost, repf, repb, fwd,
+      bwd);
 #endif
     // channel 3 of fwd / bwd (the fallback weight)
     lf_dev(st, cfg, w, h, fwd, bwd, F.lf);
@@ -785,7 +805,8 @@ namespace SPLAT_NS
       cfg.speed_change_cost, cfg.occlusion_error, cfg.occlusion_error_factor, cfg.vector_length_cost, df, db);
 #else
     mvc_slang::assign(grid(w, h, 1, blk), blk, st, drf, def, rb ? drb : nullptr, deb, n + 1, w, h, bs.b,
-      cfg.speed_change_cost, cfg.occlusion_error, cfg.occlusion_error_factor, cfg.vector_length_cost, df, db);
+      cfg.speed_change_cost, cfg.occlusion_error, cfg.occlusion_error_factor, cfg.vector_length_cost, nullptr, nullptr, df,
+      db);
 #endif
     cudaMemcpyAsync(fwd, df, sizeof(float) * 3 * np, cudaMemcpyDeviceToHost, st);
     cudaMemcpyAsync(bwd, db, sizeof(float) * 3 * np, cudaMemcpyDeviceToHost, st);

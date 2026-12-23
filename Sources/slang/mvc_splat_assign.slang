@@ -8,6 +8,16 @@ static const float NO_SIDE_ERROR = 1.0e4f;
 struct Bias { float b[MAX_COSTS]; }
 
 groupshared float as_sb[MAX_COSTS];
+// the plane that holds the vectors of candidate c: forward side as_pl[c], backward side as_pl[MAX_COSTS + c]. Filled
+// by the entry point before assign_body (all threads pass its first barrier before they read).
+groupshared int as_pl[2 * MAX_COSTS];
+
+// the identity: every candidate in its own plane
+void assign_own_planes(int tid)
+{
+    if (tid < 2 * MAX_COSTS)
+        as_pl[tid] = tid % MAX_COSTS;
+}
 
 void occlusion_switch(inout float vx, inout float vy, float e, inout float ox, inout float oy, float oe, float thresh,
     float ratio)
@@ -50,8 +60,9 @@ void assign_pairs<let p0 : int>(StructuredBuffer<float> rf, StructuredBuffer<flo
         // Slang shares between the unrolled loops, which cost predicate spills.
         const int p = p0 + j;
         const int pc = clamp(p, 0, max(n - 2, 0)), pe = min(p, n - 1);
-        ox[j] = select(p < n - 1, rb[2 * pc * np + k], 0.0f);
-        oy[j] = select(p < n - 1, rb[(2 * pc + 1) * np + k], 0.0f);
+        const int pp = as_pl[MAX_COSTS + pc];
+        ox[j] = select(p < n - 1, rb[2 * pp * np + k], 0.0f);
+        oy[j] = select(p < n - 1, rb[(2 * pp + 1) * np + k], 0.0f);
         lp[j] = select(p < n, eb[pe * np + k] + lenc * (abs(ox[j]) + abs(oy[j])), INF);
     }
     float lpmin = INF, bmin = INF;
@@ -63,7 +74,7 @@ void assign_pairs<let p0 : int>(StructuredBuffer<float> rf, StructuredBuffer<flo
     }
     for (int i = 0; i < n; i++)
     {
-        const int ic = clamp(i, 0, max(n - 2, 0));
+        const int ic = as_pl[clamp(i, 0, max(n - 2, 0))];
         const float cx = select(i < n - 1, rf[2 * ic * np + k], 0.0f), cy = select(i < n - 1, rf[(2 * ic + 1) * np + k], 0.0f);
         const float ei = ef[i * np + k];
         const float li = ei + lenc * (abs(cx) + abs(cy));
@@ -134,7 +145,8 @@ void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBu
     {
         for (int i = 0; i < n; i++)
         {
-            const float sx = i < n - 1 ? rf[2 * i * np + k] : 0.0f, sy = i < n - 1 ? rf[(2 * i + 1) * np + k] : 0.0f;
+            const int ip = as_pl[i];
+            const float sx = i < n - 1 ? rf[2 * ip * np + k] : 0.0f, sy = i < n - 1 ? rf[(2 * ip + 1) * np + k] : 0.0f;
             const float ei = ef[i * np + k];
             const float c = (ei + lenc * (abs(sx) + abs(sy))) + as_sb[i];
             if (c < best)
@@ -154,7 +166,8 @@ void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBu
         float bb = INF;
         for (int i = 0; i < n; i++)
         {
-            const float cx = i < n - 1 ? rf[2 * i * np + k] : 0.0f, cy = i < n - 1 ? rf[(2 * i + 1) * np + k] : 0.0f;
+            const int ip = as_pl[i];
+            const float cx = i < n - 1 ? rf[2 * ip * np + k] : 0.0f, cy = i < n - 1 ? rf[(2 * ip + 1) * np + k] : 0.0f;
             const float ei = ef[i * np + k];
             const float c = (ei + lenc * (abs(cx) + abs(cy))) + as_sb[i];
             if (c < best)
@@ -165,7 +178,8 @@ void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBu
         }
         for (int p = 0; p < n; p++)
         {
-            const float ox = p < n - 1 ? rb[2 * p * np + k] : 0.0f, oy = p < n - 1 ? rb[(2 * p + 1) * np + k] : 0.0f;
+            const int pp = as_pl[MAX_COSTS + p];
+            const float ox = p < n - 1 ? rb[2 * pp * np + k] : 0.0f, oy = p < n - 1 ? rb[(2 * pp + 1) * np + k] : 0.0f;
             const float ep = eb[p * np + k];
             const float c = (ep + lenc * (abs(ox) + abs(oy))) + as_sb[p];
             if (c < bb)
@@ -183,8 +197,9 @@ void assign_body(uint3 gtid, uint3 gid, StructuredBuffer<float> rf, StructuredBu
             assign_pairs<PAIR_CHUNK>(rf, ef, rb, eb, n, np, k, lam, lenc, best, vx, vy, e, ib, pb);
         if (pb >= 0)
         {
-            ovx = pb < n - 1 ? rb[2 * pb * np + k] : 0.0f;
-            ovy = pb < n - 1 ? rb[(2 * pb + 1) * np + k] : 0.0f;
+            const int pp = as_pl[MAX_COSTS + pb];
+            ovx = pb < n - 1 ? rb[2 * pp * np + k] : 0.0f;
+            ovy = pb < n - 1 ? rb[(2 * pp + 1) * np + k] : 0.0f;
             oe = eb[pb * np + k];
         }
     }

@@ -75,12 +75,20 @@ namespace mvc_slang
     mvg::dispatch(MVG_KERNEL(k_splat), dim3(g.x * g.z, g.y, 1), b, st, a);
   }
 
+  void cand_rep(cudaStream_t st, Cands c, int n, int w, int h, int apron, int lead_x, int lead_y, int *rep)
+  {
+    mvg::Args a;
+    a.ro("vecs", c.v).ro("gtab", c.tab).val("nbc", c.nbc).val("n", n).val("w", w).val("h", h).val("apron", apron).val("lead_x", lead_x).val("lead_y", lead_y)
+      .rw("crep", rep);
+    mvg::dispatch(MVG_KERNEL(k_cand_rep), dim3((w + REP_W - 1) / REP_W, (h + REP_H - 1) / REP_H), dim3(REP_THREADS), st, a);
+  }
+
   void refine_strip7(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d,
-    const float *err, int w, int h, int neg, float eps, float wscale, float *out)
+    const float *err, int w, int h, int neg, float eps, float wscale, const int *rep, float *out)
   {
     mvg::Args a;
     a.ro("cur", cur).ro("vecs", vecs).ro("d", d).ro("err", err).val("w", w).val("h", h).val("neg", neg).val("eps", eps)
-      .val("wscale", wscale).rw("out", out);
+      .val("wscale", wscale).ro("crep", rep ? rep : (const int *)vecs).val("use_rep", rep ? 1 : 0).rw("out", out);
     // the plain chunk loop on Vulkan (measured faster there: RTX 5090 0.149 vs 0.167 ms, Intel iGPU 10.8 vs 13.2 ms per
     // frame) and on integrated GPUs; CUDA: the grouped chunks. MVC_REFINE_LOOP=0/1 forces one
     static const bool loop = [] {
@@ -97,13 +105,16 @@ namespace mvc_slang
   }
 
   void assign(dim3 g, dim3 b, cudaStream_t st, const float *rf, const float *ef, const float *rb, const float *eb, int n,
-    int w, int h, const float *bias32, float lam, float thresh, float ratio, float lenc, float *fwd, float *bwd)
+    int w, int h, const float *bias32, float lam, float thresh, float ratio, float lenc, const int *repf,
+    const int *repb, float *fwd, float *bwd)
   {
     BiasArg bias;
     std::memcpy(bias.b, bias32, sizeof bias.b);
     mvg::Args a;
     a.ro("rf", rf).ro("ef", ef).ro("rb", rb ? rb : rf).ro("eb", eb).val("has_b", rb ? 1 : 0).val("n", n).val("w", w)
       .val("h", h).val("bias", bias).val("lam", lam).val("thresh", thresh).val("ratio", ratio).val("lenc", lenc)
+      .ro("crepf", repf ? repf : (const int *)rf).ro("crepb", repb ? repb : (const int *)rf)
+      .val("use_rep", (repf ? 1 : 0) | (repb ? 2 : 0))
       .rw("fwd", fwd).rw("bwd", bwd);
     mvg::dispatch(MVG_KERNEL(k_assign), g, b, st, a);
   }

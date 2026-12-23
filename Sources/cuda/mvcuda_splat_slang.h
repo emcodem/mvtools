@@ -29,10 +29,24 @@ namespace mvc_slang
 
   void splat(dim3 g, dim3 b, cudaStream_t st, const float *P, const float *N, int w, int h, Field fp, Field fn,
     float *acc);
+  // Duplicate candidates of a looked-up set: the table of first copies, REP_INTS ints per refinement strip (REP_W x
+  // REP_H ME pixels, row-major): entry c = the lowest candidate with the vectors of c over the strip + apron (lead_x,
+  // lead_y: more to the left and to the top). A strip of a copy is not refined; the readers of the refined planes
+  // take the plane of the first copy there.
+  constexpr int REP_W = 32, REP_H = 64, REP_INTS = 32;
+  // the kernel covers strip + apron + lead up to this many pixels per axis
+  constexpr int REP_SPAN = 128;
+  constexpr int REP_THREADS = 256; // of k_cand_rep
+  inline size_t cand_rep_ints(int w, int h) { return (size_t)((w + REP_W - 1) / REP_W) * ((h + REP_H - 1) / REP_H) * REP_INTS; }
+  void cand_rep(cudaStream_t st, Cands c, int n, int w, int h, int apron, int lead_x, int lead_y, int *rep);
+  constexpr int BOXS_H_SEG = 7; // columns per thread of the horizontal sliding box sum (k_boxs_h_*)
+  // rep: the table (copies are left out), or null
   void refine_strip7(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *vecs, const float *d,
-    const float *err, int w, int h, int neg, float eps, float wscale, float *out);
+    const float *err, int w, int h, int neg, float eps, float wscale, const int *rep, float *out);
+  // repf, repb: the table of each side, or null where that side's planes are all valid
   void assign(dim3 g, dim3 b, cudaStream_t st, const float *rf, const float *ef, const float *rb, const float *eb, int n,
-    int w, int h, const float *bias32, float lam, float thresh, float ratio, float lenc, float *fwd, float *bwd);
+    int w, int h, const float *bias32, float lam, float thresh, float ratio, float lenc, const int *repf,
+    const int *repb, float *fwd, float *bwd);
   // false: the row (w + size - 1 floats) does not fit any entry point (more than 12288)
   bool boxs_h(cudaStream_t st, const float *in, int w, int h, int planes, int size, int average, float max_val,
     float *out);
@@ -89,7 +103,7 @@ namespace mvc_slang
   bool me_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int mw, int H, const float *taps, int tn, float *out, \
     int mh, int py, int sc);                                                                                           \
   void absdfd(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float *other, int w, int h,                  \
-    const float *vecs, int n, float *out);                                                                             \
+    const float *vecs, int n, const int *rep, float *out);                                                             \
   void box_v(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int take_abs, float *out);  \
   void box_h(dim3 g, dim3 b, cudaStream_t st, const float *in, int w, int h, int size, int average, float max_val,  \
     float *out);                                                                                                       \

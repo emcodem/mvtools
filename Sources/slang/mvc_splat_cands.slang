@@ -12,7 +12,14 @@
 // Looked-up vector buffer: the global vectors (2 floats each, CAND_GLOBALS of them), then the block vectors (the map's
 // offsets count from there).
 
+// Duplicate candidates: many candidates of the set carry the same vectors over a whole refinement strip (REP_W x REP_H
+// ME pixels) and the apron the refinement's sums read. Refining such a strip would repeat the result of the first of
+// them bit by bit, so it is left out and the readers of the refined planes take the plane of the first copy there. The
+// table (k_cand_rep): per strip (row-major) B2P_C ints, entry c = the lowest candidate whose vectors equal those of c
+// over the strip + apron (c itself: the strip is refined).
+
 static const int B2P_G = 12, B2P_C = 32;
+static const int REP_W = 32, REP_H = 64;
 static const int B2P_INTS = 6 * B2P_G + 2 * (B2P_C / 4) + 2;
 static const int CAND_GLOBALS = 2, CAND_BV0 = 2 * CAND_GLOBALS;
 
@@ -77,4 +84,14 @@ int cand_index(CandMap m, int2 cx, int2 cy)
 {
     const int bx = (m.field & 1) != 0 ? cx.y : cx.x, by = m.field >= 2 ? cy.y : cy.x;
     return m.off + 2 * (by * m.nx + bx);
+}
+
+int cand_rep_strips_x(int w) { return (w + REP_W - 1) / REP_W; }
+
+// the first copy of candidate c at ME pixel (x, y); use_rep == 0: no table, every candidate is its own
+int cand_rep_at(StructuredBuffer<int> crep, int use_rep, int w, int x, int y, int c)
+{
+    if (use_rep == 0)
+        return c;
+    return crep[((y / REP_H) * cand_rep_strips_x(w) + x / REP_W) * B2P_C + c];
 }

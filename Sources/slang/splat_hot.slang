@@ -412,13 +412,196 @@ void refine_strip7_body<let G : int>(uint3 gtid, uint3 gid, StructuredBuffer<flo
     }
 }
 
+// ---- duplicate candidates ------------------------------------------------------------------------------------------
+// The table of first copies (mvc_splat_cands.slang) and the test that leaves the refinement of a copy out. The strips
+// of the table are the strips of k_refine_strip7: REP_W == RS_W, REP_H == RS_H.
+#include "mvc_splat_cands.slang"
+
+// whether the strip of a refinement group is a copy (the same for all threads of the group: no barrier is reached)
+bool refine_strip7_skip(uint3 gid, StructuredBuffer<int> crep, int use_rep, int w)
+{
+    const int c = int(gid.z);
+    return cand_rep_at(crep, use_rep, w, int(gid.x) * REP_W, int(gid.y) * REP_H, c) != c;
+}
+
+static const int REP_THREADS = 256;
+// the sample positions of one axis of a strip's range, as bits (bit i: first pixel + i)
+static const int REP_SPAN = 128, REP_WORDS = REP_SPAN / 32;
+struct RepAxis { uint m[REP_WORDS]; }
+
+int cand_rep_count(RepAxis s)
+{
+    int n = 0;
+    for (int i = 0; i < REP_WORDS; i++)
+        n += int(countbits(s.m[i]));
+    return n;
+}
+
+// the offset of sample k
+int cand_rep_pos(RepAxis s, int k)
+{
+    for (int i = 0; i < REP_WORDS; i++)
+    {
+        const int cnt = int(countbits(s.m[i]));
+        if (k < cnt)
+        {
+            uint v = s.m[i];
+            for (int j = 0; j < k; j++)
+                v &= v - 1u;
+            return i * 32 + int(firstbitlow(v));
+        }
+        k -= cnt;
+    }
+    return 0;
+}
+
+// group-shared state of k_cand_rep: the maps of the candidates (CR_MAP ints each), their vectors at the first sample,
+// the candidates equal there (bits of the earlier ones), the sample masks (x words, then y words) and per thread the
+// earlier candidates that stayed equal to c in all of its samples
+static const int CR_MAP = 8;
+groupshared int cr_map[B2P_C * CR_MAP];
+groupshared uint cr_vx[B2P_C];
+groupshared uint cr_vy[B2P_C];
+groupshared uint cr_first[B2P_C];
+groupshared uint cr_axis[2 * REP_WORDS];
+groupshared uint cr_E[REP_THREADS * B2P_C];
+
+CandMap cand_rep_map(int c)
+{
+    CandMap m;
+    m.sh = cr_map[c * CR_MAP];
+    m.fx = cr_map[c * CR_MAP + 1];
+    m.fy = cr_map[c * CR_MAP + 2];
+    m.nx = cr_map[c * CR_MAP + 3];
+    m.ny = cr_map[c * CR_MAP + 4];
+    m.off = cr_map[c * CR_MAP + 5];
+    m.field = cr_map[c * CR_MAP + 6];
+    m.redo = cr_map[c * CR_MAP + 7] != 0;
+    return m;
+}
+
+// the element index of the vector of candidate m at ME pixel (x, y)
+int cand_rep_index(CandMap m, int x, int y) { return cand_index(m, cand_cover_x(m, x), cand_cover_y(m, y)); }
+
+// The table of one candidate set (vecs, gtab, nbc: the looked-up set as k_dfd takes it; n candidates): group = strip.
+// The vectors of a block candidate change only where the nearer or the covering block of its grid changes: at
+// multiples of a quarter block from the grid's first pixel. So the vectors of all candidates are constant between the
+// lattice lines of all grids, and the kernel compares one sample per cell of that partition, bit by bit: the first
+// sample among all candidates (one thread per candidate), every further sample (one thread per REP_THREADS samples)
+// only among those that were equal there. apron: the reach of the refinement's inputs beyond the strip (its box
+// radius + the radius of the error box); lead_x, lead_y: what the sliding sums of the error box reach further to the
+// left and to the top (their segment lengths - 1). The range of a strip must fit REP_SPAN on both axes.
+[shader("compute")]
+[numthreads(REP_THREADS, 1, 1)]
+void k_cand_rep(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> vecs,
+    uniform StructuredBuffer<int> gtab, uniform int nbc, uniform int n, uniform int w, uniform int h, uniform int apron,
+    uniform int lead_x, uniform int lead_y, uniform RWStructuredBuffer<int> crep)
+{
+    const int tid = int(gtid.x);
+    const int x0 = int(gid.x) * REP_W, y0 = int(gid.y) * REP_H;
+    const int xa = max(x0 - apron - lead_x, 0), xb = min(x0 + REP_W + apron, w), ya = max(y0 - apron - lead_y, 0),
+              yb = min(y0 + REP_H + apron, h);
+    if (tid < n)
+    {
+        const CandMap m = cand_map(gtab, nbc, tid);
+        cr_map[tid * CR_MAP] = m.sh;
+        cr_map[tid * CR_MAP + 1] = m.fx;
+        cr_map[tid * CR_MAP + 2] = m.fy;
+        cr_map[tid * CR_MAP + 3] = m.nx;
+        cr_map[tid * CR_MAP + 4] = m.ny;
+        cr_map[tid * CR_MAP + 5] = m.off;
+        cr_map[tid * CR_MAP + 6] = m.field;
+        cr_map[tid * CR_MAP + 7] = m.redo ? 1 : 0;
+        const int o = cand_rep_index(m, xa, ya);
+        cr_vx[tid] = asuint(vecs[o]);
+        cr_vy[tid] = asuint(vecs[o + 1]);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid < B2P_C)
+    {
+        uint e = 0u;
+        if (tid < n)
+            for (int p = 0; p < tid; p++)
+                if (cr_vx[p] == cr_vx[tid] && cr_vy[p] == cr_vy[tid])
+                    e |= 1u << p;
+        cr_first[tid] = e;
+    }
+    else if (tid < B2P_C + 2 * REP_WORDS)
+    {
+        // one word of the sample mask of an axis: the first pixel and the lattice lines of every grid
+        const int j = tid - B2P_C, lo = (j % REP_WORDS) * 32;
+        const bool ax = j < REP_WORDS;
+        const int hi = min(lo + 32, ax ? xb - xa : yb - ya);
+        uint word = lo == 0 ? 1u : 0u;
+        for (int c = 0; c < nbc; c++)
+        {
+            const CandMap m = cand_rep_map(c);
+            if (!m.redo)
+                continue;
+            const int q = 1 << max(m.sh - 1, 0);
+            const int i0 = ((ax ? m.fx - xa : m.fy - ya) - lo) & (q - 1);
+            for (int i = lo + i0; i < hi; i += q)
+                word |= 1u << (i - lo);
+        }
+        cr_axis[j] = word;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    RepAxis sx, sy;
+    for (int i = 0; i < REP_WORDS; i++)
+    {
+        sx.m[i] = cr_axis[i];
+        sy.m[i] = cr_axis[REP_WORDS + i];
+    }
+    const int nxs = cand_rep_count(sx), ns = nxs * cand_rep_count(sy);
+    // thread tid: the samples 1 + tid, 1 + tid + REP_THREADS, ... (sample 0 is the first one, above)
+    if (1 + tid < ns)
+    {
+        for (int c = 0; c < B2P_C; c++)
+            cr_E[tid * B2P_C + c] = cr_first[c];
+        for (int s = 1 + tid; s < ns; s += REP_THREADS)
+        {
+            const int x = xa + cand_rep_pos(sx, s % nxs), y = ya + cand_rep_pos(sy, s / nxs);
+            for (int c = 1; c < n; c++)
+            {
+                const uint e0 = cr_E[tid * B2P_C + c];
+                if (e0 == 0u)
+                    continue;
+                const int o = cand_rep_index(cand_rep_map(c), x, y);
+                const uint vx = asuint(vecs[o]), vy = asuint(vecs[o + 1]);
+                uint keep = 0u;
+                for (uint e = e0; e != 0u; e &= e - 1u)
+                {
+                    const int p = int(firstbitlow(e));
+                    const int op = cand_rep_index(cand_rep_map(p), x, y);
+                    if (asuint(vecs[op]) == vx && asuint(vecs[op + 1]) == vy)
+                        keep |= 1u << p;
+                }
+                cr_E[tid * B2P_C + c] = keep;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid < B2P_C)
+    {
+        uint a = cr_first[tid];
+        const int nt = min(ns - 1, REP_THREADS);
+        for (int t = 0; t < nt && a != 0u; t++)
+            a &= cr_E[t * B2P_C + tid];
+        // the lowest equal candidate has no earlier equal one itself
+        crep[(int(gid.y) * cand_rep_strips_x(w) + int(gid.x)) * B2P_C + tid] =
+            tid < n && a != 0u ? int(firstbitlow(a)) : tid;
+    }
+}
+
 [shader("compute")]
 [numthreads(32, 8, 1)]
 void k_refine_strip7(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> vecs, uniform StructuredBuffer<float> d,
     uniform StructuredBuffer<float> err, uniform int w, uniform int h, uniform int neg, uniform float eps,
-    uniform float wscale, uniform RWStructuredBuffer<float> outp)
+    uniform float wscale, uniform StructuredBuffer<int> crep, uniform int use_rep, uniform RWStructuredBuffer<float> outp)
 {
+    if (refine_strip7_skip(gid, crep, use_rep, w))
+        return;
     refine_strip7_body<RS_RING / RS_CH>(gtid, gid, cur, vecs, d, err, w, h, neg, eps, wscale, outp);
 }
 
@@ -427,8 +610,10 @@ void k_refine_strip7(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
 void k_refine_strip7_l(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform StructuredBuffer<float> cur, uniform StructuredBuffer<float> vecs, uniform StructuredBuffer<float> d,
     uniform StructuredBuffer<float> err, uniform int w, uniform int h, uniform int neg, uniform float eps,
-    uniform float wscale, uniform RWStructuredBuffer<float> outp)
+    uniform float wscale, uniform StructuredBuffer<int> crep, uniform int use_rep, uniform RWStructuredBuffer<float> outp)
 {
+    if (refine_strip7_skip(gid, crep, use_rep, w))
+        return;
     refine_strip7_body<1>(gtid, gid, cur, vecs, d, err, w, h, neg, eps, wscale, outp);
 }
 
@@ -441,8 +626,18 @@ void k_assign(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     uniform StructuredBuffer<float> rf, uniform StructuredBuffer<float> ef, uniform StructuredBuffer<float> rb,
     uniform StructuredBuffer<float> eb, uniform int has_b, uniform int n, uniform int w, uniform int h,
     uniform Bias bias, uniform float lam, uniform float thresh, uniform float ratio, uniform float lenc,
+    uniform StructuredBuffer<int> crepf, uniform StructuredBuffer<int> crepb, uniform int use_rep,
     uniform RWStructuredBuffer<float> fwd, uniform RWStructuredBuffer<float> bwd)
 {
+    // the vector planes of a strip's copies are those of their first copies (a group lies inside one strip); use_rep:
+    // bit 0 the forward side has a table, bit 1 the backward side
+    const int pc = int(gtid.y) * 32 + int(gtid.x);
+    if (pc < MAX_COSTS)
+    {
+        const int x = int(gid.x) * 32, y = int(gid.y) * 8;
+        as_pl[pc] = cand_rep_at(crepf, use_rep & 1, w, x, y, pc);
+        as_pl[MAX_COSTS + pc] = cand_rep_at(crepb, use_rep & 2, w, x, y, pc);
+    }
     assign_body(gtid, gid, rf, ef, rb, eb, has_b, n, w, h, bias, lam, thresh, ratio, lenc, fwd, bwd);
 }
 
