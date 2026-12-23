@@ -15,30 +15,22 @@ NVIDIA-only hardware paths (NVOFA / NVENC) are in mvtools_nvhw. Cleaned up 2026-
 
 ## Next
 
-- **GPU driver resets (top priority, user 2026-12-15)**: the desktop (RTX 5090, Windows, TdrDelay default 2 s) logged
-  nvlddmkm event 153 ("Error occurred on GPUID: 200", Vulkan: "the device was lost") 8 times in two weeks under heavy
-  Vulkan load: 02.12 (3x), 11.12 (2x), 15.12 02:58 (NVENC / NVOF tests of another session running), 07:40 (UConvert
-  md5 case 092 with default settings: no NVENC / NVOF, no other GPU job seen), 20:55 (first smoke run, QTGMC Fast on
-  the bundle; a CudaBM3D job of another session likely running), mostly at process start. Never reproduced on a
-  rerun, not bound to NVENC / NVOF (07:40), still unexplained. Suspect: a single GPU submission that sometimes runs
-  past the Windows GPU timeout, more likely with a second process on the GPU and on slow cards (GT 1030, iGPU,
-  laptops). Steps: longest single submission / dispatch per filter of the QTGMC and UConvert chains (5090, GT 1030,
-  Intel iGPU); stress repro (smoke chain in a loop + a second GPU process) with the System log watched; split work
-  that comes near the limit; then rerun the release gates. (The NVENC process that stayed stuck in the driver is a
-  separate problem, fixed: EXPERIMENTS.md E6; not re-run on the desktop 5090, where no NVENC tests run.)
+- **GPU driver resets (top priority, user 2026-12-15): worked around 2026-12-22 (df61730), keep watching.** The RTX 5090
+  (driver 616.92) lost the device now and then in the first seconds of a process (nvlddmkm event 153). Crash dumps: the
+  submission that first ran a newly loaded shader came without the instruction cache invalidation that follows every
+  other load (a race in the driver, inferred). New shaders are now loaded while no GPU work runs. Before: 2 resets in
+  322 starts; since: 0 in 1000. Any new nvlddmkm event with a build that has the fix reopens this. Open: **User**: a bug
+  report to NVIDIA (needs a small test program, and test runs that provoke resets). Never measured: the longest single
+  submission per filter on slow cards (GT 1030, Intel iGPU) against the 2 s Windows GPU timeout.
 - **Vulkan default: remaining open points** (the 2026-12-11 top-priority item is done: since 2026-12-13 Vulkan is the
   default backend for every GPU, mvtools_cuda is a local reference build only, NVOFA / NVENC run through mvtools_nvhw,
   see DECISIONS.md D20; the history of the Vulkan speed work is in git, e.g. the version of this file at ef56e92):
   - NVOFA with timeline semaphores (nvhw v2): v1 orders the NVOFA copies from the host; a semaphore pair per pooled slot
-    lets the submitter thread stay off host waits.
+    lets the submitter thread stay off host waits. The same for VapourSynth GPU clips: they wait on the host today, so in
+    a degrain chain a GPU clip is 2-3 % slower than the way through host memory (9 % with 8 threads; light chains are
+    much faster with it).
   - Linux: run mvtools_nvhw (file-descriptor exchange path) on a machine with an NVIDIA card; the path builds and the
     layer is written, but no Linux run has been made.
-  - Issue #4 (VapourSynth R82 GPU frames) on top of mvg_vk_ext: the import half exists. With it (its first real caller):
-    a lease API for `import_buffer` (token + unpin, evict only unpinned; today the returned address holds no reference)
-    and an exporter identity field in `MvgExtBuf` (ABI), so that a reused memory id of the same size is not taken for
-    the cached import.
-  - mvg_vk_ext: an import must not close a foreign raw handle it was given (it takes ownership today; a VapourSynth
-    raw handle would break).
   - Not measured since the switch: Turing (also the cooperative launch on Pascal / old drivers of the CUDA reference
     build); AMD.
   - Vulkan queues: default 6 (887365c). Not measured: QTGMC alone at 2 vs 6 queues (steady-state bench422 QTGMC Fast
@@ -193,8 +185,10 @@ Speed steps: todo_performance.md.
 
 - MDepan under VS not verified (upstream now zeroes the reserved header field: byte-for-byte test possible); DePan /
   DePanEstimate through the shim (optional).
-- GitHub issue #4 (Selur): VapourSynth R82 GPU frames (token frames <-> VS GPU frames); owner's comment: after the new
-  MAnalyse work.
+- GitHub issue #4 (Selur): VapourSynth R82 GPU clips are in slang-port (gpu.md, "VapourSynth GPU clips"). Open: a test
+  build for Selur when the **User** says so, then the answer in the issue; not tested on AMD and Intel GPUs.
+- After a VapourSynth core is freed and the plugin DLL is loaded again at another address in the same process, the bridge
+  registers no functions (found 2026-12-22, older than the GPU clips).
 - `MVBRIDGE_FALLBACK=nearest` measured per mapping against AviSynth+ (postponed by the user 2026-10-31).
 - Optional: nearest mappings to VS plugins when loaded (zsmooth, znedi3); QTGMC_gpu.avsi as a whole under VS.
 - Later: MRestoreVect of a stored file under VS (Gray8 clip).
@@ -238,6 +232,8 @@ Speed steps: todo_performance.md.
 - Left over from the port clean-up: port `k_prz_average` (built-in zero predictor average, CUDA only, Vulkan computes
   those frames on the CPU) to Slang, then drop the `<<<` rewrite of `Sources/vulkan/tools/cuda_host_only.py` and rename
   `mvg::hand_kernel_missing`; one host compile of the launcher units instead of the `_8` / `_16` pair.
+- cudafilters: a common base class for the ~12 filters with a CPU twin (producer registration, regeneration, fallback,
+  about 150 to 200 lines less); no change for users.
 - splatfps has its own copy of the GPU library loader and the VapourSynth stubs: move it to `Sources/cuda/gpu_input.h`,
   which mvtools2, cudafilters and nvencmv share.
 - Vulkan library exception safety: a catch-all over the `mvcuda_*` entries of the shared C layer (`Sources/cuda`);
@@ -313,6 +309,8 @@ CUDA-only ones (marked) are frozen.
 - Decided, no action: QTGMC's FFT3DFilter keeps stock `measure=true` (rare second md5 class in Very Slow / Placebo is
   FFTW, not the GPU); `_gpu_mutex` over the MCompensate / MDegrain CPU path not done on purpose (would race with
   regeneration).
+- Test build with the VapourSynth GPU clips for Selur (issue #4): when? Bug report to NVIDIA about the driver resets: yes
+  or no?
 
 ## Unexplained (the CPU does it too)
 
