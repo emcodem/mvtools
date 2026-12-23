@@ -489,14 +489,15 @@ namespace SPLAT_NS
       cudaMemcpyAsync(codes_, stage_[k], code_bytes, cudaMemcpyHostToDevice, st_);
       cudaEventRecord(stage_ev_[k], st_);
       const dim3 blk(32, 8);
-      // the picture straight into the main pyramid's padded grid (the pyramids start from there; no picture is kept),
-      // the ME pictures straight from the luma codes
+      // the ME pictures straight from the luma codes, and before the padded grid is written: the pyramids read the
+      // grid next, while the cache still holds what it can of it
+      me_pics_dev(st_, cfg_, nullptr, W, H, w, h, tmp_, s.A, s.B, codes_, cf_.bits);
+      // the picture straight into the main pyramid's padded grid (the pyramids start from there; no picture is kept)
       const PadOut po = { BS_.low[0][0], BS_.GW, BS_.GH, cfg_.pad_x, cfg_.pad_y };
       mvc_sl::s0(grid(W, H, 3, blk), blk, st_, cf_.bits != 8, codes_, cf_, po.pad, po.GW, po.GH, po.px, po.py);
       if (pad_border_count(po, H))
         mvc_sl::pad_border(dim3(nblk(pad_border_count(po, H)), 3), 256, st_, po.pad, po.GW, po.GH, po.px, po.py, W,
           H);
-      me_pics_dev(st_, cfg_, nullptr, W, H, w, h, tmp_, s.A, s.B, codes_, cf_.bits);
       bool v2_done = false;        // the second pyramid's level 1 is made (with the main pyramid's)
       const float *low1_main = nullptr; // level 1 of the main pyramid
       bool band2 = false;               // both level-0 bands by k_band2
