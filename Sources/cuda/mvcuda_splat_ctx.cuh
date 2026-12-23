@@ -190,6 +190,9 @@ namespace SPLAT_NS
     double *tfr_ = nullptr;
     splat_exact::PcorrState *S_ = nullptr;
     int slot_q_[3] = { -1, -1, -1 };
+    // the picture pair (q, q + 1) whose candidates each of the two look-up buffers holds, and their handles
+    int lk_q_[2] = { -1, -1 };
+    mvc_slang::Cands lk_c_[2] = {};
     std::map<int, Src> src_;
     std::map<int, Fld> fld_;
     std::vector<Src> spare_src_;
@@ -273,6 +276,22 @@ namespace SPLAT_NS
         slot_q_[s] = q;
       }
     }
+    // the phase-correlation candidates of the picture pair (q, q + 1), once per pair: the forward side of picture q and
+    // the backward side of picture q + 1 look up the same vectors (the backward side turns them itself). A pair that is
+    // in neither buffer is worked out into the one that does not hold pair `other` (the second pair of the same field).
+    mvc_slang::Cands pair_cands(int q, int other)
+    {
+      int i = lk_q_[0] == q ? 0 : lk_q_[1] == q ? 1 : -1;
+      if (i < 0)
+      {
+        i = lk_q_[0] == other ? 1 : 0;
+        slot(q);
+        slot(q + 1);
+        lk_c_[i] = splat_exact::pcorr_pair_lk(S_, st_, q % 3, (q + 1) % 3, i, dg_);
+        lk_q_[i] = q;
+      }
+      return lk_c_[i];
+    }
     bool can_fields(int c) const
     {
       return c >= 0 && (c == 0 || src_.count(c - 1)) && src_.count(c) && src_.count(c + 1);
@@ -303,15 +322,8 @@ namespace SPLAT_NS
       if (external_ || !can_fields(c))
         return -4; // external candidates: candidates() makes the fields
       const bool single = c == 0;
-      slot(c);
-      slot(c + 1);
-      const mvc_slang::Cands cf = splat_exact::pcorr_pair_lk(S_, st_, c % 3, (c + 1) % 3, 0, dg_);
-      mvc_slang::Cands cb = cf;
-      if (!single)
-      {
-        slot(c - 1);
-        cb = splat_exact::pcorr_pair_lk(S_, st_, (c - 1) % 3, c % 3, 1, dg_);
-      }
+      const mvc_slang::Cands cf = pair_cands(c, c - 1);
+      const mvc_slang::Cands cb = single ? cf : pair_cands(c - 1, c);
       Fld f;
       if (!take_fld(f))
         return -2;
