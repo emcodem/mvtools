@@ -9,7 +9,7 @@ groups: cpu     compare.py's CPU chains
         cf      the cudafilters chains (cudafilters.dll in the plugin dir)
         default: cpu gpucpu gpu, plus cf when cudafilters.dll is in the plugin dir
 `run` also reports, in the same folder, every GPU chain against its gpucpu twin (must be `same`).
-env: MVPF_CLIPS, MVPF_LSMASH, AVSMD5 as in compare.py (the plugin dir comes from the command line).
+env: MVPF_CLIPS, MVPF_LSMASH, SRCBUFFER_DLL, AVSMD5 as in compare.py (the plugin dir comes from the command line).
 """
 import os
 import re
@@ -34,7 +34,7 @@ def avs_text(name, plugins):
     base = name[:-len(CPU_SUFFIX)] if cpu_twin else name
     src, body, _ = compare.CHAINS[base]
     avs_src = compare.SOURCES[src][0]
-    pre = 'LoadPlugin("%s")\n' % compare.LSMASH if compare.WIN else ''
+    pre = compare.avs_plugins()
     if body is None:  # lin_cpu / lin_gpu
         return pre + compare.lin_avs(plugins, avs_src, base == 'lin_gpu' and not cpu_twin)
     cf = compare.needs_cudafilters(base)

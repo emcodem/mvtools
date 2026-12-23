@@ -1,7 +1,8 @@
 """Shared helpers of the SplatFps tests: AviSynth+ scripts read through ffmpeg (avs input), ffprobe.
 
-The L-SMASH Works source plugin (LSMASHSource.dll) is taken from the environment variable SPLATFPS_LSMASH. Every child
-process runs hidden (no console window) and ffmpeg never reads stdin.
+The L-SMASH Works source plugin (LSMASHSource.dll) is taken from the environment variable SPLATFPS_LSMASH. The source is
+read through the frame buffer SrcBuffer: srcbuffer.dll from SRCBUFFER_DLL, else next to LSMASHSource.dll;
+SRCBUFFER_DLL=none reads it without. Every child process runs hidden (no console window) and ffmpeg never reads stdin.
 """
 import os
 import subprocess
@@ -24,10 +25,32 @@ def lsmash():
     return p
 
 
+def srcbuffer():
+    """path of srcbuffer.dll (github.com/emcodem/avisynth_srcbuffer), '' with SRCBUFFER_DLL=none"""
+    p = os.environ.get('SRCBUFFER_DLL') or os.path.join(os.path.dirname(lsmash()), 'srcbuffer.dll')
+    if p.lower() == 'none':
+        return ''
+    if not os.path.isfile(p):
+        sys.exit(f'{p} not found: set SRCBUFFER_DLL to srcbuffer.dll (github.com/emcodem/avisynth_srcbuffer), or to '
+                 'none to read the source without a frame buffer')
+    return os.path.abspath(p)
+
+
+def load_script(plugins=()):
+    """AviSynth+ lines loading L-SMASH Works, SrcBuffer and the given plugins"""
+    paths = [lsmash()] + [p for p in [srcbuffer()] if p] + [os.path.abspath(p) for p in plugins]
+    return ''.join(f'LoadPlugin("{p}")\n' for p in paths)
+
+
+def source_expr(src, buffered=True):
+    """AviSynth+ expression of the source clip; buffered: through SrcBuffer (unless SRCBUFFER_DLL=none)"""
+    s = f'LWLibavVideoSource("{os.path.abspath(src)}", cache=false)'
+    return s + ('.SrcBuffer().Prefetch(1)' if buffered and srcbuffer() else '')
+
+
 def source_script(src, plugins=(), var=None):
-    """AviSynth+ lines loading L-SMASH Works and the given plugins, then the source clip (assigned to var, if given)"""
-    s = f'LoadPlugin("{lsmash()}")\n' + ''.join(f'LoadPlugin("{os.path.abspath(p)}")\n' for p in plugins)
-    return s + (f'{var} = ' if var else '') + f'LWLibavVideoSource("{os.path.abspath(src)}", cache=false)\n'
+    """load_script, then the source clip (assigned to var, if given)"""
+    return load_script(plugins) + (f'{var} = ' if var else '') + source_expr(src) + '\n'
 
 
 def ffmpeg_script(script, out_args, binary=True):

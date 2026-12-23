@@ -6,7 +6,8 @@
 <dll dir>: the plugin set (splatfps.dll, mvtools2.dll, mvtools_cuda.dll, cudafilters.dll) and splatcore_test.dll
 (else <dll dir>/../cmake/splatfps/splatcore_test.dll, or the file SPLATCORE_TEST names).
 <source clip>: a 10-bit 4:2:2 clip (1080p for the default settings), read through L-SMASH Works: the plugin comes from
-SPLATFPS_LSMASH or --lsmash. Every case runs on this clip; the stage inputs are derived from it by the exact CPU path.
+SPLATFPS_LSMASH or --lsmash, and through the frame buffer SrcBuffer (srcbuffer.dll from SRCBUFFER_DLL, else next to
+LSMASHSource.dll; SRCBUFFER_DLL=none: without). Every case runs on this clip; the stage inputs are derived from it by the exact CPU path.
 --rate: the output rate of the whole-filter cases (default 60000/1001, or twice the source rate when the source is
 already that fast).
 --quick: fewer sizes, parameter sets and formats, no sequential run, no whole filter in check_fast.
@@ -31,6 +32,8 @@ Cases:
 - sequential: framemd5 of SplatFps (fast) == CudaSplatFps(exact=true), built-in vectors and MSplatVectors (the device
   pipeline's look-ahead path), and with global_candidate=2, fallback_edge=1; CudaSplatFps(exact=true) twice gives the
   same framemd5 (run to run)
+- source buffer: the source with SrcBuffer == without it, read in order and in jumps, and the same for
+  CudaSplatFps(exact=true) on it (skipped with SRCBUFFER_DLL=none)
 - sizes: framemd5 of SplatFps (fast) == CudaSplatFps(exact=true) at other frame sizes (scaled source),
   each with its per-size default settings (ME scale 2 for 720 x 576, 1280 x 720 and 1006 x 542, 4 for 1442 x 1082,
   8 for 3840 x 2160)
@@ -107,7 +110,8 @@ def main():
     args = ap.parse_args()
     if args.lsmash:
         os.environ['SPLATFPS_LSMASH'] = os.path.abspath(args.lsmash)
-    lsmash = AU.lsmash()  # fails with a clear message when not set
+    AU.lsmash()  # these two fail with a clear message when a plugin is not found
+    buffered = bool(AU.srcbuffer())
     ddir, src, quick = os.path.abspath(args.ddir), os.path.abspath(args.src), args.quick
     capi = os.environ.get('SPLATCORE_TEST') or os.path.join(ddir, 'splatcore_test.dll')
     if not os.path.isfile(capi):
@@ -117,7 +121,8 @@ def main():
     n_src, rin, _, _, pix = AU.probe(src)
     rout = Fraction(args.rate) if args.rate else (Fraction(60000, 1001) if rin < Fraction(60000, 1001) else 2 * rin)
     rate = f'{rout.numerator}/{rout.denominator}'
-    print(f'source {src}: {n_src} pictures, {rin} fps, {pix}; whole filter at {rate}; plugins {ddir}', flush=True)
+    print(f'source {src}: {n_src} pictures, {rin} fps, {pix}; whole filter at {rate}; '
+          f'{"with" if buffered else "without"} SrcBuffer; plugins {ddir}', flush=True)
     t0 = time.perf_counter()
     cases = []  # futures of the case functions, in order; each returns a list of (name, rc, output)
     work = ThreadPoolExecutor(16)
@@ -146,8 +151,22 @@ def main():
     check('check_vectors', ['check_vectors.py', ddir, src, f'{(2 * rin).numerator}/{(2 * rin).denominator}', '1,3,5',
                             'cuda', 'nvof'])
     r_num, r_den = rout.numerator, rout.denominator
-    base = f'LoadPlugin("{lsmash}")\nLoadPlugin("{splat}")\n'
-    source = f'c = LWLibavVideoSource("{src}", cache=false)'
+    base = AU.load_script([splat])
+    source = 'c = ' + AU.source_expr(src)
+    # the frame buffer must not change a frame; read without it, a filter that asks for frames in a bad order also shows
+    if buffered:
+        def buffer():
+            n = min(n_src, 24)
+            jumps = ' ++ '.join(f'c.Trim({(k * 7 + 5) % n}, -1)' for k in range(n))
+            direct = 'c = ' + AU.source_expr(src, buffered=False)
+            out = []
+            for label, tail in (('in order', f'c.Trim(0, {n - 1})\n'), ('in jumps', jumps + '\n'),
+                                ('CudaSplatFps exact', f'CudaSplatFps(c.Trim(0, 9), {r_num}, {r_den}, exact=true)\n')):
+                (a, ea), (b, eb) = md5s(f'{base}{source}\n{tail}', f'{base}{direct}\n{tail}')
+                out.append((f'source buffer: with == without, {label}', 0 if a and a == b else 1,
+                            f'{len(a)} / {len(b)} frames, {sum(x != y for x, y in zip(a, b))} differ {ea} {eb}'.strip()))
+            return out
+        add(buffer)
     # sequential: the look-ahead path of the device pipeline
     if not quick:
         head_v = (base + f'LoadPlugin("{os.path.join(ddir, "mvtools2.dll")}")\n{source}.Trim(0, 24)\n'
@@ -175,7 +194,7 @@ def main():
         if uhd:
             # 3840 x 2160 with its own defaults (ME scale 8, two-build blend), sequential
             def seq_uhd():
-                h = base + f'c = LWLibavVideoSource("{uhd}", cache=false).Trim(0, 8)\n'
+                h = base + f'c = {AU.source_expr(uhd)}.Trim(0, 8)\n'
                 u_rate = 'c.FrameRateNumerator * 2, c.FrameRateDenominator'
                 (a, ea), (b, eb) = md5s(h + f'SplatFps(c, {u_rate})\n', h + f'CudaSplatFps(c, {u_rate}, exact=true)\n')
                 return [('sequential UHD CPU == CUDA exact', 0 if a and a == b else 1,

@@ -4,7 +4,8 @@ python run_tests.py <bin folder with nvencmv.dll, mvtools2.dll, cudafilters.dll,
 
 <clip>: any progressive video with detail that L-SMASH can open (the pictures for the synthetic shifts are cut from it),
 e.g. seg1_wires_pole.mp4. Needs ffmpeg with AviSynth+ input, numpy, and LSMASHSource.dll (path in NVENCMV_LSMASH, else
-LSMASHSource.dll in the bin folder). NVENC hardware (Pascal or newer) for everything but the no-GPU cases.
+LSMASHSource.dll in the bin folder). The clip is read through the frame buffer SrcBuffer: srcbuffer.dll from
+SRCBUFFER_DLL, else next to LSMASHSource.dll; SRCBUFFER_DLL=none reads it without. NVENC hardware (Pascal or newer) for everything but the no-GPU cases.
 """
 import argparse
 import hashlib
@@ -24,10 +25,23 @@ a = ap.parse_args()
 BIN = os.path.abspath(a.bin).replace('\\', '/')
 CLIP = os.path.abspath(a.clip).replace('\\', '/')
 LS = os.environ.get('NVENCMV_LSMASH', BIN + '/LSMASHSource.dll').replace('\\', '/')
+def srcbuffer():
+    """path of srcbuffer.dll (github.com/emcodem/avisynth_srcbuffer), '' with SRCBUFFER_DLL=none"""
+    p = os.environ.get('SRCBUFFER_DLL') or os.path.join(os.path.dirname(LS), 'srcbuffer.dll')
+    if p.lower() == 'none':
+        return ''
+    if not os.path.isfile(p):
+        sys.exit(f'{p} not found: set SRCBUFFER_DLL to srcbuffer.dll (github.com/emcodem/avisynth_srcbuffer), or to '
+                 'none to read the source without a frame buffer')
+    return os.path.abspath(p).replace('\\', '/')
+
+SB = srcbuffer()
 WORK = tempfile.mkdtemp(prefix='nvencmv_test_')
 
 HEAD = ('LoadPlugin("%s")\nLoadPlugin("%s/mvtools2.dll")\nLoadPlugin("%s/cudafilters.dll")\nLoadPlugin("%s/nvencmv.dll")\n'
-        'm = LWLibavVideoSource("%s")\n' % (LS, BIN, BIN, BIN, CLIP))
+        % (LS, BIN, BIN, BIN) + ('LoadPlugin("%s")\n' % SB if SB else ''))
+DIRECT = 'm = LWLibavVideoSource("%s")\n' % CLIP
+SOURCE = DIRECT + ('m = m.SrcBuffer().Prefetch(1)\n' if SB else '')
 # two pictures, the second the first moved by (dx, dy) = (-4, -4) px; fmt: target format; chroma_only: flat luma
 SHIFT = '''
 t = m.Trim(40, 40).ConvertBits(8).ConvertToYV24().BilinearResize(1920, 1080)
@@ -36,9 +50,9 @@ p1 = t.Crop(12, 12, 1888, 1048)
 '''
 
 
-def run(body, env=None, raw=True):
+def run(body, env=None, raw=True, source=SOURCE):
     p = os.path.join(WORK, 'case.avs')
-    open(p, 'w').write(HEAD + body + '\n')
+    open(p, 'w').write(HEAD + source + body + '\n')
     e = dict(os.environ)
     if env:
         e.update(env)
@@ -93,8 +107,8 @@ def shift_share(args, chroma_only=False, fmt='YV12', expect=(-8, -8)):
     return float(np.mean((v[0, :, 0] == expect[0]) & (v[0, :, 1] == expect[1]))), ''
 
 
-def md5(body, env=None):
-    rc, out, err = run(body, env)
+def md5(body, env=None, source=SOURCE):
+    rc, out, err = run(body, env, source=source)
     return (hashlib.md5(out).hexdigest()[:12] if rc == 0 and out else None), err.strip()[-200:]
 
 
@@ -127,6 +141,11 @@ if want('determinism'):
     a1, e1 = md5(PAIR % ('', ''))
     a2, _ = md5(PAIR % ('', ''))
     case('determinism (defaults, Prefetch 4)', a1 is not None and a1 == a2, '%s %s %s' % (a1, a2, e1))
+if SB and want('source buffer'):
+    # read without the buffer, the search asks the source itself for its frames
+    a1, e1 = md5(PAIR % ('', ''))
+    a2, e2 = md5(PAIR % ('', ''), source=DIRECT)
+    case('source buffer: with == without', a1 is not None and a1 == a2, '%s %s %s' % (a1, a2, e1 or e2))
 if want('session'):
     r, _ = md5(PAIR % (', session="reset"', ', session="reset"'))
     f, e = md5(PAIR % (', session="fresh"', ', session="fresh"'))

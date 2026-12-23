@@ -102,7 +102,9 @@ yet). Speed at 1080p 50 -> 59.94 (RTX 5090, High priority): about 200 fps, host-
 every check and prints pass / fail per case. `<dll dir>` holds the plugin set (`splatfps.dll`, `mvtools2.dll`,
 `mvtools_gpu.dll`, `cudafilters.dll`) and `splatcore_test.dll` (or the file the environment variable
 `SPLATCORE_TEST` names). The source clip is a 10-bit 4:2:2 clip (1080p for the default settings), read through
-L-SMASH Works: the environment variable `SPLATFPS_LSMASH` (or `--lsmash`) points at `LSMASHSource.dll`. Needs numpy,
+L-SMASH Works: the environment variable `SPLATFPS_LSMASH` (or `--lsmash`) points at `LSMASHSource.dll`. The
+source goes through the frame buffer [SrcBuffer](https://github.com/emcodem/avisynth_srcbuffer): `SRCBUFFER_DLL` points at
+`srcbuffer.dll` (default: next to `LSMASHSource.dll`), `SRCBUFFER_DLL=none` reads without it. Needs numpy,
 ffmpeg and ffprobe on PATH; every child process runs hidden. The stage inputs are derived from the first pictures of
 the clip by the exact CPU path (`test/stage_inputs.py`), so no stored data is needed.
 - `test/check_fast.py`: every stage of the fast CPU path (with and without the AVX2 kernels) against the exact path,
@@ -116,5 +118,5 @@ the clip by the exact CPU path (`test/stage_inputs.py`), so no stored data is ne
   built frames equal the other backend.
 - `test/check_vectors.py`: the candidate-clip sources (SplatAnalyse round trip, MSplatVectors from MAnalyse and NVOFA,
   CudaSplatFps with `vectors=`).
-- In run_suite itself: sequential runs, other frame sizes, non-default named arguments and every pixel format, each
+- In run_suite itself: the source with SrcBuffer == without it (in order, in jumps, under `CudaSplatFps`); sequential runs, other frame sizes, non-default named arguments and every pixel format, each
   `SplatFps` (fast) == `CudaSplatFps(exact=true)`.

@@ -1,7 +1,8 @@
 """compare.py: the same mvtools2 chains in AviSynth+ (avsmd5) and VapourSynth (vsmd5.py, mvtools_vsbridge) on the same
 raw input with the same libmvtools2.so; the framemd5 of both must be identical.
 
-usage: python compare.py [chain ...]      (inputs from gen_inputs.py)
+usage: python compare.py [chain ...]      (inputs from gen_inputs.py; Windows: <chain>:direct reads the AviSynth side
+                                           without SrcBuffer)
        python compare.py cpu | gpu | cf   (the CPU chains / the gpu_* chains / the cudafilters chains; default: cpu gpu)
 env:   MVPF_PLUGIN_DIR  folder with libmvtools2.so and libmvtools_vsbridge.so (+ libmvtools_cuda.so for the GPU chains;
                         without it the gpu_* chains run the CPU fallback in both hosts and must still match); Windows:
@@ -11,7 +12,9 @@ env:   MVPF_PLUGIN_DIR  folder with libmvtools2.so and libmvtools_vsbridge.so (+
        MVPF_THREADS     VapourSynth threads (default: VS's own)
 Windows: AviSynth+ has no RawSource, so the AviSynth side reads lossless FFV1 copies of the raw files (<name>.mkv next to
 the .yuv, made by `python compare.py mkv` with ffmpeg) through LSMASHSource ($MVPF_LSMASH = LSMASHSource.dll); the chains
-`source*` check that both hosts see the same input. lin_cpu / lin_gpu use the AviSynth script built in here (Linux:
+`source*` check that both hosts see the same input. The AviSynth side reads through the frame buffer SrcBuffer:
+$SRCBUFFER_DLL = srcbuffer.dll (default: next to LSMASHSource.dll; none: without it). `cpu` and `gpu` also run the chains in
+DIRECT without it. lin_cpu / lin_gpu use the AviSynth script built in here (Linux:
 ~/build/test/lin_*.avs when present).
 """
 import os
@@ -41,12 +44,34 @@ RAW = {
 }
 
 
+def srcbuffer():
+    """path of srcbuffer.dll (github.com/emcodem/avisynth_srcbuffer), '' with SRCBUFFER_DLL=none"""
+    p = os.environ.get('SRCBUFFER_DLL') or os.path.join(os.path.dirname(LSMASH), 'srcbuffer.dll')
+    if p.lower() == 'none':
+        return ''
+    if not os.path.isfile(p):
+        sys.exit(f'{p} not found: set SRCBUFFER_DLL to srcbuffer.dll (github.com/emcodem/avisynth_srcbuffer), or to '
+                 'none to read the source without a frame buffer')
+    return os.path.abspath(p).replace('\\', '/')
+
+BUFFER = '.SrcBuffer().Prefetch(1)' if WIN and os.environ.get('SRCBUFFER_DLL', '').lower() != 'none' else ''
+
+
+def avs_plugins():
+    """AviSynth lines loading the source plugins (Windows)"""
+    if not WIN:
+        return ''
+    if not LSMASH:
+        sys.exit('set MVPF_LSMASH (LSMASHSource.dll)')
+    return ''.join('LoadPlugin("%s")\n' % p for p in (LSMASH, srcbuffer()) if p)
+
+
 def avs_raw(name):
     f, w, h, pt, _, _ = RAW[name]
     if WIN:  # the lossless FFV1 copy (docstring); cache=false: no .lwi file next to the clip. CombinePlanes sets the
         # pixel type RawSource reports (LSMASH gives I420 for 4:2:0 8 bit; MAnalyse stores the type in the vector header)
-        return ('CombinePlanes(LWLibavVideoSource("%s/%s", cache=false), planes="YUV", source_planes="YUV", '
-                'pixel_type="%s").AssumeFPS(30000, 1001)' % (CLIPS, f.replace('.yuv', '.mkv'), pt))
+        return ('CombinePlanes(LWLibavVideoSource("%s/%s", cache=false)%s, planes="YUV", source_planes="YUV", '
+                'pixel_type="%s").AssumeFPS(30000, 1001)' % (CLIPS, f.replace('.yuv', '.mkv'), BUFFER, pt))
     return 'RawSource("%s/%s", %d, %d, "%s", 30000, 1001)' % (CLIPS, f, w, h, pt)
 
 
@@ -362,14 +387,19 @@ def write(path, text):
         fh.write(text)
 
 
+# chains that also run without SrcBuffer: the plain sources and one motion search per backend
+DIRECT = {'cpu': ('source', 'source_420', 'source_uhd', 'degrain2'), 'gpu': ('gpu_vectors',)}
+
+
 def run_chain(name):
+    name, _, direct = name.partition(':')
     src, avs_body, vs_body = CHAINS[name]
     avs_src, vs_src = SOURCES[src]
+    if direct and BUFFER:
+        avs_src = avs_src.replace(BUFFER, '')
     avs = os.path.join(TMP, 'vsb_%s.avs' % name)
     vpy = os.path.join(TMP, 'vsb_%s.vpy' % name)
-    if WIN and not LSMASH:
-        sys.exit('set MVPF_LSMASH (LSMASHSource.dll)')
-    pre = 'LoadPlugin("%s")\n' % LSMASH if WIN else ''
+    pre = avs_plugins()
     if avs_body is None:
         stored = os.path.expanduser('~/build/test/%s.avs' % name)
         if not WIN and os.path.exists(stored):
@@ -434,11 +464,12 @@ def main():
     names = []
     for a in sys.argv[1:] or ['cpu', 'gpu']:
         names += CPU_NAMES if a == 'cpu' else list(GPU_CHAINS) if a == 'gpu' else list(CF_CHAINS) if a == 'cf' else [a]
+        names += [n + ':direct' for n in DIRECT.get(a, ())] if BUFFER else []
     bad = 0
     for name in names:
         status, info, ta, tv = run_chain(name)
         bad += status != 'same'
-        print('%-13s %-5s avs %6.2f s  vs %6.2f s  %s' % (name, status, ta, tv, info), flush=True)
+        print('%-20s %-5s avs %6.2f s  vs %6.2f s  %s' % (name, status, ta, tv, info), flush=True)
     return 1 if bad else 0
 
 
