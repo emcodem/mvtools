@@ -628,7 +628,7 @@ std::unordered_set<IClip *> g_clips; // live VSClips, to recognise a filter that
 
 // One VSClip per VS node, shared by every filter that takes the node as an argument: in AviSynth+ all consumers of a
 // script variable hold the same IClip, and the GPU path keys its shared uploads by that pointer
-// (GpuBackend::frame_key(child, n)), so one wrapper per consumer would upload each super picture once per consumer.
+// (gpuin::frame_key), so one wrapper per consumer would upload each super picture once per consumer.
 // The map holds a reference of its own plus the number of filters using the entry (acquire_vsclip / release_vsclip), so
 // a lookup never revives a clip whose last reference is just going away.
 struct NodeClip

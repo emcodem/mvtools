@@ -609,7 +609,9 @@ MVDegrainX::MVDegrainX(
     {
       GpuBackend &gpu = GpuBackend::instance();
       _producer = gpu.producer_register(&MVDegrainX::gpu_regen, this);
-      gpu.add_user(); // the upload keys name clips: forgotten when the last GPU filter goes
+      gpu.add_user();
+      _gpu_src.set(child);
+      GpuBackend::set_super(_gpu_super, super, true);
     }
   }
 
@@ -688,7 +690,7 @@ int MVDegrainX::gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader *o
     if (self->gpu_make(frame, e, *out, nullptr) == 0)
       return 0;
     // a frame the GPU cannot make (as in GetFrame): the CPU result, uploaded
-    return GpuBackend::instance().upload_cpu_result(self->cpu_frame(frame, e), self->vi, self->_producer, frame, *out);
+    return gpuin::upload_frame(self->cpu_frame(frame, e), self->vi, self->_gpu_src.fmt, self->_producer, frame, *out);
   }
   catch (...)
   {
@@ -737,41 +739,23 @@ int MVDegrainX::gpu_make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h, P
   }
   sc_vec.stop();
   GpuScope sc_in("degrain: source + reference GetFrame");
-  PVideoFrame src = child->GetFrame(n, env);
-  if (props_src)
-    *props_src = src;
   // in: source, then backward and forward reference of each radius; an unusable direction has weight 0 (the CPU reads
   // the source there too)
-  GpuBackend::Input in[1 + 2 * MAX_DEGRAIN];
-  if (!GpuBackend::frame_input(src, child->GetVideoInfo(), (const void *)child.operator->(), n, in[0]))
-    return -1;
-  // the reference frames as the CPU path takes them; their numbers are part of the upload key of a normal super frame
-  PVideoFrame refF[MAX_DEGRAIN], refB[MAX_DEGRAIN];
-  int nf_ref[MAX_DEGRAIN] = {}, nb_ref[MAX_DEGRAIN] = {};
+  gpuin::GpuFrame in[1 + 2 * MAX_DEGRAIN] = { _gpu_src.get(n, env) };
+  if (props_src)
+    *props_src = in[0].frame;
+  // the reference frames in the CPU path's order
   for (int j = L - 1; j >= 0; j--)
   {
-    mvClipF[j]->use_ref_frame(nf_ref[j], usableF[j], super, n, env);
-    if (usableF[j])
-      refF[j] = super->GetFrame(nf_ref[j], env);
+    int nref = 0;
+    mvClipF[j]->use_ref_frame(nref, usableF[j], super, n, env);
+    in[1 + L + j] = usableF[j] ? _gpu_super.get(nref, env) : in[0];
   }
   for (int j = 0; j < L; j++)
   {
-    mvClipB[j]->use_ref_frame(nb_ref[j], usableB[j], super, n, env);
-    if (usableB[j])
-      refB[j] = super->GetFrame(nb_ref[j], env);
-  }
-  const VideoInfo &svi = super->GetVideoInfo();
-  const void *sclip = (const void *)super.operator->();
-  for (int j = 0; j < L; j++)
-  {
-    in[1 + j] = in[0];
-    in[1 + L + j] = in[0];
-    if (usableB[j] && (!GpuBackend::super_input(refB[j], svi, sclip, nb_ref[j], in[1 + j], true)
-      || (in[1 + j].host && in[1 + j].fmt.planes != in[0].fmt.planes)))
-      return -1;
-    if (usableF[j] && (!GpuBackend::super_input(refF[j], svi, sclip, nf_ref[j], in[1 + L + j], true)
-      || (in[1 + L + j].host && in[1 + L + j].fmt.planes != in[0].fmt.planes)))
-      return -1;
+    int nref = 0;
+    mvClipB[j]->use_ref_frame(nref, usableB[j], super, n, env);
+    in[1 + j] = usableB[j] ? _gpu_super.get(nref, env) : in[0];
   }
 
   sc_in.stop();
@@ -804,7 +788,7 @@ int MVDegrainX::gpu_make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h, P
       v.thsadc_b[j] = v.thsadc_f[j] = thSADC;
     }
     GpuScope sc_gpu("degrain: inputs + GPU call");
-    return gpu.with_inputs(in, 1 + 2 * L, env, [&](const unsigned long long *tk) {
+    return gpuin::run_inputs(in, 1 + 2 * L, env, [&](const unsigned long long *tk) {
       return gpu.degrain_vec(&g, L, tk[0], tk + 1, tk + 1 + L, &v, mask, _producer, n, &h);
     });
   }
@@ -858,7 +842,7 @@ int MVDegrainX::gpu_make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h, P
   }
   sc_tab.stop();
   GpuScope sc_gpu("degrain: inputs + GPU call");
-  return gpu.with_inputs(in, 1 + 2 * L, env, [&](const unsigned long long *tk) {
+  return gpuin::run_inputs(in, 1 + 2 * L, env, [&](const unsigned long long *tk) {
     return gpu.degrain(&g, L, tk[0], tk + 1, tk + 1 + L, blocks.data(), mask, _producer, n, &h);
   });
 }
@@ -875,13 +859,13 @@ PVideoFrame __stdcall MVDegrainX::GetFrame(int n, IScriptEnvironment* env)
   if (rc == 0)
   {
     PVideoFrame dst = has_at_least_v8 ? env->NewVideoFrameP(vi, &props) : env->NewVideoFrame(vi);
-    GpuBackend::write_token(dst, h);
+    gpuin::write_token(dst, h);
     return dst;
   }
   if (GpuBackend::log_enabled())
     std::fprintf(stderr, "CudaMDegrain%d frame %d rc=%d -> CPU\n", level, n, rc);
   // the CPU result, uploaded: the output stays a token clip
-  return GpuBackend::instance().cpu_result_token(cpu_frame(n, env), vi, _producer, n, env);
+  return gpuin::cpu_token(cpu_frame(n, env), vi, _gpu_src.fmt, _producer, n, env);
 }
 
 // MDegrain's own (CPU) frame n

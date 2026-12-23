@@ -238,14 +238,8 @@ Speed steps: todo_performance.md.
 - Left over from the port clean-up: port `k_prz_average` (built-in zero predictor average, CUDA only, Vulkan computes
   those frames on the CPU) to Slang, then drop the `<<<` rewrite of `Sources/vulkan/tools/cuda_host_only.py` and rename
   `mvg::hand_kernel_missing`; one host compile of the launcher units instead of the `_8` / `_16` pair.
-- Upload key generation shared by all plugins: mvtools2's `GpuBackend::frame_key` now salts its keys with a generation
-  that moves on when a filter is created after frames flowed (a freed clip's address can be reused). cudafilters'
-  CudaNVOFAnalyse and nvencmv keep their own copies of `frame_key` without it (same stale-key exposure as before), and
-  their uploads are no longer shared with mvtools2 after a run-time filter creation (speed only). Clean fix with the
-  next API change: library exports (e.g. `mvcuda_key_generation()` / `mvcuda_key_generation_advance()`) that every
-  plugin calls, or the library salts keyed lookups itself.
-- CudaLib loader and VapourSynth stub copies in cudafilters / nvencmv / splatfps duplicate mvtools2's: merge only with
-  the next API change.
+- splatfps has its own copy of the GPU library loader and the VapourSynth stubs: move it to `Sources/cuda/gpu_input.h`,
+  which mvtools2, cudafilters and nvencmv share.
 - Vulkan library exception safety: a catch-all over the `mvcuda_*` entries of the shared C layer (`Sources/cuda`);
   `vk_prepare`'s `new VkPrep` and `pipe_for`'s map inserts can still throw through the C API; the merger thread has no
   catch (one would turn `std::terminate` into a hang of the waiting chains: design choice).
@@ -256,9 +250,6 @@ Speed steps: todo_performance.md.
   now destroyed by their release). Contract question: wait for running calls, or document "close only when idle".
 - SplatFps code duplication (not a bug, both agree today): the backward-set selection exists on the CPU and the GPU
   side, and the candidate-sets -> fields tail exists three times. Merge in its own clean-up commit with the stage tests.
-- cudafilters: plain (non-token) inputs are uploaded 2-3 times by CudaLogic / CudaExpand / CudaInpand (one upload per
-  argument slot). Speed only, QTGMC feeds tokens. Plan: in `with_inputs`, reuse `tok[j]` when `frames[i] == frames[j]`
-  for j < i.
 - Two different copies of mvtools_cuda.dll in one process (cudafilters and mvtools2 from different folders) hang
   instead of failing cleanly.
 - Upstream's `mvtools.vcxproj` builds mvtools2.dll but is not part of any test run; CMake stays the tested build.

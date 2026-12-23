@@ -341,9 +341,8 @@ normal frames out (GpuBackend usage rule). Output deterministic (no extractor pa
 ### 5.5 Plumbing
 
 - Host filter: Sources/MDegrain3D.cpp (+ .h), in mvtools2.dll, built like MDegrainN's GPU path: `GpuCheck`,
-  producer registration (token regeneration), `GpuBackend::frame_input` / `super_input` / `with_inputs` for src, the
-  2 tr super frames and the ref frames. `with_inputs` takes 24 inputs today (source + 2 x tr 10 + 3): raise to 64
-  (src + 24 super + 25 ref).
+  producer registration (token regeneration), `gpuin::GpuInput` / `run_inputs` for src, the
+  2 tr super frames and the ref frames (up to 1 + 24 + 25 inputs).
 - GPU side: Sources/cuda/mvcuda_bm3d2.cu (context: accumulators, block/vector table upload, launches through
   `mvg::dispatch`, streams through the frame pipeline), kernels Sources/slang/bm3d2.slang with helpers in
   Sources/slang/mvc_bm3d.slang (transforms, selection, aggregation; S2 and S4 share them), launcher

@@ -22,6 +22,7 @@
 
 #include "conc/ObjPool.h"
 #include "DCTFactory.h"
+#include "GpuBackend.h"
 #include "GroupOfPlanes.h"
 #include "MVAnalysisData.h"
 
@@ -193,6 +194,7 @@ protected:
   int _gpu_effective_chroma_scale;
   int _gpu_rfilter; // MSuper rfilter of the super clip (2 or 4 on the GPU)
   int _gpu_super_levels;
+  gpuin::GpuInput _gpu_super, _gpu_pr[2]; // the super clip, the predictor clips
 
   // Temporal predictor clips (super_przero / super_prglobal, index 0 / 1): supers of temporally averaged clips whose
   // blocks are tried as the source block of the zero / global candidate (PlaneOfBlocks::PseudoEPZSearch)

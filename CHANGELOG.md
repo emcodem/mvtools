@@ -3,7 +3,7 @@ Change log
   - Add: VapourSynth R82 or newer: the Cuda* filters take GPU clips (std.GPUUpload, other GPU filters) directly, without a
     way through host memory; CudaDownload(vs_gpu=1) returns one. Exceptions and conditions: gpu.md, "VapourSynth GPU
     clips". Older VapourSynth versions: as before.
-  - Mod: the Cuda* filters share one upload code; threads that need the same picture share one upload (CudaTemporalSoften
+  - Mod: all Cuda* filters share one upload code; threads that need the same picture share one upload (CudaTemporalSoften
     HD with 8 threads: 477 -> 1031 fps on an RTX 5090).
   - Fix: Vulkan: the GPU driver could reset at process start on an RTX 5090 (driver 616.92). New shaders are now loaded
     while no GPU work runs.

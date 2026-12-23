@@ -327,6 +327,7 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
       env->ThrowError("CudaMAnalyseP: cannot run on the GPU (the new search has no CPU version): %s.", c.why());
     g.add_user();
     _gpu_added = true;
+    GpuBackend::set_super(_gpu_super, child);
   }
 
   // payload size: size word, validity word, then per level a size word and 3 words per block (block counts of the
@@ -485,11 +486,7 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
     return false; // test hook MVTOOLS_GPU_FORCE_FALLBACK: reported as an error
   GpuScope sc_total("analysep: gpu_search total");
   GpuBackend &gpu = GpuBackend::instance();
-  GpuBackend::Input in[2];
-  const VideoInfo &svi = child->GetVideoInfo();
-  if (!GpuBackend::super_input(src, svi, (const void *)child.operator->(), nsrc, in[0])
-    || !GpuBackend::super_input(ref, svi, (const void *)child.operator->(), nref, in[1]))
-    return false;
+  const gpuin::GpuFrame in[2] = { _gpu_super.get(src, nsrc), _gpu_super.get(ref, nref) };
 
   MvCudaSuperParams sp;
   MvCudaGnParams gp;
@@ -507,7 +504,7 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   try
   {
     GpuScope sc_call("analysep: gnsearch_token call");
-    rc = gpu.with_inputs(in, 2, env, [&](const unsigned long long *tk) {
+    rc = gpuin::run_inputs(in, 2, env, [&](const unsigned long long *tk) {
       return gpu.gnsearch_token(&sp, &gp, tk[0], tk[1], payload, words);
     });
   }
@@ -530,11 +527,7 @@ bool MVAnalyseP::gpu_search_pair(const PVideoFrame &fa, const PVideoFrame &fb, i
   GpuBackend &gpu = GpuBackend::instance();
   if (!gpu.gnsearch2_token)
     return false;
-  GpuBackend::Input in[2];
-  const VideoInfo &svi = child->GetVideoInfo();
-  if (!GpuBackend::super_input(fa, svi, (const void *)child.operator->(), na, in[0])
-    || !GpuBackend::super_input(fb, svi, (const void *)child.operator->(), nb, in[1]))
-    return false;
+  const gpuin::GpuFrame in[2] = { _gpu_super.get(fa, na), _gpu_super.get(fb, nb) };
 
   MvCudaSuperParams sp;
   MvCudaGnParams gp;
@@ -546,7 +539,7 @@ bool MVAnalyseP::gpu_search_pair(const PVideoFrame &fa, const PVideoFrame &fb, i
   try
   {
     GpuScope sc_call("analysep: gnsearch2_token call");
-    rc = gpu.with_inputs(in, 2, env, [&](const unsigned long long *tk) {
+    rc = gpuin::run_inputs(in, 2, env, [&](const unsigned long long *tk) {
       return gpu.gnsearch2_token(&sp, &gp, tk[0], tk[1], pay_ab, pay_ba, words);
     });
   }

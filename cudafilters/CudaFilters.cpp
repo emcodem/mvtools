@@ -23,107 +23,24 @@ namespace cf
   }
 
   CudaLib::CudaLib()
+    : GpuLib("cudafilters", "CUDAFILTERS_LOG")
   {
     void *lib = open(reinterpret_cast<const void *>(&CudaLib::get));
-    if (!lib)
-      return;
     bool all = true;
-    CF_FUNCTIONS(MV_GPU_LOAD)
+    if (lib)
+    {
+      CF_FUNCTIONS(MV_GPU_LOAD)
+    }
     if (!all)
       fail("the GPU library lacks functions of this cudafilters build: use the DLLs of one release together");
-    features = mvfeat::of_library(dynlib::symbol(lib, "mvcuda_features"));
-  }
-
-  namespace
-  {
-    // "1", "true", "yes" (any case) = true; "0", "false", "no" = false; anything else = def
-    bool parse_flag(const char *s, bool def)
-    {
-      if (s == nullptr)
-        return def;
-      std::string v(s);
-      for (auto &c : v)
-        c = (char)std::tolower((unsigned char)c);
-      if (v == "1" || v == "true" || v == "yes")
-        return true;
-      if (v == "0" || v == "false" || v == "no")
-        return false;
-      return def;
-    }
-  }
-
-  bool cpu_fallback_allowed(IScriptEnvironment *env)
-  {
-    if (env != nullptr)
-    {
-      try
-      {
-        const AVSValue v = env->GetVarDef("cuda_cpu_fallback", AVSValue());
-        if (v.IsBool())
-          return v.AsBool();
-        if (v.IsInt())
-          return v.AsInt() != 0;
-        if (v.IsString())
-          return parse_flag(v.AsString(), false);
-      }
-      catch (...)
-      {
-      }
-    }
-    return parse_flag(std::getenv("CUDA_CPU_FALLBACK"), false);
   }
 
   bool gpu_decide(const char *name, const char *cpu_name, bool ok, const char *why, IScriptEnvironment *env)
   {
-    CudaLib &lib = CudaLib::get();
-    const unsigned need = mvfeat::of_filter(name);
-    const bool has = (lib.features & need) == need;
-    if (ok && lib.ok && has)
-    {
-      if (log_enabled())
-        std::fprintf(stderr, "%s: GPU\n", name);
-      return true;
-    }
-    const char *reason = !lib.ok ? lib.why.c_str()
-      : !has ? "the GPU library loaded (mvtools_gpu, Vulkan) has no GPU version of this filter yet"
-      : (why ? why : "this format or these settings are not supported on the GPU");
-    if (cpu_fallback_allowed(env))
-    {
-      if (log_enabled())
-        std::fprintf(stderr, "%s: not on the GPU (%s), running %s on the CPU (cuda_cpu_fallback)\n", name, reason, cpu_name);
-      return false;
-    }
-    env->ThrowError("%s: cannot run on the GPU: %s.\nUse %s for the CPU, or set global cuda_cpu_fallback = true "
-      "(environment variable CUDA_CPU_FALLBACK=1) to run it on the CPU when the GPU cannot.", name, reason, cpu_name);
-    return false;
-  }
-
-  namespace
-  {
-    int upload_frame(const PVideoFrame &f, const VideoInfo &vi, const MvCudaFrameFormat &fmt, unsigned long long producer, int n,
-      MvCudaTokenHeader &h)
-    {
-      if (read_token(f, vi, h))
-        return 0; // a token frame already
-      const HostPlanes src(f, fmt.planes);
-      const int rc = CudaLib::get().frame_upload(&fmt, src.ptr, src.pitch, producer, n, &h);
-      if (log_enabled())
-        std::fprintf(stderr, "cudafilters: CPU frame %d uploaded, rc=%d\n", n, rc);
-      return rc;
-    }
-  }
-
-  PVideoFrame cpu_token(const PVideoFrame &f, const VideoInfo &vi, const MvCudaFrameFormat &fmt, unsigned long long producer, int n,
-    IScriptEnvironment *env)
-  {
-    MvCudaTokenHeader h;
-    if (read_token(f, vi, h))
-      return f;
-    if (upload_frame(f, vi, fmt, producer, n, h) != 0)
-      env->ThrowError("cudafilters: frame %d could not be uploaded to the GPU", n);
-    PVideoFrame dst = env->NewVideoFrameP(vi, const_cast<PVideoFrame *>(&f));
-    write_token(dst, h);
-    return dst;
+    const char *reason = CudaLib::get().refusal(name);
+    if (!reason && !ok)
+      reason = why ? why : "this format or these settings are not supported on the GPU";
+    return use_gpu(name, cpu_name, reason, env);
   }
 
   int cpu_regen(const PClip &cpu, int n, const VideoInfo &vi, const MvCudaFrameFormat &fmt, unsigned long long producer, void *env,
@@ -138,13 +55,6 @@ namespace cf
     {
       return -2;
     }
-  }
-
-  void write_token(PVideoFrame &dst, const MvCudaTokenHeader &h)
-  {
-    BYTE *y = dst->GetWritePtr(PLANAR_Y);
-    // only the header is written; the rest of the frame is left untouched (no memory traffic beyond the header)
-    std::memcpy(y, &h, sizeof(h));
   }
 
   void print_stats(const char *who)
@@ -254,15 +164,7 @@ namespace
         planes[p] = dst->GetWritePtr(g_planes[p]);
         pitches[p] = dst->GetPitch(g_planes[p]);
       }
-      int rc = lib.frame_download(h.token, planes, pitches);
-      if (rc == MVCUDA_TOKEN_GONE && h.producer)
-      {
-        // evicted from the device frame registry: the producing filter makes it again
-        MvCudaTokenHeader h2;
-        rc = lib.token_regenerate(h.producer, h.frame, env, &h2);
-        if (rc == 0)
-          rc = lib.frame_download(h2.token, planes, pitches);
-      }
+      const int rc = download_token(h, planes, pitches, env);
       if (rc != 0)
         env->ThrowError("CudaDownload: frame %d could not be read from the GPU (code %d)", n, rc);
       if (_prof)

@@ -2,7 +2,6 @@
 #pragma once
 
 #include "gpu_input.h"
-#include "mvcuda_features.h"
 
 namespace cf
 {
@@ -10,8 +9,7 @@ namespace cf
 
   struct CudaLib : GpuLib
   {
-    unsigned features = 0; // MVCUDA_FEAT_* of the loaded library
-#define CF_FUNCTIONS(X) X(frame_download) X(frame_stats) X(resample_program_create) X(resample_program_free) X(resample_v) \
+#define CF_FUNCTIONS(X) X(resample_program_create) X(resample_program_free) X(resample_v) \
     X(resample_2d) X(temporal_soften) X(merge) X(lut2_create) X(lut2_create_bits) X(lut2_free) X(kobs) X(removegrain) \
     X(nnedi3_create) X(nnedi3_free) X(nnedi3) X(mt) X(qtgmc_sharp) X(qtgmc_backblend) X(temporal_binomial) X(nvof_token) \
     X(nvof_available) X(frame_planes)
@@ -28,13 +26,8 @@ namespace cf
   // false when the CPU filter may run instead (script global cuda_cpu_fallback, else the environment variable
   // CUDA_CPU_FALLBACK; default false); otherwise throws an error naming the reason and the alternatives.
   bool gpu_decide(const char *name, const char *cpu_name, bool ok, const char *why, IScriptEnvironment *env);
-  bool cpu_fallback_allowed(IScriptEnvironment *env);
 
-  // A frame the filter computed on the CPU (per-frame fallback) as a token frame of producer / frame n, so the output
-  // stays a token clip and a consumer that finds it evicted asks the producer again. Token frames pass through.
-  PVideoFrame cpu_token(const PVideoFrame &f, const VideoInfo &vi, const MvCudaFrameFormat &fmt, unsigned long long producer, int n,
-    IScriptEnvironment *env);
-  // the same for a regeneration: frame n of cpu uploaded as producer / n into out; 0 on success
+  // a regeneration by the CPU filter: frame n of cpu uploaded as producer / n into out; 0 on success
   int cpu_regen(const PClip &cpu, int n, const VideoInfo &vi, const MvCudaFrameFormat &fmt, unsigned long long producer,
     void *env, MvCudaTokenHeader *out);
 
@@ -84,7 +77,6 @@ namespace cf
   // others are shifted up (masktools ScaleParam)
   inline int scale_i8(int v, int bits) { return v >= 255 ? (1 << bits) - 1 : v << (bits - 8); }
 
-  void write_token(PVideoFrame &dst, const MvCudaTokenHeader &h);
   void print_stats(const char *who);
 
   // GetFrame of a token-producing filter: without the GPU path (ok false) the CPU filter's frame; else make(h) and a

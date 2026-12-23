@@ -81,7 +81,6 @@
 #include "Bm3dFilter.h"
 
 #include "GpuBackend.h"
-#include "cuda/gpu_input.h"
 
 #include <algorithm>
 #include <array>
@@ -94,26 +93,6 @@
 #include <vector>
 
 using namespace gpuin;
-
-// the functions gpu_input.h calls, from the library GpuBackend has loaded
-GpuLib &gpuin::gpu_lib()
-{
-  static struct Table : GpuLib
-  {
-    Table()
-    {
-      const GpuBackend &g = GpuBackend::instance();
-      ok = g.usable();
-      why = g.unusable_reason();
-      frame_upload_keyed = g.frame_upload_keyed;
-      producer_unregister = g.producer_unregister;
-      token_regenerate = g.token_regenerate;
-      token_pin = g.token_pin;
-      token_unpin = g.token_unpin;
-    }
-  } table;
-  return table;
-}
 
 namespace
 {
@@ -171,7 +150,7 @@ namespace
       produce(n, env, h);
       PVideoFrame src = child->GetFrame(src_index(n), env); // frame properties
       PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-      GpuBackend::write_token(dst, h);
+      write_token(dst, h);
       if (stats_)
         set_stats(n, dst, env);
       return dst;

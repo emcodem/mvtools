@@ -880,6 +880,8 @@ MDegrainN::MDegrainN(
       GpuBackend &gpu = GpuBackend::instance();
       _producer = gpu.producer_register(&MDegrainN::gpu_regen, this);
       gpu.add_user();
+      _gpu_src.set(child);
+      GpuBackend::set_super(_gpu_super, _super, true);
     }
   }
 
@@ -944,13 +946,13 @@ static void plane_copy_8_to_16_c(uint8_t *dstp, int dstpitch, const uint8_t *src
   if (rc == 0)
   {
     PVideoFrame dst = has_at_least_v8 ? env_ptr->NewVideoFrameP(vi, &props) : env_ptr->NewVideoFrame(vi);
-    GpuBackend::write_token(dst, h);
+    gpuin::write_token(dst, h);
     return dst;
   }
   if (GpuBackend::log_enabled())
     std::fprintf(stderr, "CudaMDegrainN frame %d rc=%d -> CPU\n", n, rc);
   // the CPU result, uploaded: the output stays a token clip
-  return GpuBackend::instance().cpu_result_token(cpu_frame(n, env_ptr), vi, _producer, n, env_ptr);
+  return gpuin::cpu_token(cpu_frame(n, env_ptr), vi, _gpu_src.fmt, _producer, n, env_ptr);
 }
 
 int MDegrainN::gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
@@ -963,7 +965,7 @@ int MDegrainN::gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader *ou
   {
     if (self->gpu_make(frame, e, *out, nullptr) == 0)
       return 0;
-    return GpuBackend::instance().upload_cpu_result(self->cpu_frame(frame, e), self->vi, self->_producer, frame, *out);
+    return gpuin::upload_frame(self->cpu_frame(frame, e), self->vi, self->_gpu_src.fmt, self->_producer, frame, *out);
   }
   catch (...)
   {
@@ -1006,15 +1008,9 @@ int MDegrainN::gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, 
     if (_skip_frame != 0 && offset == _skip_frame)
       _usable_flag_arr[k] = false;
   }
-  PVideoFrame src = child->GetFrame(n, env);
+  gpuin::GpuFrame in[1 + 2 * MVCUDA_MAX_DEGRAIN] = { _gpu_src.get(n, env) };
   if (props_src)
-    *props_src = src;
-  GpuBackend::Input in[1 + 2 * MVCUDA_MAX_DEGRAIN];
-  if (!GpuBackend::frame_input(src, child->GetVideoInfo(), (const void *)child.operator->(), n, in[0]))
-    return -1;
-  const VideoInfo &svi = _super->GetVideoInfo();
-  const void *sclip = (const void *)_super.operator->();
-  ::PVideoFrame ref[MAX_TEMP_RAD * 2];
+    *props_src = in[0].frame;
   for (int k2 = 0; k2 < L * 2; ++k2)
   {
     const int k = reorder_ref(k2);
@@ -1022,14 +1018,7 @@ int MDegrainN::gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, 
     int nref = 0;
     mv_clip.use_ref_frame(nref, _usable_flag_arr[k], _super, n, env);
     // in: source, then the backward references of radius 1..L, then the forward ones; unusable: the source (weight 0)
-    GpuBackend::Input &slot = in[(k & 1) ? 1 + L + (k >> 1) : 1 + (k >> 1)];
-    slot = in[0];
-    if (_usable_flag_arr[k])
-    {
-      ref[k] = _super->GetFrame(nref, env);
-      if (!GpuBackend::super_input(ref[k], svi, sclip, nref, slot, true) || (slot.host && slot.fmt.planes != in[0].fmt.planes))
-        return -1;
-    }
+    in[(k & 1) ? 1 + L + (k >> 1) : 1 + (k >> 1)] = _usable_flag_arr[k] ? _gpu_super.get(nref, env) : in[0];
   }
 
   const int mask = ((_yuvplanes & YPLANE) ? 1 : 0) | ((_yuvplanes & UPLANE & _nsupermodeyuv) ? 2 : 0)
@@ -1063,7 +1052,7 @@ int MDegrainN::gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, 
       v.thsadc_b[j] = _mv_clip_arr[kb]._thsadc;
       v.thsadc_f[j] = _mv_clip_arr[kf]._thsadc;
     }
-    return gpu.with_inputs(in, 1 + 2 * L, env, [&](const unsigned long long *tk) {
+    return gpuin::run_inputs(in, 1 + 2 * L, env, [&](const unsigned long long *tk) {
       return gpu.degrain_vec(&g, L, tk[0], tk + 1, tk + 1 + L, &v, mask, _producer, n, &h);
     });
   }
@@ -1111,7 +1100,7 @@ int MDegrainN::gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, 
       }
     }
   }
-  return gpu.with_inputs(in, 1 + 2 * L, env, [&](const unsigned long long *tk) {
+  return gpuin::run_inputs(in, 1 + 2 * L, env, [&](const unsigned long long *tk) {
     return gpu.degrain(&g, L, tk[0], tk + 1, tk + 1 + L, blocks.data(), mask, _producer, n, &h);
   });
 }

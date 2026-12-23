@@ -230,7 +230,8 @@ MVFlowFps::MVFlowFps(PClip _child, PClip super, PClip _mvbw, PClip _mvfw, unsign
     _gpu_ok = c.decide(env);
     if (_gpu_ok)
     {
-      _super_clip = super;
+      GpuBackend::set_super(_gpu_super, super, true);
+      gpuin::make_format(vi, _out_fmt);
       GpuBackend::instance().add_user();
       _producer = GpuBackend::instance().producer_register(&MVFlowFps::gpu_regen, this);
     }
@@ -573,18 +574,14 @@ bool MVFlowFps::gpu_flow(int n, int nleft, int nright, int time256, PVideoFrame 
   {
     try
     {
-      PVideoFrame sl, sr, src0;
+      gpuin::GpuFrame in[2];
+      PVideoFrame src0;
       {
         GpuScope sc("flow: super+child GetFrame (CPU MSuper)");
-        sl = _super_clip->GetFrame(nleft, env);
-        sr = _super_clip->GetFrame(nright, env);
+        in[0] = _gpu_super.get(nleft, env);
+        in[1] = _gpu_super.get(nright, env);
         src0 = child->GetFrame(nleft, env);
       }
-      // the pictures: device frames, or host pictures uploaded once per super frame
-      GpuBackend::Input in[2];
-      const VideoInfo &svi = _super_clip->GetVideoInfo();
-      const bool in_ok = GpuBackend::super_input(sl, svi, (const void *)_super_clip.operator->(), nleft, in[0], true)
-        && GpuBackend::super_input(sr, svi, (const void *)_super_clip.operator->(), nright, in[1], true) && in[0].fmt.planes == 3;
 
       MvCudaSuperParams sp = {};
       sp.width = nWidth;
@@ -622,11 +619,11 @@ bool MVFlowFps::gpu_flow(int n, int nleft, int nright, int time256, PVideoFrame 
 
       GpuScope sc_call("flow: flow_token call");
       MvCudaTokenHeader h;
-      if (!in_ok)
+      if (_gpu_super.fmt.planes != 3)
         rc = -4;
       else
       {
-        rc = gpu.with_inputs(in, 2, env, [&](const unsigned long long *tk) {
+        rc = gpuin::run_inputs(in, 2, env, [&](const unsigned long long *tk) {
           return gpu.flow_token(&sp, &fp, tk[0], tk[1], vb.data(), vf.data(), vbb.data(), vff.data(), _producer, n, &h);
         });
         if (rc == 0 && regen_out)
@@ -634,7 +631,7 @@ bool MVFlowFps::gpu_flow(int n, int nleft, int nright, int time256, PVideoFrame 
         else if (rc == 0)
         {
           dst = has_at_least_v8 ? env->NewVideoFrameP(vi, &src0) : env->NewVideoFrame(vi);
-          GpuBackend::write_token(dst, h);
+          gpuin::write_token(dst, h);
         }
       }
     }
@@ -687,7 +684,7 @@ int MVFlowFps::gpu_regen(void *user, int frame, void *env_v, MvCudaTokenHeader *
       }
     }
     // a frame the GPU does not make (a source frame, unusable vectors, a failed call): as GetFrame, uploaded
-    return GpuBackend::instance().upload_cpu_result(self->frame_inner(frame, env), self->vi, self->_producer, frame, *out);
+    return gpuin::upload_frame(self->frame_inner(frame, env), self->vi, self->_out_fmt, self->_producer, frame, *out);
   }
   catch (...)
   {
@@ -702,7 +699,7 @@ PVideoFrame __stdcall MVFlowFps::GetFrame(int n, IScriptEnvironment* env)
   if (!_gpu_ok)
     return f;
   // CudaMFlowFps: the frames made on the CPU are uploaded (GPU results are token frames already and pass through)
-  return GpuBackend::instance().cpu_result_token(f, vi, _producer, n, env);
+  return gpuin::cpu_token(f, vi, _out_fmt, _producer, n, env);
 }
 
 PVideoFrame MVFlowFps::child_picture(const PVideoFrame &f, IScriptEnvironment* env)

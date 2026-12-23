@@ -50,7 +50,6 @@
 #include "MVInterface.h"
 #include "MVPlaneSet.h"
 #include "SuperParams.h"
-#include "cuda/gpu_input.h"
 
 #include <algorithm>
 #include <array>
@@ -73,7 +72,6 @@ namespace
       : GenericVideoFilter(child), MVFilter(mvmulti, "CudaMDegrain3D", env, 1, 0, false), super_(super), ref_(ref),
         tr_(tr), stats_(stats)
     {
-      has_v8_ = true;
       try { env->CheckVersion(8); }
       catch (const AvisynthError &) { has_v8_ = false; }
       if (!gpuin::make_format(vi, tf_) || vi.BitsPerComponent() > 16)
@@ -160,6 +158,10 @@ namespace
         env->ThrowError("CudaMDegrain3D: the statistics (\"stats\") could not be set up on the GPU.");
       producer_ = g.producer_register(&CudaMDegrain3D::regen, this);
       g.add_user();
+      in_src_.set(child);
+      GpuBackend::set_super(in_super_, super_, true);
+      if (ref_)
+        in_ref_.set(ref_);
       if (const char *d = std::getenv("MVTOOLS_MD3D_DUMP"))
         dump_ = d;
       // Frame cache of the inputs. In the two-pass chain the basic pass reads the source, vectors and super of frame
@@ -201,8 +203,8 @@ namespace
       const int rc = make(n, env, h, &props);
       if (rc != 0)
         env->ThrowError("CudaMDegrain3D: frame %d failed on the GPU (code %d).", n, rc);
-      PVideoFrame dst = has_v8_ ? env->NewVideoFrameP(vi, &props) : env->NewVideoFrame(vi);
-      GpuBackend::write_token(dst, h);
+      PVideoFrame dst = gpuin::new_frame(vi, props, env);
+      gpuin::write_token(dst, h);
       if (stats_)
         set_stats(n, dst, env);
       return dst;
@@ -294,50 +296,24 @@ namespace
         c.Update(mv, env);
         usable[k] = c.IsUsable();
       }
-      PVideoFrame src = child->GetFrame(n, env);
+      gpuin::GpuFrame in[2 * (2 * MVCUDA_MD3D_MAX_TR + 1)] = { in_src_.get(n, env) };
       if (props_src)
-        *props_src = src;
-      GpuBackend::Input in[2 * (2 * MVCUDA_MD3D_MAX_TR + 1)];
-      if (!GpuBackend::frame_input(src, vi, (const void *)child.operator->(), n, in[0]))
-        return -4;
-      const VideoInfo &svi = super_->GetVideoInfo();
-      const void *sclip = (const void *)super_.operator->();
-      PVideoFrame ref[2 * MVCUDA_MD3D_MAX_TR];
+        *props_src = in[0].frame;
       int nref_arr[2 * MVCUDA_MD3D_MAX_TR];
       for (int k = 0; k < ns; ++k)
       {
         int nref = 0;
         clips_[k]->use_ref_frame(nref, usable[k], super_, n, env);
         nref_arr[k] = usable[k] ? nref : -1;
-        in[1 + k] = in[0]; // unusable: the source (no candidates come from it)
-        if (usable[k])
-        {
-          ref[k] = super_->GetFrame(nref, env);
-          if (!GpuBackend::super_input(ref[k], svi, sclip, nref, in[1 + k])
-            || (in[1 + k].host && in[1 + k].fmt.planes != in[0].fmt.planes))
-            return -4;
-        }
+        in[1 + k] = usable[k] ? in_super_.get(nref, env) : in[0]; // unusable: the source (no candidates come from it)
       }
       // the final pass: the basic estimate's centre frame and the frame of every usable slot (unusable: the centre)
-      PVideoFrame wfr[2 * MVCUDA_MD3D_MAX_TR + 1];
       int nin = 1 + ns;
       if (ref_)
       {
-        const VideoInfo &rvi = ref_->GetVideoInfo();
-        const void *rclip = (const void *)ref_.operator->();
-        wfr[0] = ref_->GetFrame(n, env);
-        if (!GpuBackend::frame_input(wfr[0], rvi, rclip, n, in[nin]))
-          return -4;
+        in[nin] = in_ref_.get(n, env);
         for (int k = 0; k < ns; ++k)
-        {
-          in[nin + 1 + k] = in[nin];
-          if (nref_arr[k] >= 0)
-          {
-            wfr[1 + k] = ref_->GetFrame(nref_arr[k], env);
-            if (!GpuBackend::frame_input(wfr[1 + k], rvi, rclip, nref_arr[k], in[nin + 1 + k]))
-              return -4;
-          }
-        }
+          in[nin + 1 + k] = nref_arr[k] >= 0 ? in_ref_.get(nref_arr[k], env) : in[nin];
         nin += 1 + ns;
       }
       // per analysis block and slot: vector, guard weight (0: no candidate), unused
@@ -360,7 +336,7 @@ namespace
         write_dump(n, nref_arr);
       GpuBackend &g = GpuBackend::instance();
       const bool wiener = (bool)ref_;
-      return g.with_inputs(in, nin, env, [&](const unsigned long long *tk) {
+      return gpuin::run_inputs(in, nin, env, [&](const unsigned long long *tk) {
         return g.md3d_run(ctx_, tk[0], tk + 1, wiener ? tk + 1 + ns : nullptr, table_.data(), producer_, n, &h);
       });
     }
@@ -381,6 +357,7 @@ namespace
 
     PClip super_;
     PClip ref_;
+    gpuin::GpuInput in_src_, in_super_, in_ref_;
     int tr_;
     bool stats_;
     std::vector<std::unique_ptr<MVClip>> clips_;

@@ -139,7 +139,8 @@ private:
   // fallback per frame. Output: token frames (made again on request through _producer); frames made on the CPU (source
   // frames at time 0, unusable vectors) are uploaded. _gpu_mutex: GetFrame and the regeneration share the vector clip state.
   bool _gpu_ok;
-  PClip _super_clip;
+  gpuin::GpuInput _gpu_super;
+  MvCudaFrameFormat _out_fmt = {}; // of the token frames it returns
   unsigned long long _producer = 0;
   std::mutex _gpu_mutex;
   bool gpu_flow(int n, int nleft, int nright, int time256, PVideoFrame &dst, MvCudaTokenHeader *regen_out, IScriptEnvironment *env);

@@ -23,6 +23,7 @@
 #include	"conc/ObjPool.h"
 #include "commonfunctions.h"
 #include "DCTFactory.h"
+#include "GpuBackend.h"
 #include "GroupOfPlanes.h"
 #include "MVAnalysisData.h"
 #include	"SharedPtr.h"
@@ -115,6 +116,7 @@ protected:
   int _gpu_slices;
   int _gpu_effective_chroma_scale;
   int _gpu_rfilter; // MSuper rfilter of the super clip (2 or 4 on the GPU)
+  gpuin::GpuInput _gpu_super;
 
 public :
 

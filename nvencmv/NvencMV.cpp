@@ -51,6 +51,7 @@ namespace
 
   private:
     CudaLib()
+      : GpuLib("nvencmv", "CUDAFILTERS_LOG")
     {
       void *lib = open(reinterpret_cast<const void *>(&CudaLib::get));
       bool all = true;

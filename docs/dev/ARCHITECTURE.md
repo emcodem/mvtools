@@ -73,7 +73,7 @@ reference .md files (links to online resources are fine).
   device, settings, format) stops with an error naming the reason (`GpuCheck` in GpuBackend.h, `cf::gpu_decide` in
   cudafilters), unless `cuda_cpu_fallback` (script global, else env `CUDA_CPU_FALLBACK`) allows the CPU filter, which
   then returns normal frames. Per frame (CUDA error, `MVCUDA_NEEDS_CPU`, field-based, unusable vectors, forced fallback):
-  the CPU result is uploaded under the filter's producer id (`GpuBackend::cpu_result_token`, `cf::cpu_token`), and the
+  the CPU result is uploaded under the filter's producer id (`gpuin::cpu_token`), and the
   regeneration repeats GPU-or-CPU, so the output stays a token clip. cudafilters build the original CPU filter in the
   constructor (`env->Invoke`) and feed its inputs through CudaDownload. Per-frame fallback is only safe because both
   agree bit for bit.
@@ -98,10 +98,10 @@ reference .md files (links to online resources are fine).
   grows on reuse near the LRU end and on misses of evicted frames, cap min(free / 3, 4 GB).
 - Regeneration: an evicted token is made again by its producer (process-wide producer table); pins keep regenerated
   inputs alive; the registry redirects an evicted token to the newest live token of the same (producer, frame).
-- Uploads keyed by content (`mvcuda_frame_upload_keyed`, `GpuBackend::frame_key(clip, n)`): one upload per picture.
-  The key includes a generation that moves on when a filter is created after frames flowed (a freed clip's address
-  can be reused); while a script only loads it stays 0, so cudafilters / nvencmv, which compute the key themselves
-  without it, share those uploads.
+- Uploads keyed by content (`mvcuda_frame_upload_keyed`, `gpuin::frame_key(clip, n)`): one upload per picture.
+  Every plugin uses the same input code (`Sources/cuda/gpu_input.h`: `GpuInput`, `run_inputs`), so all filters that read
+  a clip share its uploads. A freed clip's address can be reused, so the library forgets all keys whenever an input is
+  made or goes (`mvcuda_producer_unregister(0)`).
 - Super pyramids (`DevSuper`) and sub-pel planes hang off the `DevFrame`, count in the budget and are dropped on eviction.
 - Plugins outside this repo (API 31): they check `mvcuda_token_abi()` (the token interface only), not the API version.
   `mvcuda_frame_run` runs their GPU work on device frames without copies: inputs held, a leased stream ordered after

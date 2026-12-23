@@ -20,9 +20,9 @@
 #ifndef __MV_GNSEARCHFILTER__
 #define __MV_GNSEARCHFILTER__
 
+#include "GpuBackend.h"
 #include "MVAnalysisData.h"
 #include "avisynth.h"
-#include "cuda/mvcuda.h"
 
 #include <cstdint>
 #include <mutex>
@@ -108,6 +108,7 @@ private:
   int _payload_words = 0;
   int _level_nblk[16] = {};
   bool _gpu_added = false;
+  gpuin::GpuInput _gpu_super;
   // pair batch: the key shared with the instance of the other direction (super clip, delta, every search
   // parameter), empty when batching is off
   std::string _pair_key;

@@ -325,7 +325,8 @@ MVCompensate::MVCompensate(
     {
       GpuBackend &gpu = GpuBackend::instance();
       _producer = gpu.producer_register(&MVCompensate::gpu_regen, this);
-      gpu.add_user(); // the upload keys name clips: forgotten when the last GPU filter goes
+      gpu.add_user();
+      GpuBackend::set_super(_gpu_super, super, true);
     }
   }
 
@@ -385,7 +386,7 @@ int MVCompensate::gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader 
     if (self->gpu_make(frame, e, *out, nullptr) == 0)
       return 0;
     // a frame the GPU cannot make (as in GetFrame): the CPU result, uploaded
-    return GpuBackend::instance().upload_cpu_result(self->cpu_frame(frame, e), self->vi, self->_producer, frame, *out);
+    return gpuin::upload_frame(self->cpu_frame(frame, e), self->vi, self->_gpu_super.fmt, self->_producer, frame, *out);
   }
   catch (...)
   {
@@ -409,41 +410,28 @@ int MVCompensate::gpu_make(int n, IScriptEnvironment* env, MvCudaTokenHeader &h,
     clip->Update(mvn, env);
   }
   GpuScope sc_in("compensate: super GetFrame + table + GPU call");
-  const VideoInfo &svi = super->GetVideoInfo();
-  const void *sclip = (const void *)super.operator->();
-  PVideoFrame src = super->GetFrame(nsrc, env);
+  gpuin::GpuFrame in[3] = { _gpu_super.get(nsrc, env) };
   bool usable = clip->IsUsable();
   // use_ref_frame sets nref only for usable vectors: -1 (no reference) on a scene change, so scbehavior=false copies
   // the source frame there, as with scbehavior=true (the CPU and the GPU path alike)
   int nref = -1;
   clip->use_ref_frame(nref, usable, super, nsrc, env);
-  GpuBackend::Input in[3];
-  // a host picture is uploaded with the super's planes: all of the output's planes must be there
-  if (!GpuBackend::super_input(src, svi, sclip, nsrc, in[0], true) || (in[0].host && in[0].fmt.planes != (vi.IsY() ? 1 : 3)))
-    return -1;
   if (props_src)
-    *props_src = src;
+    *props_src = in[0].frame;
   GpuBackend &gpu = GpuBackend::instance();
   if (!usable)
   {
     // the CPU copies the picture of the source (or with scbehavior=false of the reference) frame: the same device frame
     if (!scBehavior && nref < vi.num_frames && nref >= 0)
     {
-      PVideoFrame r = super->GetFrame(nref, env);
-      if (!GpuBackend::super_input(r, svi, sclip, nref, in[0], true) || (in[0].host && in[0].fmt.planes != (vi.IsY() ? 1 : 3)))
-        return -1;
+      in[0] = _gpu_super.get(nref, env);
       if (props_src)
-        *props_src = r;
+        *props_src = in[0].frame;
     }
-    return gpu.with_inputs(in, 1, env, [&](const unsigned long long *tk) {
-      h = in[0].h;
-      h.token = tk[0];
-      return 0;
-    });
+    h = in[0].h;
+    return in[0].rc;
   }
-  PVideoFrame ref = super->GetFrame(nref, env);
-  if (!GpuBackend::super_input(ref, svi, sclip, nref, in[1], true))
-    return -1;
+  in[1] = _gpu_super.get(nref, env);
   const int nb = nBlkX * nBlkY;
   // kept per filter (used under _gpu_mutex): a fresh multi-MB vector per call is mapped and page-faulted in again at UHD
   _gpu_blocks.resize((size_t)3 * nb); // fully overwritten below
@@ -471,7 +459,7 @@ int MVCompensate::gpu_make(int n, IScriptEnvironment* env, MvCudaTokenHeader &h,
     g.win_chroma = vi.IsY() ? nullptr : OverWinsUV->GetWindow(0);
   }
   in[2] = scBehavior ? in[0] : in[1];
-  return gpu.with_inputs(in, 3, env, [&](const unsigned long long *tk) {
+  return gpuin::run_inputs(in, 3, env, [&](const unsigned long long *tk) {
     return gpu.compensate(&g, tk[0], tk[1], tk[2], blocks.data(), _producer, n, &h);
   });
 }
@@ -490,13 +478,13 @@ PVideoFrame __stdcall MVCompensate::GetFrame(int n, IScriptEnvironment* env_ptr)
     PVideoFrame dst = env_ptr->NewVideoFrame(vi);
     if (has_at_least_v8 && props)
       env_ptr->copyFrameProps(props, dst);
-    GpuBackend::write_token(dst, h);
+    gpuin::write_token(dst, h);
     return dst;
   }
   if (rc != 3 && GpuBackend::log_enabled())
     std::fprintf(stderr, "CudaMCompensate frame %d rc=%d -> CPU\n", n, rc);
   // the CPU result, uploaded: the output stays a token clip
-  return GpuBackend::instance().cpu_result_token(cpu_frame(n, env_ptr), vi, _producer, n, env_ptr);
+  return gpuin::cpu_token(cpu_frame(n, env_ptr), vi, _gpu_super.fmt, _producer, n, env_ptr);
 }
 
 // MCompensate's own (CPU) frame n

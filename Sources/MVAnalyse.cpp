@@ -582,6 +582,10 @@ MVAnalyse::MVAnalyse(
       _gpu_effective_chroma_scale = (2 - (lx + ly)) - analysisData.chromaSADScale;
       _gpu_super_levels = nSuperLevels;
       GpuBackend::instance().add_user();
+      GpuBackend::set_super(_gpu_super, child);
+      for (int k = 0; k < 2; k++)
+        if (_pr_clip[k])
+          GpuBackend::set_super(_gpu_pr[k], _pr_clip[k]);
     }
   }
 
@@ -987,41 +991,31 @@ bool MVAnalyse::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int n
   GpuBackend &gpu = GpuBackend::instance();
   const MVAnalysisData &a = _srd_arr[0]._analysis_data;
 
-  GpuBackend::Input in[24];
-  const VideoInfo &svi = child->GetVideoInfo();
-  if (!GpuBackend::super_input(src, svi, (const void *)child.operator->(), nsrc, in[0])
-    || !GpuBackend::super_input(ref, svi, (const void *)child.operator->(), nref, in[1]))
-    return false;
+  gpuin::GpuFrame in[24] = { _gpu_super.get(src, nsrc), _gpu_super.get(ref, nref) };
   // temporal predictor clips: their frame nsrc (inputs 2 and 3 when given)
   int n_in = 2, pr_in[2] = { -1, -1 };
-  PVideoFrame pr_frame[2];
   for (int k = 0; k < 2; k++)
   {
     if (!_pr_clip[k])
       continue;
-    pr_frame[k] = _pr_clip[k]->GetFrame(nsrc, env);
-    if (!GpuBackend::super_input(pr_frame[k], _pr_clip[k]->GetVideoInfo(), (const void *)_pr_clip[k].operator->(), nsrc, in[n_in]))
-      return false;
+    in[n_in] = _gpu_pr[k].get(nsrc, env);
     pr_in[k] = n_in++;
   }
   // built-in zero predictor clip: the current frame (input 0) and its neighbours nsrc - r .. nsrc + r without nref, in the
   // order make_przero sums them
   int prz_in[MVCUDA_PRZ_MAX], prz_n = 0;
-  PVideoFrame prz_frame[MVCUDA_PRZ_MAX];
   if (_prz_radius > 0)
   {
     for (int m = nsrc - _prz_radius; m <= nsrc + _prz_radius; m++)
     {
-      if (m < 0 || m >= svi.num_frames || m == nref)
+      if (m < 0 || m >= child->GetVideoInfo().num_frames || m == nref)
         continue;
       if (m == nsrc)
       {
         prz_in[prz_n++] = 0;
         continue;
       }
-      prz_frame[prz_n] = child->GetFrame(m, env);
-      if (!GpuBackend::super_input(prz_frame[prz_n], svi, (const void *)child.operator->(), m, in[n_in]))
-        return false;
+      in[n_in] = _gpu_super.get(m, env);
       prz_in[prz_n++] = n_in++;
     }
   }
@@ -1074,7 +1068,7 @@ bool MVAnalyse::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int n
   try
   {
     GpuScope sc_call("analyse: analyse_token call");
-    rc = gpu.with_inputs(in, n_in, env, [&](const unsigned long long *tk) {
+    rc = gpuin::run_inputs(in, n_in, env, [&](const unsigned long long *tk) {
       for (int k = 0; k < 2; k++)
       {
         ap.pr_token[k] = pr_in[k] >= 0 ? tk[pr_in[k]] : 0;

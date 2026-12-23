@@ -271,7 +271,7 @@ PVideoFrame __stdcall MVSuper::GetFrame(int n, IScriptEnvironment* env)
     GpuScope sc_lite("msuper: lite copy");
     PVideoFrame lite = has_at_least_v8 ? env->NewVideoFrameP(vi, &src) : env->NewVideoFrame(vi);
     MvCudaTokenHeader tok;
-    if (GpuBackend::read_token(src->GetReadPtr(PLANAR_Y), src->GetRowSize(PLANAR_Y), tok))
+    if (gpuin::read_token(src, child->GetVideoInfo(), tok))
     {
       // token frame (picture on the device): pass the header on at the picture position; the GPU filters use the device
       // frame, CPU paths download it (ResolveToken)
@@ -420,10 +420,10 @@ PVideoFrame MVSuper::ResolveToken(PVideoFrame lite, const VideoInfo &lite_vi, IS
   const int yr = 1 << lite_vi.GetPlaneHeightSubsampling(PLANAR_U);
   const int pic_row = (lite_vi.width - 2 * hpad) * pixelsize;
   MvCudaTokenHeader tok;
-  if (!GpuBackend::read_token(lite->GetReadPtr(PLANAR_Y) + size_t(vpad) * lite->GetPitch(PLANAR_Y) + size_t(hpad) * pixelsize, pic_row, tok))
+  if (!gpuin::read_token(lite->GetReadPtr(PLANAR_Y) + size_t(vpad) * lite->GetPitch(PLANAR_Y) + size_t(hpad) * pixelsize, pic_row, tok))
     return lite;
   // keeps the frame properties of the lite frame (CompleteLite and the CPU readers take them from the result)
-  PVideoFrame pic = GpuBackend::has_v8(env) ? env->NewVideoFrameP(lite_vi, &lite) : env->NewVideoFrame(lite_vi);
+  PVideoFrame pic = gpuin::new_frame(lite_vi, lite, env);
   const int planes_l[3] = { PLANAR_Y, PLANAR_U, PLANAR_V };
   void *dst[3];
   int pitch[3];
@@ -434,7 +434,7 @@ PVideoFrame MVSuper::ResolveToken(PVideoFrame lite, const VideoInfo &lite_vi, IS
     pitch[p] = pic->GetPitch(planes_l[p]);
     dst[p] = pic->GetWritePtr(planes_l[p]) + size_t(vp) * pitch[p] + size_t(hp) * pixelsize;
   }
-  if (!GpuBackend::instance().download_token(tok, dst, pitch, env))
+  if (gpuin::download_token(tok, dst, pitch, env) != 0)
     env->ThrowError("MSuper: the GPU search clip frame %d is no longer available on the device", tok.frame);
   return pic;
 }
@@ -448,8 +448,6 @@ PVideoFrame MVSuper::CompleteLite(PVideoFrame lite, const VideoInfo &lite_vi, bo
   const int sharp = super_param_sharp(params);
   const int hpad = params.nHPad, vpad = params.nVPad;
 
-  const bool v8 = GpuBackend::has_v8(env);
-
   const int xr = 1 << lite_vi.GetPlaneWidthSubsampling(PLANAR_U);
   const int yr = 1 << lite_vi.GetPlaneHeightSubsampling(PLANAR_U);
   const int pixelsize = lite_vi.ComponentSize();
@@ -461,7 +459,7 @@ PVideoFrame MVSuper::CompleteLite(PVideoFrame lite, const VideoInfo &lite_vi, bo
   int super_height = PlaneSuperOffset(false, params.LayoutHeight(), params.nLevels, params.nPel, vpad, super_width * pixelsize, yr) / (super_width * pixelsize);
   if (yr == 2 && (super_height & 1)) super_height++;
   vi.height = super_height;
-  PVideoFrame dst = v8 ? env->NewVideoFrameP(vi, &lite) : env->NewVideoFrame(vi);
+  PVideoFrame dst = gpuin::new_frame(vi, lite, env);
 
   MVGroupOfFrames gof(params.nLevels, width, params.LayoutHeight(), params.nPel, hpad, vpad, YUVPLANES, env->GetCPUFlags(), xr, yr, pixelsize, bits, mt_flag,
     params.nWidth, params.nHeight);

@@ -462,6 +462,7 @@ MVRecalculate::MVRecalculate(
       while ((1 << ly) < yr) ly++;
       _gpu_effective_chroma_scale = (2 - (lx + ly)) - analysisData.chromaSADScale;
       GpuBackend::instance().add_user();
+      GpuBackend::set_super(_gpu_super, child);
     }
   }
 
@@ -725,11 +726,7 @@ bool MVRecalculate::gpu_recalc(SrcRefData &srd, const PVideoFrame &src, const PV
   GpuBackend &gpu = GpuBackend::instance();
   const MVAnalysisData &a = srd._analysis_data;
 
-  GpuBackend::Input in[2];
-  const VideoInfo &svi = child->GetVideoInfo();
-  if (!GpuBackend::super_input(src, svi, (const void *)child.operator->(), nsrc, in[0])
-    || !GpuBackend::super_input(ref, svi, (const void *)child.operator->(), nref, in[1]))
-    return false;
+  const gpuin::GpuFrame in[2] = { _gpu_super.get(src, nsrc), _gpu_super.get(ref, nref) };
 
   // the old vectors: finest plane of the vector clip, (vx, vy, sad) per block
   const FakePlaneOfBlocks &old = srd._clip_sptr->GetPlane(0);
@@ -792,7 +789,7 @@ bool MVRecalculate::gpu_recalc(SrcRefData &srd, const PVideoFrame &src, const PV
   try
   {
     GpuScope sc_call("recalc: recalc_token call");
-    rc = gpu.with_inputs(in, 2, env, [&](const unsigned long long *tk) {
+    rc = gpuin::run_inputs(in, 2, env, [&](const unsigned long long *tk) {
       return gpu.recalc_token(&sp, &rp, tk[0], tk[1], old_vec.data(), out_vec.data());
     });
   }
