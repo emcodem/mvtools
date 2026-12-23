@@ -548,8 +548,6 @@ namespace mvc
     std::string key;
     for (const auto &op : ops)
     {
-      if (op->seq)
-        return issue();
       key.append((const char *)&op->k.fn, sizeof op->k.fn);
       key.append((const char *)&op->grid, sizeof op->grid);
       key.append((const char *)&op->block, sizeof op->block);

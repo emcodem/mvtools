@@ -206,50 +206,24 @@ namespace mvg
   void dump(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a);
   extern bool dump_enabled;
 
-  // one step of a dispatch sequence: the group count and the two ints patched into the plain-value struct
-  struct SeqStep
-  {
-    int groups, v0, v1;
-  };
-  // a sequence of dispatches of one kernel that share every argument except two ints of one plain-value argument (val):
-  // dispatch i patches the ints at byte offsets off0 / off1 of the struct to steps[i].v0 / v1 and uses steps[i].groups
-  // groups (0: skipped). The arguments are parsed once; a step costs a push-constant update and a dispatch.
-  struct Seq
-  {
-    const char *val;
-    size_t off0, off1;
-    const SeqStep *steps;
-    int n;
-  };
 #ifdef MVG_VULKAN
-  cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a, const Seq *seq = nullptr);
+  cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a);
 #endif
 
-  // one launch (seq == false: grid groups) or dispatch sequence (seq == true: steps, patching val at off0 / off1) of a
-  // chain, see run_chain
+  // one launch of a chain (dispatch while collecting() is set)
   struct ChainOp
   {
     Kernel k;
     dim3 grid, block;
     Args args;
-    bool seq = false;
-    const char *val = nullptr;
-    size_t off0 = 0, off1 = 0;
-    std::vector<SeqStep> steps;
   };
   using Chain = std::vector<std::unique_ptr<ChainOp>>;
-  // while set (per thread), dispatch / dispatch_seq append to this chain instead of recording on their stream
+  // while set (per thread), dispatch appends to this chain instead of recording on its stream
   inline Chain *&collecting()
   {
     static thread_local Chain *c = nullptr;
     return c;
   }
-#ifdef MVG_VULKAN
-  // Runs a chain of dependent launches (each after the previous one, as on one stream) on the merger's stream, step
-  // by step interleaved with the other threads' chains (independent buffers: they run together), after the event
-  // `after`; returns when the chain has finished on the device.
-  cudaError_t run_chain(Chain &c, cudaEvent_t after);
-#endif
 
   inline cudaError_t dispatch(const Kernel &k, dim3 g, dim3 b, Stream s, Args &a)
   {
@@ -359,88 +333,6 @@ namespace mvg
     if (dump_enabled)
       dump(k, g, b, s, a);
     return cudaLaunchCooperativeKernel(k.fn, g, b, a.ptrs(), 0, s);
-#endif
-  }
-
-  inline cudaError_t dispatch_seq(const Kernel &k, dim3 b, Stream s, Args &a, const Seq &q)
-  {
-    if (!a.ok())
-      return cudaErrorInvalidValue;
-    const int vi = a.index_of(q.val);
-    if (vi < 0 || a.kind(vi) != Args::VAL || q.off1 + sizeof(int) > a.size(vi) || q.off0 + sizeof(int) > a.size(vi))
-      return cudaErrorInvalidValue;
-    if (Chain *c = collecting())
-    {
-      std::unique_ptr<ChainOp> op(new ChainOp);
-      op->k = k;
-      op->block = b;
-      op->args = a;
-      op->seq = true;
-      op->val = q.val;
-      op->off0 = q.off0;
-      op->off1 = q.off1;
-      op->steps.assign(q.steps, q.steps + q.n);
-      c->push_back(std::move(op));
-      return cudaSuccess;
-    }
-#ifdef MVG_VULKAN
-    return vk_dispatch(k, dim3(1), b, s, a, &q);
-#else
-    unsigned char *blob = (unsigned char *)a.ptrs()[vi];
-    for (int i = 0; i < q.n; i++)
-    {
-      if (q.steps[i].groups <= 0)
-        continue;
-      std::memcpy(blob + q.off0, &q.steps[i].v0, sizeof(int));
-      std::memcpy(blob + q.off1, &q.steps[i].v1, sizeof(int));
-      if (dump_enabled)
-        dump(k, dim3(q.steps[i].groups), b, s, a);
-      const cudaError_t e = cudaLaunchKernel(k.fn, dim3(q.steps[i].groups), b, a.ptrs(), 0, s);
-      if (e != cudaSuccess)
-        return e;
-    }
-    return cudaSuccess;
-#endif
-  }
-
-  // n dispatch sequences recorded interleaved on one stream: round r records step r of every sequence that has one, in
-  // the order 0 .. n-1. Sequences on different buffers then run together (no ordering between them); each sequence keeps
-  // its own order.
-#ifdef MVG_VULKAN
-  cudaError_t vk_dispatch_multi(int n, const Kernel *const *k, dim3 b, Stream s, const Args *const *a, const Seq *const *q);
-#endif
-  inline cudaError_t dispatch_seq_multi(int n, const Kernel *const *k, dim3 b, Stream s, Args *const *a, const Seq *const *q)
-  {
-    int rounds = 0;
-    for (int i = 0; i < n; i++)
-    {
-      if (!a[i]->ok())
-        return cudaErrorInvalidValue;
-      const int vi = a[i]->index_of(q[i]->val);
-      if (vi < 0 || a[i]->kind(vi) != Args::VAL || q[i]->off1 + sizeof(int) > a[i]->size(vi) ||
-          q[i]->off0 + sizeof(int) > a[i]->size(vi))
-        return cudaErrorInvalidValue;
-      rounds = q[i]->n > rounds ? q[i]->n : rounds;
-    }
-#ifdef MVG_VULKAN
-    (void)rounds;
-    return vk_dispatch_multi(n, k, b, s, (const Args *const *)a, q);
-#else
-    for (int r = 0; r < rounds; r++)
-      for (int i = 0; i < n; i++)
-      {
-        if (r >= q[i]->n || q[i]->steps[r].groups <= 0)
-          continue;
-        unsigned char *blob = (unsigned char *)a[i]->ptrs()[a[i]->index_of(q[i]->val)];
-        std::memcpy(blob + q[i]->off0, &q[i]->steps[r].v0, sizeof(int));
-        std::memcpy(blob + q[i]->off1, &q[i]->steps[r].v1, sizeof(int));
-        if (dump_enabled)
-          dump(*k[i], dim3(q[i]->steps[r].groups), b, s, *a[i]);
-        const cudaError_t e = cudaLaunchKernel(k[i]->fn, dim3(q[i]->steps[r].groups), b, a[i]->ptrs(), 0, s);
-        if (e != cudaSuccess)
-          return e;
-      }
-    return cudaSuccess;
 #endif
   }
 }

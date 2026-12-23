@@ -100,10 +100,11 @@ DTL_COMMENTS_TODO.md.
   sizes (526x574 etc.) and pel 1 / 2 match. Case `D_YV12_b8_528x576_p4_vecm_gpu` in profile\oddsize\run_matrix.ps1
   (results res_new_vk.csv). Find the cause and how many vectors differ; if an exact fix is a hassle, ask the user
   whether the drift is acceptable (then correct gpu.md, which promises CPU = Vulkan output).
-- **CudaMAnalyse slice search, follow-ups of DECISIONS.md D23** (handoff profile\slices\HANDOFF.md): (1b, the removal of the
-  `meander=false`-only kernels, is done; left from it: the dead `WF` template branches in search_fix.slang
-  `fix_kernel` / `fix_slice`, the dead fixed-plan (G = 0) branches in search_wave.slang `wave_body`, and the Vulkan chain
-  merger `run_chain` + `mvg::dispatch_seq*` that only the removed anti-diagonal search used); (2, fewer slice entry points, stopped: EXPERIMENTS.md E7);
+- **CudaMAnalyse slice search, follow-ups of DECISIONS.md D23** (handoff profile\slices\HANDOFF.md): (1b leftovers: the
+  dead `WF` template branches and the unused wide bad-vector search in search_fix.slang, the dead fixed-plan (G = 0)
+  branches in search_wave.slang `wave_body`; removing them made k_sfix_e8_u8 about 5 % slower on the 5090 (Dancers UHD,
+  blksize 32 / overlap 16, 2026-12-23), likely the driver's code for the flatter loop: remove only with SASS /
+  register checks and an A/B); (2, fewer slice entry points, stopped: EXPERIMENTS.md E7);
   (3, the wide bad-vector search on the GPU: gain <= 4 % on the 4060 Ti, but upper bound +17..22 % at UHD on the
   5090, EXPERIMENTS.md E8; reopening waits for the user's decision).
 - Exhaustive / UMH / hex refine: trymany could share the first (start-vector-only) batch of hex / UMH Refines like

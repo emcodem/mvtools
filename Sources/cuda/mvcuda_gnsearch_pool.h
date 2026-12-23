@@ -208,7 +208,7 @@ namespace mvc_gnpool
     // differ (the planes of the new pictures) in the executable graph, then launch it
     bool fits = c->exec && ops.size() == c->nodes.size();
     for (size_t i = 0; fits && i < ops.size(); i++)
-      fits = !ops[i]->seq && ops[i]->k.fn == c->nodes[i].fn && same_shape(ops[i]->grid, c->nodes[i].grid)
+      fits = ops[i]->k.fn == c->nodes[i].fn && same_shape(ops[i]->grid, c->nodes[i].grid)
         && same_shape(ops[i]->block, c->nodes[i].block);
     if (fits)
     {
@@ -247,7 +247,7 @@ namespace mvc_gnpool
       args_of(ops[i]->args, n.arg);
       const cudaKernelNodeParams kp = params(*ops[i]);
       const cudaGraphNode_t dep = i ? c->nodes.back().node : nullptr;
-      ok = !ops[i]->seq && cudaGraphAddKernelNode(&n.node, c->graph, i ? &dep : nullptr, i ? 1 : 0, &kp) == cudaSuccess;
+      ok = cudaGraphAddKernelNode(&n.node, c->graph, i ? &dep : nullptr, i ? 1 : 0, &kp) == cudaSuccess;
       c->nodes.push_back(std::move(n));
     }
     if (ok)

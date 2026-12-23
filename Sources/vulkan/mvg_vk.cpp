@@ -35,7 +35,6 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
-#include <thread>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -745,9 +744,6 @@ namespace
   }
 }
 
-// set when the chain merger (run_chain) has its stream: that stream keeps the last queue to itself (2+ queues)
-static std::atomic<bool> g_merge_lane{ false };
-
 struct MvgVkStream
 {
   std::mutex m;
@@ -757,8 +753,7 @@ struct MvgVkStream
   // qi, analysis and submitted are written under m and also read by other streams' submissions (pick_queue)
   std::atomic<int> qi{ 0 }; // its queue (Dev::q); with MVG_VK_QROLES chosen per submission
   std::atomic<bool> analysis{ false }; // leased analysis stream (long submissions); the others are short-work streams
-  bool merge_lane = false; // the chain merger's stream: the last queue
-  bool foreign = false;    // the recording copies foreign memory (stream_own): short work, on an analysis stream too
+  bool foreign = false; // the recording copies foreign memory (stream_own): short work, on an analysis stream too
   VkCommandPool pool = VK_NULL_HANDLE;
   VkSemaphore tl = VK_NULL_HANDLE;
   std::atomic<uint64_t> submitted{ 0 }; // value signalled by the last submission
@@ -768,7 +763,6 @@ struct MvgVkStream
   bool full_pending = false;       // the last command's buffers are unknown: the next command orders after it
   std::vector<VkBuffer> rd_set, wr_set; // buffers read / written since the last barrier
   VkPipeline bound = VK_NULL_HANDLE;
-  uint64_t bound_prep = 0; // the prepared launch whose descriptors are pushed (vk_record)
   std::vector<std::pair<VkSemaphore, uint64_t>> waits; // for the next submission
   std::vector<std::pair<VkSemaphore, uint64_t>> sigs;  // more semaphores the next submission signals (exchange layer)
   bool legacy = false; // stream 0
@@ -902,7 +896,6 @@ struct MvgVkStream
     rd_set.clear();
     wr_set.clear();
     bound = VK_NULL_HANDLE;
-    bound_prep = 0;
     return cb;
   }
   // (lock held) before a command: the previous one has finished (in-order stream)
@@ -979,14 +972,9 @@ struct MvgVkStream
   {
     Dev &d = D();
     static const bool roles = !std::getenv("MVG_VK_QROLES") || std::atoi(std::getenv("MVG_VK_QROLES")) != 0;
-    if (roles && d.nq >= 2 && merge_lane)
-      return d.nq - 1;
     if (!roles || d.nq < 2 || !analysis || foreign)
       return roles && d.nq >= 2 ? 0 : qi.load();
-    // with the merger: queues 1 .. nq - 2 (none with 2 queues: queue 0, next to the short work)
-    const int last = g_merge_lane.load() ? d.nq - 2 : d.nq - 1;
-    if (last < 1)
-      return 0;
+    const int last = d.nq - 1;
     int busy[8] = {};
     {
       std::lock_guard<std::mutex> lk(d.stmu);
@@ -3249,16 +3237,13 @@ namespace mvg
     return 0;
   }
 
-  // a launch with its arguments parsed (vk_prepare), recorded once or many times (vk_record); not movable once prepared
+  // a launch with its arguments parsed (vk_prepare), then recorded (vk_record); not movable once prepared
   // (the descriptor writes point into it)
   struct VkPrep
   {
     const Kernel *k = nullptr;
     const Args *a = nullptr;
     Pipe *P = nullptr;
-    uint64_t id = 0; // distinct per preparation: a stream keeps its descriptors bound while the same one records
-    int seq_arg = -1;
-    size_t off0 = 0, off1 = 0;
     alignas(16) unsigned char push[1024];
     VkDescriptorBufferInfo bi[64];
     VkWriteDescriptorSet wr[64];
@@ -3268,10 +3253,9 @@ namespace mvg
     bool host_wr = false;        // the launch writes a page-locked host buffer: a barrier to host reads follows it
     uint64_t staged_for = ~0ull; // the stream's submission count when the tables were staged (staging is per recording)
   };
-  std::atomic<uint64_t> g_prep_id{ 1 };
 
-  // the checks and the argument parsing of a launch; seq: the plain-value argument patched per dispatch (or null)
-  cudaError_t vk_prepare(const Kernel &k, dim3 b, const Args &a, const Seq *seq, VkPrep &pr)
+  // the checks and the argument parsing of a launch
+  cudaError_t vk_prepare(const Kernel &k, dim3 b, const Args &a, VkPrep &pr)
   {
     if (!ready())
       return fail(cudaErrorNoDevice);
@@ -3282,7 +3266,6 @@ namespace mvg
     pr.k = &k;
     pr.a = &a;
     pr.P = P;
-    pr.id = g_prep_id.fetch_add(1);
     if (a.count() != K.nparam)
     {
       warn_once(std::string("n:") + k.name, std::string("kernel ") + k.name + ": " + std::to_string(a.count()) +
@@ -3293,17 +3276,6 @@ namespace mvg
       warn_once(std::string("b:") + k.name, std::string("kernel ") + k.name + ": launched with block " +
         std::to_string(b.x) + "x" + std::to_string(b.y) + "x" + std::to_string(b.z) + ", its group is " +
         std::to_string(K.group[0]) + "x" + std::to_string(K.group[1]) + "x" + std::to_string(K.group[2]));
-    int &seq_arg = pr.seq_arg;
-    if (seq)
-    {
-      // a dispatch sequence: the plain-value argument whose two ints change per dispatch (push constants only)
-      seq_arg = a.index_of(seq->val);
-      if (seq_arg < 0 || K.param[seq_arg].kind != vk::KParam::VAL || seq->off0 + 4 > K.param[seq_arg].b ||
-          seq->off1 + 4 > K.param[seq_arg].b)
-        return fail(cudaErrorInvalidValue);
-      pr.off0 = seq->off0;
-      pr.off1 = seq->off1;
-    }
     Dev &d = D();
     // the plain values (push constants, or the uniform buffer of pc_to_ubo when they exceed the device's push size)
     unsigned char *push = pr.push;
@@ -3472,8 +3444,8 @@ namespace mvg
     return cudaSuccess;
   }
 
-  // (stream lock held) one dispatch of a prepared launch: g groups, or step (groups, patched ints) of its sequence
-  cudaError_t vk_record(VkPrep &pr, MvgVkStream *s, dim3 g, const SeqStep *step, cudaStream_t st)
+  // (stream lock held) one dispatch of a prepared launch: g groups
+  cudaError_t vk_record(VkPrep &pr, MvgVkStream *s, dim3 g, cudaStream_t st)
   {
     Dev &d = D();
     const Kernel &k = *pr.k;
@@ -3484,12 +3456,6 @@ namespace mvg
     unsigned char *push = pr.push;
     VkDescriptorBufferInfo *bi = pr.bi;
     VkWriteDescriptorSet *wr = pr.wr;
-    if (step)
-    {
-      g = dim3(step->groups, 1, 1);
-      std::memcpy(push + K.param[pr.seq_arg].a + pr.off0, &step->v0, 4);
-      std::memcpy(push + K.param[pr.seq_arg].a + pr.off1, &step->v1, 4);
-    }
     if (!g.x || !g.y || !g.z)
       return cudaSuccess;
     if (g.x > gl[0] || g.y > gl[1] || g.z > gl[2])
@@ -3568,16 +3534,14 @@ namespace mvg
       nw++;
     }
     s->order(pr.rdb, pr.nrd, pr.wrb, pr.nwr);
-    // the descriptors stay bound across the steps of a sequence (same recording, same pipeline), unless they change
     const bool rebind = s->bound != P->p;
     if (rebind)
     {
       vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, P->p);
       s->bound = P->p;
     }
-    if (nw && (rebind || s->bound_prep != pr.id || P->ubo))
+    if (nw)
       vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, P->pl, 0, nw, wr);
-    s->bound_prep = pr.id;
     if (K.push_bytes && !P->ubo)
       vkCmdPushConstants(cb, P->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, K.push_bytes, push);
     uint32_t ps = 0;
@@ -3604,251 +3568,19 @@ namespace mvg
     return cudaSuccess;
   }
 
-  cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream st, const Args &a, const Seq *seq)
+  cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream st, const Args &a)
   {
     if (!ready())
       return fail(cudaErrorNoDevice);
-    if (!seq && (!g.x || !g.y || !g.z))
+    if (!g.x || !g.y || !g.z)
       return cudaSuccess;
     std::unique_ptr<VkPrep> pr(new VkPrep);
-    const cudaError_t e = vk_prepare(k, b, a, seq, *pr);
+    const cudaError_t e = vk_prepare(k, b, a, *pr);
     if (e != cudaSuccess)
       return e;
     MvgVkStream *s = S(st);
     std::lock_guard<std::mutex> lk(s->m);
-    for (int si = 0; si < (seq ? seq->n : 1); si++)
-    {
-      const cudaError_t r = vk_record(*pr, s, g, seq ? &seq->steps[si] : nullptr, st);
-      if (r != cudaSuccess)
-        return r;
-    }
-    return cudaSuccess;
-  }
-
-  cudaError_t vk_dispatch_multi(int n, const Kernel *const *k, dim3 b, Stream st, const Args *const *a, const Seq *const *q)
-  {
-    if (!ready())
-      return fail(cudaErrorNoDevice);
-    std::vector<std::unique_ptr<VkPrep>> pr(n);
-    int rounds = 0;
-    for (int i = 0; i < n; i++)
-    {
-      pr[i].reset(new VkPrep);
-      const cudaError_t e = vk_prepare(*k[i], b, *a[i], q[i], *pr[i]);
-      if (e != cudaSuccess)
-        return e;
-      rounds = std::max(rounds, q[i]->n);
-    }
-    MvgVkStream *s = S(st);
-    std::lock_guard<std::mutex> lk(s->m);
-    for (int r = 0; r < rounds; r++)
-      for (int i = 0; i < n; i++)
-        if (r < q[i]->n)
-        {
-          const cudaError_t e = vk_record(*pr[i], s, dim3(1), &q[i]->steps[r], st);
-          if (e != cudaSuccess)
-            return e;
-        }
-    return cudaSuccess;
-  }
-
-  // ---- the chain merger (run_chain): one thread and one analysis stream per process. Every round records the next
-  // step of each active chain (chains use separate buffers: the hazard tracking puts no barrier between them, one per
-  // round between a chain's steps), so independent chains share each dispatch slot of the device. A chunk of rounds is
-  // one submission; a chain that ends in it gets its event there.
-  namespace
-  {
-    struct MergeJob
-    {
-      Chain *c = nullptr;
-      cudaEvent_t after = nullptr;
-      std::vector<std::unique_ptr<VkPrep>> prep;
-      size_t op = 0, step = 0;
-      cudaEvent_t done = nullptr; // recorded after the chain's last step
-      cudaError_t err = cudaSuccess;
-      bool recorded = false;
-      std::mutex m;
-      std::condition_variable cv;
-    };
-
-    struct Merger
-    {
-      std::mutex m;
-      std::condition_variable cv;
-      std::vector<MergeJob *> in; // chains handed over, not admitted yet
-      cudaStream_t st = nullptr;
-      cudaEvent_t ring[16] = {}; // one per submitted chunk (the last 16)
-      unsigned long long chunk = 0;
-      int rounds = 24; // rounds per submission (MVG_AN_MERGE_C)
-      int ahead = 2;  // submitted chunks the device has not finished, at most (MVG_AN_MERGE_AHEAD): a chain handed
-                      // over joins the rounds this close to the device
-      std::atomic<unsigned long long> n_rounds{ 0 }, n_steps{ 0 }, n_chains{ 0 }, n_chunks{ 0 };
-    };
-
-    // skips ops without a step; true when the chain has ended
-    bool merge_skip(MergeJob &j)
-    {
-      while (j.op < j.c->size() && (*j.c)[j.op]->seq && j.step >= (*j.c)[j.op]->steps.size())
-      {
-        j.op++;
-        j.step = 0;
-      }
-      return j.op >= j.c->size();
-    }
-
-    void merge_finish(Merger &g, MergeJob *j)
-    {
-      if (cudaEventCreateWithFlags(&j->done, cudaEventDisableTiming) != cudaSuccess ||
-          cudaEventRecord(j->done, g.st) != cudaSuccess)
-      {
-        if (j->done)
-          cudaEventDestroy(j->done);
-        j->done = nullptr;
-        cudaStreamSynchronize(g.st); // the caller frees the chain's buffers when it returns
-        if (j->err == cudaSuccess)
-          j->err = cudaErrorLaunchFailure;
-      }
-      std::lock_guard<std::mutex> lk(j->m);
-      j->recorded = true;
-      j->cv.notify_all();
-    }
-
-    void merger_run(Merger &g)
-    {
-      std::vector<MergeJob *> act, fresh, fin;
-      for (;;)
-      {
-        {
-          std::unique_lock<std::mutex> lk(g.m);
-          if (act.empty())
-            g.cv.wait(lk, [&] { return !g.in.empty(); });
-          fresh.swap(g.in);
-        }
-        for (MergeJob *j : fresh)
-        {
-          j->prep.resize(j->c->size());
-          for (size_t i = 0; i < j->c->size() && j->err == cudaSuccess; i++)
-          {
-            const ChainOp &o = *(*j->c)[i];
-            const Seq q = { o.val, o.off0, o.off1, nullptr, 0 };
-            j->prep[i].reset(new VkPrep);
-            j->err = vk_prepare(o.k, o.block, o.args, o.seq ? &q : nullptr, *j->prep[i]);
-          }
-          if (j->err == cudaSuccess && j->after && cudaStreamWaitEvent(g.st, j->after, 0) != cudaSuccess)
-            j->err = cudaErrorLaunchFailure;
-          if (j->err != cudaSuccess || merge_skip(*j))
-            fin.push_back(j);
-          else
-            act.push_back(j);
-          g.n_chains++;
-        }
-        fresh.clear();
-        {
-          MvgVkStream *s = S(g.st);
-          std::lock_guard<std::mutex> lk(s->m);
-          for (int r = 0; r < g.rounds && !act.empty(); r++)
-          {
-            g.n_rounds++;
-            for (size_t i = 0; i < act.size();)
-            {
-              MergeJob *j = act[i];
-              const ChainOp &o = *(*j->c)[j->op];
-              const cudaError_t e = o.seq ? vk_record(*j->prep[j->op], s, dim3(1), &o.steps[j->step], g.st)
-                                          : vk_record(*j->prep[j->op], s, o.grid, nullptr, g.st);
-              g.n_steps++;
-              if (o.seq)
-                j->step++;
-              else
-                j->op++;
-              if (e != cudaSuccess)
-                j->err = e;
-              if (e != cudaSuccess || merge_skip(*j))
-              {
-                fin.push_back(j);
-                act.erase(act.begin() + i);
-              }
-              else
-                i++;
-            }
-          }
-        }
-        // the end of the chunk: an event per ended chain (each record submits) and the chunk's event; then wait until the
-        // device is at most `ahead` chunks behind
-        g.n_chunks++;
-        for (MergeJob *j : fin)
-          merge_finish(g, j);
-        fin.clear();
-        cudaEventRecord(g.ring[g.chunk % 16], g.st);
-        g.chunk++;
-        if (g.chunk > (unsigned long long)g.ahead)
-          cudaEventSynchronize(g.ring[(g.chunk - 1 - g.ahead) % 16]);
-      }
-    }
-
-    Merger &merger()
-    {
-      static Merger *g = [] {
-        Merger *m = new Merger; // never destroyed: its thread lives as long as the process
-        if (cudaStreamCreateWithFlags(&m->st, cudaStreamNonBlocking | MVG_STREAM_ANALYSIS) != cudaSuccess)
-          m->st = nullptr;
-        for (cudaEvent_t &e : m->ring)
-          cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
-        if (const char *e = std::getenv("MVG_AN_MERGE_C"))
-          if (std::atoi(e) > 0)
-            m->rounds = std::atoi(e);
-        if (const char *e = std::getenv("MVG_AN_MERGE_AHEAD"))
-          m->ahead = std::min(15, std::max(1, std::atoi(e)));
-        if (env_on("MVG_AN_MERGE_STATS"))
-          std::atexit([] {
-            Merger &x = merger();
-            const double r = (double)x.n_rounds.load();
-            std::fprintf(stderr, "merge stats: chains %llu, rounds %llu, steps %llu (%.2f chains per round), submissions %llu\n",
-              x.n_chains.load(), x.n_rounds.load(), x.n_steps.load(), r > 0 ? x.n_steps.load() / r : 0.0, x.n_chunks.load());
-          });
-        if (m->st)
-        {
-          {
-            std::lock_guard<std::mutex> lk(S(m->st)->m);
-            S(m->st)->merge_lane = true;
-          }
-          g_merge_lane = true;
-          std::thread([m] { merger_run(*m); }).detach();
-        }
-        return m;
-      }();
-      return *g;
-    }
-  }
-
-  cudaError_t run_chain(Chain &c, cudaEvent_t after)
-  {
-    if (!ready())
-      return fail(cudaErrorNoDevice);
-    if (c.empty())
-      return cudaSuccess;
-    Merger &g = merger();
-    if (!g.st)
-      return fail(cudaErrorLaunchFailure);
-    MergeJob j;
-    j.c = &c;
-    j.after = after;
-    {
-      std::lock_guard<std::mutex> lk(g.m);
-      g.in.push_back(&j);
-    }
-    g.cv.notify_one();
-    {
-      std::unique_lock<std::mutex> lk(j.m);
-      j.cv.wait(lk, [&] { return j.recorded; });
-    }
-    cudaError_t e = j.err;
-    if (j.done)
-    {
-      if (cudaEventSynchronize(j.done) != cudaSuccess && e == cudaSuccess)
-        e = cudaErrorLaunchFailure;
-      cudaEventDestroy(j.done);
-    }
-    return e;
+    return vk_record(*pr, s, g, st);
   }
 
   // name of the device in use, or why there is none (for the library's info entry points)
