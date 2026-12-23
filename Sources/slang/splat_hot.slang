@@ -260,24 +260,32 @@ void k_splat_nw(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
 }
 
 // ---- k_refine_strip7 -----------------------------------------------------------------------------------------------
-static const int RS_W = 32, RS_H = 64, RS_CH = 8, RS_RING = 32;
+static const int RS_W = 32, RS_H = 64, RS_CH = 8, RS_RING = 24;
 static const int RR = 7;
-static const int RAW = RS_W + 2 * RR, RAH = RS_H + 2 * RR, RNCH = (RAH + RS_CH - 1) / RS_CH, RSEG = 8,
-                 RNSEG = RS_W / RSEG, RBOX = 2 * RR + 1;
-// terms of the chunk's rows [5][RS_CH][RAW]; then V [5][RS_CH][RS_W] at the start of the same storage
+static const int RAW = RS_W + 2 * RR, RSEG = 8, RNSEG = RS_W / RSEG, RBOX = 2 * RR + 1;
+// terms of a chunk's rows [5][RS_CH][RAW]
 groupshared float rs_T[5 * RS_CH * RAW];
-// row sums [5][RS_RING][RS_W], apron row a in slot a % RS_RING
+// row sums [5][RS_RING][RS_W], apron row a in slot a % RS_RING (the column sums of a chunk read 2 RR + RS_CH rows)
 groupshared float rs_H[5 * RS_RING * RS_W];
+// column sums of a chunk's rows [5][RS_CH][RS_W]
+groupshared float rs_V[5 * RS_CH * RS_W];
 
 // signed indices: the CUDA output indexes group-shared arrays with size_t; a sign extension of no-wrap int math lets
 // the compiler split warp-uniform parts (ring slot) from per-thread parts, a zero extension of uint math does not
 int tix(int t, int j, int lx) { return (t * RS_CH + j) * RAW + lx; }
 int hix(int t, int s, int col) { return (t * RS_RING + s) * RS_W + col; }
 int vix(int t, int j, int col) { return (t * RS_CH + j) * RS_W + col; }
+// ring slot of 0 <= s < 2 RS_RING
+int ring(int s) { return s >= RS_RING ? s - RS_RING : s; }
 
-// G chunks per loop round, unrolled: G = RS_RING / RS_CH (4) makes the ring slots of a chunk compile-time constants
-// (immediate group-shared offsets instead of per-sample slot arithmetic in vector registers; 2.6x the code); G = 1 is
-// the plain chunk loop (smaller code, faster on integrated GPUs, k_refine_strip7_l)
+// A chunk is RS_CH apron rows. Round k works on two chunks at once, with two barriers:
+//   phase A: terms of chunk k -> rs_T,             column sums of chunk k - 1: rs_H -> rs_V
+//   phase B: row sums of chunk k: rs_T -> rs_H,    solve of chunk k - 1 from rs_V
+// No phase reads what it writes, and every sum adds in the order of the plain sequence terms, row sums, column sums,
+// solve. The rounds stop with the chunk of the last output row inside the picture.
+// G rounds per loop pass, unrolled: G = RS_RING / RS_CH (3) makes the ring slots of a chunk compile-time constants
+// (immediate group-shared offsets instead of per-sample slot arithmetic in vector registers; more code); G = 1 is the
+// plain round loop (smaller code, faster on integrated GPUs, k_refine_strip7_l)
 void refine_strip7_body<let G : int>(uint3 gtid, uint3 gid, StructuredBuffer<float> cur, StructuredBuffer<float> vecs,
     StructuredBuffer<float> d, StructuredBuffer<float> err, int w, int h, int neg, float eps, float wscale,
     RWStructuredBuffer<float> outp)
@@ -288,6 +296,8 @@ void refine_strip7_body<let G : int>(uint3 gtid, uint3 gid, StructuredBuffer<flo
     const int errc = c * np, dc = c * np, vxc = 2 * c * np, vyc = vxc + np;
     const float nis = fast_div(-1.0f, wscale);
     const int oxc = 2 * c * np, oyc = oxc + np;
+    // chunks up to the one with apron row (last output row inside the picture) + 2 RR
+    const int nch = (min(RS_H, h - y0) + 2 * RR + RS_CH - 1) / RS_CH;
     int qj[2], qx[2];
     [ForceUnroll]
     for (int u = 0; u < 2; u++)
@@ -296,20 +306,24 @@ void refine_strip7_body<let G : int>(uint3 gtid, uint3 gid, StructuredBuffer<flo
         qj[u] = q / RAW;
         qx[u] = q - qj[u] * RAW;
     }
-    for (int m = 0; m < RNCH; m += G)
+    int run = 0; // ring slot of chunk k's first row when the slots are not constants
+    for (int m = 0; m <= nch; m += G)
     [ForceUnroll]
     for (int q = 0; q < G; q++)
-    if (m + q < RNCH)
+    if (m + q <= nch)
     {
-        const int a0 = (m + q) * RS_CH;
-        // 1. terms of rows a0 .. a0 + RS_CH - 1
+        const int k = m + q, a1 = k * RS_CH, a0 = a1 - RS_CH; // first apron row of chunk k, of chunk k - 1
+        const int sn = G * RS_CH == RS_RING ? q * RS_CH : run, sm = ring(sn + RS_RING - RS_CH); // their ring slots
+        // A1. terms of chunk k
+        if (k < nch)
+        {
         [ForceUnroll]
         for (int u = 0; u < 2; u++)
         {
             // a guard, not a break: Slang lowers a break in an unrolled loop to nested loops with flags
             if (tid + 256 * u < RS_CH * RAW)
             {
-            const int j = qj[u], lx = qx[u], x = x0 - RR + lx, y = y0 - RR + a0 + j;
+            const int j = qj[u], lx = qx[u], x = x0 - RR + lx, y = y0 - RR + a1 + j;
             float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f, t4 = 0.0f;
             if (x >= 0 && x < w && y >= 0 && y < h)
             {
@@ -338,13 +352,35 @@ void refine_strip7_body<let G : int>(uint3 gtid, uint3 gid, StructuredBuffer<flo
             rs_T[tix(4, j, lx)] = t4;
             }
         }
+        }
+        // A2. column sums of chunk k - 1: item = (term, column), on the threads from the end (those without a second
+        // term sample); apron row a completes output row a - 2 R
+        const int ci = 255 - tid;
+        if (ci < 5 * RS_W && a0 + RS_CH > 2 * RR)
+        {
+            const int t = ci / RS_W, col = ci % RS_W;
+            const int j0 = a0 >= 2 * RR ? 0 : 2 * RR - a0;
+            float s = 0.0f;
+            [ForceUnroll]
+            for (int i = 0; i < RBOX; i++)
+                s += rs_H[hix(t, ring(sm + RS_RING - 2 * RR + j0 + i), col)];
+            rs_V[vix(t, j0, col)] = s;
+            // constant trip count with a guard (Slang emits a run-time-start loop in a form that is not unrolled)
+            [ForceUnroll]
+            for (int j = 1; j < RS_CH; j++)
+                if (j > j0)
+                {
+                    s += rs_H[hix(t, sm + j, col)] - rs_H[hix(t, ring(sm + RS_RING - RBOX + j), col)];
+                    rs_V[vix(t, j, col)] = s;
+                }
+        }
         GroupMemoryBarrierWithGroupSync();
-        // 2. row sums: item = (term, chunk row, segment of RSEG columns)
-        if (tid < 5 * RS_CH * RNSEG)
+        // B1. row sums of chunk k: item = (term, chunk row, segment of RSEG columns)
+        if (k < nch && tid < 5 * RS_CH * RNSEG)
         {
             const int sg = tid % RNSEG, j = (tid / RNSEG) % RS_CH, t = tid / (RNSEG * RS_CH);
             const int row = tix(t, j, sg * RSEG);
-            const int o = hix(t, (a0 + j) & (RS_RING - 1), sg * RSEG);
+            const int o = hix(t, sn + j, sg * RSEG);
             float s = 0.0f;
             [ForceUnroll]
             for (int i = 0; i < RBOX; i++)
@@ -357,41 +393,22 @@ void refine_strip7_body<let G : int>(uint3 gtid, uint3 gid, StructuredBuffer<flo
                 rs_H[o + x] = s;
             }
         }
-        GroupMemoryBarrierWithGroupSync();
-        // 3. column sums: item = (term, column); apron row a completes output row a - 2 R
-        if (tid < 5 * RS_W && a0 + RS_CH > 2 * RR)
-        {
-            const int t = tid / RS_W, col = tid % RS_W;
-            const int j0 = a0 >= 2 * RR ? 0 : 2 * RR - a0;
-            float s = 0.0f;
-            [ForceUnroll]
-            for (int i = 0; i < RBOX; i++)
-                s += rs_H[hix(t, (a0 + j0 - 2 * RR + i) & (RS_RING - 1), col)];
-            rs_T[vix(t, j0, col)] = s;
-            // constant trip count with a guard (Slang emits a run-time-start loop in a form that is not unrolled)
-            [ForceUnroll]
-            for (int j = 1; j < RS_CH; j++)
-                if (j > j0)
-                {
-                    s += rs_H[hix(t, (a0 + j) & (RS_RING - 1), col)] - rs_H[hix(t, (a0 + j - RBOX) & (RS_RING - 1), col)];
-                    rs_T[vix(t, j, col)] = s;
-                }
-        }
-        GroupMemoryBarrierWithGroupSync();
-        // 4. solve the completed output rows: item = (chunk row, column)
+        // B2. solve the output rows of chunk k - 1: item = (chunk row, column)
         {
             const int col = tid % 32, j = tid / 32, o = a0 + j - 2 * RR, x = x0 + col, y = y0 + o;
             if (o >= 0 && o < RS_H && x < w && y < h)
             {
-                const float b1 = rs_T[vix(0, j, col)], b2 = rs_T[vix(1, j, col)], a = rs_T[vix(2, j, col)],
-                            cc = rs_T[vix(3, j, col)], bxy = rs_T[vix(4, j, col)];
+                const float b1 = rs_V[vix(0, j, col)], b2 = rs_V[vix(1, j, col)], a = rs_V[vix(2, j, col)],
+                            cc = rs_V[vix(3, j, col)], bxy = rs_V[vix(4, j, col)];
                 const float id = 1.0f / (a * cc - bxy * bxy);
                 const int i = y * w + x;
                 outp[oxc + i] = (cc * b1 - bxy * b2) * id;
                 outp[oyc + i] = (a * b2 - bxy * b1) * id;
             }
         }
-        GroupMemoryBarrierWithGroupSync();
+        if (k < nch)
+            GroupMemoryBarrierWithGroupSync();
+        run = ring(sn + RS_CH);
     }
 }
 
