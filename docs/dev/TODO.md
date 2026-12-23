@@ -139,6 +139,13 @@ DTL_COMMENTS_TODO.md.
 
 ## UConvert / FRC
 
+- **UHD chain does not finish with `threads=1`** (2026-12-23, RTX 4060 Ti box, Vulkan, 10-bit 4:2:2 UHD, UConvert
+  deinterlace + SplatFps chain): 4 of 4 runs hit the timeout (120-300 s; progress stopped at output frame 4 and 17), one
+  of them without the kernel profiler. The package of 2026-12-13 (cce85da) did the same (stopped at frame 50), so it is
+  not new. GPU load 98 % during one stall, no driver event; `threads=10` (the default) ran every time, HD not affected.
+  Not known: hang or extreme slowness, and whether the RTX 5090 or the CUDA reference build shows it. First step: let
+  one run go on for 30 minutes with progress logged, then the stacks of the stuck process. Data:
+  profile\frcspeed\s0\REPORT.md ("Problems met"), box.log there.
 - UConvert's GPU chain converts frame rates with CudaSplatFps; the motion-compensated route (MBlockFps) is left only
   in the CPU chain (gpu=false). Its known weakness: no MAnalyse / MRecalculate setting keeps Dancers' fast leg whole
   (frames 15 and 37 at 50p); the detection prototype `TESTFILES\reach_for_phc\03_detection` D9 was never judged
