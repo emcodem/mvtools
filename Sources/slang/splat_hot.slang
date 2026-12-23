@@ -699,8 +699,8 @@ void k_assign(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
     if (pc < MAX_COSTS)
     {
         const int x = int(gid.x) * 32, y = int(gid.y) * 8;
-        as_pl[pc] = cand_rep_at(crepf, use_rep & 1, w, x, y, pc);
-        as_pl[MAX_COSTS + pc] = cand_rep_at(crepb, use_rep & 2, w, x, y, pc);
+        as_rep[pc] = cand_rep_at(crepf, use_rep & 1, w, x, y, pc);
+        as_rep[MAX_COSTS + pc] = cand_rep_at(crepb, use_rep & 2, w, x, y, pc);
     }
     assign_body(gtid, gid, rf, ef, rb, eb, has_b, n, w, h, bias, lam, thresh, ratio, lenc, fwd, bwd);
 }
