@@ -1,5 +1,14 @@
 Change log
 - Unreleased (GPU, review fixes)
+  - Add: VapourSynth R82 or newer: the Cuda* filters take GPU clips (std.GPUUpload, other GPU filters) directly, without a
+    way through host memory; CudaDownload(vs_gpu=1) returns one. Exceptions and conditions: gpu.md, "VapourSynth GPU
+    clips". Older VapourSynth versions: as before.
+  - Mod: the Cuda* filters share one upload code; threads that need the same picture share one upload (CudaTemporalSoften
+    HD with 8 threads: 477 -> 1031 fps on an RTX 5090).
+  - Fix: Vulkan: the GPU driver could reset at process start on an RTX 5090 (driver 616.92). New shaders are now loaded
+    while no GPU work runs.
+  - Fix: Vulkan: a few vectors of CudaMAnalyse / CudaMAnalyseP could differ from run to run.
+  - Mod: GPU library API version 44 (42 -> 44); all GPU DLLs must come from one build.
   - Mod: CudaMAnalyse / CudaMRecalculate search in a fixed number of slices: new argument `slices` (default 0 =
     automatic), else MVTOOLS_GPU_SLICES, else 64 (capped per level at block rows / 4). The vectors no longer depend on
     the CPU thread count or on avstp: the same md5 on every machine, also under VapourSynth and on Linux, where the
