@@ -2261,10 +2261,13 @@ namespace
       return true;
     if (e && std::strcmp(e, "0") == 0)
       return false;
-    // k_sfix*: the group that finishes a level's last slice makes the global vector of the next level from the vectors
-    // of every slice. Older values from a stale cache line change that average, and with it the global vector where the
-    // average is close to a rounding step
-    if (std::strncmp(name, "k_wavg", 6) == 0 || std::strncmp(name, "k_sfix", 6) == 0)
+    // kernels with a step across groups at the end of a launch: k_sfix* (the group that finishes a level's last slice
+    // makes the global vector of the next level from the vectors of every slice) and k_glob_interp_s (the frequency
+    // scratch cleared with plain stores, counted with atomics, read with plain loads by other groups). Older values from
+    // a stale cache line change that average, and with it the global vector where the average is close to a rounding
+    // step. The other slice searches (k_sgen*, k_stm*, k_sgx*) have no such step: coherent buffers would only cost speed
+    if (std::strncmp(name, "k_wavg", 6) == 0 || std::strncmp(name, "k_sfix", 6) == 0 ||
+        std::strncmp(name, "k_glob_interp_s", 15) == 0)
       return true;
     return false;
   }
