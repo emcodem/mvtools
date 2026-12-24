@@ -91,6 +91,13 @@ DTL_COMMENTS_TODO.md.
   sizes (526x574 etc.) and pel 1 / 2 match. Case `D_YV12_b8_528x576_p4_vecm_gpu` in profile\oddsize\run_matrix.ps1
   (results res_new_vk.csv). Find the cause and how many vectors differ; if an exact fix is a hassle, ask the user
   whether the drift is acceptable (then correct gpu.md, which promises CPU = Vulkan output).
+- **CudaMAnalyse frames on the CPU without cuda_cpu_fallback** (2026-12-24): profile\run_predclip_dtl.ps1 (-Variant
+  builtin, 40 frames, Vulkan, RTX 5090) logs 173 "MAnalyse gpu frame N rc=-5 -> CPU" lines from a search without
+  predictor clips, probably mv_g (multi=true, delta=6, global=true). The fallback decision allows single CPU frames
+  (bad-vector search, field-based clips, delta <= 0); here it may be a large share of the searches. Find out which
+  filter and reason, and how many frames that is; then ask the user whether such counts are acceptable or need the
+  fallback flag (log: profile\srcbuf\tsb\logs\d23ref\predclip_dtl_predfb_*.txt). The GPU wide bad-vector search
+  was built and not merged (EXPERIMENTS.md E8).
 - **CudaMAnalyse slice search, follow-ups of DECISIONS.md D23** (handoff profile\slices\HANDOFF.md): (1b leftovers: the
   dead `WF` template branches and the unused wide bad-vector search in search_fix.slang, the dead fixed-plan (G = 0)
   branches in search_wave.slang `wave_body`; removing them made k_sfix_e8_u8 about 5 % slower on the 5090 (Dancers UHD,
