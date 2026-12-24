@@ -40,10 +40,10 @@ Gain of each kept step, HD FRC stage on the 4060 Ti, each against the step befor
 | 11 (first part) | low-pass levels kept, the splat forms the band | +2.0 % |
 
 ### Still open
-- **Step 9 (plane q)** is finished on a local branch and NOT included. It changes the fast-mode output on 10-bit
+- **Step 9 (plane q)**: decided 2026-12-24, not merged (DECISIONS.md D24). It changes the fast-mode output on 10-bit
   material: HD 0.0028 % of the samples differ, 0.0005 % by more than 1 code, up to 47 codes on isolated samples
-  (near-ties between two vectors flip); exact mode identical; corpus 74 of 74 cases equal, no direction. Gain on top
-  of the table: HD FRC +3.7 %, HD chain +2.1 %, UHD FRC +1.4 %, UHD chain +0.9 %. Waits for a decision.
+  (near-ties between two vectors flip); exact mode identical; corpus 74 of 74 cases equal, no direction. Gain it
+  would add on top of the table: HD FRC +3.7 %, HD chain +2.1 %, UHD FRC +1.4 %, UHD chain +0.9 %. Not open any more.
 - **Step 11, later part** (level 0 from the integer codes without `k_s0` and the float grid): not started.
 - **CUDA**: no step was built or run with the CUDA backend. The host code and the Slang sources are shared with it.
 - **`k_refine_strip7_l` doubles in the chain** on the 4060 Ti (660 instead of 314 us per launch) as soon as there are
@@ -122,7 +122,7 @@ GPU. Gate for each item when it is built: the ground-truth corpus on the GPU, ba
 and no direction; plus the speed rules above.
 9. **One plane q = gx vx + gy vy + d** between `k_dfd` and the refinement instead of three (est. 4-6 %, small to
    medium). Same kernel as the 2-barrier change of step 2: build after it, one A/B each.
-   Outcome: built and gated, +3.7 %, not included: changes fast-mode output, see "Still open".
+   Outcome: built and gated, +3.7 %, not merged by decision D24: it changes the fast-mode output.
 10. **`k_boxs_h` with one thread per output and in-order adds** (est. 0.4-1 %, small).
     Outcome: dropped (+0.1 %; the in-order kernel is 29 % slower than the sliding one, E10).
 11. **Low-pass levels stored instead of bands**, the splat forms the band (picture side, at most 1 code; est. 1-2 %,

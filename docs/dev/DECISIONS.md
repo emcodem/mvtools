@@ -6,6 +6,25 @@ done, `ARCHITECTURE.md` summarises the design; this file is the short
 list of choices that later work must respect or consciously revisit. Status: **decided**, **open** (needs a decision),
 **superseded** (with a pointer).
 
+## D24. SplatFps: the single plane q between `k_dfd` and the refinement is not merged (2026-12-24, decided)
+
+The user decided: step 9 of the SplatFps speed plan of 2026-12-22 stays out. It replaces the three planes that `k_dfd`
+hands to the strip refinement by one plane q = gx vx + gy vy + d. The sums are then formed in another order, so the
+fast mode no longer gives the same pictures; exact mode stays bit-identical.
+What was measured (Vulkan, 10-bit 4:2:2, UConvertClip threads 10, ffmpeg null pull; on top of all merged steps):
+RTX 4060 Ti HD FRC stage +3.7 %, HD chain +2.1 %, UHD FRC stage +1.4 %, UHD chain +0.9 %; RTX 5090 inside the scatter.
+Fast mode against the merged code on 10-bit HD: 0.0028 % of the samples differ, 0.0005 % by more than 1 code, up to
+47 codes on isolated samples; 2 of 3 million vectors move by more than 1/8 pixel (near-ties between two vectors flip).
+At UHD no sample differs by more than 1 code. The ground-truth corpus (74 cases, 8-bit 4:2:0) shows all cases equal
+and no direction.
+What speaks against it (the user gave no reason; this is the state they decided on): the corpus has no 10-bit
+material, so for 10-bit 4:2:2, the main use, the check can only say that isolated samples change, not that the new
+ones are as good, and the gain is 1-4 % on one card.
+Rules out: merging this change, or another reordering of the refinement sums, on the strength of the 8-bit corpus
+alone. To reopen it needs ground truth in 10-bit, or a form that keeps the fast-mode pictures inside the run-to-run
+scatter (as the stored low-pass levels of step 11 did). The finished change is commit 465a7ef (local branch
+`frc2-r3q`, on bd3495b); reports in profile\frcspeed\p2\s9 and p2\int3.
+
 ## D23. CudaMAnalyse / CudaMRecalculate: fixed slices, one block scan order (2026-12-20, decided)
 
 The user decided: the GPU slice count no longer follows the CPU / avstp thread count. It is the kernels' cap,
