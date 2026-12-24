@@ -2,10 +2,53 @@
 
 ## Speed plan 2026-12-22: work that is computed but never used (Vulkan, default fast path)
 
-State: plan only. Nothing is coded and nothing was measured on a GPU; every gain below is an estimate from code
-reading, byte / cache models and CPU emulation, and the gains overlap (do not add them). Data, scripts and the
-detailed reports: `profile\frcspeed\` (`keff\SUMMARY.md` and its five kernel reports, `canddup\RESULTS.md`,
-`blendskip\RESULTS.md`).
+State 2026-12-23: worked through. The exact steps that gained are in the code (table below); the others are dropped
+(EXPERIMENTS.md E10) or open (list below). The step texts keep the estimates the plan was made with (code reading,
+byte / cache models, CPU emulation); each step has an "Outcome" line with what was measured. Analysis:
+`profile\frcspeed\` (`keff\SUMMARY.md` and its five kernel reports, `canddup\RESULTS.md`, `blendskip\RESULTS.md`).
+Measurements, one folder per step: `profile\frcspeed\p2\`.
+
+### Result (all exact steps together)
+RTX 4060 Ti box (PCIe x8) + its CPU, Vulkan, 10-bit 4:2:2 MovingPattern from memory, UConvertClip threads 10, ffmpeg
+-f null pull, steady fps, n = 4 per side, runs interleaved. FRC = FRC stage alone (1080p59.94 -> 50p), chain =
+1080i29.97 -> 1080i25; UHD = 3840x2160.
+
+| run | base | all exact steps | gain |
+|---|---|---|---|
+| HD FRC stage | 126.33 | 171.21 | +35.5 % |
+| HD chain | 41.40 | 51.25 | +23.8 % |
+| UHD FRC stage | 48.01 | 60.86 | +26.8 % |
+| UHD chain | 14.01 | 16.16 | +15.4 % |
+
+RTX 5090 (same setup, HD): FRC stage about +10 %, chain equal within the scatter.
+Exact mode output and the motion fields are identical to the base, fast mode is inside the base's run-to-run scatter
+(at most 1 code), HD and UHD.
+
+Gain of each kept step, HD FRC stage on the 4060 Ti, each against the step before it:
+
+| step | change | gain |
+|---|---|---|
+| 1 | phase correlation once per picture pair | +2.4 % |
+| 2 | ME pictures before the padded grid, `k_reduce` backwards | +0.6 % |
+| 2 | strip refinement with 2 barriers per chunk | +0.7 % |
+| 3a | duplicate candidates not refined | +8.1 % |
+| 3b | duplicates left out of the whole refinement and error chain | +4.8 % |
+| 3c | `k_assign` without copies, vectors read only where a pair can still win | +1.2 % |
+| 5a | one weight plane for both builds | +2.3 % |
+| 5b | finest chroma accumulators hold the used columns only | +4.0 % |
+| 5c | no colour splats where the mix does not take the build | +2.4 % |
+| 11 (first part) | low-pass levels kept, the splat forms the band | +2.0 % |
+
+### Still open
+- **Step 9 (plane q)** is finished on a local branch and NOT included. It changes the fast-mode output on 10-bit
+  material: HD 0.0028 % of the samples differ, 0.0005 % by more than 1 code, up to 47 codes on isolated samples
+  (near-ties between two vectors flip); exact mode identical; corpus 74 of 74 cases equal, no direction. Gain on top
+  of the table: HD FRC +3.7 %, HD chain +2.1 %, UHD FRC +1.4 %, UHD chain +0.9 %. Waits for a decision.
+- **Step 11, later part** (level 0 from the integer codes without `k_s0` and the float grid): not started.
+- **CUDA**: no step was built or run with the CUDA backend. The host code and the Slang sources are shared with it.
+- **`k_refine_strip7_l` doubles in the chain** on the 4060 Ti (660 instead of 314 us per launch) as soon as there are
+  2 or more compute queues and the deinterlacer runs in the same process. Not explained. One queue gives the HD
+  chain +9.2 % there but costs other filter chains up to 60 %, so the default stays 6 (EXPERIMENTS.md E10).
 
 Why here: on the RTX 4060 Ti the stage is bound by VRAM bandwidth (L2 32 MB), and in the UConvert chain 1080i29.97 ->
 1080i25 (10 bit) SplatFps is about 70 % of the GPU kernel time, deinterlacing 30 %. "Stage" below = GPU kernel time of
@@ -31,36 +74,43 @@ the FRC stage alone on that card (300 output frames: 2023 ms; `k_splat` 20 %, `k
 1. **Phase correlation once per picture pair** (EXACT, est. 3.7 %, small). `Ctx::fields` runs the pair (c-1, c) for
    the backward field of c although the forward field of c-1 ran the same pair: keep that look-up result and use it
    with the sides swapped. About 35 launches fewer per source picture.
+   Outcome: done, +2.4 %.
 2. **Small exact items** (each 0.3-3 %, small): `k_refine_strip7_l` with 2 barriers per chunk instead of 4 (24-row
    ring; the emulated schedule was bit-identical on 8 clips); accumulator rows padded to 32 cells; ME pictures before
    `k_s0` and `k_reduce` from the coarse end; levels 1-3 interleaved.
+   Outcome: 2 barriers done, +0.7 %; ME pictures first and `k_reduce` backwards done, +0.6 %; padded rows and
+   interleaved levels dropped (no gain, E10).
 3. **Duplicate motion candidates** (EXACT, est. 10-15 %, ceiling 21 %, medium to large). Of the 25 candidates per
    pixel only 4-14 differ; about 48 % of the (32x64 tile, candidate) pairs are bit-identical to an earlier candidate
    over the whole tile plus a 16-pixel apron and can never win (ties go to the lower index). CPU check on 13 clips
    (HD and UHD): 0 changed vectors, 0 changed pixels.
    - 3a: a table kernel (keep mask per tile and candidate) + skip in the refinement. Gate for the rest.
-   - 3b: the same mask in `k_dfd`, `k_absdfd` and the box sums (remap to the first copy).
+     Outcome: done, +8.1 %.
+   - 3b: the same mask in `k_dfd`, `k_absdfd` and the box sums (remap to the first copy). Outcome: done, +4.8 %.
    - 3c: `k_assign` reads the errors first and the vectors only where the bound needs them, with the mask per
-     32x8 group: the pair search shrinks to about a quarter (est. 50-60 % of that kernel).
+     32x8 group: the pair search shrinks to about a quarter (est. 50-60 % of that kernel). Outcome: done, +1.2 %.
 4. **Refinement and errors in batches of 5 candidates** on small scratch planes that stay in L2 (EXACT, est. 5-10 %,
    medium; model: 569 -> 183 MB of VRAM traffic per source picture, about 70 launches more). Measure batch sizes
    5 / 7 / 9 / 26, also on the 5090 (96 MB L2: may be slower there, then choose the batch from the L2 size). Overlaps
    with step 3: measure on top of 3, not on the base.
+   Outcome: dropped (+1.1 % at HD, 0.0 % at UHD: the launches eat the cache gain, E10).
 5. **Unused work of the two-build blend** (EXACT, est. 8-12 %, medium). On 15 clips only 61 % of the level-0 splat
    work is needed (50-82 %).
-   - 5a: one weight plane for both builds instead of two.
+   - 5a: one weight plane for both builds instead of two. Outcome: done, +2.3 %.
    - 5b: chroma columns that the output drops (4:2:2 / 4:2:0) are not accumulated: accumulators 8 -> 5 planes,
-     about 70 -> 44 MB at HD level 0.
-   - 5c: colour of a build only where its mix weight is not 0.
-   - 5d: one splat pass for both builds.
+     about 70 -> 44 MB at HD level 0. Outcome: done, +4.0 %.
+   - 5c: colour of a build only where its mix weight is not 0. Outcome: done, +2.4 %.
+   - 5d: one splat pass for both builds. Outcome: dropped (+0.06 %, chain -0.45 %, E10).
 6. **Level-0 splat in 4 stripes**, the fill just before the splat, far pixels in a tail pass (est. 2-4 %, medium).
    The order of the atomic adds changes, which stays inside today's run-to-run scatter. HD needs 128 rows of reach
    (largest vertical motion in 17 clips: 57 px), UHD up to 189 px, so the far path is mandatory. This is the gate for
    7; on a card with a large L2 it gains nothing.
+   Outcome: dropped (+0.2 % at HD without the tail pass, nothing at UHD, E10).
 7. **Full stripes**: fill + both splats + `k_norm_mix` per stripe on ring accumulators (est. 8-12 %, large). Only if
-   6 shows the gain.
+   6 shows the gain. Outcome: not started, 6 showed none.
 8. **Border splats** and the tiny kernels that are slow inside the chain (`k_field_reduce2`, `k_splat_prep`,
    `k_blend_err`: 5-10x their stand-alone time): merge or reorder (each below 1 %, chain upper bound 2 %).
+   Outcome: dropped, no change tried: the extra time is waiting behind a bus copy, not work of these kernels (E10).
 
 ### Changes that only reorder float sums (allowed by the user 2026-12-22, each with a GPU gate)
 Measured first in a CPU emulation (`profile\frcspeed\keff\roundq\REPORT.md`): all 74 corpus cases equal by the
@@ -72,19 +122,24 @@ GPU. Gate for each item when it is built: the ground-truth corpus on the GPU, ba
 and no direction; plus the speed rules above.
 9. **One plane q = gx vx + gy vy + d** between `k_dfd` and the refinement instead of three (est. 4-6 %, small to
    medium). Same kernel as the 2-barrier change of step 2: build after it, one A/B each.
+   Outcome: built and gated, +3.7 %, not included: changes fast-mode output, see "Still open".
 10. **`k_boxs_h` with one thread per output and in-order adds** (est. 0.4-1 %, small).
+    Outcome: dropped (+0.1 %; the in-order kernel is 29 % slower than the sliding one, E10).
 11. **Low-pass levels stored instead of bands**, the splat forms the band (picture side, at most 1 code; est. 1-2 %,
     medium); later level 0 from the integer codes without `k_s0` and the float grid (est. 2-5 % together, large; kept
     data 70 -> 26 MB per source).
+    Outcome: first part done, +2.0 %, and it turned out exact (fast mode inside the scatter); later part open.
 Order: 9 can go right after step 2; 10 with step 3b (same kernels); 11 after step 5 (same planes).
 
 ### Deinterlace side of the same chain (30 % of the chain's GPU time)
 No new duplicate work found in a launch audit. Known exact items, together about 3 % of the chain: MCompensate (2x)
 and MDegrain1 fetch the same blocks (`k_cb_c`, `k_cb_d1`); `k_ts_sad` computes each pair twice; search-clip chroma.
 
-### Realistic total
-Steps 1-5 and 9 together: roughly 25-35 % of the stage on the 4060 Ti (17-25 % of the chain's GPU time), if the models hold.
-A card with a large L2 gains less (steps 1, 3 and 5 still save work there; 4 and 6 do not).
+### Total
+Estimate of the plan for steps 1-5 and 9: 25-35 % of the stage's GPU time on the 4060 Ti (17-25 % of the chain's).
+Measured without step 9: GPU kernel time per output frame, HD FRC stage 6.03 -> 4.06 ms (-33 %), HD chain
+22.4 -> 17.7 ms (-21 %), UHD FRC stage 14.2 -> 10.2 ms (-28 %); 1 thread, same card and format as the result table.
+A card with a large L2 gains less, as expected: about +10 % on the RTX 5090.
 
 The sections below are history from the CUDA time (2026-11); their "remaining steps" are replaced by the plan above
 where they touch the same kernels.

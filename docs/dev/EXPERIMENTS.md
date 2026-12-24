@@ -5,6 +5,44 @@ Experiments and dead ends, newest first. Each entry is short: goal, what was tri
 folders stay where they are; this file only points to them. Choices that later work must respect go to
 `DECISIONS.md`; this file keeps the reasons and numbers behind them, and the things that did not work.
 
+## E10. SplatFps speed plan 2026-12-22: the steps that did not pay (2026-12-23, dropped)
+
+**Result.** Seven ideas of the plan in todo_performance.md gained nothing outside the scatter on the RTX 4060 Ti and
+were dropped; none is in the code. The steps that stayed are listed there (HD FRC stage +35.5 % together).
+
+**Setup of every number.** RTX 4060 Ti 16 GB box (PCIe x8) + its CPU, Vulkan, 10-bit 4:2:2 MovingPattern from memory,
+UConvertClip threads 10, ffmpeg -f null pull, steady fps, runs interleaved base / new / new / base. "FRC" = FRC stage
+alone (1080p59.94 -> 50p), "chain" = 1080i29.97 -> 1080i25; HD unless UHD is named. Kernel times: 1 thread, per output
+frame. Each idea was measured on top of the kept steps before it (the base fps differs from row to row). The scatter
+of the HD fps is about 0.5 %.
+
+| idea (plan step) | result | why | patch |
+|---|---|---|---|
+| Refinement and errors in batches of 5 candidates (4) | FRC +1.1 % fps, kernel sum -1.3 %; UHD FRC 0.0 % / +0.4 % | `k_absdfd` -46 %, `k_dfd` -25 %, refinement -12 %, but box sums +20..+40 %, `k_oppmin` +27 %, `k_assign` +6 %: 5 x the launches, and the planes of first copies must stay, so no small scratch planes after step 3b | `s4\batch5_prototype.patch` |
+| One splat pass for both builds (5d) | FRC +0.06 %, chain -0.45 %, UHD FRC +0.56 %, UHD chain +0.30 %; kernel sum -0.8 % | the finest level gains (splat 624 -> 555 us), the coarser levels lose (238 -> 256 us), `k_norm_mix` +4 us | `s5d\proto_fused.patch` |
+| Accumulator rows padded to 32 cells (2) | FRC +0.11 %, kernel sum -0.16 %, `k_splat` +0.2 % | the splat is bound by the atomics and picture reads of moved waves; alignment does not help them | `s5p\rowpad.patch` |
+| Level-0 splat in 4 stripes (6), measured without the tail pass it needs (upper bound) | FRC +0.22 % / +0.26 %, UHD FRC +0.40 % / -0.02 % (two variants); `k_splat` -2.7 % at HD, +2..+4 % at UHD | same reason; step 7 (full stripes) was not started | `s6\proto_stripes.patch` |
+| Tiny kernels that are slow in the chain (8) | no change tried | their 7-20 x time is waiting, not work: a bus copy on the transfer queue (about 630 us per picture build) stretches whatever launches fall into it. Without that copy the kernels are at their stand-alone time and the chain is 1.7 % to 8.7 % slower. A merge could save about 0.3 % of the chain | none (trace tools in `s8\`) |
+| `k_boxs_h` with in-order adds (10) | shared-memory form: FRC +0.12 %; register form: -3.6 % | the in-order kernel is 29 % (2.7 x) slower than the sliding one (199 -> 257 / 537 us); the gain is only a side effect: with a horizontal lead of 0 the duplicate table marks more strips, -64 us in the other kernels | `s10\v1_shared_memory.patch`, `v2_register_windows.patch` |
+| Pyramid levels 1-3 of both pyramids interleaved (2) | FRC -0.17 %, `k_reduce` 519.6 -> 524.0 us, kernel sum -0.02 % | no gain from one barrier per level pair | `s2m\item_b_dropped.patch` |
+
+**Queue count (side finding, default stays 6).** One compute queue instead of 6 (environment switch, no code change)
+makes the chain 9.2 % faster (42.9 -> 46.9 fps; UHD chain +3.4 %) and leaves FRC alone unchanged (132.4 fps both).
+It cannot be the default: the classic search chain (CudaMSuper pel 2, CudaMAnalyse both directions, CudaMDegrain1;
+HD 4:2:0 8 bit, Prefetch 8) falls from 229 to 91 fps (-60 %) on the 4060 Ti and from 368 to 86 fps on the RTX 5090,
+QTGMC Slow 8-bit loses 2.9 % / 12 %. 86-91 % of the chain gain is one kernel: with 2 or more queues and the
+deinterlacer in the same process `k_refine_strip7_l` takes 660 us per launch instead of 314 us on the 4060 Ti, every
+launch, also with 1 thread and nothing else running. On the 5090 it does not (65.5 against 65.3 us). Cause unknown.
+
+**Lesson.** The byte and cache models overrated everything on the picture side: the finest splat is bound by its
+atomics, not by the size of its working set. Per-kernel times in a chain table are only comparable between two
+builds with the same launch schedule; a "slow" tiny kernel there is not a to-do item. Batching trades cache gain
+against launches and lost here.
+
+**Where.** profile\frcspeed\p2\ (one folder per step with REPORT.md, the patch and the box logs: s4, s5d, s5p, s6, s8,
+s10, s2m; queues\REPORT.md). The patches apply to the step they were measured on (named in each report), not to
+slang-port.
+
 ## E9. Do reordered float sums on the motion side of SplatFps change the quality? (2026-12-22, measured, allowed)
 
 **Goal.** Several speed steps of SplatFps (todo_performance.md, steps 9-11) only change the order in which float sums
