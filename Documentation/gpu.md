@@ -418,8 +418,10 @@ The GPU path is used when all of these hold:
 `tr > 0` the vector clip is a multi-vector clip (`CudaMAnalyse(..., multi=true)` or an `Interleave` of 2*tr single
 vector clips in `(bv1, fv1, bv2, fv2, ... bvN, fvN)` order). Output is `2*tr + 1` compensated pictures per source
 frame if `center=true` (`bcN, ..., bc1, c, fc1, ..., fcN`), else `2*tr`; `thSAD2` is the per-offset interpolated
-threshold at the outermost delta. The output is byte-identical to building the same clip by hand with 2*tr separate
-`CudaMCompensate(tr=0)` calls and `Interleave`, so `CudaMCompensate(c, sup, mvec, tr=3, center=true, thSAD, thSAD2)`
+threshold at the outermost delta. With `thSAD2` equal to `thSAD` (the default) the output is byte-identical to
+building the same clip by hand with 2*tr separate `CudaMCompensate(tr=0)` calls and `Interleave`; with another `thSAD2`
+the hand-built chain has to round each call's threshold to an integer and can differ in a few frames (the GPU and the
+CPU filter agree with each other in both forms). `CudaMCompensate(c, sup, mvec, tr=3, center=true, thSAD, thSAD2)`
 replaces the six-call chain for `CudaBM3D` / `CudaMDegrain3D` in `mc_interleaved` mode.
 
 The output is token frames. Frames without a usable vector field (scene change) come out as the source or reference

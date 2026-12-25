@@ -1,9 +1,10 @@
 # QTGMC on the GPU against the stock CPU QTGMC, in one script.
 #   mode 0: GPU only   1: CPU only   2: GPU and CPU frames interleaved (100 fps for 25i input)
 #   3: GPU above CPU   4: difference x8 (grey = equal)
-# The GPU motion search uses meander=false (the wavefront search), the stock CPU QTGMC meander=true, so the two are
-#   close but not identical. With the environment variable MVTOOLS_GPU_FORCE_FALLBACK=1 the GPU branch computes the
-#   same algorithm on the CPU, byte-identical to the GPU result.
+# The GPU motion search (CudaMAnalyseP, a parallel block search) has no CPU version, so the two are close but not
+#   identical. With global QTGMC_searchp = false after QTGMC_gpu_on() the GPU searches with CudaMAnalyse in fixed
+#   slices: still close to the stock CPU QTGMC, not identical (the stock search slices by the CPU thread count), but
+#   byte-identical to the same algorithm computed on the CPU (environment variable MVTOOLS_GPU_FORCE_FALLBACK=1).
 mode      = 2
 clip_file = "C:\path\to\interlaced.mxf"
 preset    = "Slow"
