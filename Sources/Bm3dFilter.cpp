@@ -26,9 +26,9 @@
 // any bit depth; list order kept); the reference's own temporal matches always stay. 0 = off.
 // sigma_spatial (per plane as sigma, default = sigma) is the threshold of the group-mean slice of the
 // 3rd-dimension transform (the other slices keep sigma). min_dist > 1: members of one frame at least min_dist samples
-// apart (max(|dx|, |dy|)): same-frame candidates closer to the reference are not matched, and a non-local member
-// closer to an earlier member of its frame leaves the group; the reference's temporal matches always stay. 0 / 1 =
-// off. thSAD_dup > 0 (radius > 0): temporal matches of the reference with an 8x8 SAD against it at or below thSAD_dup
+// apart (max(|dx|, |dy|)): the centre frame's members are chosen with that spacing from 8 lists of `group` candidates;
+// a non-local member of a neighbour frame closer to an earlier member of its frame leaves the group; the reference's
+// temporal matches always stay. 0 / 1 = off. thSAD_dup > 0 (radius > 0): temporal matches of the reference with an 8x8 SAD against it at or below thSAD_dup
 // (8-bit scale; likely fallback copies of the reference in a motion-compensated input) are demoted behind every
 // other match, so they stay only while the group has room. 0 = off.
 // Final step (ref): the groups are found on ref (the basic estimate: matching, thSAD_nl, min_dist and thSAD_dup
@@ -48,23 +48,14 @@
 // properties.
 //
 // bm_ref (basic step only, not with ref): a block-matching reference clip of the clip's format, size and frame count
-// (e.g. a temporally denoised version of the clip; with mc_interleaved the same interleaved layout). bm_ref_mode 1:
+// (e.g. a temporally denoised version of the clip; with mc_interleaved the same interleaved layout, in bm_ref_mode 1 also
+// a plain clip with one frame per window, as only the window's centre frame of bm_ref is read there). bm_ref_mode 1:
 // the reference block of every matching distance is read from bm_ref, the spatial and temporal candidates
 // from the clip; ranking, thSAD_nl and thSAD_dup use these distances (bm_ref block against clip blocks: no noise on the
 // reference side, so the SADs are lower than clip against clip; the reference position itself counts as distance 0,
 // so it stays the first seed of the temporal search). bm_ref_mode 2 (default): reference and candidates
 // from bm_ref (as the final step matches on ref). The 3-D transform, threshold and aggregation use the clip's blocks only.
 // chroma = true: bm_ref's Y. The bm_ref kernels always use the admission path (as chroma = true).
-//
-// bm_metric 1 (default 0): a shift-sensitive matching distance. Every distance adds bm_alpha (default 0.5) x a
-// gradient distance: the horizontal and vertical neighbour differences inside the 8x8 blocks (7 x 8 + 8 x 7) of the
-// reference block against those of the candidate, in the norm of the term it is added to (squared in the SSD ranking
-// of the block matching, absolute in the SAD of thSAD_nl / thSAD_dup). Flat areas add nothing; a thin edge shifted by
-// one sample adds on both sides of it. thSAD_nl and thSAD_dup are scaled inside by 1 + 112 / 64 x sqrt(2) x bm_alpha
-// (= the distance / SAD ratio on white noise), so they keep their meaning for noise-only differences (film grain is
-// coarser: lower thSAD_nl a little). min_dist is geometric and does not change. Works with bm_ref (both modes),
-// chroma = true (on Y), ref (the final step: on ref's blocks), stats. The bm_metric 1 kernels always use the
-// admission path (as chroma = true).
 //
 // stats = true: every output frame gets the statistics of the group building of its centre frame as frame
 // properties, per processed plane P (Y, U, V), counted over the reference blocks: BM3D_P_refs (references),
@@ -73,7 +64,7 @@
 // coefficients kept by the hard threshold, of members * 64), BM3D_P_ref_temporal (members that are temporal matches of
 // the reference), BM3D_P_nl_same (non-local members from the reference's frame), BM3D_P_nl_other (non-local members
 // from other frames), BM3D_P_t_dup (members that are demoted temporal matches, thSAD_dup), BM3D_P_md_removed (entries
-// removed by min_dist), BM3D_P_unique (samples covered by the members, per frame of a group: unique share =
+// of neighbour frames removed by min_dist), BM3D_P_unique (samples covered by the members, per frame of a group: unique share =
 // unique / (64 * members)), BM3D_P_dist (array: members whose nearest member of the same frame is 1, 2-3, 4-7, >= 8
 // samples away). members = refs + ref_temporal + nl_same + nl_other. The picture is the same as with stats = false.
 // With the environment variable CUDABM3D_LOG set, one line per centre frame goes to stderr as well.
@@ -122,6 +113,8 @@ namespace
       {
         in_[1].set(ref);
         inputs_ = 2;
+        ref_centre_only_ = mc_ && p.bm_ref == 1;
+        ref_per_window_ = ref_centre_only_ && ref->GetVideoInfo().num_frames != in_frames_;
       }
       producer_ = g.producer_register(&CudaBM3D::regen_out, this);
       ring_frame_[0].assign(win_, -1);
@@ -305,6 +298,9 @@ namespace
     // the input frame that gives output frame o its untouched planes and frame properties
     int src_index(int o) const { return mc_ ? o * win_ + p_.radius : o; }
 
+    // frame of clip k (0 source, 1 reference) for input frame f: a reference with one frame per window has the window's
+    int clip_frame(int k, int f) const { return k == 1 && ref_per_window_ ? f / win_ : f; }
+
     // the input frames clamp(f0 .. f1) of both clips into the float ring
     void ensure_frames(int cc, IScriptEnvironment *env) { ensure_range(cc - p_.radius, cc + p_.radius, env); }
     void ensure_range(int f0, int f1, IScriptEnvironment *env)
@@ -316,7 +312,7 @@ namespace
       std::vector<Need> need;
       for (int k = 0; k < inputs_; ++k)
         for (int f = clampi(f0); f <= clampi(f1); ++f)
-          if (ring_frame_[k][slot(f)] != f)
+          if (ring_frame_[k][slot(f)] != f && !(k == 1 && ref_centre_only_ && f % win_ != p_.radius))
             need.push_back({ k, f });
       for (size_t i = 0; i < need.size(); i += MVCUDA_RUN_MAX_INPUTS)
       {
@@ -329,7 +325,7 @@ namespace
           slots[j] = slot(need[i + j].f);
           // mark unknown first: a failed conversion must not leave a slot that claims a frame
           ring_frame_[refs[j]][slots[j]] = -1;
-          in.push_back(fetch(refs[j], need[i + j].f, env));
+          in.push_back(fetch(refs[j], clip_frame(refs[j], need[i + j].f), env));
         }
         ensure_ctx(env);
         const int rc = run_inputs(in.data(), m, env, [&](const unsigned long long *tokens) {
@@ -477,6 +473,9 @@ namespace
 
     GpuInput in_[2]; // the source, the reference clip (final step: ref, basic step: bm_ref)
     int inputs_ = 1; // 2: there is a reference clip
+    // mc_interleaved with bm_ref_mode 1: the kernel reads only the centre frame of a window from the reference; it is
+    // the interleaved clip's centre frame, or (per window) frame w of a clip with one frame per window w
+    bool ref_centre_only_ = false, ref_per_window_ = false;
     MvCudaBm3dParams p_;
     MvCudaFrameFormat tf_;
     const int win_;
@@ -670,24 +669,24 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
       env->ThrowError("CudaBM3D: the GPU library loaded has no \"bm_ref\"; it is of another release.");
     const VideoInfo &bv = bm_ref->GetVideoInfo();
     MvCudaFrameFormat bf;
-    if (!make_format(bv, bf) || !same_format(bf, tf) || bv.num_frames != vi.num_frames)
+    if (!make_format(bv, bf) || !same_format(bf, tf) || (!mc && bv.num_frames != vi.num_frames))
       env->ThrowError("CudaBM3D: \"bm_ref\" must have the format, size and number of frames of the clip (with "
         "mc_interleaved: the same interleaved layout).");
+    if (mc && bv.num_frames != vi.num_frames)
+    {
+      // radius >= 1 here: the two frame counts that mode 1 takes always differ
+      const int windows = vi.num_frames / (2 * p.radius + 1);
+      if (p.bm_ref == 2)
+        env->ThrowError("CudaBM3D: \"bm_ref\" has %d frames, the interleaved clip %d. bm_ref_mode=2 reads the candidates "
+          "in every frame of a window from bm_ref, so bm_ref needs the same interleaved layout (its own compensated "
+          "neighbours). Only bm_ref_mode=1 takes a clip with one frame per window (%d frames).", bv.num_frames,
+          vi.num_frames, windows);
+      if (bv.num_frames != windows)
+        env->ThrowError("CudaBM3D: \"bm_ref\" has %d frames. With mc_interleaved=true and bm_ref_mode=1 it must have %d "
+          "(one frame per window, as the output) or %d (the interleaved layout of the clip).", bv.num_frames, windows,
+          vi.num_frames);
+    }
     ref = bm_ref;
-  }
-  // bm_metric / bm_alpha: the matching distance (see the top of this file)
-  p.bm_metric = args[24].AsInt(0);
-  p.bm_alpha = static_cast<float>(args[25].AsFloat(0.5f));
-  if (p.bm_metric != 0 && p.bm_metric != 1)
-    env->ThrowError("CudaBM3D: \"bm_metric\" must be 0 (plain distances) or 1 (+ bm_alpha x gradient distance).");
-  if (p.bm_metric == 0 && args[25].Defined())
-    env->ThrowError("CudaBM3D: \"bm_alpha\" needs \"bm_metric\" = 1.");
-  if (p.bm_metric == 1)
-  {
-    if (!(p.bm_alpha >= 0.0f && p.bm_alpha <= 100.0f))
-      env->ThrowError("CudaBM3D: \"bm_alpha\" must be 0 to 100.");
-    if (!g.has_feature(MVCUDA_FEAT_BM3D_METRIC))
-      env->ThrowError("CudaBM3D: the GPU library loaded has no \"bm_metric\"; it is of another release.");
   }
   const bool stats = args[16].AsBool(false);
   if (stats && !g.bm3d_stats)

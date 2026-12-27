@@ -22,7 +22,16 @@ Change log
   - Fix: Vulkan: the GPU driver could reset at process start on an RTX 5090 (driver 616.92). New shaders are now loaded
     while no GPU work runs.
   - Fix: Vulkan: a few vectors of CudaMAnalyse / CudaMAnalyseP could differ from run to run.
-  - Mod: GPU library API version 44 (42 -> 44); all GPU DLLs must come from one build.
+  - Add: CudaBM3D: with mc_interleaved = true and bm_ref_mode = 1, bm_ref can be a plain clip with one frame per window
+    (as many frames as the output); the interleaved layout is still accepted. This mode reads only the centre frames.
+  - Mod: CudaBM3D: bm_metric and bm_alpha are removed. The gradient distance acted like another thSAD_nl value and cost
+    about 40 % speed; a script that sets one of them stops with an error: leave them out and raise thSAD_nl a little
+    instead. Fewer kernels in mvtools_gpu.dll; the output of everything else is unchanged.
+  - Mod: CudaBM3D: min_dist > 1 fills the groups: the blocks of the centre frame are chosen with the spacing from 8 times
+    as many candidates, before it was applied only to the `group` best ones and most groups stayed small. About half the
+    noise left in flat areas at the same detail (radius 0, one test clip); with radius > 0 the change is small. The same
+    sigma filters more than before. min_dist = 2 is the value to try first. Output with min_dist 0 / 1 is unchanged.
+  - Mod: GPU library API version 45 (42 -> 45); all GPU DLLs must come from one build.
   - Mod: CudaMAnalyse / CudaMRecalculate search in a fixed number of slices: new argument `slices` (default 0 =
     automatic), else MVTOOLS_GPU_SLICES, else 64 (capped per level at block rows / 4). The vectors no longer depend on
     the CPU thread count or on avstp: the same md5 on every machine, also under VapourSynth and on Linux, where the

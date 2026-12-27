@@ -113,6 +113,7 @@ namespace
     bool ok = false;
     bool gen = false;   // k is a general entry point run with the specialization constants sc (see g1_general)
     uint32_t sc[4] = {};
+    uint32_t spec = 0;  // Kernel::spec: specialization constant 6
     std::mutex mk;     // held while the pipeline is made (pipe_for: one thread compiles it, the others wait for it)
     bool made = false; // (mk) k, ok and the pipeline are set
   };
@@ -165,8 +166,8 @@ namespace
     std::map<uint64_t, Alloc *> by_addr;    // device buffers by device address
     std::map<uintptr_t, Alloc *> by_host;   // page-locked host buffers by host address
     std::shared_mutex kmu; // the pipeline maps (not held while a pipeline compiles: Pipe::mk)
-    std::unordered_map<std::string, Pipe *> pipes;
-    std::unordered_map<const char *, Pipe *> pipes_by_ptr;
+    std::unordered_map<std::string, Pipe *> pipes;       // by name (and Kernel::spec, see pipe_for)
+    std::unordered_map<uint64_t, Pipe *> pipes_by_ptr;   // by name pointer + Kernel::spec in the top 8 bits
     VkPipelineCache pcache = VK_NULL_HANDLE;
     std::string pcache_path;
     std::atomic<bool> pcache_dirty{ false };
@@ -2829,6 +2830,11 @@ namespace
     VkSpecializationInfo g_info{ 4, g_entries, sizeof P.sc, P.sc };
     if (P.gen)
       cpi.stage.pSpecializationInfo = &g_info;
+    // Kernel::spec
+    const VkSpecializationMapEntry k_entry = { 6, 0, 4 };
+    const VkSpecializationInfo k_info{ 1, &k_entry, sizeof P.spec, &P.spec };
+    if (P.spec)
+      cpi.stage.pSpecializationInfo = &k_info;
     // (tests) MVG_VK_SPEC_SALT=n: one more constant (id 99, used by no kernel) with value n in every pipeline, so the
     // driver's own shader cache misses and the creation time is the compile time
     VkSpecializationMapEntry s_entries[8];
@@ -2892,22 +2898,27 @@ namespace
 
   // the pipeline of a kernel name, made on first use. Every launch looks it up (shared lock); a compile (tens to hundreds
   // of ms on a cold cache) holds only its own Pipe's lock: launches of other kernels go on, launches of the same kernel
-  // wait for it. A name maps to its Pipe by pointer only once the Pipe is made
-  Pipe *pipe_for(const char *name)
+  // wait for it. A name maps to its Pipe by pointer only once the Pipe is made. spec: Kernel::spec, each value in use has
+  // a pipeline of its own
+  Pipe *pipe_for(const char *name, unsigned char spec)
   {
     Dev &d = D();
+    const uint64_t key = (uint64_t)(uintptr_t)name ^ ((uint64_t)spec << 56);
     {
       std::shared_lock<std::shared_mutex> lk(d.kmu);
-      auto ip = d.pipes_by_ptr.find(name);
+      auto ip = d.pipes_by_ptr.find(key);
       if (ip != d.pipes_by_ptr.end())
         return ip->second;
     }
     Pipe *P;
     {
       std::unique_lock<std::shared_mutex> lk(d.kmu);
-      Pipe *&slot = d.pipes[name];
+      Pipe *&slot = d.pipes[spec ? std::string(name) + '#' + std::to_string(spec) : std::string(name)];
       if (!slot)
+      {
         slot = new Pipe;
+        slot->spec = spec;
+      }
       P = slot;
     }
     std::lock_guard<std::mutex> mk(P->mk);
@@ -2957,7 +2968,7 @@ namespace
     }
     {
       std::unique_lock<std::shared_mutex> lk(d.kmu);
-      d.pipes_by_ptr[name] = P;
+      d.pipes_by_ptr[key] = P;
     }
     return P;
   }
@@ -3292,7 +3303,7 @@ namespace mvg
   {
     if (!ready())
       return fail(cudaErrorNoDevice);
-    Pipe *P = pipe_for(k.name);
+    Pipe *P = pipe_for(k.name, k.spec);
     if (!P->ok)
       return fail(cudaErrorInvalidValue);
     const vk::KernelInfo &K = *P->k;
