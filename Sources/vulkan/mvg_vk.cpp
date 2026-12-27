@@ -146,6 +146,12 @@ namespace
     bool ext_mem = false;     // VK_KHR_external_memory_win32 / _fd enabled (exchange layer, mvg_vk_ext.cpp)
     bool ext_sem = false;     // VK_KHR_external_semaphore_win32 / _fd enabled
     uint8_t dev_uuid[16] = {}, drv_uuid[16] = {}; // VkPhysicalDeviceIDProperties
+    // what the device was made with (chained from on), for plugins that record their own work (core::device_use)
+    std::vector<const char *> on_ext;
+    VkPhysicalDeviceFeatures2 on{};
+    VkPhysicalDeviceVulkan11Features on11{};
+    VkPhysicalDeviceVulkan12Features on12{};
+    VkPhysicalDeviceVulkan13Features on13{};
     bool coop = false;        // VK_KHR_cooperative_matrix with int8 16 x 8 x 32 (subgroup): <kernel>_cm entry points
     uint32_t feats = 0;       // the optional features enabled on the device (mvg::vk::Need bits): what kernels may need
     bool uma = false;      // integrated GPU
@@ -2087,6 +2093,15 @@ namespace
       return false;
     }
     volkLoadDevice(d.dev);
+    d.on_ext = en;
+    d.on13 = e13;
+    d.on13.pNext = nullptr;
+    d.on12 = e12;
+    d.on12.pNext = &d.on13;
+    d.on11 = e11;
+    d.on11.pNext = &d.on12;
+    d.on = e2;
+    d.on.pNext = &d.on11;
     for (int i = 0; i < d.nq; i++)
       vkGetDeviceQueue(d.dev, d.qf, (uint32_t)i, &d.q[i]);
     for (int i = 0; i < d.nxq; i++)
@@ -2607,6 +2622,37 @@ namespace
     return nullptr;
   }
 
+  // While it lives no queue runs (load_idle): every queue lock is held and the device is idle. For making pipelines.
+  // A submission holds one of these locks and takes no other lock inside it, and only this object takes several, always
+  // in this order. (A submission that waits for a semaphore another application signals only after a later submission of
+  // ours would hang here)
+  struct IdleQueues
+  {
+    std::vector<std::unique_lock<std::mutex>> queues;
+    VkResult idle = VK_SUCCESS;
+    IdleQueues()
+    {
+      static const bool create_idle = load_idle();
+      if (!create_idle)
+        return;
+      Dev &d = D();
+      for (std::mutex &m : d.qmu)
+        queues.emplace_back(m);
+      for (std::mutex &m : d.xmu)
+        queues.emplace_back(m);
+      idle = vkDeviceWaitIdle(d.dev);
+    }
+    // the queues run again
+    void release()
+    {
+      queues.clear();
+      if (idle != VK_SUCCESS)
+        vkfail(idle); // (with the queue locks released: a lost device prints its report)
+      idle = VK_SUCCESS;
+    }
+    ~IdleQueues() { release(); }
+  };
+
   // (P.mk held) the pipeline of kernel k, made on first use
   bool make_pipe(Pipe &P)
   {
@@ -2819,28 +2865,12 @@ namespace
     fbi.pPipelineCreationFeedback = &fb;
     fbi.pNext = cpi.pNext;
     cpi.pNext = &fbi;
-    // no queue runs while a pipeline is made (load_idle): every queue lock is held and the device is idle.
-    // A submission holds one of these locks and takes no other lock inside it, and only this place takes several,
-    // always in this order. (A submission that waits for a semaphore another application signals only after a later
-    // submission of ours would hang here)
-    static const bool create_idle = load_idle();
-    std::vector<std::unique_lock<std::mutex>> queues;
-    VkResult idle = VK_SUCCESS;
-    if (create_idle)
-    {
-      for (std::mutex &m : d.qmu)
-        queues.emplace_back(m);
-      for (std::mutex &m : d.xmu)
-        queues.emplace_back(m);
-      idle = vkDeviceWaitIdle(d.dev);
-    }
+    IdleQueues stopped;
     const int64_t begin_ns = since_load_ns();
     note_event(EV_PIPE_BEGIN, k.name, 0, 0, 0);
     const VkResult r = vkCreateComputePipelines(d.dev, stats ? VK_NULL_HANDLE : d.pcache, 1, &cpi, nullptr, &P.p);
     note_event(EV_PIPE_END, k.name, 0, (uint64_t)(since_load_ns() - begin_ns) / 1000, (int)r);
-    queues.clear();
-    if (idle != VK_SUCCESS)
-      vkfail(idle); // (with the queue locks released: a lost device prints its report)
+    stopped.release();
     vkDestroyShaderModule(d.dev, sm, nullptr);
     if (stats && r == VK_SUCCESS)
       pipe_stats(P.p, k.name);
@@ -4228,8 +4258,79 @@ namespace mvg
         out.mem_size = a->mem_size;
         out.mem = (void *)a->mem;
         out.dedicated = a->dedicated;
+        out.buffer = (uint64_t)a->buf;
+        out.size = a->size;
         offset = (size_t)off;
         return true;
+      }
+
+      bool device_use(DevUse &out)
+      {
+        if (!ready())
+          return false;
+        const Dev &d = D();
+        out.get_instance_proc_addr = (void *)vkGetInstanceProcAddr;
+        out.features = &d.on;
+        out.extensions = d.on_ext.data();
+        out.extension_count = (uint32_t)d.on_ext.size();
+        out.queue_family = d.qf;
+        out.api_version = VK_API_VERSION_1_3;
+        out.vendor_id = d.props.vendorID;
+        out.device_id = d.props.deviceID;
+        out.name = d.props.deviceName;
+        return true;
+      }
+
+      bool create_compute_pipelines(uint32_t n, const void *infos, uint64_t *out)
+      {
+        if (!ready())
+          return false;
+        Dev &d = D();
+        std::vector<VkPipeline> p(n, VK_NULL_HANDLE);
+        IdleQueues stopped;
+        const int64_t begin_ns = since_load_ns();
+        note_event(EV_PIPE_BEGIN, "(other plugin)", 0, 0, 0);
+        const VkResult r = vkCreateComputePipelines(d.dev, d.pcache, n, (const VkComputePipelineCreateInfo *)infos,
+          nullptr, p.data());
+        note_event(EV_PIPE_END, "(other plugin)", 0, (uint64_t)(since_load_ns() - begin_ns) / 1000, (int)r);
+        stopped.release();
+        if (r != VK_SUCCESS)
+        {
+          for (VkPipeline x : p)
+            vkDestroyPipeline(d.dev, x, nullptr);
+          return false;
+        }
+        for (uint32_t i = 0; i < n; i++)
+          out[i] = (uint64_t)p[i];
+        d.pcache_dirty = true;
+        return true;
+      }
+
+      int stream_record(cudaStream_t st, const std::function<int(void *cb)> &fn)
+      {
+        if (!ready())
+          return -2;
+        MvgVkStream *s = S(st);
+        std::lock_guard<std::mutex> lk(s->m);
+        const VkCommandBuffer cb = s->rec();
+        if (!cb)
+          return -2;
+        // what fn's commands touch, and in which stages, is not known: everything before is done and visible to them,
+        // and they are to everything after
+        const auto full = [&] {
+          barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        };
+        full();
+        const int rc = fn((void *)cb);
+        full();
+        s->need_barrier = false;
+        s->full_pending = false;
+        s->rd_set.clear();
+        s->wr_set.clear();
+        s->bound = VK_NULL_HANDLE;
+        const bool ok = s->counted();
+        return rc ? rc : ok ? 0 : -2;
       }
 
       bool stream_wait(cudaStream_t st, void *sem, uint64_t value)

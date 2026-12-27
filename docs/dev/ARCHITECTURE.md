@@ -103,7 +103,12 @@ reference .md files (links to online resources are fine).
   a clip share its uploads. A freed clip's address can be reused, so the library forgets all keys whenever an input is
   made or goes (`mvcuda_producer_unregister(0)`).
 - Super pyramids (`DevSuper`) and sub-pel planes hang off the `DevFrame`, count in the budget and are dropped on eviction.
-- Plugins outside this repo (API 31): they check `mvcuda_token_abi()` (the token interface only), not the API version.
+- Plugins of other authors: `gpu_api/mvgpu_frames.h`, one export `mvgpu_get_api(version)` with a table of functions
+  (`Sources/vulkan/mvgpu_frames_api.cpp`, Vulkan only), its version independent of `MVCUDA_API_VERSION`. Their GPU work is
+  recorded into the command buffer of a leased stream (`core::stream_record`, full barriers around it) through
+  `mvcuda_frame_run`; their pipelines are made by `core::create_compute_pipelines` on an idle device (`IdleQueues`, as our
+  own). Changes behind the table must not change its structs or rules; `vk_frames_test` holds the promises.
+- Plugins of this package with a build of their own (API 31): they check `mvcuda_token_abi()` (the token interface only), not the API version.
   `mvcuda_frame_run` runs their GPU work on device frames without copies: inputs held, a leased stream ordered after
   their producers (`leased_call`), the callback on the submitter thread (only stream work: no allocation, no host
   waits, no library calls, no device change), host wait, then the output (an upload-pool frame: written by another

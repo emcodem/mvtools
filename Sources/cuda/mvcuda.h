@@ -6,6 +6,8 @@
 #ifndef MVCUDA_H
 #define MVCUDA_H
 
+#include <stddef.h>
+
 #if defined(MVCUDA_EXPORTS) && defined(_WIN32)
 #define MVCUDA_API __declspec(dllexport)
 #elif defined(MVCUDA_EXPORTS)
@@ -438,6 +440,14 @@ MVCUDA_API int mvcuda_frame_upload(const MvCudaFrameFormat *f, const void *const
 MVCUDA_API int mvcuda_frame_upload_keyed(const MvCudaFrameFormat *f, const void *const src[3], const int src_pitch_bytes[3],
   unsigned long long key, MvCudaTokenHeader *out);
 
+// The content key of frame n of a clip, the same in every plugin: all filters that read the clip share an upload.
+static inline unsigned long long mvcuda_clip_key(const void *clip, int n)
+{
+  unsigned long long k = (unsigned long long)(size_t)clip * 0x9E3779B97F4A7C15ull;
+  k ^= ((unsigned long long)(n + 1) * 0xC2B2AE3D27D4EB4Full) + (k << 6) + (k >> 2);
+  return k | 1ull;
+}
+
 // Copies the device frame of a token to host memory (dst[plane], pitch in bytes). MVCUDA_TOKEN_GONE when evicted.
 MVCUDA_API int mvcuda_frame_download(unsigned long long token, void *const dst[3], const int dst_pitch_bytes[3]);
 
@@ -481,7 +491,9 @@ MVCUDA_API int mvcuda_frame_download_checked(unsigned long long token, const MvC
 // library (the submitter would wait for itself), no other stream, no device change, no exceptions. It returns 0 or an
 // error code, which mvcuda_frame_run returns. Returns 0, -1 no device, -2 CUDA error, -4 bad arguments,
 // MVCUDA_TOKEN_GONE when an input token was evicted (make it again and retry, or read it another way).
-#define MVCUDA_RUN_MAX_INPUTS 8
+// n_in: up to MVCUDA_FRAME_RUN_MAX.
+#define MVCUDA_RUN_MAX_INPUTS 8 // pictures per call of the BM3D context
+#define MVCUDA_FRAME_RUN_MAX 32
 typedef int (*MvCudaRunFn)(void *user, void *stream, int n_in, const void *const *in_planes, const int *in_pitch,
   const MvCudaFrameFormat *in_fmt, void *const *out_planes, const int *out_pitch);
 MVCUDA_API int mvcuda_frame_run(const unsigned long long *in_tokens, int n_in, const MvCudaFrameFormat *out_fmt,

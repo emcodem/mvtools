@@ -180,6 +180,8 @@ namespace mvg
         size_t mem_size = 0; // allocation size
         void *mem = nullptr; // VkDeviceMemory
         bool dedicated = false; // allocated with VkMemoryDedicatedAllocateInfo
+        uint64_t buffer = 0;    // (find) VkBuffer
+        size_t size = 0;        // (find) its size
       };
       // a registered device buffer with external memory
       bool alloc_ext(size_t bytes, const ExtMem &ext, Buf &out);
@@ -188,6 +190,23 @@ namespace mvg
       bool free_ext(uint64_t addr, bool idle = false);
       // the allocation containing p
       bool find(const void *p, Buf &out, size_t &offset);
+      // ---- the device for other plugins' own Vulkan work (mvgpu_frames_api.cpp) ----
+      struct DevUse
+      {
+        void *get_instance_proc_addr;
+        const void *features; // VkPhysicalDeviceFeatures2 as enabled, the 1.1 .. 1.3 structs chained
+        const char *const *extensions;
+        uint32_t extension_count, queue_family, api_version, vendor_id, device_id;
+        const char *name;
+      };
+      bool device_use(DevUse &out);
+      // n pipelines (infos: VkComputePipelineCreateInfo), made as the backend makes its own: on an idle device, in its
+      // pipeline cache. All or none
+      bool create_compute_pipelines(uint32_t n, const void *infos, uint64_t *out);
+      // fn records commands of its own into the stream's command buffer (VkCommandBuffer), a full barrier before and
+      // after. fn's code, or -2
+      int stream_record(cudaStream_t st, const std::function<int(void *cb)> &fn);
+
       bool stream_wait(cudaStream_t st, void *sem, uint64_t value);
       bool stream_signal(cudaStream_t st, void *sem, uint64_t value);
       // records the transfer of [p, p + size) from (acquire) or to the external queue family

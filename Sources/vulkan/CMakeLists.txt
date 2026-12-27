@@ -99,7 +99,7 @@ foreach(_f IN LISTS _host_units)
 endforeach()
 set_source_files_properties(${_host_srcs} PROPERTIES OBJECT_DEPENDS "${_host_deps}")
 
-add_library(mvtools_gpu SHARED mvgpu_api.cpp mvg_nvhw.cpp ${_host_srcs})
+add_library(mvtools_gpu SHARED mvgpu_api.cpp mvgpu_frames_api.cpp mvg_nvhw.cpp ${_host_srcs})
 # the kernels, then the backend (compat first in the include path: <cuda_runtime.h> and <cub/...> resolve to the Vulkan
 # backend's versions)
 set(_tables)
@@ -133,7 +133,8 @@ endforeach()
 # the self-test kernel of the library (mvcuda_selftest)
 mvg_vk_kernels(mvtools_gpu vk_selftest "${CMAKE_CURRENT_SOURCE_DIR}/vk_selftest.slang" "${_slang_dir}" DEPENDS ${_slang_all})
 mvg_vk_backend(mvtools_gpu ${_tables} vk_selftest)
-target_include_directories(mvtools_gpu PRIVATE "${_stub_dir}" "${CMAKE_CURRENT_SOURCE_DIR}/../nvhw")
+target_include_directories(mvtools_gpu PRIVATE "${_stub_dir}" "${CMAKE_CURRENT_SOURCE_DIR}/../nvhw"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../gpu_api")
 target_compile_definitions(mvtools_gpu PRIVATE MVCUDA_EXPORTS)
 set_target_properties(mvtools_gpu PROPERTIES
   CXX_STANDARD 17
@@ -217,6 +218,18 @@ if(MVG_EXT_TEST_CUDA_INCLUDE)
 endif()
 if(WIN32)
   set_target_properties(vk_ext_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+
+# vk_frames_test <library>: the interface for other plugins (gpu_api/mvgpu_frames.h), used as such a plugin does: that
+# header and the Vulkan headers only
+add_executable(vk_frames_test tests/vk_frames_test.cpp)
+target_include_directories(vk_frames_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../gpu_api" "${MVG_VK_HEADERS}")
+set_target_properties(vk_frames_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+if(WIN32)
+  target_compile_definitions(vk_frames_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  set_target_properties(vk_frames_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+else()
+  target_link_libraries(vk_frames_test PRIVATE ${CMAKE_DL_LIBS} pthread)
 endif()
 
 # vk_nvhw_test <library>: the hardware-engine helper kernels (nvhw.slang) through mvcuda_nvhw_test_host against a CPU

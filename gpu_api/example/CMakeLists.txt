@@ -1,0 +1,15 @@
+# The example plugin, a project of its own: it is not part of the mvtools build.
+#   cmake -B build -DAVISYNTH_INCLUDE=<folder with avisynth.h> -DVULKAN_INCLUDE=<folder with vulkan/vulkan.h>
+cmake_minimum_required(VERSION 3.20)
+project(example_gpu_invert CXX)
+set(AVISYNTH_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../../Sources/include" CACHE PATH "folder with avisynth.h")
+find_path(VULKAN_INCLUDE vulkan/vulkan.h HINTS "$ENV{VULKAN_SDK}/include" "$ENV{VULKAN_SDK}/Include")
+if(NOT VULKAN_INCLUDE)
+  message(FATAL_ERROR "Vulkan headers not found: set VULKAN_INCLUDE")
+endif()
+add_library(ExampleGpuInvert SHARED invert_plugin.cpp)
+target_include_directories(ExampleGpuInvert PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/.." "${AVISYNTH_INCLUDE}" "${VULKAN_INCLUDE}")
+set_target_properties(ExampleGpuInvert PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_VISIBILITY_PRESET hidden)
+if(NOT WIN32)
+  target_link_libraries(ExampleGpuInvert PRIVATE ${CMAKE_DL_LIBS})
+endif()

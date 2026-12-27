@@ -275,14 +275,6 @@ namespace gpuin
     return rc;
   }
 
-  // the content key of frame n of a clip, the same in every plugin: all filters that read the clip share an upload
-  inline unsigned long long frame_key(const void *clip, int n)
-  {
-    unsigned long long k = (unsigned long long)(uintptr_t)clip * 0x9E3779B97F4A7C15ull;
-    k ^= ((unsigned long long)(n + 1) * 0xC2B2AE3D27D4EB4Full) + (k << 6) + (k >> 2);
-    return k | 1ull;
-  }
-
   struct GpuFrame
   {
     PVideoFrame frame;                      // as the clip gave it
@@ -365,7 +357,7 @@ namespace gpuin
         f.rc = _padded || same_format(f.h.format, fmt) ? 0 : -4; // a search of luma only takes a picture with chroma
       else
       {
-        f.key = frame_key(_clip.operator->(), n);
+        f.key = mvcuda_clip_key(_clip.operator->(), n);
         f.upload();
       }
       return f;

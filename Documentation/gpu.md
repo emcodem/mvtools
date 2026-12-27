@@ -172,7 +172,8 @@ untouched, so its pixels are meaningless until `CudaDownload` turns the token in
 - **Other plugins.** Plugins built against `mvtools_gpu.dll` (library API 31 or newer) can read and write token
   frames through it (device frame lookup, checked download, registering their own results): `CudaConvolution.dll`
   and `nvencmv.dll` do, so `Cuda*` filters followed by `CudaConvolution` stay on the GPU without a download in
-  between.
+  between. For plugins of other authors there is a small C interface with its own version and a complete example, which
+  also runs their Vulkan shaders on the frames: `gpu_api/README.md` (version 0.1, experimental).
 - **Usage rule.** One rule for mvtools2 and cudafilters: a `Cuda*` function accepts normal or token frames and always
   returns token frames; given normal frames, it uploads them itself (`CudaUpload` is not needed). End the GPU part with
   `CudaDownload` (it passes normal frames of any format through unchanged), and put it in front of every filter that

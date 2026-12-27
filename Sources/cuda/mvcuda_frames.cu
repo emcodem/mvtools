@@ -1416,16 +1416,16 @@ extern "C" int mvcuda_frame_download_checked(unsigned long long token, const MvC
 extern "C" int mvcuda_frame_run(const unsigned long long *in_tokens, int n_in, const MvCudaFrameFormat *out_fmt,
   unsigned long long producer, int frame, MvCudaRunFn fn, void *user, MvCudaTokenHeader *out)
 {
-  if (!fn || n_in < 0 || n_in > MVCUDA_RUN_MAX_INPUTS || (n_in > 0 && !in_tokens) || (out_fmt && !out))
+  if (!fn || n_in < 0 || n_in > MVCUDA_FRAME_RUN_MAX || (n_in > 0 && !in_tokens) || (out_fmt && !out))
     return -4;
   if (!mvc::use_device())
     return -1;
   // the inputs stay alive (and their buffers out of the pools) until the leased stream has finished
-  std::shared_ptr<mvc::DevFrame> in[MVCUDA_RUN_MAX_INPUTS];
-  const mvc::DevFrame *raw[MVCUDA_RUN_MAX_INPUTS] = {};
-  const void *planes[MVCUDA_RUN_MAX_INPUTS * 3] = {};
-  int pitch[MVCUDA_RUN_MAX_INPUTS * 3] = {};
-  MvCudaFrameFormat fmts[MVCUDA_RUN_MAX_INPUTS] = {};
+  std::shared_ptr<mvc::DevFrame> in[MVCUDA_FRAME_RUN_MAX];
+  const mvc::DevFrame *raw[MVCUDA_FRAME_RUN_MAX] = {};
+  const void *planes[MVCUDA_FRAME_RUN_MAX * 3] = {};
+  int pitch[MVCUDA_FRAME_RUN_MAX * 3] = {};
+  MvCudaFrameFormat fmts[MVCUDA_FRAME_RUN_MAX] = {};
   for (int i = 0; i < n_in; i++)
   {
     in[i] = mvc::frame_get(in_tokens[i]);
