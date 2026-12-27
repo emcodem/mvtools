@@ -31,9 +31,11 @@
 #include <unordered_set>
 #include <vector>
 
+#include "../Sources/SuperParams64Bits.h"
+#include "../Sources/cuda/mvcuda.h"
+
 #ifdef MVBRIDGE_VS_GPU
 #include "../Sources/cuda/dyn_lib.h"
-#include "../Sources/cuda/mvcuda.h"
 #include <VSVulkan4.h>
 #include <set>
 #endif
@@ -214,6 +216,7 @@ struct BridgeVFB : VideoFrameBuffer
   const VSFrame *vsframe = nullptr; // reference owned by this buffer
   bool vs_writable = false;         // vsframe came from newVideoFrame (the bridge may write to it)
   void *owned = nullptr;            // contiguous buffer, aligned_alloc64
+  bool token_view = false;          // a token frame of which only the header's plane is given (wrap_vs_frame)
   std::atomic<bool> readonly{false};
 };
 
@@ -320,9 +323,9 @@ public:
     return new VideoFrame(vfb, props, 0, pitch, row, h, pixel_type);
   }
   static VideoFrame *frame3(VideoFrameBuffer *vfb, AVSMap *props, int pitch, int row, int h, int offU, int offV,
-                            int pitchUV, int rowUV, int hUV, int pixel_type)
+                            int pitchUV, int rowUV, int hUV, int pixel_type, int offY = 0)
   {
-    return new VideoFrame(vfb, props, 0, pitch, row, h, offU, offV, pitchUV, rowUV, hUV, pixel_type);
+    return new VideoFrame(vfb, props, offY, pitch, row, h, offU, offV, pitchUV, rowUV, hUV, pixel_type);
   }
   static AVSMap *&props(VideoFrame *f) { return f->properties; }
   static const AVSMap *props(const VideoFrame *f) { return f->properties; }
@@ -544,8 +547,63 @@ void set_field_order(VSNode *node, VideoInfo &vi)
   g_vsapi->freeFrame(f);
 }
 
-// An AviSynth frame over a VS frame. Takes over the reference f. Zero-copy when the plane distances fit AviSynth's int
-// offsets, else a contiguous copy.
+// debugging: MVBRIDGE_FAR=1 treats the planes of every planar frame as too far apart (else that depends on where the
+// memory of a frame happens to be), MVBRIDGE_FAR=2 uses offsets up to the largest int. The pictures stay the same.
+int far_mode()
+{
+  static const int v = [] {
+    const char *e = std::getenv("MVBRIDGE_FAR");
+    return e ? std::atoi(e) : 0;
+  }();
+  return v;
+}
+
+// Token frames (mvcuda.h) carry a header instead of a picture. It is at the first sample of VS plane 0 (Y, or R of planar
+// RGB, index 2 in Geometry); in the super clips of CudaMSuper, which hold a picture inside a border, at the first sample of
+// the picture.
+int token_plane(const VideoInfo &vi) { return vi.IsPlanarRGB() ? 2 : 0; }
+
+// The header's byte position in that plane, -1: frames of this clip cannot have one.
+ptrdiff_t token_pos(const VideoInfo &vi, ptrdiff_t pitch)
+{
+  if (is_packed(vi))
+    return -1;
+  SuperParams64Bits sp; // all zero for a clip that is no super clip
+  static_assert(sizeof(sp) == sizeof(vi.num_audio_samples), "how MSuper stores it");
+  memcpy(&sp, &vi.num_audio_samples, sizeof(sp));
+  const bool lite = MV_SUPER_IS_LITE(sp);
+  const int hpad = lite ? sp.nHPad : 0, vpad = lite ? sp.nVPad : 0;
+  const int64_t row = (int64_t)(vi.width - 2 * hpad) * vi.ComponentSize();
+  if (row < (int64_t)sizeof(MvCudaTokenHeader) || vpad >= vi.height)
+    return -1;
+  return vpad * pitch + (ptrdiff_t)hpad * vi.ComponentSize();
+}
+
+// The same when the frame is a token frame, else -1. plane: the header's plane.
+ptrdiff_t token_at(const VideoInfo &vi, const uint8_t *plane, ptrdiff_t pitch)
+{
+  const ptrdiff_t pos = token_pos(vi, pitch);
+  if (pos < 0)
+    return -1;
+  MvCudaTokenHeader h;
+  memcpy(&h, plane + pos, sizeof(h));
+  return h.magic == MVCUDA_TOKEN_MAGIC && h.layout == MVCUDA_TOKEN_LAYOUT ? pos : -1;
+}
+
+// New frames come with old memory, which can hold the header of an earlier token frame: without this, a frame whose filter
+// leaves that plane unwritten would be taken for a token frame.
+void clear_token(const VideoInfo &vi, uint8_t *plane, ptrdiff_t pitch)
+{
+  const ptrdiff_t pos = token_pos(vi, pitch);
+  if (pos >= 0)
+    memset(plane + pos, 0, sizeof(MvCudaTokenHeader::magic));
+}
+
+// An AviSynth frame over a VS frame. Takes over the reference f. AviSynth reaches the planes by int offsets from one base,
+// VS allocates each plane by itself: with the base in the middle, planes within 4 GB are used where they are. Else
+//   token frame     only its header means something: the header's plane stands for all three (never written: read-only)
+//   other input     a contiguous copy
+//   new frame       a contiguous buffer, not initialised as any new frame; to_vs_frame copies it into a VS frame
 PVideoFrame wrap_vs_frame(const VSFrame *f, bool writable, const VideoInfo &vi)
 {
   const Geometry g = geometry(vi);
@@ -559,57 +617,72 @@ PVideoFrame wrap_vs_frame(const VSFrame *f, bool writable, const VideoInfo &vi)
                     : g_vsapi->getReadPtr(f, g.vsplane[k]);
     pitch[k] = (int)g_vsapi->getStride(f, g.vsplane[k]);
   }
+  const uint8_t *base = p[0];
   bool fits = true;
-  ptrdiff_t off[3] = {0, 0, 0};
-  for (int k = 1; k < g.nplanes; ++k)
+  if (g.nplanes == 3)
   {
-    // int offsets, with room for subframe offsets on top
-    off[k] = p[k] - p[0];
-    if (off[k] < (ptrdiff_t)INT_MIN + (1 << 28) || off[k] > (ptrdiff_t)INT_MAX - (1 << 28))
-      fits = false;
+    // lo .. hi: all bytes of the planes, so an offset to any of them fits, not only those to the planes' starts
+    const uint8_t *lo = p[0], *hi = p[0];
+    for (int k = 0; k < 3; ++k)
+    {
+      lo = std::min(lo, p[k]);
+      hi = std::max(hi, p[k] + (size_t)pitch[k] * g.height[k]);
+    }
+    base = far_mode() == 2 ? hi - INT_MAX : lo + (hi - lo) / 2;
+    fits = hi - lo <= 2 * (ptrdiff_t)INT_MAX && far_mode() != 1;
   }
+  const int tk = token_plane(vi);
   b->readonly = !writable; // input frames belong to VS's cache
+  if (!fits && !writable && token_at(vi, p[tk], pitch[tk]) >= 0)
+  {
+    b->token_view = fits = true;
+    base = p[tk];
+    p[0] = p[1] = p[2] = base; // (the chroma planes are not larger)
+  }
   if (fits)
   {
     b->vsframe = f;
     b->vs_writable = writable;
-    ScriptEnvironment::set_buffer(b, const_cast<BYTE *>(p[0]), (size_t)pitch[0] * g.height[0]);
+    if (writable)
+      clear_token(vi, const_cast<uint8_t *>(p[tk]), pitch[tk]);
+    ScriptEnvironment::set_buffer(b, const_cast<BYTE *>(base), (size_t)pitch[0] * g.height[0]);
     if (writable)
       props->rw = g_vsapi->getFramePropertiesRW(const_cast<VSFrame *>(f));
     else
       props->ro = g_vsapi->getFramePropertiesRO(f);
     VideoFrame *vf = g.nplanes == 1
                          ? ScriptEnvironment::frame1(b, props, pitch[0], g.row[0], g.height[0], vi.pixel_type)
-                         : ScriptEnvironment::frame3(b, props, pitch[0], g.row[0], g.height[0], (int)off[1],
-                                                     (int)off[2], pitch[1], g.row[1], g.height[1], vi.pixel_type);
+                         : ScriptEnvironment::frame3(b, props, pitch[0], g.row[0], g.height[0], (int)(p[1] - base),
+                                                     (int)(p[2] - base), pitch[1], g.row[1], g.height[1], vi.pixel_type,
+                                                     (int)(p[0] - base));
     return PVideoFrame(vf);
   }
-  // contiguous copy with the VS frame's own strides: mvtools assumes that frames of one format share one pitch (e.g.
+  // the buffer has the VS frame's own strides: mvtools assumes that frames of one format share one pitch (e.g.
   // FlowInterExtra reads src with the ref frame's pitch), so the copy must not change it
-  int dpitch[3];
   size_t size = 0, start[3];
   for (int k = 0; k < g.nplanes; ++k)
   {
-    dpitch[k] = pitch[k];
     start[k] = size;
-    size += (size_t)dpitch[k] * g.height[k];
+    size += (size_t)pitch[k] * g.height[k];
   }
   b->owned = aligned_alloc64(size ? size : 64);
-  uint8_t *base = static_cast<uint8_t *>(b->owned);
-  for (int k = 0; k < g.nplanes; ++k)
-    bitblt(base + start[k], dpitch[k], p[k], pitch[k], g.row[k], g.height[k]);
-  ScriptEnvironment::set_buffer(b, base, size);
+  uint8_t *buf = static_cast<uint8_t *>(b->owned);
+  if (writable)
+    clear_token(vi, buf + start[tk], pitch[tk]);
+  else
+  {
+    for (int k = 0; k < g.nplanes; ++k)
+      bitblt(buf + start[k], pitch[k], p[k], pitch[k], g.row[k], g.height[k]);
+    if (debug_log())
+      fprintf(stderr, "mvtools_vsbridge: VS planes too far apart for AviSynth offsets, input frame copied\n");
+  }
+  ScriptEnvironment::set_buffer(b, buf, size);
   props->rw = g_vsapi->createMap();
   props->owned = true;
   g_vsapi->copyMap(g_vsapi->getFramePropertiesRO(f), props->rw);
   g_vsapi->freeFrame(f);
-  if (debug_log())
-    fprintf(stderr, "mvtools_vsbridge: VS planes too far apart for AviSynth offsets, frame copied\n");
-  VideoFrame *vf = g.nplanes == 1
-                       ? ScriptEnvironment::frame1(b, props, dpitch[0], g.row[0], g.height[0], vi.pixel_type)
-                       : ScriptEnvironment::frame3(b, props, dpitch[0], g.row[0], g.height[0], (int)start[1],
-                                                   (int)start[2], dpitch[1], g.row[1], g.height[1], vi.pixel_type);
-  return PVideoFrame(vf);
+  return PVideoFrame(ScriptEnvironment::frame3(b, props, pitch[0], g.row[0], g.height[0], (int)start[1], (int)start[2],
+                                               pitch[1], g.row[1], g.height[1], vi.pixel_type));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2079,7 +2152,8 @@ const VSFrame *to_vs_frame(BridgeFilter &f, PVideoFrame &pf, VSCore *core)
     for (int k = 0; whole && k < g.nplanes; ++k)
     {
       const int pl = g.avsplane[k];
-      whole = fr->GetReadPtr(pl) == g_vsapi->getReadPtr(b->vsframe, g.vsplane[k]) &&
+      whole = (fr->GetReadPtr(pl) == g_vsapi->getReadPtr(b->vsframe, g.vsplane[k]) ||
+               (b->token_view && fr->GetReadPtr(pl) == g_vsapi->getReadPtr(b->vsframe, 0))) &&
               fr->GetPitch(pl) == (int)g_vsapi->getStride(b->vsframe, g.vsplane[k]) &&
               fr->GetRowSize(pl) == g.row[k] && fr->GetHeight(pl) == g.height[k];
     }
@@ -2104,7 +2178,15 @@ const VSFrame *to_vs_frame(BridgeFilter &f, PVideoFrame &pf, VSCore *core)
 
   // otherwise copy into a new VS frame
   VSFrame *dst = g_vsapi->newVideoFrame(&f.vs_vi.format, f.vs_vi.width, f.vs_vi.height, nullptr, core);
-  for (int k = 0; k < g.nplanes; ++k)
+  const int tk = token_plane(f.avs_vi), tp = g.avsplane[tk];
+  const bool token = fr->GetRowSize(tp) == g.row[tk] && fr->GetHeight(tp) == g.height[tk] &&
+                     token_at(f.avs_vi, fr->GetReadPtr(tp), fr->GetPitch(tp)) >= 0;
+  if (token) // only the header means something
+    memcpy(g_vsapi->getWritePtr(dst, 0) + token_pos(f.avs_vi, g_vsapi->getStride(dst, 0)),
+           fr->GetReadPtr(tp) + token_pos(f.avs_vi, fr->GetPitch(tp)), sizeof(MvCudaTokenHeader));
+  else if (b->owned && debug_log())
+    fprintf(stderr, "mvtools_vsbridge: VS planes too far apart for AviSynth offsets, output frame copied\n");
+  for (int k = 0; !token && k < g.nplanes; ++k)
   {
     const int pl = g.avsplane[k];
     const int rows = std::min(g.height[k], fr->GetHeight(pl));

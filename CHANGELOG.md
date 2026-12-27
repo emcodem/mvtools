@@ -15,6 +15,8 @@ Change log
     filters no longer wait for input frames inside VapourSynth's threads; they ask for them and are called again.
     Except the filters that keep a state from frame to frame (CudaBM3D, CudaMDegrain3D, SplatFps, MAnalyse with
     temporal=true, MCompensate with recursion).
+  - Fix: VapourSynth: chains of Cuda* filters could run at half the speed in some runs of the same script. VapourSynth had
+    placed the planes of its frames far apart in memory, and every filter then copied whole frames on the CPU.
   - Fix: MFlowFps / CudaMFlowFps: after an input frame that failed, every later frame stopped with "Previous GetFrame did
     not finished properly".
   - Mod: all Cuda* filters share one upload code; threads that need the same picture share one upload (CudaTemporalSoften
