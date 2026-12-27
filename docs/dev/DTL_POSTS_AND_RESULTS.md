@@ -533,6 +533,15 @@ The most important today and future noised footage types:
   news cameras, HFR shot noise with radius about 50).
 - Result: the test set is not built yet; it waits for the user's go (MDegrain4D step 1).
 
+### Later reply (2026-12-20)
+
+DTL2020, 2026-12-20T17:11:49Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20572096
+(reply in the thread of post 7)
+
+On some working days I possibly can test at RTX A5000 and Quadro RTX5000. Driver version is from mid 2026 so I hope it is not very old and it may be updated any day if the support department decides to make an update. The current versions can still be tested at the GTX1060 for processing quality and algorithms and performance tests may be left for the future after some stable release with new features will be created.
+
+Our note: test hardware only, no action.
+
 ---
 
 ## Post 8
@@ -1037,6 +1046,15 @@ To make joint 2D-KLT statistically well-conditioned while preserving 8x8 fine sp
   full set if round 1 shows C clearly beating B overall. Nothing implemented yet; waits for the user's go for
   numpy step 1 (test set) as the rest of the 4-D plan.
 
+### Later reply (2026-12-20)
+
+DTL2020, 2026-12-20T15:22:29Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20569937
+(reply in the post-16 thread, to our request for short test clips)
+
+I will try to prepare some clips test set but it may take several working days (may be up to a week or more).
+
+Our note: clips for the MDegrain4D test set announced; none noted here as received (2026-12-27).
+
 ---
 
 ## Post 17
@@ -1117,6 +1135,15 @@ Currently, `gpu.md` lists `tr=0` as a requirement for the `CudaMCompensate` GPU 
   and cmp-open sessions - API head on slang-port is 42; this change does not touch the `mvcuda` ABI).
 - Reaches this branch (`bm3d-dtl2`) on the next slang-port merge.
 
+### Later reply (2026-12-20)
+
+DTL2020, 2026-12-20T14:45:06Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20569244
+(reply in the post-18 thread; the bug is CPU `MCompensate(tr > 0, center=false)`)
+
+It may be good to report this bug in MCompensate to pinterf to https://github.com/pinterf/mvtools
+
+Our note: fixed in this fork (0464288). Checked 2026-12-27: the upstream source still has it and we have no record of a report; added to "Report upstream" in TODO.md (user).
+
 ---
 
 ## Post 19
@@ -1158,6 +1185,25 @@ Introduce a lower SAD threshold parameter (e.g., `thSAD_dup`, default `0` = disa
   band-pass gain + source detail per texture class + `t-dup` share, results to profile\bm3d\thsad_dup\RESULTS.md.
   CudaMDegrain3D port is conditional on the BM3D measurement showing enough effect. Not built yet; next
   pre-release bundles it with 2c.
+
+### Later reply (2026-12-20)
+
+DTL2020, 2026-12-20T14:31:34Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20569056
+(reply in the post-19 thread)
+
+"CudaMDegrain3D gets it too if it helps in CudaBM3D."
+
+Note on `thSAD_dup` for `CudaMDegrain3D` and its long-term role in `CudaBM3D`:
+
+1. **Not needed in `CudaMDegrain3D`:**
+   - **No fallback clone substitution:** Unlike `MCompensate` (which replaces rejected blocks with copies of the centre frame), `CudaMDegrain3D` already drops any temporal candidate with `SAD >= thSAD` directly from the group (`md3d_match`), shrinking `N` naturally without inserting duplicate centre-frame patches.
+   - **No non-local candidates to prioritize:** Because `CudaMDegrain3D` gathers only the reference block and its motion-compensated temporal trajectory (without intra-frame non-local spatial candidates), there are no non-local matches that could be crowded out by temporal duplicates.
+
+2. **Why `thSAD_dup` remains useful in `CudaBM3D` (while `mvclip` belongs in `CudaMDegrain4D`):**
+   - Tightly coupling `CudaBM3D` to MVTools' `mvclip` metadata would limit its flexibility, since `CudaBM3D(..., mc_interleaved=true)` is a general-purpose denoiser that can be fed by any external motion-compensation tool or optical-flow warper outside MVTools.
+   - Therefore, native `mvclip` / per-block SAD integration is best reserved for the upcoming `CudaMDegrain4D` filter, while `thSAD_dup` stays a clean, self-contained, and useful tool in `CudaBM3D` for any workflow using external motion compensation.
+
+Our note: we would follow this and not port `thSAD_dup` to CudaMDegrain3D (user to confirm; it was never built there; the effect in CudaBM3D on his clip was about none). Item 2d in DTL_TODO_BM3D.md updated.
 
 ---
 

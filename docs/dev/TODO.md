@@ -325,7 +325,8 @@ CUDA-only ones (marked) are frozen.
   not take its AVX2 + FMA path, stops with the CudaNNEDI3 / lookup-table error unless the script sets it.
 - Report upstream (pinterf/mvtools): MScaleVect crashes on `divide > 0` vector clips (stock 2.7.48 too; fixed here,
   73af318); a74dcb6 built with its own CMake crashes in `AvisynthPluginInit3` on Linux; ask to reserve bits 1-7 of
-  `SuperParams64Bits::param`.
+  `SuperParams64Bits::param`; CPU `MCompensate(tr > 0, center=false)` reads the wrong vector frame (`compute_src_frame` leaves
+  `nvec` at the output frame number; fixed here, 0464288; upstream mvtools-pfmod still has it 2026-12-27; suggested by DTL).
 - Classic search frame overlap (analysis lookahead) design, NVOFA padding default, CPU FRC fallback D9 eye test,
   SplatFps field export: see the items above.
 - SplatFps, postponed 2026-11-09: the quality option `speed_change_cost=0.25, splat_err_scale=30` stays a documented

@@ -122,6 +122,9 @@ same-frame member 1 / 2-3 / 4-7 / 8+).
 (distance 1e30), then non-local entries that thSAD_nl will reject (2e30), then empty ones; the next frame's seeds are
 taken from the list as found. The group list is K long, so the tiers decide who stays (no longer pool exists). First
 version had only the copy tier: rejected-later entries pushed the copies out (t_dup 0 % on DTL's clip). Stats: t_dup.
+2d and CudaMDegrain3D (DTL's reply of 2026-12-20 14:31, under post 19): no port needed. CudaMDegrain3D drops matches above
+thSAD instead of getting copies of the centre block, and has no non-local members that copies could push out. Not built;
+this replaces the conditional port in item 2d (proposed by us 2026-12-27, not yet confirmed by the user).
 2e as built: `sigma_spatial` (per plane) -> threshold of Haar slice m = 0, also the non-admission kernels and the
 CudaMDegrain3D basic pass; default = sigma (thr0 = thr, same arithmetic).
 
