@@ -223,16 +223,22 @@ Driver resets, findings of 2026-12-27 (reported by those sessions; dumps not ana
   process.
 - FFmpeg on our device: needs a queue of its own; a lost device would take both down. Not planned.
 
-Open here: a run on Linux (compiled only) and on the RTX 4060 Ti; AMD. Next release: put `gpu_api` into the AviSynth+ bundle.
+Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Next release: put `gpu_api` into the AviSynth+ bundle.
 
 ## VapourSynth / bridge
 
 - MDepan under VS not verified (upstream now zeroes the reserved header field: byte-for-byte test possible); DePan /
   DePanEstimate through the shim (optional).
 - GitHub issue #4 (Selur): VapourSynth R82 GPU clips are released (gpu.md, "VapourSynth GPU clips"). Selur's test of the
-  release 2026-12-24 found slow GPU-clip chains and stalls with small caches; fixed on branch vs-issue4 after Selur's
-  patch (a filter call that lacks an input frame is given up and repeated). Open: merge, build and answer when the
-  **User** says so.
+  release 2026-12-24 found slow GPU-clip chains and stalls with small caches; fixed after Selur's patch (a filter call
+  that lacks an input frame is given up and repeated), pushed 2026-12-27 (8b8c2b7). Open: a build for Selur and the answer
+  (**User**).
+- VapourSynth is slower than AviSynth+ on the same pictures: CudaMSuper pel 2 + 4x CudaMAnalyseP 16/8 + CudaMDegrain2, 1080p,
+  8 threads, RTX 5090: GPU clip about 820, CPU clip about 890, AviSynth+ Prefetch(8) about 980 fps (2026-12-27, after the fix for
+  planes far apart). Likely, not proven: threads wait for the partner direction's search (about 1.4 of 8) and in
+  VapourSynth's waitGPUFrame (about 1). CPU clips whose planes are more than 4 GB apart are still copied (rare).
+- `search_wave.slang` (cooperative launch, not reachable on Vulkan) still has the read before the plane at levels one block
+  high or wide without padding; the slice kernels are fixed (2026-12-27). Needed if that kernel is ever used again.
 - Filters that keep a state (CudaBM3D, CudaMDegrain3D, SplatFps, MAnalyse temporal) still fetch missing frames inside a
   call and can stand still under a very small `core.max_vram_cache_size` / `core.max_cache_size` (CudaBM3D
   at 1080p: 256 MB / 64 MB). They would have to fetch all inputs before they touch their state.

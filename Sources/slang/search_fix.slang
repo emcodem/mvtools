@@ -1646,8 +1646,8 @@ void tm_search<let PB : int, let EV : int, B : ISrcBuf, let NR : int>(TmChecker<
                 cy[k] = cyu + dy;
                 if (!ck.ok(cx[k], cy[k]))
                 {
-                    cx[k] = cxu; // stand-in: the start vector is in range (never folded)
-                    cy[k] = cyu;
+                    cx[k] = cxu; // stand-in: the start vector (never folded), its rows inside the plane
+                    cy[k] = max(cyu, -s_lv.pel * ck.y0);
                 }
             }
             int sl[TG], sc[TG];
@@ -2614,7 +2614,8 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
                 int cx, cy;
                 switch (warp)
                 {
-                case 0: cx = 0; cy = fsh; break;
+                // (without padding the field shift would read the row above the plane in the first block row: row 0)
+                case 0: cx = 0; cy = G != 0 ? max(fsh, -a.pel * y0) : fsh; break;
                 case 1: cx = gv.x; cy = gv.y; break;
                 case 2: cx = pred.x; cy = pred.y; break;
                 case 3: cx = p0.x; cy = p0.y; break;

@@ -123,6 +123,33 @@ namespace mvc
     d.eh = d.h + 2 * d.vpad;
   }
 
+  // Search window of a level without padding whose plane is exactly one block high (or wide): the window
+  // [-pel * pos, pel * (size - block - pos)) is empty, and a vector clipped to an empty window is its upper limit - 1 =
+  // -1: a read before the plane (a negative index, which some targets extend without sign: an address far outside the
+  // buffer). ext_w / ext_h (luma, only used for the window) one sample larger make it hold the one position the block has;
+  // type / radius (search_type, 8 = exhaustive with radius 0): only the predictors are tested, as with the empty window.
+  // Only where the read can leave the plane: one row above it (no vertical padding), or one column before its first row
+  // (no horizontal padding and a vector that reaches this row; vpad_win: the rows of the vertical padding inside the
+  // window, vpad_uv / log_y_uv: the chroma planes' padding and subsampling). Other levels keep the empty window.
+  // true: the level was changed.
+  inline bool open_empty_window(int hpad, int vpad, int vpad_win, int vpad_uv, int log_y_uv, int blk_x, int blk_y,
+    int &ext_w, int &ext_h, int &type, int &radius)
+  {
+    // the lowest vertical vector (in samples) and the lowest plane rows it reaches
+    const int y_low = ext_h - 2 * vpad + 2 * vpad_win <= blk_y ? -vpad_win - 1 : -vpad_win;
+    const bool row_0 = vpad + y_low <= 0 || vpad_uv + mv_to_chroma(y_low, log_y_uv) <= 0;
+    const bool one_col = hpad == 0 && ext_w <= blk_x && row_0, one_row = vpad == 0 && ext_h <= blk_y;
+    if (!one_col && !one_row)
+      return false;
+    if (one_col)
+      ext_w = blk_x + 1;
+    if (one_row)
+      ext_h = blk_y + 1;
+    type = 8;
+    radius = 0;
+    return true;
+  }
+
   // builds the super frame from a device frame on stream s without a host wait (records DevSuper::ready); 0 on success
   typedef int (*SuperBuildFn)(const MvCudaSuperParams &p, const void *const src[3], const int src_pitch_bytes[3],
     DevSuper &out, cudaStream_t s);

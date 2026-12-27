@@ -163,6 +163,9 @@ static int recalc_dev(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp,
       }
       a.ext_w0 = s_ref->pl[0].d.ew;
       a.ext_h0 = s_ref->pl[0].d.eh;
+      static_assert(mvc_refine::S_EXHAUSTIVE == 8, "open_empty_window");
+      mvc::open_empty_window(a.hpad[0], a.vpad[0], a.vpad[0], a.has_chroma ? a.vpad[1] : a.vpad[0],
+        a.has_chroma ? a.log_y_uv : 0, a.blk_x, a.blk_y, a.ext_w0, a.ext_h0, a.search_type, a.radius);
       a.old_vec = d_buf;
       a.out = d_buf + new_off / sizeof(int);
       RC_CHECK(cudaMemcpyAsync(d_buf, pin ? (const void *)pin : (const void *)old_vectors, old_bytes, cudaMemcpyHostToDevice, st));

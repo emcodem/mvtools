@@ -611,6 +611,10 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       a.radius = (l == 0) ? ap->pel_search : ap->search_param;
       // GroupOfPlanes::SearchMVs: the finest level only with trymanyall, and never when it is the only level
       a.try_many = (ap->try_many && (l > 0 || (ap->try_many_all && nl > 1))) ? 1 : 0;
+      static_assert(mvc_refine::S_EXHAUSTIVE == 8, "open_empty_window");
+      if (!wave && mvc::open_empty_window(a.hpad[0], a.vpad[0], a.vpad[0] >> l, a.has_chroma ? a.vpad[1] : a.vpad[0], a.log_y_uv,
+        a.bs_x, a.bs_y, a.ext_w, a.ext_h, a.search_type, a.radius))
+        a.try_many = 0;
       a.meander = ap->meander;
       a.use_global = ap->use_global;
       a.bad_sad = ap->bad_sad;

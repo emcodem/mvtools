@@ -101,6 +101,9 @@ namespace MVC_NS
             total += ((size_t)dp.d.ew * dp.d.eh * sizeof(pix) + 255) & ~(size_t)255;
           }
         }
+    // a block can end at the last sample of the last plane: the search loads whole words and the word after them (its bits
+    // are not used), up to 8 bytes past the plane
+    total += 256;
     // every element of every plane is written by the kernels below (inner area, padding, interpolation over the whole
     // extended plane), so the buffer needs no clearing
     out.block = dev_alloc(total);
