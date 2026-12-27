@@ -26,9 +26,9 @@
 // any bit depth; list order kept); the reference's own temporal matches always stay. 0 = off.
 // sigma_spatial (per plane as sigma, default = sigma) is the threshold of the group-mean slice of the
 // 3rd-dimension transform (the other slices keep sigma). min_dist > 1: members of one frame at least min_dist samples
-// apart (max(|dx|, |dy|)): same-frame candidates closer to the reference are not matched, and a non-local member
-// closer to an earlier member of its frame leaves the group; the reference's temporal matches always stay. 0 / 1 =
-// off. thSAD_dup > 0 (radius > 0): temporal matches of the reference with an 8x8 SAD against it at or below thSAD_dup
+// apart (max(|dx|, |dy|)): the centre frame's members are chosen with that spacing from 8 lists of `group` candidates;
+// a non-local member of a neighbour frame closer to an earlier member of its frame leaves the group; the reference's
+// temporal matches always stay. 0 / 1 = off. thSAD_dup > 0 (radius > 0): temporal matches of the reference with an 8x8 SAD against it at or below thSAD_dup
 // (8-bit scale; likely fallback copies of the reference in a motion-compensated input) are demoted behind every
 // other match, so they stay only while the group has room. 0 = off.
 // Final step (ref): the groups are found on ref (the basic estimate: matching, thSAD_nl, min_dist and thSAD_dup
@@ -64,7 +64,7 @@
 // coefficients kept by the hard threshold, of members * 64), BM3D_P_ref_temporal (members that are temporal matches of
 // the reference), BM3D_P_nl_same (non-local members from the reference's frame), BM3D_P_nl_other (non-local members
 // from other frames), BM3D_P_t_dup (members that are demoted temporal matches, thSAD_dup), BM3D_P_md_removed (entries
-// removed by min_dist), BM3D_P_unique (samples covered by the members, per frame of a group: unique share =
+// of neighbour frames removed by min_dist), BM3D_P_unique (samples covered by the members, per frame of a group: unique share =
 // unique / (64 * members)), BM3D_P_dist (array: members whose nearest member of the same frame is 1, 2-3, 4-7, >= 8
 // samples away). members = refs + ref_temporal + nl_same + nl_other. The picture is the same as with stats = false.
 // With the environment variable CUDABM3D_LOG set, one line per centre frame goes to stderr as well.

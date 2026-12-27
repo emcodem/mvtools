@@ -53,6 +53,9 @@ namespace mvg
   {
     const void *fn;
     const char *name;
+    // Vulkan: value of the kernel's specialization constant 6 (0..255; 0 = its default), one pipeline per value in use.
+    // CUDA: not used, the kernel tests its run-time argument instead
+    unsigned char spec = 0;
   };
 #ifdef MVG_VULKAN
 #define MVG_KERNEL(k) (::mvg::Kernel{ nullptr, #k })

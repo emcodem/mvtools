@@ -70,6 +70,8 @@ namespace mvc_slang_bm3d
       chroma ? (chroma[2] > 0.0f ? chroma[2] : chroma[0]) : 0.0f,
       chroma ? (chroma[3] > 0.0f ? chroma[3] : chroma[1]) : 0.0f };
     mvg::Kernel k;
+    // B2_SPACED: every kernel with the admission has a pipeline per class (min_dist > 1 always selects the admission)
+    const unsigned char spaced = min_dist > 1 ? 1 : 0;
     if (bref)
     {
       // one kernel per group size for every radius and search area (search strips; a tile that fits is one strip of
@@ -82,6 +84,7 @@ namespace mvc_slang_bm3d
                    : (stats ? MVG_KERNEL(k_bm3d2_bref_k16_s) : MVG_KERNEL(k_bm3d2_bref_k16));
       else
         return -4;
+      k.spec = spaced;
       const dim3 grid((nx + 7) / 8, (ny + 1) / 2);
       mvg::Args a;
       a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("src", bref_mode == 2 ? bref : src).ro("fsrc", src)
@@ -177,6 +180,7 @@ namespace mvc_slang_bm3d
       else
         return -4;
     }
+    k.spec = spaced;
     const dim3 grid((nx + 7) / 8, (ny + 1) / 2);
     mvg::Args a;
     a.rw("res_hi", res_hi).rw("res_lo", res_lo).ro("src", src);
