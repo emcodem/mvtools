@@ -19,16 +19,16 @@ mvfw style, see the bridge's name table) without changing the AviSynth call; gat
 Full text of the posts: DTL_POSTS_AND_RESULTS.md (posts 24 to 29, issue #12). DECISIONS.md and EXPERIMENTS.md have no entry on
 these ideas; the earlier steps they build on are items 2c (`min_dist`), 2f (`bm_ref`) and 2g (`bm_metric`) below.
 
-1. IN PROGRESS. Remove `bm_metric` / `bm_alpha` (post 28). Alone it only acts like a higher thSAD_nl and costs about 40 %
+1. DONE 2026-12-27 (bcb70f9). Remove `bm_metric` / `bm_alpha` (post 28). Alone it only acts like a higher thSAD_nl and costs about 40 %
    speed; the kernels go too. Decided by the user 12-22 (drop unless DTL finds a use), DTL agrees 12-25. First step: take out
    the arguments, the kernel variants and the doc rows; the default output must stay md5-identical.
-2. IN PROGRESS. `bm_ref_mode=1` with `mc_interleaved`: accept a plain `bm_ref` clip, one frame per output frame (post 29).
+2. DONE 2026-12-27 (e427268). `bm_ref_mode=1` with `mc_interleaved`: accept a plain `bm_ref` clip, one frame per output frame (post 29).
    Mode 1 reads only the centre frame of bm_ref, so today's length check forces a useless second MCompensate pass or
    duplicated frames. First step: relax the check for mode 1 and read frame n; the result must equal the interleaved form.
-3. IN PROGRESS (study). Selection with `min_dist` (issue #12 and its follow-up). The search list holds only `group` entries
-   and is checked against the reference alone, so the admission removes close neighbours without a refill and groups stay
-   small. First step: the quality study in profile\issues1227\bm3d_select (full sorted selection as the ceiling against
-   larger lists, one candidate per cell, most unique pixels first); then one kernel variant, not a set of modes.
+3. DONE 2026-12-27 (37df50d; "2c, refill" below). Selection with `min_dist` (issue #12 and its follow-up): the members now
+   come from 8 x `group` candidates. Not taken: "most unique pixels first" (EXPERIMENTS.md E11). OPEN, needs the user's
+   decision and an eye test: fill the places that stay free with refused candidates. In the study this gave +0.10 dB
+   (adaptive_thr 0) / +0.28 dB (1) over the exact hard min_dist 4, but min_dist is then a preference, not a guarantee.
 4. `nl_group_thr` + `trim_t_pow2` (posts 26, 27), after item 3. The first drops all non-local members of a group when the
    temporal members show a detail that they lack; the second drops the worst temporal member at radius 2 / 4 / 8 so that the
    Haar tree separates the two subgroups. First step: a quality study without kernel work, which also has to compare ordering
@@ -117,6 +117,15 @@ entry closer than min_dist to a member of its own frame admitted before it (refe
 matches, earlier non-local entries); no refill. Lives in the admission (`_a`) kernels; without thSAD_nl the launcher
 uses them with a SAD limit that admits everything. Stats: md_removed, unique (union of 8x8 per frame), dist (nearest
 same-frame member 1 / 2-3 / 4-7 / 8+).
+2c, refill (2026-12-27, issue #12, 37df50d): with min_dist > 1 the centre frame's members are chosen greedily from the 8
+per-thread lists of `group` candidates, with thSAD_nl and the spacing; before, the spacing was applied to the best `group`
+only. Equal distances: nearest first. Neighbour frames as before; by reading the code their lists starve the same way (not
+measured, nothing built). min_dist <= 1: output md5-identical, no speed loss; min_dist > 1 costs 0 to 4 % (1080p 16 bit, 3
+planes, RTX 5090, Vulkan). Pipeline: specialization constant, one more class of the admission kernels, only made when used.
+DTL's clip (one clip), radius 0, min_dist 4: same weak-texture detail (0.952), flat noise left 0.101 -> 0.056; radius 3:
+0.054 -> 0.045. Fuller groups filter more at the same sigma: with thSAD_nl 100 + adaptive_thr 1 the detail falls from 0.870
+to 0.810, so sigma or thSAD_nl must go down. min_dist 2 is the value to try first; the default stays 0. md_removed counts
+only the neighbour frames now. Study: profile\issues1227\bm3d_select; tests: profile\issues1227\bm3d_l16.
 2d as built: with thSAD_dup on, the spatial list and every temporal frame list are put in tiers before the merge
 (b2_tiers): entries the admission keeps (distance order), then reference-trajectory entries with SAD <= thSAD_dup
 (distance 1e30), then non-local entries that thSAD_nl will reject (2e30), then empty ones; the next frame's seeds are

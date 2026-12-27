@@ -5,6 +5,26 @@ Experiments and dead ends, newest first. Each entry is short: goal, what was tri
 folders stay where they are; this file only points to them. Choices that later work must respect go to
 `DECISIONS.md`; this file keeps the reasons and numbers behind them, and the things that did not work.
 
+## E11. CudaBM3D min_dist: other ways to choose the group (2026-12-27, study only, not built)
+
+**Goal.** With `min_dist` the groups stayed underfilled. Which selection fills them best?
+
+**Setup.** Offline model of the group selection and filter, checked against CudaBM3D (RTX 5090, 10 cases, members per group
+within 0.01). Radius 0, luma only, 5 pictures x 3 noises, min_dist 4, group 16, each selection at its own best threshold. "dB" =
+mean PSNR minus the exact greedy selection over all candidates, adaptive_thr 0 / 1.
+
+| selection | dB | full groups | why not |
+|---|---|---|---|
+| 8 thread lists of 16 | +0.003 / +0.012 | 30 % (exact: 32 %) | BUILT (37df50d) |
+| most unique pixels first, best 128 | -0.027 / -0.033 | 30 % | worse, 4 to 5 % more flat noise |
+| most unique pixels first, all candidates | -0.056 / -0.089 | 32 % | worse, 8 % more flat noise |
+| best candidate per 2x2 cell | -0.004 / -0.004 | 31 % | no gain; lists do not fit the shared memory |
+
+**Lesson.** Filling the groups matters less than expected once sigma is retuned (<= 0.05 dB on average with adaptive_thr 0);
+at a fixed sigma it is visible as flat noise. The order of equal distances has no measurable effect.
+
+**Where.** profile\issues1227\bm3d_select (RESULTS.md, tables.md).
+
 ## E10. SplatFps speed plan 2026-12-22: the steps that did not pay (2026-12-23, dropped)
 
 **Result.** Seven ideas of the plan in todo_performance.md gained nothing outside the scatter on the RTX 4060 Ti and

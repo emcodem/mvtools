@@ -2,7 +2,7 @@
 
 DTL2020's posts in GitHub discussion emcodem/mvtools#6 ("CudaBM3D non-local members issue") and issue #7, text fetched 2026-12-14 (posts 13 to 15 and issue #8: 2026-12-16; posts 16 to 20: 2026-12-20; posts 24 to 29, issue #12, discussions #11 and #13: 2026-12-27). The words are as posted; for reading, the formatting was edited: headings, list markup, code blocks and paragraph breaks added where the post had plain lines or one long paragraph (the link above each post leads to the original). Below each post: what we did and the result. Post 6 is our own reply and is not copied.
 
-Status 2026-12-27: DTL's posts of 12-23 to 12-27 added (posts 24 to 29, issue #12, discussions #11 and #13). In progress: removal of `bm_metric`, plain `bm_ref` clip for `bm_ref_mode=1`, selection study for issue #12. The order is proposed by us, not yet confirmed by the user: section "Priority order (2026-12-27)" in DTL_TODO_BM3D.md; discussions #11 and #13 are items 34 and 35 of DTL_COMMENTS_TODO.md.
+Status 2026-12-27: DTL's posts of 12-23 to 12-27 added (posts 24 to 29, issue #12, discussions #11 and #13). Done the same day, in no release yet: removal of `bm_metric`, plain `bm_ref` clip for `bm_ref_mode=1`, group selection of issue #12. The order of the rest is proposed by us, not yet confirmed by the user: section "Priority order (2026-12-27)" in DTL_TODO_BM3D.md; discussions #11 and #13 are items 34 and 35 of DTL_COMMENTS_TODO.md.
 
 Status 2026-12-20: post 20 (`sigma_spatial`, 07:25) accepted as item 2e; replies to posts 16 to 20 posted. Posts 16 to 19 queued; priority order updated in DTL_TODO_BM3D.md (user 2026-12-20). Post 16 (Multi-Scale Joint 2D-KLT 16x16 -> 8x8) is 4-D only, planned on branch mdegrain4d (variant D in the numpy gate, conditional round-2). Post 17 (`max_overlap` + overlap stats) and post 19 (`thSAD_dup` priority demotion) are bundled as items 2c and 2d in bm3d-dtl2 and go out in the next pre-release before 2b. Post 18 (`CudaMCompensate` tr > 0, center, thSAD2) is GPU parity with the CPU filter, handled on branch `cudamc-multi` (own session), commit 0464288 pushed 2026-12-20; next slang-port merge brings it here.
 
@@ -32,16 +32,16 @@ Status 2026-12-16: issue #8 (no power-of-two cut, `pow2=true` = old) and `adapti
 | [20](#post-20) | 2026-12-20 | `sigma_spatial`: own threshold for the group-mean slice m = 0 | item 2e (bundled with 2c + 2d) |
 | [21](#post-21) | 2026-12-20 | shape distortion of small details with non-local members | item 2c (`min_dist`), done 12-21 |
 | [22](#post-22) | 2026-12-20 | `min_dist` instead of `max_overlap` | done 12-21 |
-| [23](#post-23) | 2026-12-21 | `bm_ref` and shift-sensitive metrics (`bm_metric`) | both built 12-22; `bm_metric` being removed (post 28) |
+| [23](#post-23) | 2026-12-21 | `bm_ref` and shift-sensitive metrics (`bm_metric`) | both built 12-22; `bm_metric` removed 12-27 (post 28) |
 | [24](#post-24) | 2026-12-23 | 4x4 fallback for underfilled groups | proposed, after issue #12 |
 | [25](#post-25) | 2026-12-23 | will test `bm_metric`; points to issue #12 | see post 28 |
 | [26](#post-26) | 2026-12-24 | `nl_group_thr`: drop the non-local subgroup as a whole | proposed, quality study first |
 | [27](#post-27) | 2026-12-24 | `trim_t_pow2`: power-of-two temporal subgroup | proposed, with post 26 |
-| [28](#post-28) | 2026-12-25 | `bm_metric` can go; SSIM-like matching for MDegrain4D | removal in progress; matching = MDegrain4D idea |
-| [29](#post-29) | 2026-12-25 | plain `bm_ref` clip with mc_interleaved and `bm_ref_mode=1` | in progress |
+| [28](#post-28) | 2026-12-25 | `bm_metric` can go; SSIM-like matching for MDegrain4D | removed 12-27; matching = MDegrain4D idea |
+| [29](#post-29) | 2026-12-25 | plain `bm_ref` clip with mc_interleaved and `bm_ref_mode=1` | done 12-27 |
 | [issue #7](#issue-7) | 2026-12-13 | kremap=1 shifts details | fixed 12-14 |
 | [issue #8](#issue-8) | 2026-12-15 | power-of-two cut drops members | done 12-15 (no cut, pow2) |
-| [issue #12](#issue-12) | 2026-12-23 | `min_dist` leaves groups underfilled; mode for most unique pixels | selection study in progress |
+| [issue #12](#issue-12) | 2026-12-23 | `min_dist` leaves groups underfilled; mode for most unique pixels | done 12-27 (refill); most unique pixels: not taken |
 | [discussion #11](#discussion-11) | 2026-12-23 | lighting / levels compensation (`lt_comp`), fades, moving shadows | idea, DTL_COMMENTS_TODO.md item 34 |
 | [discussion #13](#discussion-13) | 2026-12-27 | MLE denoising filter with a texture library | research idea, DTL_COMMENTS_TODO.md item 35 |
 | [discussion #9](#discussion-9) | 2026-12-26 | scalers: new post exists | own session, not copied |
@@ -1638,7 +1638,7 @@ A fast way to run **zero-mean covariance / `SSIM`-based matching** inside the `b
 ### What we did and the result
 
 - Same finding as ours of 2026-12-22 (`bm_metric` 1 alone acts like a higher thSAD_nl). The user had decided on 12-22 to drop
-  it unless DTL finds a use; he agrees with the removal. 2026-12-27: removal of `bm_metric` / `bm_alpha` in progress
+  it unless DTL finds a use; he agrees with the removal. 2026-12-27: `bm_metric` / `bm_alpha` removed, bcb70f9
   (item 1 of the 2026-12-27 list in DTL_TODO_BM3D.md).
 - Part 2 (covariance / SSIM-like matching in the search): noted under the MDegrain4D ideas in DTL_TODO_BM3D.md, not planned
   for CudaBM3D.
@@ -1667,7 +1667,7 @@ When `mc_interleaved=true` and `bm_ref_mode=1`, could `CudaBM3D` accept a standa
 
 ### What we did and the result
 
-- Correct: with mode 1 only the reference block (centre frame) is read from `bm_ref`. 2026-12-27: in progress (item 2 of
+- Correct: with mode 1 only the reference block (centre frame) is read from `bm_ref`. 2026-12-27: done, e427268 (item 2 of
   the 2026-12-27 list in DTL_TODO_BM3D.md).
 
 ---
@@ -1946,9 +1946,20 @@ In **Max Unique Pixels** mode, Stage 4b can greedily admit candidates from the `
 - 2026-12-27: his analysis fits the code: the search checks `min_dist` only against the reference block, the list holds
   `group` entries, and the admission removes members that are too close to each other without a refill (noted as "no refill"
   when item 2c was built). Ties go to the first position in row order.
-- 2026-12-27: a quality study of the selection is in progress (profile\issues1227\bm3d_select), then one kernel
-  variant; item 3 of the 2026-12-27 list in DTL_TODO_BM3D.md. The follow-up (most unique pixels first) belongs to the same
-  item. Result: open.
+- 2026-12-27: quality study (profile\issues1227\bm3d_select), then built as one kernel variant (37df50d; item 3 of the
+  2026-12-27 list in DTL_TODO_BM3D.md, "2c, refill"). The centre frame's members now come from 8 lists of `group` candidates
+  instead of the best `group`. Groups with his calls on his clip (radius 0, group 16, adaptive_thr 1), share of groups with
+  1 / 2-3 / 4-7 / 8-15 / 16 members in %:
+
+  | thSAD_nl | min_dist 0 | 2 before | 2 now | 4 before | 4 now |
+  |---|---|---|---|---|---|
+  | 50 | 36/14/13/13/24 | 54/11/16/19/0 | 54/11/10/8/18 | 55/13/22/10/0 | 55/12/11/13/9 |
+  | 100 | 14/8/7/7/65 | 24/7/30/40/0 | 24/7/6/7/56 | 28/11/46/15/0 | 28/8/9/30/25 |
+
+  Groups of 1 stay: no block there passes thSAD_nl at that distance. Radius 0: same detail, about half the flat noise left;
+  radius 3: small gain. min_dist 2 is the value to try first.
+- Follow-up (most unique pixels first): not taken, 0.02 to 0.09 dB worse and 4 to 8 % more flat noise (EXPERIMENTS.md E11).
+- Open: filling the free places with refused candidates (needs the user's decision and an eye test).
 
 ---
 
