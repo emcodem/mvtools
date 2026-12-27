@@ -14,6 +14,37 @@ names"). Unnamed today: the clips after the first one in CudaMDegrain3D (`ccci`:
 without `[name]` in the registration (Sources/Interface.cpp). Give them the names the other filters use (super, mvbw,
 mvfw style, see the bridge's name table) without changing the AviSynth call; gate: fields_names.py passes.
 
+## Priority order (2026-12-27, after DTL's posts of 12-23 to 12-25 and issue #12; proposed by us, NOT yet confirmed by the user except where noted)
+
+Full text of the posts: DTL_POSTS_AND_RESULTS.md (posts 24 to 29, issue #12). DECISIONS.md and EXPERIMENTS.md have no entry on
+these ideas; the earlier steps they build on are items 2c (`min_dist`), 2f (`bm_ref`) and 2g (`bm_metric`) below.
+
+1. IN PROGRESS. Remove `bm_metric` / `bm_alpha` (post 28). Alone it only acts like a higher thSAD_nl and costs about 40 %
+   speed; the kernels go too. Decided by the user 12-22 (drop unless DTL finds a use), DTL agrees 12-25. First step: take out
+   the arguments, the kernel variants and the doc rows; the default output must stay md5-identical.
+2. IN PROGRESS. `bm_ref_mode=1` with `mc_interleaved`: accept a plain `bm_ref` clip, one frame per output frame (post 29).
+   Mode 1 reads only the centre frame of bm_ref, so today's length check forces a useless second MCompensate pass or
+   duplicated frames. First step: relax the check for mode 1 and read frame n; the result must equal the interleaved form.
+3. IN PROGRESS (study). Selection with `min_dist` (issue #12 and its follow-up). The search list holds only `group` entries
+   and is checked against the reference alone, so the admission removes close neighbours without a refill and groups stay
+   small. First step: the quality study in profile\issues1227\bm3d_select (full sorted selection as the ceiling against
+   larger lists, one candidate per cell, most unique pixels first); then one kernel variant, not a set of modes.
+4. `nl_group_thr` + `trim_t_pow2` (posts 26, 27), after item 3. The first drops all non-local members of a group when the
+   temporal members show a detail that they lack; the second drops the worst temporal member at radius 2 / 4 / 8 so that the
+   Haar tree separates the two subgroups. First step: a quality study without kernel work, which also has to compare ordering
+   the group as temporal, then non-local, alone. After item 3 because the selection changes the members it tests.
+5. 4x4 fallback for underfilled groups (post 24), after item 3: filled groups may make it unnecessary. A second sparse
+   pass with 4x4 blocks where an 8x8 group stays too small (hair, edges). First step: count with `stats=true` how many groups
+   are still underfilled after item 3, and where.
+6. Argument names under VapourSynth: the open item above, unchanged.
+
+Not in this list:
+- MDegrain4D ideas: structural (SSIM-like) matching in the search (post 28 part 2). Zero-mean covariance from
+  precomputed block mean and variance plus one dot product per candidate, with a limited penalty for the brightness difference; the
+  4-D filter could take these values from its cached DCT spectra. To be added to the plan on branch mdegrain4d.
+- Lighting compensation inside CudaBM3D (`lt_comp`, discussion #11): item 34 of DTL_COMMENTS_TODO.md, with the MAnalyse /
+  MCompensate part.
+
 ## Priority order (2026-12-20, after DTL's discussion #6 posts 16 to 19; accepted by the user 12-20)
 
 New input: discussion #6 posts 16 (2026-12-16 16:47), 17 (2026-12-16 19:10), 18 (2026-12-17 23:12), 19 (2026-12-18 09:59).
