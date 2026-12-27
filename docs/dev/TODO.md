@@ -190,24 +190,40 @@ Speed steps: todo_performance.md.
 
 ## GPU frame interface for other plugins (gpu_api, D25): input for 1.0
 
-Pushed as version 0.2 on 2026-12-27; tested on an RTX 5090 and an Intel iGPU. First user: the avslavfi project (FFmpeg
-filters), its feedback of 2026-12-27:
+Version 0.2 is in slang-port since 2026-12-27; tested on an RTX 5090 and an Intel iGPU. Feedback of its first two users, both
+FFmpeg filters that host AviSynth, 2026-12-27: avslavfi (uses it, all its AviSynth tests pass, RTX 5090 on Windows) and
+vf_avisynth (read it, has not called it yet). Order of work (proposed, not confirmed by the **User**):
 
-- Works end to end (all its AviSynth tests, all planar formats, also with `MVCUDA_CACHE_MB=1`), RTX 5090 on Windows only.
-  1080p YV12, GPU frames against the way through the CPU: one filter 402 / 295 fps, three filters 250 / 163.
-- FFmpeg has a Vulkan device of its own: per frame and direction two GPU copies and two host waits. Wished, in this order:
-  1. a timeline semaphore both devices can use, for `run` to wait on and signal (saves the host waits); open question to
-     avslavfi: one of ours, or FFmpeg's imported;
-  2. frame memory it can import (saves one copy);
-  3. a call to declare memory a plugin holds itself, for the budget.
-- A plugin cannot tell a frame of an older mvtools without this interface (up to 2026-12-24) from a picture: the output is
-  wrong without an error. Idea: a check of the mark in `mvgpu_helper.hpp` that needs no library.
-- FFmpeg on our device (it submits itself, from several threads: needs a queue of its own): not before the cause of the
-  driver resets is known. It reproduced resets with plain FFmpeg filters on the RTX 4060 Ti too (2026-12-27, driver
-  616.92); its tests are still running.
+1. GPU frames that cross between two script environments of one process. vf_avisynth has one environment per filter
+   instance and reports a crash with `MVCUDA_CACHE_MB=1`: script A = `CudaUpload().CudaTemporalSoften()`, its GPU frame goes
+   to script B = `CudaTemporalSoften().CudaDownload()`; right in one script. Repeat: C:\dev\ffmpeg_vf_avisynth\spike. Not
+   debugged. From the code: a dropped frame is made again with the environment of the consumer, which then reaches the
+   filters of the other script. The right environment alone is not enough: such a host may no longer have the old source
+   frame. Wish: `frame_ref` / `frame_unref`, a frame its holder keeps beyond one GetFrame, counted in the budget. Also: an
+   error instead of the crash, and the meaning of `env` in `remake` fixed for good.
+2. One timeline semaphore exported by us; `run` waits for and signals values the plugin passes and may return before the
+   GPU has finished. A separate, explicit way to call `run` (today nothing is left on a buffer when it returns); define what
+   `out` and the lifetime of the inputs mean then. FFmpeg's semaphore need not be imported.
+3. Frame memory a plugin can import (saves one of two copies per direction).
+4. A call to declare memory a plugin holds itself, for the budget.
+5. Small: a C version of the helper (library search, the loop around `run`), or that loop as a function of the table; in
+   the helper, a check of the frame mark that needs no library (avslavfi refuses frames of an older mvtools by it).
 
-Open here: a run on Linux (compiled only) and on the RTX 4060 Ti, when the box is free; AMD. Next release: put `gpu_api`
-into the AviSynth+ bundle.
+2 to 4 are in this order for both. Cost today: FFmpeg has a Vulkan device of its own, so two GPU copies and two host waits
+per frame and direction. avslavfi, 1080p YV12, GPU frames against the way through the CPU: one filter 402 / 295 fps, three 250 / 163.
+
+Driver resets, findings of 2026-12-27 (reported by those sessions; dumps not analysed):
+
+- RTX 4060 Ti, 616.92, 8 threads making and dropping FFmpeg Vulkan filters: the trigger was submits from several threads
+  without a lock on queues made with VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR (7 of 7 runs lost the device, with
+  a mutex 0 of 6, final fix 0 of 28). Making pipelines only on an idle device did not help there (3 of 4 lost). Driver or
+  FFmpeg at fault: unknown; relation to our resets on the RTX 5090: unknown. We do not use that flag and lock our queues:
+  keep the locks and the guard for pipeline creation.
+- RTX 5090, 17:54:55, one event 153: very likely plain FFmpeg decoding H.264 on Vulkan (git-2026-07-12), no mvtools in the
+  process.
+- FFmpeg on our device: needs a queue of its own; a lost device would take both down. Not planned.
+
+Open here: a run on Linux (compiled only) and on the RTX 4060 Ti; AMD. Next release: put `gpu_api` into the AviSynth+ bundle.
 
 ## VapourSynth / bridge
 

@@ -107,10 +107,17 @@ GPU frames can have every AviSynth+ format whose rows have at least 72 bytes (th
 - A frame can be dropped from GPU memory at any time before it is read (`MVGPU_E_GONE`): use `mvgpu::run`, and test with
   `MVCUDA_CACHE_MB=1`, where that happens all the time.
 - The record function only records: no calls into the interface, no waiting.
+- Keep GPU frames inside one script environment. In a program with several (one per FFmpeg filter instance, for example),
+  each script takes and returns normal frames: `CudaUpload()` at its start, `CudaDownload()` at its end. A dropped frame is
+  made again with the environment of the consumer, which must be the one its producer lives in. Without memory pressure a
+  chain across environments seems to work, with `MVCUDA_CACHE_MB=1` it can crash.
+- A plugin with a Vulkan device of its own, from FFmpeg for example: lock the queues around every submit. FFmpeg can make
+  queues with `VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR` and then leaves the locking to the driver; on an RTX
+  4060 Ti the device was lost that way until `lock_queue` / `unlock_queue` of `AVVulkanDeviceContext` took a real mutex.
 
 ## Limits of 0.2
 
-- One device per process.
+- One device per process, for all script environments; producers of several environments can exist side by side.
 - `run` returns when the GPU has finished: a filter with several short runs per frame waits several times. Put all passes
   of a frame into one record function.
 - No vectors: `CudaMAnalyse` clips are ordinary frames with mvtools' vector layout, not part of this interface.
