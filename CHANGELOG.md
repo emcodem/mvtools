@@ -1,5 +1,10 @@
 Change log
 - Unreleased (GPU, review fixes)
+  - Add: GPU frames for AviSynth+ plugins of other authors (gpu_api/README.md, version 0.2, experimental): they read and
+    make the GPU frames of the Cuda* filters and run their own Vulkan shaders on them, without a copy to the CPU. The
+    interface has a version of its own, independent of the GPU library API version. With helpers and an example plugin.
+  - Mod: CudaUpload and CudaDownload take every AviSynth+ format (RGB, alpha, float, YUY2, 4:1:1), for such plugins. The
+    other Cuda* filters process the same formats as before.
   - Mod: Vulkan: CudaMAnalyse with temporal predictor clips (super_przero, super_prglobal, przero_radius) stops with an
     error unless cuda_cpu_fallback = true; before, it ran every frame on the CPU without asking for it.
   - Add: VapourSynth R82 or newer: the Cuda* filters take GPU clips (std.GPUUpload, other GPU filters) directly, without a
