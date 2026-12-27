@@ -48,7 +48,8 @@
 // properties.
 //
 // bm_ref (basic step only, not with ref): a block-matching reference clip of the clip's format, size and frame count
-// (e.g. a temporally denoised version of the clip; with mc_interleaved the same interleaved layout). bm_ref_mode 1:
+// (e.g. a temporally denoised version of the clip; with mc_interleaved the same interleaved layout, in bm_ref_mode 1 also
+// a plain clip with one frame per window, as only the window's centre frame of bm_ref is read there). bm_ref_mode 1:
 // the reference block of every matching distance is read from bm_ref, the spatial and temporal candidates
 // from the clip; ranking, thSAD_nl and thSAD_dup use these distances (bm_ref block against clip blocks: no noise on the
 // reference side, so the SADs are lower than clip against clip; the reference position itself counts as distance 0,
@@ -112,6 +113,8 @@ namespace
       {
         in_[1].set(ref);
         inputs_ = 2;
+        ref_centre_only_ = mc_ && p.bm_ref == 1;
+        ref_per_window_ = ref_centre_only_ && ref->GetVideoInfo().num_frames != in_frames_;
       }
       producer_ = g.producer_register(&CudaBM3D::regen_out, this);
       ring_frame_[0].assign(win_, -1);
@@ -295,6 +298,9 @@ namespace
     // the input frame that gives output frame o its untouched planes and frame properties
     int src_index(int o) const { return mc_ ? o * win_ + p_.radius : o; }
 
+    // frame of clip k (0 source, 1 reference) for input frame f: a reference with one frame per window has the window's
+    int clip_frame(int k, int f) const { return k == 1 && ref_per_window_ ? f / win_ : f; }
+
     // the input frames clamp(f0 .. f1) of both clips into the float ring
     void ensure_frames(int cc, IScriptEnvironment *env) { ensure_range(cc - p_.radius, cc + p_.radius, env); }
     void ensure_range(int f0, int f1, IScriptEnvironment *env)
@@ -306,7 +312,7 @@ namespace
       std::vector<Need> need;
       for (int k = 0; k < inputs_; ++k)
         for (int f = clampi(f0); f <= clampi(f1); ++f)
-          if (ring_frame_[k][slot(f)] != f)
+          if (ring_frame_[k][slot(f)] != f && !(k == 1 && ref_centre_only_ && f % win_ != p_.radius))
             need.push_back({ k, f });
       for (size_t i = 0; i < need.size(); i += MVCUDA_RUN_MAX_INPUTS)
       {
@@ -319,7 +325,7 @@ namespace
           slots[j] = slot(need[i + j].f);
           // mark unknown first: a failed conversion must not leave a slot that claims a frame
           ring_frame_[refs[j]][slots[j]] = -1;
-          in.push_back(fetch(refs[j], need[i + j].f, env));
+          in.push_back(fetch(refs[j], clip_frame(refs[j], need[i + j].f), env));
         }
         ensure_ctx(env);
         const int rc = run_inputs(in.data(), m, env, [&](const unsigned long long *tokens) {
@@ -467,6 +473,9 @@ namespace
 
     GpuInput in_[2]; // the source, the reference clip (final step: ref, basic step: bm_ref)
     int inputs_ = 1; // 2: there is a reference clip
+    // mc_interleaved with bm_ref_mode 1: the kernel reads only the centre frame of a window from the reference; it is
+    // the interleaved clip's centre frame, or (per window) frame w of a clip with one frame per window w
+    bool ref_centre_only_ = false, ref_per_window_ = false;
     MvCudaBm3dParams p_;
     MvCudaFrameFormat tf_;
     const int win_;
@@ -660,9 +669,23 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
       env->ThrowError("CudaBM3D: the GPU library loaded has no \"bm_ref\"; it is of another release.");
     const VideoInfo &bv = bm_ref->GetVideoInfo();
     MvCudaFrameFormat bf;
-    if (!make_format(bv, bf) || !same_format(bf, tf) || bv.num_frames != vi.num_frames)
+    if (!make_format(bv, bf) || !same_format(bf, tf) || (!mc && bv.num_frames != vi.num_frames))
       env->ThrowError("CudaBM3D: \"bm_ref\" must have the format, size and number of frames of the clip (with "
         "mc_interleaved: the same interleaved layout).");
+    if (mc && bv.num_frames != vi.num_frames)
+    {
+      // radius >= 1 here: the two frame counts that mode 1 takes always differ
+      const int windows = vi.num_frames / (2 * p.radius + 1);
+      if (p.bm_ref == 2)
+        env->ThrowError("CudaBM3D: \"bm_ref\" has %d frames, the interleaved clip %d. bm_ref_mode=2 reads the candidates "
+          "in every frame of a window from bm_ref, so bm_ref needs the same interleaved layout (its own compensated "
+          "neighbours). Only bm_ref_mode=1 takes a clip with one frame per window (%d frames).", bv.num_frames,
+          vi.num_frames, windows);
+      if (bv.num_frames != windows)
+        env->ThrowError("CudaBM3D: \"bm_ref\" has %d frames. With mc_interleaved=true and bm_ref_mode=1 it must have %d "
+          "(one frame per window, as the output) or %d (the interleaved layout of the clip).", bv.num_frames, windows,
+          vi.num_frames);
+    }
     ref = bm_ref;
   }
   const bool stats = args[16].AsBool(false);
