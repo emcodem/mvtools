@@ -256,9 +256,10 @@ bool same_format(const FrameFormat& a, const FrameFormat& b) {
 }
 
 Kind classify(const PVideoFrame& f, const VideoInfo& vi, Header& h) {
-  // token frames are planar Y / YUV with row 0 at least as wide as the header (the library's own rule)
-  if (!vi.IsPlanar() || vi.IsRGB() || f->GetRowSize(PLANAR_Y) < static_cast<int>(sizeof(h))) return Kind::Picture;
-  std::memcpy(&h, f->GetReadPtr(PLANAR_Y), sizeof(h));
+  // the header is in the first row of Y, R (planar RGB) or the only plane (packed), when the row is wide enough
+  const int plane = vi.IsPlanar() && vi.IsRGB() ? PLANAR_R : PLANAR_Y;
+  if (f->GetRowSize(plane) < static_cast<int>(sizeof(h))) return Kind::Picture;
+  std::memcpy(&h, f->GetReadPtr(plane), sizeof(h));
   if (h.magic != kMagic) return Kind::Picture;
   return h.layout == kLayout ? Kind::Token : Kind::UnknownLayout;
 }
@@ -283,7 +284,10 @@ PVideoFrame materialize(const PVideoFrame& f, const VideoInfo& vi, int n, IScrip
                     n, reg.why().c_str());
   reg.require_single_instance(env);
   FrameFormat want;
-  if (!make_format(vi, want) || !same_format(h.format, want))
+  if (!make_format(vi, want))
+    env->ThrowError("CudaConvolution: frame %d is a GPU token frame, which CudaConvolution reads only as planar Y / YUV of 8 to 16 "
+                    "bit. Put CudaDownload() in front of it.", n);
+  if (!same_format(h.format, want))
     env->ThrowError("CudaConvolution: frame %d is a GPU token frame of another format than the clip announces.", n);
 
   PVideoFrame dst = env->NewVideoFrameP(vi, const_cast<PVideoFrame*>(&f));

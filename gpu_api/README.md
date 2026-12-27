@@ -1,28 +1,101 @@
-# GPU frames of mvtools for other plugins
+# GPU frames of mvtools for AviSynth+ plugins
 
-`mvgpu_frames.h` is the public C interface of `mvtools_gpu.dll` (`libmvtools_gpu.so`). With it a plugin outside this
+With `mvgpu_frames.h`, the public C interface of `mvtools_gpu.dll` (`libmvtools_gpu.so`), a plugin outside this
 repository reads and makes GPU frames ("token frames") and runs its own Vulkan compute shaders on them, in one chain with
 the `Cuda*` filters and without copying the picture to the CPU.
 
-**Version 0.1, experimental.** Until 1.0 every minor version may change anything and the library accepts only the exact
-version. From 1.0 on the interface only grows: a plugin built for 1.x runs with every later 1.y. It is independent of
-`MVCUDA_API_VERSION`, the private interface between the DLLs of one release.
+**Version 0.2, experimental.** Until 1.0 every minor version may change anything and the library accepts only the exact
+version: rebuild the plugin with the header of the mvtools it runs with. From 1.0 on the interface only grows: a plugin
+built for 1.x runs with every later 1.y. It is independent of `MVCUDA_API_VERSION`, the private interface between the DLLs
+of one release.
+
+**VapourSynth:** use VapourSynth's own GPU frames (R82 or newer) instead. The `Cuda*` filters take such clips and
+`CudaDownload(clip, vs_gpu=1)` returns them. See "VapourSynth GPU clips" in `Documentation/gpu.md`.
 
 | File | For |
 |---|---|
-| `mvgpu_frames.h` | the interface (C, no dependencies); the comments are the reference |
-| `mvgpu_helper.hpp` | optional C++17 helper: finds the library, repeats a run whose inputs were dropped |
-| `example/` | `ExampleGpuInvert`, a complete AviSynth+ plugin with its own CMake project |
+| `mvgpu_frames.h` | the interface (C, no dependencies); its comments are the reference |
+| `mvgpu_helper.hpp` | optional, C++17: finds the library, repeats a run whose inputs were dropped |
+| `mvgpu_avisynth.hpp` | optional, C++17: clip format, planes and frame mark for AviSynth+ |
+| `example/` | `ExampleGpuInvert`, a complete plugin with its own CMake project |
 
-## How it works
+## A filter, step by step
 
-- The plugin finds the library at run time (`mvgpu::api()`) and gets one table of functions. No linking, no import
-  library. The plugin can lie in any folder when the script loads mvtools2 or cudafilters.
-- `run` calls the plugin's record function with a `VkCommandBuffer` and the `VkBuffer`s / device addresses of the input
-  and output planes. The library does the order, the barriers around it, the submission, the wait and the lifetime. The
-  plugin sees no queue, fence or semaphore, so these can change inside the library without a new interface version.
-- GPU memory has a budget: a frame can be dropped before it is read (`MVGPU_E_GONE`). The filter that made it makes it
-  again (`remake`); every filter that makes GPU frames registers a function for that (`producer_create`).
+The quickest start is a copy of `example/invert_plugin.cpp`. Its parts, with the checks left out:
+
+**1. Constructor.** Get the interface, the clip's format, the pipelines and a producer.
+
+```cpp
+std::string why;
+api = mvgpu::api(&why);                               // null: why says it
+if (!mvgpu::format_of(vi, fmt) || !api->format_ok(&fmt)) ...   // and refuse what your shaders do not handle
+MvgpuDevice d = {}; d.size = sizeof d;
+api->device_info(&d);                                 // VkDevice, vkGetInstanceProcAddr, enabled features
+api->create_compute_pipelines(1, &info, &pipeline);   // instead of vkCreateComputePipelines
+producer = api->producer_create(remake, this);        // last: remake can be called from now on
+```
+
+**2. GetFrame.** Input as a GPU frame, run, mark the output frame.
+
+```cpp
+PVideoFrame src = child->GetFrame(n, env);
+MvgpuFrame in, out;
+int r = mvgpu::read_mark(api, fmt, src, in);          // 1: GPU frame, 0: normal picture, < 0: error
+if (r == 0)
+  mvgpu::upload(api, fmt, src, api->picture_key((IClip *)(void *)child, n), 0, 0, in);
+
+MvgpuRun run = {};
+run.size = sizeof run;
+run.in = &in; run.n_in = 1;
+run.out_format = &fmt;
+run.producer = producer; run.number = n;
+run.record = record; run.user = this;
+mvgpu::run(api, run, &out, again);                    // again(i, frame): gives input i once more when it was dropped
+
+PVideoFrame dst = env->NewVideoFrameP(vi, &src);
+mvgpu::write_mark(api, dst, out);
+return dst;
+```
+
+**3. The record function.** Bind, push, dispatch; the library has put a barrier before it and puts one after it.
+
+```cpp
+static int record(void *user, void *cb, int32_t n_in, const MvgpuImage *const *in, const MvgpuImage *out)
+{
+  for (int p = 0; p < out->format.planes; p++)
+    // in[0]->plane[p] and out->plane[p]: buffer + offset or address, pitch in bytes, width, height
+    ...vkCmdBindPipeline, vkCmdPushConstants, vkCmdDispatch
+  return 0;
+}
+```
+
+**4. The remake function.** Frame `n` once more, for a consumer that found it dropped: the same as in GetFrame, without
+the host frame. `env` is the `IScriptEnvironment *` of the consumer.
+
+**5. Destructor.** `producer_destroy` first (it waits for running remake calls), then the pipelines and buffers.
+
+In the script `CudaDownload()` makes normal frames again. The plugin can lie in any folder when the script loads mvtools2
+or cudafilters.
+
+## Formats
+
+GPU frames can have every AviSynth+ format whose rows have at least 72 bytes (the frame mark lies in the first row):
+
+| AviSynth+ | `planes` | `color` | `packing` | Planes |
+|---|---|---|---|---|
+| Y8 .. Y16, Y32 | 1 | YUV | planar | Y |
+| YUV 4:2:0, 4:2:2, 4:4:4, 4:1:1 (YV411), 4:1:0 | 3 | YUV | planar | Y, U, V |
+| YUVA | 4 | YUV | planar | Y, U, V, A |
+| planar RGB, RGBA | 3, 4 | RGB | planar | R, G, B (, A) |
+| YUY2 | 1 | YUV | YUY2 | 2 samples per pixel |
+| RGB24, RGB48 | 1 | RGB | BGR | 3 samples per pixel, bottom row first |
+| RGB32, RGB64 | 1 | RGB | BGRA | 4 samples per pixel, bottom row first |
+
+- Samples: 8 bit in 1 byte, 9 to 16 bit in the low bits of 2 bytes, 32 bit float in 4 bytes, 16 bit float in 2 bytes.
+- `MvgpuPlane::width` counts samples, in packed formats pixels. `pitch` is in bytes.
+- **The planes of RGB are R, G, B**, and the mark is in R (`PLANAR_R`). `mvgpu_avisynth.hpp` takes care of it.
+- `CudaUpload` and `CudaDownload` take all of these. The other `Cuda*` filters process only planar Y / YUV, 8 to 16 bit
+  integer, without 4:1:1 and 4:1:0, and refuse anything else with an error.
 
 ## Rules that are easy to miss
 
@@ -31,17 +104,25 @@ version. From 1.0 on the interface only grows: a plugin built for 1.x runs with 
 - Do not submit to the device's queues and do not call `vkDeviceWaitIdle`.
 - Use only device features that `device_info` reports as enabled.
 - Take `pitch` as it comes.
+- A frame can be dropped from GPU memory at any time before it is read (`MVGPU_E_GONE`): use `mvgpu::run`, and test with
+  `MVCUDA_CACHE_MB=1`, where that happens all the time.
+- The record function only records: no calls into the interface, no waiting.
 
-## Limits of 0.1
+## Limits of 0.2
 
-- Planar Y / YUV, 8 to 16 bit integer (no RGB, alpha, float), one device per process.
+- One device per process.
 - `run` returns when the GPU has finished: a filter with several short runs per frame waits several times. Put all passes
   of a frame into one record function.
 - No vectors: `CudaMAnalyse` clips are ordinary frames with mvtools' vector layout, not part of this interface.
 - Memory a plugin allocates itself is outside the library's budget.
 - Not for `mvtools_cuda` (the local CUDA reference build).
 
+## Changes
+
+- **0.2:** all AviSynth+ formats (`MvgpuFormat::packing`, `planes` 4, float, RGB, 4:1:1, 4:1:0), `mvgpu_avisynth.hpp`. The
+  functions and the struct sizes are those of 0.1.
+- **0.1:** first version: planar Y / YUV, 8 to 16 bit integer.
+
 ## Tests
 
-`vk_frames_test <library>` (built with mvtools) uses the interface as a plugin does; run it also with `MVCUDA_CACHE_MB=1`,
-where frames are dropped all the time.
+`vk_frames_test <library>` (built with mvtools) uses the interface as a plugin does; run it also with `MVCUDA_CACHE_MB=1`.

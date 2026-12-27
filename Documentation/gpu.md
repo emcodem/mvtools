@@ -173,7 +173,8 @@ untouched, so its pixels are meaningless until `CudaDownload` turns the token in
   frames through it (device frame lookup, checked download, registering their own results): `CudaConvolution.dll`
   and `nvencmv.dll` do, so `Cuda*` filters followed by `CudaConvolution` stay on the GPU without a download in
   between. For plugins of other authors there is a small C interface with its own version and a complete example, which
-  also runs their Vulkan shaders on the frames: `gpu_api/README.md` (version 0.1, experimental).
+  also runs their Vulkan shaders on the frames: `gpu_api/README.md` (AviSynth+, version 0.2,
+  experimental).
 - **Usage rule.** One rule for mvtools2 and cudafilters: a `Cuda*` function accepts normal or token frames and always
   returns token frames; given normal frames, it uploads them itself (`CudaUpload` is not needed). End the GPU part with
   `CudaDownload` (it passes normal frames of any format through unchanged), and put it in front of every filter that
@@ -188,8 +189,9 @@ untouched, so its pixels are meaningless until `CudaDownload` turns the token in
   before it is read, the filter that produced it makes it again (an uploaded picture is uploaded again), so evictions cost
   time but never change the result. The super pyramids that MAnalyse, MRecalculate and MFlowFps make on the device are
   kept with the device frame of their picture and counted in the same budget.
-- **Supported formats.** Device frames are planar Y or YUV (no RGB, no alpha), 8 to 16 bit integer, chroma subsampling 1
-  or 2 in each direction (4:2:0, 4:2:2, 4:4:4, Y only), and at least 72 bytes per luma row (the header must fit). Filters
+- **Supported formats.** The filters process planar Y or YUV (no RGB, no alpha), 8 to 16 bit integer, chroma subsampling 1
+  or 2 in each direction (4:2:0, 4:2:2, 4:4:4, Y only), and at least 72 bytes per luma row (the header must fit).
+  `CudaUpload` and `CudaDownload` take every AviSynth+ format, for GPU filters of other plugins. Filters
   that work through a lookup table (CudaLutxy, CudaKeepOnlyBobShimmerFixes, CudaQtgmcSharpLimit with `smode` 1 / 2,
   CudaQtgmcAddNoise) and CudaNNEDI3 cover 8 and 10 bit; see each filter below. Any other format is a creation error
   (or the CPU filter with `cuda_cpu_fallback`).
@@ -504,8 +506,9 @@ with `CudaDownload`.
 
 #### CudaUpload(clip)
 
-Uploads every frame to the device and returns token frames. Token frames pass through unchanged. Planar Y / YUV, 8 to 16
-bit, chroma subsampling 1 or 2 (no RGB); other formats, or no usable GPU, are a creation error (with
+Uploads every frame to the device and returns token frames. Token frames pass through unchanged. Every AviSynth+
+format with rows of at least 72 bytes; which of them the next filter processes is another matter (the `Cuda*` filters:
+planar Y / YUV, 8 to 16 bit). Narrower pictures, or no usable GPU, are a creation error (with
 `cuda_cpu_fallback` the frames pass through as normal frames).
 
 Upload is not needed: every `Cuda*` function uploads normal frames itself. Frames uploaded by `CudaUpload` can be made

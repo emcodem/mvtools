@@ -4,6 +4,7 @@
 #include "mvgpu_frames.h"
 
 #include "mvcuda.h"
+#include "mvcuda_internal.h"
 #include "mvg_vk_ext.h"
 
 #include <algorithm>
@@ -26,31 +27,42 @@ namespace
 
   thread_local bool t_recording = false; // inside a record function
 
+  int per_pixel(int packing) { return packing == MVGPU_PACKING_YUY2 ? 2 : packing == MVGPU_PACKING_BGR ? 3 : packing == MVGPU_PACKING_BGRA ? 4 : 0; }
+
   bool to_private(const MvgpuFormat &a, MvCudaFrameFormat &f)
   {
-    if (a.width <= 0 || a.height <= 0 || (a.planes != 1 && a.planes != 3) || a.color != MVGPU_COLOR_YUV ||
-        a.sample_type != MVGPU_SAMPLE_UINT || a.bits < 8 || a.bits > 16 || a.bytes != (a.bits > 8 ? 2 : 1) ||
-        a.reserved[0] || a.reserved[1] || a.reserved[2])
+    const bool rgb = a.color == MVGPU_COLOR_RGB, flt = a.sample_type == MVGPU_SAMPLE_FLOAT, chroma = a.planes >= 3;
+    if (a.packing < 0 || a.packing > MVGPU_PACKING_BGRA || (!rgb && a.color != MVGPU_COLOR_YUV) ||
+        (!flt && a.sample_type != MVGPU_SAMPLE_UINT) || a.bits < 8 || a.bits > 32 || a.reserved[0] || a.reserved[1] ||
+        (chroma && (a.sub_x < 0 || a.sub_x > 2 || a.sub_y < 0 || a.sub_y > 2)))
       return false;
-    if (a.planes == 3 && (a.sub_x < 0 || a.sub_x > 1 || a.sub_y < 0 || a.sub_y > 1 || (a.width >> a.sub_x) < 1 ||
-          (a.height >> a.sub_y) < 1))
-      return false;
-    f = { a.width, a.height, a.planes, a.bytes, a.bits, a.planes == 3 ? 1 << a.sub_x : 1, a.planes == 3 ? 1 << a.sub_y : 1 };
-    return true;
+    f = { a.width, a.height, a.planes, a.bytes,
+      a.bits | (flt ? MVCUDA_FMT_FLOAT : 0) | (rgb ? MVCUDA_FMT_RGB : 0) | MVCUDA_FMT_PACKED(per_pixel(a.packing)),
+      chroma ? 1 << a.sub_x : 1, chroma ? 1 << a.sub_y : 1 };
+    return mvc::valid_any_format(f);
   }
   MvgpuFormat to_public(const MvCudaFrameFormat &f)
   {
+    const int n = MVCUDA_FMT_PER_PIXEL(f.bits_per_sample);
+    const auto shift = [&](int ratio) { return f.planes < 3 ? 0 : ratio == 4 ? 2 : ratio == 2 ? 1 : 0; };
     MvgpuFormat a = {};
     a.width = f.width;
     a.height = f.height;
     a.planes = f.planes;
-    a.color = MVGPU_COLOR_YUV;
-    a.sample_type = MVGPU_SAMPLE_UINT;
-    a.bits = f.bits_per_sample;
+    a.color = f.bits_per_sample & MVCUDA_FMT_RGB ? MVGPU_COLOR_RGB : MVGPU_COLOR_YUV;
+    a.sample_type = f.bits_per_sample & MVCUDA_FMT_FLOAT ? MVGPU_SAMPLE_FLOAT : MVGPU_SAMPLE_UINT;
+    a.bits = MVCUDA_FMT_BITS(f.bits_per_sample);
     a.bytes = f.bytes_per_sample;
-    a.sub_x = f.planes == 3 && f.x_ratio_uv == 2;
-    a.sub_y = f.planes == 3 && f.y_ratio_uv == 2;
+    a.sub_x = shift(f.x_ratio_uv);
+    a.sub_y = shift(f.y_ratio_uv);
+    a.packing = n == 2 ? MVGPU_PACKING_YUY2 : n == 3 ? MVGPU_PACKING_BGR : n == 4 ? MVGPU_PACKING_BGRA : MVGPU_PACKING_PLANAR;
     return a;
+  }
+  // bytes per row of plane p
+  size_t row_bytes_of(const MvCudaFrameFormat &f, int p)
+  {
+    return (size_t)(p == 1 || p == 2 ? f.width / f.x_ratio_uv : f.width) * f.bytes_per_sample *
+      std::max(1, MVCUDA_FMT_PER_PIXEL(f.bits_per_sample));
   }
   MvgpuFrame to_public(const MvCudaTokenHeader &h)
   {
@@ -135,7 +147,7 @@ namespace
   int format_ok(const MvgpuFormat *format)
   {
     MvCudaFrameFormat f;
-    return format && to_private(*format, f) && (size_t)f.width * f.bytes_per_sample >= sizeof(MvCudaTokenHeader);
+    return format && to_private(*format, f) && row_bytes_of(f, 0) >= sizeof(MvCudaTokenHeader);
   }
 
   int frame_read(const void *row, size_t row_bytes, MvgpuFrame *out)
@@ -164,14 +176,13 @@ namespace
   }
 
   // host planes as the private API takes them: int pitches, at least a row each
-  bool host_planes(const MvCudaFrameFormat &f, const void *const *planes, const ptrdiff_t *pitches, const void *p[3], int pitch[3])
+  bool host_planes(const MvCudaFrameFormat &f, const void *const *planes, const ptrdiff_t *pitches, const void *p[4], int pitch[4])
   {
     if (!planes || !pitches)
       return false;
     for (int i = 0; i < f.planes; i++)
     {
-      const ptrdiff_t row = (ptrdiff_t)(i ? f.width / f.x_ratio_uv : f.width) * f.bytes_per_sample;
-      if (!planes[i] || pitches[i] < row || pitches[i] > 0x7fffffff)
+      if (!planes[i] || pitches[i] < (ptrdiff_t)row_bytes_of(f, i) || pitches[i] > 0x7fffffff)
         return false;
       p[i] = planes[i];
       pitch[i] = (int)pitches[i];
@@ -184,8 +195,8 @@ namespace
   {
     return guarded([&] {
       MvCudaFrameFormat f;
-      const void *p[3] = {};
-      int pitch[3] = {};
+      const void *p[4] = {};
+      int pitch[4] = {};
       if (!format || !out || !to_private(*format, f) || !host_planes(f, planes, pitches, p, pitch))
         return MVGPU_E_ARG;
       MvCudaTokenHeader h = {};
@@ -200,11 +211,11 @@ namespace
   {
     return guarded([&] {
       MvCudaFrameFormat f;
-      const void *p[3] = {};
-      int pitch[3] = {};
+      const void *p[4] = {};
+      int pitch[4] = {};
       if (!frame || !format || !to_private(*format, f) || !host_planes(f, planes, pitches, p, pitch))
         return MVGPU_E_ARG;
-      void *const dst[3] = { const_cast<void *>(p[0]), const_cast<void *>(p[1]), const_cast<void *>(p[2]) };
+      void *const dst[4] = { const_cast<void *>(p[0]), const_cast<void *>(p[1]), const_cast<void *>(p[2]), const_cast<void *>(p[3]) };
       return mvcuda_frame_download_checked(frame->id, &f, dst, pitch);
     });
   }
@@ -312,23 +323,23 @@ namespace
   }
 
   // ---- run -----------------------------------------------------------------------------------------------------------------
-  bool image(const MvCudaFrameFormat &f, const void *const plane[3], const int pitch[3], MvgpuImage &m)
+  bool image(const mvc::DevFrame &f, MvgpuImage &m)
   {
     m = {};
-    m.format = to_public(f);
-    for (int i = 0; i < f.planes; i++)
+    m.format = to_public(f.f);
+    for (int i = 0; i < f.f.planes; i++)
     {
       core::Buf b;
       size_t off = 0;
-      if (!core::find(plane[i], b, off))
+      if (!core::find(f.plane[i], b, off))
         return false;
       MvgpuPlane &p = m.plane[i];
       p.buffer = b.buffer;
       p.offset = off;
-      p.address = (uint64_t)(uintptr_t)plane[i];
-      p.pitch = (uint32_t)pitch[i];
-      p.width = (uint32_t)(i ? f.width / f.x_ratio_uv : f.width);
-      p.height = (uint32_t)(i ? f.height / f.y_ratio_uv : f.height);
+      p.address = (uint64_t)(uintptr_t)f.plane[i];
+      p.pitch = (uint32_t)f.pitch[i];
+      p.width = (uint32_t)f.w[i];
+      p.height = (uint32_t)f.h[i];
       p.size = ((uint64_t)p.pitch * p.height + 15) & ~15ull; // (a frame's planes are padded to 256 bytes)
       if (off + p.size > b.size)
         return false;
@@ -337,27 +348,21 @@ namespace
   }
 
   // (on the library's submitter thread)
-  int run_thunk(void *user, void *stream, int n_in, const void *const *in_planes, const int *in_pitch,
-    const MvCudaFrameFormat *in_fmt, void *const *out_planes, const int *out_pitch)
+  int record(const MvgpuRun &r, cudaStream_t stream, const mvc::DevFrame *const *frames, const mvc::DevFrame *dst)
   {
-    const MvgpuRun &r = *(const MvgpuRun *)user;
     try
     {
       MvgpuImage in[MVCUDA_FRAME_RUN_MAX], out;
       const MvgpuImage *pin[MVCUDA_FRAME_RUN_MAX] = {};
-      for (int i = 0; i < n_in; i++)
+      for (int i = 0; i < r.n_in; i++)
       {
-        if (!image(in_fmt[i], in_planes + i * 3, in_pitch + i * 3, in[i]))
+        if (!image(*frames[i], in[i]))
           return MVGPU_E_DEVICE;
         pin[i] = &in[i];
       }
-      if (r.out_format)
-      {
-        MvCudaFrameFormat f;
-        if (!to_private(*r.out_format, f) || !image(f, out_planes, out_pitch, out))
-          return MVGPU_E_DEVICE;
-      }
-      return core::stream_record((cudaStream_t)stream, [&](void *cb) {
+      if (dst && !image(*dst, out))
+        return MVGPU_E_DEVICE;
+      return core::stream_record(stream, [&](void *cb) {
         struct Mark
         {
           Mark() { t_recording = true; }
@@ -365,7 +370,7 @@ namespace
         } mark;
         try
         {
-          const int rc = r.record(r.user, cb, n_in, pin, r.out_format ? &out : nullptr);
+          const int rc = r.record(r.user, cb, r.n_in, pin, dst ? &out : nullptr);
           return rc < 0 ? MVGPU_E_ARG : rc; // negative codes are the library's
         }
         catch (...)
@@ -391,8 +396,8 @@ namespace
       for (int i = 0; i < r->n_in; i++)
         tok[i] = r->in[i].id;
       MvCudaTokenHeader h = {};
-      const int rc = mvcuda_frame_run(tok, r->n_in, r->out_format ? &f : nullptr, r->producer, r->number, run_thunk,
-        const_cast<MvgpuRun *>(r), &h);
+      const int rc = mvc::frame_run(tok, r->n_in, r->out_format ? &f : nullptr, r->producer, r->number,
+        [&](cudaStream_t st, const mvc::DevFrame *const *in, const mvc::DevFrame *dst) { return record(*r, st, in, dst); }, &h);
       if (rc == 0 && r->out_format)
         *out = to_public(h);
       return rc;

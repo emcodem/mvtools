@@ -3,12 +3,12 @@
  * This header is all a plugin needs. It has its own version and nothing to do with MVCUDA_API_VERSION (mvcuda.h), the
  * private interface between the DLLs of one mvtools release, which changes with nearly every release.
  *
- * STATUS: version 0.1, EXPERIMENTAL. While the major version is 0, any minor version may change anything, and the
+ * STATUS: version 0.2, EXPERIMENTAL. While the major version is 0, any minor version may change anything, and the
  * library accepts only the exact version. From 1.0 on: functions are only added at the end of MvgpuApi, structs only
  * grow at the end or use their reserved fields, and a plugin built for 1.x runs with every library 1.y, y >= x.
  *
- * What a GPU frame is: an ordinary frame of the host (AviSynth+, VapourSynth) of the announced format, whose first plane
- * begins with a small mark instead of the picture. The picture is in GPU memory, held by the library. frame_read finds
+ * What a GPU frame is: an ordinary AviSynth+ frame of the announced format, whose plane 0 (as MvgpuFormat orders the
+ * planes) begins with a small mark instead of the picture. The picture is in GPU memory, held by the library. frame_read finds
  * the mark, frame_write writes it. Never look at its bytes: their layout is private.
  *
  * What a plugin does in its GetFrame:
@@ -36,7 +36,7 @@ extern "C"
 #endif
 
 #define MVGPU_MAKE_VERSION(major, minor) (((uint32_t)(major) << 16) | (uint32_t)(minor))
-#define MVGPU_VERSION MVGPU_MAKE_VERSION(0, 1)
+#define MVGPU_VERSION MVGPU_MAKE_VERSION(0, 2)
 
 /* results: 0 is success; frame_read also returns 1 */
 #define MVGPU_OK 0
@@ -48,23 +48,31 @@ extern "C"
 #define MVGPU_E_NESTED -8    /* called from inside a record function */
 #define MVGPU_E_UNKNOWN -9   /* frame_read: a GPU frame of a library with another frame mark: neither picture nor readable */
 
-/* sample types. 0.1 holds planar Y and YUV, 8 to 16 bit unsigned; format_ok tells */
-#define MVGPU_SAMPLE_UINT 0
-#define MVGPU_SAMPLE_FLOAT 1 /* reserved: not supported by 0.1 */
-/* colour families */
-#define MVGPU_COLOR_YUV 0 /* also Y only (planes 1) */
-#define MVGPU_COLOR_RGB 1 /* reserved: not supported by 0.1 */
+/* The formats: all of AviSynth+. The library only stores them: which ones a plugin processes is its own choice. mvtools' own
+ * Cuda* filters take planar Y / YUV, 8 to 16 bit integer, subsampling 0 or 1; CudaUpload and CudaDownload take all.
+ *   planes 1: Y.   planes 3: Y, U, V or R, G, B.   planes 4: the same and alpha (full size).
+ *   packed (planes 1): YUY2 (8 bit), BGR and BGRA (8 or 16 bit; the host's rows, so bottom row first).
+ * mvgpu_avisynth.hpp makes an MvgpuFormat of a VideoInfo. */
+#define MVGPU_SAMPLE_UINT 0  /* 8 to 32 bit, in the low bits of 1, 2 or 4 bytes */
+#define MVGPU_SAMPLE_FLOAT 1 /* 32 bit, or 16 bit (half) */
+#define MVGPU_COLOR_YUV 0    /* also Y only */
+#define MVGPU_COLOR_RGB 1
+#define MVGPU_PACKING_PLANAR 0
+#define MVGPU_PACKING_YUY2 1 /* Y U Y V: 2 samples per pixel, even width */
+#define MVGPU_PACKING_BGR 2  /* RGB24, RGB48: 3 samples per pixel */
+#define MVGPU_PACKING_BGRA 3 /* RGB32, RGB64: 4 samples per pixel */
 
 typedef struct MvgpuFormat
 {
-  int32_t width, height; /* of plane 0, in samples */
-  int32_t planes;        /* 1 or 3 */
+  int32_t width, height; /* of plane 0, in samples; packed formats: in pixels */
+  int32_t planes;        /* 1, 3 or 4 */
   int32_t color;         /* MVGPU_COLOR_* */
   int32_t sample_type;   /* MVGPU_SAMPLE_* */
-  int32_t bits;          /* 8..16; samples of more than 8 bit are in the low bits of 16-bit words */
-  int32_t bytes;         /* per sample: 1 or 2 */
-  int32_t sub_x, sub_y;  /* chroma subsampling as shifts: 4:2:0 is 1, 1; 4:2:2 is 1, 0; 4:4:4 is 0, 0 */
-  int32_t reserved[3];   /* 0 */
+  int32_t bits;          /* per sample */
+  int32_t bytes;         /* per sample: 1 (8 bit), 2 (9..16) or 4 (17..32) */
+  int32_t sub_x, sub_y;  /* chroma subsampling as shifts, 0..2: 4:2:0 is 1, 1; 4:2:2 is 1, 0; 4:1:1 is 2, 0; 4:4:4 is 0, 0 */
+  int32_t packing;       /* MVGPU_PACKING_*; not planar: planes is 1 */
+  int32_t reserved[2];   /* 0 */
 } MvgpuFormat;
 
 /* A GPU frame by name. Copy it freely: it holds no reference (pin does). */
@@ -83,9 +91,9 @@ typedef struct MvgpuPlane
   uint64_t offset;        /* of the plane in the buffer: a multiple of minStorageBufferOffsetAlignment and of 16 */
   uint64_t address;       /* device address of the plane (the offset is included) */
   uint64_t size;          /* bytes that may be accessed from offset on: at least pitch * height rounded up to 16 */
-  uint32_t pitch;         /* bytes from row to row, a multiple of format.bytes. Use it: it need not be width * bytes,
+  uint32_t pitch;         /* bytes from row to row, a multiple of format.bytes. Use it: it need not be the row's size,
                              nor a multiple of 4 */
-  uint32_t width, height; /* of the plane, in samples */
+  uint32_t width, height; /* of the plane, in samples; packed formats: in pixels */
   uint32_t reserved;
 } MvgpuPlane;
 
@@ -161,7 +169,7 @@ typedef struct MvgpuApi
   /* 1: GPU frames can have this format, 0: not. Also 0 when the first row is too short for the frame mark. */
   int (*format_ok)(const MvgpuFormat *format);
 
-  /* row: the first row of plane 0 of a host frame. 1: a GPU frame, *out is filled; 0: a normal picture;
+  /* row: the first row in memory of plane 0 of a host frame (planar RGB: R). 1: a GPU frame, *out is filled; 0: a normal picture;
    * MVGPU_E_UNKNOWN. Needs no GPU. */
   int (*frame_read)(const void *row, size_t row_bytes, MvgpuFrame *out);
   /* Turns a host frame into the GPU frame *frame: writes the mark, nothing else. */

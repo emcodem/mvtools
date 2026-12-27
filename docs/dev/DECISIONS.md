@@ -6,7 +6,7 @@ done, `ARCHITECTURE.md` summarises the design; this file is the short
 list of choices that later work must respect or consciously revisit. Status: **decided**, **open** (needs a decision),
 **superseded** (with a pointer).
 
-## D25. A separate, small interface for plugins of other authors (2026-12-27, version 0.1 for trial)
+## D25. A separate, small interface for plugins of other authors (2026-12-27, version 0.2 for trial)
 
 The user wants external plugins that work on mvtools' GPU frames and do not break with every release.
 `MVCUDA_API_VERSION` cannot give that: it covers every filter's private entry points and rises with most of them. So
@@ -14,6 +14,8 @@ there is a second interface, `gpu_api/mvgpu_frames.h`, with its own version, for
 Choices: the plugin records into a command buffer of ours (no shared queue, no exported memory or semaphores): order,
 wait and lifetime stay private and can change. One Vulkan device, ours. Pipelines are made through the interface because
 of the driver resets of December 2026. No CUDA. Exact version match while it is 0.x.
+Formats: all of AviSynth+ (user decision), stored but not processed by our filters. No licence text of its own (user decision).
+AviSynth+ only: plugins for VapourSynth use the GPU frames of R82 (user decision); our filters read and return those.
 Rules out: putting filter functions into this interface, and freezing 1.0 before one or two real plugins have used it.
 
 ## D24. SplatFps: the single plane q between `k_dfd` and the refinement is not merged (2026-12-24, decided)

@@ -225,9 +225,9 @@ namespace mvc
   struct DevFrame
   {
     MvCudaFrameFormat f = {};
-    void *plane[3] = {};
-    int w[3] = {}, h[3] = {};   // plane sizes in samples
-    size_t pitch[3] = {};       // bytes per row
+    void *plane[4] = {};
+    int w[4] = {}, h[4] = {};   // plane sizes in samples (packed formats: pixels)
+    size_t pitch[4] = {};       // bytes per row
     size_t bytes = 0;           // total device bytes
     bool upload = false;        // buffer from up_alloc (frame_alloc(f, true)), else from pipe_alloc
     cudaEvent_t up_done = nullptr; // filled from the host: recorded on the upload stream after the copy (null: see seq)
@@ -244,7 +244,11 @@ namespace mvc
   };
   // nullptr on failure or bad format; upload: the buffer comes from up_alloc (for frames filled from the host)
   std::shared_ptr<DevFrame> frame_alloc(const MvCudaFrameFormat &f, bool upload = false);
+  bool valid_any_format(const MvCudaFrameFormat &f); // what frame_alloc takes: also the formats of MVCUDA_FMT_*
   void frame_put(const std::shared_ptr<DevFrame> &fr, unsigned long long producer, int frame, MvCudaTokenHeader &out);
+  // mvcuda_frame_run with the frames themselves: fn(stream, inputs, output or nullptr)
+  int frame_run(const unsigned long long *in_tokens, int n_in, const MvCudaFrameFormat *out_fmt, unsigned long long producer,
+    int frame, const std::function<int(cudaStream_t, const DevFrame *const *, const DevFrame *)> &fn, MvCudaTokenHeader *out);
   std::shared_ptr<DevFrame> frame_get(unsigned long long token);            // nullptr when gone
   // counts bytes of data kept with a frame (its sub-pel planes) in the registry budget while the frame is registered
   void frame_account_extra(DevFrame &fr, size_t bytes);

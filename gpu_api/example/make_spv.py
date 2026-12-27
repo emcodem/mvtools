@@ -3,7 +3,7 @@ import pathlib, struct, subprocess, sys, tempfile
 
 here = pathlib.Path(__file__).parent
 out = ["// made by make_spv.py from invert.slang", "#pragma once", "#include <cstdint>", ""]
-for entry in ("invert8", "invert16"):
+for entry in ("invert8", "invert16", "invert32f"):
     with tempfile.TemporaryDirectory() as t:
         spv = pathlib.Path(t) / "a.spv"
         subprocess.run([sys.argv[1], str(here / "invert.slang"), "-target", "spirv", "-profile", "spirv_1_5", "-O3",

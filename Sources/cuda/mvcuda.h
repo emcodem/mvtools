@@ -405,6 +405,16 @@ typedef struct
   int x_ratio_uv, y_ratio_uv; // chroma subsampling (1 or 2); ignored for planes == 1
 } MvCudaFrameFormat;
 
+// Formats that the filters of this library do not process, only frames of other plugins have (mvgpu_frames.h): upload,
+// download and mvcuda_frame_run hold them too. The struct keeps its size; what is new is in bits_per_sample above the
+// bits (MVCUDA_FMT_BITS), so that a filter that compares or checks formats refuses them. Also new: planes 4 (alpha last),
+// 4 bytes per sample, ratios of 4.
+#define MVCUDA_FMT_BITS(b) ((b) & 0xff)
+#define MVCUDA_FMT_FLOAT 0x100              // floating point samples (16 or 32 bit)
+#define MVCUDA_FMT_RGB 0x200                // planes R, G, B (, A), or packed RGB
+#define MVCUDA_FMT_PACKED(n) ((n) << 12)    // one plane with n samples per pixel (2: YUY2, 3 / 4: BGR / BGRA)
+#define MVCUDA_FMT_PER_PIXEL(b) (((b) >> 12) & 7) // n, 0: planar
+
 typedef struct
 {
   unsigned long long magic;    // MVCUDA_TOKEN_MAGIC

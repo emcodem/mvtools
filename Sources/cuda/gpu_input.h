@@ -182,6 +182,51 @@ namespace gpuin
     return picture_format(vi, true, f) && (size_t)vi.width * f.bytes_per_sample >= sizeof(MvCudaTokenHeader);
   }
 
+  // every format of AviSynth+, for the filters that only carry frames (CudaUpload, CudaDownload): what other plugins'
+  // frames can have too (MVCUDA_FMT_*)
+  inline bool make_any_format(const VideoInfo &vi, MvCudaFrameFormat &f)
+  {
+    if (make_format(vi, f))
+      return true;
+    std::memset(&f, 0, sizeof(f));
+    if (!vi.HasVideo())
+      return false;
+    f.width = vi.width;
+    f.height = vi.height;
+    f.planes = 1;
+    f.x_ratio_uv = f.y_ratio_uv = 1;
+    f.bytes_per_sample = vi.ComponentSize();
+    f.bits_per_sample = vi.BitsPerComponent();
+    int per_pixel = 1;
+    if (vi.IsYUY2())
+      per_pixel = 2;
+    else if (!vi.IsPlanar())
+      per_pixel = vi.NumComponents();
+    if (per_pixel > 1)
+      f.bits_per_sample |= MVCUDA_FMT_PACKED(per_pixel);
+    else
+    {
+      if (vi.IsFloat16() || f.bytes_per_sample == 4)
+        f.bits_per_sample |= MVCUDA_FMT_FLOAT;
+      f.planes = vi.IsY() ? 1 : vi.IsYUVA() || vi.IsPlanarRGBA() ? 4 : 3;
+      if (f.planes >= 3 && !vi.IsRGB())
+      {
+        f.x_ratio_uv = 1 << vi.GetPlaneWidthSubsampling(PLANAR_U);
+        f.y_ratio_uv = 1 << vi.GetPlaneHeightSubsampling(PLANAR_U);
+      }
+    }
+    if (vi.IsRGB())
+      f.bits_per_sample |= MVCUDA_FMT_RGB;
+    return (size_t)vi.width * f.bytes_per_sample * per_pixel >= sizeof(MvCudaTokenHeader);
+  }
+
+  // AviSynth's name of plane p of a device frame
+  inline int plane_id(const MvCudaFrameFormat &f, int p)
+  {
+    static const int rgb[3] = { PLANAR_R, PLANAR_G, PLANAR_B };
+    return p == 3 ? PLANAR_A : (f.bits_per_sample & MVCUDA_FMT_RGB) && f.planes >= 3 ? rgb[p] : g_planes[p];
+  }
+
   inline bool same_format(const MvCudaFrameFormat &a, const MvCudaFrameFormat &b)
   {
     return a.width == b.width && a.height == b.height && a.planes == b.planes && a.bytes_per_sample == b.bytes_per_sample
@@ -199,13 +244,14 @@ namespace gpuin
 
   inline bool read_token(const PVideoFrame &f, const VideoInfo &vi, MvCudaTokenHeader &h)
   {
-    return vi.IsPlanar() && !vi.IsRGB() && read_token(f->GetReadPtr(PLANAR_Y), f->GetRowSize(PLANAR_Y), h);
+    const int p = vi.IsPlanar() && vi.IsRGB() ? PLANAR_R : PLANAR_Y; // (packed formats: PLANAR_Y is their only plane)
+    return read_token(f->GetReadPtr(p), f->GetRowSize(p), h);
   }
 
   // only the header is written: a token frame costs no memory traffic beyond it
   inline void write_token(PVideoFrame &dst, const MvCudaTokenHeader &h)
   {
-    std::memcpy(dst->GetWritePtr(PLANAR_Y), &h, sizeof(h));
+    std::memcpy(dst->GetWritePtr(plane_id(h.format, 0)), &h, sizeof(h));
   }
 
   // a new frame with the frame properties of src, where the host has them
@@ -220,15 +266,15 @@ namespace gpuin
   // samples around the picture
   struct HostPlanes
   {
-    const void *ptr[3] = {};
-    int pitch[3] = {};
+    const void *ptr[4] = {};
+    int pitch[4] = {};
     HostPlanes() = default;
     HostPlanes(const PVideoFrame &f, const MvCudaFrameFormat &fmt, int hpad = 0, int vpad = 0)
     {
       for (int p = 0; p < fmt.planes; p++)
       {
-        pitch[p] = f->GetPitch(g_planes[p]);
-        ptr[p] = f->GetReadPtr(g_planes[p]) + (ptrdiff_t)(vpad / (p ? fmt.y_ratio_uv : 1)) * pitch[p]
+        pitch[p] = f->GetPitch(plane_id(fmt, p));
+        ptr[p] = f->GetReadPtr(plane_id(fmt, p)) + (ptrdiff_t)(vpad / (p ? fmt.y_ratio_uv : 1)) * pitch[p]
           + (ptrdiff_t)(hpad / (p ? fmt.x_ratio_uv : 1)) * fmt.bytes_per_sample;
       }
     }

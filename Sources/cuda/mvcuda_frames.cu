@@ -279,6 +279,26 @@ namespace mvc
         && (f.planes == 1 || ((f.x_ratio_uv == 1 || f.x_ratio_uv == 2) && (f.y_ratio_uv == 1 || f.y_ratio_uv == 2)
           && f.width % f.x_ratio_uv == 0 && f.height % f.y_ratio_uv == 0));
     }
+
+    // the formats only other plugins' frames have (MVCUDA_FMT_*)
+    bool valid_foreign_format(const MvCudaFrameFormat &f)
+    {
+      const int bits = MVCUDA_FMT_BITS(f.bits_per_sample), n = MVCUDA_FMT_PER_PIXEL(f.bits_per_sample);
+      const bool flt = (f.bits_per_sample & MVCUDA_FMT_FLOAT) != 0, rgb = (f.bits_per_sample & MVCUDA_FMT_RGB) != 0;
+      if (f.width <= 0 || f.height <= 0 || (f.bits_per_sample & ~(0xff | MVCUDA_FMT_FLOAT | MVCUDA_FMT_RGB | MVCUDA_FMT_PACKED(7))))
+        return false;
+      if (flt ? (bits != 16 && bits != 32) : (bits < 8 || bits > 32))
+        return false;
+      if (f.bytes_per_sample != (bits <= 8 ? 1 : bits <= 16 ? 2 : 4))
+        return false;
+      if (n)
+        return f.planes == 1 && !flt && (bits == 8 || bits == 16) && (rgb ? n == 3 || n == 4 : n == 2 && bits == 8 && f.width % 2 == 0);
+      if (f.planes == 1)
+        return !rgb;
+      const auto ratio = [](int r) { return r == 1 || r == 2 || r == 4; };
+      return (f.planes == 3 || f.planes == 4) && ratio(f.x_ratio_uv) && ratio(f.y_ratio_uv) && f.width % f.x_ratio_uv == 0
+        && f.height % f.y_ratio_uv == 0 && (!rgb || (f.x_ratio_uv == 1 && f.y_ratio_uv == 1));
+    }
   }
 
   namespace
@@ -980,19 +1000,23 @@ namespace mvc
       pipe_free(plane[0], bytes); // one buffer for all planes
   }
 
+  bool valid_any_format(const MvCudaFrameFormat &f) { return valid_format(f) || valid_foreign_format(f); }
+
   std::shared_ptr<DevFrame> frame_alloc(const MvCudaFrameFormat &f, bool upload)
   {
-    if (!valid_format(f) || !use_device())
+    if (!valid_any_format(f) || !use_device())
       return nullptr;
     auto fr = std::make_shared<DevFrame>();
     fr->f = f;
     // one buffer, planes at 256-byte aligned offsets: a frame moves in one copy
-    size_t off[3] = {}, total = 0;
+    size_t off[4] = {}, total = 0;
+    const int per_pixel = std::max(1, MVCUDA_FMT_PER_PIXEL(f.bits_per_sample));
     for (int p = 0; p < f.planes; p++)
     {
-      fr->w[p] = p == 0 ? f.width : f.width / f.x_ratio_uv;
-      fr->h[p] = p == 0 ? f.height : f.height / f.y_ratio_uv;
-      fr->pitch[p] = (size_t)fr->w[p] * f.bytes_per_sample;
+      const bool chroma = p == 1 || p == 2; // (plane 3 is alpha: full size)
+      fr->w[p] = chroma ? f.width / f.x_ratio_uv : f.width;
+      fr->h[p] = chroma ? f.height / f.y_ratio_uv : f.height;
+      fr->pitch[p] = (size_t)fr->w[p] * f.bytes_per_sample * per_pixel;
       off[p] = total;
       total += (fr->pitch[p] * (size_t)fr->h[p] + 255) & ~(size_t)255;
     }
@@ -1161,8 +1185,8 @@ namespace
     const bool up = host_src != nullptr;
     struct Planes
     {
-      void *dev[3];
-      size_t pitch[3], h[3], off[3]; // off: offset in the frame buffer (frame_alloc), also in the staging buffer
+      void *dev[4];
+      size_t pitch[4], h[4], off[4]; // off: offset in the frame buffer (frame_alloc), also in the staging buffer
       int n;
     } pl = {};
     pl.n = fr.f.planes;
@@ -1408,64 +1432,78 @@ extern "C" int mvcuda_frame_download_checked(unsigned long long token, const MvC
   const MvCudaFrameFormat &f = fr->f;
   if (f.width != expect->width || f.height != expect->height || f.planes != expect->planes
     || f.bytes_per_sample != expect->bytes_per_sample || f.bits_per_sample != expect->bits_per_sample
-    || (f.planes == 3 && (f.x_ratio_uv != expect->x_ratio_uv || f.y_ratio_uv != expect->y_ratio_uv)))
+    || (f.planes >= 3 && (f.x_ratio_uv != expect->x_ratio_uv || f.y_ratio_uv != expect->y_ratio_uv)))
     return -4;
   return mvcuda_frame_download(token, dst, dst_pitch_bytes);
+}
+
+namespace mvc
+{
+  int frame_run(const unsigned long long *in_tokens, int n_in, const MvCudaFrameFormat *out_fmt, unsigned long long producer,
+    int frame, const std::function<int(cudaStream_t, const DevFrame *const *, const DevFrame *)> &fn, MvCudaTokenHeader *out)
+  {
+    if (n_in < 0 || n_in > MVCUDA_FRAME_RUN_MAX || (n_in > 0 && !in_tokens) || (out_fmt && !out))
+      return -4;
+    if (!use_device())
+      return -1;
+    // the inputs stay alive (and their buffers out of the pools) until the leased stream has finished
+    std::shared_ptr<DevFrame> in[MVCUDA_FRAME_RUN_MAX];
+    const DevFrame *raw[MVCUDA_FRAME_RUN_MAX] = {};
+    for (int i = 0; i < n_in; i++)
+    {
+      in[i] = frame_get(in_tokens[i]);
+      if (!in[i])
+        return MVCUDA_TOKEN_GONE;
+      raw[i] = in[i].get();
+    }
+    // the output from the upload pool: no queued pipeline work uses its buffer, so another stream may write it
+    std::shared_ptr<DevFrame> dst;
+    if (out_fmt && !(dst = frame_alloc(*out_fmt, true)))
+      return -4;
+    bool ran = false; // false: the op was cancelled at process exit and fn never ran
+    int rc = leased_call(raw, n_in, [&](cudaStream_t st) {
+      ran = true;
+      return fn(st, raw, dst.get());
+    });
+    if (rc == 0 && !ran)
+      rc = -2;
+    if (rc != 0)
+      return rc;
+    if (dst)
+      frame_put(dst, producer, frame, *out); // fn's work has finished (leased_call waited for the stream)
+    return 0;
+  }
 }
 
 extern "C" int mvcuda_frame_run(const unsigned long long *in_tokens, int n_in, const MvCudaFrameFormat *out_fmt,
   unsigned long long producer, int frame, MvCudaRunFn fn, void *user, MvCudaTokenHeader *out)
 {
-  if (!fn || n_in < 0 || n_in > MVCUDA_FRAME_RUN_MAX || (n_in > 0 && !in_tokens) || (out_fmt && !out))
+  if (!fn)
     return -4;
-  if (!mvc::use_device())
-    return -1;
-  // the inputs stay alive (and their buffers out of the pools) until the leased stream has finished
-  std::shared_ptr<mvc::DevFrame> in[MVCUDA_FRAME_RUN_MAX];
-  const mvc::DevFrame *raw[MVCUDA_FRAME_RUN_MAX] = {};
-  const void *planes[MVCUDA_FRAME_RUN_MAX * 3] = {};
-  int pitch[MVCUDA_FRAME_RUN_MAX * 3] = {};
-  MvCudaFrameFormat fmts[MVCUDA_FRAME_RUN_MAX] = {};
-  for (int i = 0; i < n_in; i++)
-  {
-    in[i] = mvc::frame_get(in_tokens[i]);
-    if (!in[i])
-      return MVCUDA_TOKEN_GONE;
-    raw[i] = in[i].get();
-    fmts[i] = in[i]->f;
-    for (int p = 0; p < in[i]->f.planes; p++)
-    {
-      planes[i * 3 + p] = in[i]->plane[p];
-      pitch[i * 3 + p] = (int)in[i]->pitch[p];
-    }
-  }
-  // the output from the upload pool: no queued pipeline work uses its buffer, so another stream may write it
-  std::shared_ptr<mvc::DevFrame> dst;
-  void *out_planes[3] = {};
-  int out_pitch[3] = {};
-  if (out_fmt)
-  {
-    dst = mvc::frame_alloc(*out_fmt, true);
-    if (!dst)
-      return -4;
-    for (int p = 0; p < out_fmt->planes; p++)
-    {
-      out_planes[p] = dst->plane[p];
-      out_pitch[p] = (int)dst->pitch[p];
-    }
-  }
-  bool ran = false; // false: the op was cancelled at process exit and fn never ran
-  int rc = mvc::leased_call(raw, n_in, [&](cudaStream_t st) {
-    ran = true;
-    return fn(user, st, n_in, planes, pitch, fmts, out_planes, out_pitch);
-  });
-  if (rc == 0 && !ran)
-    rc = -2;
-  if (rc != 0)
-    return rc;
-  if (dst)
-    mvc::frame_put(dst, producer, frame, *out); // fn's work has finished (leased_call waited for the stream)
-  return 0;
+  return mvc::frame_run(in_tokens, n_in, out_fmt, producer, frame,
+    [&](cudaStream_t st, const mvc::DevFrame *const *in, const mvc::DevFrame *dst) {
+      const void *planes[MVCUDA_FRAME_RUN_MAX * 3] = {};
+      int pitch[MVCUDA_FRAME_RUN_MAX * 3] = {};
+      MvCudaFrameFormat fmts[MVCUDA_FRAME_RUN_MAX] = {};
+      void *out_planes[3] = {};
+      int out_pitch[3] = {};
+      // (three planes per frame: the alpha plane of a frame of another plugin is not passed on)
+      for (int i = 0; i < n_in; i++)
+      {
+        fmts[i] = in[i]->f;
+        for (int p = 0; p < std::min(3, fmts[i].planes); p++)
+        {
+          planes[i * 3 + p] = in[i]->plane[p];
+          pitch[i * 3 + p] = (int)in[i]->pitch[p];
+        }
+      }
+      for (int p = 0; dst && p < std::min(3, dst->f.planes); p++)
+      {
+        out_planes[p] = dst->plane[p];
+        out_pitch[p] = (int)dst->pitch[p];
+      }
+      return fn(user, st, n_in, planes, pitch, fmts, out_planes, out_pitch);
+    }, out);
 }
 
 extern "C" unsigned long long mvcuda_producer_register(MvCudaRegenFn fn, void *user)
@@ -1599,7 +1637,7 @@ extern "C" void mvcuda_frame_stats(MvCudaFrameStats *s)
 extern "C" int mvcuda_frame_planes(const unsigned long long *in_tokens, int n_in, const int src_frame[3], const int src_plane[3],
   const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out)
 {
-  if (!in_tokens || n_in < 1 || n_in > 3 || !src_frame || !src_plane || !out_fmt || !out)
+  if (!in_tokens || n_in < 1 || n_in > 3 || !src_frame || !src_plane || !out_fmt || out_fmt->planes > 3 || !out)
     return -4;
   if (!mvc::use_device())
     return -1;

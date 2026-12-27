@@ -37,16 +37,18 @@ namespace
     uint32_t src_pitch, dst_pitch, width, height, max_value;
   };
 
+  int samples(const MvgpuFormat &f) { return f.packing ? f.packing + 1 : 1; } // per pixel and plane
+
   // a host picture with pitches the GPU frame does not have
   struct Host
   {
     MvgpuFormat f;
-    std::vector<uint8_t> d[3];
-    ptrdiff_t pitch[3] = {};
-    const void *rd[3] = {};
-    void *wr[3] = {};
-    int w(int p) const { return p ? f.width >> f.sub_x : f.width; }
-    int h(int p) const { return p ? f.height >> f.sub_y : f.height; }
+    std::vector<uint8_t> d[4];
+    ptrdiff_t pitch[4] = {};
+    const void *rd[4] = {};
+    void *wr[4] = {};
+    int w(int p) const { return (p == 1 || p == 2 ? f.width >> f.sub_x : f.width) * samples(f); } // samples per row
+    int h(int p) const { return p == 1 || p == 2 ? f.height >> f.sub_y : f.height; }
     Host(const MvgpuFormat &fmt, unsigned seed, int pad) : f(fmt)
     {
       for (int p = 0; p < f.planes; p++)
@@ -57,21 +59,24 @@ namespace
         {
           seed = seed * 1664525u + 1013904223u;
           d[p][i] = (uint8_t)(seed >> 24);
-          if (f.bytes == 2 && (i & 1))
+          if (f.bytes == 2 && (i & 1) && f.sample_type == MVGPU_SAMPLE_UINT)
             d[p][i] &= (uint8_t)((1 << (f.bits - 8)) - 1);
         }
         rd[p] = wr[p] = d[p].data();
       }
     }
-    int at(int p, int x, int y) const
+    int64_t at(int p, int x, int y) const
     {
       const uint8_t *r = &d[p][(size_t)y * pitch[p]];
-      return f.bytes == 1 ? r[x] : r[2 * x] | r[2 * x + 1] << 8;
+      int64_t v = 0;
+      for (int b = f.bytes; b-- > 0;)
+        v = v << 8 | r[f.bytes * x + b];
+      return v;
     }
     // this == (inverted ? max - o : o)
     bool is(const Host &o, bool inverted) const
     {
-      const int m = (1 << f.bits) - 1;
+      const int64_t m = (1ll << f.bits) - 1;
       for (int p = 0; p < f.planes; p++)
         for (int y = 0; y < h(p); y++)
           for (int x = 0; x < w(p); x++)
@@ -94,13 +99,22 @@ namespace
     return f;
   }
 
+  MvgpuFormat other(MvgpuFormat f, int color, int sample_type, int packing)
+  {
+    f.color = color;
+    f.sample_type = sample_type;
+    f.packing = packing;
+    f.bytes = f.bits > 16 ? 4 : f.bits > 8 ? 2 : 1;
+    return f;
+  }
+
   bool planes_ok(const MvgpuImage &m)
   {
     bool ok = true;
     for (int p = 0; p < m.format.planes; p++)
     {
       const MvgpuPlane &q = m.plane[p];
-      ok = ok && q.buffer && q.address && q.offset % 256 == 0 && q.pitch >= q.width * (uint32_t)m.format.bytes &&
+      ok = ok && q.buffer && q.address && q.offset % 256 == 0 && q.pitch >= q.width * (uint32_t)(m.format.bytes * samples(m.format)) &&
         q.pitch % m.format.bytes == 0 && q.size >= (uint64_t)q.pitch * q.height && q.size % 16 == 0;
     }
     return ok;
@@ -115,7 +129,7 @@ namespace
       for (uint32_t y = 0; y < out->plane[p].height; y++) // by rows: the pitches may differ
       {
         const VkBufferCopy c{ s.plane[p].offset + (uint64_t)y * s.plane[p].pitch,
-          out->plane[p].offset + (uint64_t)y * out->plane[p].pitch, out->plane[p].width * (uint64_t)out->format.bytes };
+          out->plane[p].offset + (uint64_t)y * out->plane[p].pitch, out->plane[p].width * (uint64_t)(out->format.bytes * samples(out->format)) };
         CmdCopyBuffer((VkCommandBuffer)cb, (VkBuffer)s.plane[p].buffer, (VkBuffer)out->plane[p].buffer, 1, &c);
       }
     return 0;
@@ -127,9 +141,10 @@ namespace
     for (int p = 0; p < out->format.planes; p++)
     {
       const MvgpuPlane &s = in[0]->plane[p], &d = out->plane[p];
-      const Push push{ s.address, d.address, s.pitch / b, d.pitch / b, d.width, d.height, (1u << out->format.bits) - 1 };
+      const uint32_t w = d.width * samples(out->format);
+      const Push push{ s.address, d.address, s.pitch / b, d.pitch / b, w, d.height, (1u << out->format.bits) - 1 };
       CmdPushConstants((VkCommandBuffer)cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-      CmdDispatch((VkCommandBuffer)cb, (d.width + 7) / 8, (d.height + 7) / 8, 1);
+      CmdDispatch((VkCommandBuffer)cb, (w + 7) / 8, (d.height + 7) / 8, 1);
     }
     return 0;
   }
@@ -276,13 +291,33 @@ int main(int argc, char **argv)
 
   // formats
   MvgpuFormat f = format(640, 360, 8, 1, 1, 3), g = f;
-  g.sample_type = MVGPU_SAMPLE_FLOAT;
-  const MvgpuFormat tiny = format(32, 32, 8, 0, 0, 1), deep = format(64, 64, 17, 0, 0, 1);
-  check(a->format_ok(&f) && !a->format_ok(&g) && !a->format_ok(&tiny) && !a->format_ok(&deep) && !a->format_ok(nullptr), "format_ok");
+  g.sample_type = MVGPU_SAMPLE_FLOAT; // 8 bit float
+  const int YUV = MVGPU_COLOR_YUV, RGB = MVGPU_COLOR_RGB, INT = MVGPU_SAMPLE_UINT, FLT = MVGPU_SAMPLE_FLOAT;
+  check(a->format_ok(&f) && !a->format_ok(&g) && !a->format_ok(nullptr), "format_ok");
+  {
+    MvgpuFormat no[] = { format(32, 32, 8, 0, 0, 1), format(64, 64, 33, 0, 0, 1), format(64, 64, 17, 0, 0, 1), format(640, 360, 8, 1, 1, 2),
+      format(641, 360, 8, 1, 0, 3), format(640, 361, 8, 1, 1, 3), format(640, 360, 8, 3, 0, 3), other(format(640, 360, 8, 1, 1, 3), RGB, INT, 0),
+      other(format(640, 360, 8, 0, 0, 1), RGB, INT, 0), other(format(641, 360, 8, 0, 0, 1), YUV, INT, MVGPU_PACKING_YUY2),
+      other(format(640, 360, 8, 0, 0, 1), YUV, INT, MVGPU_PACKING_BGR), other(format(640, 360, 8, 0, 0, 3), RGB, INT, MVGPU_PACKING_BGR),
+      other(format(640, 360, 24, 0, 0, 1), YUV, FLT, 0), format(640, 360, 8, 0, 0, 1) };
+    no[13].reserved[1] = 1;
+    bool ok = true;
+    for (const MvgpuFormat &n : no)
+      ok = ok && !a->format_ok(&n);
+    check(ok, "impossible formats are refused");
+  }
 
   // pictures through the GPU, plain and inverted, with the frame mark in between
   const MvgpuFormat all[] = { format(1920, 1080, 10, 1, 0, 3), format(722, 488, 8, 1, 1, 3), format(333, 77, 16, 0, 0, 3),
-    format(641, 359, 8, 0, 0, 1), format(1001, 99, 12, 0, 0, 1) };
+    format(641, 359, 8, 0, 0, 1), format(1001, 99, 12, 0, 0, 1),
+    format(720, 480, 8, 2, 0, 3), format(720, 480, 8, 2, 2, 3), format(642, 480, 8, 1, 1, 4), format(642, 480, 10, 1, 0, 4),
+    other(format(333, 77, 8, 0, 0, 3), RGB, INT, 0), other(format(333, 77, 12, 0, 0, 4), RGB, INT, 0),
+    other(format(334, 77, 8, 0, 0, 1), YUV, INT, MVGPU_PACKING_YUY2), other(format(333, 77, 8, 0, 0, 1), RGB, INT, MVGPU_PACKING_BGR),
+    other(format(333, 77, 8, 0, 0, 1), RGB, INT, MVGPU_PACKING_BGRA), other(format(333, 77, 16, 0, 0, 1), RGB, INT, MVGPU_PACKING_BGR),
+    other(format(333, 77, 16, 0, 0, 1), RGB, INT, MVGPU_PACKING_BGRA), other(format(333, 77, 32, 0, 0, 1), YUV, FLT, 0),
+    other(format(642, 480, 32, 1, 1, 3), YUV, FLT, 0), other(format(642, 480, 32, 1, 0, 4), YUV, FLT, 0),
+    other(format(333, 77, 32, 0, 0, 3), RGB, FLT, 0), other(format(333, 77, 32, 0, 0, 4), RGB, FLT, 0),
+    other(format(642, 480, 16, 1, 1, 3), YUV, FLT, 0), other(format(333, 77, 32, 0, 0, 1), YUV, INT, 0) };
   for (const MvgpuFormat &t : all)
   {
     char what[160];
@@ -291,21 +326,22 @@ int main(int argc, char **argv)
     MvgpuFrame in = {}, back = {}, out = {}, c = {};
     int r[8] = {};
     r[0] = a->upload(&t, src.rd, src.pitch, 0, 0, 0, &in);
-    std::vector<uint8_t> row((size_t)t.width * t.bytes, 0x55);
+    const bool can_invert = t.sample_type == INT && t.bytes <= 2; // the others: copied twice
+    std::vector<uint8_t> row((size_t)t.width * t.bytes * samples(t), 0x55);
     r[1] = a->frame_read(row.data(), row.size(), &back); // a picture: 0
     r[2] = a->frame_write(row.data(), row.size(), &in);
     r[3] = a->frame_read(row.data(), row.size(), &back) - 1;
     const bool same = !std::memcmp(&in, &back, sizeof in) && !std::memcmp(&in.format, &t, sizeof t);
     r[4] = go(&back, 1, &t, rec_copy, nullptr, &c);
-    r[5] = go(&c, 1, &t, rec_invert, nullptr, &out);
+    r[5] = go(&c, 1, &t, can_invert ? rec_invert : rec_copy, nullptr, &out);
     r[6] = a->download(&c, &t, dst.wr, dst.pitch);
     r[7] = a->download(&out, &t, inv.wr, inv.pitch);
     bool ok = same;
     for (int x : r)
       ok = ok && x == 0;
-    std::snprintf(what, sizeof what, "%dx%d %d bit sub %d,%d planes %d: mark, copy, invert (codes %d %d %d %d %d %d %d %d)", t.width,
-      t.height, t.bits, t.sub_x, t.sub_y, t.planes, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
-    check(ok && dst.is(src, false) && inv.is(src, true), what);
+    std::snprintf(what, sizeof what, "%dx%d %d bit%s%s sub %d,%d planes %d packing %d: mark, copy, invert (codes %d %d %d %d %d %d %d %d)", t.width,
+      t.height, t.bits, t.sample_type == FLT ? " float" : "", t.color == RGB ? " RGB" : "", t.sub_x, t.sub_y, t.planes, t.packing, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+    check(ok && dst.is(src, false) && inv.is(src, can_invert), what);
   }
 
   const Host src(f, 3, 0);
@@ -334,8 +370,8 @@ int main(int argc, char **argv)
     check(go(&bad, 1, &f, rec_copy, nullptr, &out) == MVGPU_E_GONE && a->pin(&bad) == MVGPU_E_GONE &&
       a->download(&bad, &f, dst.wr, dst.pitch) == MVGPU_E_GONE, "an unknown frame is gone");
     check(a->remake(&in, nullptr, &out) == MVGPU_E_PRODUCER, "remake without a producer");
-    const MvgpuFormat other = format(640, 358, 8, 1, 1, 3);
-    check(a->download(&in, &other, dst.wr, dst.pitch) == MVGPU_E_ARG, "download as another format");
+    const MvgpuFormat smaller = format(640, 358, 8, 1, 1, 3);
+    check(a->download(&in, &smaller, dst.wr, dst.pitch) == MVGPU_E_ARG, "download as another format");
     check(go(&in, 1, &f, [](void *, void *, int32_t, const MvgpuImage *const *, const MvgpuImage *) { return 42; }, nullptr, &out) == 42,
       "the record function's own code comes back");
     check(go(&in, 1, &f, [](void *, void *, int32_t, const MvgpuImage *const *, const MvgpuImage *) -> int { throw std::runtime_error("x"); },

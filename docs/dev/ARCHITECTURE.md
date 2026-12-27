@@ -106,8 +106,11 @@ reference .md files (links to online resources are fine).
 - Plugins of other authors: `gpu_api/mvgpu_frames.h`, one export `mvgpu_get_api(version)` with a table of functions
   (`Sources/vulkan/mvgpu_frames_api.cpp`, Vulkan only), its version independent of `MVCUDA_API_VERSION`. Their GPU work is
   recorded into the command buffer of a leased stream (`core::stream_record`, full barriers around it) through
-  `mvcuda_frame_run`; their pipelines are made by `core::create_compute_pipelines` on an idle device (`IdleQueues`, as our
+  `mvc::frame_run`; their pipelines are made by `core::create_compute_pipelines` on an idle device (`IdleQueues`, as our
   own). Changes behind the table must not change its structs or rules; `vk_frames_test` holds the promises.
+  Device frames can have every AviSynth+ format for them: what our filters do not process is marked in
+  `MvCudaFrameFormat::bits_per_sample` above the bits (`MVCUDA_FMT_*`), so the header and the token ABI keep their layout and
+  every format check of our filters refuses it. Only `CudaUpload` / `CudaDownload` use `make_any_format`.
 - Plugins of this package with a build of their own (API 31): they check `mvcuda_token_abi()` (the token interface only), not the API version.
   `mvcuda_frame_run` runs their GPU work on device frames without copies: inputs held, a leased stream ordered after
   their producers (`leased_call`), the callback on the submitter thread (only stream work: no allocation, no host

@@ -96,8 +96,8 @@ namespace
       : GenericVideoFilter(c), _ok(false), _producer(0)
     {
       CudaLib &lib = CudaLib::get();
-      _ok = gpu_decide("CudaUpload", "the clip without CudaUpload", make_format(vi, _fmt),
-        "only planar Y / YUV 8 to 16 bit, 4:2:0 / 4:2:2 / 4:4:0 / 4:4:4, at least 68 bytes wide", env);
+      _ok = gpu_decide("CudaUpload", "the clip without CudaUpload", make_any_format(vi, _fmt),
+        "the picture needs rows of at least 72 bytes", env);
       if (_ok)
         _producer = lib.producer_register(&CudaUpload::regen, this);
     }
@@ -134,7 +134,7 @@ namespace
     CudaDownload(PClip c, IScriptEnvironment *env)
       : GenericVideoFilter(c)
     {
-      _fmt_ok = make_format(vi, _fmt);
+      _fmt_ok = make_any_format(vi, _fmt);
     }
 
     ~CudaDownload()
@@ -157,12 +157,12 @@ namespace
       if (!lib.ok || !_fmt_ok || !same_format(h.format, _fmt))
         env->ThrowError("CudaDownload: frame %d is a GPU token of another format, or the GPU library is not loaded", n);
       PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-      void *planes[3] = {};
-      int pitches[3] = {};
+      void *planes[4] = {};
+      int pitches[4] = {};
       for (int p = 0; p < _fmt.planes; p++)
       {
-        planes[p] = dst->GetWritePtr(g_planes[p]);
-        pitches[p] = dst->GetPitch(g_planes[p]);
+        planes[p] = dst->GetWritePtr(plane_id(_fmt, p));
+        pitches[p] = dst->GetPitch(plane_id(_fmt, p));
       }
       const int rc = download_token(h, planes, pitches, env);
       if (rc != 0)
