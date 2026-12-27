@@ -7,7 +7,7 @@ user = idea only. General open work: [TODO.md](TODO.md). BM3D items live in `doc
 order, NVENC research, his a.32 script) are in this file at fe4773d.
 
 Posts read up to #63 (2026-12-11; #60-#63: #61 is DTL's, items 29-31 and G) and GitHub discussion
-emcodem/mvtools#6 (BM3D, see G). Single posts: `https://forum.doom9.org/showpost.php?p=<id>&postcount=<n>`
+emcodem/mvtools#6 (BM3D, see G), #11 (item 34) and #13 (item 35), read up to 2026-12-27. Single posts: `https://forum.doom9.org/showpost.php?p=<id>&postcount=<n>`
 (#54 2053242, #55 2053290, #56 2053327, #59 2053349).
 
 ## Priority order (2026-12-12, accepted by the user; reorder as needed)
@@ -160,11 +160,33 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
 21. "Broadcast downsizer" (#23: look presets, one sharpness knob, more ringing coefficients, better 4:4:4 -> 4:2:x,
    gamma vs linear): research only, not planned. Ask him which t=186356 kernels he would use for HD -> SD i.
 
+GitHub discussion #9 (scalers): DTL's post of 2026-12-26 exists; handled in the scaler session, not here.
+
 ## G. BM3D / MDegrain3D / MDegrain4D
 
 All BM3D items (DTL #40-#61 and GitHub discussion emcodem/mvtools#6: CudaBM3D, CudaMDegrain3D, MDegrain4D, the
 x264 crash) are kept only in `docs/dev/DTL_TODO_BM3D.md`, history list at its top. Shared with this
 file: item 30 (auto thSAD, also for CudaBM3D / MDegrain3D) and item 15 (tests with predictor-clip vectors).
+
+## H. New filters and models (GitHub discussions, ideas only, not decided by the user)
+
+Full text: DTL_POSTS_AND_RESULTS.md, sections "Discussion 11" and "Discussion 13". No earlier entry in DECISIONS.md or
+EXPERIMENTS.md.
+
+34. Lighting / levels compensation (discussion #11, 2026-12-23, comments of 12-24 and 12-25; earlier doom9 post 2050550).
+   Brightness changes (shading, fades, a moving shadow) raise the SAD of blocks that match well, so thSAD rejects them and a
+   fade can trigger the scene-change limits. Proposal `lt_comp`: 0 = off, 1 = block mean offset, 2 = gain + offset, 3 =
+   higher order. Two separate places: (a) MAnalyse and MCompensate for motion-compensated chains (search, thSAD and the
+   compensated block itself); (b) CudaBM3D's own matching, for distant non-local blocks. The existing `dct` modes of
+   MAnalyse only change the search metric for luma flicker and fades; they do not correct the block. Test case: `ma_pass2.mkv`,
+   about 00:08 and 00:12 (shadow in / out). First step if wanted: measure on that clip and one fade how many blocks thSAD
+   rejects with and without the mean offset, before any filter work. (b) after the selection work of issue #12.
+35. MLE denoising filter with a texture library (discussion #13, 2026-12-27), for very noisy sources (SNR below 1). Align many
+   candidate blocks to a clean estimate (normalised correlation; shift, lighting, optional rotation and scale), take the
+   first principal component, repeat; clean blocks are kept in a library per shot and optionally per film. Research, a new
+   filter; the quality claims are not tested. Overlaps with the KLT variants and the mirrored / rotated matches of the
+   MDegrain4D plan, and with item 34. First step if wanted: a small offline model of part 1 (one shot, shift + lighting only)
+   against CudaBM3D and MDegrainN; library and multi-GPU parts only if that wins.
 
 ## Done (for replies)
 

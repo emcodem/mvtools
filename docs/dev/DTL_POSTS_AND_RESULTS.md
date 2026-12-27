@@ -1,6 +1,8 @@
 # DTL's posts on CudaBM3D / MDegrain4D and what we did
 
-DTL2020's posts in GitHub discussion emcodem/mvtools#6 ("CudaBM3D non-local members issue") and issue #7, text fetched 2026-12-14 (posts 13 to 15 and issue #8: 2026-12-16; posts 16 to 20: 2026-12-20). The words are as posted; for reading, the formatting was edited: headings, list markup, code blocks and paragraph breaks added where the post had plain lines or one long paragraph (the link above each post leads to the original). Below each post: what we did and the result. Post 6 is our own reply and is not copied.
+DTL2020's posts in GitHub discussion emcodem/mvtools#6 ("CudaBM3D non-local members issue") and issue #7, text fetched 2026-12-14 (posts 13 to 15 and issue #8: 2026-12-16; posts 16 to 20: 2026-12-20; posts 24 to 29, issue #12, discussions #11 and #13: 2026-12-27). The words are as posted; for reading, the formatting was edited: headings, list markup, code blocks and paragraph breaks added where the post had plain lines or one long paragraph (the link above each post leads to the original). Below each post: what we did and the result. Post 6 is our own reply and is not copied.
+
+Status 2026-12-27: DTL's posts of 12-23 to 12-27 added (posts 24 to 29, issue #12, discussions #11 and #13). In progress: removal of `bm_metric`, plain `bm_ref` clip for `bm_ref_mode=1`, selection study for issue #12. The order is proposed by us, not yet confirmed by the user: section "Priority order (2026-12-27)" in DTL_TODO_BM3D.md; discussions #11 and #13 are items 34 and 35 of DTL_COMMENTS_TODO.md.
 
 Status 2026-12-20: post 20 (`sigma_spatial`, 07:25) accepted as item 2e; replies to posts 16 to 20 posted. Posts 16 to 19 queued; priority order updated in DTL_TODO_BM3D.md (user 2026-12-20). Post 16 (Multi-Scale Joint 2D-KLT 16x16 -> 8x8) is 4-D only, planned on branch mdegrain4d (variant D in the numpy gate, conditional round-2). Post 17 (`max_overlap` + overlap stats) and post 19 (`thSAD_dup` priority demotion) are bundled as items 2c and 2d in bm3d-dtl2 and go out in the next pre-release before 2b. Post 18 (`CudaMCompensate` tr > 0, center, thSAD2) is GPU parity with the CPU filter, handled on branch `cudamc-multi` (own session), commit 0464288 pushed 2026-12-20; next slang-port merge brings it here.
 
@@ -28,8 +30,21 @@ Status 2026-12-16: issue #8 (no power-of-two cut, `pow2=true` = old) and `adapti
 | [18](#post-18) | 2026-12-17 | `CudaMCompensate` tr > 0, center, thSAD2 (GPU parity) | done 12-20 on branch cudamc-multi (own session) |
 | [19](#post-19) | 2026-12-18 | `thSAD_dup` priority demotion for MCompensate fallback clones | item 2d (bundled with 2c) |
 | [20](#post-20) | 2026-12-20 | `sigma_spatial`: own threshold for the group-mean slice m = 0 | item 2e (bundled with 2c + 2d) |
+| [21](#post-21) | 2026-12-20 | shape distortion of small details with non-local members | item 2c (`min_dist`), done 12-21 |
+| [22](#post-22) | 2026-12-20 | `min_dist` instead of `max_overlap` | done 12-21 |
+| [23](#post-23) | 2026-12-21 | `bm_ref` and shift-sensitive metrics (`bm_metric`) | both built 12-22; `bm_metric` being removed (post 28) |
+| [24](#post-24) | 2026-12-23 | 4x4 fallback for underfilled groups | proposed, after issue #12 |
+| [25](#post-25) | 2026-12-23 | will test `bm_metric`; points to issue #12 | see post 28 |
+| [26](#post-26) | 2026-12-24 | `nl_group_thr`: drop the non-local subgroup as a whole | proposed, quality study first |
+| [27](#post-27) | 2026-12-24 | `trim_t_pow2`: power-of-two temporal subgroup | proposed, with post 26 |
+| [28](#post-28) | 2026-12-25 | `bm_metric` can go; SSIM-like matching for MDegrain4D | removal in progress; matching = MDegrain4D idea |
+| [29](#post-29) | 2026-12-25 | plain `bm_ref` clip with mc_interleaved and `bm_ref_mode=1` | in progress |
 | [issue #7](#issue-7) | 2026-12-13 | kremap=1 shifts details | fixed 12-14 |
 | [issue #8](#issue-8) | 2026-12-15 | power-of-two cut drops members | done 12-15 (no cut, pow2) |
+| [issue #12](#issue-12) | 2026-12-23 | `min_dist` leaves groups underfilled; mode for most unique pixels | selection study in progress |
+| [discussion #11](#discussion-11) | 2026-12-23 | lighting / levels compensation (`lt_comp`), fades, moving shadows | idea, DTL_COMMENTS_TODO.md item 34 |
+| [discussion #13](#discussion-13) | 2026-12-27 | MLE denoising filter with a texture library | research idea, DTL_COMMENTS_TODO.md item 35 |
+| [discussion #9](#discussion-9) | 2026-12-26 | scalers: new post exists | own session, not copied |
 
 ---
 
@@ -517,6 +532,15 @@ The most important today and future noised footage types:
   tested), the different noise spectrum per axis (X / Y vs T vs M), and the noise types (archive tape, high-gain
   news cameras, HFR shot noise with radius about 50).
 - Result: the test set is not built yet; it waits for the user's go (MDegrain4D step 1).
+
+### Later reply (2026-12-20)
+
+DTL2020, 2026-12-20T17:11:49Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20572096
+(reply in the thread of post 7)
+
+On some working days I possibly can test at RTX A5000 and Quadro RTX5000. Driver version is from mid 2026 so I hope it is not very old and it may be updated any day if the support department decides to make an update. The current versions can still be tested at the GTX1060 for processing quality and algorithms and performance tests may be left for the future after some stable release with new features will be created.
+
+Our note: test hardware only, no action.
 
 ---
 
@@ -1022,6 +1046,15 @@ To make joint 2D-KLT statistically well-conditioned while preserving 8x8 fine sp
   full set if round 1 shows C clearly beating B overall. Nothing implemented yet; waits for the user's go for
   numpy step 1 (test set) as the rest of the 4-D plan.
 
+### Later reply (2026-12-20)
+
+DTL2020, 2026-12-20T15:22:29Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20569937
+(reply in the post-16 thread, to our request for short test clips)
+
+I will try to prepare some clips test set but it may take several working days (may be up to a week or more).
+
+Our note: clips for the MDegrain4D test set announced; none noted here as received (2026-12-27).
+
 ---
 
 ## Post 17
@@ -1102,6 +1135,15 @@ Currently, `gpu.md` lists `tr=0` as a requirement for the `CudaMCompensate` GPU 
   and cmp-open sessions - API head on slang-port is 42; this change does not touch the `mvcuda` ABI).
 - Reaches this branch (`bm3d-dtl2`) on the next slang-port merge.
 
+### Later reply (2026-12-20)
+
+DTL2020, 2026-12-20T14:45:06Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20569244
+(reply in the post-18 thread; the bug is CPU `MCompensate(tr > 0, center=false)`)
+
+It may be good to report this bug in MCompensate to pinterf to https://github.com/pinterf/mvtools
+
+Our note: fixed in this fork (0464288). Checked 2026-12-27: the upstream source still has it and we have no record of a report; added to "Report upstream" in TODO.md (user).
+
 ---
 
 ## Post 19
@@ -1143,6 +1185,25 @@ Introduce a lower SAD threshold parameter (e.g., `thSAD_dup`, default `0` = disa
   band-pass gain + source detail per texture class + `t-dup` share, results to profile\bm3d\thsad_dup\RESULTS.md.
   CudaMDegrain3D port is conditional on the BM3D measurement showing enough effect. Not built yet; next
   pre-release bundles it with 2c.
+
+### Later reply (2026-12-20)
+
+DTL2020, 2026-12-20T14:31:34Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20569056
+(reply in the post-19 thread)
+
+"CudaMDegrain3D gets it too if it helps in CudaBM3D."
+
+Note on `thSAD_dup` for `CudaMDegrain3D` and its long-term role in `CudaBM3D`:
+
+1. **Not needed in `CudaMDegrain3D`:**
+   - **No fallback clone substitution:** Unlike `MCompensate` (which replaces rejected blocks with copies of the centre frame), `CudaMDegrain3D` already drops any temporal candidate with `SAD >= thSAD` directly from the group (`md3d_match`), shrinking `N` naturally without inserting duplicate centre-frame patches.
+   - **No non-local candidates to prioritize:** Because `CudaMDegrain3D` gathers only the reference block and its motion-compensated temporal trajectory (without intra-frame non-local spatial candidates), there are no non-local matches that could be crowded out by temporal duplicates.
+
+2. **Why `thSAD_dup` remains useful in `CudaBM3D` (while `mvclip` belongs in `CudaMDegrain4D`):**
+   - Tightly coupling `CudaBM3D` to MVTools' `mvclip` metadata would limit its flexibility, since `CudaBM3D(..., mc_interleaved=true)` is a general-purpose denoiser that can be fed by any external motion-compensation tool or optical-flow warper outside MVTools.
+   - Therefore, native `mvclip` / per-block SAD integration is best reserved for the upcoming `CudaMDegrain4D` filter, while `thSAD_dup` stays a clean, self-contained, and useful tool in `CudaBM3D` for any workflow using external motion compensation.
+
+Our note: we would follow this and not port `thSAD_dup` to CudaMDegrain3D (user to confirm; it was never built there; the effect in CudaBM3D on his clip was about none). Item 2d in DTL_TODO_BM3D.md updated.
 
 ---
 
@@ -1330,6 +1391,287 @@ To increase the separation between aligned blocks and partially misregistered (`
 
 ---
 
+## Post 24
+
+DTL2020, 2026-12-23T10:51:33Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20657852
+
+### Original text
+
+#### Adaptive Block Size Fallback (8×8 → 4×4) for Underfilled Groups
+
+Even after resolving the candidate truncation issue with `min_dist` described in [#12](https://github.com/emcodem/mvtools/issues/12), an 8×8 block size (64 samples) naturally hits a geometric limit in areas containing fine details, sharp edges, or mixed textures surrounded by flat backgrounds (e.g., hair, feathers, intricate ornaments).
+
+Near these boundaries, most shifted candidates within `bm_range` overlap the edge and get rejected by `thSAD_nl`, while the remaining narrow corridor of flat samples gets pruned by `min_dist`, leaving groups starved down to 1–2 members.
+
+##### Proposed Adaptive Approach (Two-Pass Sparse Fallback)
+Instead of forcing a single block size across the entire frame—or introducing warp divergence by branching inside a single kernel—this can be implemented as a **two-pass adaptive fallback**:
+
+1. **Pass 1 (Standard 8×8):**
+   * Run normal block matching and admission for 8×8 blocks.
+   * If a reference block reaches a sufficient group size (e.g., `n >= min_group_8x8`, or full `group` size), filter and accumulate it as usual—preserving maximum low-frequency noise suppression on large uniform surfaces.
+   * If the admitted group size falls below the threshold (`n < min_group_8x8`), **skip the 3D transform/filtering stage** for this block and mark its position in a sparse fallback mask.
+2. **Pass 2 (Sparse 4×4 Fallback):**
+   * Run only on the masked positions (subdividing each underfilled 8×8 region into four 4×4 blocks), executing uniform 4×4 block matching and 3D filtering.
+   * With 4×4 patches (16 samples), candidates fit much closer to edges without crossing `thSAD_nl`, and `min_dist=4` achieves **zero pixel overlap (100% independent noise)** while still filling full groups ($K = 16$).
+
+##### Benefits
+* **Best of Both Scales:** Keeps superior low-frequency grain suppression of 8×8 on flat walls while eliminating noisy halos and starved groups around fine details.
+* **GPU Efficiency:** Avoids warp divergence inside the 8×8 kernel, skips redundant 3D transforms on starved 8×8 blocks, and runs the 4×4 pass only on the sparse subset of complex/edge regions (typically 15–35% of the frame).
+
+### What we did and the result
+
+- 2026-12-27: logged; proposed as item 5 of the 2026-12-27 list in DTL_TODO_BM3D.md, after issue #12: groups that fill up
+  with a better selection may make the 4x4 pass unnecessary. Not started, waits for the user's OK.
+
+---
+
+## Post 25
+
+DTL2020, 2026-12-23T12:11:27Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20659882
+(reply in the post-17 thread, to our question whether to keep `bm_metric`)
+
+### Original text
+
+> `bm_metric=1` (`bm_alpha`, default 0.5) is your gradient-weighted SAD: every distance adds alpha x the SAD of the horizontal and vertical neighbour differences inside the block. On your clip it does not help:
+>
+> * alone, it only lets more blocks into the groups, the same as raising thSAD_nl;
+> * with min_dist 2 or bm_ref mode 2 the gain is small (flat-area noise 0.256 instead of about 0.28 at the same detail with min_dist 2);
+> * it costs about 40 % speed (51 -> 30 fps).
+>
+> It is off by default. Question: unless it helps on your material, we would like to remove it again, to keep the kernel count down. Could you try it on a scene where you see the 1-sample shifts, and tell us whether to keep it?
+
+I will test it when the build will be available. In the [(2026-12-21, experimental, CUDA)] (https://github.com/emcodem/mvtools/releases/tag/bm3d-dtl-2026-12-21) release there still no bm_ref and bm_metric params. Also with min_dist sorting algorithm the severe issue found https://github.com/emcodem/mvtools/issues/12 and it may also need to be somehow workarounded before other new params testing. Currently it causes significant degradation of the final members count in the group and the degrain ratio is lower in comparison with expected.
+
+### What we did and the result
+
+- `bm_ref` and `bm_metric` came with the regular bundle of 2026-12-24; his test is post 28. The group problem is
+  [issue #12](#issue-12).
+
+---
+
+## Post 26
+
+DTL2020, 2026-12-24T20:05:14Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20707007
+
+### Original text
+
+#### Non-Local Subgroup Reliability Gating (`nl_group_thr`): Protecting Unique Temporal Details
+
+##### 1. Problem: Degradation of Unique Fine/Low-Contrast Details in the Current 3D Grouping Pipeline
+
+In the current `CudaBM3D` implementation (`bm3d2_core_rg`), the 3D group of size $K$ is assembled by merging candidates from the spatial search window (`bm_range`) and the temporal trajectory (`radius`, `ps_range`), sorting the combined list strictly by ascending matching distance (SSD or `GRAD`).
+
+When processing noisy sources—especially when the reference block $B_0$ contains a **unique fine or low-contrast detail**—this sorting and 1D-Haar filtering scheme introduces a specific failure mode:
+
+1. **Asymmetry between temporal and non-local subgroups:**
+   * **Temporal subgroup $T = \{T_0, \dots, T_{M-1}\}$:** With accurate motion compensation (e.g., via `mc_interleaved`), the unique detail is present across all $M$ blocks along the reference block's temporal trajectory.
+   * **Non-local subgroup $N = \{N_0, \dots, N_{L-1}\}$:** Within `bm_range` (in the current or neighbor frames), there may be multiple blocks matching the surrounding background texture, but the unique non-periodic detail itself is **absent** from all of them.
+
+2. **Stochastic interleaving along the 3rd transform axis:**
+   When noise energy is comparable to or higher than the energy of a low-contrast detail, the SSD between $B_0$ and its true temporal copies $T_i$ becomes similar to the SSD between $B_0$ and background-matching non-local blocks $N_j$. Random noise fluctuations cause blocks *with* the detail ($T$) and blocks *without* the detail ($N$) to interleave in an effectively random order inside the sorted list.
+
+3. **Detail attenuation in the 1D-Haar transform:**
+   * The orthonormal 1D-Haar transform along the 3rd axis (`b2_haar_fwd` / `b2_haar_any_fwd`) computes local pairwise sums and differences at each dyadic level.
+   * When blocks with and without the detail alternate in the array, the energy of the unique detail is scattered across multiple high-frequency Haar coefficients at all levels instead of concentrating into a single inter-group coefficient.
+   * During hard thresholding (or Wiener shrinkage), these dispersed AC coefficients fall below `thr` and get zeroed out, while the group mean ($m = 0$) dilutes the detail's contrast proportionally to the non-local share $L / (M + L)$.
+
+4. **Limitations of per-candidate `thSAD_nl` gating:**
+   Pairwise SAD comparison between each individual non-local candidate $N_j$ and the noisy reference block $B_0$ cannot reliably separate these cases under heavy noise:
+   * Setting `thSAD_nl` too low rejects valid non-local blocks across the entire frame, hurting overall noise reduction.
+   * Setting `thSAD_nl` high enough to keep noise reduction effective allows background-matching non-local blocks without the unique detail to enter the group and smear it.
+
+##### 2. Concept: Two-Stage Admission with Binary Subgroup Reliability Gating
+
+To solve this without sacrificing general noise suppression, candidate admission (`ADMIT`, Step 4b) can be structured into two sequential stages:
+
+1. **Per-candidate outlier rejection (`thSAD_nl`):**
+   `thSAD_nl` keeps its current role—filtering out dissimilar structures and gross mismatches among non-local candidates, leaving a pre-filtered non-local subgroup $N = \{N_0, \dots, N_{L-1}\}$ whose background structure matches $B_0$.
+2. **Subgroup-level binary compatibility test ($T$ vs. $N$):**
+   Given two distinct subgroups—the temporal trajectory $T$ (size $M$) and the pre-filtered non-local candidates $N$ (size $L$)—joint statistics across *all* members of both subgroups are evaluated to produce a single **1-bit decision** (`drop_nl`):
+   * `drop_nl = false`: Subgroup $N$ is statistically consistent with $T$ (no unique temporal-only detail detected). All $L$ non-local blocks remain in the group for full collaborative denoising, keeping a structured group order ($T_0 \dots T_{M-1}$ followed by $N_0 \dots N_{L-1}$) instead of random SSD interleaving.
+   * `drop_nl = true`: A coherent detail is present in $T$ but missing from $N$. **The entire non-local subgroup is rejected** (`b2_gn[team] = M`), and the 1D-Haar transform runs exclusively on the clean temporal trajectory $T$.
+
+###### Handling Temporally Correlated Noise (Post-`MDegrainN` Pipelines)
+
+A critical requirement for the subgroup test is accounting for pre-filtered inputs (e.g., when `CudaBM3D` runs after `MDegrainN` with a large temporal radius):
+* Along the **temporal axis $T$**, not only is the unique detail coherent, but the **residual "frozen" noise is also strongly correlated** across adjacent frames, making the intra-temporal variance artificially small ($\hat{\sigma}^2_T \ll \sigma^2_{\text{spatial}}$).
+* Along the **non-local axis $N$**, residual noise remains **spatially uncorrelated** because blocks $N_j$ come from distinct spatial coordinates.
+
+If the detector normalized the difference between $T$ and $N$ by the temporal variance $\hat{\sigma}^2_T$, frozen temporal noise would trigger false positives everywhere—dropping non-local blocks precisely where they are needed most to clean residual temporal grain. Therefore, the reference noise variance for normalization **must be estimated from the spatial spread within the non-local subgroup $\hat{\sigma}^2_N$**, rather than $\hat{\sigma}^2_T$.
+
+##### 3. Candidate Algorithms for Binary Flag Generation (`drop_nl`)
+
+A single parameter `float nl_group_thr` (default `0.0f` = disabled, preserving exact current behavior) controls both activation and the decision threshold.
+
+###### Common Preparation Stage (in `groupshared` memory `b2_u`)
+At Step `4b` (`ADMIT`), `b2_u` is already free from the search tile and team lists, allowing each of the 16 reference teams to compute the following with zero extra shared-memory allocation:
+
+1. **Temporal subgroup centroid** ($8 \times 8$):
+   $$\bar{T}(x, y) = \frac{1}{M} \sum_{i=0}^{M-1} T_i(x, y)$$
+2. **Non-local subgroup centroid** ($8 \times 8$, over $L$ candidates passing `thSAD_nl`):
+   $$\bar{N}(x, y) = \frac{1}{L} \sum_{j=0}^{L-1} N_j(x, y)$$
+3. **Difference patch** ($8 \times 8$):
+   $$\Delta(x, y) = \bar{T}(x, y) - \bar{N}(x, y)$$
+4. **Spatial noise variance estimate from non-local subgroup** (for $L \ge 2$):
+   $$\hat{\sigma}^2_N = \frac{1}{64 (L - 1)} \sum_{j=0}^{L-1} \sum_{x=0}^{7} \sum_{y=0}^{7} \left( N_j(x, y) - \bar{N}(x, y) \right)^2$$
+   Under the null hypothesis $H_0$ (no unique detail; accounting for potentially 100% temporally correlated noise in $\bar{T}$), the expected per-pixel noise variance of $\Delta = \bar{T} - \bar{N}$ is:
+   $$\sigma^2_{\Delta} = \max\left(\hat{\sigma}^2_N,\; \sigma^2_{\min}\right) \cdot \left(1 + \frac{1}{L}\right)$$
+   where $\sigma^2_{\min}$ is derived from `a.thr` to prevent division by zero on completely flat patches.
+
+###### Option A: Spatial-Domain Detector (Normalized Energy or Peak Deviation)
+Requires no extra transforms at Step `4b` and runs in a single pass across the 64 samples of $\Delta(x, y)$ using the 8 team lanes:
+
+1. Remove mean DC offset (ignoring smooth brightness shifts):
+   $$\bar{\Delta} = \frac{1}{64} \sum_{x,y} \Delta(x, y), \qquad \tilde{\Delta}(x, y) = \Delta(x, y) - \bar{\Delta}$$
+2. Compute dimensionless divergence statistic—either **normalized energy** (for low-contrast area features) or **normalized peak** (for thin edges / point details):
+   $$S_{\text{spatial-energy}} = \frac{1}{63 \cdot \sigma^2_{\Delta}} \sum_{x=0}^{7} \sum_{y=0}^{7} \tilde{\Delta}(x, y)^2 \quad \text{or} \quad S_{\text{spatial-peak}} = \frac{\max_{x,y} |\tilde{\Delta}(x, y)|}{\sigma_{\Delta}}$$
+3. **Decision:**
+   ```hlsl
+   bool drop_nl = (L >= 2) && (S_spatial > a.nl_group_thr);
+   ```
+   *(Typical threshold range: `1.5 .. 2.5` for energy, or `3.5 .. 4.5` for peak).*
+
+###### Option B: 2D-DCT Domain Detector (Spectral Coherent-Structure Test)
+A thin low-contrast feature (spanning e.g. 4–12 pixels out of 64) may produce only a modest increase in total 8×8 spatial energy, whereas in the 2D-DCT frequency domain its energy compacts into a few distinct AC coefficients while residual noise remains spread evenly across all 64 bins:
+
+1. Apply the shader's existing orthonormal 2D-DCT (`b2_dct_fwd` along rows and columns) to the difference patch $\Delta(x, y)$:
+      $$C(u, v) = \text{DCT2D}(\Delta)(u, v), \qquad u, v \in [0..7]$$
+2. Because `b2_dct_fwd` is orthonormal, the expected noise variance in each AC bin $C(u, v)$ remains $\sigma^2_{\Delta}$.
+3. Excluding the DC component $(u, v) = (0, 0)$, compute the peak normalized AC response (Z-score of the strongest harmonic):
+   $$S_{\text{dct-peak}} = \frac{\max_{(u,v) \neq (0,0)} |C(u, v)|}{\sigma_{\Delta}}$$
+4. **Decision:**
+   ```hlsl
+   bool drop_nl = (L >= 2) && (S_dct_peak > a.nl_group_thr);
+   ```
+   *(Typical threshold range: `3.5 .. 5.0` in units of noise standard deviation $\sigma_{\Delta}$, making `nl_group_thr` invariant to bit depth and absolute noise amplitude).*
+
+---
+
+###### Pipeline Integration Summary (`nl_group_thr > 0`)
+
+| Pipeline Stage | Behavior when `nl_group_thr > 0` |
+| :--- | :--- |
+| **Step 3 (Matching)** | Keep temporal matches ($T$) and non-local spatial candidates ($N$) ordered separately ($T$ in slots `0 .. M-1`, $N$ in slots `M .. K-1`) instead of interleaving them by raw SSD. |
+| **Step 4b (`ADMIT`)** | 1. Filter $N$ individually via `sad < a.thsad`.<br>2. If $M \ge 1$ and remaining $L \ge 2$, compute $\bar{T}$, $\bar{N}$, $\hat{\sigma}^2_N$, and statistic $S$ (Option A or B).<br>3. If $S >$ `nl_group_thr`, set `drop_nl = true` and truncate the admitted group size to $M$. |
+| **Step 5 (1D-Haar)** | When `drop_nl == true`, transform only the clean temporal trajectory $T$. When `drop_nl == false`, transform the ordered stack $[T \mid N]$ without random interleaving, allowing inter-group Haar levels to cleanly suppress correlated temporal noise. |
+
+### What we did and the result
+
+- 2026-12-27: logged; proposed together with post 27 as item 4 of the 2026-12-27 list in DTL_TODO_BM3D.md: a quality
+  study first, after issue #12. Not started, waits for the user's OK.
+- To watch in the study (our reading, not measured): the noise estimate from the spread of N assumes independent members.
+  With `min_dist` below 8 the members overlap and share samples, and post 28 says the noise after MDegrainN is spatially
+  correlated; both can move the right threshold.
+
+---
+
+## Post 27
+
+DTL2020, 2026-12-24T21:14:16Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20708287
+(addendum to post 26)
+
+### Original text
+
+#### Addendum on 1D-Haar Dyadic Alignment: Power-of-Two Temporal Subgroup Trimming (`trim_t_pow2`)
+
+When non-local subgroup reliability gating (`nl_group_thr > 0`) keeps the non-local subgroup $N$ (`drop_nl = false`), the ordered group $[T_0 \dots T_{M-1} \mid N_0 \dots N_{L-1}]$ is passed to the orthonormal 1D-Haar transform along the 3rd axis (`b2_haar_fwd` / `b2_haar_any_fwd`).
+
+##### 1. Why Power-of-Two Temporal Subgroup Sizes ($M = 2^a$) Matter for 1D-Haar
+Because the 1D-Haar transform operates on a dyadic binary tree of pairwise sums and differences:
+* **Aligned boundaries ($M = 2^a$, e.g., $M = 4$ in $K = 8$, or $M = 8$ in $K = 16$):** All lower dyadic levels ($l = 0 \dots a-1$) pair temporal blocks strictly with other temporal blocks, and non-local blocks strictly with other non-local blocks. The inter-subgroup difference ($\bar{T} - \bar{N}$) is isolated into a **single coefficient** at level $l = a$, maximizing energy compaction and preventing cross-contamination between $T$ and $N$.
+* **Unaligned boundaries (odd $M = 2 \cdot \text{radius} + 1$, such as $3, 5, 7, 9$):** Even with ordered placement $[T \mid N]$, the boundary pair $(T_{M-1}, N_0)$ mixes a temporal block with a non-local block at level $l = 0$, propagating the inter-subgroup step across multiple dyadic levels.
+
+##### 2. Practical Trade-Off by `radius` (Why Even Radii `2` and `4` Are Optimal)
+A temporal window of `radius` yields $M_{\text{raw}} = 2 \cdot \text{radius} + 1$ trajectory blocks:
+* **`radius = 1` ($3 \to 2$):** Dropping 1 block loses 33% of temporal support, which noticeably reduces denoising (already confirmed in the `pow2` tests in #8). Not recommended for trimming.
+* **`radius = 2` ($5 \to 4 = 2^2$):** Dropping only **1 worst-matching temporal block** (by SSD) leaves $M = 4$, forming a clean $4 + 4$ dyadic split in `group = 8` (or $4 + 12$ in `group = 16`).
+* **`radius = 3` ($7 \to 4$):** Would require discarding 3 out of 7 frames (43% loss), making it inefficient.
+* **`radius = 4` ($9 \to 8 = 2^3$):** Instead of `radius = 3`, using `radius = 4` and dropping just **1 worst-matching temporal block** yields $M = 8$—forming a pure temporal group in `group = 8` or an ideal $8 + 8$ dyadic split in `group = 16`, while also acting as an adaptive 8-of-9 selector against occlusion/drift at $\Delta t = \pm 4$.
+
+##### 3. Proposed Parameter: `trim_t_pow2` (bool, default `false`)
+* **`trim_t_pow2 = false` (default):** Keeps all $M = 2 \cdot \text{radius} + 1$ temporal trajectory blocks (exact backward compatibility).
+* **`trim_t_pow2 = true`:** Whenever $M_{\text{raw}} = 2^a + 1$ (specifically `radius = 2` $\to 5 \to 4$, `radius = 4` $\to 9 \to 8$, or `radius = 8` $\to 17 \to 16$), drops the single temporal trajectory block with the highest SSD (excluding the centre reference $B_0$) so $M$ aligns to an exact power of two ($4, 8, 16$). For odd radii (`radius = 1, 3`), no temporal blocks are dropped.
+
+**Recommended pairing in documentation when using 1D-Haar with `nl_group_thr > 0`:** prefer **`radius = 2` (`group = 8`)** or **`radius = 4` (`group = 16`)** with `trim_t_pow2 = true` rather than `radius = 1` or `3`.
+
+### What we did and the result
+
+- 2026-12-27: logged; part of item 4 of the 2026-12-27 list (with post 26). Related: issue #8 removed the general
+  power-of-two cut (12-15); this one drops at most one temporal member and only for radius 2, 4, 8.
+
+---
+
+## Post 28
+
+DTL2020, 2026-12-25T07:44:38Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20725240
+(reply in the post-17 thread; the answer to our question about `bm_metric`)
+
+### Original text
+
+> **On `bm_ref` and the gradient SAD ([your post](https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20598785)):
+> * alone, it only lets more blocks into the groups, the same as raising thSAD_nl;
+> * with min_dist 2 or bm_ref mode 2 the gain is small (flat-area noise 0.256 instead of about 0.28 at the same detail with min_dist 2);
+> * it costs about 40 % speed (51 -> 30 fps).
+>
+> It is off by default. Question: unless it helps on your material, we would like to remove it again, to keep the kernel count down. Could you try it on a scene where you see the 1-sample shifts, and tell us whether to keep it?
+
+I tested `bm_metric=1` (`bm_alpha=0.5`, `thSAD_nl=50`, `radius=0`, `group=16`, `adaptive_thr=1`, `min_dist=0`) against `bm_metric=0` on my post-`MDegrainN` film clip.
+
+#### 1. Test Results (`bm_metric=1` vs. `bm_metric=0`)
+
+* At the same `thSAD_nl=50`, `bm_metric=1` initially looked cleaner on medium-contrast gradients (skin, wall moldings), and `stats=true` showed why: `BM3D_Y_members` jumped from **3.52M** to **5.04M**, and full 16-member groups roughly doubled (**127k → 252k**).
+* However, because residual noise after `MDegrainN` is spatially correlated (softer local gradients than white noise), the internal white-noise scaling factor (`1 + 2.475 * bm_alpha`) simply made the effective `thSAD_nl` looser.
+* When I matched the group statistics with `bm_metric=0` by raising `thSAD_nl` to **63**, both the stats (`members`, group size distribution) and the visual output became nearly identical to `bm_metric=1` (`thSAD_nl=50`).
+* **Conclusion on `bm_metric=1`:** I agree with removing `bm_metric=1` to keep the kernel count down—simple local finite differences (`GradSAD`) don't provide enough structural separation over plain `SSD`/`SAD` on real grain.
+
+#### 2. Proposal for Structural Covariance (`SSIM`-style) in `bm_range` Search (for `MDegrain4D` / Future Experiments)
+
+For future structural matching (e.g., in the `MDegrain4D` prototype), evaluating structural similarity **only at the final admission step** without refilling from `bm_range` would shrink group sizes whenever top-`K` slots are already occupied by 1–2 px shifted duplicates or DC-similar patches. To keep full group sizes, the structural metric needs to drive the **candidate search across `bm_range`**.
+
+A fast way to run **zero-mean covariance / `SSIM`-based matching** inside the `bm_range` loop without heavy register pressure or extra per-candidate math:
+
+1. **Pre-pass per-block statistics (1 lightweight pass over the frame):** Precompute each 8×8 block's mean ($\mu$) and variance ($\sigma^2$) (or AC energy) into a small auxiliary buffer before the matching kernel runs.
+2. **Fast inner loop in `bm_range`:** During the `bm_range` scan, computing the cross-covariance $\sigma_{xy} = \frac{1}{64}\sum x_i y_i - \mu_x \mu_y$ only requires accumulating the dot product $\sum x_i y_i$—which has virtually the **same ALU cost as plain `SSD`**—and directly gives the structural `SSIM` term $\frac{\sigma_{xy} + C}{\sigma_x \sigma_y + C}$ (optionally combined with a controlled DC penalty $|\mu_x - \mu_y|$ so smooth illumination gradients on skin/walls can match without pulling in completely different brightness levels).
+
+> **Note:** In a two-stage `MDegrain4D` pipeline where Stage 1 already caches 2D-DCT spectra in VRAM, $\mu$, $\sigma^2$, and $\sigma_{xy}$ are already directly available from the DC and 63 AC coefficients via Parseval's theorem without a separate pre-pass.
+
+### What we did and the result
+
+- Same finding as ours of 2026-12-22 (`bm_metric` 1 alone acts like a higher thSAD_nl). The user had decided on 12-22 to drop
+  it unless DTL finds a use; he agrees with the removal. 2026-12-27: removal of `bm_metric` / `bm_alpha` in progress
+  (item 1 of the 2026-12-27 list in DTL_TODO_BM3D.md).
+- Part 2 (covariance / SSIM-like matching in the search): noted under the MDegrain4D ideas in DTL_TODO_BM3D.md, not planned
+  for CudaBM3D.
+
+---
+
+## Post 29
+
+DTL2020, 2026-12-25T09:19:03Z: https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20728223
+(reply in the post-17 thread)
+
+### Original text
+
+> * `bm_ref_mode=1` is your asymmetric variant: the reference block from bm_ref, the candidates from the source.
+
+#### Usability Note for `bm_ref` with `mc_interleaved=true` and `bm_ref_mode=1`
+
+Currently, when `mc_interleaved=true` is used, `CudaBM3D` enforces that `bm_ref` must have the exact same interleaved frame count (`(2 * radius + 1) * N` frames) as the input clip:
+
+> `CudaBM3D: "bm_ref" must have the format, size and number of frames of the clip (with mc_interleaved: the same interleaved layout).`
+
+While this makes sense for **`bm_ref_mode=2`** (which reads both the reference block and the motion-compensated neighbor candidates from `bm_ref`), in **`bm_ref_mode=1`** the kernel (`bm3d2_core_rg`) only reads the **centre-frame reference patch** (`cb = radius * plane`) from `pref` (`bm_ref`), while all spatial and temporal candidates come from the main `src` clip.
+
+**Suggestion:**
+When `mc_interleaved=true` and `bm_ref_mode=1`, could `CudaBM3D` accept a standard non-interleaved `bm_ref` clip (matching the output frame count `N`, i.e., one frame per window) directly, instead of requiring the user to either run a redundant `MCompensate` pass on `bm_ref` or manually duplicate frames (`SelectEvery(1, 0,0,0,...)` / `Interleave(...)`) just to satisfy the length check?
+
+### What we did and the result
+
+- Correct: with mode 1 only the reference block (centre frame) is read from `bm_ref`. 2026-12-27: in progress (item 2 of
+  the 2026-12-27 list in DTL_TODO_BM3D.md).
+
+---
+
 ## Issue 7
 
 DTL2020, 2026-12-13T08:23:35Z: https://github.com/emcodem/mvtools/issues/7
@@ -1504,3 +1846,380 @@ Depending on the performance impact of Option 1 or Option 2 on `engine=2`:
   above on radius 3.
 - Stats: group sizes counted as 1 / 2-3 / 4-7 / 8-15 / 16; members = admitted.
 - In the pre-release bm3d-dtl-2026-12-16.
+
+---
+
+## Issue 12
+
+DTL2020, 2026-12-23T09:19:43Z: https://github.com/emcodem/mvtools/issues/12
+
+### Original text
+
+**[CudaBM3D / engine=2] Group starvation with min_dist due to two-stage top-K truncation & algorithmic trade-offs**
+
+#### Problem Summary
+In the `bm3d-dtl-2026-12-21` test build, enabling `min_dist=4` (preventing block overlap beyond half/quarter of the 8×8 patch area) causes a severe drop in full-size groups (`9-15` and `16` members), leaving many groups starved down to 1–8 blocks.
+
+Even on flat, uniform wall areas with dozens of valid matching candidates within `bm_range=24` and even when relaxing `thSAD_nl` up to `100`, the groups fail to fill up to `group=16`.
+
+##### Reproduction Calls
+```avisynth
+my_sigma=2.0
+r0_md0 = CudaBM3D(noised, sigma=[my_sigma, my_sigma, my_sigma], radius=0, block_step=2, bm_range=24, ps_num=8, ps_range=0, chroma=false, thSAD_nl=50, group=16, adaptive_thr=1, engine=2, stats=true)
+r0_md  = CudaBM3D(noised, sigma=[my_sigma, my_sigma, my_sigma], radius=0, block_step=2, bm_range=24, ps_num=8, ps_range=0, chroma=false, thSAD_nl=50, group=16, adaptive_thr=1, engine=2, min_dist=4, stats=true)
+```
+
+<img width="2459" height="948" alt="md0" src="https://github.com/user-attachments/assets/d3fb0e69-c83a-4036-bfc9-cb1074d06131" /> - stats with min_dist=0
+
+<img width="2400" height="946" alt="md4" src="https://github.com/user-attachments/assets/051bd56e-d248-4e1b-98e5-3e2e38f0b41a" /> - stats with min_dist=4
+
+---
+
+#### Root Cause in the Current Shader (`mvcuda_bm3d2.slang`)
+The current implementation decouples candidate collection from mutual `min_dist` enforcement:
+
+1. **Stage 2 (Spatial Matching):** Scans `bm_range` in row-major order and keeps only a fixed top-$K$ ($K = 16$) list in registers/shared memory (`b2_gp`). At this stage, `min_dist` is checked **only against the reference block**, not against other candidates. On smooth areas, all 16 best SSD matches cluster tightly within 1–3 pixels of each other in a single low-noise spot.
+2. **Stage 4b (Group Admission / Greedy NMS):** Applies mutual `min_dist` filtering **only to those pre-truncated 16 candidates**. It keeps the first candidate in the cluster and discards the remaining 10–14 nearby entries (`BM3D_Y_md_removed`), without refilling the vacated slots from the rest of the `bm_range` search window.
+
+Additionally, the row-major linear scan index (`jy * w + jx`) biases tie-breaking toward the top-left corner of the search window rather than the center (nearest to the reference block).
+
+---
+
+#### Physical Rationale & Objective Quality Metric
+In 3D collaborative filtering, noise variance decreases proportionally to $1/K$ only when the $K$ grouped patches contain **statistically independent (uncorrelated) noise** while sharing the underlying true signal. When `min_dist` is off or groups are starved, overlapping patches share correlated noise, causing noise overfitting and low-frequency blotching instead of true averaging.
+
+Therefore, maximizing the count of spaced (`min_dist`), low-SSD blocks directly minimizes residual noise amplitude. When evaluating or optimizing alternative selection algorithms, **PSNR/SSIM against a clean ground-truth source degraded with synthetic noise** serves as the ideal end-to-end quality metric alongside GPU kernel execution time.
+
+---
+
+#### Architectural & Algorithmic Considerations (Speed vs. Quality Trade-off)
+This reveals a fundamental algorithmic trade-off in GPU block matching when enforcing mutual geometric spacing (`min_dist`):
+
+1. **Reference "Maximum Quality" Baseline (Full Search + Dual-Criteria Selection):**
+   * **Concept:** Evaluate all valid candidates within `bm_range` (below `thSAD_nl`), sort all of them by ascending difference metric (with distance to the reference center as the tie-breaker), and run greedy Non-Maximum Suppression (NMS) across the full sorted set—checking `min_dist` against all previously admitted group members—until the target `group` size ($K$) is completely filled.
+   * **Trade-off:** While mathematically optimal and guaranteed to fill groups whenever enough spaced blocks exist, full sorting of $(2 \cdot \mathrm{bm\_range} + 1)^2$ candidates per reference block is heavy on GPU registers and shared memory. However, having a slow, exact reference mode is highly valuable as a quality ceiling.
+
+2. **Fast GPU-Friendly Intermediate Approximations:**
+   To approach the quality of full dual-criteria sorting while maintaining high throughput on current GPU architectures, we should explore intermediate algorithms or expose selectable quality/speed presets:
+   * **Expanded Intermediate Candidate Pool ($M > K$):** Keep the fast row-major tiled scan in Stage 2, but collect a larger sorted pool (e.g., $M = 64$ or $128$ candidates instead of $K = 16$) before running the single-pass `min_dist` admission filter in Stage 4b. Replace the linear scan index tie-breaker with distance to the reference block (`max(|dx|, |dy|)` or `dx^2 + dy^2`).
+   * **Spatial Grid / Bucketing (`min_dist` cells):** Partition the `bm_range` search window into spatial cells `min_dist × min_dist` (or $\lceil\mathrm{min\_dist}/2\rceil$) and keep only the best candidate per cell during Stage 2. This prevents candidates from clumping into a single cluster before `b2_team_merge` and ensures high group fill rates after Stage 4b.
+
+---
+
+#### Note on Automated / AI-Assisted Kernel Optimization
+Because we have both an exact mathematical reference (full sort + greedy `min_dist` selection), an objective ground-truth metric (clean reference + synthetic noise PSNR/SSIM), and deterministic GPU profiling, this selection stage is an ideal candidate for automated exploration / AI-assisted kernel search—evaluating variations of spatial bucketing, partial sorting networks, or warp-level primitives against a dual objective:
+1. **Fidelity:** Minimal deviation from the exact reference group composition and maximum output PSNR/SSIM on noisy synthetic benchmarks.
+2. **Throughput:** Maximum execution speed on the target GPU architecture.
+
+Would it be possible to investigate more optimal GPU-friendly selection strategies that approximate full dual-criteria sorting, or provide selectable modes balancing speed vs. group-filling quality?
+
+### Follow-up comment
+
+DTL2020, 2026-12-23T21:10:03Z: https://github.com/emcodem/mvtools/issues/12#issuecomment-8008953881
+
+#### Follow-up: Dual Selection Objective (Min Group SSD vs. Max Unique Pixels)
+
+Building on the analysis above, there is an important algorithmic distinction in how candidates passing `thSAD_nl` should be prioritized when filling the group:
+
+1. **Detail Preservation Objective (Minimize Total Group SSD — current behavior):**
+   Among candidates below `thSAD_nl` (and spaced by at least `min_dist`), select those with the lowest SSD relative to the reference block. This minimizes signal bias on fine textures and edges, even if blocks partially overlap.
+2. **Noise Reduction Objective (Maximize Unique Covered Pixels):**
+   Once `thSAD_nl` already guarantees that all candidates in the pool represent valid signal matches, sorting strictly by lowest SSD can still under-utilize unique spatial samples (e.g., picking blocks spaced by `min_dist=4` instead of completely non-overlapping `dist >= 8` blocks simply due to random noise fluctuations in SSD). Maximizing the total count of unique pixels covered by the 16-block group maximizes statistically independent noise samples and minimizes residual noise variance.
+
+##### Proposed User-Selectable Mode (`group_sort` / `unique_pixels` switch)
+Since `thSAD_nl` already acts as a safety threshold against structural distortion, exposing a selectable mode (e.g., `group_mode=0` for *Min Group SSD* vs. `group_mode=1` for *Max Unique Pixels*) would let users prioritize either maximum detail fidelity or maximum noise suppression without having to hardcode `min_dist=8` (which would starve groups on textured areas).
+
+##### GPU-Friendly Approximation for Stage 4b (Max Unique Pixels Mode)
+Instead of tracking an exact 2D pixel-coverage bitmask in registers, the marginal gain in unique pixels for an $8 \times 8$ block can be approximated at zero extra memory cost using its Chebyshev distance to the nearest already-admitted group member:
+
+```math
+\(d_{\min} = \min_{j \in \text{group}} \max\)(\(\vert{}x_{\text{cand}} -\) x_j\(\vert{},\, \vert{}y_{\text{cand}} -\) y_j|)
+```
+
+* Any candidate with $d_{\min} \ge 8$ contributes **100% unique samples** (all 64 pixels are non-overlapping).
+* Candidates with $\mathrm{min\_dist} \le d_{\min} < 8$ contribute progressively fewer unique pixels as $d_{\min}$ decreases.
+
+In **Max Unique Pixels** mode, Stage 4b can greedily admit candidates from the `thSAD_nl`-filtered pool by maximizing $\min(d_{\min}, 8)$ as the primary key, and using **ascending SSD as the tie-breaker** (so all fully non-overlapping candidates with $d_{\min} \ge 8$ are naturally ranked by lowest SSD first, followed by partially overlapping candidates down to `min_dist` if the group is not yet full).
+
+### What we did and the result
+
+- 2026-12-27: his analysis fits the code: the search checks `min_dist` only against the reference block, the list holds
+  `group` entries, and the admission removes members that are too close to each other without a refill (noted as "no refill"
+  when item 2c was built). Ties go to the first position in row order.
+- 2026-12-27: a quality study of the selection is in progress (profile\issues1227\bm3d_select), then one kernel
+  variant; item 3 of the 2026-12-27 list in DTL_TODO_BM3D.md. The follow-up (most unique pixels first) belongs to the same
+  item. Result: open.
+
+---
+
+## Discussion 11
+
+"Lighting transform compensation", DTL2020, 2026-12-23T06:25:52Z: https://github.com/emcodem/mvtools/discussions/11
+
+### Original text
+
+Google AI hints the single large thread causes too much free tokens used and may cause quick degradarion of the chat quality. Here is the separate thread for the Lighting Transform support in mvtools/CudaBM3D:
+
+Parts was already described in the https://forum.doom9.org/showthread.php?p=2050550#post2050550 .
+
+#### Proposal: Per-Block Illumination / Levels Transformation Compensation for Non-Local & Temporal Grouping in `CudaBM3D` (and Future `CudaMDegrain4D`)
+
+##### 1. Motivation: Why Illumination Differences Starve `thSAD_nl` When `min_dist > 1`
+
+After look at the testing results of the `min_dist >= 2` in the release notes (which removes close-range 1–3 px shifted duplicates that cause shape distortion) together with strict `thSAD_nl` thresholds on relatively clean or pre-denoised footage, a secondary bottleneck becomes apparent: **valid structurally matching blocks further away in the frame (or across time) are rejected by `thSAD_nl` due to local illumination, shading, or contrast gradients**.
+
+Currently, the block dissimilarity metric (SAD / MSE) measures the sum of:
+
+$$\text{Error}_{\text{total}} = \text{Noise} + \text{Uncompensated Geometric Error} + \text{Uncompensated Illumination/Levels Error}$$
+
+When `min_dist` forces the search to look further away across a wall, face, or curved surface, smooth lighting gradients cause identical textures to differ in DC offset (brightness) and local contrast. Without compensating for these illumination transforms before evaluating `thSAD_nl` and running the 3-D transform:
+
+1. Dissimilarity exceeds `thSAD_nl`, starving the non-local group size $N$ (reducing denoising efficiency on smooth gradients and subtle textures).
+2. Even when admitted, uncompensated brightness/contrast differences leak energy into the AC coefficients along the collaborative group axis ($m > 0$), reducing sparsity and increasing residual noise or contrast flattening.
+
+*(Note: This extends the general block transform model—Levels, Rotation, Scaling, Translation—previously discussed for motion estimation in Doom9 post #2050550, adapted specifically to collaborative 3-D/4-D block grouping).*
+
+##### 2. Mathematical Model: Polynomial Levels Transform (0th Order to $N$-th Order & 2-D Spatial Distribution)
+
+For a candidate block $B_{\text{cand}}(x, y)$ matched against a reference block $B_{\text{ref}}(x, y)$ over an $8 \times 8$ patch, the illumination/levels transformation can be modeled as a polynomial mapping of intensity levels (and optionally spatial coordinates $(x, y)$ within the block):
+
+$$B_{\text{ref}}(x, y) \approx P_K\big(B_{\text{cand}}(x, y)\big) = \sum_{k=0}^{K} c_k \cdot B_{\text{cand}}(x, y)^k$$
+
+where:
+
+* **$k = 0$ (0th-order / DC offset $c_0$):** Pure additive brightness shift (flat shading offset across the block).
+* **$k = 1$ (1st-order / Linear gain $c_1$ + offset $c_0$):** Linear contrast scaling and brightness shift ($c_1 \cdot I + c_0$).
+* **$k = 2, 3, \dots$ (Higher-order polynomial terms $c_2, c_3$):** Non-linear gamma/tone-curve compression or expansion (especially relevant in non-linear SDR gamma or HDR transfer domains).
+* **2-D Spatial Extension ($c_k(x, y)$):** For larger blocks or strong directional lighting gradients across an $8 \times 8$ block, the polynomial coefficients themselves can vary spatially across the block plane (e.g., a 2-D planar tilt $a x + b y + c_0$ for the 0th-order component).
+
+##### 3. Proposed Implementation Tiers (From Fast GPU-Friendly to Archival Quality)
+
+To keep register pressure low and preserve existing bit-exact behavior when disabled, illumination compensation can be introduced incrementally via a mode parameter (e.g., `lt_comp = 0..3`, default `0` = disabled):
+
+###### **Variant 1 (`lt_comp = 1`): 0th-Order DC / Mean Offset Compensation (Minimal & Fastest)**
+* **Analysis:** Compute the block means $\mu_{\text{ref}}$ and $\mu_{\text{cand}}$ (for `bm_ref`, computed directly on the noise-free `bm_ref` blocks). The 0th-order offset is $\Delta c_0 = \mu_{\text{ref}} - \mu_{\text{cand}}$.
+* **Gating & Grouping:** Evaluate `thSAD_nl` on the mean-removed (AC-only) blocks:
+
+$$\text{SAD}_{\text{AC}} = \sum_{x,y} \big| (B_{\text{ref}}(x,y) - \mu_{\text{ref}}) - (B_{\text{cand}}(x,y) - \mu_{\text{cand}}) \big|$$
+
+*(Note: In the 2-D DCT domain, this is simply skipping the $(0,0)$ DC bin during SAD/SSD evaluation, which naturally aligns with AC-only matching).*
+
+* **Forward Compensation & Inverse Restoration:**
+  1. Shift the candidate block into the reference block's brightness domain before the 3-D transform: $\tilde{B}\_{\text{cand}} = B\_{\text{cand}} + \Delta c\_0$.
+  2. Perform 3-D collaborative Haar/DCT thresholding on $\\{B\_{\text{ref}}, \tilde{B}\_{\text{cand}, 1}, \dots, \tilde{B}\_{\text{cand}, N-1}\\}$.
+  3. Before aggregating denoised candidate blocks back into their original frame positions (when `mc_centre_only = false`), subtract the offset ($\hat{B}\_{\text{cand}} = \hat{\tilde{B}}\_{\text{cand}} - \Delta c\_0$) so original frame shading is preserved without flattening gradients. *(When `mc_centre_only = true`, only the reference block $m = 0$ is aggregated, so no inverse shift is even required).*
+
+###### **Variant 2 (`lt_comp = 2`): 1st-Order Affine Contrast + Brightness Compensation ($c_1 \cdot I + c_0$)**
+* **Analysis:** Fit a linear gain $c_1$ and offset $c_0$ via closed-form 1-D linear regression (mean and variance/covariance over the 64 samples, ideally estimated on `bm_ref` to avoid noise attenuation bias):
+
+$$c_1 = \text{clamp}\left(\frac{\text{Cov}(B_{\text{ref}}, B_{\text{cand}})}{\text{Var}(B_{\text{cand}}) + \epsilon},\ c_{1,\min},\ c_{1,\max}\right), \quad c_0 = \mu_{\text{ref}} - c_1 \mu_{\text{cand}}$$
+
+> **Note:** Clamping $c_1$ (e.g., to `[0.7, 1.4]`) prevents amplifying noise on flat blocks where $\text{Var}(B_{\text{cand}}) \approx 0$.
+
+* **Gating & Grouping:** Normalize the candidate block ($\tilde{B}\_{\text{cand}} = c\_1 B\_{\text{cand}} + c\_0$) and evaluate `thSAD_nl` on the compensated residual $|B\_{\text{ref}} - \tilde{B}\_{\text{cand}}|$.
+* **Forward Compensation & Inverse Restoration:** Feed $\tilde{B}\_{\text{cand}}$ into the 3-D transform (accounting for the scaled noise variance $c\_1^2 \sigma^2$ if `bm_ref` is not used, or relying on `mc_centre_only = true`), and invert via $(\hat{\tilde{B}}\_{\text{cand}} - c\_0) / c\_1$ if candidate patches are accumulated back into the frame.
+
+###### **Variant 3 (`lt_comp = 3+`, Future / `CudaMDegrain4D` Prototype): Higher-Order Polynomial ($K \ge 2$) & 2-D Planar Shading**
+* **Higher-Order Non-Linear Tone Mapping ($c_2 I^2 + c_1 I + c_0$):** Useful when matching patches across non-linear shadows/highlights or flicker in `CudaMDegrain4D` Pass 2 (where clean `ref` blocks allow stable $3 \times 3$ least-squares polynomial fitting without noise overfitting).
+* **2-D Spatial Illumination Tilt ($a x + b y + c_0$):** Models smooth directional lighting gradients across the $8 \times 8$ block plane (equivalent to normalizing the 3 lowest 2-D DCT coefficients: $(0,0)$ DC, $(1,0)$ horizontal tilt, and $(0,1)$ vertical tilt).
+
+##### 4. Summary of Workflow & Expected Benefits
+
+1. **End-to-End Block Lifecycle:**
+
+$$\text{Candidate } B_{\text{cand}} \xrightarrow{\text{Estimate } P_K} \tilde{B}_{\text{cand}} = P_K(B_{\text{cand}}) \xrightarrow{\text{SAD} < \text{thSAD}_{\text{nl}}} \text{3-D Transform} \xrightarrow{\text{Inverse } P_K^{-1}} \text{Aggregate}$$
+
+2. **Synergy with `min_dist` and `bm_ref`:** With `min_dist >= 2` forcing non-local searches to span wider spatial distances and `bm_ref` providing noise-free blocks for accurate $(c_0, c_1)$ estimation, Variant 1 (`lt_comp = 1`) and Variant 2 (`lt_comp = 2`) should noticeably increase valid group sizes $N$ on curved surfaces, faces, and shaded walls without relaxing `thSAD_nl` or introducing structural warping.
+
+### Comment 1: fades
+
+DTL2020, 2026-12-24T03:40:35Z: https://github.com/emcodem/mvtools/discussions/11#discussioncomment-20681044
+
+#### Additional Motivation: Temporal Fade-In / Fade-Out Transitions (`thSCD1` / `thSCD2` False Scene-Change Triggers)
+
+Beyond spatial lighting gradients within a single frame, another classic failure case in legacy `mvtools` is **temporal fade-to-black / fade-from-black (fade-in / fade-out) transitions**.
+
+During a fade transition, the underlying image geometry and texture remain stationary (or move predictably), while only a global illumination/levels transform ($c_1 \cdot I + c_0$) occurs between consecutive frames. Because legacy `mvtools` neither estimates nor compensates for illumination changes:
+
+1. **Frame-Wide SAD Explosion:** Every block across the frame suffers a massive DC offset and contrast-scaling error, causing block SAD values to spike uniformly even when motion vectors are completely accurate.
+2. **False Scene-Change Detection (`thSCD1` + `thSCD2`):** Because almost all blocks simultaneously exceed `thSCD1`, the percentage of "bad" blocks crosses `thSCD2` on **every single frame** of the fade. As a result, `mvtools` flags false scene changes throughout the entire transition and completely disables temporal denoising/degraining (`MDegrain` / `CudaBM3D` temporal grouping) right when smooth temporal filtering is needed most to prevent banding and noise pumping.
+
+##### Impact of Per-Block / Frame-Wide Levels Compensation
+
+* **1st-Order Affine Compensation (`lt_comp = 2`):** Modeling $B_{\text{ref}} \approx c_1 B_{\text{cand}} + c_0$ directly captures linear fade multipliers ($c_1 \to 0$ or $c_1 > 1$) and black-level shifts ($c_0$), keeping residual block SADs low and preventing `thSCD1`/`thSCD2` from falsely aborting temporal processing during fades.
+* **2nd/3rd-Order Polynomial (`lt_comp = 3+`):** Handles non-linear gamma fades (e.g., fades performed in gamma-encoded SDR/HDR space rather than linear light), where contrast compression near black cannot be modeled by a simple linear gain alone.
+
+### Comment 2: test case
+
+DTL2020, 2026-12-25T12:26:51Z: https://github.com/emcodem/mvtools/discussions/11#discussioncomment-20733643
+(reply under comment 1)
+
+#### Real-World Test Case: Fast Local Shadowing on a Near-Static Region (`ma_pass2.mkv`)
+
+A clear example of failed ME/MC and temporal denoising caused by rapid local illumination changes can be seen in the same test clip (`ma_pass2.mkv`) on the actress's chest and shoulder area (highlighted below) at around **00:08** (shadow moving in) and **00:12** (shadow moving out):
+
+* **For `mc_interleaved=true` workflows (upstream `MAnalyse` / `MCompensate`):** Even though the skin surface itself is nearly static or moving very slowly, the rapid brightness drop/rise across adjacent frames spikes the raw block `SAD` above `thSAD` within just a few frames (`±1..3`). When `MCompensate` rejects those temporal neighbors, it overwrites all `±tr` slots with copies of the current noisy frame. Once those neighbor frames are replaced with center-frame clones, `CudaBM3D(..., mc_interleaved=true, ps_range=0)` receives no actual temporal samples to align or average—leaving a burst of uncleaned grain during the shadow transition. Therefore, for external MC workflows, illumination/levels compensation (even 0th-order DC offset compensation) belongs inside `MAnalyse` and `MCompensate` (normalizing the compensated neighbor block's brightness/levels to match the current frame before `thSAD` gating).
+* **For `mc_interleaved=false` workflows (built-in `CudaBM3D` matching):** When `CudaBM3D` performs its own spatial and temporal block matching directly on uncompensated frames (`mc_interleaved=false`), illumination/levels compensation (`lt_comp`) inside `CudaBM3D` itself is directly useful to prevent raw `SSD`/`SAD` from rejecting valid blocks across shadow transitions and curved lighting gradients.
+
+
+<img width="626" height="641" alt="sh_in_out" src="https://github.com/user-attachments/assets/fe52c2ad-eef1-49c9-95fe-0cddbdd99a77" />
+
+### What we did and the result
+
+- 2026-12-27: logged as item 34 of DTL_COMMENTS_TODO.md (idea, not decided). Nothing built.
+
+---
+
+## Discussion 13
+
+"GPU-Friendly MLE Denoising Filter", DTL2020, 2026-12-27T11:58:20Z: https://github.com/emcodem/mvtools/discussions/13
+
+### Original text
+
+#### Future GPU-Friendly MLE Denoising Filter (EM + Transform-Invariant Block Matching)
+
+##### Motivation: Why Standard Block-Matching Breaks Down at Low SNR ($\text{SNR} < 1$)
+In classic motion-compensated denoisers (`mvtools` / `MDegrain`) and spatio-temporal filters (`V-BM3D` / `CudaBM3D`), block matching relies on comparing a noisy reference patch $P_{\text{ref}}$ against candidate patches $P_i$ using pixel-wise distance metrics like SAD or $L_2$:
+
+$$d(P_{\text{ref}}, P_i) = \Vert{} P_{\text{ref}} - P_i \Vert{}_2^2$$
+
+When the noise variance exceeds the signal energy ($\text{SNR} < 1$), this approach hits two fundamental walls:
+1. **Noise Overfitting ("Pattern Hallucination"):** $P_{\text{ref}}$ itself is dominated by random noise. Minimizing SAD/L2 selects blocks where the noise realization happens to correlate with the noise in $P_{\text{ref}}$, rather than matching the underlying structure.
+2. **Sensitivity to Geometric & Photometric Transforms:** Even slight rotation, scaling, or local lighting changes between frames cause pixel-wise SAD/L2 to spike, discarding valid temporal/non-local neighbors.
+
+Unlike generative neural networks (which hallucinate plausible textures from training datasets), a **Maximum Likelihood Estimation (MLE)** approach driven by joint cross-correlation and subspace projection guarantees that no external details are invented—only structures genuinely present across the spatio-temporal volume are recovered.
+
+---
+
+##### Core Algorithm: Iterative EM Subspace Alignment
+
+Instead of brute-forcing all possible pixel combinations inside a block (e.g., $256^{64}$ states for an $8 \times 8$ 8-bit patch), Gaussian MLE theory proves that the most likely clean latent signal $S$ generating a set of noisy, transformed observations $\{P_i\}_{i=1}^K$ is the **first principal component (dominant singular vector)** of the aligned observation matrix.
+
+This can be solved iteratively via an **Expectation-Maximization (EM)** loop, where the number of iterations (`em_iters`) is exposed as a user-configurable filter parameter:
+
+###### Step 0: Coarse Candidate Gathering
+Collect a wide pool of $K$ spatio-temporal candidate blocks (both along the temporal axis and non-locally within frames) using low-pass pre-filtering or coarse pyramid search to avoid discarding rotated/scaled matches early.
+
+###### Step 1: E-Step (Alignment & Cross-Correlation Search)
+Given the current clean patch hypothesis $\hat{S}^{(t)}$ (initialized from the coarse temporal average on $t=0$), test it across the enabled transformation space $T_\theta$ and find the optimal transformation parameters $\theta_i^*$ that maximize Normalized Cross-Correlation (NCC) for each candidate $P_i$:
+
+$$\theta_i^* = \arg\max_{\theta} \frac{\langle P_i, T_\theta(\hat{S}^{(t)}) \rangle}{\Vert{}T_\theta(\hat{S}^{(t)})\Vert{}_2}$$
+
+###### Step 2: M-Step (MLE Patch Estimation via SVD / PCA)
+1. Apply the inverse transformation $T_{\theta_i^*}^{-1}(P_i)$ to align all $K$ matched blocks into a unified coordinate space.
+2. Stack the aligned blocks into a matrix and extract the dominant singular vector via **SVD / PCA** (or apply 3D/4D collaborative transform-domain thresholding as in BM3D).
+3. Update the clean hypothesis $\hat{S}^{(t+1)}$.
+
+###### Step 3: Iteration (`em_iters`)
+Repeat Steps 1–2 for `em_iters` cycles (typically `1` to `5`). With each iteration, noise in $\hat{S}^{(t)}$ drops by $\sim \sqrt{K}$, allowing the next E-step to lock onto sub-pixel shifts, angles, and scales that were completely buried under noise on the first pass.
+
+---
+
+##### Configurable Filter Parameters (Speed vs. Robustness Trade-off)
+
+To make the filter practical across different noise levels, the transformation search space $\theta$ and EM depth can be configured modularly:
+
+* **`em_iters` (int, default `2`–`3`):** Number of Expectation-Maximization refinement passes (`0` = fast single-pass alignment, `3–5` = deep noise extraction for $\text{SNR} \ll 1$).
+* **`transforms` (bitmask / flags):** Selectable set of active transformations in $\theta = (dx, dy, \gamma, \beta, \alpha, s)$:
+  1. **Translation `(dx, dy)`:** Baseline sub-pixel shift (equivalent to standard `mvtools`).
+  2. **Lighting / Gain & Offset `(gamma, beta)`:** Handled *analytically* via Zero-Mean Normalized Cross-Correlation (**ZNCC**). By normalizing patches to zero mean and unit variance before dot-product evaluation, linear brightness/contrast changes are compensated at virtually zero extra search cost.
+  3. **Rotation `(alpha)`:** In-plane block rotation search over $[-\alpha_{\max}, +\alpha_{\max}]$.
+  4. **Scale `(s)`:** Zoom / perspective scale search over $[1 - \Delta s, 1 + \Delta s]$.
+* **`pool_size` ($K$):** Number of spatio-temporal candidates aggregated per block (scales SNR gain as $\sqrt{K}$).
+
+---
+
+
+##### Part 2: Two-Tier Texture Library (High-Precision Shot Library vs. Compressed Global Film Library)
+
+###### How Part 1 Connects to Part 2: Building and Using the Texture Library
+In **Part 1**, the EM algorithm estimates a clean latent patch $\hat{S}$ by gathering $K$ matching blocks within a local spatial-temporal window. However, in heavy noise ($\text{SNR} < 1$) or fast motion, a short local window does not contain enough clean samples $K$ to suppress noise completely, and searching raw frames across hundreds of frames per block is prohibitively slow.
+
+A **Texture Library** solves this by caching the clean latent estimates $\hat{S}$ produced by Part 1 and reusing them as pre-computed statistical priors across the whole shot or film:
+
+1. **How the Library is Built (From Part 1 Outputs):**
+   * As frames are processed (or during a fast pre-pass), whenever Part 1 converges on a high-confidence clean patch $\hat{S}$ (verified by strong cross-correlation across local neighbors), that patch is **projected/compressed** into the library (updating the local PCA subspace or global PQ/K-SVD codebook) instead of being discarded after the current frame finishes.
+2. **How the Library is Applied to Every Block in Part 1:**
+   * **Better Initialization ($t = 0$):** Instead of initializing $\hat{S}^{(0)}$ from a noisy local temporal average, Part 1 queries the library via fast ZNCC/LUT search. If a matching texture exists in the library, it provides an **already-clean initial hypothesis $\hat{S}^{(0)}$** on iteration zero.
+   * **Expanded Sample Pool ($K_{\text{total}} = K_{\text{local}} + K_{\text{library}}$):** During the **M-Step** of Part 1, the matched library basis/priors are combined with the locally aligned blocks $T_{\theta_i^*}^{-1}(P_i)$ (weighted by correlation confidence). This boosts the effective sample count $K$ by orders of magnitude without re-scanning hundreds of raw video frames.
+
+---
+
+###### Key Insight: Intra-Shot Coherence vs. Inter-Shot Sample Count ($K$)
+In practical video editing, maximum block coherence occurs **within a single continuous shot / editing cut** (typically lasting from a few seconds to tens of seconds, ~50–1,500 frames), where camera geometry, focal length, and micro-textures remain nearly constant. Across a full 1–2 hour film (~150,000 frames), the same sets, faces, and materials still reappear across cuts, though under varying lighting and viewpoints.
+
+Therefore, the optimal architecture splits texture storage into a **Two-Tier Hierarchy**:
+1. **Tier 1 — High-Precision Shot Library (`FP16` / `FP32`):** Stores maximum-fidelity patch representations for the current editing cut (reset/rebuilt at scene changes).
+2. **Tier 2 — Compressed Global Film Library (`PQ uint8` / `K-SVD FP8`):** Stores a compact, compute-friendly dictionary across the entire media file, activated when inter-shot texture recurrence is detected or local SNR is too low.
+
+---
+
+###### Why Higher Bit-Depth (`FP16`/`FP32`) Inside a Shot Accelerates EM Convergence
+Using high-precision storage (`FP16` with `FP32` accumulation) for the intra-shot library—rather than aggressive 8-bit quantization—provides critical benefits for iterative MLE:
+* **Faster EM Convergence (Fewer `em_iters`):** Aggressive quantization (`INT8` / `PQ`) injects artificial quantization noise into $\hat{S}^{(t)}$, flattening the ZNCC correlation peak. Preserving subtle sub-pixel gradients in `FP16` allows the EM loop to lock onto the true sub-pixel alignment in **1–2 iterations instead of 4–5**, saving massive compute.
+* **Sub-Pixel & Bit-Depth Super-Resolution:** Coherently aligning and averaging hundreds of frames within a single shot recovers effective dynamic range up to **12–16 bits** even from 8-bit noisy sources. `FP16`/`FP32` storage prevents banding/posterization on smooth gradients (skin, skies, dark shadows).
+
+---
+
+###### Two-Tier Library Architecture & Compression Comparison
+
+| Library Tier & Storage Method | Precision & Size | GPU Memory Residency | Match / Reconstruction Speed | Quality / Performance Balance |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tier 1: Shot PCA / Subspace Basis** *(Intra-Cut)* | **`FP16` (`FP32` accum.)**<br>15 – 40 MB per shot | **L2 Cache** (rebuilt on scene cut) | **High** (batched Tensor Core GEMM) | **Highest Fidelity & Fastest EM Convergence** — preserves exact sub-pixel phase and smooth gradients within the cut. |
+| **Tier 2: Product Quantization (`PQ`)** *(Whole Film)* | **`uint8` codes**<br>4 – 16 MB for 2h film | **L2 Cache** (persistent) | **Very High** (LUT dot products in SRAM) | **Best Global Balance** — indexes millions of recurring film textures inside L2 cache alongside Tier 1. |
+| **Tier 2: Online K-SVD Dictionary** *(Whole Film)* | **`FP8 E4M3` / `FP16`**<br>0.25 – 1 MB for 2h film | **L1 / Shared Memory** | **Maximum** (on-chip SM registers) | **Best Global Speed** — ultra-compact basis atoms ($M \approx 2048$) for fast cross-scene fallback. |
+| **Uncompressed Raw Patches** *(Baseline)* | **`FP16`**<br>2 – 10 GB | External VRAM | Slow (memory-bandwidth bound) | **Poor** — severe VRAM bandwidth bottleneck; impractical for large $K$. |
+
+---
+
+###### Adaptive Two-Pass / Scene-Aware Execution
+1. **Global Pass (Optional for Multi-Cut Films):** Scans keyframes across the entire file to build the compact Tier 2 (`PQ` / `K-SVD`) global dictionary if cross-scene texture recurrence is desired.
+2. **Shot-by-Shot Processing:** At each scene change, the filter builds the high-precision Tier 1 (`FP16`) Shot Library over the current cut. On RTX 5090 (96 MB L2 cache), both Tier 1 (~30 MB) and Tier 2 (~10 MB) reside simultaneously on-chip, allowing every block to combine ultra-clean intra-shot alignment with global cross-cut statistical support.
+
+##### Part 3: Hardware Alignment on Modern GPUs (e.g., NVIDIA RTX 5090 / Blackwell)
+
+1. **Tensor Cores for Batched ZNCC & Subspace Projection (GEMM):**
+   Evaluating ZNCC between hypothesis banks $T_\theta(\hat{S}^{(t)})$, PCA subspaces, and candidate blocks $P_i$ reduces directly to dense matrix multiplication (**GEMM**). On RTX 5090's 5th-gen Tensor Cores (`FP16`/`FP8`/`INT8`), this achieves hundreds to thousands of TFLOPS.
+2. **Hardware Texture Mapping Units (TMUs) for "Free" Rotation & Scale:**
+   When `(alpha, s)` transforms are enabled, GPU **TMUs** perform hardware-accelerated bilinear sub-pixel sampling in a single clock cycle (~1.6+ GTexels/s on RTX 5090), avoiding expensive software interpolation kernels.
+3. **Large L2 Cache (96 MB) & High-Bandwidth GDDR7 (~1.79 TB/s):**
+   A 96 MB L2 cache simultaneously holds a sliding temporal window of **15–30 FullHD frames** plus the entire **Product Quantization / PCA film dictionary** on-chip, keeping the EM loop completely free of external VRAM stalls.
+4. **Coarse-to-Fine Pyramid Pruning:**
+   Running initial grid searches on $4\times$ downsampled frames shrinks the `(dx, dy)` search space by $16\times$ while boosting input SNR by $4\times$, reserving full-resolution EM refinement for top candidates only.
+
+##### Part 4: Distributed Scaling on Local Multi-GPU Farms & Cloud Data Centers
+
+Because the Two-Tier architecture decouples intra-shot precision (**Tier 1**) from compact global cross-scene priors (**Tier 2**), the filter is naturally suited for **embarrassingly parallel distributed execution** across either a local multi-GPU workstation/render farm or rented data center accelerators (e.g., NVIDIA H100/H200/B200 clusters).
+
+###### 1. Shot-Level Parallelism (Zero Inter-Node Bandwidth Bottleneck)
+Unlike traditional recursive temporal filters where frame $N$ must wait for frame $N-1$ across the entire timeline, a 1–2 hour film can be split via scene-change detection into **1,000–2,000 independent editing cuts (shots)**:
+
+* **Pass 1 (Distributed Global Dictionary Aggregation):** Each GPU node processes its assigned subset of shots independently, extracting local texture candidates and streaming compact summary statistics (a few megabytes per node) to a coordinator. The coordinator merges them into the **4–16 MB Tier 2 Global Library** (`PQ uint8` / `K-SVD`) and broadcasts it back to all nodes in milliseconds.
+* **Pass 2 (Independent Shot Reconstruction):** Every GPU builds its own high-precision **Tier 1 (`FP16`) Shot Library** for its assigned cuts and runs the full EM denoising pipeline with zero inter-GPU communication (`NVLink` / `InfiniBand` is not required between nodes).
+
+###### 2. Trading Compute Scale for Speed or Extreme Restoration Quality
+Scaling from a single local GPU to a multi-GPU farm or data center cluster unlocks two operational modes:
+
+* **Throughput Mode (Near-Linear Speedup):** Distributing a 2-hour 4K feature across 32–64 data center GPUs cuts pure compute time from hours down to **a few minutes**, using standard `(dx, dy)` + ZNCC lighting compensation.
+* **Ultra-Quality / Deep-Search Mode:** Instead of only reducing wall-clock time, extra cluster FLOPs can be reinvested into maximizing restoration quality on severely degraded archival footage ($\text{SNR} \ll 1$):
+  * Enabling full geometric search **(rotation $\alpha$ + scale $s$)** alongside translation and lighting.
+  * Increasing **`em_iters`** (`4–6` passes) and expanding **`pool_size` ($K$)** across larger spatial-temporal search radii.
+
+###### 3. Practical I/O Considerations (Local Farm vs. Cloud Data Center)
+
+| Deployment Target | Primary Bottleneck | Best-Fit Workflow |
+| :--- | :--- | :--- |
+| **Local Workstation / Multi-GPU Farm** | Local GPU FLOPs & VRAM capacity | Interactive parameter tuning and processing **uncompressed RAW / EXR** streams directly over local NVMe/100GbE storage with zero upload latency. |
+| **Rented Cloud Data Center Cluster** | Network upload/download bandwidth | Batch processing of long-form 4K/8K archives using **mathematically lossless or visually lossless mezzanine codecs** (`FFV1`, `JPEG2000 Lossless`, `ProRes 4444`) to cut network transfer volume by $2.5\times$–$4\times$ without corrupting fine noise statistics. |
+
+### What we did and the result
+
+- 2026-12-27: logged as item 35 of DTL_COMMENTS_TODO.md (research idea, not decided). Nothing built.
+
+---
+
+## Discussion 9
+
+"Scalers for moving pictures tests": https://github.com/emcodem/mvtools/discussions/9. Not a BM3D topic and handled in its own
+session, so the text is not copied. Only noted here: DTL's post of 2026-12-26T11:04:47Z exists
+(https://github.com/emcodem/mvtools/discussions/9#discussioncomment-20765872).
