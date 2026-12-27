@@ -188,6 +188,27 @@ Speed steps: todo_performance.md.
 - Comparison with stock mvtools (user, 2026-11-08): how much of SplatFps' result MAnalyse / MRecalculate vectors
   through MSplatVectors, MFlowFps / MBlockFps give, stage by stage, and what each new part buys in the picture.
 
+## GPU frame interface for other plugins (gpu_api, D25): input for 1.0
+
+Pushed as version 0.2 on 2026-12-27; tested on an RTX 5090 and an Intel iGPU. First user: the avslavfi project (FFmpeg
+filters), its feedback of 2026-12-27:
+
+- Works end to end (all its AviSynth tests, all planar formats, also with `MVCUDA_CACHE_MB=1`), RTX 5090 on Windows only.
+  1080p YV12, GPU frames against the way through the CPU: one filter 402 / 295 fps, three filters 250 / 163.
+- FFmpeg has a Vulkan device of its own: per frame and direction two GPU copies and two host waits. Wished, in this order:
+  1. a timeline semaphore both devices can use, for `run` to wait on and signal (saves the host waits); open question to
+     avslavfi: one of ours, or FFmpeg's imported;
+  2. frame memory it can import (saves one copy);
+  3. a call to declare memory a plugin holds itself, for the budget.
+- A plugin cannot tell a frame of an older mvtools without this interface (up to 2026-12-24) from a picture: the output is
+  wrong without an error. Idea: a check of the mark in `mvgpu_helper.hpp` that needs no library.
+- FFmpeg on our device (it submits itself, from several threads: needs a queue of its own): not before the cause of the
+  driver resets is known. It reproduced resets with plain FFmpeg filters on the RTX 4060 Ti too (2026-12-27, driver
+  616.92); its tests are still running.
+
+Open here: a run on Linux (compiled only) and on the RTX 4060 Ti, when the box is free; AMD. Next release: put `gpu_api`
+into the AviSynth+ bundle.
+
 ## VapourSynth / bridge
 
 - MDepan under VS not verified (upstream now zeroes the reserved header field: byte-for-byte test possible); DePan /
