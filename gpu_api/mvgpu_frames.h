@@ -116,7 +116,9 @@ typedef struct MvgpuDevice
   const void *features;           /* const VkPhysicalDeviceFeatures2 *, with the Vulkan 1.1, 1.2 and 1.3 feature structs
                                      chained: what is ENABLED. Always: bufferDeviceAddress, 8- and 16-bit storage,
                                      shaderInt8, shaderInt16, timelineSemaphore */
-  const char *const *extensions;  /* the device extensions enabled (always VK_KHR_push_descriptor) */
+  const char *const *extensions;  /* the device extensions enabled. Always: VK_KHR_push_descriptor. Whenever the device has
+                                     them: VK_KHR_external_memory_win32 and VK_KHR_external_semaphore_win32 (Linux: _fd),
+                                     to import memory of another device or API; look for them here before use */
   uint32_t extension_count;
   uint32_t queue_family;          /* of the command buffers of run: compute and transfer, maybe no graphics */
   uint32_t vendor_id, device_id;
