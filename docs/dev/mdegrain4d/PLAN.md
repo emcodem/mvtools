@@ -37,6 +37,14 @@ Files in this folder:
   parity on branch `cudamc-multi` (done 2026-12-20, commit 0464288): reaches this branch on the next slang-port
   merge and makes the cascade variant-B test scripts shorter (one call instead of 2*tr + Interleave; section 5).
 
+## Idea, not confirmed by the user: structural matching for the M search (DTL, 2026-12-25)
+
+Rank the non-local candidates by zero-mean covariance (the structure term of SSIM) in the search itself, not only at the
+admission, with a limited penalty for the brightness difference. Block mean and variance are computed once per block, so each
+candidate costs one dot product, about the same as SSD; with cached 2-D DCT spectra the values come from the DC and AC coefficients.
+If taken, it is one more M-choice variant for the numpy gate (section 2, step 2); its speed and quality are not measured. Post:
+https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20725240 (section 2).
+
 ## DTL posts 16 to 20 (2026-12-16 / 20): what applies to the 4-D filter
 
 1. Post 16, Multi-Scale Joint 2D-KLT (16x16 pilot -> 8x8 Wiener) for the joint 4-D transform. Added to section 1 as
