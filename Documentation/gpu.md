@@ -547,8 +547,9 @@ gpu = core.std.BoxBlur(gpu, hradius=1, vradius=1)    # VapourSynth, on the GPU
 gpu.set_output()
 ```
 
-- **Exceptions.** `CudaSplatFps` and the `pelclip` of `CudaMSuper` read normal frames only: VapourSynth downloads a GPU
-  clip for them by itself.
+- **Exception.** `CudaSplatFps` reads normal frames only: VapourSynth downloads a GPU clip for it by itself. (The same goes
+  for the `pelclip` of `CudaMSuper`, which the GPU does not support: it is an error, or with `cuda_cpu_fallback` /
+  `CUDA_CPU_FALLBACK=1` the CPU code uses it.)
 - **Mixing.** A `Cuda*` filter takes GPU and CPU clips together. VapourSynth filters that combine the pictures of
   several clips need them all on the same side: all GPU or all CPU.
 - **Output.** vspipe and other programs that use VapourSynth's script interface in the normal way get a CPU clip:
@@ -565,8 +566,13 @@ gpu.set_output()
   the GPU") or `MVG_VK_DEVICE` for mvtools. The two have their own device lists (`core.vulkan_devices`,
   `GpuDeviceList()`), so a number in one need not be the same card in the other.
 - **GPU memory.** mvtools keeps VapourSynth's GPU memory blocks that it has opened, up to a quarter of the card's memory
-  (at least 1 GB). It tells VapourSynth about its GPU memory. `core.max_vram_cache_size` (MB) limits VapourSynth's own
-  GPU cache.
+  (at least 1 GB). It tells VapourSynth about its GPU memory, so that VapourSynth keeps less in its own cache.
+  `core.max_vram_cache_size` (MB) limits VapourSynth's own GPU memory, not that of mvtools (for the device frames of
+  mvtools: `MVCUDA_CACHE_MB`). With a small limit mvtools reports less than it uses, so that VapourSynth keeps 2 GB, or
+  3/4 of a limit below 2.7 GB, for itself: both together can then use more than the limit. Small values of
+  `core.max_vram_cache_size` and `core.max_cache_size` make a script slower. With a filter that keeps a state from frame
+  to frame (`CudaBM3D`, `CudaMDegrain3D`, `SplatFps`, `MAnalyse` with `temporal=true`, `MCompensate` with `recursion`)
+  they can also make it stand still at the start; raise them then.
 - **Linux:** VapourSynth R82 itself needs a Vulkan 1.4 loader (`libvulkan.so.1`) for GPU clips; Ubuntu 24.04 has 1.3.
   With an older one CudaDownload returns a CPU clip.
 - Not tested yet: cards with little memory.

@@ -213,8 +213,17 @@ into the AviSynth+ bundle.
 
 - MDepan under VS not verified (upstream now zeroes the reserved header field: byte-for-byte test possible); DePan /
   DePanEstimate through the shim (optional).
-- GitHub issue #4 (Selur): VapourSynth R82 GPU clips are in slang-port (gpu.md, "VapourSynth GPU clips"). Open: a test
-  build for Selur when the **User** says so, then the answer in the issue; not tested on AMD and Intel GPUs.
+- GitHub issue #4 (Selur): VapourSynth R82 GPU clips are released (gpu.md, "VapourSynth GPU clips"). Selur's test of the
+  release 2026-12-24 found slow GPU-clip chains and stalls with small caches; fixed on branch vs-issue4 after Selur's
+  patch (a filter call that lacks an input frame is given up and repeated). Open: merge, build and answer when the
+  **User** says so.
+- Filters that keep a state (CudaBM3D, CudaMDegrain3D, SplatFps, MAnalyse temporal) still fetch missing frames inside a
+  call and can stand still under a very small `core.max_vram_cache_size` / `core.max_cache_size` (CudaBM3D
+  at 1080p: 256 MB / 64 MB). They would have to fetch all inputs before they touch their state.
+- mvtools' own GPU memory (`MVCUDA_CACHE_MB`) does not follow `core.max_vram_cache_size`; the bridge reports less than it
+  uses under a small limit. A library call that sets the budget would be the real solution.
+- VapourSynth GPU clips: not tested on Intel GPUs; Selur's AMD iGPU (Ryzen 7950X) is refused ("float32 buffer atomics are
+  missing") and runs through host memory.
 - After a VapourSynth core is freed and the plugin DLL is loaded again at another address in the same process, the bridge
   registers no functions (found 2026-12-22, older than the GPU clips).
 - `MVBRIDGE_FALLBACK=nearest` measured per mapping against AviSynth+ (postponed by the user 2026-10-31).

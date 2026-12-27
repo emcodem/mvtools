@@ -188,6 +188,15 @@ struct CallCtx
   VSFrameContext *ctx;
   int n;
   VSCore *core;
+
+  // Input frames outside the request set. A synchronous getFrame inside a filter keeps the thread and the output frame:
+  // over a memory limit VapourSynth starts no other frame until the running ones have finished, so it can wait for
+  // itself. While can_repeat is set, a call that lacks a frame is given up instead (by an exception), the frame is
+  // requested, and VapourSynth calls again when it is there (repeat_call).
+  using Frame = std::pair<VSNode *, int>;
+  bool can_repeat = false;
+  std::vector<Frame> missing; // not there; not empty: the call is given up, whatever it still returns
+  std::vector<Frame> taken;   // taken out of the request set (GPU frames): a repeated call needs them again
 };
 thread_local CallCtx *t_call = nullptr;
 thread_local VSCore *t_core = nullptr; // during filter creation
@@ -644,6 +653,7 @@ public:
   VSNode *node;
   VideoInfo vi;
   VSNode *gpu_src; // the GPU clip that node uploads or downloads (node holds a reference to it), else nullptr
+  std::atomic<bool> serial_reader{false}; // a filter that is not repeatable() reads it
 
   // only through acquire_vsclip (under g_clips_mutex)
   VSClip(VSNode *n, const VideoInfo &v, VSNode *gs) : node(n), vi(v), gpu_src(gs) {}
@@ -764,6 +774,11 @@ struct BridgeFilter
   std::atomic<int> last_miss{-1}; // highest output frame that had a miss (length of the warm-up)
   std::mutex create_m; // one new instance at a time, as AviSynth+'s MT guard does per filter
 
+  // Whether a GetFrame call may be given up at an input frame and made again, by any instance: these modes promise that
+  // the calls do not depend on each other. Not the serialised filters: they keep a state from frame to frame (temporal
+  // windows, recursion, log files), which an unfinished call can cost them.
+  bool repeatable() const { return mtmode == MT_NICE_FILTER || mtmode == MT_MULTI_INSTANCE; }
+
   int base(int k, int n) const
   {
     const InputRule &r = *inputs[k];
@@ -801,10 +816,16 @@ PVideoFrame VSClip::GetFrame(int n, IScriptEnvironment *env)
   const VSFrame *f = nullptr;
   if (c && c->ctx)
     f = g_vsapi->getFrameFilter(n, node, c->ctx);
+  if (f && !c->missing.empty())
+  {
+    // already given up (the filter caught that and goes on, e.g. with its CPU code): no work for a lost result
+    g_vsapi->freeFrame(f);
+    env->ThrowError("mvtools_vsbridge: this call is repeated");
+  }
   if (!f)
   {
-    // not in the request set: learn the offset for the next frames, then fetch synchronously (safe in VS: the pool
-    // thread is parked as reserveThread during the wait)
+    // not in the request set: learn the offset for the next frames, then give the call up, or, when that is not
+    // possible, fetch synchronously (the pool thread is parked as reserveThread during the wait)
     // learned only for the filter whose GetFrame this is (not e.g. a producer regenerating a GPU frame on its behalf)
     BridgeFilter *owner = c ? c->filter : nullptr;
     const int input_index = owner ? owner->input_of(this) : -1;
@@ -820,6 +841,15 @@ PVideoFrame VSClip::GetFrame(int n, IScriptEnvironment *env)
       if (debug_log() && m <= 50)
         fprintf(stderr, "mvtools_vsbridge: %s frame %d: input %d frame %d not prefetched (offset %+d learned)\n",
                 owner->name.c_str(), c->n, input_index, n, off);
+    }
+    // made for another filter, one with a state (a GPU frame it has to make again): an unfinished call would cost it that
+    // state each time (CudaBM3D: its temporal window), so the rest of this call is synchronous
+    if (c && c->missing.empty() && input_index < 0 && serial_reader)
+      c->can_repeat = false;
+    if (c && c->can_repeat)
+    {
+      c->missing.emplace_back(node, n);
+      env->ThrowError("mvtools_vsbridge: this call is repeated"); // (never shown)
     }
     char err[1024] = {};
     f = g_vsapi->getFrame(n, node, err, sizeof(err));
@@ -1010,6 +1040,10 @@ public:
   }
   PVideoFrame __stdcall NewVideoFrameP(const VideoInfo &vi, const PVideoFrame *prop_src, int = FRAME_ALIGN) override
   {
+    // a call that is given up: a filter whose GPU code failed for that reason must not start on its CPU code (it would
+    // first copy the inputs it has from the GPU)
+    if (t_call && !t_call->missing.empty())
+      ThrowError("mvtools_vsbridge: this call is repeated");
     VSCore *core = current_core();
     if (!core)
       ThrowError("mvtools_vsbridge: NewVideoFrame outside a filter call");
@@ -2145,8 +2179,34 @@ void release(BridgeFilter &f, IClip *c)
   f.idle.push_back(c);
 }
 
-const VSFrame *VS_CC filter_get_frame(int n, int ar, void *instance, void **, VSFrameContext *ctx, VSCore *core,
-                                      const VSAPI *vsapi)
+// How often the calls for one output frame are given up before missing frames are fetched synchronously. Every repeated
+// call has at least one more frame than the one before (frames stay in the request set, taken ones are requested again),
+// so this ends by itself; the limit is for a call that finds very many frames missing one by one (as many as the offsets
+// a filter can learn per input), or a frame that is there but cannot be taken.
+const intptr_t MAX_REPEATS = 64;
+
+// frame_data: VapourSynth's storage for one output frame, zero at its first call; [0] counts the repeats
+bool may_repeat(void *const *frame_data) { return reinterpret_cast<intptr_t>(frame_data[0]) < MAX_REPEATS; }
+
+// After the call: true when it was given up. Its frames are requested then and the filter has to return no frame and no
+// error, VapourSynth calls it again (arAllFramesReady).
+bool repeat_call(const CallCtx &call, void **frame_data)
+{
+  if (call.missing.empty())
+    return false;
+  const intptr_t repeats = reinterpret_cast<intptr_t>(frame_data[0]) + 1;
+  frame_data[0] = reinterpret_cast<void *>(repeats);
+  if (debug_log() && repeats == MAX_REPEATS)
+    fprintf(stderr, "mvtools_vsbridge: %s frame %d: %d repeats, now synchronous\n",
+            call.filter ? call.filter->name.c_str() : "CudaDownload", call.n, (int)repeats);
+  for (const std::vector<CallCtx::Frame> *l : {&call.missing, &call.taken})
+    for (const CallCtx::Frame &m : *l)
+      g_vsapi->requestFrameFilter(m.second, m.first, call.ctx);
+  return true;
+}
+
+const VSFrame *VS_CC filter_get_frame(int n, int ar, void *instance, void **frame_data, VSFrameContext *ctx,
+                                      VSCore *core, const VSAPI *vsapi)
 {
   BridgeFilter &f = *static_cast<BridgeFilter *>(instance);
   if (ar == arInitial && !f.inputs.empty())
@@ -2171,9 +2231,11 @@ const VSFrame *VS_CC filter_get_frame(int n, int ar, void *instance, void **, VS
     return nullptr;
 
   CallCtx call{&f, ctx, n, core};
+  call.can_repeat = f.repeatable() && may_repeat(frame_data);
   CallCtx *prev = t_call;
   t_call = &call;
   const VSFrame *out = nullptr;
+  std::string error;
   IClip *inst = nullptr;
   try
   {
@@ -2185,23 +2247,30 @@ const VSFrame *VS_CC filter_get_frame(int n, int ar, void *instance, void **, VS
   }
   catch (const AvisynthError &e)
   {
-    vsapi->setFilterError(e.msg, ctx);
+    error = e.msg;
   }
   catch (const IScriptEnvironment::NotFound &)
   {
-    vsapi->setFilterError((f.name + ": a function it needs is not available under VapourSynth").c_str(), ctx);
+    error = f.name + ": a function it needs is not available under VapourSynth";
   }
   catch (const std::exception &e)
   {
-    vsapi->setFilterError((f.name + ": " + e.what()).c_str(), ctx);
+    error = f.name + ": " + e.what();
   }
   catch (...)
   {
-    vsapi->setFilterError((f.name + ": unknown exception").c_str(), ctx);
+    error = f.name + ": unknown exception";
   }
   if (inst)
     release(f, inst);
   t_call = prev;
+  if (repeat_call(call, frame_data))
+  {
+    vsapi->freeFrame(out); // (made without the missing frame)
+    return nullptr;
+  }
+  if (!out)
+    vsapi->setFilterError(error.c_str(), ctx);
   return out;
 }
 
@@ -2421,6 +2490,8 @@ void VS_CC create_filter(const VSMap *in, VSMap *out, void *user_data, VSCore *c
     r->frames = c->vi.num_frames;
     f->inputs.push_back(std::move(r));
     f->input_clips.push_back(c);
+    if (!f->repeatable())
+      c->serial_reader = true;
     deps.push_back({c->node, rpGeneral});
   }
   if (!clips.empty())

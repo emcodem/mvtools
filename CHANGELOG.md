@@ -10,6 +10,13 @@ Change log
   - Add: VapourSynth R82 or newer: the Cuda* filters take GPU clips (std.GPUUpload, other GPU filters) directly, without a
     way through host memory; CudaDownload(vs_gpu=1) returns one. Exceptions and conditions: gpu.md, "VapourSynth GPU
     clips". Older VapourSynth versions: as before.
+  - Fix: VapourSynth: chains with a GPU clip as input ran at less than half the speed (CudaMDegrain2 1080p), and scripts
+    stood still with a small core.max_vram_cache_size or core.max_cache_size (the latter also with CPU clips). The
+    filters no longer wait for input frames inside VapourSynth's threads; they ask for them and are called again.
+    Except the filters that keep a state from frame to frame (CudaBM3D, CudaMDegrain3D, SplatFps, MAnalyse with
+    temporal=true, MCompensate with recursion).
+  - Fix: MFlowFps / CudaMFlowFps: after an input frame that failed, every later frame stopped with "Previous GetFrame did
+    not finished properly".
   - Mod: all Cuda* filters share one upload code; threads that need the same picture share one upload (CudaTemporalSoften
     HD with 8 threads: 477 -> 1031 fps on an RTX 5090).
   - Fix: Vulkan: the GPU driver could reset at process start on an RTX 5090 (driver 616.92). New shaders are now loaded

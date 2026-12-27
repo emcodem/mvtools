@@ -722,6 +722,12 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
     env->ThrowError("MFlowFps: error in frame %d: Previous GetFrame did not finished properly. There was a crash or filter was set to reentrant multithread mode!", n);
   }
   reentrancy_check = true;
+  // reset on every way out: a call that ends with an exception (an input frame that failed) is over too
+  struct InCall
+  {
+    std::atomic<bool> &flag;
+    ~InCall() { flag = false; }
+  } in_call{ reentrancy_check };
   GpuScope sc_getframe("flow: GetFrame total");
 
   _RPT2(0, "MFlowFPS GetFrame, frame=%d id=%d\n", n, _instance_id);
@@ -754,7 +760,6 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
       snprintf(buf, sizeof(buf), "FRAME %d time256=%d off=%d, nleft=%d, nright=%d, fa=%d, fb=%d, using left!", n, time256, off, nleft, nright, (int)fa, (int)fb);
       DrawString(dst, vi, 0, 0, buf);
     }
-    reentrancy_check = false;
     return dst;
   }
   else if (time256 == 256) {
@@ -767,7 +772,6 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
       snprintf(buf, sizeof(buf), "FRAME %d time256=%d off=%d, nleft=%d, nright=%d, fa=%d, fb=%d, using left!", n, time256, off, nleft, nright, (int)fa, (int)fb);
       DrawString(dst, vi, 0, 0, buf);
     }
-    reentrancy_check = false;
     return dst;
   }
 
@@ -798,10 +802,7 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
   {
     PVideoFrame gdst;
     if (gpu_flow(n, nleft, nright, time256, gdst, nullptr, env))
-    {
-      reentrancy_check = false;
       return gdst;
-    }
   }
 
   PVideoFrame	src = finest->GetFrame(nleft, env); // move here - v2.0
@@ -859,7 +860,11 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
     // Block-grid work (small vectors and masks) is done here; upsizing them
     // to frame size is done by the slices, together with the interpolation.
     PROFILE_START(MOTION_PROFILE_MASK);
+    // The full-size vectors stay valid for the next frame between the same two source frames. nrightLast / nleftLast are
+    // set again only after the slices have upsized them: an input can still fail before that (maskmode 2).
     const bool upsizeB = (nright != nrightLast);
+    const bool upsizeF = (nleft != nleftLast);
+    nrightLast = nleftLast = -1000;
     if (upsizeB)
     {
       // make  vector vx and vy small masks
@@ -878,10 +883,7 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
 
     CheckAndPadMaskSmall(MaskSmallB, nBlkXP, nBlkYP, nBlkX, nBlkY);
 
-    nrightLast = nright;
-
     // Forward part
-    const bool upsizeF = (nleft != nleftLast);
     if (upsizeF)
     {
      // make  vector vx and vy small masks
@@ -901,8 +903,6 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
     CheckAndPadMaskSmall(MaskSmallF, nBlkXP, nBlkYP, nBlkX, nBlkY);
 
     PROFILE_STOP(MOTION_PROFILE_MASK);
-
-    nleftLast = nleft;
 
     // Backward and forward is ready
 
@@ -976,6 +976,8 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
       Slicer slicer(_mt_flag);
       slicer.start(nHeightP, *this, &MVFlowFps::process_slice, 16);
       slicer.wait();
+      nrightLast = nright;
+      nleftLast = nleft;
     }
     PROFILE_STOP(MOTION_PROFILE_FLOWINTER);
 
@@ -1138,7 +1140,6 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
     }
 
     _RPT2(0, "MVFlowFPS GetFrame END, frame=%d id=%d\n", n, _instance_id);
-    reentrancy_check = false;
     if (half_flag) {
       if (has_at_least_v8) env->copyFrameProps(dst, dstHalf);
       ClipFnc::narrow_to_half(dstHalf, dst, vi, cpuFlags);
@@ -1231,7 +1232,6 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
         _RPT2(0, "MVFlowFPS GetFrame END BLEND, frame=%d id=%d\n", n, _instance_id);
       }
 
-      reentrancy_check = false;
       if (half_flag) {
         if (has_at_least_v8) env->copyFrameProps(dst, dstHalf);
         ClipFnc::narrow_to_half(dstHalf, dst, vi, cpuFlags);
@@ -1257,7 +1257,6 @@ PVideoFrame MVFlowFps::frame_inner(int n, IScriptEnvironment* env)
         DrawString(src, vi, 0, 4, buf);
         _RPT2(0, "MVFlowFPS GetFrame END POORNOBLEND, frame=%d id=%d\n", n, _instance_id);
       }
-      reentrancy_check = false;
       return src; // like ChangeFPS
     }
 

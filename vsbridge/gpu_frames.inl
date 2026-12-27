@@ -77,7 +77,7 @@ struct GpuCore
   const VSVULKANAPI *vk = nullptr;
   unsigned long long exporter = 0;
 
-  explicit GpuCore(VSCore *core) : vk(g_vsapi->getVulkanAPI())
+  explicit GpuCore(VSCore *c) : vk(g_vsapi->getVulkanAPI()), core(c)
   {
     static std::atomic<unsigned long long> next{0};
     exporter = ++next;
@@ -90,7 +90,9 @@ struct GpuCore
     if (resv)
       vk->releaseGPUMemoryReservation(resv);
   }
-  // after a frame: declares the device frames and, where the system counts them a second time, the imports
+  // after a frame: declares the device frames and, where the system counts them a second time, the imports. With a small
+  // limit (core.max_vram_cache_size) not all of them: the core can free only its own memory, and over its limit it runs
+  // one frame at a time, so 3/4 of the limit, at most CORE_SHARE, is left to it.
   void account()
   {
     if (!resv)
@@ -102,10 +104,16 @@ struct GpuCore
     GpuApi::get().stats(&s);
     const long long total =
         (long long)s.bytes + (VS_GPU_IMPORT_CHARGED_AGAIN ? (long long)GpuApi::get().ext_imported() : 0);
-    if (std::llabs(total - declared) < (32LL << 20))
+    if (std::llabs(total - counted) < (32LL << 20))
       return;
-    declared = total;
-    vk->updateGPUMemoryReservation(resv, total);
+    counted = total;
+    VSVulkanCoreInfo ci;
+    memset(&ci, 0, sizeof(ci));
+    char err[256] = {};
+    long long most = total;
+    if (!vk->getVulkanCoreInfo(core, &ci, err, (int)sizeof(err)) && ci.limit > 0)
+      most = ci.limit - std::min((long long)ci.limit / 4 * 3, CORE_SHARE);
+    vk->updateGPUMemoryReservation(resv, std::min(total, most));
   }
 
   static std::shared_ptr<GpuCore> get(VSCore *core)
@@ -121,9 +129,11 @@ struct GpuCore
   }
 
 private:
+  static constexpr long long CORE_SHARE = 2048LL << 20;
+  VSCore *core;
   VSGPUMemoryReservation *resv = nullptr;
   std::mutex account_m;
-  long long declared = 0;
+  long long counted = 0; // at the last declaration
 };
 
 // R82 or newer with the API this file was built for. R81 has the same API version, but its GPU frames end up in system
@@ -335,12 +345,43 @@ const VSFrame *VS_CC gpu_upload_frame(int n, int ar, void *instance, void **, VS
   return dst;
 }
 
+// gpu_upload_regen inside a filter call that can be repeated: the GPU frame is an input of that call then, requested like
+// any other missing frame, and copied here, in the thread that needs it.
+int gpu_upload_again(GpuNode &d, int frame, CallCtx &c, MvCudaTokenHeader *out)
+{
+  if (!c.missing.empty())
+    return -2; // given up already
+  char err[512] = {};
+  const VSFrame *src = d.gc->vk->getExportableFrameFilter(frame, d.in, c.ctx, err, (int)sizeof(err));
+  if (!src)
+  {
+    c.missing.emplace_back(d.in, frame);
+    return -2;
+  }
+  c.taken.emplace_back(d.in, frame);
+  MvCudaExtPlane planes[3];
+  std::string why;
+  int rc = -2;
+  if (d.gc->vk->waitGPUFrame(src, err, (int)sizeof(err)))
+    why = std::string("waitGPUFrame: ") + err;
+  else if (gpu_export_planes(*d.gc, src, d.fmt.planes, planes, why))
+    rc = GpuApi::get().from_ext(&d.fmt, planes, d.producer, frame, out); // the copy has finished when it returns
+  g_vsapi->freeFrame(src);
+  if (rc)
+    fprintf(stderr, "mvtools_vsbridge: %s: frame %d could not be made again: %s (code %d)\n", d.name.c_str(), frame,
+            why.c_str(), rc);
+  return rc;
+}
+
 // A consumer found the device frame of a token evicted. VapourSynth exports input frames only to a filter that
-// requested them, so a second, uncached node on the same input (the gate, made at the first regeneration: an earlier
-// second consumer would cost a copy of every frame) makes the frame again.
+// requested them. A filter call that can be repeated requests it itself; for all others a second, uncached node on the
+// same input (the gate, made at the first such regeneration: an earlier second consumer would cost a copy of every frame)
+// makes the frame again.
 int gpu_upload_regen(void *user, int frame, void *, MvCudaTokenHeader *out)
 {
   GpuNode &d = *static_cast<GpuNode *>(user);
+  if (t_call && t_call->can_repeat)
+    return gpu_upload_again(d, frame, *t_call, out);
   {
     std::lock_guard<std::mutex> l(d.gate_m);
     if (!d.gate)
@@ -378,8 +419,8 @@ int gpu_upload_regen(void *user, int frame, void *, MvCudaTokenHeader *out)
   return rc;
 }
 
-const VSFrame *VS_CC gpu_download_frame(int n, int ar, void *instance, void **, VSFrameContext *ctx, VSCore *core,
-                                        const VSAPI *vsapi)
+const VSFrame *VS_CC gpu_download_frame(int n, int ar, void *instance, void **frame_data, VSFrameContext *ctx,
+                                        VSCore *core, const VSAPI *vsapi)
 {
   GpuNode &d = *static_cast<GpuNode *>(instance);
   if (ar == arInitial)
@@ -418,14 +459,21 @@ const VSFrame *VS_CC gpu_download_frame(int n, int ar, void *instance, void **, 
     rc = a.to_ext(h.token, &d.fmt, planes); // the copy has finished when it returns
     if (rc != MVCUDA_TOKEN_GONE || !h.producer || attempt)
       break;
-    // evicted from the device frame registry: the producing filter makes it again (its own fetches take the
-    // synchronous path: no filter in the call context, so nothing is learned from them)
+    // evicted from the device frame registry: the producing filter makes it again (no filter in the call context, so
+    // nothing is learned from its fetches)
     CallCtx call{nullptr, ctx, n, core};
+    call.can_repeat = may_repeat(frame_data);
     CallCtx *prev = t_call;
     t_call = &call;
     MvCudaTokenHeader h2;
     const int rr = a.regenerate(h.producer, h.frame, &g_env, &h2);
     t_call = prev;
+    if (repeat_call(call, frame_data))
+    {
+      vsapi->freeFrame(dst);
+      vsapi->freeFrame(src);
+      return nullptr;
+    }
     if (rr)
     {
       rc = rr;
