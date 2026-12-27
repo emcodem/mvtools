@@ -4,9 +4,9 @@ raw input with the same libmvtools2.so; the framemd5 of both must be identical.
 usage: python compare.py [chain ...]      (inputs from gen_inputs.py; Windows: <chain>:direct reads the AviSynth side
                                            without SrcBuffer)
        python compare.py cpu | gpu | cf   (the CPU chains / the gpu_* chains / the cudafilters chains; default: cpu gpu)
-env:   MVPF_PLUGIN_DIR  folder with libmvtools2.so and libmvtools_vsbridge.so (+ libmvtools_cuda.so for the GPU chains;
+env:   MVPF_PLUGIN_DIR  folder with libmvtools2.so and libmvtools_vsbridge.so (+ libmvtools_gpu.so or libmvtools_cuda.so for the GPU chains;
                         without it the gpu_* chains run the CPU fallback in both hosts and must still match); Windows:
-                        mvtools2.dll, mvtools_vsbridge.dll, mvtools_cuda.dll, cudafilters.dll
+                        mvtools2.dll, mvtools_vsbridge.dll, mvtools_gpu.dll / mvtools_cuda.dll, cudafilters.dll
        MVPF_CLIPS       folder with seg1_40.yuv, seg1_40_hd420p8.yuv, seg1_40_hd444p10.yuv (default ~/clips)
        AVSMD5           avsmd5 binary (default ~/opt/bin/avsmd5; Windows: avsmd5.py next to this file, AviSynth+'s C API)
        MVPF_THREADS     VapourSynth threads (default: VS's own)
@@ -298,7 +298,7 @@ for _name, (_src, _body) in GPU_CHAINS.items():
 
 # cudafilters chains (libcudafilters.so next to libmvtools2.so; namespace cuda as `cf`): token frames from CudaUpload
 # through GPU filters to CudaDownload. Under VapourSynth the CPU fallbacks that are AviSynth core filters are strict
-# stand-ins (the GPU path must run; a fallback frame is an error), so without libmvtools_cuda.so these chains fail under VS.
+# stand-ins (the GPU path must run; a fallback frame is an error), so without a GPU library these chains fail under VS.
 # Bodies in AviSynth form; Cuda* -> cf.Cuda*, M* -> mv.M*, REV(x) -> Reverse(x) / core.std.Reverse(x).
 CF_CHAINS = {
     'cf_roundtrip': ('uhd422p10', 'out = CudaDownload(CudaUpload(c))\n'),
@@ -420,7 +420,7 @@ def run_chain(name):
     if avs_body is None:
         v_md5 = os.path.join(TMP, 'vsb_%s.vs.md5' % name)
     env = dict(os.environ, MVPF_PLUGIN_DIR=PLUGINS, MVPF_RAW=os.environ.get('MVPF_RAW', '%s/%s' % (CLIPS, RAW['uhd422p10'][0])))
-    if not os.path.exists(os.path.join(PLUGINS, lib_name('mvtools_cuda'))):
+    if not any(os.path.exists(os.path.join(PLUGINS, lib_name(n))) for n in ('mvtools_gpu', 'mvtools_cuda')):
         env['CUDA_CPU_FALLBACK'] = '1'  # no GPU library: the Cuda* filters run their CPU code in both hosts
     t0 = time.time()
     acmd = [sys.executable, AVSMD5] if AVSMD5.endswith('.py') else [AVSMD5]
