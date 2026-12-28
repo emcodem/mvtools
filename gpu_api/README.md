@@ -134,7 +134,10 @@ filter lives in A, and the host may not have A's input any more. For every frame
 
 - The clip through which B reads the frames should answer 1 to `CACHE_DONT_CACHE_ME`. Otherwise AviSynth's cache can hand out a
   frame that the host has let go.
-- The frames held count in the memory budget, and nothing drops them: hold a window, not a clip.
+- The frames held count in the memory budget, and nothing drops them: hold a window, not a clip. `frame_ref` does not fail when
+  they are more than the budget; the filters then keep fewer frames of their own and make more of them again, and in the
+  end the GPU's memory is full (`MVGPU_E_DEVICE`). A window of 48 frames is 0.6 GB in UHD 4:2:0 8 bit, 1.2 GB in 10 bit.
+- A host in plain C gets the environment number as `MVGPU_ENVIRONMENT_VAR` in `mvgpu_frames.h` says.
 - Without `frame_ref`, B's filters stop with an error that names the cause, as soon as such a frame has been dropped.
   With enough GPU memory that can be never, so test with `MVCUDA_CACHE_MB=1`.
 

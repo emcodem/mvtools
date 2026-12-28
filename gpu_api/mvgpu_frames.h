@@ -39,6 +39,21 @@ extern "C"
 #define MVGPU_MAKE_VERSION(major, minor) (((uint32_t)(major) << 16) | (uint32_t)(minor))
 #define MVGPU_VERSION MVGPU_MAKE_VERSION(0, 3)
 
+/* The number of an AviSynth script environment (producer_create, remake) is the ADDRESS of the string that this global
+ * variable of the script has; the text means nothing. It is part of this interface. Every plugin that uses the interface
+ * sets it when it is loaded, but only if it is not set yet (mvtools' plugins do too), and reads it once per filter, when
+ * the filter is made. mvgpu_avisynth.hpp has both: mark_environment and environment_id. With AviSynth's C interface:
+ *   uint64_t id = 0;
+ *   AVS_Value v = avs_void;
+ *   if (avs_get_var_try(env, MVGPU_ENVIRONMENT_VAR, &v) && avs_is_string(v))
+ *     id = (uint64_t)(size_t)avs_as_string(v);
+ *   avs_release_value(v);
+ *   (when loaded, if id is 0: avs_set_global_var(env, MVGPU_ENVIRONMENT_VAR,
+ *     avs_new_value_string(avs_save_string(env, "mvtools", -1)));)
+ * Not in GetFrame: on a worker thread of another script's Prefetch AviSynth+ answers for that script. A host that calls
+ * remake with the environment the frame came from can also give 0. */
+#define MVGPU_ENVIRONMENT_VAR "mvtools_environment"
+
 /* results: 0 is success; frame_read also returns 1 */
 #define MVGPU_OK 0
 #define MVGPU_E_NO_DEVICE -1 /* no usable GPU; reason() says why */
@@ -132,7 +147,7 @@ typedef struct MvgpuDevice
 
 /* Makes frame `number` of the producer again: get the inputs from the host, run or upload, and give the new frame in
  * *out. Returns 0 or an error. Called on any thread, also on several at once.
- * env: what the caller gave remake, under AviSynth its IScriptEnvironment *. It may be the pointer of another thread than
+ * env: what the caller gave remake, under AviSynth its IScriptEnvironment * (also from a plugin or host in C). It may be the pointer of another thread than
  * the one the filter was made with, but always belongs to the producer's script environment, when both sides named it. */
 typedef int (*MvgpuRemakeFn)(void *user, int32_t number, void *env, MvgpuFrame *out);
 
@@ -193,8 +208,8 @@ typedef struct MvgpuApi
 
   /* A filter that makes GPU frames registers itself when it is made and unregisters when it goes, before its inputs.
    * producer_destroy waits for running remake calls. producer_create gives 0 on failure.
-   * environment: a number that names the script environment the filter lives in, for AviSynth from mvgpu_avisynth.hpp
-   * (environment_id); 0: not known, then remake cannot refuse a caller from another one. */
+   * environment: a number that names the script environment the filter lives in, see MVGPU_ENVIRONMENT_VAR; 0: not
+   * known, then remake cannot refuse a caller from another one. */
   uint64_t (*producer_create)(MvgpuRemakeFn remake, void *user, uint64_t environment);
   void (*producer_destroy)(uint64_t producer);
   /* A frame that is gone, made again by its producer: *out is a new frame of the same picture. env, environment: those of

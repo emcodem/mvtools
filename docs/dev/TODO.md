@@ -201,7 +201,9 @@ vf_avisynth (read it, has not called it yet). Order of work (proposed, not confi
    `out` and the lifetime of the inputs mean then. FFmpeg's semaphore need not be imported.
 3. Frame memory a plugin can import (saves one of two copies per direction).
 4. A call to declare memory a plugin holds itself, for the budget.
-5. Small: a C version of the helper (library search, the loop around `run`), or that loop as a function of the table; in
+5. Wish of vf_avisynth (2026-12-28): a clear error when the frames held with `frame_ref` do not fit into the budget (it keeps
+   48 input frames or more). It would use `frame_ref` only to save its copies, and passes no GPU frames between scripts today.
+6. Small: a C version of the helper (library search, the loop around `run`), or that loop as a function of the table; in
    the helper, a check of the frame mark that needs no library (avslavfi refuses frames of an older mvtools by it).
 
 2 to 4 are in this order for both. Cost today: FFmpeg has a Vulkan device of its own, so two GPU copies and two host waits

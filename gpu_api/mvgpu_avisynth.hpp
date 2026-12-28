@@ -74,7 +74,7 @@ namespace mvgpu
   {
     try
     {
-      const AVSValue v = env->GetVar("mvtools_environment");
+      const AVSValue v = env->GetVar(MVGPU_ENVIRONMENT_VAR);
       return v.IsString() ? (uint64_t)(size_t)v.AsString() : 0;
     }
     catch (...)
@@ -86,7 +86,7 @@ namespace mvgpu
   inline void mark_environment(IScriptEnvironment *env)
   {
     if (!environment_id(env))
-      env->SetGlobalVar("mvtools_environment", env->SaveString("mvtools"));
+      env->SetGlobalVar(MVGPU_ENVIRONMENT_VAR, env->SaveString("mvtools"));
   }
 
   // MvgpuApi::upload of a normal host frame of the format f
