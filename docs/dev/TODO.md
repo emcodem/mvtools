@@ -190,7 +190,7 @@ Speed steps: todo_performance.md.
 
 ## GPU frame interface for other plugins (gpu_api, D25): input for 1.0
 
-Version 0.2 is in slang-port since 2026-12-27; tested on an RTX 5090 and an Intel iGPU. 0.3 is on branch gpu-api-0.3. Feedback of its first two users, both
+Version 0.2 is in slang-port since 2026-12-27; tested on an RTX 5090 and an Intel iGPU. 0.3 since 2026-12-28 (also RTX 4060 Ti, Windows and Linux). Feedback of its first two users, both
 FFmpeg filters that host AviSynth, 2026-12-27: avslavfi (uses it, all its AviSynth tests pass, RTX 5090 on Windows) and
 vf_avisynth (read it, has not called it yet). Order of work (proposed, not confirmed by the **User**):
 

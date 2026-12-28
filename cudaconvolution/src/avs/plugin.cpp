@@ -593,12 +593,12 @@ class CudaConvolution : public GenericVideoFilter {
   }
 
   std::optional<cudaconvolution::PolyPlan> poly_;  // any-ratio mode (else the integer-factor preset p_)
+  const unsigned long long environment_;    // of the script environment the filter lives in
   bool token_out_;                          // result frames are GPU token frames (needs the GPU library)
   tk::FrameFormat out_format_{};            // token_out: the output's device-frame format
   tk::FrameFormat in_format_{}, gpu_format_{};  // GPU engine: device-frame formats of the input and the output
   unsigned long long conv_ = 0;             // GPU engine: the library's resampler (0: CPU engine)
   unsigned long long producer_ = 0;         // registry producer id (token_out)
-  const unsigned long long environment_;    // of the script environment the filter lives in
   int threads_;  // CPU engine worker threads per frame
   cudaconvolution::SampleFormat format_;
   Preset p_;
