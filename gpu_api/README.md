@@ -4,7 +4,7 @@ With `mvgpu_frames.h`, the public C interface of `mvtools_gpu.dll` (`libmvtools_
 repository reads and makes GPU frames ("token frames") and runs its own Vulkan compute shaders on them, in one chain with
 the `Cuda*` filters and without copying the picture to the CPU.
 
-**Version 0.2, experimental.** Until 1.0 every minor version may change anything and the library accepts only the exact
+**Version 0.3, experimental.** Until 1.0 every minor version may change anything and the library accepts only the exact
 version: rebuild the plugin with the header of the mvtools it runs with. From 1.0 on the interface only grows: a plugin
 built for 1.x runs with every later 1.y. It is independent of `MVCUDA_API_VERSION`, the private interface between the DLLs
 of one release.
@@ -32,7 +32,8 @@ if (!mvgpu::format_of(vi, fmt) || !api->format_ok(&fmt)) ...   // and refuse wha
 MvgpuDevice d = {}; d.size = sizeof d;
 api->device_info(&d);                                 // VkDevice, vkGetInstanceProcAddr, enabled features
 api->create_compute_pipelines(1, &info, &pipeline);   // instead of vkCreateComputePipelines
-producer = api->producer_create(remake, this);        // last: remake can be called from now on
+environment = mvgpu::environment_id(env);             // here, not in GetFrame: there env can belong to an outer script
+producer = api->producer_create(remake, this, environment); // last: remake can be called from now on
 ```
 
 **2. GetFrame.** Input as a GPU frame, run, mark the output frame.
@@ -69,8 +70,13 @@ static int record(void *user, void *cb, int32_t n_in, const MvgpuImage *const *i
 }
 ```
 
+`again` calls `api->remake(&f, env, environment, &f)` for a frame with a producer, and uploads the others.
+
 **4. The remake function.** Frame `n` once more, for a consumer that found it dropped: the same as in GetFrame, without
-the host frame. `env` is the `IScriptEnvironment *` of the consumer.
+the host frame. `env` is the `IScriptEnvironment *` of the consumer, which lives in the same script environment.
+
+In `AvisynthPluginInit3` call `mvgpu::mark_environment(env)`: it gives the script environment the number that
+`environment_id` returns.
 
 **5. Destructor.** `producer_destroy` first (it waits for running remake calls), then the pipelines and buffers.
 
@@ -107,15 +113,32 @@ GPU frames can have every AviSynth+ format whose rows have at least 72 bytes (th
 - A frame can be dropped from GPU memory at any time before it is read (`MVGPU_E_GONE`): use `mvgpu::run`, and test with
   `MVCUDA_CACHE_MB=1`, where that happens all the time.
 - The record function only records: no calls into the interface, no waiting.
-- Keep GPU frames inside one script environment. In a program with several (one per FFmpeg filter instance, for example),
-  each script takes and returns normal frames: `CudaUpload()` at its start, `CudaDownload()` at its end. A dropped frame is
-  made again with the environment of the consumer, which must be the one its producer lives in. Without memory pressure a
-  chain across environments seems to work, with `MVCUDA_CACHE_MB=1` it can crash.
+- GPU frames that go from one script environment to another need the host's help, see "Hosts with several scripts".
 - A plugin with a Vulkan device of its own, from FFmpeg for example: lock the queues around every submit. FFmpeg can make
   queues with `VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR` and then leaves the locking to the driver; on an RTX
   4060 Ti the device was lost that way until `lock_queue` / `unlock_queue` of `AVVulkanDeviceContext` took a real mutex.
 
-## Limits of 0.2
+## Hosts with several scripts
+
+A program can have several script environments, one per FFmpeg filter instance for example. The simple way: each script takes
+and returns normal frames, `CudaUpload()` at its start, `CudaDownload()` at its end.
+
+To pass GPU frames from script A to script B, the host has to keep them, because B cannot make a dropped frame again: its
+filter lives in A, and the host may not have A's input any more. For every frame that A returns:
+
+1. `frame_read` it, then `frame_ref`.
+2. When that says `MVGPU_E_GONE`: `remake` with A's environment, `frame_ref` the new frame on the same thread, and
+   `frame_write` it into the host frame.
+3. Give it to B. `frame_unref` it when B will not ask for that frame any more: keep as many as B's filters look back, plus
+   some for each of B's threads.
+
+- The clip through which B reads the frames should answer 1 to `CACHE_DONT_CACHE_ME`. Otherwise AviSynth's cache can hand out a
+  frame that the host has let go.
+- The frames held count in the memory budget, and nothing drops them: hold a window, not a clip.
+- Without `frame_ref`, B's filters stop with an error that names the cause, as soon as such a frame has been dropped.
+  With enough GPU memory that can be never, so test with `MVCUDA_CACHE_MB=1`.
+
+## Limits of 0.3
 
 - One device per process, for all script environments; producers of several environments can exist side by side.
 - `run` returns when the GPU has finished: a filter with several short runs per frame waits several times. Put all passes
@@ -126,6 +149,9 @@ GPU frames can have every AviSynth+ format whose rows have at least 72 bytes (th
 
 ## Changes
 
+- **0.3:** `frame_ref`, `frame_unref`; `producer_create` and `remake` take the number of the script environment
+  (`environment_id`, `mark_environment` in `mvgpu_avisynth.hpp`), and `remake` refuses a frame of another one
+  (`MVGPU_E_ENVIRONMENT`) instead of calling its filter. To port a plugin of 0.2: these two calls and `AvisynthPluginInit3`.
 - **0.2:** all AviSynth+ formats (`MvgpuFormat::packing`, `planes` 4, float, RGB, 4:1:1, 4:1:0), `mvgpu_avisynth.hpp`. The
   functions and the struct sizes are those of 0.1.
 - **0.1:** first version: planar Y / YUV, 8 to 16 bit integer.

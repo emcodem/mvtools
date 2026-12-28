@@ -27,7 +27,7 @@ namespace
   {
     const MvgpuApi *api = nullptr;
     MvgpuFormat fmt = {};
-    uint64_t producer = 0;
+    uint64_t environment = 0, producer = 0;
     VkDevice dev = VK_NULL_HANDLE;
     PFN_vkCmdBindPipeline CmdBindPipeline = nullptr;
     PFN_vkCmdPushConstants CmdPushConstants = nullptr;
@@ -132,7 +132,7 @@ namespace
       r.record = record;
       r.user = this;
       return mvgpu::run(api, r, &out, [&](int, MvgpuFrame &f) {
-        return f.producer ? api->remake(&f, env, &f) : input(src, n, f);
+        return f.producer ? api->remake(&f, env, environment, &f) : input(src, n, f);
       });
     }
 
@@ -161,8 +161,9 @@ namespace
         env->ThrowError("ExampleGpuInvert: %s", env->SaveString(why.c_str()));
       if (!mvgpu::format_of(vi, fmt) || !api->format_ok(&fmt) || (fmt.sample_type == MVGPU_SAMPLE_FLOAT && fmt.bits != 32))
         env->ThrowError("ExampleGpuInvert: needs rows of at least 72 bytes, and not 16 bit float");
+      environment = mvgpu::environment_id(env);
       why = make_pipeline();
-      if (why.empty() && !(producer = api->producer_create(remake, this)))
+      if (why.empty() && !(producer = api->producer_create(remake, this, environment)))
         why = "no producer";
       if (!why.empty())
       {
@@ -202,6 +203,7 @@ extern "C" __attribute__((visibility("default")))
 const char *__stdcall AvisynthPluginInit3(IScriptEnvironment *env, const AVS_Linkage *const vectors)
 {
   AVS_linkage = vectors;
+  mvgpu::mark_environment(env);
   env->AddFunction("ExampleGpuInvert", "c", GpuInvert::create, nullptr);
   return "Example of a plugin that works on the GPU frames of mvtools";
 }

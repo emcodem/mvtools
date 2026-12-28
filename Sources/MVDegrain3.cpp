@@ -281,6 +281,7 @@ MVDegrainX::MVDegrainX(
 {
 
   has_at_least_v8 = true;
+  _environment = gpuin::environment_id(env_ptr);
   try { env_ptr->CheckVersion(8); }
   catch (const AvisynthError&) { has_at_least_v8 = false; }
 
@@ -608,10 +609,10 @@ MVDegrainX::MVDegrainX(
     if (_gpu_ok)
     {
       GpuBackend &gpu = GpuBackend::instance();
-      _producer = gpu.producer_register(&MVDegrainX::gpu_regen, this);
+      _producer = gpuin::add_producer(&MVDegrainX::gpu_regen, this, env_ptr);
       gpu.add_user();
-      _gpu_src.set(child);
-      GpuBackend::set_super(_gpu_super, super, true);
+      _gpu_src.set(child, env_ptr);
+      GpuBackend::set_super(_gpu_super, super, true, env_ptr);
     }
   }
 
@@ -907,7 +908,7 @@ PVideoFrame MVDegrainX::cpu_frame(int n, IScriptEnvironment* env)
   //	{
   PVideoFrame	src = child->GetFrame(n, env);
   if (GpuBackend::instance().usable())
-    src = GpuBackend::instance().resolve_frame(src, child->GetVideoInfo(), env); // a token source frame: its picture
+    src = GpuBackend::instance().resolve_frame(src, child->GetVideoInfo(), env, _environment); // a token source frame: its picture
   PVideoFrame dst = has_at_least_v8 ? env->NewVideoFrameP(vi, &src) : env->NewVideoFrame(vi); // frame property support
   // half: everything is written into the float work frame, dst gets it rounded at the end
   PVideoFrame dstHalf;
@@ -962,9 +963,9 @@ PVideoFrame MVDegrainX::cpu_frame(int n, IScriptEnvironment* env)
     for (int j = 0; j < level; j++)
     {
       if (isUsableF[j])
-        refF[j] = MVSuper::CompleteLite(refF[j], super->GetVideoInfo(), false, env);
+        refF[j] = MVSuper::CompleteLite(refF[j], super->GetVideoInfo(), false, env, _environment);
       if (isUsableB[j])
-        refB[j] = MVSuper::CompleteLite(refB[j], super->GetVideoInfo(), false, env);
+        refB[j] = MVSuper::CompleteLite(refB[j], super->GetVideoInfo(), false, env, _environment);
     }
 
   for (int j = level - 1; j >= 0; j--)

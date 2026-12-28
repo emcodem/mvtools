@@ -63,7 +63,7 @@ namespace
   {
   public:
     PClip _cpu;
-    GpuInput _src{ child }, _d1, _d2, _refs[5];
+    GpuInput _src, _d1, _d2, _refs[5];
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     MvCudaQtgmcSharp _q = {};
@@ -95,13 +95,13 @@ namespace
 
     CudaSharpLimit(PClip edi, PClip d1, PClip d2, PClip fc1, PClip bc1, PClip fc3, PClip bc3, const char *expr, int rg_blur, int sovs,
       int tr1, int smode, bool precise, int nref, IScriptEnvironment *env)
-      : GenericVideoFilter(edi), _d1(d1), _d2(d2)
+      : GenericVideoFilter(edi), _src(child, env), _d1(d1, env), _d2(d2, env)
     {
       if (tr1 < 0 || tr1 > 2 || smode < 0 || smode > 2 || !(nref == 0 || nref == 3 || nref == 5))
         env->ThrowError("CudaQtgmcSharpLimit: tr1 0..2, smode 0..2, nref 0 / 3 / 5");
       const PClip refs[5] = { edi, fc1, bc1, fc3, bc3 };
       for (int j = 0; j < 5; j++)
-        _refs[j].set(refs[j]);
+        _refs[j].set(refs[j], env);
       // the CPU chain, as QTGMC.avsi writes it
       const PClip e = cpu_input(edi, env);
       const AVSValue p3 = 3;
@@ -162,7 +162,7 @@ namespace
       _ok = gpu_decide("CudaQtgmcSharpLimit", "the QTGMC CPU filter chain", _ok,
         "these settings or this format are not supported (smode 1 / 2 up to 10 bit, smode 0 below 16 bit, sovs 0..255, all clips in one format)", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaSharpLimit::regen, this);
+        _producer = add_producer(&CudaSharpLimit::regen, this, env);
     }
 
     ~CudaSharpLimit()
@@ -196,7 +196,7 @@ namespace
   {
   public:
     PClip _cpu;
-    GpuInput _src{ child }, _lossed, _refs[5];
+    GpuInput _src, _lossed, _refs[5];
     int _nref = 0, _sovs = 0;
     MvCudaFrameFormat _fmt = {};
     bool _ok = false, _h_first = true;
@@ -224,7 +224,7 @@ namespace
     }
 
     CudaBackBlend(PClip thin, PClip lossed, double src_w, double src_h, const PClip refs[5], int nref, int sovs, IScriptEnvironment *env)
-      : GenericVideoFilter(thin), _lossed(lossed), _nref(nref), _sovs(sovs)
+      : GenericVideoFilter(thin), _src(child, env), _lossed(lossed, env), _nref(nref), _sovs(sovs)
     {
       if (!(nref == 0 || nref == 3 || nref == 5))
         env->ThrowError("CudaQtgmcBackBlend: nref 0 / 3 / 5");
@@ -232,7 +232,7 @@ namespace
       {
         if (!refs[j])
           env->ThrowError("CudaQtgmcBackBlend: nref %d needs edi, fComp1, bComp1%s", nref, nref > 3 ? ", fComp3, bComp3" : "");
-        _refs[j].set(refs[j]);
+        _refs[j].set(refs[j], env);
       }
       // the CPU chain, as QTGMC.avsi writes it
       const PClip t = cpu_input(thin, env), l = cpu_input(lossed, env);
@@ -274,7 +274,7 @@ namespace
       _ok = gpu_decide("CudaQtgmcBackBlend", "the QTGMC CPU filter chain", _ok,
         "these settings or this format are not supported (sovs 0..255, all clips in one format, src_width / src_height different from the size)", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaBackBlend::regen, this);
+        _producer = add_producer(&CudaBackBlend::regen, this, env);
     }
 
     ~CudaBackBlend()
@@ -307,7 +307,7 @@ namespace
   {
   public:
     PClip _cpu;
-    GpuInput _src{ child }, _noise;
+    GpuInput _src, _noise;
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _op[3] = { MVCUDA_MT_LUT, MVCUDA_MT_COPY_A, MVCUDA_MT_COPY_A };
@@ -330,7 +330,7 @@ namespace
     }
 
     CudaAddNoise(PClip c, PClip noise, const char *expr, int use_expr, bool clamp_float, int lut_uv, int add_uv, IScriptEnvironment *env)
-      : GenericVideoFilter(c), _noise(noise)
+      : GenericVideoFilter(c), _src(child, env), _noise(noise, env)
     {
       auto chain = [&](PClip x, PClip y) {
         const PClip l = invoke(env, "mt_lut", { y, expr, use_expr, clamp_float, lut_uv, lut_uv },
@@ -350,7 +350,7 @@ namespace
       _ok = gpu_decide("CudaQtgmcAddNoise", "the QTGMC CPU filter chain", _ok,
         "these settings or this format are not supported (up to 10 bit, addUV 2, or 3 with lutUV 3, both clips in one format)", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaAddNoise::regen, this);
+        _producer = add_producer(&CudaAddNoise::regen, this, env);
     }
 
     ~CudaAddNoise()
@@ -411,7 +411,7 @@ namespace
   class CudaBinomial0 : public GenericVideoFilter
   {
     PClip _cpu;
-    GpuInput _src{ child };
+    GpuInput _src;
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _luma, _chroma, _scenechange, _w1, _inv1, _w2, _inv2, _tail, _merge_chroma, _tail_c;
@@ -438,7 +438,7 @@ namespace
 
   public:
     CudaBinomial0(PClip b, int luma, int chroma, int scenechange, bool merge_chroma, IScriptEnvironment *env)
-      : GenericVideoFilter(b), _merge_chroma(merge_chroma ? 1 : 0)
+      : GenericVideoFilter(b), _src(child, env), _merge_chroma(merge_chroma ? 1 : 0)
     {
       const PClip cb = cpu_input(b, env);
       const char *ts_names[6] = { nullptr, nullptr, nullptr, nullptr, "scenechange", "mode" };
@@ -469,7 +469,7 @@ namespace
         thr_ok ? "only planar Y / YUV 8 to 16 bit"
                : "a threshold that is a multiple of 256 (TemporalSoften cuts it to a byte: threshold 0) has no GPU path", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaBinomial0::regen, this);
+        _producer = add_producer(&CudaBinomial0::regen, this, env);
     }
 
     ~CudaBinomial0()

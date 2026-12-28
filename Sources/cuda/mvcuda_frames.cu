@@ -42,9 +42,11 @@ namespace mvc
     struct Pin
     {
       std::shared_ptr<DevFrame> fr;
-      int count;
+      int count = 0; // mvcuda_token_pin
+      int refs = 0;  // mvcuda_token_ref
     };
-    std::unordered_map<unsigned long long, Pin> g_pins; // mvcuda_token_pin: reachable also after eviction
+    std::unordered_map<unsigned long long, Pin> g_pins; // pinned or referenced: reachable also after eviction
+    size_t g_ref_bytes = 0; // of the referenced frames that were evicted (the others are in g_bytes)
     std::atomic<unsigned long long> g_next_token{ 1 };
     MvCudaFrameStats g_stats = {};
 
@@ -52,6 +54,7 @@ namespace mvc
     {
       MvCudaRegenFn fn;
       void *user;
+      unsigned long long environment; // mvcuda_producer_environment, 0: unknown
     };
     std::mutex g_prod_mutex;
     std::unordered_map<unsigned long long, Producer> g_producers;
@@ -1049,8 +1052,9 @@ namespace mvc
         (*g_latest)[key] = token;
       g_bytes += fr->bytes;
       budget_on_put(fr->bytes);
-      // evict the least recently used frames over the budget, never the one just added
-      const size_t cap = budget();
+      // evict the least recently used frames over the budget, never the one just added. Referenced frames that were
+      // evicted still take their part of it, but not all: a chain that kept nothing would make every frame again
+      const size_t whole = budget(), cap = std::max(whole / 4, whole - std::min(whole, g_ref_bytes));
       while (g_bytes > cap && g_lru.size() > 1)
       {
         const unsigned long long victim = g_lru.back();
@@ -1059,6 +1063,8 @@ namespace mvc
         {
           g_bytes -= it->second.fr->bytes + it->second.fr->extra_acct;
           it->second.fr->extra_acct = 0;
+          if (it->second.fr->refs > 0)
+            g_ref_bytes += it->second.fr->bytes;
           ghost_add(victim, it->second.used_at, it->second.key);
           auto lt = g_latest->find(it->second.key);
           if (lt != g_latest->end() && lt->second == victim)
@@ -1512,8 +1518,16 @@ extern "C" unsigned long long mvcuda_producer_register(MvCudaRegenFn fn, void *u
     return 0;
   const unsigned long long id = mvc::g_next_producer.fetch_add(1);
   std::lock_guard<std::mutex> lk(mvc::g_prod_mutex);
-  mvc::g_producers[id] = mvc::Producer{ fn, user };
+  mvc::g_producers[id] = mvc::Producer{ fn, user, 0 };
   return id;
+}
+
+extern "C" void mvcuda_producer_environment(unsigned long long producer, unsigned long long environment)
+{
+  std::lock_guard<std::mutex> lk(mvc::g_prod_mutex);
+  auto it = mvc::g_producers.find(producer);
+  if (it != mvc::g_producers.end())
+    it->second.environment = environment;
 }
 
 extern "C" void mvcuda_producer_unregister(unsigned long long producer)
@@ -1532,6 +1546,12 @@ extern "C" void mvcuda_producer_unregister(unsigned long long producer)
 
 extern "C" int mvcuda_token_regenerate(unsigned long long producer, int frame, void *env, MvCudaTokenHeader *out)
 {
+  return mvcuda_token_remake(producer, frame, env, 0, out);
+}
+
+extern "C" int mvcuda_token_remake(unsigned long long producer, int frame, void *env, unsigned long long environment,
+  MvCudaTokenHeader *out)
+{
   if (!out)
     return -4;
   mvc::Producer pr;
@@ -1541,6 +1561,10 @@ extern "C" int mvcuda_token_regenerate(unsigned long long producer, int frame, v
     if (it == mvc::g_producers.end())
       return -7;
     pr = it->second;
+    // with the environment of another script the producer would reach that script's filters (and a host that feeds one
+    // script from another may be waiting for this very call)
+    if (environment && pr.environment && environment != pr.environment)
+      return MVCUDA_TOKEN_FOREIGN;
     mvc::g_prod_running[producer]++;
   }
   // called outside the lock: the producer makes the frame through the normal upload / kernel paths. The running count
@@ -1596,20 +1620,67 @@ extern "C" int mvcuda_token_pin(unsigned long long token)
   if (!fr)
     return MVCUDA_TOKEN_GONE;
   std::lock_guard<std::mutex> lk(mvc::g_mutex);
-  auto it = mvc::g_pins.find(token);
-  if (it != mvc::g_pins.end())
-    it->second.count++;
-  else
-    mvc::g_pins[token] = mvc::Pin{ fr, 1 };
+  mvc::Pin &p = mvc::g_pins[token];
+  if (!p.fr)
+    p.fr = fr;
+  p.count++;
   return 0;
 }
 
 extern "C" void mvcuda_token_unpin(unsigned long long token)
 {
+  std::shared_ptr<mvc::DevFrame> last; // (its buffer is given back outside the lock)
   std::lock_guard<std::mutex> lk(mvc::g_mutex);
   auto it = mvc::g_pins.find(token);
-  if (it != mvc::g_pins.end() && --it->second.count <= 0)
+  if (it == mvc::g_pins.end() || it->second.count <= 0)
+    return;
+  if (--it->second.count == 0 && it->second.refs == 0)
+  {
+    last = std::move(it->second.fr);
     mvc::g_pins.erase(it);
+  }
+}
+
+namespace
+{
+  // (under g_mutex) in the registry, so that its bytes are in g_bytes
+  bool registered(const mvc::DevFrame &fr)
+  {
+    const auto it = mvc::g_frames.find(fr.token);
+    return it != mvc::g_frames.end() && it->second.fr.get() == &fr;
+  }
+}
+
+extern "C" int mvcuda_token_ref(unsigned long long token)
+{
+  auto fr = mvc::frame_get(token);
+  if (!fr)
+    return MVCUDA_TOKEN_GONE;
+  std::lock_guard<std::mutex> lk(mvc::g_mutex);
+  mvc::Pin &p = mvc::g_pins[token];
+  if (!p.fr)
+    p.fr = fr;
+  p.refs++;
+  if (p.fr->refs++ == 0 && !registered(*p.fr))
+    mvc::g_ref_bytes += p.fr->bytes;
+  return 0;
+}
+
+extern "C" void mvcuda_token_unref(unsigned long long token)
+{
+  std::shared_ptr<mvc::DevFrame> last;
+  std::lock_guard<std::mutex> lk(mvc::g_mutex);
+  auto it = mvc::g_pins.find(token);
+  if (it == mvc::g_pins.end() || it->second.refs <= 0)
+    return;
+  mvc::DevFrame &fr = *it->second.fr;
+  if (--fr.refs == 0 && !registered(fr))
+    mvc::g_ref_bytes -= fr.bytes;
+  if (--it->second.refs == 0 && it->second.count == 0)
+  {
+    last = std::move(it->second.fr);
+    mvc::g_pins.erase(it);
+  }
 }
 
 extern "C" int mvcuda_token_hold(unsigned long long token)
@@ -1629,7 +1700,7 @@ extern "C" void mvcuda_frame_stats(MvCudaFrameStats *s)
     return;
   std::lock_guard<std::mutex> lk(mvc::g_mutex);
   *s = mvc::g_stats;
-  s->bytes = mvc::g_bytes;
+  s->bytes = mvc::g_bytes + mvc::g_ref_bytes;
   s->budget = mvc::budget();
   s->frames = mvc::g_frames.size();
 }

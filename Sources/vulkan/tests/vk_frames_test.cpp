@@ -369,7 +369,7 @@ int main(int argc, char **argv)
     bad.id = 0xFFFFFFFFFFull;
     check(go(&bad, 1, &f, rec_copy, nullptr, &out) == MVGPU_E_GONE && a->pin(&bad) == MVGPU_E_GONE &&
       a->download(&bad, &f, dst.wr, dst.pitch) == MVGPU_E_GONE, "an unknown frame is gone");
-    check(a->remake(&in, nullptr, &out) == MVGPU_E_PRODUCER, "remake without a producer");
+    check(a->remake(&in, nullptr, 0, &out) == MVGPU_E_PRODUCER, "remake without a producer");
     const MvgpuFormat smaller = format(640, 358, 8, 1, 1, 3);
     check(a->download(&in, &smaller, dst.wr, dst.pitch) == MVGPU_E_ARG, "download as another format");
     check(go(&in, 1, &f, [](void *, void *, int32_t, const MvgpuImage *const *, const MvgpuImage *) { return 42; }, nullptr, &out) == 42,
@@ -395,7 +395,7 @@ int main(int argc, char **argv)
   // by several threads
   {
     Source s{ format(1280, 720, 8, 1, 1, 3) };
-    s.id = a->producer_create(Source::remake, &s);
+    s.id = a->producer_create(Source::remake, &s, 7);
     check(s.id != 0, "producer_create");
     std::vector<MvgpuFrame> old(24);
     bool ok = true;
@@ -416,7 +416,7 @@ int main(int argc, char **argv)
           r.out_format = &s.f;
           r.record = rec_copy; // copies the last input
           MvgpuFrame o = {};
-          int rc = mvgpu::run(a, r, &o, [&](int, MvgpuFrame &x) { return a->remake(&x, &s, &x); });
+          int rc = mvgpu::run(a, r, &o, [&](int, MvgpuFrame &x) { return a->remake(&x, &s, 7, &x); });
           if (rc == 0)
             rc = a->pin(&o);
           Host got(s.f, 1, 0);
@@ -432,9 +432,48 @@ int main(int argc, char **argv)
     const char *mb = std::getenv("MVCUDA_CACHE_MB");
     if (mb && std::atoi(mb) <= 8)
       check(s.calls > 0, "(small budget) frames were dropped");
-    a->producer_destroy(s.id);
+    // another script environment: refused without a call of the producer; an unknown one on either side is not checked
     MvgpuFrame x = {};
-    check(a->remake(&old[0], &s, &x) == MVGPU_E_PRODUCER, "remake after producer_destroy");
+    s.calls = 0;
+    check(a->remake(&old[0], &s, 8, &x) == MVGPU_E_ENVIRONMENT && s.calls == 0, "remake from another environment");
+    check(a->remake(&old[0], &s, 0, &x) == 0 && s.calls == 1, "remake from an unknown environment");
+    // frames held with frame_ref stay readable from every thread, however many others are made
+    MvgpuFrame held[6];
+    ok = true;
+    for (int i = 0; i < 6; i++)
+      ok = ok && Source::remake(&s, i, &s, &held[i]) == 0 && a->frame_ref(&held[i]) == 0;
+    ok = ok && a->frame_ref(&held[0]) == 0; // counted
+    a->frame_unref(&held[0]);
+    a->unpin(&held[1]); // no pin of ours: must not take the reference away
+    ok = ok && a->pin(&held[2]) == 0;
+    a->unpin(&held[2]);
+    const auto readable = [&](int i) {
+      Host got(s.f, 1, 0);
+      return a->download(&held[i], &s.f, got.wr, got.pitch) == 0 && got.is(Host(s.f, 100 + i, 5), false);
+    };
+    for (int i = 6; i < 40; i++)
+      ok = ok && Source::remake(&s, i, &s, &x) == 0;
+    std::thread([&] {
+      for (int i = 0; i < 6; i++)
+        ok = readable(i) && ok;
+    }).join();
+    check(ok, "frame_ref keeps frames");
+    for (int i = 0; i < 6; i++)
+      a->frame_unref(&held[i]);
+    a->frame_unref(&held[0]); // one too many: nothing happens
+    for (int i = 6; i < 40; i++)
+      ok = ok && Source::remake(&s, i, &s, &x) == 0;
+    if (mb && std::atoi(mb) <= 8)
+    {
+      bool gone = true;
+      std::thread([&] {
+        for (int i = 0; i < 6; i++)
+          gone = a->pin(&held[i]) == MVGPU_E_GONE && gone;
+      }).join();
+      check(ok && gone, "(small budget) frame_unref lets them go");
+    }
+    a->producer_destroy(s.id);
+    check(a->remake(&old[0], &s, 7, &x) == MVGPU_E_PRODUCER, "remake after producer_destroy");
   }
   {
     const auto get_i = (PFN_vkGetInstanceProcAddr)dev.get_instance_proc_addr;

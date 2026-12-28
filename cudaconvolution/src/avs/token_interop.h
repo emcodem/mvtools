@@ -57,9 +57,10 @@ class Registry {
   int download(unsigned long long token, const FrameFormat& expect, void* const dst[3], const int pitch[3]) const;
   int upload(const FrameFormat& f, const void* const src[3], const int pitch[3], unsigned long long producer, int frame,
              Header& out) const;
-  unsigned long long producer_register(RegenFn fn, void* user) const;
+  // env: of the filter; an evicted frame is only made again within its script environment
+  unsigned long long producer_register(RegenFn fn, void* user, IScriptEnvironment* env) const;
   void producer_unregister(unsigned long long producer) const;
-  int regenerate(unsigned long long producer, int frame, void* env, Header* out) const;
+  int regenerate(unsigned long long producer, int frame, IScriptEnvironment* env, unsigned long long environment, Header* out) const;
   int pin(unsigned long long token) const;
   void unpin(unsigned long long token) const;
   // the GPU engine (mvcuda_conv_*): false when the library has none (an older library)
@@ -87,6 +88,9 @@ class Registry {
   unsigned long long (*producer_register_)(RegenFn, void*) = nullptr;
   void (*producer_unregister_)(unsigned long long) = nullptr;
   int (*regenerate_)(unsigned long long, int, void*, Header*) = nullptr;
+  // null: a library before API 46, which does not know script environments
+  void (*producer_environment_)(unsigned long long, unsigned long long) = nullptr;
+  int (*remake_)(unsigned long long, int, void*, unsigned long long, Header*) = nullptr;
   int (*pin_)(unsigned long long) = nullptr;
   void (*unpin_)(unsigned long long) = nullptr;
   int (*download_checked_)(unsigned long long, const FrameFormat*, void* const[3], const int[3]) = nullptr;
@@ -115,6 +119,6 @@ void write_token(PVideoFrame& dst, const Header& h);
 // A normal frame with the pixels of token frame `f` (downloaded; made again by its producer when evicted); ordinary
 // frames are returned as they are. Throws via env->ThrowError if a token frame cannot be read - detection does not
 // depend on the library being available.
-PVideoFrame materialize(const PVideoFrame& f, const VideoInfo& vi, int n, IScriptEnvironment* env);
+PVideoFrame materialize(const PVideoFrame& f, const VideoInfo& vi, int n, IScriptEnvironment* env, unsigned long long environment);
 
 }  // namespace cudaconvolution::token

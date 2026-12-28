@@ -49,6 +49,7 @@ protected:
 
 private:
   bool has_at_least_v8;
+  unsigned long long _environment = 0; // gpuin::environment_id
 
   typedef void (DenoiseNFunction)(
     BYTE *pDst, int nDstPitch,

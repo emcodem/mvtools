@@ -567,6 +567,7 @@ MDegrainN::MDegrainN(
   , _boundary_cnt_arr()
 {
   has_at_least_v8 = true;
+  _environment = gpuin::environment_id(env_ptr);
   try { env_ptr->CheckVersion(8); }
   catch (const AvisynthError&) { has_at_least_v8 = false; }
 
@@ -878,10 +879,10 @@ MDegrainN::MDegrainN(
     if (_gpu_ok)
     {
       GpuBackend &gpu = GpuBackend::instance();
-      _producer = gpu.producer_register(&MDegrainN::gpu_regen, this);
+      _producer = gpuin::add_producer(&MDegrainN::gpu_regen, this, env_ptr);
       gpu.add_user();
-      _gpu_src.set(child);
-      GpuBackend::set_super(_gpu_super, _super, true);
+      _gpu_src.set(child, env_ptr);
+      GpuBackend::set_super(_gpu_super, _super, true, env_ptr);
     }
   }
 
@@ -1133,7 +1134,7 @@ int MDegrainN::gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, 
   }
 
   PVideoFrame src = child->GetFrame(n, env_ptr);
-  src = GpuBackend::instance().resolve_frame(src, child->GetVideoInfo(), env_ptr); // a token source frame: its picture
+  src = GpuBackend::instance().resolve_frame(src, child->GetVideoInfo(), env_ptr, _environment); // a token source frame: its picture
   PVideoFrame dst = has_at_least_v8 ? env_ptr->NewVideoFrameP(vi, &src) : env_ptr->NewVideoFrame(vi); // frame property support
   // half: everything is written into the float work frame, dst gets it rounded at the end
   PVideoFrame dstHalf;
@@ -1187,7 +1188,7 @@ int MDegrainN::gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, 
     MVClip &mv_clip = *(_mv_clip_arr[k]._clip_sptr);
     mv_clip.use_ref_frame(ref[k], _usable_flag_arr[k], _super, n, env_ptr);
     if (_super_lite && _usable_flag_arr[k])
-      ref[k] = MVSuper::CompleteLite(ref[k], _super->GetVideoInfo(), false, env_ptr);
+      ref[k] = MVSuper::CompleteLite(ref[k], _super->GetVideoInfo(), false, env_ptr, _environment);
   }
 
   for (int k2 = 0; k2 < _trad * 2; ++k2)

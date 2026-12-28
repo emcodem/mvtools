@@ -264,6 +264,7 @@ namespace mvc
     std::shared_ptr<DevSubpel> subpel;
     std::vector<std::shared_ptr<DevSuper>> supers; // super frames (pyramids) made from this picture (frame_super)
     size_t extra_acct = 0;      // bytes of subpel / supers counted in the registry budget (while the frame is registered)
+    int refs = 0;               // mvcuda_token_ref (guarded by the registry mutex)
     DevFrame() = default;
     DevFrame(const DevFrame &) = delete;
     DevFrame &operator=(const DevFrame &) = delete;

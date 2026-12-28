@@ -22,6 +22,7 @@
 #include "MaskFun.h"
 #include "MVFinest.h"
 #include "MVSuper.h"
+#include "GpuBackend.h"
 #include "MVFrame.h"
 #include "MVGroupOfFrames.h"
 #include "MVPlane.h"
@@ -33,6 +34,7 @@ MVFinest::MVFinest(PClip _super, bool _isse, IScriptEnvironment* env, bool allow
 GenericVideoFilter(_super), _lite(false), _mt(true)
 {
   has_at_least_v8 = true;
+  _environment = gpuin::environment_id(env);
   try { env->CheckVersion(8); }
   catch (const AvisynthError&) { has_at_least_v8 = false; }
 
@@ -91,9 +93,9 @@ PVideoFrame __stdcall MVFinest::GetFrame(int n, IScriptEnvironment* env)
   PVideoFrame	ref	= child->GetFrame(n, env);
   // a lite super frame (CudaMSuper) only holds the picture: nPel 1 just copies its top rows, anything else needs the real thing
   if (_lite && nPel != 1)
-    ref = MVSuper::CompleteLite(ref, child->GetVideoInfo(), _mt, env);
+    ref = MVSuper::CompleteLite(ref, child->GetVideoInfo(), _mt, env, _environment);
   else if (_lite)
-    ref = MVSuper::ResolveToken(ref, child->GetVideoInfo(), env);
+    ref = MVSuper::ResolveToken(ref, child->GetVideoInfo(), env, _environment);
    BYTE *pDst[3];
   const BYTE *pRef[3];
   int nDstPitches[3], nRefPitches[3];

@@ -18,6 +18,7 @@
 
 #include "avisynth/avisynth.h"
 #include "avs/token_interop.h"
+#include "../../../gpu_api/mvgpu_avisynth.hpp"
 #include "core/engine.h"
 #include "core/format.h"
 #include "core/selftest.h"
@@ -108,10 +109,11 @@ bool supported(const VideoInfo& vi) {
 // Pass-through in front of the automatic conversion: GPU token frames become pictures (a conversion filter would
 // read their header as picture data); ordinary frames pass unchanged. Checks every frame (clips may mix both).
 class TokenRead : public GenericVideoFilter {
+  const unsigned long long environment_;
  public:
-  explicit TokenRead(PClip c) : GenericVideoFilter(c) {}
+  TokenRead(PClip c, IScriptEnvironment* env) : GenericVideoFilter(c), environment_(mvgpu::environment_id(env)) {}
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment* env) override {
-    return cudaconvolution::token::materialize(child->GetFrame(n, env), vi, n, env);
+    return cudaconvolution::token::materialize(child->GetFrame(n, env), vi, n, env, environment_);
   }
   int __stdcall SetCacheHints(int hints, int) override { return hints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0; }
 };
@@ -133,7 +135,7 @@ PClip to_supported(PClip c, bool interlaced, IScriptEnvironment* env) {
   };
   const bool interlaced420 = interlaced && c->GetVideoInfo().Is420();
   if (supported(c->GetVideoInfo()) && !interlaced420) return c;
-  c = new TokenRead(c);
+  c = new TokenRead(c, env);
   if (c->GetVideoInfo().IsRGB() && !c->GetVideoInfo().IsPlanar()) call("ConvertToPlanarRGB");
   if (c->GetVideoInfo().IsPlanarRGBA() || c->GetVideoInfo().IsYUVA()) call("RemoveAlphaPlane");
   const VideoInfo& vi = c->GetVideoInfo();
@@ -307,7 +309,7 @@ class CudaConvolution : public GenericVideoFilter {
   // clip_min / clip_max: output limits in the input's bit depth, < 0 = not given (storage range)
   CudaConvolution(PClip clip, Preset p, int clip_min, int clip_max, int device, int threads, bool token_out,
            const std::optional<PolyRequest>& poly, IScriptEnvironment* env)
-      : GenericVideoFilter(clip), token_out_(token_out), threads_(threads) {
+      : GenericVideoFilter(clip), environment_(mvgpu::environment_id(env)), token_out_(token_out), threads_(threads) {
     try {
       format_ = sample_format(vi);
       p_ = cudaconvolution::adapt_preset(std::move(p), {format_.layout, eight_bit() ? 10 : format_.bits});
@@ -396,7 +398,7 @@ class CudaConvolution : public GenericVideoFilter {
         env->ThrowError("CudaConvolution: token_out=true: the output format %s cannot be a GPU token frame (planar Y/YUV, 8..16 "
                         "bit, 4:2:0/4:2:2/4:4:4 only).",
                         format_name(vi).c_str());
-      producer_ = reg.producer_register(&CudaConvolution::regenerate, this);
+      producer_ = reg.producer_register(&CudaConvolution::regenerate, this, env);
     }
   }
 
@@ -473,7 +475,7 @@ class CudaConvolution : public GenericVideoFilter {
       tok = h.token;
       return 0;
     }
-    const PVideoFrame pic = kind == tk::Kind::Picture ? f : tk::materialize(f, cvi, nf, env);
+    const PVideoFrame pic = kind == tk::Kind::Picture ? f : tk::materialize(f, cvi, nf, env, environment_);
     const void* planes[3];
     int pitch[3];
     for (int i = 0; i < 3; ++i) {
@@ -533,9 +535,9 @@ class CudaConvolution : public GenericVideoFilter {
   PVideoFrame compute(int n, const PVideoFrame& a_in, const PVideoFrame& b_in, IScriptEnvironment* env) {
     const VideoInfo& cvi = child->GetVideoInfo();
     const int na = p_.interlaced ? 2 * n : n;
-    PVideoFrame a = cudaconvolution::token::materialize(a_in, cvi, na, env);
+    PVideoFrame a = cudaconvolution::token::materialize(a_in, cvi, na, env, environment_);
     PVideoFrame b = a;
-    if (p_.interlaced) b = cudaconvolution::token::materialize(b_in, cvi, na + 1, env);
+    if (p_.interlaced) b = cudaconvolution::token::materialize(b_in, cvi, na + 1, env, environment_);
     PVideoFrame dst = env->NewVideoFrameP(vi, &a);
 
     // the CPU engine works on uint16_t samples: 8 bit goes through packed 10-bit buffers
@@ -596,6 +598,7 @@ class CudaConvolution : public GenericVideoFilter {
   tk::FrameFormat in_format_{}, gpu_format_{};  // GPU engine: device-frame formats of the input and the output
   unsigned long long conv_ = 0;             // GPU engine: the library's resampler (0: CPU engine)
   unsigned long long producer_ = 0;         // registry producer id (token_out)
+  const unsigned long long environment_;    // of the script environment the filter lives in
   int threads_;  // CPU engine worker threads per frame
   cudaconvolution::SampleFormat format_;
   Preset p_;
@@ -937,6 +940,7 @@ AVSValue __cdecl too_old_avisynth(AVSValue, void*, IScriptEnvironment* env) {
 extern "C" __declspec(dllexport) const char* __stdcall AvisynthPluginInit3(IScriptEnvironment* env,
                                                                             const AVS_Linkage* const vectors) {
   AVS_linkage = vectors;
+  mvgpu::mark_environment(env);
   try {
     env->CheckVersion(8);  // frame properties, AviSynth+ 3.7+
   } catch (const AvisynthError&) {

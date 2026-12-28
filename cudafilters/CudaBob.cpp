@@ -15,7 +15,7 @@ namespace
   {
     PClip _cpu;
     VideoInfo _src_vi;
-    GpuInput _src{ child };
+    GpuInput _src;
     MvCudaFrameFormat _out_fmt = {};
     bool _ok = false;
     unsigned long long _prog[2][3] = {}; // [0]: bottom fields (subrange_top -0.25), [1]: top fields (+0.25)
@@ -43,7 +43,7 @@ namespace
 
   public:
     CudaBob(PClip c, double b, double cc, int height, IScriptEnvironment *env)
-      : GenericVideoFilter(c), _src_vi(c->GetVideoInfo())
+      : GenericVideoFilter(c), _src(child, env), _src_vi(c->GetVideoInfo())
     {
       AVSValue args[4] = { cpu_input(c, env), b, cc, height };
       const char *names[4] = { nullptr, "b", "c", "height" };
@@ -74,7 +74,7 @@ namespace
       _ok = gpu_decide("CudaBob", "Bob", _ok,
         _src_vi.IsFieldBased() ? "field-based clips are not supported" : "only planar Y / YUV 8 to 16 bit, 4:2:0 / 4:2:2 / 4:4:0 / 4:4:4", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaBob::regen, this);
+        _producer = add_producer(&CudaBob::regen, this, env);
     }
 
     ~CudaBob()

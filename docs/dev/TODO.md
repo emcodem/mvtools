@@ -190,17 +190,12 @@ Speed steps: todo_performance.md.
 
 ## GPU frame interface for other plugins (gpu_api, D25): input for 1.0
 
-Version 0.2 is in slang-port since 2026-12-27; tested on an RTX 5090 and an Intel iGPU. Feedback of its first two users, both
+Version 0.2 is in slang-port since 2026-12-27; tested on an RTX 5090 and an Intel iGPU. 0.3 is on branch gpu-api-0.3. Feedback of its first two users, both
 FFmpeg filters that host AviSynth, 2026-12-27: avslavfi (uses it, all its AviSynth tests pass, RTX 5090 on Windows) and
 vf_avisynth (read it, has not called it yet). Order of work (proposed, not confirmed by the **User**):
 
-1. GPU frames that cross between two script environments of one process. vf_avisynth has one environment per filter
-   instance and reports a crash with `MVCUDA_CACHE_MB=1`: script A = `CudaUpload().CudaTemporalSoften()`, its GPU frame goes
-   to script B = `CudaTemporalSoften().CudaDownload()`; right in one script. Repeat: C:\dev\ffmpeg_vf_avisynth\spike. Not
-   debugged. From the code: a dropped frame is made again with the environment of the consumer, which then reaches the
-   filters of the other script. The right environment alone is not enough: such a host may no longer have the old source
-   frame. Wish: `frame_ref` / `frame_unref`, a frame its holder keeps beyond one GetFrame, counted in the budget. Also: an
-   error instead of the crash, and the meaning of `env` in `remake` fixed for good.
+1. Done in 0.3: GPU frames that cross between two script environments of one process (`frame_ref` / `frame_unref`, an error
+   instead of the crash, the meaning of `env` in `remake`).
 2. One timeline semaphore exported by us; `run` waits for and signals values the plugin passes and may return before the
    GPU has finished. A separate, explicit way to call `run` (today nothing is left on a buffer when it returns); define what
    `out` and the lifetime of the inputs mean then. FFmpeg's semaphore need not be imported.

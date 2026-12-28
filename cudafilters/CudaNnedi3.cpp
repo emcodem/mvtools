@@ -98,7 +98,7 @@ namespace
   class CudaNnedi3 : public GenericVideoFilter
   {
     PClip _cpu;
-    GpuInput _src{ child };
+    GpuInput _src;
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _field = 0;     // as the plugin normalises it: 0 / 1 single rate, 2 / 3 double rate (3 = top field first)
@@ -309,7 +309,7 @@ namespace
   public:
     // args as nnedi3: c, field, dh, Y, U, V, nsize, nns, qual, etype, pscrn, threads, opt, fapprox
     CudaNnedi3(const AVSValue &args, IScriptEnvironment *env)
-      : GenericVideoFilter(args[0].AsClip())
+      : GenericVideoFilter(args[0].AsClip()), _src(child, env)
     {
       const char *names[14] = { nullptr, "field", "dh", "Y", "U", "V", "nsize", "nns", "qual", "etype", "pscrn", "threads", "opt", "fapprox" };
       AVSValue cargs[14];
@@ -368,7 +368,7 @@ namespace
       }
       _ok = gpu_decide("CudaNNEDI3", "nnedi3", _ok, _why, env); // false also when the library has no NNEDI3
       if (_ok)
-        _producer = lib.producer_register(&CudaNnedi3::regen, this);
+        _producer = add_producer(&CudaNnedi3::regen, this, env);
     }
 
     ~CudaNnedi3()

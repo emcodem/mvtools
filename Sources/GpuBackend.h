@@ -63,12 +63,13 @@ public:
 
   // f itself, or when it is a token frame its picture downloaded into a new frame with f's frame properties (for CPU
   // code); throws when the device frame cannot be made again
-  static PVideoFrame resolve_frame(const PVideoFrame &f, const VideoInfo &vi, IScriptEnvironment *env);
+  static PVideoFrame resolve_frame(const PVideoFrame &f, const VideoInfo &vi, IScriptEnvironment *env,
+    unsigned long long environment);
 
   // sets in to a super clip (CudaMSuper or MSuper: the picture is level 0 inside the padding). need_chroma: the caller
   // reads the chroma planes (MDegrain, MCompensate, MFlowFps), also those of a lite super with chroma=false, which holds
   // the whole picture; the searches (false) upload the luma only of such a super
-  static void set_super(gpuin::GpuInput &in, const PClip &super, bool need_chroma = false);
+  static void set_super(gpuin::GpuInput &in, const PClip &super, bool need_chroma, IScriptEnvironment *env);
 
   // number of block-row slices to use: the CPU thread count when mt is on (so the result equals the CPU result with
   // that many threads), 1 without mt; 1 when mt is on but no thread pool is available (avstp missing, VapourSynth,

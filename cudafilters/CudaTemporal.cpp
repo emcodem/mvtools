@@ -14,7 +14,7 @@ namespace
   class CudaTemporalSoften : public GenericVideoFilter
   {
     PClip _cpu;
-    GpuInput _src{ child };
+    GpuInput _src;
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _radius, _luma, _chroma, _scenechange;
@@ -41,7 +41,7 @@ namespace
 
   public:
     CudaTemporalSoften(PClip c, int radius, int luma, int chroma, int scenechange, int mode, IScriptEnvironment *env)
-      : GenericVideoFilter(c)
+      : GenericVideoFilter(c), _src(child, env)
     {
       AVSValue args[6] = { cpu_input(c, env), radius, luma, chroma, scenechange, mode };
       const char *names[6] = { nullptr, nullptr, nullptr, nullptr, "scenechange", "mode" };
@@ -59,7 +59,7 @@ namespace
         : !thr_ok ? "a threshold that is a multiple of 256 (TemporalSoften cuts it to a byte: threshold 0) has no GPU path"
                   : "radius 0 or both thresholds 0 (TemporalSoften returns the clip unchanged): leave the filter out", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaTemporalSoften::regen, this);
+        _producer = add_producer(&CudaTemporalSoften::regen, this, env);
     }
 
     ~CudaTemporalSoften()

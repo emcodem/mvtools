@@ -63,6 +63,7 @@ MVRecalculate::MVRecalculate(
   , _gpu_rfilter(4)
 {
   has_at_least_v8 = true;
+  _environment = gpuin::environment_id(env);
   try { env->CheckVersion(8); }
   catch (const AvisynthError&) { has_at_least_v8 = false; }
 
@@ -462,7 +463,7 @@ MVRecalculate::MVRecalculate(
       while ((1 << ly) < yr) ly++;
       _gpu_effective_chroma_scale = (2 - (lx + ly)) - analysisData.chromaSADScale;
       GpuBackend::instance().add_user();
-      GpuBackend::set_super(_gpu_super, child);
+      GpuBackend::set_super(_gpu_super, child, false, env);
     }
   }
 
@@ -665,9 +666,9 @@ PVideoFrame __stdcall MVRecalculate::GetFrame(int n, IScriptEnvironment* env)
     if (_super_lite)
     {
       GpuScope sc_c("recalc: complete lite super (CPU fallback)");
-      src = MVSuper::CompleteLite(src, child->GetVideoInfo(), _mt_flag, env);
+      src = MVSuper::CompleteLite(src, child->GetVideoInfo(), _mt_flag, env, _environment);
       load_src_frame(*pSrcGOF, src, srd._analysis_data);
-      ref = MVSuper::CompleteLite(ref, child->GetVideoInfo(), _mt_flag, env);
+      ref = MVSuper::CompleteLite(ref, child->GetVideoInfo(), _mt_flag, env, _environment);
       load_src_frame(*pRefGOF, ref, srd._analysis_data);
     }
     _vectorfields_aptr->RecalculateMVs(

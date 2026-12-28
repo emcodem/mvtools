@@ -97,7 +97,7 @@ namespace
   {
   public:
     CudaBM3D(PClip child, PClip ref, const MvCudaBm3dParams &p, const MvCudaFrameFormat &tf, bool mc, bool remap,
-      bool stats)
+      bool stats, IScriptEnvironment *env)
       : GenericVideoFilter(child), p_(p), tf_(tf), win_(2 * p.radius + 1), mc_(mc), remap_(remap), stats_(stats)
     {
       in_frames_ = vi.num_frames;
@@ -108,15 +108,15 @@ namespace
       }
       GpuBackend &g = GpuBackend::instance();
       g.add_user();
-      in_[0].set(child);
+      in_[0].set(child, env);
       if (ref)
       {
-        in_[1].set(ref);
+        in_[1].set(ref, env);
         inputs_ = 2;
         ref_centre_only_ = mc_ && p.bm_ref == 1;
         ref_per_window_ = ref_centre_only_ && ref->GetVideoInfo().num_frames != in_frames_;
       }
-      producer_ = g.producer_register(&CudaBM3D::regen_out, this);
+      producer_ = gpuin::add_producer(&CudaBM3D::regen_out, this, env);
       ring_frame_[0].assign(win_, -1);
       ring_frame_[1].assign(win_, -1);
       acc_owner_.assign(win_, -1);
@@ -289,7 +289,7 @@ namespace
         env->ThrowError("CudaBM3D: frame %d (%s): a GPU token frame was evicted and could not be made again. Raise "
           "MVCUDA_CACHE_MB.", frame, what);
       if (rc != 0)
-        env->ThrowError("CudaBM3D: frame %d: the GPU call (%s) failed (code %d).", frame, what, rc);
+        env->ThrowError("CudaBM3D: frame %d: the GPU call (%s) failed (code %d)%s.", frame, what, rc, gpuin::why_not_read(rc));
     }
 
     int clampf(int f) const { return std::clamp(f, 0, vi.num_frames - 1); }
@@ -703,5 +703,5 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
     if ((7 * p.block_step[i] + 8 + 2 * p.bm_range[i]) * (p.block_step[i] + 8) > 128 * 65 - 4096)
       env->ThrowError("CudaBM3D: block_step and bm_range too large (one search strip of 16 references: "
         "(7 * block_step + 8 + 2 * bm_range) * (block_step + 8) must be <= 4224).");
-  return new CudaBM3D(child, ref, p, tf, mc, !mc_centre_only, stats);
+  return new CudaBM3D(child, ref, p, tf, mc, !mc_centre_only, stats, env);
 }

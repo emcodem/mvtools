@@ -64,6 +64,7 @@ MVCompensate::MVCompensate(
   , _producer(0)
 {
   has_at_least_v8 = true;
+  _environment = gpuin::environment_id(env_ptr);
   try { env_ptr->CheckVersion(8); }
   catch (const AvisynthError&) { has_at_least_v8 = false; }
 
@@ -324,9 +325,9 @@ MVCompensate::MVCompensate(
     if (_gpu_ok)
     {
       GpuBackend &gpu = GpuBackend::instance();
-      _producer = gpu.producer_register(&MVCompensate::gpu_regen, this);
+      _producer = gpuin::add_producer(&MVCompensate::gpu_regen, this, env_ptr);
       gpu.add_user();
-      GpuBackend::set_super(_gpu_super, super, true);
+      GpuBackend::set_super(_gpu_super, super, true, env_ptr);
     }
   }
 
@@ -520,7 +521,7 @@ PVideoFrame MVCompensate::cpu_frame(int n, IScriptEnvironment* env_ptr)
 
   PVideoFrame src = super->GetFrame(nsrc, env_ptr);
   if (_super_lite)
-    src = MVSuper::CompleteLite(src, super->GetVideoInfo(), _mt_flag, env_ptr);
+    src = MVSuper::CompleteLite(src, super->GetVideoInfo(), _mt_flag, env_ptr, _environment);
   PVideoFrame dst = env_ptr->NewVideoFrame(half_widen ? vi_work : vi); // frame property support later
   bool usable_flag = _mv_clip_ptr->IsUsable();
   // use_ref_frame sets nref only for usable vectors: -1 (no reference) on a scene change, so scbehavior=false copies
@@ -553,7 +554,7 @@ PVideoFrame MVCompensate::cpu_frame(int n, IScriptEnvironment* env_ptr)
 
     PVideoFrame ref = super->GetFrame(nref, env_ptr);
     if (_super_lite)
-      ref = MVSuper::CompleteLite(ref, super->GetVideoInfo(), _mt_flag, env_ptr);
+      ref = MVSuper::CompleteLite(ref, super->GetVideoInfo(), _mt_flag, env_ptr, _environment);
 
     if (half_widen)
       ref = ClipFnc::widen_half_frame(ref, vi_super_work, env_ptr, cpuFlags);
@@ -768,7 +769,7 @@ PVideoFrame MVCompensate::cpu_frame(int n, IScriptEnvironment* env_ptr)
       src = super->GetFrame(nsrc, env_ptr);
     }
     if (_super_lite)
-      src = MVSuper::ResolveToken(src, super->GetVideoInfo(), env_ptr); // only the picture is read below
+      src = MVSuper::ResolveToken(src, super->GetVideoInfo(), env_ptr, _environment); // only the picture is read below
     if (has_at_least_v8) env_ptr->copyFrameProps(src, dst); // frame property support v8
     if (half_widen)
       src = ClipFnc::widen_half_frame(src, vi_super_work, env_ptr, cpuFlags);

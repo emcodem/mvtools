@@ -54,6 +54,7 @@ MVSuper::MVSuper(
   , _lite(false)
 {
   has_at_least_v8 = true;
+  _environment = gpuin::environment_id(env);
   try { env->CheckVersion(8); }
   catch (const AvisynthError&) { has_at_least_v8 = false; }
 
@@ -292,7 +293,7 @@ PVideoFrame __stdcall MVSuper::GetFrame(int n, IScriptEnvironment* env)
   GpuScope sc_build("msuper: build pyramid+subpel (CPU)");
   // a token frame from a GPU filter feeding a super the GPU cannot take over: the CPU needs the picture (downloaded with
   // the token frame's properties, which dst below takes over as from a normal source frame)
-  src = GpuBackend::instance().resolve_frame(src, child->GetVideoInfo(), env);
+  src = GpuBackend::instance().resolve_frame(src, child->GetVideoInfo(), env, _environment);
   PVideoFrame srcPel;
   if (usePelClip)
     srcPel = pelclip->GetFrame(n, env);
@@ -411,7 +412,8 @@ PVideoFrame __stdcall MVSuper::GetFrame(int n, IScriptEnvironment* env)
 
 // Rebuilds, from a lite super frame (picture inside its padding rows), the frame the normal MSuper makes. Same steps and
 // same GroupOfFrames code as GetFrame / the constructor, so the result is bit-identical.
-PVideoFrame MVSuper::ResolveToken(PVideoFrame lite, const VideoInfo &lite_vi, IScriptEnvironment* env)
+PVideoFrame MVSuper::ResolveToken(PVideoFrame lite, const VideoInfo &lite_vi, IScriptEnvironment* env,
+  unsigned long long environment)
 {
   const SuperParams params = GetSuperParams(lite_vi);
   const int hpad = params.nHPad, vpad = params.nVPad;
@@ -434,14 +436,15 @@ PVideoFrame MVSuper::ResolveToken(PVideoFrame lite, const VideoInfo &lite_vi, IS
     pitch[p] = pic->GetPitch(planes_l[p]);
     dst[p] = pic->GetWritePtr(planes_l[p]) + size_t(vp) * pitch[p] + size_t(hp) * pixelsize;
   }
-  if (gpuin::download_token(tok, dst, pitch, env) != 0)
-    env->ThrowError("MSuper: the GPU search clip frame %d is no longer available on the device", tok.frame);
+  if (const int rc = gpuin::download_token(tok, dst, pitch, env, environment))
+    env->ThrowError("MSuper: the GPU search clip frame %d is no longer available on the device%s", tok.frame, gpuin::why_not_read(rc));
   return pic;
 }
 
-PVideoFrame MVSuper::CompleteLite(PVideoFrame lite, const VideoInfo &lite_vi, bool mt_flag, IScriptEnvironment* env)
+PVideoFrame MVSuper::CompleteLite(PVideoFrame lite, const VideoInfo &lite_vi, bool mt_flag, IScriptEnvironment* env,
+  unsigned long long environment)
 {
-  lite = ResolveToken(lite, lite_vi, env);
+  lite = ResolveToken(lite, lite_vi, env, environment);
   // with an edge padding (edgepad) the lite frame holds the real picture in a frame of the layout size
   const SuperParams params = GetSuperParams(lite_vi);
   const int rfilter = super_param_rfilter(params); // valid: MV_SUPER_IS_LITE checked by the caller

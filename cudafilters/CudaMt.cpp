@@ -16,7 +16,7 @@ namespace
   class CudaMtOp : public GenericVideoFilter
   {
     PClip _cpu;
-    GpuInput _a{ child }, _b, _c;
+    GpuInput _a, _b, _c;
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _op[3] = { MVCUDA_MT_COPY_A, MVCUDA_MT_COPY_A, MVCUDA_MT_COPY_A };
@@ -44,7 +44,7 @@ namespace
     // op: the operation of a processed plane; modes: masktools Y / U / V; cpu: the CPU filter (same arguments)
     CudaMtOp(PClip a, PClip b, PClip c, int op, const int modes[3], PClip cpu, unsigned long long lut, int p1, int p2, const char *who,
       const char *cpu_name, IScriptEnvironment *env)
-      : GenericVideoFilter(a), _cpu(cpu), _b(b), _c(c), _lut(lut), _p1(p1), _p2(p2), _who(who)
+      : GenericVideoFilter(a), _a(child, env), _cpu(cpu), _b(b, env), _c(c, env), _lut(lut), _p1(p1), _p2(p2), _who(who)
     {
       vi = _cpu->GetVideoInfo();
       CudaLib &lib = CudaLib::get();
@@ -65,7 +65,7 @@ namespace
                                 "all clips in one format)"
                               : "only planar Y / YUV 8 to 16 bit", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaMtOp::regen, this);
+        _producer = add_producer(&CudaMtOp::regen, this, env);
     }
 
     ~CudaMtOp()

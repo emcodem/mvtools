@@ -66,6 +66,29 @@ namespace mvgpu
     return a->frame_write(v->GetWritePtr(id), (size_t)v->GetRowSize(id), &g);
   }
 
+  // The number of a script environment for producer_create and remake, 0: no mvtools plugin and none with mark_environment
+  // is loaded in it. A process can have several environments; env itself is no name for one, under Prefetch every thread
+  // has its own pointer. Call it once, in the filter's constructor, and keep the number: AviSynth+ sends calls on env to the
+  // environment of the running worker thread, so in GetFrame it can be that of an outer script that reads this one.
+  inline uint64_t environment_id(IScriptEnvironment *env)
+  {
+    try
+    {
+      const AVSValue v = env->GetVar("mvtools_environment");
+      return v.IsString() ? (uint64_t)(size_t)v.AsString() : 0;
+    }
+    catch (...)
+    {
+      return 0;
+    }
+  }
+  // Gives the environment its number, unless it has one. Call it in AvisynthPluginInit3.
+  inline void mark_environment(IScriptEnvironment *env)
+  {
+    if (!environment_id(env))
+      env->SetGlobalVar("mvtools_environment", env->SaveString("mvtools"));
+  }
+
   // MvgpuApi::upload of a normal host frame of the format f
   inline int upload(const MvgpuApi *a, const MvgpuFormat &f, const PVideoFrame &v, uint64_t key, uint64_t producer, int number,
     MvgpuFrame &out)

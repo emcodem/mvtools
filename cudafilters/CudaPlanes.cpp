@@ -70,13 +70,13 @@ namespace
       _cpu = env->Invoke("ExtractY", AVSValue(args, 1)).AsClip();
       vi = _cpu->GetVideoInfo();
       _n = 1;
-      _in[0].set(c);
+      _in[0].set(c, env);
       _drop_chroma_loc = true;
       CudaLib &lib = CudaLib::get();
       _ok = lib.ok && _in[0].fmt_ok && make_format(vi, _fmt) && _fmt.planes == 1;
       _ok = gpu_decide(_who, "ExtractY", _ok, "only planar Y / YUV 8 to 16 bit", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaPlanes::regen, this);
+        _producer = add_producer(&CudaPlanes::regen, this, env);
     }
 
     // CombinePlanes
@@ -108,7 +108,7 @@ namespace
       bool all_grey = true;
       for (int i = 0; i < n; i++)
       {
-        _in[i].set(clips[i]);
+        _in[i].set(clips[i], env);
         ok = ok && _in[i].fmt_ok;
         all_grey = all_grey && clips[i]->GetVideoInfo().IsY();
       }
@@ -138,7 +138,7 @@ namespace
       _ok = gpu_decide(_who, "CombinePlanes", ok,
         "only planar Y / YUV 8 to 16 bit inputs and output with every output plane given by planes (no alpha, RGB, YUY2)", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaPlanes::regen, this);
+        _producer = add_producer(&CudaPlanes::regen, this, env);
     }
 
     ~CudaPlanes()

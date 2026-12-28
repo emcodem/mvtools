@@ -3,7 +3,7 @@
  * This header is all a plugin needs. It has its own version and nothing to do with MVCUDA_API_VERSION (mvcuda.h), the
  * private interface between the DLLs of one mvtools release, which changes with nearly every release.
  *
- * STATUS: version 0.2, EXPERIMENTAL. While the major version is 0, any minor version may change anything, and the
+ * STATUS: version 0.3, EXPERIMENTAL. While the major version is 0, any minor version may change anything, and the
  * library accepts only the exact version. From 1.0 on: functions are only added at the end of MvgpuApi, structs only
  * grow at the end or use their reserved fields, and a plugin built for 1.x runs with every library 1.y, y >= x.
  *
@@ -18,6 +18,7 @@
  *      submits it, waits for it and keeps every buffer alive meanwhile. The plugin needs no queue, no fence, no
  *      semaphore and no command pool.
  *   3. make a host frame and frame_write the result into it (or download it).
+ *   GPU frames may go from one script environment of the process to another only while the host holds them (frame_ref).
  *   An input may have been dropped from GPU memory in between (MVGPU_E_GONE): remake asks the filter that made it for
  *   it again. mvgpu_helper.hpp has the loop, and the loading of the library.
  *
@@ -36,7 +37,7 @@ extern "C"
 #endif
 
 #define MVGPU_MAKE_VERSION(major, minor) (((uint32_t)(major) << 16) | (uint32_t)(minor))
-#define MVGPU_VERSION MVGPU_MAKE_VERSION(0, 2)
+#define MVGPU_VERSION MVGPU_MAKE_VERSION(0, 3)
 
 /* results: 0 is success; frame_read also returns 1 */
 #define MVGPU_OK 0
@@ -47,6 +48,7 @@ extern "C"
 #define MVGPU_E_PRODUCER -7  /* remake: the filter that made the frame does not exist any more */
 #define MVGPU_E_NESTED -8    /* called from inside a record function */
 #define MVGPU_E_UNKNOWN -9   /* frame_read: a GPU frame of a library with another frame mark: neither picture nor readable */
+#define MVGPU_E_ENVIRONMENT -10 /* remake: the filter that made the frame lives in another script environment; see frame_ref */
 
 /* The formats: all of AviSynth+. The library only stores them: which ones a plugin processes is its own choice. mvtools' own
  * Cuda* filters take planar Y / YUV, 8 to 16 bit integer, subsampling 0 or 1; CudaUpload and CudaDownload take all.
@@ -128,9 +130,10 @@ typedef struct MvgpuDevice
   int32_t reserved;
 } MvgpuDevice;
 
-/* Makes frame `number` of the producer again: get the inputs from the host (env: what the caller gave remake, under
- * AviSynth the IScriptEnvironment *), run or upload, and give the new frame in *out. Returns 0 or an error. Called on
- * any thread, also on several at once. */
+/* Makes frame `number` of the producer again: get the inputs from the host, run or upload, and give the new frame in
+ * *out. Returns 0 or an error. Called on any thread, also on several at once.
+ * env: what the caller gave remake, under AviSynth its IScriptEnvironment *. It may be the pointer of another thread than
+ * the one the filter was made with, but always belongs to the producer's script environment, when both sides named it. */
 typedef int (*MvgpuRemakeFn)(void *user, int32_t number, void *env, MvgpuFrame *out);
 
 /* Records work into command_buffer (a VkCommandBuffer in the recording state): in[i] are the inputs in the order given,
@@ -189,15 +192,24 @@ typedef struct MvgpuApi
   uint64_t (*picture_key)(const void *clip, int32_t number);
 
   /* A filter that makes GPU frames registers itself when it is made and unregisters when it goes, before its inputs.
-   * producer_destroy waits for running remake calls. producer_create gives 0 on failure. */
-  uint64_t (*producer_create)(MvgpuRemakeFn remake, void *user);
+   * producer_destroy waits for running remake calls. producer_create gives 0 on failure.
+   * environment: a number that names the script environment the filter lives in, for AviSynth from mvgpu_avisynth.hpp
+   * (environment_id); 0: not known, then remake cannot refuse a caller from another one. */
+  uint64_t (*producer_create)(MvgpuRemakeFn remake, void *user, uint64_t environment);
   void (*producer_destroy)(uint64_t producer);
-  /* A frame that is gone, made again by its producer: *out is a new frame of the same picture. */
-  int (*remake)(const MvgpuFrame *frame, void *env, MvgpuFrame *out);
+  /* A frame that is gone, made again by its producer: *out is a new frame of the same picture. env, environment: those of
+   * the caller. MVGPU_E_ENVIRONMENT, and the producer is not called, when it lives in another one. */
+  int (*remake)(const MvgpuFrame *frame, void *env, uint64_t environment, MvgpuFrame *out);
   /* Keeps a frame in GPU memory until unpin (counted). Only for the length of a GetFrame: pinned frames are outside
    * the memory budget. MVGPU_E_GONE. */
   int (*pin)(const MvgpuFrame *frame);
   void (*unpin)(const MvgpuFrame *frame);
+  /* The same for a holder that keeps the frame longer, above all a host that takes frames from one script environment to
+   * another: until frame_unref the frame stays in GPU memory and every filter of the process can read it. Counted. Its
+   * bytes stay in the memory budget: hold a few frames, not a whole clip. MVGPU_E_GONE: remake it in the environment it
+   * comes from, then frame_ref the new one on the same thread and frame_write it into the host frame. */
+  int (*frame_ref)(const MvgpuFrame *frame);
+  void (*frame_unref)(const MvgpuFrame *frame);
 
   /* vkCreateComputePipelines (infos: const VkComputePipelineCreateInfo *, pipelines: VkPipeline *). ALWAYS make pipelines
    * with this function: it does it while no work runs on the GPU. Some NVIDIA drivers lose the device now and then when

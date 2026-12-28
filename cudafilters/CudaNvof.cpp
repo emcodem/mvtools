@@ -27,7 +27,7 @@ namespace
     int _delta, _pel, _hpad, _vpad;
     int _words = 0;          // payload words (one level)
     int _big_sad = 0;        // SAD of frames without a reference (MAnalyse's verybigSAD)
-    GpuInput _src{ child };
+    GpuInput _src;
     MvCudaSuperParams _sp = {};
     MvCudaNvofParams _np = {};
     VideoInfo _src_vi;
@@ -45,7 +45,7 @@ namespace
   public:
     CudaNVOFAnalyse(PClip c, bool isb, int delta, int bx, int by, int ox, int oy, int pel, int hpad, int vpad, bool chroma, int preset,
       int sessions, int wait_ms, IScriptEnvironment *env)
-      : GenericVideoFilter(c), _isb(isb), _chroma(chroma), _delta(delta), _pel(pel), _hpad(hpad), _vpad(vpad), _src_vi(c->GetVideoInfo())
+      : GenericVideoFilter(c), _src(child, env), _isb(isb), _chroma(chroma), _delta(delta), _pel(pel), _hpad(hpad), _vpad(vpad), _src_vi(c->GetVideoInfo())
     {
       const VideoInfo &svi = _src_vi;
       const MvCudaFrameFormat &fmt = _src.fmt;
@@ -158,6 +158,7 @@ namespace
       if (rc != 0)
         env->ThrowError("CudaNVOFAnalyse (isb=%s, delta=%d): frame %d: %s (code %d)", _isb ? "true" : "false", _delta, n,
           rc == MVCUDA_TOKEN_GONE ? "an input frame was evicted and could not be made again"
+          : rc == MVCUDA_TOKEN_FOREIGN ? "an input frame comes from another script environment and has been dropped from GPU memory"
           : rc == -4 ? "bad arguments"
           : "NVOFA failed or no session could be had (the mvcuda nvof line on stderr says which)", rc);
       return dst;

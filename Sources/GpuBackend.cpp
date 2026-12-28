@@ -80,7 +80,8 @@ int GpuBackend::slice_threads(int requested)
   return 64; // MTSlicer's MAXT; the kernels and MTSlicer cap it per level at blkY / 4
 }
 
-PVideoFrame GpuBackend::resolve_frame(const PVideoFrame &f, const VideoInfo &vi, IScriptEnvironment *env)
+PVideoFrame GpuBackend::resolve_frame(const PVideoFrame &f, const VideoInfo &vi, IScriptEnvironment *env,
+  unsigned long long environment)
 {
   MvCudaTokenHeader h;
   if (!gpuin::read_token(f, vi, h))
@@ -94,15 +95,15 @@ PVideoFrame GpuBackend::resolve_frame(const PVideoFrame &f, const VideoInfo &vi,
     d[p] = pic->GetWritePtr(gpuin::g_planes[p]);
     dp[p] = pic->GetPitch(gpuin::g_planes[p]);
   }
-  if (gpuin::download_token(h, d, dp, env) != 0)
-    env->ThrowError("mvtools: GPU frame %d is no longer available on the device", h.frame);
+  if (const int rc = gpuin::download_token(h, d, dp, env, environment))
+    env->ThrowError("mvtools: GPU frame %d is no longer available on the device%s", h.frame, gpuin::why_not_read(rc));
   return pic;
 }
 
-void GpuBackend::set_super(gpuin::GpuInput &in, const PClip &super, bool need_chroma)
+void GpuBackend::set_super(gpuin::GpuInput &in, const PClip &super, bool need_chroma, IScriptEnvironment *env)
 {
   const SuperParams p = GetSuperParams(super->GetVideoInfo());
-  in.set_padded(super, p.nWidth, p.nHeight, p.nHPad, p.nVPad, (p.nModeYUV & UPLANE) != 0 || (need_chroma && MV_SUPER_IS_LITE(p)));
+  in.set_padded(super, p.nWidth, p.nHeight, p.nHPad, p.nVPad, (p.nModeYUV & UPLANE) != 0 || (need_chroma && MV_SUPER_IS_LITE(p)), env);
 }
 
 void GpuBackend::remove_user()

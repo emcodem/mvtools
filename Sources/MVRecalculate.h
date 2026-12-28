@@ -58,6 +58,7 @@ protected:
                  _vectorfields_aptr;	// Temporary data, structure initialised once.
 
   bool has_at_least_v8;
+  unsigned long long _environment = 0; // gpuin::environment_id
 
    /*! \brief isse optimisations enabled */
   //bool           isse;

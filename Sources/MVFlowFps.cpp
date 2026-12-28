@@ -62,6 +62,7 @@ MVFlowFps::MVFlowFps(PClip _child, PClip super, PClip _mvbw, PClip _mvfw, unsign
   _gpu_ok(false)
 {
   has_at_least_v8 = true;
+  _environment = gpuin::environment_id(env);
   try { env->CheckVersion(8); }
   catch (const AvisynthError&) { has_at_least_v8 = false; }
 
@@ -230,10 +231,10 @@ MVFlowFps::MVFlowFps(PClip _child, PClip super, PClip _mvbw, PClip _mvfw, unsign
     _gpu_ok = c.decide(env);
     if (_gpu_ok)
     {
-      GpuBackend::set_super(_gpu_super, super, true);
+      GpuBackend::set_super(_gpu_super, super, true, env);
       gpuin::make_format(vi, _out_fmt);
       GpuBackend::instance().add_user();
-      _producer = GpuBackend::instance().producer_register(&MVFlowFps::gpu_regen, this);
+      _producer = gpuin::add_producer(&MVFlowFps::gpu_regen, this, env);
     }
   }
 
@@ -706,7 +707,7 @@ PVideoFrame MVFlowFps::child_picture(const PVideoFrame &f, IScriptEnvironment* e
 {
   // The child of CudaMFlowFps may give token frames (a header in luma row 0, the picture on the device). The CPU code
   // that reads or draws on child frames needs the picture; normal frames come back unchanged.
-  PVideoFrame pic = GpuBackend::instance().resolve_frame(f, child->GetVideoInfo(), env);
+  PVideoFrame pic = GpuBackend::instance().resolve_frame(f, child->GetVideoInfo(), env, _environment);
   if ((void *)pic != (void *)f && has_at_least_v8)
     env->copyFrameProps(f, pic); // frame property support
   return pic;

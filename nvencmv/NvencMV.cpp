@@ -91,7 +91,7 @@ namespace
     int _delta, _pel, _hpad, _vpad;
     int _words = 0, _big_sad = 0;
     int _gw = 0, _gh = 0, _mbw = 0, _mbh = 0, _scale = 1; // ME grid, macroblocks, source pixels per ME pixel
-    GpuInput _src{ child };
+    GpuInput _src;
     MvCudaSuperParams _sp = {};
     MvCudaNvencParams _ep = {};
     VideoInfo _src_vi;
@@ -205,7 +205,7 @@ namespace
   public:
     CudaNVENCAnalyse(PClip c, bool isb, int delta, int bx, int by, int ox, int oy, int pel, int hpad, int vpad, bool chroma,
       const MvCudaNvencParams &ep, bool temporal, PClip hintclip, const char *stats, IScriptEnvironment *env)
-      : GenericVideoFilter(c), _hintclip(hintclip), _isb(isb), _chroma(chroma), _temporal(temporal), _delta(delta), _pel(pel), _hpad(hpad),
+      : GenericVideoFilter(c), _src(child, env), _hintclip(hintclip), _isb(isb), _chroma(chroma), _temporal(temporal), _delta(delta), _pel(pel), _hpad(hpad),
         _vpad(vpad), _ep(ep), _src_vi(c->GetVideoInfo()), _stats_path(stats ? stats : "")
     {
       const VideoInfo &svi = _src_vi;
@@ -534,6 +534,7 @@ const AVS_Linkage *AVS_linkage = nullptr;
 extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScriptEnvironment *env, const AVS_Linkage *const vectors)
 {
   AVS_linkage = vectors;
+  gpuin::mark_environment(env);
   env->AddFunction("CudaNVENCAnalyse",
     "c[isb]b[delta]i[blksize]i[blksizeV]i[overlap]i[overlapV]i[pel]i[hpad]i[vpad]i[chroma]b"
     "[codec]s[preset]i[qp]i[intra]b[p16]b[session]s[half]b[channels]s[swap]b[neighbours]b[lambda]i[fbpenalty]i"

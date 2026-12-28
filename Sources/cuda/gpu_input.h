@@ -29,7 +29,7 @@ namespace gpuin
   struct GpuLib
   {
 #define MV_GPU_FUNCTIONS(X) X(frame_upload) X(frame_upload_keyed) X(frame_download) X(frame_stats) X(producer_register) X(producer_unregister) \
-    X(token_regenerate) X(token_pin) X(token_unpin) X(nvhw_ref) X(nvhw_unref)
+    X(token_remake) X(producer_environment) X(token_pin) X(token_unpin) X(nvhw_ref) X(nvhw_unref)
     MV_GPU_FUNCTIONS(MV_GPU_MEMBER)
     bool ok = false;
     std::string why; // why ok is false
@@ -93,6 +93,46 @@ namespace gpuin
   };
 
   GpuLib &gpu_lib(); // each plugin defines it: its own table
+
+  // A process can have several script environments (a host with one per filter, for example), and a GPU frame can only be
+  // made again in the one its producer lives in. Each gets a mark: a script global, set when the first of our plugins is
+  // loaded into it, whose string has an address no other living environment has. The env pointer itself is no mark: under
+  // Prefetch every thread has its own. A filter takes the id once, in its constructor: AviSynth+ sends calls on env to the
+  // environment of the running worker thread, so in GetFrame it can be that of an outer script (one that reads this one).
+  // gpu_api/mvgpu_avisynth.hpp has the same for other plugins: keep the name.
+  inline unsigned long long environment_id(IScriptEnvironment *env)
+  {
+    try
+    {
+      const AVSValue v = env->GetVar("mvtools_environment");
+      return v.IsString() ? (unsigned long long)(size_t)v.AsString() : 0;
+    }
+    catch (...) // not set
+    {
+      return 0;
+    }
+  }
+  // in AvisynthPluginInit3
+  inline void mark_environment(IScriptEnvironment *env)
+  {
+    if (!environment_id(env))
+      env->SetGlobalVar("mvtools_environment", env->SaveString("mvtools"));
+  }
+  // a filter that makes GPU frames, once in its constructor
+  inline unsigned long long add_producer(MvCudaRegenFn fn, void *user, IScriptEnvironment *env)
+  {
+    const unsigned long long id = gpu_lib().producer_register(fn, user);
+    if (id)
+      gpu_lib().producer_environment(id, environment_id(env));
+    return id;
+  }
+  // what to add to an error message about a frame that could not be read
+  inline const char *why_not_read(int rc)
+  {
+    return rc == MVCUDA_TOKEN_FOREIGN ? ": it comes from another script environment and has been dropped from GPU memory. End that "
+                                        "script with CudaDownload(), or let the host keep the frame (gpu_api, frame_ref)"
+                                      : "";
+  }
   inline bool log_enabled() { return gpu_lib().log; }
 
   // Whether a Cuda* filter that cannot run on the GPU may run its CPU code instead: the script global cuda_cpu_fallback
@@ -308,15 +348,17 @@ namespace gpuin
     return dst;
   }
 
-  // The picture of a token frame into host planes; an evicted one is made again by its producer. 0 on success
-  inline int download_token(const MvCudaTokenHeader &h, void *const dst[3], const int pitch[3], IScriptEnvironment *env)
+  // The picture of a token frame into host planes; an evicted one is made again by its producer. environment:
+  // environment_id of the filter. 0 on success
+  inline int download_token(const MvCudaTokenHeader &h, void *const dst[3], const int pitch[3], IScriptEnvironment *env,
+    unsigned long long environment)
   {
     const GpuLib &lib = gpu_lib();
     if (!lib.ok)
       return -1;
     int rc = lib.frame_download(h.token, dst, pitch);
     MvCudaTokenHeader again;
-    if (rc == MVCUDA_TOKEN_GONE && h.producer && (rc = lib.token_regenerate(h.producer, h.frame, env, &again)) == 0)
+    if (rc == MVCUDA_TOKEN_GONE && h.producer && (rc = lib.token_remake(h.producer, h.frame, env, environment, &again)) == 0)
       rc = lib.frame_download(again.token, dst, pitch);
     return rc;
   }
@@ -327,6 +369,7 @@ namespace gpuin
     const MvCudaFrameFormat *fmt = nullptr; // the input's
     HostPlanes src;                         // its picture
     unsigned long long key = 0;             // its content key when it was uploaded, 0: a token frame
+    unsigned long long environment = 0;     // environment_id of the filter that reads it
     MvCudaTokenHeader h = {};               // its device frame, when rc is 0
     int rc = -4;                            // 0 or the library's error code
 
@@ -344,6 +387,7 @@ namespace gpuin
     PClip _clip;
     int _hpad = 0, _vpad = 0;
     bool _padded = false; // set_padded
+    unsigned long long _environment = 0;
 
     // The library forgets all upload keys at any unregister (0: no producer). A key names a clip by its address, which a
     // later clip can get: so when an input is made, and when it goes, before its clip.
@@ -358,24 +402,27 @@ namespace gpuin
     bool fmt_ok = false; // the device frames support the clip's format
 
     GpuInput() = default;
-    explicit GpuInput(const PClip &c) { set(c); }
+    GpuInput(const PClip &c, IScriptEnvironment *env) { set(c, env); }
     ~GpuInput() { forget_keys(); }
     GpuInput(const GpuInput &) = delete;
     GpuInput &operator=(const GpuInput &) = delete;
 
     // once, in the filter's constructor
-    void set(const PClip &c)
+    void set(const PClip &c, IScriptEnvironment *env)
     {
       _clip = c;
+      _environment = environment_id(env);
       fmt_ok = make_format(c->GetVideoInfo(), fmt);
       forget_keys();
     }
 
     // the same for a clip whose frames hold a picture of width x height inside a border (a super clip: a token frame's
     // header is at the picture's position). chroma false: only the picture's luma is uploaded
-    void set_padded(const PClip &c, int width, int height, int hpad, int vpad, bool chroma)
+    void set_padded(const PClip &c, int width, int height, int hpad, int vpad, bool chroma,
+      IScriptEnvironment *env)
     {
       _clip = c;
+      _environment = environment_id(env);
       _hpad = hpad;
       _vpad = vpad;
       _padded = true;
@@ -396,6 +443,7 @@ namespace gpuin
       GpuFrame f;
       f.frame = frame;
       f.fmt = &fmt;
+      f.environment = _environment;
       if (!fmt_ok)
         return f;
       f.src = HostPlanes(frame, fmt, _hpad, _vpad);
@@ -437,6 +485,7 @@ namespace gpuin
       ~Pins() { while (n > 0) lib.token_unpin(tok[--n]); }
     } pins{ lib, tok };
     int &pinned = pins.n;
+    bool foreign = false; // an input is of another script environment
     for (; pinned < count; pinned++)
     {
       if (lib.token_pin(tok[pinned]) == 0)
@@ -445,7 +494,8 @@ namespace gpuin
       if (f.key)
         f.upload();
       else
-        f.rc = f.h.producer ? lib.token_regenerate(f.h.producer, f.h.frame, env, &f.h) : MVCUDA_TOKEN_GONE;
+        f.rc = f.h.producer ? lib.token_remake(f.h.producer, f.h.frame, env, f.environment, &f.h) : MVCUDA_TOKEN_GONE;
+      foreign = f.rc == MVCUDA_TOKEN_FOREIGN;
       if (f.rc || lib.token_pin(f.h.token) != 0)
         break;
       const unsigned long long old = tok[pinned];
@@ -455,6 +505,8 @@ namespace gpuin
     }
     if (pinned == count)
       rc = op(tok.data());
+    else if (foreign)
+      return MVCUDA_TOKEN_FOREIGN; // the cause, for the error message
     if (rc == MVCUDA_TOKEN_GONE && log_enabled())
       std::fprintf(stderr, "%s: inputs evicted, only %d of %d there or made again\n", lib.who, pinned, count);
     return rc;

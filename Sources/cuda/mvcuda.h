@@ -21,7 +21,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 45
+#define MVCUDA_API_VERSION 46
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -395,6 +395,7 @@ MVCUDA_API void mvcuda_cache_clear();
 #define MVCUDA_TOKEN_MAGIC 0x4B5441445543564DULL // "MVCUDATK" read as a little-endian 64-bit integer
 #define MVCUDA_TOKEN_LAYOUT 1
 #define MVCUDA_TOKEN_GONE -6                     // the token is not (any longer) in the registry
+#define MVCUDA_TOKEN_FOREIGN -10                 // its producer lives in another script environment (mvcuda_token_remake)
 
 typedef struct
 {
@@ -469,6 +470,13 @@ MVCUDA_API unsigned long long mvcuda_producer_register(MvCudaRegenFn fn, void *u
 MVCUDA_API void mvcuda_producer_unregister(unsigned long long producer);
 // -7 when the producer is not registered (any more); -2 when fn throws a C++ exception (caught here, not passed on)
 MVCUDA_API int mvcuda_token_regenerate(unsigned long long producer, int frame, void *env, MvCudaTokenHeader *out);
+// Names the script environment a producer lives in (any number, the same for all filters of one environment; 0: unknown).
+// A process can have several, and a frame can only be made again with the environment of its producer (API 46).
+MVCUDA_API void mvcuda_producer_environment(unsigned long long producer, unsigned long long environment);
+// mvcuda_token_regenerate for a caller that names its own environment: MVCUDA_TOKEN_FOREIGN, and the producer is not
+// called, when both are known and differ (API 46)
+MVCUDA_API int mvcuda_token_remake(unsigned long long producer, int frame, void *env, unsigned long long environment,
+  MvCudaTokenHeader *out);
 
 // Keeps the device frame of a token reachable, also after the registry evicted it, until the matching unpin (counted).
 // A consumer that regenerates several inputs pins each one right after making it (the frame a thread just made is still
@@ -476,6 +484,10 @@ MVCUDA_API int mvcuda_token_regenerate(unsigned long long producer, int frame, v
 // one again under a small budget. MVCUDA_TOKEN_GONE when the token is already gone.
 MVCUDA_API int mvcuda_token_pin(unsigned long long token);
 MVCUDA_API void mvcuda_token_unpin(unsigned long long token);
+// The same for a frame that is kept beyond one operation, by the host for example: its bytes stay in the budget, and the
+// registry keeps fewer other frames meanwhile (at least a quarter of the budget) (API 46)
+MVCUDA_API int mvcuda_token_ref(unsigned long long token);
+MVCUDA_API void mvcuda_token_unref(unsigned long long token);
 
 MVCUDA_API void mvcuda_frame_stats(MvCudaFrameStats *s);
 

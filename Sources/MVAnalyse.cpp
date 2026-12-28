@@ -68,6 +68,7 @@ MVAnalyse::MVAnalyse(
   , _gpu_super_levels(0)
 {
   has_at_least_v8 = true;
+  _environment = gpuin::environment_id(env);
   try { env->CheckVersion(8); }
   catch (const AvisynthError&) { has_at_least_v8 = false; }
 
@@ -586,10 +587,10 @@ MVAnalyse::MVAnalyse(
       _gpu_effective_chroma_scale = (2 - (lx + ly)) - analysisData.chromaSADScale;
       _gpu_super_levels = nSuperLevels;
       GpuBackend::instance().add_user();
-      GpuBackend::set_super(_gpu_super, child);
+      GpuBackend::set_super(_gpu_super, child, false, env);
       for (int k = 0; k < 2; k++)
         if (_pr_clip[k])
-          GpuBackend::set_super(_gpu_pr[k], _pr_clip[k]);
+          GpuBackend::set_super(_gpu_pr[k], _pr_clip[k], false, env);
     }
   }
 
@@ -906,9 +907,9 @@ PVideoFrame __stdcall MVAnalyse::GetFrame(int n, IScriptEnvironment* env)
     if (_super_lite)
     {
       GpuScope sc_c("analyse: complete lite super (CPU fallback)");
-      src = MVSuper::CompleteLite(src, child->GetVideoInfo(), _mt_flag, env);
+      src = MVSuper::CompleteLite(src, child->GetVideoInfo(), _mt_flag, env, _environment);
       load_src_frame(*pSrcGOF, src, srd._analysis_data);
-      ref = MVSuper::CompleteLite(ref, child->GetVideoInfo(), _mt_flag, env);
+      ref = MVSuper::CompleteLite(ref, child->GetVideoInfo(), _mt_flag, env, _environment);
       load_src_frame(*pRefGOF, ref, srd._analysis_data);
     }
     // temporal predictor clips: frame nsrc (the current frame), loaded like the source
@@ -919,7 +920,7 @@ PVideoFrame __stdcall MVAnalyse::GetFrame(int n, IScriptEnvironment* env)
         continue;
       pr_frame[k] = _pr_clip[k]->GetFrame(nsrc, env);
       if (_pr_lite[k])
-        pr_frame[k] = MVSuper::CompleteLite(pr_frame[k], _pr_clip[k]->GetVideoInfo(), _mt_flag, env);
+        pr_frame[k] = MVSuper::CompleteLite(pr_frame[k], _pr_clip[k]->GetVideoInfo(), _mt_flag, env, _environment);
       load_src_frame(*_pr_gof[k], pr_frame[k], srd._analysis_data);
     }
     // built-in zero predictor clip into _pr_gof[0]; none for a frame without any other frame in its window (static
@@ -1128,7 +1129,7 @@ bool MVAnalyse::make_przero(int nsrc, int nref, IScriptEnvironment *env, PVideoF
       continue;
     PVideoFrame f = child->GetFrame(m, env);
     if (_super_lite)
-      f = MVSuper::CompleteLite(f, child->GetVideoInfo(), _mt_flag, env);
+      f = MVSuper::CompleteLite(f, child->GetVideoInfo(), _mt_flag, env, _environment);
     load_src_frame(*_prz_nb[c], f, a);
     frames.push_back(f);
     c++;

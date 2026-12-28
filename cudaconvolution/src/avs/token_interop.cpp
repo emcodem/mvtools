@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "avs/token_interop.h"
+#include "../../../gpu_api/mvgpu_avisynth.hpp"
 #include "dyn_lib.h"
 
 namespace cudaconvolution::token {
@@ -152,6 +153,8 @@ void Registry::init() {
   producer_register_ = symbol<decltype(producer_register_)>(lib, "mvcuda_producer_register");
   producer_unregister_ = symbol<decltype(producer_unregister_)>(lib, "mvcuda_producer_unregister");
   regenerate_ = symbol<decltype(regenerate_)>(lib, "mvcuda_token_regenerate");
+  producer_environment_ = symbol<decltype(producer_environment_)>(lib, "mvcuda_producer_environment");
+  remake_ = symbol<decltype(remake_)>(lib, "mvcuda_token_remake");
   pin_ = symbol<decltype(pin_)>(lib, "mvcuda_token_pin");
   unpin_ = symbol<decltype(unpin_)>(lib, "mvcuda_token_unpin");
   device_info_ = symbol<decltype(device_info_)>(lib, "mvcuda_device_info");
@@ -219,9 +222,15 @@ int Registry::upload(const FrameFormat& f, const void* const src[3], const int p
                      int frame, Header& out) const {
   return upload_(&f, src, pitch, producer, frame, &out);
 }
-unsigned long long Registry::producer_register(RegenFn fn, void* user) const { return producer_register_(fn, user); }
+unsigned long long Registry::producer_register(RegenFn fn, void* user, IScriptEnvironment* env) const {
+  const unsigned long long id = producer_register_(fn, user);
+  if (id && producer_environment_) producer_environment_(id, mvgpu::environment_id(env));
+  return id;
+}
 void Registry::producer_unregister(unsigned long long producer) const { producer_unregister_(producer); }
-int Registry::regenerate(unsigned long long producer, int frame, void* env, Header* out) const {
+int Registry::regenerate(unsigned long long producer, int frame, IScriptEnvironment* env, unsigned long long environment,
+                         Header* out) const {
+  if (remake_) return remake_(producer, frame, env, environment, out);
   return regenerate_(producer, frame, env, out);
 }
 int Registry::pin(unsigned long long token) const { return pin_(token); }
@@ -269,7 +278,7 @@ void write_token(PVideoFrame& dst, const Header& h) {
   std::memcpy(y, &h, sizeof(h));
 }
 
-PVideoFrame materialize(const PVideoFrame& f, const VideoInfo& vi, int n, IScriptEnvironment* env) {
+PVideoFrame materialize(const PVideoFrame& f, const VideoInfo& vi, int n, IScriptEnvironment* env, unsigned long long environment) {
   Header h;
   const Kind kind = classify(f, vi, h);
   if (kind == Kind::Picture) return f;
@@ -303,7 +312,7 @@ PVideoFrame materialize(const PVideoFrame& f, const VideoInfo& vi, int n, IScrip
     // evicted: its producer makes the frame again; pinned while we copy it so that it cannot be evicted once more
     Header fresh;
     int rr = -100;
-    if (h.producer && (rr = reg.regenerate(h.producer, h.frame, env, &fresh)) == 0) {
+    if (h.producer && (rr = reg.regenerate(h.producer, h.frame, env, environment, &fresh)) == 0) {
       if (!same_format(fresh.format, want)) {
         rc = -4;
       } else if (reg.pin(fresh.token) == 0) {
@@ -312,6 +321,8 @@ PVideoFrame materialize(const PVideoFrame& f, const VideoInfo& vi, int n, IScrip
       } else {
         rc = kTokenGone;
       }
+    } else if (rr == MVCUDA_TOKEN_FOREIGN) {
+      rc = rr;
     }
     if (logging())
       std::fprintf(stderr, "CudaConvolution: token of frame %d (producer %llu) evicted, regenerate=%d, download=%d\n", n,
@@ -320,7 +331,9 @@ PVideoFrame materialize(const PVideoFrame& f, const VideoInfo& vi, int n, IScrip
   if (rc != 0)
     env->ThrowError("CudaConvolution: frame %d: the GPU token frame could not be read back (code %d%s). Raise "
                     "MVCUDA_CACHE_MB or put CudaDownload() in front of CudaConvolution.",
-                    n, rc, rc == kTokenGone ? ", evicted from the registry and not made again" : "");
+                    n, rc, rc == kTokenGone               ? ", evicted from the registry and not made again"
+                    : rc == MVCUDA_TOKEN_FOREIGN ? ", evicted from the registry, and it comes from another script environment"
+                                                 : "");
   return dst;  // NewVideoFrameP above already carried the frame properties over
 }
 

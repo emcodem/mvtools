@@ -116,7 +116,7 @@ namespace
   class CudaKobs : public GenericVideoFilter
   {
     PClip _cpu;
-    GpuInput _src{ child }, _ref;
+    GpuInput _src, _ref;
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _rep, _mask;
@@ -140,7 +140,7 @@ namespace
 
   public:
     CudaKobs(PClip input, PClip ref, int rep, bool chroma, IScriptEnvironment *env)
-      : GenericVideoFilter(input), _ref(ref), _rep(rep)
+      : GenericVideoFilter(input), _src(child, env), _ref(ref, env), _rep(rep)
     {
       // QTGMC 3.387 and later take a fifth argument (MaTo: mt_inflate / mt_deflate instead of RemoveGrain 20 + mt_logic);
       // false is the GPU's computation. Older QTGMC versions have only four.
@@ -168,7 +168,7 @@ namespace
         (ed == 2 || ed == 5 || od >= 3) ? "rep 2x, 5x and x3..x9 are not supported"
                                         : "only planar Y / YUV 8 or 10 bit, both clips in the same format", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaKobs::regen, this);
+        _producer = add_producer(&CudaKobs::regen, this, env);
     }
 
     ~CudaKobs()
@@ -197,7 +197,7 @@ namespace
   class CudaRemoveGrain : public GenericVideoFilter
   {
     PClip _cpu;
-    GpuInput _src{ child };
+    GpuInput _src;
     MvCudaFrameFormat _fmt = {};
     bool _ok = false;
     int _mode[3];
@@ -221,7 +221,7 @@ namespace
 
   public:
     CudaRemoveGrain(PClip c, int mode, int modeU, int modeV, IScriptEnvironment *env)
-      : GenericVideoFilter(c)
+      : GenericVideoFilter(c), _src(child, env)
     {
       AVSValue args[4] = { cpu_input(c, env), mode, modeU, modeV };
       const char *names[4] = { nullptr, "mode", "modeU", "modeV" };
@@ -238,7 +238,7 @@ namespace
       _ok = gpu_decide("CudaRemoveGrain", "RemoveGrain", _ok,
         make_format(vi, _fmt) ? "only modes -1, 0, 11 (on SSE4.1 CPUs), 12 and 20" : "only planar Y / YUV 8 to 16 bit", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaRemoveGrain::regen, this);
+        _producer = add_producer(&CudaRemoveGrain::regen, this, env);
     }
 
     ~CudaRemoveGrain()

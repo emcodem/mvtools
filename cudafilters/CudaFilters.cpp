@@ -99,7 +99,7 @@ namespace
       _ok = gpu_decide("CudaUpload", "the clip without CudaUpload", make_any_format(vi, _fmt),
         "the picture needs rows of at least 72 bytes", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaUpload::regen, this);
+        _producer = add_producer(&CudaUpload::regen, this, env);
     }
 
     ~CudaUpload()
@@ -126,13 +126,14 @@ namespace
   {
     MvCudaFrameFormat _fmt;
     bool _fmt_ok;
+    const unsigned long long _environment;
     // MVTOOLS_GPU_PROFILE: wall time of the child request (the whole chain above) and of the download, summed over threads
     bool _prof = std::getenv("MVTOOLS_GPU_PROFILE") != nullptr;
     std::atomic<long long> _ns_child{ 0 }, _ns_dl{ 0 }, _calls{ 0 };
 
   public:
     CudaDownload(PClip c, IScriptEnvironment *env)
-      : GenericVideoFilter(c)
+      : GenericVideoFilter(c), _environment(environment_id(env))
     {
       _fmt_ok = make_any_format(vi, _fmt);
     }
@@ -164,9 +165,9 @@ namespace
         planes[p] = dst->GetWritePtr(plane_id(_fmt, p));
         pitches[p] = dst->GetPitch(plane_id(_fmt, p));
       }
-      const int rc = download_token(h, planes, pitches, env);
+      const int rc = download_token(h, planes, pitches, env, _environment);
       if (rc != 0)
-        env->ThrowError("CudaDownload: frame %d could not be read from the GPU (code %d)", n, rc);
+        env->ThrowError("CudaDownload: frame %d could not be read from the GPU (code %d)%s", n, rc, why_not_read(rc));
       if (_prof)
       {
         const auto t2 = std::chrono::steady_clock::now();
@@ -249,6 +250,7 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   // do not exist and a call would run some unrelated function, so refuse to load
   try { env->CheckVersion(8); }
   catch (const AvisynthError &) { env->ThrowError("cudafilters: needs AviSynth+ 3.6 or newer (interface V8); update AviSynth+, 3.7.5 is the tested version"); }
+  mark_environment(env);
   env->AddFunction("CudaUpload", "c", Create_CudaUpload, 0);
   env->AddFunction("CudaDownload", "c", Create_CudaDownload, 0);
   env->AddFunction("CudaBob", "c[b]f[c]f[height]i", Create_CudaBob, 0);

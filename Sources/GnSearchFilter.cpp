@@ -327,7 +327,7 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
       env->ThrowError("CudaMAnalyseP: cannot run on the GPU (the new search has no CPU version): %s.", c.why());
     g.add_user();
     _gpu_added = true;
-    GpuBackend::set_super(_gpu_super, child);
+    GpuBackend::set_super(_gpu_super, child, false, env);
   }
 
   // payload size: size word, validity word, then per level a size word and 3 words per block (block counts of the

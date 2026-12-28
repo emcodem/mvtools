@@ -14,7 +14,7 @@ namespace
   class CudaMerge : public GenericVideoFilter
   {
     PClip _clip, _cpu;
-    GpuInput _src{ child }, _src2{ _clip };
+    GpuInput _src, _src2;
     Kind _kind;
     float _weight;
     const char *_who = ""; // the filter's name
@@ -41,7 +41,7 @@ namespace
 
   public:
     CudaMerge(PClip c, PClip c2, float weight, Kind kind, IScriptEnvironment *env)
-      : GenericVideoFilter(c), _clip(c2), _kind(kind)
+      : GenericVideoFilter(c), _src(child, env), _src2(_clip, env), _clip(c2), _kind(kind)
     {
       AVSValue args[3] = { cpu_input(c, env), cpu_input(c2, env), weight };
       const char *names[3] = { nullptr, nullptr, "weight" };
@@ -83,7 +83,7 @@ namespace
       _ok = gpu_decide(gpu_names[ki], cpu_names[ki], _ok,
         "only planar Y / YUV 8 to 16 bit, both clips in the same format (CudaMergeChroma: YUV)", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaMerge::regen, this);
+        _producer = add_producer(&CudaMerge::regen, this, env);
     }
 
     ~CudaMerge()

@@ -135,7 +135,7 @@ namespace
     PClip _cpu;
     VideoInfo _src_vi;
     const char *_who; // the filter's name
-    GpuInput _src{ child };
+    GpuInput _src;
     MvCudaFrameFormat _out_fmt = {};
     bool _ok = false, _h_first = true;
     unsigned long long _ph[3] = {}, _pv[3] = {}, _producer = 0;
@@ -158,7 +158,7 @@ namespace
 
   public:
     CudaResize(const AVSValue &args, const ResizeKind &kind, IScriptEnvironment *env)
-      : GenericVideoFilter(args[0].AsClip()), _src_vi(args[0].AsClip()->GetVideoInfo()), _who(kind.gpu_name)
+      : GenericVideoFilter(args[0].AsClip()), _src(child, env), _src_vi(args[0].AsClip()->GetVideoInfo()), _who(kind.gpu_name)
     {
       require_args(args, 1, 3, kind.gpu_name, "width and height are", env);
       // the CPU filter reads pixels: token inputs go through CudaDownload (cpu_input); undefined optional arguments left out;
@@ -245,7 +245,7 @@ namespace
       }
       _ok = gpu_decide(kind.gpu_name, kind.cpu_name, _ok, "a resampling program could not be made on the GPU", env);
       if (_ok)
-        _producer = lib.producer_register(&CudaResize::regen, this);
+        _producer = add_producer(&CudaResize::regen, this, env);
     }
 
     ~CudaResize()

@@ -156,12 +156,12 @@ namespace
           "library does not take).");
       if (stats_ && g.md3d_stats(ctx_, 0, nullptr) != 0)
         env->ThrowError("CudaMDegrain3D: the statistics (\"stats\") could not be set up on the GPU.");
-      producer_ = g.producer_register(&CudaMDegrain3D::regen, this);
+      producer_ = gpuin::add_producer(&CudaMDegrain3D::regen, this, env);
       g.add_user();
-      in_src_.set(child);
-      GpuBackend::set_super(in_super_, super_, true);
+      in_src_.set(child, env);
+      GpuBackend::set_super(in_super_, super_, true, env);
       if (ref_)
-        in_ref_.set(ref_);
+        in_ref_.set(ref_, env);
       if (const char *d = std::getenv("MVTOOLS_MD3D_DUMP"))
         dump_ = d;
       // Frame cache of the inputs. In the two-pass chain the basic pass reads the source, vectors and super of frame
@@ -202,7 +202,7 @@ namespace
       PVideoFrame props;
       const int rc = make(n, env, h, &props);
       if (rc != 0)
-        env->ThrowError("CudaMDegrain3D: frame %d failed on the GPU (code %d).", n, rc);
+        env->ThrowError("CudaMDegrain3D: frame %d failed on the GPU (code %d)%s.", n, rc, gpuin::why_not_read(rc));
       PVideoFrame dst = gpuin::new_frame(vi, props, env);
       gpuin::write_token(dst, h);
       if (stats_)

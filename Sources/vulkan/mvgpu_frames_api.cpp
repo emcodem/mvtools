@@ -23,7 +23,7 @@ namespace
   static_assert(sizeof(MvgpuFormat) == 48 && sizeof(MvgpuFrame) == 72 && sizeof(MvgpuPlane) == 48 &&
     sizeof(MvgpuImage) == 240 && sizeof(MvgpuDevice) == 352 && sizeof(MvgpuRun) == 56, "the public structs are fixed");
   static_assert(MVGPU_E_NO_DEVICE == -1 && MVGPU_E_DEVICE == -2 && MVGPU_E_ARG == -4 && MVGPU_E_GONE == MVCUDA_TOKEN_GONE &&
-    MVGPU_E_PRODUCER == -7, "the codes are those of the private API");
+    MVGPU_E_PRODUCER == -7 && MVGPU_E_ENVIRONMENT == MVCUDA_TOKEN_FOREIGN, "the codes are those of the private API");
 
   thread_local bool t_recording = false; // inside a record function
 
@@ -245,7 +245,7 @@ namespace
     return to_private(f, *out) ? 0 : MVGPU_E_ARG;
   }
 
-  uint64_t producer_create(MvgpuRemakeFn fn, void *user)
+  uint64_t producer_create(MvgpuRemakeFn fn, void *user, uint64_t environment)
   {
     uint64_t id = 0;
     guarded([&] {
@@ -257,6 +257,7 @@ namespace
       id = mvcuda_producer_register(remake_thunk, p.get());
       if (id)
       {
+        mvcuda_producer_environment(id, environment);
         std::lock_guard<std::mutex> lk(g_mu);
         producers()[id] = p.release();
       }
@@ -283,7 +284,7 @@ namespace
     });
   }
 
-  int remake(const MvgpuFrame *frame, void *env, MvgpuFrame *out)
+  int remake(const MvgpuFrame *frame, void *env, uint64_t environment, MvgpuFrame *out)
   {
     return guarded([&] {
       if (!frame || !out)
@@ -291,7 +292,7 @@ namespace
       if (!frame->producer)
         return MVGPU_E_PRODUCER;
       MvCudaTokenHeader h = {};
-      const int rc = mvcuda_token_regenerate(frame->producer, frame->number, env, &h);
+      const int rc = mvcuda_token_remake(frame->producer, frame->number, env, environment, &h);
       if (rc == 0)
         *out = to_public(h);
       return rc;
@@ -307,6 +308,19 @@ namespace
     guarded([&] {
       if (frame)
         mvcuda_token_unpin(frame->id);
+      return 0;
+    });
+  }
+
+  int frame_ref(const MvgpuFrame *frame)
+  {
+    return guarded([&] { return frame ? mvcuda_token_ref(frame->id) : MVGPU_E_ARG; });
+  }
+  void frame_unref(const MvgpuFrame *frame)
+  {
+    guarded([&] {
+      if (frame)
+        mvcuda_token_unref(frame->id);
       return 0;
     });
   }
@@ -405,7 +419,7 @@ namespace
   }
 
   const MvgpuApi g_api = { sizeof(MvgpuApi), MVGPU_VERSION, device_info, reason, format_ok, frame_read, frame_write, upload,
-    download, picture_key, producer_create, producer_destroy, remake, pin, unpin, create_compute_pipelines, run };
+    download, picture_key, producer_create, producer_destroy, remake, pin, unpin, frame_ref, frame_unref, create_compute_pipelines, run };
 }
 
 extern "C" MVCUDA_API const MvgpuApi *mvgpu_get_api(uint32_t version)

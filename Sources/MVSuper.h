@@ -87,6 +87,7 @@ class MVSuper
 {
 private:
   bool has_at_least_v8;
+  unsigned long long _environment = 0; // gpuin::environment_id
 
 protected:
 
@@ -150,10 +151,10 @@ public:
 
   // Turns a frame of a "lite" super clip (CudaMSuper: picture plus padding rows only) into the frame the normal
   // MSuper would have made, bit for bit. lite_vi is the video info of the lite super clip.
-  static PVideoFrame CompleteLite(PVideoFrame lite, const VideoInfo &lite_vi, bool mt_flag, IScriptEnvironment* env);
+  static PVideoFrame CompleteLite(PVideoFrame lite, const VideoInfo &lite_vi, bool mt_flag, IScriptEnvironment* env, unsigned long long environment);
   // A lite frame whose picture is a token (GPU search clip, see gpuin::read_token) with the picture downloaded into
   // it; any other frame unchanged.
-  static PVideoFrame ResolveToken(PVideoFrame lite, const VideoInfo &lite_vi, IScriptEnvironment* env);
+  static PVideoFrame ResolveToken(PVideoFrame lite, const VideoInfo &lite_vi, IScriptEnvironment* env, unsigned long long environment);
 
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment* env) override;
 
