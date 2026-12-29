@@ -5,6 +5,24 @@ Experiments and dead ends, newest first. Each entry is short: goal, what was tri
 folders stay where they are; this file only points to them. Choices that later work must respect go to
 `DECISIONS.md`; this file keeps the reasons and numbers behind them, and the things that did not work.
 
+## E12. CudaBM3D min_dist: candidate lists that keep the spacing (2026-12-29, built, dropped)
+
+**Goal.** With a high thSAD_nl the 8 x 16 candidates lie in one spot, and a third (min_dist 4) to nine tenths (8) of the
+groups stay below 16 members (issue #12). Every thread's list then kept min_dist among its own entries.
+
+**Result.** Best fill (full groups, 1080p film clip, thSAD_nl 700: min_dist 4: 34 -> 93 %, 8: 2 -> 66 %), but 1.21 to 1.93
+times the time per frame (1080p 16 bit, 3 planes, RTX 5090, Vulkan).
+
+**Built instead.** Half of each list = the best matches, half = the best match of each of `group` / 2 parts of the window,
+shifted per thread: 90 % / 9 % full (mean members at min_dist 8: 7.5 -> 11.7), 0.94 to 0.98 times the time.
+
+**Lesson.** A spacing test per candidate is too expensive in the scan; a fixed split of the window costs one compare per 4
+candidates and makes the sorted list half as long. In the offline model 4 best + 12 parts fill better at min_dist 8 (44 to 55 %
+full instead of 7 to 22 %) but share fewer members with the exact selection at 2 and 4. An exact greedy selection reaches
+88 to 89 % at min_dist 8, not 100 %.
+
+**Where.** profile\issues1227\bm3d_fill (RESULTS.md, n16_slow.patch).
+
 ## E11. CudaBM3D min_dist: other ways to choose the group (2026-12-27, study only, not built)
 
 **Goal.** With `min_dist` the groups stayed underfilled. Which selection fills them best?

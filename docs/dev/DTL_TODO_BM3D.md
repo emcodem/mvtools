@@ -29,6 +29,8 @@ these ideas; the earlier steps they build on are items 2c (`min_dist`), 2f (`bm_
    come from 8 x `group` candidates. Not taken: "most unique pixels first" (EXPERIMENTS.md E11). OPEN, needs the user's
    decision and an eye test: fill the places that stay free with refused candidates. In the study this gave +0.10 dB
    (adaptive_thr 0) / +0.28 dB (1) over the exact hard min_dist 4, but min_dist is then a preference, not a guarantee.
+   2026-12-29 (issue #12, posts of 12-28 and 12-29): half of each candidate list now covers parts of the window, so the
+   groups fill at a high thSAD_nl too (EXPERIMENTS.md E12). min_dist 8 still leaves most groups below 16.
 4. `nl_group_thr` + `trim_t_pow2` (posts 26, 27), after item 3. The first drops all non-local members of a group when the
    temporal members show a detail that they lack; the second drops the worst temporal member at radius 2 / 4 / 8 so that the
    Haar tree separates the two subgroups. First step: a quality study without kernel work, which also has to compare ordering

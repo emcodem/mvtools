@@ -42,6 +42,8 @@ Change log
     as many candidates, before it was applied only to the `group` best ones and most groups stayed small. About half the
     noise left in flat areas at the same detail (radius 0, one test clip); with radius > 0 the change is small. The same
     sigma filters more than before. min_dist = 2 is the value to try first. Output with min_dist 0 / 1 is unchanged.
+    Since the 2026-12-28 pre-release half of the candidates are the best ones of separate parts of the search window: full
+    groups with a high thSAD_nl and min_dist 4 (group 16, 1080p film clip) 34 -> 90 %, and 2 to 6 % less time.
   - Mod: GPU library API version 46 (42 -> 46); all GPU DLLs must come from one build.
   - Mod: CudaMAnalyse / CudaMRecalculate search in a fixed number of slices: new argument `slices` (default 0 =
     automatic), else MVTOOLS_GPU_SLICES, else 64 (capped per level at block rows / 4). The vectors no longer depend on

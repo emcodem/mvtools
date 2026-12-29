@@ -21,8 +21,9 @@
 //   1. the search area of the 16 references (centre frame) is loaded into group-shared memory (tile);
 //   2. spatial matching: thread `lane` of a team scans the candidates lane, lane + 8, ... of its reference's window
 //      (SSD over 8x8 from the tile) into a sorted top-K list in registers; the 8 lists of a team are merged by rank
-//      (binary search in the other lists, ties by candidate index) into the reference's group list; min_dist > 1: the
-//      group list is chosen from all 8 lists with the spacing instead (b2_spaced_list);
+//      (binary search in the other lists, ties by candidate index) into the reference's group list; min_dist > 1:
+//      half of every list holds the best candidates of parts of the window (b2_insert_half), and the group list is
+//      chosen from all 8 lists with the spacing instead (b2_spaced_list);
 //   3. temporal matching (radius >= 1): per neighbour frame (-1 .. -radius, then +1 .. +radius) the candidates of
 //      +-ps_range around the ps_num best positions of the previous frame's list (the spatial list for the first frame)
 //      give a frame list of K entries the same way; it is merged into the group list (earlier lists win ties);
@@ -466,6 +467,84 @@ void b2_insert<let K : int>(inout float ld[K], inout uint li[K], float d, uint i
 bool b2_less(float da, uint ia, float db, uint ib)
 {
     return da < db || (da == db && ia < ib);
+}
+
+// min_dist > 1. The best matches alone can all lie in one small spot of the window, where the spacing leaves too few of
+// them. So a thread's list has two halves: entries 0 .. K / 2 - 1 are its best candidates (sorted), entries K / 2 .. K - 1
+// the best candidate of each of K / 2 parts of the window (2 columns x K / 4 rows; the borders are shifted from thread to
+// thread, so that the best candidates of the 8 threads lie apart). b2_halves_merge makes one sorted list of both.
+void b2_insert_half<let K : int>(inout float ld[K], inout uint li[K], float d, uint i)
+{
+    if (d < ld[K / 2 - 1])
+    {
+        [ForceUnroll]
+        for (int k = K / 2 - 1; k > 0; --k)
+        {
+            const bool shift = d < ld[k - 1];
+            const bool here = !shift && d < ld[k];
+            ld[k] = shift ? ld[k - 1] : (here ? d : ld[k]);
+            li[k] = shift ? li[k - 1] : (here ? i : li[k]);
+        }
+        if (d < ld[0])
+        {
+            ld[0] = d;
+            li[0] = i;
+        }
+    }
+}
+
+// the part of the window (w x w) for the step at column jx, row jy; sx, sy: the thread's shift (< w)
+int b2_part<let K : int>(int jx, int jy, int sx, int sy, int w)
+{
+    int x = jx + sx, y = jy + sy;
+    x = x >= w ? x - w : x;
+    y = y >= w ? y - w : y;
+    int row = 0;
+    [ForceUnroll]
+    for (int r = 1; r < K / 4; ++r)
+        row += y * (K / 4) >= r * w ? 1 : 0;
+    return row * 2 + (x * 2 >= w ? 1 : 0);
+}
+
+void b2_part_best<let K : int>(inout float ld[K], inout uint li[K], int part, float d, uint i)
+{
+    [ForceUnroll]
+    for (int k = 0; k < K / 2; ++k)
+    {
+        const bool c = (k == part) & (d < ld[K / 2 + k]);
+        ld[K / 2 + k] = c ? d : ld[K / 2 + k];
+        li[K / 2 + k] = c ? i : li[K / 2 + k];
+    }
+}
+
+void b2_halves_merge<let K : int>(inout float ld[K], inout uint li[K], int lane)
+{
+    [ForceUnroll]
+    for (int m = K / 2; m < K; ++m)
+    {
+        // entries 0 .. m - 1 are sorted by (distance, index); a candidate that is there already becomes an empty entry
+        float d = ld[m];
+        uint i = li[m];
+        bool twice = false;
+        [ForceUnroll]
+        for (int k = 0; k < K / 2; ++k)
+            twice = twice | (li[k] == i);
+        d = twice ? B2_INF : d;
+        i = twice ? B2_PAD + uint(lane * K + m) : i;
+        [ForceUnroll]
+        for (int k = 0; k < m; ++k)
+        {
+            const bool c = b2_less(d, i, ld[k], li[k]);
+            const float td = ld[k];
+            const uint ti = li[k];
+            ld[k] = c ? d : td;
+            li[k] = c ? i : ti;
+            d = c ? td : d;
+            i = c ? ti : i;
+        }
+        ld[m] = d;
+        li[m] = i;
+    }
 }
 
 // number of entries of the sorted team list `base` (K entries of (distance, index) in b2_u) below (d, i)
@@ -1117,6 +1196,7 @@ void bm3d2_core_r<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : 
         // the strip's tile rows for the largest strip). Each thread still meets its candidates in index order, so with
         // the (distance, index) order of the lists the result equals that of one tile.
         const int sr = STRIP ? th - s - 7 : w;
+        const int psx = lane * w / 16, psy = ((lane * 3) & 7) * w / (2 * K); // min_dist > 1: the shift of the parts
         for (int j0 = 0; j0 < w; j0 += sr)
         {
             const int nr = min(sr, w - j0), sy0 = ty0 + j0;
@@ -1163,6 +1243,8 @@ void bm3d2_core_r<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : 
                     }
                 }
                 const bool rowok = (cy >= 0) & (cy <= height - 8);
+                float sd = B2_INF; // min_dist > 1: the best candidate of the step
+                uint si = 0u;
                 [ForceUnroll]
                 for (int q = 0; q < 4; ++q)
                 {
@@ -1178,10 +1260,25 @@ void bm3d2_core_r<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : 
                     // the temporal search (with ps_range 0 its own trajectory)
                     const bool self = BREF && jx0 + q == bm && jy == bm;
                     if (rowok & (jx0 + q < w) & (cx >= 0) & (cx <= width - 8) & !tooclose)
-                        b2_insert<K>(ld, li, self ? 0.0f : e0[q] + e1[q], uint(jy * w + jx0 + q));
+                    {
+                        const float d = self ? 0.0f : e0[q] + e1[q];
+                        const uint i = uint(jy * w + jx0 + q);
+                        if (ADMIT && B2_SPACED)
+                        {
+                            b2_insert_half<K>(ld, li, d, i);
+                            si = d < sd ? i : si;
+                            sd = min(sd, d);
+                        }
+                        else
+                            b2_insert<K>(ld, li, d, i);
+                    }
                 }
+                if (ADMIT && B2_SPACED)
+                    b2_part_best<K>(ld, li, b2_part<K>(jx0, jy, psx, psy, w), sd, si);
             }
         }
+        if (ADMIT && B2_SPACED)
+            b2_halves_merge<K>(ld, li, lane);
         GroupMemoryBarrierWithGroupSync(); // the team lists go over the tile
         b2_dump<K>(ld, li, team, lane);
         GroupMemoryBarrierWithGroupSync();
