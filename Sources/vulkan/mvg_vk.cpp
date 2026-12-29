@@ -3634,7 +3634,11 @@ namespace mvg
     if (!s->counted())
       return fail(cudaErrorLaunchFailure);
     if (dump_on())
+    {
+      s->m.unlock(); // the dump copies on this stream, which takes the lock
       dump_dispatch(k, a, st, push, K.push_bytes);
+      s->m.lock();
+    }
     return cudaSuccess;
   }
 
