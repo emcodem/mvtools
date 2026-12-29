@@ -544,7 +544,7 @@ namespace SPLAT_NS
     const int *copies = nullptr;
 #ifndef SPLAT_EXACT
     const int r = (cfg.refine_box - 1) / 2;
-    if (r == REFINE_R_FIXED && cands.tab && rep)
+    if (r == REFINE_R_FIXED && cands.tab && rep && mvc_slang::cand_rep_fits())
     {
       static_assert(RS_W == mvc_slang::REP_W && RS_H == mvc_slang::REP_H, "the table's strips are the kernel's strips");
       // The match error of a pixel (errors_dev) depends on the candidate over: the neighbours of the edge filter, their

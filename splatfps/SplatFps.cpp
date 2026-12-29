@@ -477,6 +477,7 @@ namespace
     decltype(&mvcuda_splat_ctx_external) external = nullptr;
     decltype(&mvcuda_splat_ctx_has_fields) has_fields = nullptr;
     decltype(&mvcuda_splat_ctx_candidates) candidates = nullptr;
+    decltype(&mvcuda_feature_missing) feature_missing = nullptr; // (optional)
     std::string why;
     std::string lib_name; // the library loaded (mvtools_cuda or mvtools_gpu)
     bool ok = false;
@@ -520,6 +521,7 @@ namespace
       external = reinterpret_cast<decltype(external)>(dynlib::symbol(lib, "mvcuda_splat_ctx_external"));
       has_fields = reinterpret_cast<decltype(has_fields)>(dynlib::symbol(lib, "mvcuda_splat_ctx_has_fields"));
       candidates = reinterpret_cast<decltype(candidates)>(dynlib::symbol(lib, "mvcuda_splat_ctx_candidates"));
+      feature_missing = reinterpret_cast<decltype(feature_missing)>(dynlib::symbol(lib, "mvcuda_feature_missing"));
       ok = create && free && has_source && source && frame_start && frame_finish && external && has_fields && candidates;
       if (!ok)
         why = std::string(name) + " lacks the SplatFps entry points";
@@ -541,6 +543,10 @@ namespace
       CudaLib &lib = CudaLib::get();
       if (!lib.ok)
         env->ThrowError("CudaSplatFps: %s (SplatFps is the CPU version)", lib.why.c_str());
+      // (exact = true adds in a fixed order, without atomics)
+      if (const char *m = !exact && lib.feature_missing ? lib.feature_missing(MVCUDA_FEAT_SPLAT) : nullptr)
+        env->ThrowError("CudaSplatFps: cannot run on this GPU: %s. exact = true runs without them, SplatFps is the CPU "
+          "version.", m);
       MvCudaSplatParams p = { vi.width, vi.height, exact ? 1 : 0, &cfg_, fmt_.bits, fmt_.sub_w, fmt_.sub_h,
         fmt_.centre };
       ctx_ = lib.create(&p);

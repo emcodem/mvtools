@@ -106,7 +106,21 @@ public void atomic_addf(RWStructuredBuffer<float> acc, uint i, float v)
         __intrinsic_asm "atomicAdd(&(($0)[$1]), $2)";
     default:
         float o;
+#ifdef MVG_NO_AF32
+        // Build for devices without a float atomic add: take the cell's sum (leaves 0), put it back with v added; what
+        // another add put there in between comes back and is added in the next round. Nothing is lost: the cell plus
+        // the values in hand is always the full sum. It ends: the first put after a take finds 0 and is done, so every
+        // extra round here means that another add has finished.
+        while (v != 0.0f)
+        {
+            InterlockedExchange(acc[i], 0.0f, o);
+            v += o;
+            InterlockedExchange(acc[i], v, o);
+            v = o;
+        }
+#else
         InterlockedAdd(acc[i], v, o);
+#endif
     }
 }
 

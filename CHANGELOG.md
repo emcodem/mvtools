@@ -1,5 +1,8 @@
 Change log
 - Unreleased (GPU, review fixes)
+  - Add: Vulkan: GPUs without atomic addition of 32-bit floats (AMD RX 5000 / 6000, graphics of Ryzen 7000 desktop
+    processors) are no longer refused. All filters run on them except CudaBM3D and CudaMDegrain3D (error at creation).
+    Not tested on a real AMD card yet.
   - Add: GPU frames for AviSynth+ plugins of other authors (gpu_api/README.md, version 0.3, experimental): they read and
     make the GPU frames of the Cuda* filters and run their own Vulkan shaders on them, without a copy to the CPU. The
     interface has a version of its own, independent of the GPU library API version. With helpers and an example plugin.

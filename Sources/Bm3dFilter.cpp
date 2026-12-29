@@ -273,6 +273,7 @@ namespace
     {
       if (ctx_)
         return;
+      GpuBackend::instance().check_device("CudaBM3D", env); // (GpuDevice() may have changed it since the creation)
       unsigned long long bytes = 0;
       ctx_ = GpuBackend::instance().bm3d_create(&p_, &tf_, &bytes);
       if (!ctx_)
@@ -530,6 +531,7 @@ AVSValue __cdecl Create_CudaBM3D(AVSValue args, void *, IScriptEnvironment *env)
   if (!g.has_feature(MVCUDA_FEAT_BM3D) || !g.bm3d_create || !g.bm3d_free || !g.bm3d_convert || !g.bm3d_centre
     || !g.bm3d_emit)
     env->ThrowError("CudaBM3D: the GPU library loaded has no CudaBM3D (the library is of another release).");
+  g.check_device("CudaBM3D", env);
 
   MvCudaFrameFormat tf = {};
   if (!vi.IsPlanar() || vi.IsRGB() || vi.IsYUVA() || vi.BitsPerComponent() > 16 || !make_format(vi, tf))

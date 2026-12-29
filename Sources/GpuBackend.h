@@ -57,9 +57,16 @@ public:
   // null when the library has none
 #define MV_BACKEND_OPTIONAL(X) X(gnsearch_token) X(gnsearch2_token) X(degrain_vec) \
   X(bm3d_create) X(bm3d_free) X(bm3d_convert) X(bm3d_centre) X(bm3d_emit) X(bm3d_stats) \
-  X(md3d_create) X(md3d_free) X(md3d_run) X(md3d_stats)
+  X(md3d_create) X(md3d_free) X(md3d_run) X(md3d_stats) X(feature_missing)
   MV_BACKEND_FUNCTIONS(MV_GPU_MEMBER)
   MV_BACKEND_OPTIONAL(MV_GPU_MEMBER)
+
+  // error when the GPU lacks something filter `name` needs
+  void check_device(const char *name, IScriptEnvironment *env) const
+  {
+    if (const char *m = feature_missing ? feature_missing(mvfeat::of_filter(name)) : nullptr)
+      env->ThrowError("%s: cannot run on this GPU: %s. GpuDevice() chooses another GPU.", name, m);
+  }
 
   // f itself, or when it is a token frame its picture downloaded into a new frame with f's frame properties (for CPU
   // code); throws when the device frame cannot be made again

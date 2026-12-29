@@ -44,6 +44,7 @@ namespace mvc_slang
   constexpr int REP_SPAN = 128;
   constexpr int REP_THREADS = 256; // of k_cand_rep
   inline size_t cand_rep_ints(int w, int h) { return (size_t)((w + REP_W - 1) / REP_W) * ((h + REP_H - 1) / REP_H) * REP_INTS; }
+  bool cand_rep_fits(); // false: the device has too little shared memory for it (every strip is refined then)
   void cand_rep(cudaStream_t st, Cands c, int n, int w, int h, int apron, int lead_x, int lead_y, int *rep);
   constexpr int BOXS_H_SEG = 7; // columns per thread of the horizontal sliding box sum (k_boxs_h_*)
   // rep: the table (copies are left out), or null

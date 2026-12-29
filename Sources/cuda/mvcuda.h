@@ -68,6 +68,9 @@ MVCUDA_API int mvcuda_selftest();
                                            // for other groups, which needs a cooperative launch)
 MVCUDA_API unsigned mvcuda_features(void);
 
+// what the GPU lacks for the filters of feat (one MVCUDA_FEAT_*), null when nothing; the text is valid until the
+// thread's next call. Optional export; does not make the device
+MVCUDA_API const char *mvcuda_feature_missing(unsigned feat);
 
 // ---- GPU MSuper (M2), see mvcuda_super.cu ------------------------------------------------------------------
 // All planes are packed (no pitch gap) padded planes of 16-bit samples: (w + 2*hpad) x (h + 2*vpad).

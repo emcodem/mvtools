@@ -1565,6 +1565,21 @@ namespace
     return false;
   }
 
+  // what device pd can do atomically with 32-bit floats in buffers: NEED_AF32, NEED_AF32_XCHG.
+  // MVG_VK_AF32 (tests): 0 = as if the device had no add, -1 = no exchange either
+  uint32_t float_atomics(VkPhysicalDevice pd, const std::vector<VkExtensionProperties> &ext)
+  {
+    const char *e = std::getenv("MVG_VK_AF32");
+    const int have = e && *e ? std::atoi(e) : 1;
+    if (have < 0 || !has_ext(ext, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME))
+      return 0;
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT af{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
+    VkPhysicalDeviceFeatures2 f2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+    f2.pNext = &af;
+    vkGetPhysicalDeviceFeatures2(pd, &f2);
+    return (af.shaderBufferFloat32AtomicAdd && have ? mvg::vk::NEED_AF32 : 0u) |
+      (af.shaderBufferFloat32Atomics ? mvg::vk::NEED_AF32_XCHG : 0u);
+  }
 
   // why device pd cannot run the kernels ("" = it can)
   std::string unsuitable(VkPhysicalDevice pd)
@@ -1579,11 +1594,7 @@ namespace
     vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, ext.data());
     if (!has_ext(ext, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))
       return "VK_KHR_push_descriptor is missing";
-    if (!has_ext(ext, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME))
-      return "VK_EXT_shader_atomic_float is missing";
-    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT af{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
     VkPhysicalDeviceVulkan13Features f13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
-    f13.pNext = &af;
     VkPhysicalDeviceVulkan12Features f12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     f12.pNext = &f13;
     VkPhysicalDeviceVulkan11Features f11{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
@@ -1596,8 +1607,6 @@ namespace
     if (!f2.features.shaderInt16 || !f12.shaderInt8 || !f11.storageBuffer16BitAccess ||
         !f11.uniformAndStorageBuffer16BitAccess || !f12.storageBuffer8BitAccess || !f12.uniformAndStorageBuffer8BitAccess)
       return "8 / 16-bit integers in storage buffers are missing";
-    if (!af.shaderBufferFloat32AtomicAdd)
-      return "float32 buffer atomics are missing";
     VkPhysicalDeviceVulkan13Properties p13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES };
     VkPhysicalDeviceSubgroupProperties sp{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
     sp.pNext = &p13;
@@ -1627,7 +1636,7 @@ namespace
 
   std::atomic<bool> g_pick_largest{ false }; // MVCUDA_DEVSEL_LARGEST
 
-  int auto_pick(const std::vector<mvdevsel::Dev> &d, std::string &text)
+  int pick_usable(const std::vector<mvdevsel::Dev> &d, std::string &text)
   {
     if (g_pick_largest)
     {
@@ -1654,6 +1663,17 @@ namespace
         return i;
       }
     return -1;
+  }
+
+  // a device that runs every filter before one without the float atomic add
+  int auto_pick(const std::vector<mvdevsel::Dev> &d, std::string &text)
+  {
+    std::vector<mvdevsel::Dev> full = d;
+    for (mvdevsel::Dev &x : full)
+      if (!(x.atomics & mvg::vk::NEED_AF32))
+        x.why = "-";
+    const int i = pick_usable(full, text);
+    return i >= 0 ? i : pick_usable(d, text);
   }
 
   // the Vulkan instance (once; the device is made later by init_device): false with D().why
@@ -1723,6 +1743,8 @@ namespace
       vkEnumerateDeviceExtensionProperties(pds[i], nullptr, &ne, nullptr);
       std::vector<VkExtensionProperties> ext(ne);
       vkEnumerateDeviceExtensionProperties(pds[i], nullptr, &ne, ext.data());
+      if (x.why.empty())
+        x.atomics = float_atomics(pds[i], ext);
       if (p.apiVersion >= VK_API_VERSION_1_2)
       {
         VkPhysicalDeviceDriverProperties dp{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
@@ -1892,9 +1914,7 @@ namespace
           (int)c.saturatingAccumulation);
     }
 
-    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT af{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
     VkPhysicalDeviceVulkan13Features f13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
-    f13.pNext = &af;
     VkPhysicalDeviceVulkan12Features f12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     f12.pNext = &f13;
     VkPhysicalDeviceVulkan11Features f11{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
@@ -1927,8 +1947,9 @@ namespace
 
     // features to enable: the needed ones, plus what is there of the optional ones
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT afe{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
-    afe.shaderBufferFloat32AtomicAdd = VK_TRUE;
-    afe.shaderBufferFloat32Atomics = af.shaderBufferFloat32Atomics;
+    const uint32_t af = float_atomics(d.pd, ext);
+    afe.shaderBufferFloat32AtomicAdd = (af & mvg::vk::NEED_AF32) != 0;
+    afe.shaderBufferFloat32Atomics = (af & mvg::vk::NEED_AF32_XCHG) != 0;
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cme{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
     cme.cooperativeMatrix = VK_TRUE;
     if (d.coop)
@@ -1971,7 +1992,7 @@ namespace
       }
     }
     VkPhysicalDeviceVulkan13Features e13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
-    e13.pNext = &afe;
+    e13.pNext = af ? &afe : afe.pNext; // (without its extension the struct is left out)
     e13.subgroupSizeControl = f13.subgroupSizeControl;
     e13.computeFullSubgroups = f13.computeFullSubgroups;
     e13.maintenance4 = f13.maintenance4;
@@ -2009,7 +2030,7 @@ namespace
     {
       using namespace mvg::vk;
       const VkSubgroupFeatureFlags so = (sp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ? sp.supportedOperations : 0;
-      d.feats = (e12.shaderFloat16 ? NEED_FLOAT16 : 0) | (e2.features.shaderInt64 ? NEED_INT64 : 0) |
+      d.feats = af | (e12.shaderFloat16 ? NEED_FLOAT16 : 0) | (e2.features.shaderInt64 ? NEED_INT64 : 0) |
         (e2.features.shaderFloat64 ? NEED_FLOAT64 : 0) | (d.coop ? NEED_COOP_MATRIX : 0) |
         (e12.vulkanMemoryModel ? NEED_VMM : 0) | (e12.vulkanMemoryModelDeviceScope ? NEED_VMM_DEVICE : 0) |
         (sclock ? NEED_CLOCK : 0) | ((so & VK_SUBGROUP_FEATURE_VOTE_BIT) ? NEED_SG_VOTE : 0) |
@@ -2066,7 +2087,9 @@ namespace
           qis[1].queueCount = (uint32_t)d.nxq;
           qis[1].pQueuePriorities = prios;
         }
-    std::vector<const char *> en = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME };
+    std::vector<const char *> en = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME };
+    if (af)
+      en.push_back(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
     if (d.budget)
       en.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (d.coop)
@@ -2572,7 +2595,8 @@ namespace
   {
     static const char *const names[] = { "shaderFloat16", "shaderInt64", "shaderFloat64", "subgroup vote",
       "subgroup arithmetic", "subgroup ballot", "subgroup shuffle", "subgroup shuffle relative", "subgroup clustered",
-      "subgroup quad", "cooperative matrix", "vulkanMemoryModel", "vulkanMemoryModelDeviceScope", "shaderSubgroupClock" };
+      "subgroup quad", "cooperative matrix", "vulkanMemoryModel", "vulkanMemoryModelDeviceScope", "shaderSubgroupClock",
+      "shaderBufferFloat32AtomicAdd", "shaderBufferFloat32Atomics" };
     std::string s;
     for (int i = 0; i < 32; i++)
       if (needs >> i & 1)
@@ -2950,8 +2974,10 @@ namespace
         std::fprintf(stderr, "mvtools_gpu: kernel %s is not available on Vulkan: %s\n", name, P->k->why);
       else
       {
-        if (env_on("MVG_VK_LOG") && P->k != find_kernel(P->k->name, ~0u))
-          std::fprintf(stderr, "mvtools_gpu: kernel %s: the build without 16-bit floats\n", P->k->name);
+        const mvg::vk::KernelInfo *full = find_kernel(P->k->name, ~0u);
+        if (env_on("MVG_VK_LOG") && P->k != full)
+          std::fprintf(stderr, "mvtools_gpu: kernel %s: the build without %s\n", P->k->name,
+            need_names(full->needs & ~d.feats).c_str());
         P->ok = make_pipe(*P);
         if (!P->ok)
         {
@@ -3651,6 +3677,35 @@ namespace mvg
     if (i < 0 && std::getenv("MVG_VK_DEVICE") && *std::getenv("MVG_VK_DEVICE") && !d.empty())
       chooser().report_env_error(err);
     return i >= 0 ? 1 : 0;
+  }
+
+  bool vk_float_add() { return ready() && (D().feats & vk::NEED_AF32); }
+
+  // what the device in use lacks for the filters of feat (MVCUDA_FEAT_*), "" when nothing. Before the device is made:
+  // the one the choice would give now, which stays open (as vk_device_count)
+  std::string vk_feature_missing(unsigned feat)
+  {
+    uint32_t have = ~0u;
+    std::string name;
+    if (g_init_started)
+    {
+      if (ready())
+        have = D().feats, name = D().props.deviceName;
+    }
+    else
+    {
+      std::vector<VkPhysicalDevice> pds;
+      const std::vector<mvdevsel::Dev> d = vk_devices(pds, false);
+      std::string by, err;
+      std::lock_guard<std::mutex> lk(chooser().m);
+      const int i = chooser().resolve(d, by, err, auto_pick);
+      if (i >= 0)
+        have = d[i].atomics, name = d[i].name;
+    }
+    // CudaSplatFps has a build with exchanges
+    const uint32_t want = feat & MVCUDA_FEAT_SPLAT ? vk::NEED_AF32 | vk::NEED_AF32_XCHG
+      : feat & (MVCUDA_FEAT_BM3D | MVCUDA_FEAT_MD3D) ? vk::NEED_AF32 : 0u;
+    return !want || (have & want) ? "" : name + " lacks atomic operations on 32-bit floats (Vulkan: " + need_names(want) + ")";
   }
 
   int vk_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max)

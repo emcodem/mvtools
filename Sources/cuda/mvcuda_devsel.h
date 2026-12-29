@@ -26,6 +26,7 @@ namespace mvdevsel
   struct Dev
   {
     std::string name, pci, driver, why; // why: "" = usable
+    unsigned atomics = 0; // Vulkan: what float_atomics (mvg_vk.cpp) says
     int type = MVCUDA_DEVTYPE_OTHER;
     unsigned long long total = 0, free = MVCUDA_VRAM_UNKNOWN;
   };

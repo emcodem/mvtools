@@ -21,7 +21,7 @@ namespace mvg
 
     // optional device features a kernel's SPIR-V needs (KernelInfo::needs, from the module's capabilities: written by
     // slang_spv.py, which fails on a capability it does not know). Capabilities every device the backend accepts has
-    // (Vulkan 1.3 core, 8 / 16-bit integers and storage, buffer device addresses, float32 buffer atomic add) need no bit.
+    // (Vulkan 1.3 core, 8 / 16-bit integers and storage, buffer device addresses) need no bit.
     enum Need : uint32_t
     {
       NEED_FLOAT16 = 1u << 0,        // shaderFloat16
@@ -38,6 +38,8 @@ namespace mvg
       NEED_VMM = 1u << 11,           // vulkanMemoryModel
       NEED_VMM_DEVICE = 1u << 12,    // vulkanMemoryModelDeviceScope
       NEED_CLOCK = 1u << 13,         // shaderSubgroupClock (phase-timer builds)
+      NEED_AF32 = 1u << 14,          // shaderBufferFloat32AtomicAdd (AMD: from RDNA3 on)
+      NEED_AF32_XCHG = 1u << 15,     // shaderBufferFloat32Atomics (the builds with MVG_NO_AF32)
     };
 
     struct KernelInfo
@@ -58,8 +60,8 @@ namespace mvg
 
     struct KernelTable
     {
-      // sorted by name; a name may occur twice: a kernel that uses 16-bit floats, then its build for devices without
-      // them (find_kernel takes the first one the device can run)
+      // sorted by name; a name may occur twice: a kernel that uses 16-bit floats (or float atomic adds), then its build
+      // for devices without them (find_kernel takes the first one the device can run)
       const KernelInfo *k;
       int n;
     };

@@ -26,6 +26,7 @@ namespace mvg
   int vk_device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max);
   int vk_device_select(const char *spec, int flags, const char *who, char *err, int err_len);
   int vk_device_select_uuid(const unsigned char uuid[16], const char *name, const char *who, std::string &why);
+  std::string vk_feature_missing(unsigned feat);
 }
 
 extern "C" int mvcuda_api_version() { return MVCUDA_API_VERSION; }
@@ -60,6 +61,13 @@ extern "C" unsigned mvcuda_features(void)
     MVCUDA_FEAT_RESAMPLE | MVCUDA_FEAT_TEMPORAL | MVCUDA_FEAT_MERGE | MVCUDA_FEAT_KOBS | MVCUDA_FEAT_REMOVEGRAIN |
     MVCUDA_FEAT_MT | MVCUDA_FEAT_NNEDI3 | MVCUDA_FEAT_QTGMC | MVCUDA_FEAT_GNSEARCH | MVCUDA_FEAT_BM3D |
     MVCUDA_FEAT_BM3D2 | MVCUDA_FEAT_MD3D | MVCUDA_FEAT_BM3D_BMREF;
+}
+
+extern "C" const char *mvcuda_feature_missing(unsigned feat)
+{
+  static thread_local std::string s;
+  s = mvg::vk_feature_missing(feat);
+  return s.empty() ? nullptr : s.c_str();
 }
 
 // device 0: the Vulkan device in use (compute capability 0.0: not a CUDA device); -1 without one

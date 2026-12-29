@@ -6,7 +6,8 @@
 # Each entry also gets the optional device features its module needs (Need bits of mvg_vk_kernels.h, from the module's
 # capabilities; an unknown capability fails the build). An entry point whose module declares Float16 is compiled a
 # second time with -DMVG_NO_F16 (the source hides its 16-bit float code then) into a second entry of the same name for
-# devices without shaderFloat16; that module must not declare Float16.
+# devices without shaderFloat16; that module must not declare Float16. The same for the entry points of NO_AF32 with
+# -DMVG_NO_AF32 (an exchange loop instead of the float atomic add) for devices without shaderBufferFloat32AtomicAdd.
 #
 # usage: slang_spv.py <slangc> <file.slang> <include dir> <out.cpp> <work dir> [--precise]
 #   --precise: slangc -fp-mode precise (no a * b + c contraction: the exact variants)
@@ -83,10 +84,13 @@ def capabilities(words):
 
 # SPIR-V capability -> Need bit of mvg_vk_kernels.h (0: every device the backend accepts has it)
 CAP_FLOAT16 = 9
+CAP_AF32 = 6033  # AtomicFloat32AddEXT
+NEED_AF32_XCHG = 1 << 15  # (no SPIR-V capability: set for the MVG_NO_AF32 builds)
+NO_AF32 = {'k_splat_nw'}  # entry points with a second build without the float atomic add
 CAP_NEEDS = {
     1: 0, 61: 0,  # Shader, GroupNonUniform (basic)
     22: 0, 39: 0, 4433: 0, 4434: 0, 4448: 0, 4449: 0,  # Int16, Int8, 16 / 8-bit storage-buffer access
-    5347: 0, 6033: 0,  # PhysicalStorageBufferAddresses, AtomicFloat32AddEXT
+    5347: 0, CAP_AF32: 1 << 14,  # PhysicalStorageBufferAddresses, AtomicFloat32AddEXT
     6016: 0, 6017: 0, 6018: 0, 6019: 0,  # DotProduct* (shaderIntegerDotProduct, Vulkan 1.3)
     CAP_FLOAT16: 1 << 0, 11: 1 << 1, 10: 1 << 2,  # Float16, Int64, Float64
     62: 1 << 3, 63: 1 << 4, 64: 1 << 5, 65: 1 << 6, 66: 1 << 7, 67: 1 << 8, 68: 1 << 9,  # GroupNonUniform*
@@ -283,11 +287,11 @@ def main():
     order = sorted(entries, key=lambda e: -(prev.get(e, 1e9) + prev.get(e + '.nf16', 0)))
     times = {}
 
-    def compile_one(e, fp_precise, nof16=False):
-        tag = e + '.nf16' if nof16 else e
+    def compile_one(e, fp_precise, macro=None):
+        tag = e + {None: '', 'MVG_NO_F16': '.nf16', 'MVG_NO_AF32': '.naf32'}[macro]
         spv, js = os.path.join(work, tag + '.spv'), os.path.join(work, tag + '.json')
-        cmd = base + (['-DMVG_NO_F16'] if nof16 else []) + [opt, '-entry', e, '-fvk-use-entrypoint-name', '-o', spv,
-                                                             '-reflection-json', js]
+        cmd = base + (['-D' + macro] if macro else []) + [opt, '-entry', e, '-fvk-use-entrypoint-name', '-o', spv,
+                                                       '-reflection-json', js]
         if fp_precise:
             cmd += ['-fp-mode', 'precise']
         if depfile:
@@ -303,18 +307,20 @@ def main():
             return None, 'the SPIR-V entry point is named %s' % entry_name(words)
         return (words, json.load(open(js))['entryPoints'][0]), msg
 
-    # [(name, variant 0 / 1 (built without 16-bit floats), result, message)]; errors: what fails the build
+    # [(name, variant 0 / 1 (built without 16-bit floats or float atomic adds), result, message)]; errors: what fails the build
     errors = []
 
     def one(e):
         r, msg = compile_one(e, precise)
         out = [(e, 0, r, msg)]
-        if r is not None and CAP_FLOAT16 in capabilities(r[0]):
-            v, vmsg = compile_one(e, precise, True)
+        cap = CAP_AF32 if e in NO_AF32 else CAP_FLOAT16
+        if r is not None and cap in capabilities(r[0]):
+            macro = 'MVG_NO_AF32' if e in NO_AF32 else 'MVG_NO_F16'
+            v, vmsg = compile_one(e, precise, macro)
             if v is None:
-                errors.append('%s with MVG_NO_F16: %s' % (e, vmsg.strip() or 'slangc failed'))
-            elif CAP_FLOAT16 in capabilities(v[0]):
-                errors.append('%s with MVG_NO_F16 still declares Float16' % e)
+                errors.append('%s with %s: %s' % (e, macro, vmsg.strip() or 'slangc failed'))
+            elif cap in capabilities(v[0]):
+                errors.append('%s with %s still declares capability %d' % (e, macro, cap))
             else:
                 out.append((e, 1, v, vmsg))
         return out
@@ -366,7 +372,7 @@ def main():
 
     # an entry point that does not compile to SPIR-V or has parameters the backend cannot bind stays in the table
     # with the reason, which a launch of it reports
-    for i, (e, _, r, msg) in enumerate(res):
+    for i, (e, variant, r, msg) in enumerate(res):
         why = None
         if r is None:
             why = 'slangc: ' + msg.strip().splitlines()[-1] if msg.strip() else 'slangc failed'
@@ -396,7 +402,7 @@ def main():
         data = ('nullptr', 'spz_%d, %d' % (i, len(z))) if deflate else ('spv_%d' % i, 'nullptr, 0')
         infos.append('    { "%s", %s, %d, { %d, %d, %d }, %d, %d, %d, par_%d, nullptr, %s, 0x%x },' %
                      (e, data[0], len(words), tg[0], tg[1], tg[2], 1 if uses_waves(words) else 0, push, len(lay), i,
-                      data[1], needs(capabilities(words))[0]))
+                      data[1], needs(capabilities(words))[0] | (NEED_AF32_XCHG if variant and e in NO_AF32 else 0)))
     lines.append('  const mvg::vk::KernelInfo kernels[] = {')
     lines += infos
     lines.append('  };')

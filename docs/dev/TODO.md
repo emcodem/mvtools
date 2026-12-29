@@ -241,8 +241,9 @@ Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Nex
   at 1080p: 256 MB / 64 MB). They would have to fetch all inputs before they touch their state.
 - mvtools' own GPU memory (`MVCUDA_CACHE_MB`) does not follow `core.max_vram_cache_size`; the bridge reports less than it
   uses under a small limit. A library call that sets the budget would be the real solution.
-- VapourSynth GPU clips: not tested on Intel GPUs; Selur's AMD iGPU (Ryzen 7950X) is refused ("float32 buffer atomics are
-  missing") and runs through host memory.
+- VapourSynth GPU clips: not tested on Intel GPUs. Selur's AMD iGPU (Ryzen 7950X, no float32 buffer atomic add) is no longer
+  refused (`NEED_AF32`; CudaBM3D and CudaMDegrain3D stop with an error, CudaSplatFps runs the exchange build of
+  `k_splat_nw`): not tested on a real AMD card, only with `MVG_VK_AF32=0` (no add; `-1`: no exchange either).
 - After a VapourSynth core is freed and the plugin DLL is loaded again at another address in the same process, the bridge
   registers no functions (found 2026-12-22, older than the GPU clips).
 - `MVBRIDGE_FALLBACK=nearest` measured per mapping against AviSynth+ (postponed by the user 2026-10-31).
@@ -296,7 +297,9 @@ Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Nex
   `vk_prepare`'s `new VkPrep` and `pipe_for`'s map inserts can still throw through the C API; the merger thread has no
   catch (one would turn `std::terminate` into a hang of the waiting chains: design choice).
 - Vulkan pipeline creation: check a kernel's group-shared bytes against `maxComputeSharedMemorySize` (needs a
-  `KernelInfo` field written by `tools/slang_spv.py`; group size and subgroup limits are checked already).
+  `KernelInfo` field written by `tools/slang_spv.py`, about 40 lines; group size and subgroup limits are checked already).
+  AMD's Windows driver reports 32768; above that: `k_sgx_e*` (exhaustive radius > 3), `k_nn_pred_u16_c144`,
+  `k_nn_mma_u16_k9`, `k_boxs_h_12k` (SplatFps, motion pictures wider than about 4150). `k_cand_rep` is left out there.
 - mvtools_nvhw `api_close` while frames still run: it frees the imports and releases the primary context right after
   `nvhw_enc::shutdown()`, so a running frame uses freed memory (undefined, as before; busy NVENC sessions themselves are
   now destroyed by their release). Contract question: wait for running calls, or document "close only when idle".

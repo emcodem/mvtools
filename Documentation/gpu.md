@@ -93,7 +93,13 @@ Requirements:
   names or to positional arguments.
   For GPU clips of VapourSynth R82 see "VapourSynth GPU clips" under CudaUpload / CudaDownload.
 - A GPU with Vulkan 1.3 (NVIDIA, AMD or Intel; for NVIDIA driver R525 or newer). A device that lacks a feature the kernels
-  need counts as "no usable device". The first suitable device is used; `GpuDevice()` or `MVG_VK_DEVICE` picks another
+  need counts as "no usable device", with one exception: without atomic addition of 32-bit floats in buffers
+  (`shaderBufferFloat32AtomicAdd`: AMD RX 5000 / 6000 and the graphics of Ryzen 7000 desktop processors, some old Intel
+  GPUs) every filter runs except `CudaBM3D` and `CudaMDegrain3D`, which stop with an error at creation. `CudaSplatFps`
+  runs a slower kernel there. Not tested on a real AMD card yet. Some settings need more than 32 KB of shared memory, which
+  AMD's Windows driver does not offer (not checked at creation): exhaustive search with a radius above 3, NNEDI3 with 48x6
+  windows above 8 bit. A GPU that runs every filter is preferred by the
+  automatic choice, also an integrated one. The first suitable device is used; `GpuDevice()` or `MVG_VK_DEVICE` picks another
   (see "Choosing the GPU"). Only for the local CUDA reference build: an NVIDIA GPU with compute capability 6.0 or newer
   (`MVCUDA_DEVICE` picks the device); Pascal / Volta are verified only as PTX 6.1 on an RTX 50xx.
 - Windows: hardware-accelerated GPU scheduling on (Settings > System > Display > Graphics > Change default graphics

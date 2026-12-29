@@ -387,6 +387,7 @@ AVSValue __cdecl Create_CudaMDegrain3D(AVSValue args, void *, IScriptEnvironment
   if (!g.has_feature(MVCUDA_FEAT_MD3D) || !g.md3d_create || !g.md3d_free || !g.md3d_run)
     env->ThrowError("CudaMDegrain3D: the GPU library loaded has no CudaMDegrain3D (use the DLLs of one build "
       "together).");
+  g.check_device("CudaMDegrain3D", env);
   const int tr = args[3].AsInt();
   if (tr < 1 || tr > MVCUDA_MD3D_MAX_TR)
     env->ThrowError("CudaMDegrain3D: tr must be 1 to 12.");

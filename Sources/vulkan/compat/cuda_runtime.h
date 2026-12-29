@@ -208,4 +208,6 @@ namespace mvg
   // a hand-written CUDA kernel launch site was reached (the host-only sources keep them as this call): records a launch
   // error and names the kernel once on stderr; returns 0 so it can stand where the launch expression stood
   int hand_kernel_missing(const char *kernel);
+  // the device adds floats in buffers atomically
+  bool vk_float_add();
 }

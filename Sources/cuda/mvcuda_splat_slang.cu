@@ -63,8 +63,11 @@ namespace mvc_slang
       .ro("Nc", Pc ? Nc : N).val("cw", cw).val("ch", ch).val("lows", Pc ? 1 : 0);
 #ifdef MVG_VULKAN
     // integrated GPUs: k_splat_nw (no 32-lane wave operations; measured faster on an Intel iGPU); MVC_SPLAT_NOWAVE=0/1
-    // forces one. CUDA: k_splat (its 4-float atomics make the merging worthwhile)
+    // forces one. Always k_splat_nw without a float atomic add: only it has a build with exchanges instead.
+    // CUDA: k_splat (its 4-float atomics make the merging worthwhile)
     static const bool nw = [] {
+      if (!mvg::vk_float_add())
+        return true;
       if (const char *e = std::getenv("MVC_SPLAT_NOWAVE"))
         return e[0] == '1';
       cudaDeviceProp p = {};
@@ -78,6 +81,12 @@ namespace mvc_slang
 #endif
     // k_splat takes the side from blockIdx.x (g.z == 2: the two sides)
     mvg::dispatch(MVG_KERNEL(k_splat), dim3(g.x * g.z, g.y, 1), b, st, a);
+  }
+
+  bool cand_rep_fits() // (some drivers offer 32 KB only)
+  {
+    int have = 0;
+    return cudaDeviceGetAttribute(&have, cudaDevAttrMaxSharedMemoryPerBlock, 0) == cudaSuccess && have >= 34208;
   }
 
   void cand_rep(cudaStream_t st, Cands c, int n, int w, int h, int apron, int lead_x, int lead_y, int *rep)
