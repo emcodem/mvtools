@@ -1,4 +1,4 @@
-// MCompensate and MDegrain1..6 on device frames (8 to 16 bit, pel 1 or 2, one-level super), bit for bit with MVTools'
+// MCompensate and MDegrain1..6 / N on device frames (8 to 16 bit, pel 1 or 2, one-level super), bit for bit with MVTools'
 // MVCompensate::compensate_slice_overlap / _normal and MVDegrainX::GetFrame (Degrain1to6_C, Overlaps_C, Short2Bytes,
 // Short2Bytes_Int32toWord16):
 // - a block's samples: compensation takes the reference block at the vector (or the source block when the block is
@@ -35,6 +35,8 @@ namespace mvc
 namespace
 {
   const int MAXR = 2 * MVCUDA_MAX_DEGRAIN; // reference frames of one call
+  static_assert(sizeof(mvc_slang_comp::BlocksLaunch::ref) == MAXR * sizeof(void *) && MVCUDA_DEGRAIN_TR_MAX <= MVCUDA_MAX_DEGRAIN,
+    "degrain radius");
 
   // sample pointers are bytes; the kernels read them as T (uint8_t or uint16_t)
   constexpr int BLK_NT = 128; // group size of the Slang blocks kernels (comp.slang BLK_NT)
@@ -64,7 +66,7 @@ namespace
     unsigned long long t_fill, const int *blocks, const MvCudaDegrainVectors *vec, int plane_mask, unsigned long long producer,
     int frame, MvCudaTokenHeader *out)
   {
-    if (!g || (!blocks && !(MODE == 1 && vec && L <= 6)) || !out || g->n_blk_x < 1 || g->n_blk_y < 1 || g->blk_x < 1 || g->blk_y < 1 || g->ov_x >= g->blk_x || g->ov_y >= g->blk_y
+    if (!g || (!blocks && !(MODE == 1 && vec)) || !out || g->n_blk_x < 1 || g->n_blk_y < 1 || g->blk_x < 1 || g->blk_y < 1 || g->ov_x >= g->blk_x || g->ov_y >= g->blk_y
       || ((g->ov_x || g->ov_y) && (!g->win_luma)) || (g->pel != 1 && g->pel != 2) || g->hpad < 0 || g->vpad < 0 || nref < 1 || nref > MAXR
       || (MODE == 1 && (L < 1 || L > MVCUDA_DEGRAIN_TR_MAX)))
       return -4; // (also all that mvc_slang_comp::blocks refuses: it runs inside pipe_submit, where its result is lost)
@@ -357,7 +359,7 @@ extern "C" int mvcuda_degrain_vec(const MvCudaBlockGeom *g, int level, unsigned 
   const unsigned long long *ref_f, const MvCudaDegrainVectors *v, int plane_mask, unsigned long long producer, int frame,
   MvCudaTokenHeader *out)
 {
-  if (level < 1 || level > 6 || !ref_b || !ref_f || !v)
+  if (level < 1 || level > MVCUDA_DEGRAIN_TR_MAX || !ref_b || !ref_f || !v)
     return -4;
   unsigned long long refs[MAXR];
   for (int k = 0; k < level; k++)

@@ -18,8 +18,7 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
 1. DONE: 31 header-only token writers (899ac23, 2026-12-12). Left: the per-plane mode, not planned yet.
 2. DONE: 1 QTGMC parameters (46bb5ab, 2026-11-10; was listed as open by mistake until 2026-12-30).
 3. 25 `pelsearch=-1` = no finest-level search (small; his #56 wording removed our objection).
-4. DONE: 28 `multi=true` in CudaMAnalyseP (2026-12-30, his most repeated usability ask, also the fast path for BM3D /
-   MDegrainN tr 6..24). Item 37 (CudaMDegrainN above tr 6) belongs to it: order not decided.
+4. DONE: 28 `multi=true` in CudaMAnalyseP and 37 CudaMDegrainN up to tr 12 (2026-12-30).
 5. 15 quality test against a reference, with standard and predictor-clip vectors: needed before any quality claim
    for 6, 16, 26, 27, 30 and the BM3D items.
 6. 2 MRecalculate `trymany`, then 3 hex / UMH radius above 24 on the GPU (3 needs 1 + 2).
@@ -203,11 +202,11 @@ EXPERIMENTS.md.
 
 ## J. Points of his doom9 posts that had no entry (added 2026-12-30, ideas only, not decided by the user)
 
-37. CudaMDegrainN on the GPU covers `tr` 1 to 6, `thSAD2` = `thSAD` and pel 1 / 2 only; everything else is an error or, with
-   `cuda_cpu_fallback`, the CPU. DTL works with tr 12 (#33, #35, #40, #42, #56), a separate thSAD2 and often pel 4 (#35, #36), so
-   this step of his chain runs on the CPU. pel 4 alone is in TODO.md ("Other GPU filters"). Same for his vectors: with
+37. CudaMDegrainN (#33, #35, #36, #40, #42, #56): DONE 2026-12-30 for `tr` 7 to 12 on the GPU, bit-identical to MDegrainN; a
+   separate `thSAD2` / `thSADC2` ran on the GPU at tr 1 to 6 before (gpu.md said otherwise) and does so at 7 to 12. Open:
+   pel 4 (TODO.md, "Other GPU filters"), `limit` below 255, `tr` above 12. Same for his vectors: with
    the Vulkan backend CudaMAnalyse with predictor clips runs on the CPU only (known_issues.md, will not be fixed), and
-   CudaMAnalyseP has no predictor clips. First step: measure how much of his script's time these steps take.
+   CudaMAnalyseP has no predictor clips. Next step: measure how much of his script's time the remaining CPU steps take.
 38. Several vector clips combined per block (#13, #16, #21: his `MAverage`, mode 8 = keep the vector with the lowest SAD): the
    simple way to use hardware vectors or a second search next to MAnalyse. Alternative to item 12.
 39. Motion estimation through DirectX 12 (#11, #13) for AMD / Intel cards and Pascal. Tested as an experiment only

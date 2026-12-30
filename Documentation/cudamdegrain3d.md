@@ -131,7 +131,7 @@ chroma 0.1 to 0.9 dB lower) and cost a second vector search, so use the same vec
 
 Test: a clean 960x540 clip with added Gaussian noise. Luma PSNR and SSIM against the clean clip, mean over the frames
 whose window lies inside the clip. Vectors: pel 2, blksize 16, overlap 8, the same vectors for all filters.
-CudaMDegrainN at its best thSAD of 1.25 / 2 / 3 * 72 * sigma (tr 12: the CPU MDegrainN, because the GPU one stops at tr 10).
+CudaMDegrainN at its best thSAD of 1.25 / 2 / 3 * 72 * sigma (tr 12: the CPU MDegrainN; the GPU one had no tr 12 at that time).
 CudaBM3D with motion-compensated neighbours (`mc_interleaved=true`, ps_num 1, ps_range 1, block_step 2, bm_range 16,
 radius = tr, sigma = true sigma / 0.75).
 

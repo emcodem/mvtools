@@ -252,7 +252,7 @@ the result does not change. There is no per-call fallback parameter.
 | `CudaMRecalculate` | `MRecalculate` | Refinement search | normal vector clip |
 | `CudaMCompensate` | `MCompensate` | Block compensation | token frames |
 | `CudaMDegrain1..6` | `MDegrain1..6` | Degraining | token frames |
-| `CudaMDegrainN` | `MDegrainN` | as CudaMDegrain1..6, for `tr` 1 to 6 with `thSAD2` = `thSAD` and `thSADC2` = `thSADC` (the cases MDegrainN hands to MDegrain1..6) | token frames |
+| `CudaMDegrainN` | `MDegrainN` | as CudaMDegrain1..6, for `tr` 1 to 12, `thSAD2` / `thSADC2` included | token frames |
 | `CudaMFlowFps` | `MFlowFps` | Flow interpolation (`mask=2`) | token frames |
 | `CudaBM3D` | none (GPU only) | BM3D / V-BM3D denoising, see "CudaBM3D" below and [cudabm3d.md](cudabm3d.md) | token frames |
 | `CudaMDegrain3D` | none (GPU only) | Motion-compensated BM3D on `CudaMDegrainN`'s inputs, see "CudaMDegrain3D" below and [cudamdegrain3d.md](cudamdegrain3d.md) | token frames |
@@ -281,11 +281,11 @@ pixels; the picture stays on the device.
 
 Which filters accept a lite super:
 
-- `CudaMAnalyse`, `CudaMRecalculate`, `CudaMFlowFps`, `CudaMCompensate`, `CudaMDegrain1..6` and the CPU filters
-  `MAnalyse`, `MRecalculate`, `MFlowFps`, `MCompensate`, `MDegrain1..6`. Wherever they run on the CPU, they complete the
-  frame themselves (pel 4 included), bit-identical to the normal super.
-- `MFlow`, `MFlowInter`, `MFlowBlur`, `MBlockFps`, `MShow`, `MDegrainN` (the CPU class, i.e. `tr` above 6 or different
-  `thSAD2`) and `MFinest` stop with an error. Give them a super made with `MSuper`.
+- `CudaMAnalyse`, `CudaMRecalculate`, `CudaMFlowFps`, `CudaMCompensate`, `CudaMDegrain1..6`, `CudaMDegrainN` and the CPU
+  filters `MAnalyse`, `MRecalculate`, `MFlowFps`, `MCompensate`, `MDegrain1..6`, `MDegrainN`. Wherever they run
+  on the CPU, they complete the frame themselves (pel 4 included), bit-identical to the normal super.
+- `MFlow`, `MFlowInter`, `MFlowBlur`, `MBlockFps`, `MShow` and `MFinest` stop with an error. Give them a super made
+  with `MSuper`.
 
 ### CudaMAnalyse
 
@@ -448,7 +448,10 @@ The GPU path is used when all of these hold:
 - `limit` and `limitC` 255 (the default)
 - `lsb` and `out16` false. Since upstream 2.7.48 `lsb=true` is `out16=true` plus a conversion to stacked 8-bit, so it has
   no GPU path either; `out32` no longer exists
-- CudaMDegrainN: `tr` 1 to 6, `thSAD2` = `thSAD`, `thSADC2` = `thSADC`
+- CudaMDegrainN: `tr` 1 to 12. `thSAD2` and `thSADC2` may differ from `thSAD` and `thSADC`
+
+The output is bit-identical to the CPU filter's with the same vectors. Every reference frame (2 x `tr` of them) stays in
+GPU memory while it is needed; with `pel=2` each one takes about four times its picture size.
 
 The output is token frames; frames made on the CPU are uploaded.
 

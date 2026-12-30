@@ -858,14 +858,14 @@ MDegrainN::MDegrainN(
 
   //---------- end of functions
 
-  // GPU path (CudaMDegrainN with thSAD2 / thSADC2 differing from thSAD / thSADC; with equal ones tr 1..6 run as
-  // CudaMDegrain1..6): as MVDegrainX, tr 1 to 6 (the radii the degrain kernels have)
+  // GPU path (CudaMDegrainN with tr 7 to 12, or thSAD2 / thSADC2 differing from thSAD / thSADC; with equal ones tr 1..6
+  // run as CudaMDegrain1..6): as MVDegrainX, for the radii the degrain kernels have
   if (gpu_flag)
   {
     _gpu_hpad = nSuperHPad;
     _gpu_vpad = nSuperVPad;
     GpuCheck c("CudaMDegrainN", "MDegrainN");
-    c.need(_trad >= 1 && _trad <= MVCUDA_DEGRAIN_TR_MAX, "only tr 1 to 6")
+    c.need(_trad >= 1 && _trad <= MVCUDA_DEGRAIN_TR_MAX, "only tr 1 to 12")
       // as CudaMSuper (the super must have the clip's format), checked first so that the message names the format
       .need(vi.IsPlanar() && vi.IsYUV() && !vi.IsY(), "only planar YUV formats (no Y-only, no alpha)")
       .need(_super_lite, "the super clip must come from CudaMSuper")
@@ -974,7 +974,7 @@ int MDegrainN::gpu_regen(void *user, int frame, void *env, MvCudaTokenHeader *ou
   }
 }
 
-// Frame n on the GPU: the MDegrain1..6 kernel (radius up to MVCUDA_DEGRAIN_TR_MAX), the per-block weights computed here
+// Frame n on the GPU: the degrain kernel (radius up to MVCUDA_DEGRAIN_TR_MAX), the per-block weights computed here
 // exactly as the CPU path does (use_block_y / use_block_uv + norm_weights), 0 and the token in h, else the CPU path.
 // Vector clip k of the multi clip: even k = backward (isb) of radius k / 2 + 1, odd k = forward.
 int MDegrainN::gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, ::PVideoFrame *props_src)
@@ -983,7 +983,7 @@ int MDegrainN::gpu_make(int n, ::IScriptEnvironment *env, MvCudaTokenHeader &h, 
   GpuBackend &gpu = GpuBackend::instance();
   // the block table made on the device from the vector frames' finest level (no parse into the block objects), when the
   // library has it and the thresholds are in its exact range
-  bool dev_table = gpu.degrain_vec != nullptr && L <= 6;
+  bool dev_table = gpu.degrain_vec != nullptr;
   for (int k = 0; k < L * 2 && dev_table; ++k)
     dev_table = _mv_clip_arr[k]._thsad >= 0 && _mv_clip_arr[k]._thsad < MVCUDA_DEGRAIN_TH_MAX
       && _mv_clip_arr[k]._thsadc >= 0 && _mv_clip_arr[k]._thsadc < MVCUDA_DEGRAIN_TH_MAX;
