@@ -849,6 +849,8 @@ void PlaneOfBlocks::FetchPredictors(WorkingArea &workarea)
 template<typename pixel_t>
 void PlaneOfBlocks::Refine(WorkingArea &workarea)
 {
+  if (nSearchParam < 0) // pelsearch = -1: the best predictor as it is
+    return;
   // then, we refine, according to the search type
   switch (searchType) {
   case ONETIME:

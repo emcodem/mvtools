@@ -172,11 +172,13 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   if (search_coarse < 0 || search_coarse > 7)
     env->ThrowError("%s: search_coarse must be between 0 and 7", me);
   // MAnalyse: searchparam below 1 is 1, except for search 1 (n-step: 0 = no refine, also at the coarser levels);
-  // pelsearch 0 or less is pel
+  // pelsearch 0 is pel, -1 no search at the finest level
   const int search_param = std::max(searchparam, search == 1 ? 0 : 1);
   if (search_param == 0 && (search_coarse == 4 || search_coarse == 5))
     env->ThrowError("%s: searchparam 0 (search 1) needs search_coarse 0, 1, 2, 3, 6 or 7", me);
-  const int pel_search = pelsearch <= 0 ? sp.nPel : pelsearch;
+  if (pelsearch < -1)
+    env->ThrowError("%s: pelsearch must be -1 (no search at the finest level), 0 (pel) or above", me);
+  const int pel_search = pelsearch == 0 ? sp.nPel : pelsearch;
   if (search_param > 512 || pel_search > 512 || badrange < -512 || badrange > 512)
     env->ThrowError("%s: searchparam, pelsearch and badrange must be within -512..512", me);
 

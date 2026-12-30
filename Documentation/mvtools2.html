@@ -685,7 +685,8 @@ MDegrain1(super, bv, fv, thSAD=400)</pre>
         <var>searchparam</var> is an additional parameter (step, radius) for the coarse levels' search.
         It is applied on every coarse level, so its effective range at full resolution is roughly
         <var>searchparam</var> &times; 2^(levels&minus;1); the default 2 is not as small as it looks.
-        <var>pelsearch</var> is the radius parameter at finest (pel) level.
+        <var>pelsearch</var> is the radius parameter at finest (pel) level. 0: the value of pel. -1: no search at the finest level, every block
+        takes its best predictor there (e.g. to get only zero or global vectors out of a script with very low <var>pzero</var> / <var>pglobal</var>).
         Exception: with <var>search</var>=6 or 7 (pure horizontal/vertical) or with a single level, <var>search</var> and <var>searchparam</var> are used at all levels.
         Below are the possible values for the <var>search</var> and <var>search_coarse</var> type:
     </p>

@@ -530,7 +530,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     || nl > MVCUDA_MAX_LEVELS || !mvcuda_gn_geometry_ok(gp->blk_x, gp->blk_y, gp->overlap_x, gp->overlap_y)
     || gp->n_blk_x < 1 || gp->n_blk_y < 1 || gp->plevel < 0 || gp->plevel > 2
     || gp->search < 0 || gp->search > 7 || gp->search_coarse < 0 || gp->search_coarse > 7
-    || gp->pel_search < 1 || gp->search_param < 0 || (gp->search_param == 0 && (gp->search_coarse == 4 || gp->search_coarse == 5))
+    || (gp->pel_search < 1 && gp->pel_search != -1) || gp->search_param < 0 || (gp->search_param == 0 && (gp->search_coarse == 4 || gp->search_coarse == 5))
     || gp->pel_search > 512 || gp->search_param > 512
     || gp->bad_range < -512 || gp->bad_range > 512
     // field shift: +-pel / 2 at pel 2 / 4; the temporal candidate: single searches only
@@ -741,6 +741,11 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     // searchparam at the coarser levels
     a.st = l == 0 ? gp->search : gp->search_coarse;
     a.rad = l == 0 ? gp->pel_search : gp->search_param;
+    if (a.rad < 0) // pelsearch -1: no search around the best candidate (n-step with radius 0)
+    {
+      a.st = 1;
+      a.rad = 0;
+    }
     a.bsad = gp->bad_sad;
     a.brange = gp->bad_range;
     a.meander = gp->meander ? 1 : 0;

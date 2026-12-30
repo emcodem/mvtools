@@ -332,7 +332,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   const int user_type = ap->search_type ? ap->search_type : mvc_refine::S_EXHAUSTIVE;
   const int coarse_type = ap->search_type_coarse ? ap->search_type_coarse : mvc_refine::S_EXHAUSTIVE;
   if (sp->levels != ap->n_levels || ap->n_levels < 1 || ap->n_levels > MVCUDA_MAX_LEVELS
-    || ap->search_param < 1 || ap->pel_search < 1 || ap->n_blk_x < 1 || !mvc_refine::supported_type(user_type)
+    || ap->search_param < 1 || (ap->pel_search < 1 && ap->pel_search != -1) || ap->n_blk_x < 1 || !mvc_refine::supported_type(user_type)
     || !mvc_refine::supported_type(coarse_type)
     || ap->n_blk_y < 1 || ap->slice_threads < 1 || ap->plevel < 0 || ap->plevel > 2 || ap->blk_x > 32)
     return -4;
@@ -609,6 +609,11 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       a.bits = sp->bits_per_pixel;
       a.chroma_scale = ap->chroma_sad_scale;
       a.radius = (l == 0) ? ap->pel_search : ap->search_param;
+      if (a.radius < 0) // pelsearch -1: no search around the best predictor (as open_empty_window below)
+      {
+        a.search_type = mvc_refine::S_EXHAUSTIVE;
+        a.radius = 0;
+      }
       // GroupOfPlanes::SearchMVs: the finest level only with trymanyall, and never when it is the only level
       a.try_many = (ap->try_many && (l > 0 || (ap->try_many_all && nl > 1))) ? 1 : 0;
       static_assert(mvc_refine::S_EXHAUSTIVE == 8, "open_empty_window");

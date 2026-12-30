@@ -298,7 +298,7 @@ The GPU path is used when all of these hold:
 | `blksize` | up to 32 |
 | `levels` | up to 12 (counted levels) |
 | `search` | 0 to 7 |
-| `pelsearch` (finest level) | 1 to 24; 1 to 64 for `search=3` (exhaustive) |
+| `pelsearch` (finest level) | 1 to 24; 1 to 64 for `search=3` (exhaustive); -1: no search at the finest level, every block takes its best predictor there (CudaMAnalyseP too) |
 | `searchparam` (coarse levels, when there is more than one level) | 1 to 64 when the coarse levels search exhaustively (`search_coarse=3`, the default); 1 to 24 for the other coarse types and for `search=6` / `7` (horizontal / vertical, every level) |
 | `search_coarse` | 0 to 7 (upstream 2.7.48: search type of the coarse levels) |
 | `trymany`, `trymanyall` | true or false |

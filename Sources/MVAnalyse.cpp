@@ -462,8 +462,10 @@ MVAnalyse::MVAnalyse(
   }
   searchTypeCoarse = searchTypes[st_coarse]; // coarse levels' radius is searchparam (nSearchParam)
 
-  // not below value of 0 at finest level
-  nPelSearch = (_pelSearch <= 0) ? analysisData.nPel : _pelSearch;
+  // finest level: 0 = pel, -1 = no search around the best predictor
+  if (_pelSearch < -1)
+    env->ThrowError("MAnalyse: pelsearch must be -1 (no search at the finest level), 0 (pel) or above");
+  nPelSearch = (_pelSearch == 0) ? analysisData.nPel : _pelSearch;
 
 
   analysisData.nFlags = 0;

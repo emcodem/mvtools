@@ -2727,7 +2727,8 @@ struct Md3dArgs
                                      // admitted member (md_haar_any_thr / md_wiener_any for the other sizes)
     int athr;                        // adaptive_thr 0..2 of the hard-threshold pass (b2_athr, b2_aweight); full
                                      // group = min(nslots + 1, B2_KMAX); the Wiener pass ignores it
-    float thr0;                      // hard threshold of the group-mean slice m = 0 (sigma_spatial; = thr by default)
+    float thr0;                      // thr of the group-mean slice m = 0 (sigma_spatial; = thr by default), both passes
+    int centre_only;                 // 1: only member 0 (the reference block itself) is aggregated, 0: every member
 };
 
 groupshared float md_cd[B2_REFS * MD_CMAX]; // candidates: SSD
@@ -3217,14 +3218,15 @@ void md3d_filter<let STATS : bool>(int tid, int bx, int by, RWStructuredBuffer<f
             {
                 const int tkx = bx * 8 + (r & 7), tky = by * 2 + (r >> 3);
                 const int o = min(tky * s, a.height - 8) * a.stride + min(tkx * s, a.width - 8);
+                const int na = a.centre_only != 0 ? 1 : n; // members aggregated
                 float sum = 0.0f;
-                for (int m = 0; m < n; ++m)
+                for (int m = 0; m < na; ++m)
                     sum += b2_u[(rl * B2_KMAX + m) * B2_GSTR + row * 8 + k];
                 b2_acc(res_hi, res_lo, o + row * a.stride + k, sum);
                 if ((row == 0) & (k == 0))
                 {
                     float ws = 0.0f;
-                    for (int m = 0; m < n; ++m)
+                    for (int m = 0; m < na; ++m)
                         ws += b2_aweight(md_cg[r * MD_CMAX + md_gi[r * B2_KMAX + m]] / float(b2_cnt[rl]), a.athr, n,
                             min(a.nslots + 1, B2_KMAX));
                     b2_acc(res_hi, res_lo, o + plane, ws);
@@ -3287,7 +3289,7 @@ groupshared float md_ws[2];     // sum of g^2 per reference of the batch
 
 // 3rd dimension of reference rl of a Wiener batch at coefficient position pos: Haar-K of both groups, the noisy
 // coefficients times the gains of the ref coefficients, inverse; returns the sum of the squared gains
-float md_wiener<let K : int, let LOGK : int>(int rl, int pos, float sig)
+float md_wiener<let K : int, let LOGK : int>(int rl, int pos, float sig, float sig0)
 {
     float r[K], v[K];
     [ForceUnroll]
@@ -3298,13 +3300,13 @@ float md_wiener<let K : int, let LOGK : int>(int rl, int pos, float sig)
     }
     b2_haar_fwd<K, LOGK>(r);
     b2_haar_fwd<K, LOGK>(v);
-    const float s2 = sig * sig;
+    const float s2 = sig * sig, s20 = sig0 * sig0; // s20: the group-mean slice m = 0
     float gs = 0.0f;
     [ForceUnroll]
     for (int m = 0; m < K; ++m)
     {
         const float e = r[m] * r[m];
-        const float g = e / (e + s2);
+        const float g = e / (e + (m == 0 ? s20 : s2));
         v[m] *= g;
         gs += g * g;
     }
@@ -3316,7 +3318,7 @@ float md_wiener<let K : int, let LOGK : int>(int rl, int pos, float sig)
 }
 
 // md_wiener for a group of any size n <= B2_KMAX (b2_haar_any_fwd)
-float md_wiener_any(int rl, int pos, float sig, int n)
+float md_wiener_any(int rl, int pos, float sig, float sig0, int n)
 {
     float r[B2_KMAX], v[B2_KMAX];
     [ForceUnroll]
@@ -3327,7 +3329,7 @@ float md_wiener_any(int rl, int pos, float sig, int n)
     }
     b2_haar_any_fwd<B2_KMAX, 4>(r, n);
     b2_haar_any_fwd<B2_KMAX, 4>(v, n);
-    const float s2 = sig * sig;
+    const float s2 = sig * sig, s20 = sig0 * sig0; // s20: the group-mean slice m = 0
     float gs = 0.0f;
     [ForceUnroll]
     for (int m = 0; m < B2_KMAX; ++m)
@@ -3335,7 +3337,7 @@ float md_wiener_any(int rl, int pos, float sig, int n)
         if (m < n)
         {
             const float e = r[m] * r[m];
-            const float g = e / (e + s2);
+            const float g = e / (e + (m == 0 ? s20 : s2));
             v[m] *= g;
             gs += g * g;
         }
@@ -3411,17 +3413,17 @@ void md3d_wiener_filter(int tid, int bx, int by, RWStructuredBuffer<float> res_h
             const int n = md_n[b0 + rl];
             float gs = 0.0f;
             if (n > 0 && !b2_is_pow2(n))
-                gs = md_wiener_any(rl, pos, a.thr, n);
+                gs = md_wiener_any(rl, pos, a.thr, a.thr0, n);
             else if (n == 16)
-                gs = md_wiener<16, 4>(rl, pos, a.thr);
+                gs = md_wiener<16, 4>(rl, pos, a.thr, a.thr0);
             else if (n == 8)
-                gs = md_wiener<8, 3>(rl, pos, a.thr);
+                gs = md_wiener<8, 3>(rl, pos, a.thr, a.thr0);
             else if (n == 4)
-                gs = md_wiener<4, 2>(rl, pos, a.thr);
+                gs = md_wiener<4, 2>(rl, pos, a.thr, a.thr0);
             else if (n == 2)
-                gs = md_wiener<2, 1>(rl, pos, a.thr);
+                gs = md_wiener<2, 1>(rl, pos, a.thr, a.thr0);
             else if (n == 1)
-                gs = md_wiener<1, 0>(rl, pos, a.thr);
+                gs = md_wiener<1, 0>(rl, pos, a.thr, a.thr0);
             md_wg[tid] = gs;
         }
         GroupMemoryBarrierWithGroupSync();
@@ -3483,14 +3485,15 @@ void md3d_wiener_filter(int tid, int bx, int by, RWStructuredBuffer<float> res_h
             {
                 const int tkx = bx * 8 + (r & 7), tky = by * 2 + (r >> 3);
                 const int o = min(tky * s, a.height - 8) * a.stride + min(tkx * s, a.width - 8);
+                const int na = a.centre_only != 0 ? 1 : n; // members aggregated
                 float sum = 0.0f;
-                for (int m = 0; m < n; ++m)
+                for (int m = 0; m < na; ++m)
                     sum += b2_u[(MD_WNS + rl * B2_KMAX + m) * B2_GSTR + row * 8 + k];
                 b2_acc(res_hi, res_lo, o + row * a.stride + k, sum);
                 if ((row == 0) & (k == 0))
                 {
                     float ws = 0.0f;
-                    for (int m = 0; m < n; ++m)
+                    for (int m = 0; m < na; ++m)
                         ws += md_cg[r * MD_CMAX + md_gi[r * B2_KMAX + m]] / md_ws[rl];
                     b2_acc(res_hi, res_lo, o + plane, ws);
                 }

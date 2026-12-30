@@ -21,7 +21,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 46
+#define MVCUDA_API_VERSION 47
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -161,7 +161,7 @@ typedef struct
   int meander;                            // MAnalyse meander=true
   int bad_sad;                            // badSAD, already scaled
   int search_param;                       // exhaustive search radius at the coarse levels (searchparam), 1..64
-  int pel_search;                         // search radius at level 0 (pelsearch): 1..64 exhaustive, 1..24 other types
+  int pel_search;                         // search radius at level 0 (pelsearch): 1..64 exhaustive, 1..24 other types, -1 none
   int chroma_sad_scale;                   // effective chroma SAD scale (>0 shift right, <0 shift left)
   int slice_threads;                      // 1: single-slice CPU result; N: CPU result with N threads (see file)
   unsigned long long src_key, ref_key;    // ignored since API 16 (pictures are device frames, see mvcuda_frame_upload_keyed)
@@ -934,9 +934,10 @@ typedef struct
                       // 0: every admitted member
   int athr;           // adaptive_thr of the basic pass (as MvCudaBm3dParams; full group min(2 tr + 1, 16)); the
                       // final pass ignores it
-  float sigma_spatial[3]; // basic pass: sigma of the hard threshold on the group-mean slice of the 3rd-dimension
-                      // transform, Y, U, V (8-bit scale as sigma; the other slices use sigma / sigma_uv). Set it equal
-                      // to sigma for the classic rule; the final pass ignores it
+  float sigma_spatial[3]; // sigma of the group-mean slice of the 3rd-dimension transform (basic pass: its hard
+                      // threshold; final pass: its gains), Y, U, V (8-bit scale as sigma; the other slices use sigma /
+                      // sigma_uv). Set it equal to sigma for the classic rule
+  int centre_only;    // 1: only the filtered reference block itself is aggregated, 0: every member of the group
 } MvCudaMd3dParams;
 MVCUDA_API void *mvcuda_md3d_create(const MvCudaMd3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);
 MVCUDA_API void mvcuda_md3d_free(void *ctx);

@@ -61,7 +61,8 @@ namespace mvc_slang_bm3d
     int mode;                    // 0 filter, 1 filter + write the groups (grp), 2 write the groups only
     int pow2;                    // 1: groups cut to the largest power of two (before 2026-12-15), 0: every member
     int athr;                    // adaptive_thr 0..2 (hard-threshold pass; bm3d2.slang b2_athr)
-    float thr0;                  // hard threshold of the group-mean slice (sigma_spatial), float sample units; 0: thr
+    float thr0;                  // thr of the group-mean slice (sigma_spatial), float sample units; 0: thr
+    int centre_only;             // 1: only the reference block's own estimate is aggregated
   };
   // stats (or null), every md3d launcher: bm3d2_nstat 64-bit counters as for bm3d2 (the _s kernels; the estimates are the
   // same), with the meaning of bm3d2.slang md_stat_group

@@ -95,13 +95,13 @@ public:
   void remove_user();
 
   // Search configurations the GPU kernels implement (mvcuda_refine.cuh). type is a SearchType.h value. MAnalyse: p_fine is
-  // pelsearch (level 0), p_coarse is searchparam, coarse_type the search type of the coarse levels (search_coarse,
+  // pelsearch (level 0; -1: no search there), p_coarse is searchparam, coarse_type the search type of the coarse levels (search_coarse,
   // exhaustive by default; horizontal / vertical search every level with their own type); MRecalculate has one level,
   // p_fine = p_coarse = searchparam, n_levels = 1.
   static bool search_supported(int type, int p_fine, int p_coarse, int n_levels, int coarse_type = 8)
   {
     auto known = [](int t) { return t == 1 || t == 2 || t == 4 || t == 8 || t == 16 || t == 32 || t == 64 || t == 128; };
-    if (!known(type) || !known(coarse_type) || p_fine < 1 || p_coarse < 1)
+    if (!known(type) || !known(coarse_type) || (p_fine < 1 && p_fine != -1) || p_coarse < 1)
       return false;
     const bool horv = type == 64 || type == 128;
     const int level_type = horv ? type : coarse_type; // GroupOfPlanes::SearchMVs

@@ -660,8 +660,9 @@ namespace
         l.stride = stride;
         // basic: the hard threshold; final: the sigma of the gains, 0.5 * sigma (best on test clips)
         l.thr = (p_.wiener ? 0.5f : 2.7f) * (q == 0 ? p_.sigma : p_.sigma_uv[q - 1]) / 255.0f;
-        // basic pass: the hard threshold of the group-mean slice (sigma_spatial; 0: as thr)
-        l.thr0 = p_.wiener ? 0.0f : 2.7f * p_.sigma_spatial[q] / 255.0f;
+        // the same for the group-mean slice (sigma_spatial; 0: as thr)
+        l.thr0 = (p_.wiener ? 0.5f : 2.7f) * p_.sigma_spatial[q] / 255.0f;
+        l.centre_only = p_.centre_only;
         // luma: the admission of candidates; chroma: the chroma check of the luma group's members (0: none)
         l.thsad = static_cast<float>(q == 0 ? p_.thsad : p_.thsad_uv[q - 1]) / 255.0f;
         l.block_step = p_.block_step;

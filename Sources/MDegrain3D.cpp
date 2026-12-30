@@ -34,9 +34,12 @@
 //            members), MD3D_P_kept (basic pass only: 3-D coefficients kept by the hard threshold, of members * 64).
 //            The picture is the same as with stats = false. With the environment variable CUDAMD3D_LOG set, one line
 //            per frame and plane goes to stderr as well.
-//   sigma_spatial  basic pass: the sigma of the hard threshold on the group-mean slice of the 3rd-dimension transform
+//   sigma_spatial  the sigma of the hard threshold on the group-mean slice of the 3rd-dimension transform
 //            (the plain 2-D spectrum of the group average), per plane as sigma; the other slices keep sigma. Default
-//            sigma. A lower value keeps more spatial detail common to the members. The final pass ignores it.
+//            sigma. A lower value keeps more spatial detail common to the members. With ref: the sigma of the Wiener gains
+//            of that slice.
+//   centre_only  true: only the filtered reference block itself is written back (one estimate per reference), not the
+//            estimates of the other members of its group
 // Optional environment variable MVTOOLS_MD3D_DUMP=<folder>: writes the inputs of every frame (vector slots, reference
 // frame numbers, the uploaded block table) to <folder>\md3d_<n>.bin for test models.
 
@@ -68,7 +71,7 @@ namespace
   public:
     CudaMDegrain3D(PClip child, PClip super, PClip mvmulti, int tr, const float *sigma, int thsad, const int *thsadc,
       int thsadw, int nscd1, int nscd2, int block_step, int refine, int planes, PClip ref, bool stats, bool pow2,
-      int athr, const float *sigma_spatial, IScriptEnvironment *env)
+      int athr, const float *sigma_spatial, bool centre_only, IScriptEnvironment *env)
       : GenericVideoFilter(child), MVFilter(mvmulti, "CudaMDegrain3D", env, 1, 0, false), super_(super), ref_(ref),
         tr_(tr), stats_(stats)
     {
@@ -148,6 +151,7 @@ namespace
       p_.n_blk_x = nBlkX;
       p_.n_blk_y = nBlkY;
       p_.wiener = ref_ ? 1 : 0;
+      p_.centre_only = centre_only ? 1 : 0;
       GpuBackend &g = GpuBackend::instance();
       unsigned long long bytes = 0;
       ctx_ = g.md3d_create(&p_, &tf_, &bytes);
@@ -430,7 +434,7 @@ AVSValue __cdecl Create_CudaMDegrain3D(AVSValue args, void *, IScriptEnvironment
     thsadc[i] = args[13].AsInt((int)std::lround(cadm * sigma[1 + i]));
   if (thsadc[0] < 0)
     env->ThrowError("CudaMDegrain3D: thSADC must be 0 (no chroma check) or above.");
-  // sigma_spatial: the basic pass's threshold of the group-mean slice, per plane as sigma; not given: sigma
+  // sigma_spatial: the sigma of the group-mean slice, per plane as sigma; not given: sigma
   float sigma_spatial[3] = { sigma[0], sigma[1], sigma[2] };
   {
     const AVSValue &v = args[17];
@@ -454,5 +458,5 @@ AVSValue __cdecl Create_CudaMDegrain3D(AVSValue args, void *, IScriptEnvironment
     env->ThrowError("CudaMDegrain3D: the GPU library loaded has no statistics (\"stats\"); it is of another release.");
   return new CudaMDegrain3D(args[0].AsClip(), args[1].AsClip(), args[2].AsClip(), tr, sigma, thsad, thsadc,
     thsadw, nscd1, nscd2, block_step, refine, plane_mask[plane], args[12].Defined() ? args[12].AsClip() : PClip(), stats,
-    args[15].AsBool(false), athr, sigma_spatial, env);
+    args[15].AsBool(false), athr, sigma_spatial, args[18].AsBool(false), env);
 }
