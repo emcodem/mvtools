@@ -208,7 +208,8 @@ EXPERIMENTS.md.
    this step of his chain runs on the CPU. pel 4 alone is in TODO.md ("Other GPU filters"). Same for his vectors: with
    the Vulkan backend CudaMAnalyse with predictor clips runs on the CPU only (known_issues.md, will not be fixed).
    Measured 2026-12-30: the predictor clips are about 75 % of his chain. CudaMAnalyseP takes super_przero / super_prglobal
-   since 2026-12-30 (branch dtl-gn-predclips). Open: pglobal_coarse for the global clips' search; pel 4, tr above 6 and
+   since 2026-12-30 (branch dtl-gn-predclips): full chain at pel 4 457 -> 174 ms per frame, at pel 2 269 -> 158, with the
+   clips made on the GPU too 109 (RTX 5090). Open: pglobal_coarse for the global clips' search; pel 4, tr above 6 and
    thSAD2 in CudaMDegrainN; one predictor clip per delta with multi=true.
 38. Several vector clips combined per block (#13, #16, #21: his `MAverage`, mode 8 = keep the vector with the lowest SAD): the
    simple way to use hardware vectors or a second search next to MAnalyse. Alternative to item 12.
