@@ -281,11 +281,11 @@ pixels; the picture stays on the device.
 
 Which filters accept a lite super:
 
-- `CudaMAnalyse`, `CudaMRecalculate`, `CudaMFlowFps`, `CudaMCompensate`, `CudaMDegrain1..6` and the CPU filters
-  `MAnalyse`, `MRecalculate`, `MFlowFps`, `MCompensate`, `MDegrain1..6`. Wherever they run on the CPU, they complete the
-  frame themselves (pel 4 included), bit-identical to the normal super.
-- `MFlow`, `MFlowInter`, `MFlowBlur`, `MBlockFps`, `MShow`, `MDegrainN` (the CPU class, i.e. `tr` above 6 or different
-  `thSAD2`) and `MFinest` stop with an error. Give them a super made with `MSuper`.
+- `CudaMAnalyse`, `CudaMRecalculate`, `CudaMFlowFps`, `CudaMCompensate`, `CudaMDegrain1..6`, `CudaMDegrainN` and the CPU
+  filters `MAnalyse`, `MRecalculate`, `MFlowFps`, `MCompensate`, `MDegrain1..6`, `MDegrainN`. Wherever they run
+  on the CPU, they complete the frame themselves (pel 4 included), bit-identical to the normal super.
+- `MFlow`, `MFlowInter`, `MFlowBlur`, `MBlockFps`, `MShow` and `MFinest` stop with an error. Give them a super made
+  with `MSuper`.
 
 ### CudaMAnalyse
 
