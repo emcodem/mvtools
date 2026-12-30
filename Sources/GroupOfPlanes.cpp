@@ -292,7 +292,8 @@ void	GroupOfPlanes::RecalculateMVs(
   int    fieldShift,
   sad_t    thSAD,
   int    smooth,
-  bool meander)
+  bool meander,
+  bool tryMany)
 {
   nFlags |= flags;
 
@@ -325,7 +326,8 @@ void	GroupOfPlanes::RecalculateMVs(
     thSAD,
     divideExtra,
     smooth,
-    meander
+    meander,
+    tryMany
   );
 
   out += planes[0]->GetArraySize(divideExtra);

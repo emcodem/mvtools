@@ -117,7 +117,7 @@ public:
   void RecalculateMVs(MVClip & mvClip, MVFrame *_pSrcFrame, MVFrame *_pRefFrame, SearchType st,
     int stp, int _lambda, sad_t _lSAD, int _pennew,
     int flags, int *out, short * outfilebuf, int fieldShift, sad_t thSAD,
-    int _divideExtra, int smooth, bool meander);
+    int _divideExtra, int smooth, bool meander, bool _tryMany);
 
 
 private:

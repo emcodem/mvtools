@@ -38,7 +38,13 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
    `trymany` are in the generated QTGMC_gpu.avsi (checked in the releases of 2026-12-24 and 12-28). What his settings
    `RefineMotionSearch=5, RefineMotionRadius=50, search=4, searchparam=2, trymany=true, PNew=5` still lack on the GPU: radius 50
    (item 3) and trymany in MRecalculate (item 2).
-2. MRecalculate `trymany` (#16): CPU first, then GPU; bit-exact vs CPU. MRecalculate has none today.
+2. MRecalculate `trymany` (#16): CPU DONE 2026-12-30 (branch dtl-recalc-trymany), GPU open (CudaMRecalculate refuses it or uses
+   the CPU with `cuda_cpu_fallback`). Starts: the interpolated / nearest vector, then the 4 old vectors around the block,
+   equal ones once, lowest cost wins (definition: mvtools2.html, MRecalculate). Made for a kernel: a block needs only the
+   old vector field, and the result does not depend on the slices (`lambda` is 0 only in the first row of the frame, not of
+   every slice as without `trymany`). Measured (profile\night1230\recalctm):
+   compensation +0.4 to +1.2 dB at 1.6 to 2 x the filter's CPU time with hex 2; UMH 8 alone +0.5 to +1.5 dB at 2.4 to 2.8 x;
+   UMH 24 alone, which the GPU has, is about as good as UMH 8 + trymany or better on 5 of 6 clips.
 3. UMH / hex radius above 24 on the GPU classic search: `max_param()` (`Sources/cuda/mvcuda_refine.cuh`) caps hex / UMH
    at 24 (exhaustive 64), above that the filter runs on the CPU (exact, not faster). The cap comes from the one-batch
    candidate list (`MAX_BATCH = 160`; UMH radius 50 needs 292). Exact fix: emit the list in CPU order and flush every
