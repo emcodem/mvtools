@@ -1,5 +1,7 @@
 Change log
 - Unreleased (GPU, review fixes)
+  - Add: CudaMDegrainN: tr 7 to 12 on the GPU, also with thSAD2 / thSADC2 different from thSAD / thSADC. Before, tr above 6
+    was an error, or ran on the CPU with cuda_cpu_fallback = true. The output is the same as MDegrainN's.
   - Add: CudaMDegrain3D: centre_only=true writes back only the filtered reference block, not the estimates of the other
     members of its group. sigma_spatial now works in the final pass (ref) too; before, it was ignored there.
   - Add: MAnalyse, CudaMAnalyse, CudaMAnalyseP: pelsearch=-1 = no search at the finest level. Before, -1 meant the value of

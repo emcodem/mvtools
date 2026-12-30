@@ -17,7 +17,7 @@ namespace mvc_slang_comp
     int win0, win1, active, maxv, nbx, nby, ov, planes;
     const void *src, *fill, *up;
     void *dst;
-    const void *ref[12], *sub[12];
+    const void *ref[24], *sub[24];
   };
 
   // the pel-2 sub-pel planes of one frame
@@ -29,12 +29,12 @@ namespace mvc_slang_comp
     void *dst;
   };
 
-  // the degrain block table of radius L (1..6) from the vector data, written at the start of up (one thread per block;
+  // the degrain block table of radius L (1..12) from the vector data, written at the start of up (one thread per block;
   // clip c: backward radius c + 1 for c < L, then forward; voff[c] word offset of its vectors in up, -1 not usable)
   struct DtabLaunch
   {
     int L, nb;
-    int voff[12], th[12], thc[12];
+    int voff[24], th[24], thc[24];
     void *up;
   };
 

@@ -21,7 +21,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 47
+#define MVCUDA_API_VERSION 48
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -680,13 +680,13 @@ MVCUDA_API void mvcuda_nnedi3_free(void *net);
 MVCUDA_API int mvcuda_nnedi3(void *net, unsigned long long src, int field_n, int plane_mask, const int val_min[3],
   const int val_max[3], unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
-// ---- MCompensate / MDegrain1..6 on device frames (8 to 16 bit, pel 1 or 2, levels 1 super), see mvcuda_comp.cu --------
+// ---- MCompensate / MDegrain1..6 / N on device frames (8 to 16 bit, pel 1 or 2, levels 1 super), see mvcuda_comp.cu --------
 // The pictures are device frames (tokens). The pel-1 super frame is the picture with replicated edges, read through
 // clamped coordinates; the pel-2 one (sharp = 2) adds the three Wiener sub-pel planes of the padded picture, made once per
 // device frame and kept with it (mvc::frame_subpel). Per-block tables are made by the host with mvtools' own code
 // (vectors, usable flags, weights).
-#define MVCUDA_MAX_DEGRAIN 10 // array size of MvCudaDegrainVectors (API layout since API 34); not the supported radius
-#define MVCUDA_DEGRAIN_TR_MAX 6 // largest radius the degrain kernels have (CudaMDegrain1..6, CudaMDegrainN tr 1 to 6)
+#define MVCUDA_MAX_DEGRAIN 12 // array size of MvCudaDegrainVectors (part of the API layout)
+#define MVCUDA_DEGRAIN_TR_MAX 12 // largest radius the degrain kernels have (CudaMDegrainN tr 1 to 12)
 typedef struct
 {
   int blk_x, blk_y, ov_x, ov_y;  // luma block size and overlap
@@ -704,7 +704,7 @@ typedef struct
 MVCUDA_API int mvcuda_compensate(const MvCudaBlockGeom *g, unsigned long long src, unsigned long long ref, unsigned long long fill,
   const int *blocks, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
-// MDegrain<level> (level 1..6): ref_b[k] / ref_f[k] the backward / forward reference of radius k + 1. blocks =
+// MDegrain<level> (level 1..MVCUDA_DEGRAIN_TR_MAX): ref_b[k] / ref_f[k] the backward / forward reference of radius k + 1. blocks =
 // 4 * level + 2 * (1 + 2 * level) ints per block: for each k the backward vector x, y and the forward vector x, y (luma, pel
 // units), then the normalised weights WSrc, WRefB[0 .. level - 1], WRefF[0 .. level - 1] for luma and the same for chroma
 // (MVDegrainX::use_block_y / use_block_uv + norm_weights). plane_mask bit p: plane p is degrained, else copied from src.

@@ -1,11 +1,12 @@
-// MCompensate / MDegrain1..6 kernels in Slang (k_cb_*) and the pel-2 sub-pel planes of a frame (k_cb_subpel_*),
+// MCompensate / MDegrain kernels in Slang (k_cb_*) and the pel-2 sub-pel planes of a frame (k_cb_subpel_*),
 // bit-exact with the CPU filters (host side: Sources/cuda/mvcuda_comp.cu).
 //
 // Frames are one buffer each, read as 32-bit words (samples uint8_t or uint16_t, W16), planes at sample offsets
 // (plane 0 at 0, all frames of a call share the layout); the sub-pel planes of a reference are one buffer with 9 planes
 // at sample offsets. The block table and the overlap windows (int16) share one upload buffer, read as words too. Entry
 // points per mode: compensate (one reference) or degrain of radius L (2 L references), per pel (1, 2) and sample type;
-// the reference loops are unrolled, so each reference is a buffer parameter of its own.
+// the reference loops are unrolled, so each reference is a buffer parameter of its own. Larger radii (up to 12) share one
+// entry point per pel and sample type (k_cb_dn_*): the radius is a run-time value and the references are buffer tables.
 
 import mvc_common;
 
@@ -104,8 +105,16 @@ int int16_at(RoBuf<uint> b, int e)
 int mv_to_chroma(int v, int lg) { return (v + ((1 << lg) >> 1) - ((v < 0 && lg != 0) ? 1 : 0)) >> lg; }
 int pos_to_chroma(int blockpos, int v, int lg) { return (blockpos >> lg) + mv_to_chroma(v, lg); }
 
-// the reference frames and their sub-pel planes of one call (refs[r], subs[r]); r is a constant after unrolling
-struct Refs
+// the reference frames (ref) and their sub-pel planes (sub) of one call; radius: of a degrain call with a run-time radius
+interface IRefs
+{
+    RoBuf<uint> ref(int r);
+    RoBuf<uint> sub(int r);
+    int radius();
+}
+
+// as single buffer parameters; r is a constant after unrolling
+struct Refs : IRefs
 {
     RoBuf<uint> r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11;
     RoBuf<uint> s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;
@@ -119,6 +128,28 @@ struct Refs
         return r == 0 ? s0 : r == 1 ? s1 : r == 2 ? s2 : r == 3 ? s3 : r == 4 ? s4 : r == 5 ? s5 : r == 6 ? s6 :
                r == 7 ? s7 : r == 8 ? s8 : r == 9 ? s9 : r == 10 ? s10 : s11;
     }
+    int radius() { return 0; } // (a compile-time value there)
+}
+
+static const int DN_REFS = 24; // 2 * the largest radius
+
+// as buffer tables, r is a run-time value; the count of the tables is 2 * radius
+struct RefsTab : IRefs
+{
+    BufTab<uint, DN_REFS> r, s;
+    static RoBuf<uint> entry(BufTab<uint, DN_REFS> t, int k)
+    {
+#if defined(MVG_BUF_ADDR)
+        RoBuf<uint> b;
+        b.a = t.p[k];
+        return b;
+#else
+        return t.p[k];
+#endif
+    }
+    RoBuf<uint> ref(int k) { return entry(r, k); }
+    RoBuf<uint> sub(int k) { return entry(s, k); }
+    int radius() { return r.n >> 1; }
 }
 
 // clamped sample (x, y) of a plane
@@ -130,7 +161,7 @@ int px<let W16 : bool>(RoBuf<uint> b, Plane pl, int x, int y)
 }
 
 // sample (i, j) of the reference block that starts at (X, Y) (plane coordinates in 1 / PEL units) of reference r
-int ref_at<let W16 : bool, let PEL : int>(CompArgs a, Refs R, int r, int p, Plane pl, int X, int Y, int i, int j)
+int ref_at<let W16 : bool, let PEL : int, RT : IRefs>(CompArgs a, RT R, int r, int p, Plane pl, int X, int Y, int i, int j)
 {
     if (PEL == 1)
         return px<W16>(R.ref(r), pl, X + i, Y + j);
@@ -145,7 +176,7 @@ int ref_at<let W16 : bool, let PEL : int>(CompArgs a, Refs R, int r, int p, Plan
 }
 
 // ref_at for samples i0 .. i0 + 3: one 4-sample load where none of them needs the clamp, else ref_at per sample
-void ref4<let W16 : bool, let PEL : int>(CompArgs a, Refs R, int r, int p, Plane pl, int X, int Y, int i0, int j,
+void ref4<let W16 : bool, let PEL : int, RT : IRefs>(CompArgs a, RT R, int r, int p, Plane pl, int X, int Y, int i0, int j,
     out int v[4])
 {
     int e = -1, kind = 0; // kind 0: frame, 1: sub-pel planes
@@ -171,7 +202,7 @@ void ref4<let W16 : bool, let PEL : int>(CompArgs a, Refs R, int r, int p, Plane
     }
     [ForceUnroll]
     for (int k = 0; k < 4; k++)
-        v[k] = ref_at<W16, PEL>(a, R, r, p, pl, X, Y, i0 + k, j);
+        v[k] = ref_at<W16, PEL, RT>(a, R, r, p, pl, X, Y, i0 + k, j);
 }
 
 // the blocks along one axis covering coordinate v (>= 0): [b0, b1]; a power-of-two step (the usual case) shifts
@@ -199,8 +230,8 @@ int window_index(int bx, int by, int nbx, int nby)
 }
 
 // the value of block b (word offset in up) at block sample (i, j), plane sample (x, y): compensate (MODE 0) or degrain
-// of radius L
-int block_value<let W16 : bool, let MODE : int, let PEL : int, let L : int>(CompArgs a, Refs R,
+// of radius L (0: the run-time radius of R)
+int block_value<let W16 : bool, let MODE : int, let PEL : int, let L : int, RT : IRefs>(CompArgs a, RT R,
     RoBuf<uint> src, RoBuf<uint> up, int b, int bx, int by, int p, Plane pl, int x, int y, int i,
     int j)
 {
@@ -208,9 +239,23 @@ int block_value<let W16 : bool, let MODE : int, let PEL : int, let L : int>(Comp
     if (MODE == 0)
     {
         if (up[b + 2] != 0)
-            return ref_at<W16, PEL>(a, R, 0, p, pl, pos_to_chroma(lx, int(up[b]), pl.lgx),
+            return ref_at<W16, PEL, RT>(a, R, 0, p, pl, pos_to_chroma(lx, int(up[b]), pl.lgx),
                 pos_to_chroma(ly, int(up[b + 1]), pl.lgy), i, j);
         return sample<W16>(src, pl.off + y * pl.w + x);
+    }
+    if (L == 0)
+    {
+        const int n = R.radius(), wn = b + 4 * n + (p == 0 ? 0 : 1 + 2 * n);
+        int sn = sample<W16>(src, pl.off + y * pl.w + x) * int(up[wn]);
+        for (int r = 0; r < 2 * n; r++)
+        {
+            // r: backward (even) / forward (odd) reference of radius r / 2 + 1; one of weight 0 adds nothing
+            const int wr = int(up[wn + 1 + (r >> 1) + ((r & 1) != 0 ? n : 0)]);
+            if (wr != 0)
+                sn += wr * ref_at<W16, PEL, RT>(a, R, r, p, pl, pos_to_chroma(lx, int(up[b + 2 * r]), pl.lgx),
+                    pos_to_chroma(ly, int(up[b + 2 * r + 1]), pl.lgy), i, j);
+        }
+        return (sn + 128) >> 8;
     }
     const int w = b + 4 * L + (p == 0 ? 0 : 1 + 2 * L); // WSrc, WRefB[L], WRefF[L]
     int s = sample<W16>(src, pl.off + y * pl.w + x) * int(up[w]);
@@ -218,9 +263,9 @@ int block_value<let W16 : bool, let MODE : int, let PEL : int, let L : int>(Comp
     for (int k = 0; k < L; k++)
     {
         const int mv = b + 4 * k;
-        const int rb = ref_at<W16, PEL>(a, R, 2 * k, p, pl, pos_to_chroma(lx, int(up[mv]), pl.lgx),
+        const int rb = ref_at<W16, PEL, RT>(a, R, 2 * k, p, pl, pos_to_chroma(lx, int(up[mv]), pl.lgx),
             pos_to_chroma(ly, int(up[mv + 1]), pl.lgy), i, j);
-        const int rf = ref_at<W16, PEL>(a, R, 2 * k + 1, p, pl, pos_to_chroma(lx, int(up[mv + 2]), pl.lgx),
+        const int rf = ref_at<W16, PEL, RT>(a, R, 2 * k + 1, p, pl, pos_to_chroma(lx, int(up[mv + 2]), pl.lgx),
             pos_to_chroma(ly, int(up[mv + 3]), pl.lgy), i, j);
         s += rf * int(up[w + 1 + L + k]) + rb * int(up[w + 1 + k]);
     }
@@ -228,14 +273,14 @@ int block_value<let W16 : bool, let MODE : int, let PEL : int, let L : int>(Comp
 }
 
 // block_value for the 4 samples of block row j from block sample i0 on, sv = their source samples
-void block_value4<let W16 : bool, let MODE : int, let PEL : int, let L : int>(CompArgs a, Refs R,
+void block_value4<let W16 : bool, let MODE : int, let PEL : int, let L : int, RT : IRefs>(CompArgs a, RT R,
     RoBuf<uint> up, int b, int bx, int by, int p, Plane pl, int sv[4], int i0, int j, out int v[4])
 {
     const int lx = bx * a.lstep_x * PEL, ly = by * a.lstep_y * PEL;
     if (MODE == 0)
     {
         if (up[b + 2] != 0)
-            ref4<W16, PEL>(a, R, 0, p, pl, pos_to_chroma(lx, int(up[b]), pl.lgx), pos_to_chroma(ly, int(up[b + 1]), pl.lgy),
+            ref4<W16, PEL, RT>(a, R, 0, p, pl, pos_to_chroma(lx, int(up[b]), pl.lgx), pos_to_chroma(ly, int(up[b + 1]), pl.lgy),
                 i0, j, v);
         else
         {
@@ -243,6 +288,32 @@ void block_value4<let W16 : bool, let MODE : int, let PEL : int, let L : int>(Co
             for (int k = 0; k < 4; k++)
                 v[k] = sv[k];
         }
+        return;
+    }
+    if (L == 0)
+    {
+        // as in block_value
+        const int n = R.radius(), wn = b + 4 * n + (p == 0 ? 0 : 1 + 2 * n);
+        const int w0 = int(up[wn]);
+        int sn[4];
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            sn[k] = sv[k] * w0;
+        for (int r = 0; r < 2 * n; r++)
+        {
+            const int wr = int(up[wn + 1 + (r >> 1) + ((r & 1) != 0 ? n : 0)]);
+            if (wr == 0)
+                continue;
+            int rv[4];
+            ref4<W16, PEL, RT>(a, R, r, p, pl, pos_to_chroma(lx, int(up[b + 2 * r]), pl.lgx),
+                pos_to_chroma(ly, int(up[b + 2 * r + 1]), pl.lgy), i0, j, rv);
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+                sn[k] += rv[k] * wr;
+        }
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            v[k] = (sn[k] + 128) >> 8;
         return;
     }
     const int w = b + 4 * L + (p == 0 ? 0 : 1 + 2 * L);
@@ -256,9 +327,9 @@ void block_value4<let W16 : bool, let MODE : int, let PEL : int, let L : int>(Co
     {
         const int mv = b + 4 * m;
         int rb[4], rf[4];
-        ref4<W16, PEL>(a, R, 2 * m, p, pl, pos_to_chroma(lx, int(up[mv]), pl.lgx), pos_to_chroma(ly, int(up[mv + 1]), pl.lgy),
+        ref4<W16, PEL, RT>(a, R, 2 * m, p, pl, pos_to_chroma(lx, int(up[mv]), pl.lgx), pos_to_chroma(ly, int(up[mv + 1]), pl.lgy),
             i0, j, rb);
-        ref4<W16, PEL>(a, R, 2 * m + 1, p, pl, pos_to_chroma(lx, int(up[mv + 2]), pl.lgx),
+        ref4<W16, PEL, RT>(a, R, 2 * m + 1, p, pl, pos_to_chroma(lx, int(up[mv + 2]), pl.lgx),
             pos_to_chroma(ly, int(up[mv + 3]), pl.lgy), i0, j, rf);
         const int wb = int(up[w + 1 + m]), wf = int(up[w + 1 + L + m]);
         [ForceUnroll]
@@ -292,7 +363,7 @@ int ov_add<let W16 : bool>(int acc, int v, int wv)
 
 static const int BLK_NT = 128;
 
-void blocks_px<let W16 : bool, let MODE : int, let PEL : int, let L : int, T : __BuiltinIntegerType>(CompArgs a, Refs R,
+void blocks_px<let W16 : bool, let MODE : int, let PEL : int, let L : int, T : __BuiltinIntegerType, RT : IRefs>(CompArgs a, RT R,
     RoBuf<uint> src, RoBuf<uint> fill, RoBuf<uint> up, RwBuf<T> dst, int p,
     Plane pl, int x, int y)
 {
@@ -302,7 +373,7 @@ void blocks_px<let W16 : bool, let MODE : int, let PEL : int, let L : int, T : _
         dst[di] = __intCast<T>(sample<W16>(fill, di));
         return;
     }
-    const int stride = MODE == 0 ? 3 : 4 * L + 2 * (1 + 2 * L);
+    const int stride = MODE == 0 ? 3 : L == 0 ? 8 * R.radius() + 2 : 4 * L + 2 * (1 + 2 * L);
     int bx0, bx1, by0, by1;
     cover(x, pl.sx, pl.bw, a.nbx, bx0, bx1);
     cover(y, pl.sy, pl.bh, a.nby, by0, by1);
@@ -314,7 +385,7 @@ void blocks_px<let W16 : bool, let MODE : int, let PEL : int, let L : int, T : _
             if (i < 0 || i >= pl.bw || j < 0 || j >= pl.bh)
                 continue;
             const int b = a.boff + stride * (by * a.nbx + bx);
-            const int v = block_value<W16, MODE, PEL, L>(a, R, src, up, b, bx, by, p, pl, x, y, i, j);
+            const int v = block_value<W16, MODE, PEL, L, RT>(a, R, src, up, b, bx, by, p, pl, x, y, i, j);
             if (a.ov != 0)
                 acc = ov_add<W16>(acc, v, int16_at(up, pl.win + window_index(bx, by, a.nbx, a.nby) * pl.bw * pl.bh + j * pl.bw + i));
             else
@@ -325,8 +396,8 @@ void blocks_px<let W16 : bool, let MODE : int, let PEL : int, let L : int, T : _
 
 // 4 neighbouring samples per thread (BLK_NT threads per block, block row y, plane z): with block steps and sizes that
 // are multiples of 4 the 4 are covered by the same blocks; other planes and the edges take blocks_px per sample
-void blocks_body<let W16 : bool, let MODE : int, let PEL : int, let L : int, T : __BuiltinIntegerType>(uint3 gt,
-    uint3 gid, CompArgs a, Refs R, RoBuf<uint> src, RoBuf<uint> fill, RoBuf<uint> up,
+void blocks_body<let W16 : bool, let MODE : int, let PEL : int, let L : int, T : __BuiltinIntegerType, RT : IRefs>(uint3 gt,
+    uint3 gid, CompArgs a, RT R, RoBuf<uint> src, RoBuf<uint> fill, RoBuf<uint> up,
     RwBuf<T> dst)
 {
     const int x0 = (int(gid.x) * BLK_NT + int(gt.x)) * 4, y = int(gid.y), p = int(gid.z);
@@ -336,10 +407,10 @@ void blocks_body<let W16 : bool, let MODE : int, let PEL : int, let L : int, T :
     if (!pl.active || !pl.grp4 || x0 + 4 > pl.wb || x0 + 4 > pl.w || y >= pl.hb)
     {
         for (int k = 0; k < 4 && x0 + k < pl.w; k++)
-            blocks_px<W16, MODE, PEL, L>(a, R, src, fill, up, dst, p, pl, x0 + k, y);
+            blocks_px<W16, MODE, PEL, L, T, RT>(a, R, src, fill, up, dst, p, pl, x0 + k, y);
         return;
     }
-    const int stride = MODE == 0 ? 3 : 4 * L + 2 * (1 + 2 * L);
+    const int stride = MODE == 0 ? 3 : L == 0 ? 8 * R.radius() + 2 : 4 * L + 2 * (1 + 2 * L);
     int bx0, bx1, by0, by1;
     cover(x0, pl.sx, pl.bw, a.nbx, bx0, bx1);
     cover(y, pl.sy, pl.bh, a.nby, by0, by1);
@@ -363,7 +434,7 @@ void blocks_body<let W16 : bool, let MODE : int, let PEL : int, let L : int, T :
                 continue;
             const int b = brow + stride * bx;
             int v[4];
-            block_value4<W16, MODE, PEL, L>(a, R, up, b, bx, by, p, pl, sv, i0, j, v);
+            block_value4<W16, MODE, PEL, L, RT>(a, R, up, b, bx, by, p, pl, sv, i0, j, v);
             if (a.ov != 0)
             {
                 // the 4 window weights: 8 bytes, aligned (window offsets and j * bw + i0 are multiples of 4 samples)
@@ -421,7 +492,8 @@ void blocks_body<let W16 : bool, let MODE : int, let PEL : int, let L : int, T :
         dst[d + k] = __intCast<T>(r[k]);
 }
 
-// entry points: k_cb_<mode>_p<pel>_<type>, mode c (compensate) or d1 .. d6 (degrain radius)
+// entry points: k_cb_<mode>_p<pel>_<type>, mode c (compensate), d1 .. d6 (degrain radius) or dn (any radius
+// up to 12)
 #define CB_ENTRY_C(PEL, T, W16, SFX)                                                                                   \
 [shader("compute")]                                                                                                   \
 [numthreads(BLK_NT, 1, 1)]                                                                                            \
@@ -430,7 +502,7 @@ void k_cb_c_p##PEL##_##SFX(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, 
     uniform RwBuf<T> dst, uniform RoBuf<uint> r0, uniform RoBuf<uint> s0)          \
 {                                                                                                                     \
     Refs R = { r0, r0, r0, r0, r0, r0, r0, r0, r0, r0, r0, r0, s0, s0, s0, s0, s0, s0, s0, s0, s0, s0, s0, s0 };      \
-    blocks_body<W16, 0, PEL, 1>(gt, gid, a, R, src, fill, up, dst);                                                   \
+    blocks_body<W16, 0, PEL, 1, T, Refs>(gt, gid, a, R, src, fill, up, dst);                                                   \
 }
 
 #define CB_PARAMS_1 uniform RoBuf<uint> r0, uniform RoBuf<uint> r1, uniform RoBuf<uint> s0, uniform RoBuf<uint> s1
@@ -454,7 +526,18 @@ void k_cb_d##L##_p##PEL##_##SFX(uint3 gt : SV_GroupThreadID, uint3 gid : SV_Grou
     uniform RwBuf<T> dst, CB_PARAMS_##L)                                                                 \
 {                                                                                                                     \
     Refs R = { CB_REFS_##L };                                                                                         \
-    blocks_body<W16, 1, PEL, L>(gt, gid, a, R, src, fill, up, dst);                                                   \
+    blocks_body<W16, 1, PEL, L, T, Refs>(gt, gid, a, R, src, fill, up, dst);                                                   \
+}
+
+#define CB_ENTRY_DN(PEL, T, W16, SFX)                                                                                  \
+[shader("compute")]                                                                                                   \
+[numthreads(BLK_NT, 1, 1)]                                                                                            \
+void k_cb_dn_p##PEL##_##SFX(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform CompArgs a,                  \
+    uniform RoBuf<uint> src, uniform RoBuf<uint> fill, uniform RoBuf<uint> up, uniform RwBuf<T> dst,                  \
+    uniform BufTab<uint, DN_REFS> r, uniform BufTab<uint, DN_REFS> s)                                                 \
+{                                                                                                                     \
+    RefsTab R = { r, s };                                                                                             \
+    blocks_body<W16, 1, PEL, 0, T, RefsTab>(gt, gid, a, R, src, fill, up, dst);                                       \
 }
 
 #define CB_ENTRIES(PEL, T, W16, SFX)                                                                                   \
@@ -464,7 +547,8 @@ void k_cb_d##L##_p##PEL##_##SFX(uint3 gt : SV_GroupThreadID, uint3 gid : SV_Grou
     CB_ENTRY_D(3, PEL, T, W16, SFX)                                                                                    \
     CB_ENTRY_D(4, PEL, T, W16, SFX)                                                                                    \
     CB_ENTRY_D(5, PEL, T, W16, SFX)                                                                                    \
-    CB_ENTRY_D(6, PEL, T, W16, SFX)
+    CB_ENTRY_D(6, PEL, T, W16, SFX)                                                                                   \
+    CB_ENTRY_DN(PEL, T, W16, SFX)
 
 CB_ENTRIES(1, uint8_t, false, u8)
 CB_ENTRIES(2, uint8_t, false, u8)
@@ -559,6 +643,58 @@ DTAB_ENTRY(3)
 DTAB_ENTRY(4)
 DTAB_ENTRY(5)
 DTAB_ENTRY(6)
+
+// the same for a run-time radius L up to 12 (the table the dn entries read)
+struct DtabNArgs
+{
+    int nb, L;
+    int voff[DN_REFS];
+    int th[DN_REFS], thc[DN_REFS];
+};
+
+[shader("compute")]
+[numthreads(DTAB_NT, 1, 1)]
+void k_cb_dtabn(uint3 tid : SV_DispatchThreadID, uniform ValBlock<DtabNArgs> a, uniform RwBuf<uint> up)
+{
+    const int i = int(tid.x);
+    if (i >= a.nb)
+        return;
+    const int L = a.L, o = (8 * L + 2) * i;
+    int wy[DN_REFS], wc[DN_REFS];
+    int sumy = 1 + 256, sumc = 1 + 256;
+    for (int c = 0; c < 2 * L; c++)
+    {
+        int x = 0, y = 0;
+        wy[c] = 0;
+        wc[c] = 0;
+        if (a.voff[c] >= 0)
+        {
+            const int v = a.voff[c] + 3 * i;
+            x = int(up[v]);
+            y = int(up[v + 1]);
+            const int s = int(up[v + 2]);
+            wy[c] = degrain_weight(a.th[c], s);
+            wc[c] = degrain_weight(a.thc[c], s);
+        }
+        sumy += wy[c];
+        sumc += wc[c];
+        const int e = o + 4 * (c < L ? c : c - L) + (c < L ? 0 : 2);
+        up[e] = uint(x);
+        up[e + 1] = uint(y);
+    }
+    const int oy = o + 4 * L, oc = oy + 1 + 2 * L;
+    int srcy = 256, srcc = 256;
+    for (int c = 0; c < 2 * L; c++)
+    {
+        const int ny = wy[c] * 256 / sumy, nc = wc[c] * 256 / sumc;
+        srcy -= ny;
+        srcc -= nc;
+        up[oy + 1 + c] = uint(ny);
+        up[oc + 1 + c] = uint(nc);
+    }
+    up[oy] = uint(srcy);
+    up[oc] = uint(srcc);
+}
 
 // ---- pel-2 sub-pel planes (MSuper sharp = 2: HorizontalWiener / VerticalWiener over the padded plane) ---------------
 struct SubArgs

@@ -25,11 +25,15 @@ namespace mvc_slang_comp
 
 #define CB_K(m, p, t) MVG_KERNEL(k_cb_##m##_p##p##_##t)
 #define CB_ROW(p, t) { CB_K(c, p, t), CB_K(d1, p, t), CB_K(d2, p, t), CB_K(d3, p, t), CB_K(d4, p, t), CB_K(d5, p, t), \
-    CB_K(d6, p, t) }
+    CB_K(d6, p, t), CB_K(dn, p, t) }
+
+  constexpr int UNROLLED_TR = 6;     // radii with entry points of their own; larger ones run the dn / dtabn entries
+  constexpr int DN_REFS = 24;        // comp.slang DN_REFS
+  constexpr int DN_TR = DN_REFS / 2; // the largest radius
 
   bool blocks(dim3 g, dim3 b, cudaStream_t st, const BlocksLaunch &l)
   {
-    if ((l.pel != 1 && l.pel != 2) || (l.esize != 1 && l.esize != 2) || l.L < 1 || l.L > 6 || (l.mode == 0 && l.L != 1))
+    if ((l.pel != 1 && l.pel != 2) || (l.esize != 1 && l.esize != 2) || l.L < 1 || l.L > DN_TR || (l.mode == 0 && l.L != 1))
       return false;
     CompArgsArg ca;
     ca.w = l.w;
@@ -67,7 +71,10 @@ namespace mvc_slang_comp
     static const char *const sn[12] = { "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11" };
     // reference parameters: compensate r0, s0; degrain radius L: r0, r1, s0, s1, r2, r3, s2, s3, ...
     const int nref = l.mode == 0 ? 1 : 2 * l.L;
-    for (int k = 0; k < nref; k += 2)
+    if (l.L > UNROLLED_TR)
+      a.tab<DN_REFS>("r", (const uint32_t *const *)l.ref, nref)
+        .tab<DN_REFS>("s", (const uint32_t *const *)(l.pel == 2 ? l.sub : l.ref), nref);
+    else for (int k = 0; k < nref; k += 2)
     {
       const int n = nref - k < 2 ? 1 : 2;
       for (int i = 0; i < n; i++)
@@ -75,9 +82,9 @@ namespace mvc_slang_comp
       for (int i = 0; i < n; i++)
         a.ro(sn[k + i], (const uint32_t *)(l.pel == 2 ? l.sub[k + i] : l.ref[k + i]));
     }
-    static const mvg::Kernel k8[2][7] = { CB_ROW(1, u8), CB_ROW(2, u8) };
-    static const mvg::Kernel k16[2][7] = { CB_ROW(1, u16), CB_ROW(2, u16) };
-    const int mi = l.mode == 0 ? 0 : l.L;
+    static const mvg::Kernel k8[2][8] = { CB_ROW(1, u8), CB_ROW(2, u8) };
+    static const mvg::Kernel k16[2][8] = { CB_ROW(1, u16), CB_ROW(2, u16) };
+    const int mi = l.mode == 0 ? 0 : l.L > UNROLLED_TR ? UNROLLED_TR + 1 : l.L;
     const mvg::Kernel &k = l.esize == 2 ? k16[l.pel - 1][mi] : k8[l.pel - 1][mi];
     return mvg::dispatch(k, g, b, st, a) == cudaSuccess;
   }
@@ -88,11 +95,32 @@ namespace mvc_slang_comp
     int nb;
     int voff[12], th[12], thc[12];
   };
+  // the Slang struct DtabNArgs
+  struct DtabNArgsArg
+  {
+    int nb, L;
+    int voff[DN_REFS], th[DN_REFS], thc[DN_REFS];
+  };
 
   bool dtab(dim3 g, dim3 b, cudaStream_t st, const DtabLaunch &l)
   {
-    if (l.L < 1 || l.L > 6)
+    if (l.L < 1 || l.L > DN_TR)
       return false;
+    if (l.L > UNROLLED_TR)
+    {
+      DtabNArgsArg dn;
+      dn.nb = l.nb;
+      dn.L = l.L;
+      for (int i = 0; i < DN_REFS; i++)
+      {
+        dn.voff[i] = l.voff[i];
+        dn.th[i] = l.th[i];
+        dn.thc[i] = l.thc[i];
+      }
+      mvg::Args an;
+      an.block("a", dn).rw("up", (uint32_t *)l.up);
+      return mvg::dispatch(MVG_KERNEL(k_cb_dtabn), g, b, st, an) == cudaSuccess;
+    }
     DtabArgsArg da;
     da.nb = l.nb;
     for (int i = 0; i < 12; i++)
