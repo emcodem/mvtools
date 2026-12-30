@@ -346,7 +346,7 @@ void w_glob_estimate(RWStructuredBuffer<int> pay, int vec_off, int n_blk, RWStru
     }
     if (tid == 0)
         w_num = 0;
-    GroupMemoryBarrierWithGroupSync();
+    AllMemoryBarrierWithGroupSync(); // also buffer memory: pay of the caller, the cleared freq
     for (int i = tid; i < n_blk; i += WN)
     {
         [ForceUnroll]
@@ -362,7 +362,7 @@ void w_glob_estimate(RWStructuredBuffer<int> pay, int vec_off, int n_blk, RWStru
             }
         }
     }
-    GroupMemoryBarrierWithGroupSync();
+    AllMemoryBarrierWithGroupSync(); // also the counts in freq
     // the most frequent value, the lowest one on ties (the CPU's ascending scan): one wave per component
     if (tid < 64)
     {

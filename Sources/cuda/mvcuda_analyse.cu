@@ -652,7 +652,13 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       {
         size_t shm = 2 * ((size_t)a.bs_x * a.bs_y + 2 * (size_t)a.cw * a.ch) * sizeof(pix); // double-buffered source block
         // exhaustive radius > 3 in one parallel pass (k_sgx_e*) unless MVCUDA_EXH_FAST=0 (the general k_sgen_e*)
-        static const bool exh_allowed = [] { const char *e = getenv("MVCUDA_EXH_FAST"); return !(e && e[0] == '0'); }();
+        // (its kernels need up to 46 KB of group-shared memory; GPUs with less take the general plans, same vectors)
+        static const bool exh_allowed = [] {
+          const char *e = getenv("MVCUDA_EXH_FAST");
+          int shared = 0;
+          return !(e && e[0] == '0')
+            && cudaDeviceGetAttribute(&shared, cudaDevAttrMaxSharedMemoryPerMultiprocessor, 0) == cudaSuccess && shared >= 47 * 1024;
+        }();
         a.exh_fast = (exh_allowed && a.search_type == mvc_refine::S_EXHAUSTIVE && a.radius > 3) ? 1 : 0;
         // the global vector and the interpolated predictions of this level: from the coarser level's fixed-plan kernel
         // (k_sfix*, glob_tail) and this kernel's CTAs (interp_head) when both levels use one, else k_glob_interp
