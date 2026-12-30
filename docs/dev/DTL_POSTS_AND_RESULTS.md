@@ -2,6 +2,8 @@
 
 DTL2020's posts in GitHub discussion emcodem/mvtools#6 ("CudaBM3D non-local members issue") and issue #7, text fetched 2026-12-14 (posts 13 to 15 and issue #8: 2026-12-16; posts 16 to 20: 2026-12-20; posts 24 to 29, issue #12, discussions #11 and #13: 2026-12-27). The words are as posted; for reading, the formatting was edited: headings, list markup, code blocks and paragraph breaks added where the post had plain lines or one long paragraph (the link above each post leads to the original). Below each post: what we did and the result. Post 6 is our own reply and is not copied.
 
+Status 2026-12-30: all of DTL's comments in the GitHub discussions compared with these files one by one. Added: posts 30 to 32 (12-15 and 12-16, missed before) and discussion #3; discussion #9 now has its open points in the scaler notes.
+
 Status 2026-12-27: DTL's posts of 12-23 to 12-27 added (posts 24 to 29, issue #12, discussions #11 and #13). Done the same day, in no release yet: removal of `bm_metric`, plain `bm_ref` clip for `bm_ref_mode=1`, group selection of issue #12. The order of the rest is proposed by us, not yet confirmed by the user: section "Priority order (2026-12-27)" in DTL_TODO_BM3D.md; discussions #11 and #13 are items 34 and 35 of DTL_COMMENTS_TODO.md.
 
 Status 2026-12-20: post 20 (`sigma_spatial`, 07:25) accepted as item 2e; replies to posts 16 to 20 posted. Posts 16 to 19 queued; priority order updated in DTL_TODO_BM3D.md (user 2026-12-20). Post 16 (Multi-Scale Joint 2D-KLT 16x16 -> 8x8) is 4-D only, planned on branch mdegrain4d (variant D in the numpy gate, conditional round-2). Post 17 (`max_overlap` + overlap stats) and post 19 (`thSAD_dup` priority demotion) are bundled as items 2c and 2d in bm3d-dtl2 and go out in the next pre-release before 2b. Post 18 (`CudaMCompensate` tr > 0, center, thSAD2) is GPU parity with the CPU filter, handled on branch `cudamc-multi` (own session), commit 0464288 pushed 2026-12-20; next slang-port merge brings it here.
@@ -39,12 +41,16 @@ Status 2026-12-16: issue #8 (no power-of-two cut, `pow2=true` = old) and `adapti
 | [27](#post-27) | 2026-12-24 | `trim_t_pow2`: power-of-two temporal subgroup | proposed, with post 26 |
 | [28](#post-28) | 2026-12-25 | `bm_metric` can go; SSIM-like matching for MDegrain4D | removed 12-27; matching = MDegrain4D idea |
 | [29](#post-29) | 2026-12-25 | plain `bm_ref` clip with mc_interleaved and `bm_ref_mode=1` | done 12-27 |
+| [30](#post-30) | 2026-12-15 | soft weights for non-local members in the 4-D second pass | MDegrain4D idea, not confirmed |
+| [31](#post-31) | 2026-12-16 | AviSynth+ version of the CPU VapourSynth-BM3D as reference | open, not decided |
+| [32](#post-32) | 2026-12-16 | clearer `adaptive_thr` text in cudabm3d.md | open, not decided |
 | [issue #7](#issue-7) | 2026-12-13 | kremap=1 shifts details | fixed 12-14 |
 | [issue #8](#issue-8) | 2026-12-15 | power-of-two cut drops members | done 12-15 (no cut, pow2) |
 | [issue #12](#issue-12) | 2026-12-23 | `min_dist` leaves groups underfilled; mode for most unique pixels | done 12-27 (refill); most unique pixels: not taken |
 | [discussion #11](#discussion-11) | 2026-12-23 | lighting / levels compensation (`lt_comp`), fades, moving shadows | idea, DTL_COMMENTS_TODO.md item 34 |
 | [discussion #13](#discussion-13) | 2026-12-27 | MLE denoising filter with a texture library | research idea, DTL_COMMENTS_TODO.md item 35 |
-| [discussion #9](#discussion-9) | 2026-12-26 | scalers: new post exists | own session, not copied |
+| [discussion #9](#discussion-9) | 2026-12-26 | scalers: measure after sinc reconstruction | open, scaler notes (text not copied) |
+| [discussion #3](#discussion-3) | 2026-11-26 | tr=12 scripts; startup problem on a 6 GB card | startup problem = DTL_COMMENTS_TODO.md item 36 |
 
 ---
 
@@ -1672,6 +1678,113 @@ When `mc_interleaved=true` and `bm_ref_mode=1`, could `CudaBM3D` accept a standa
 
 ---
 
+## Post 30
+
+DTL2020, 2026-12-15T17:03:22Z (reply, found missing here 2026-12-30, so numbered out of date order): https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20428394
+
+### Original text
+
+Addition about soft weighting for blocks (at the pass2) instead of a hard (looks not natural) thresholds:
+
+##### 8. Soft Candidate Weighting ($w_m \in (0, 1]$) in Pass 2 Adaptive KLT
+
+While a hard cutoff (`thSAD_nl`) is necessary during Pass 1 (`1D-DCT`) to preserve uniform white-noise variance across all group slots, hard thresholding creates a binary step transition at texture boundaries (a candidate at `SAD = 49` enters with full weight `1.0`, while `SAD = 51` is completely discarded).
+
+In **Pass 2 (`Adaptive 1D-KLT` + Empirical Wiener)**, because a clean oracle clip (`ref`) is already available and each block's eigenbasis $U_M$ is computed dynamically, candidates along axis can be weighted continuously using **Weighted PCA / KLT** without corrupting the noise statistics.
+
+###### 8.1 Why Soft Weighting Works Naturally in Pass 2 (KLT)
+
+1. **Structural distance measured on noise-free `ref`:** Candidate distances $D_m$ are evaluated on the Pass 1 denoised `ref` blocks rather than noisy `src`, so the resulting weights reflect true structural similarity instead of random grain spikes.
+2. **Smooth spatial transitions:** Applying a continuous decay function $w_m = f(D_m) \in [0, 1]$ (with $w_0 = 1.0$ for the reference block $m = 0$)—such as a Gaussian kernel $\exp(-D_m^2 / h^2)$ or a `DegrainWeight`-style quadratic falloff—eliminates abrupt transitions when $M$ changes across textured edges.
+
+###### 8.2 Weighted Covariance & Exact Wiener Noise Variance Propagation
+
+To integrate soft candidate weights $w_m \in [0, 1]$ into Pass 2 without biasing the eigenbasis or miscalibrating Wiener shrinkage:
+
+1. **Weighted $M \times M$ Covariance Estimation:**
+   Scale each candidate slot $m \in [0, M-1]$ by $\sqrt{w_m}$ when building $C_M$ from the clean `ref` tensor:
+   $$C_M = \frac{1}{64 \cdot T} \sum_{s=0}^{63} \sum_{t=0}^{T-1} \left( \sqrt{\mathbf{w}} \odot \mathbf{x}^{(0)}(s,t,:) \right) \left( \sqrt{\mathbf{w}} \odot \mathbf{x}^{(0)}(s,t,:) \right)^{\top} + \epsilon I_M$$
+   where $\mathbf{x}^{(0)}$ denotes the clean `ref` vector. Candidates with low similarity ($w_m \to 0$) contribute minimally to $C_M$, preventing mismatched textures from tilting the dominant eigenvectors $U_M$.
+
+2. **Weighted Projection & Exact Per-Component Noise Variance:**
+   Apply the same $\sqrt{w_m}$ scaling to both $\mathcal{X}^{(0)}$ (`ref`) and $\mathcal{X}^{(1)}$ (`noisy`) before projecting onto $U_M$. Because slot $m$ carries independent noise of variance $w_m \sigma^2$, the exact projected noise variance in principal component $j \in [0, M-1]$ becomes:
+   $$\sigma_{\mathrm{eff}}^{2}(s, i, j) = \sigma_{\mathrm{axis}}^{2}(i, j) \sum_{m=0}^{M-1} U_M(m, j)^{2} w_m$$
+   When all weights equal $1$, orthonormality ($\sum_m U_M(m,j)^2 = 1$) recovers $\sigma_{\mathrm{axis}}^2$; when distant candidates are attenuated ($w_m < 1$), empirical Wiener shrinkage automatically adjusts to the exact noise power in each eigenmode $j$.
+
+###### 8.3 Choice of Similarity Metric $D_m$ on Clean `ref` Blocks
+
+Because $D_m$ is evaluated once per candidate on the already-denoised `ref` 2D-DCT spectra, the metric can be chosen for structural accuracy with minimal GPU overhead:
+
+* **AC-Only 2D-DCT SSD / SAD (Recommended Default):**
+  By Parseval's theorem, pixel-domain SSD equals 2D-DCT SSD. Summing squared differences over only the 63 spatial AC coefficients ($s \in [1, 63]$, skipping the $s = 0$ DC bin) is virtually free on GPU and ignores smooth illumination offsets between patches—allowing the first KLT component $U_M(:, 0)$ to absorb slight brightness shifts cleanly without penalizing matching textures.
+* **Block-Level 8×8 SSIM (High-Contrast Edge Protection):**
+  Local SSIM (comparing block mean, variance, and covariance across $s \in [0, 63]$) can also be computed directly from the cached 2D-DCT coefficients without an inverse 2D-IDCT, offering stronger protection against mixing flat patches into sharp high-contrast edges.
+
+### What we did
+
+- 2026-12-30: 4-D only: noted in docs/dev/mdegrain4d/PLAN.md on branch mdegrain4d as an unconfirmed idea. Nothing built.
+
+---
+
+## Post 31
+
+DTL2020, 2026-12-16T15:22:44Z (reply, found missing here 2026-12-30, so numbered out of date order): https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20456134
+
+### Original text
+
+Thank you - I see new releases for testing from 16 December 2026 and will test in my next working days.
+
+For comparison tests it may be also useful to make a fork with AVS+ interface of the CPU Vapoursynth reference of BM3D filter VapourSynth-BM3D https://github.com/HomeOfVapourSynthEvolution/VapourSynth-BM3D . So it can be used without python+Vapoursynth installation for users without any experience with Vapoursynth.
+
+Its main differences:
+1. Support group size up to 256.
+2. Uses MSE thresholding instead of thSAD. For hard threshold it looks only on a different scale and thSAD can be recalculated into th_mse. But the difference between blocks in MSE is not linear as with SAD (squared ?).
+3. Uses 1D-DCT instead of 1D-Haar for group transform.
+
+I not sure what will be the performance with group size of 256 at the i5-9600K CPU but I can test with a small crops of the FullHD frame like 100x100. The DCT of a small size with CPU caches may be fast enough.
+
+### What we did
+
+- 2026-12-30: DTL_TODO_BM3D.md, priority order 2026-12-27, item 7. Not decided. Nothing built.
+
+---
+
+## Post 32
+
+DTL2020, 2026-12-16T20:23:34Z (reply, found missing here 2026-12-30, so numbered out of date order): https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20463708
+
+### Original text
+
+In `Documentation/cudabm3d.md`, the current description of `adaptive_thr` in the parameters table is quite dense and may not clearly explain the difference between **K** (`group`) and the actual per-block group size **N**, how **N** fluctuates across the frame depending on local image content (how many matching structures exist within `bm_range` and across `radius`) together with `thSAD_nl`, `ps_num`, and `pow2`, or how modes 0, 1, and 2 affect noise vs. detail when **N** changes.
+
+I suggest keeping the table entry concise and adding a dedicated subsection below the table explaining the three modes in detail:
+
+**Short text for the Parameters table (`adaptive_thr` row):**
+
+Engine 2 only (0..2, default 0). Scales the hard threshold per block using its actual admitted member count **N** (`1 <= N <= K`), where **K** is the max group size set by `group` (8 or 16), while **N** varies per block depending on local image content (availability of matching patches within `bm_range` and `radius`) together with `thSAD_nl`, `ps_num`, and `pow2` (visible via `stats=true` in `BM3D_P_members / BM3D_P_refs` and `BM3D_P_groups`). **0:** fixed threshold (`thr`). **1:** `thr * sqrt(N / K)` (`sigma` calibrated for full group `K`). **2:** `thr * sqrt(N)` (`sigma` calibrated for single block `N = 1`). Modes 1 and 2 also weight estimates by `N / K`. See "Adaptive threshold modes (`adaptive_thr`)" below.
+
+##### Adaptive threshold modes (`adaptive_thr`, engine 2)
+
+In an orthonormal 3-D transform over a group of **N** similar blocks, a coherent spatial detail shared across all **N** members is amplified by `sqrt(N)`, whereas uncorrelated noise retains the same per-coefficient standard deviation. When `thSAD_nl` is active, **N** (`1 <= N <= K`, where **K** is `group`) is no longer constant across the frame—it varies dynamically from block to block depending on **local image content** (how many structurally similar patches exist around the current block within `bm_range` and across `radius`) together with `thSAD_nl`, `ps_num`, and `pow2` (inspectable via `stats=true` in `BM3D_P_members / BM3D_P_refs` and `BM3D_P_groups`).
+
+* **`adaptive_thr = 0` (Default — Fixed Threshold):** Applies the same unscaled threshold (`thr`) regardless of **N** (classic BM3D behavior). Because real signal energy drops by `sqrt(N / K)` when **N** shrinks, small groups face a much stricter effective detail cutoff. When unique high-contrast image content (few or no matching patches within `bm_range`) combined with strict `thSAD_nl`, small `radius` (e.g. `0` or `1`), or small `ps_num` causes **N** to collapse toward `1`, the isolated block undergoes harsh 2-D DCT thresholding with high aggregation weight (`1 / kept`), leading to localized spatial detail loss and 8×8 block smearing.
+* **`adaptive_thr = 1` (`K`-Normalized Adaptive):** Scales the threshold as `thr * sqrt(N / K)` and weights group estimates by `N / K`. `sigma` keeps its standard meaning on flat or repetitive image areas where a group reaches full capacity (`N = K`), matching mode `0` in both noise reduction and detail retention. On blocks where unique image content and `thSAD_nl` (or limited `radius` / `ps_num` / `bm_range`) reduce **N** below **K**, the threshold lowers proportionally: **spatial detail sharpness stays identical to full-group blocks**, while **output noise increases gracefully as `sqrt(K / N)`** (leaving more natural grain on isolated/unique textures instead of smearing them).
+* **`adaptive_thr = 2` (`N = 1` Calibrated Adaptive):** Scales the threshold as `thr * sqrt(N)` and weights group estimates by `N / K`. Here `sigma` is calibrated directly for an isolated single block (`N = 1`, e.g., `radius=0, ps_num=1, bm_range=0`), decoupling detail retention from **K**. As **N** fluctuates across the frame with local image content and `thSAD_nl` (or when you change `group` (**K**), `radius`, or `ps_num`), **the spatial detail cutoff remains completely unchanged without retuning `sigma`**, while **output noise scales strictly with `1 / sqrt(N)`** (leaving more noise on unique textures where `thSAD_nl` shrinks **N**, and cleaner output on flat or repetitive areas where **N** grows).
+
+On synthetic Gaussian noise (numpy model, each mode at its best `sigma`), mode `1` equals mode `0` when all groups have the same size and trades `0.6..1.0 dB` PSNR for uniform detail retention when group sizes vary (GitHub discussion #6).
+
+* **Interaction with `mc_interleaved` and `MCompensate(..., thSAD=...)`:** When motion compensation fails on fast motion or occlusions, `MCompensate` substitutes copies of the current frame's reference block into the temporal slots (`N_t = 2 * radius + 1`). If `thSAD_nl` rejects non-local spatial matches on a unique moving texture, the group size stays at `N = N_t < K` (e.g., `N = 3` at `radius = 1` vs. `K = 8` or `16`). In **`adaptive_thr = 0`**, the `sqrt(N_t)` coherent reinforcement of those copies is still weaker than `sqrt(K)`, so the unscaled threshold (`thr`) remains stricter by `sqrt(K / N_t)` and can slightly soften faint moving details. In **`adaptive_thr = 1` and `2`**, scaling the threshold by `sqrt(N_t)` cancels out the `sqrt(N_t)` reinforcement exactly—keeping the effective cutoff at its baseline level so uncompensated moving blocks pass through without ghosting or detail loss, retaining their original sharpness and noise.
+
+
+Addition to section ## Motion-compensated neighbours (mc_interleaved):
+- **Temporal gating via `MCompensate(..., thSAD=...)`:** `CudaBM3D` (engine 2) does not need a separate `thSAD_temporal` parameter when fed by `MCompensate` / `CudaMCompensate`. Setting an appropriate `thSAD` in `MCompensate` (slightly above the noise level, similar to `MDegrainN`) already acts as the temporal gate: whenever motion compensation fails on fast motion, occlusions, or scene cuts, `MCompensate` replaces the mismatched neighbour block with a copy of the current frame's reference block. Because those slots now contain identical copies of the current block (including its noise), their signal and noise reinforce each other coherently (`sqrt(2 * radius + 1)`) in the 3-D transform instead of causing motion ghosting or blurring—passing the uncompensated block through with full sharpness and its original noise intact (especially when paired with `adaptive_thr = 1` or `2`).
+
+### What we did
+
+- 2026-12-30: DTL_TODO_BM3D.md, priority order 2026-12-27, item 8. Not decided. Nothing built.
+
+---
+
 ## Issue 7
 
 DTL2020, 2026-12-13T08:23:35Z: https://github.com/emcodem/mvtools/issues/7
@@ -2234,3 +2347,13 @@ Scaling from a single local GPU to a multi-GPU farm or data center cluster unloc
 "Scalers for moving pictures tests": https://github.com/emcodem/mvtools/discussions/9. Not a BM3D topic and handled in its own
 session, so the text is not copied. Only noted here: DTL's post of 2026-12-26T11:04:47Z exists
 (https://github.com/emcodem/mvtools/discussions/9#discussioncomment-20765872).
+2026-12-30: its open points are in the scaler notes (profile\cudaconv\studies\down_p_p.md, "TODO: DTL's post of 2026-12-26").
+
+---
+
+## Discussion 3
+
+"tr=12 MDegrainN script example with MAnalyse(multi=false)": https://github.com/emcodem/mvtools/discussions/3. The opening post and the comments of 2026-11-26 and 11-28 are
+example scripts and comparison pictures, nothing to do. The comment of 2026-12-01T05:26:10Z
+(https://github.com/emcodem/mvtools/discussions/3#discussioncomment-20044395) says only "with startup issues with avsmeter or x264 encoding (at 16 GB RAM host with GTX1060 6 GB
+card)" and gives the script: item 36 of DTL_COMMENTS_TODO.md.

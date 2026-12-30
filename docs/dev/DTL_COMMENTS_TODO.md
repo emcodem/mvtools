@@ -7,7 +7,7 @@ user = idea only. General open work: [TODO.md](TODO.md). BM3D items live in `doc
 order, NVENC research, his a.32 script) are in this file at fe4773d.
 
 Posts read up to #63 (2026-12-11; #60-#63: #61 is DTL's, items 29-31 and G) and GitHub discussion
-emcodem/mvtools#6 (BM3D, see G), #11 (item 34) and #13 (item 35), read up to 2026-12-27. Single posts: `https://forum.doom9.org/showpost.php?p=<id>&postcount=<n>`
+emcodem/mvtools#6 (BM3D, see G), #11 (item 34), #13 (item 35), #3 (item 36) and #9 (see F), read up to 2026-12-30. Single posts: `https://forum.doom9.org/showpost.php?p=<id>&postcount=<n>`
 (#54 2053242, #55 2053290, #56 2053327, #59 2053349).
 
 ## Priority order (2026-12-12, accepted by the user; reorder as needed)
@@ -160,7 +160,8 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
 21. "Broadcast downsizer" (#23: look presets, one sharpness knob, more ringing coefficients, better 4:4:4 -> 4:2:x,
    gamma vs linear): research only, not planned. Ask him which t=186356 kernels he would use for HD -> SD i.
 
-GitHub discussion #9 (scalers): DTL's post of 2026-12-26 exists; handled in the scaler session, not here.
+GitHub discussion #9 (scalers): the open points of DTL's post of 2026-12-26 (measure overshoot and ringing after sinc
+reconstruction, clamp results) are in the scaler notes, profile\cudaconv\studies\down_p_p.md, not here.
 
 ## G. BM3D / MDegrain3D / MDegrain4D
 
@@ -187,6 +188,15 @@ EXPERIMENTS.md.
    filter; the quality claims are not tested. Overlaps with the KLT variants and the mirrored / rotated matches of the
    MDegrain4D plan, and with item 34. First step if wanted: a small offline model of part 1 (one shot, shift + lighting only)
    against CudaBM3D and MDegrainN; library and multi-GPU parts only if that wins.
+
+## I. Reported problems (GitHub discussions)
+
+36. Startup problem with a long GPU script (discussion #3, 2026-12-01, https://github.com/emcodem/mvtools/discussions/3#discussioncomment-20044395;
+   noted here 2026-12-30). DTL: "startup issues with avsmeter or x264 encoding", 16 GB RAM, GTX 1060 6 GB; no error text, no
+   build named. UHD -> HD at 16 bit, 25 x CudaMSuper pel=4, 24 x CudaMAnalyse with zero and global predictor clips, MDegrainN tr=12,
+   then BM3D_CUDA. Not reproduced; unknown whether later builds changed it. Guess, not checked: device memory, because so many
+   pel=4 supers are alive at once. First step: ask DTL whether it still happens with the current build, and for the message
+   and an MVTOOLS_GPU_LOG=1 log; or run the script with free device memory limited to 6 GB.
 
 ## Done (for replies)
 

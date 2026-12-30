@@ -39,8 +39,15 @@ these ideas; the earlier steps they build on are items 2c (`min_dist`), 2f (`bm_
    pass with 4x4 blocks where an 8x8 group stays too small (hair, edges). First step: count with `stats=true` how many groups
    are still underfilled after item 3, and where.
 6. Argument names under VapourSynth: the open item above, unchanged.
+7. CPU reference with an AviSynth+ interface (post 31, 2026-12-16; added here 2026-12-30): port VapourSynth-BM3D so DTL can compare without
+   VapourSynth. Groups up to 256, MSE threshold, 1-D DCT along the group. A comparison tool, not a filter for users; our own
+   tests can run the VapourSynth original. First step if wanted: check its licence and how much of the host interface has to change.
+8. Documentation (post 32, 2026-12-16; added here 2026-12-30): in cudabm3d.md a short `adaptive_thr` table row plus an own section on the modes
+   0 / 1 / 2 and K against N; under `mc_interleaved` a note that `thSAD` of MCompensate already is the temporal gate. DTL
+   supplied the text; check it against the current code and against `thSAD_dup` / `min_dist` (both newer) before taking it.
 
 Not in this list:
+- Soft weights for the non-local members in the second 4-D pass (post 30): MDegrain4D plan, branch mdegrain4d.
 - MDegrain4D ideas: structural (SSIM-like) matching in the search (post 28 part 2). Zero-mean covariance from
   precomputed block mean and variance plus one dot product per candidate, with a limited penalty for the brightness difference; the
   4-D filter could take these values from its cached DCT spectra. To be added to the plan on branch mdegrain4d.
