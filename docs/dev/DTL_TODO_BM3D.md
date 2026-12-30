@@ -46,11 +46,30 @@ these ideas; the earlier steps they build on are items 2c (`min_dist`), 2f (`bm_
    0 / 1 / 2 and K against N; under `mc_interleaved` a note that `thSAD` of MCompensate already is the temporal gate. DTL
    supplied the text; check it against the current code and against `thSAD_dup` / `min_dist` (both newer) before taking it.
 
+Still open from the older lists below, or without an entry until 2026-12-30 (checked in the code that day; order not decided):
+
+9. CudaMDegrain3D centre-only aggregation (post 10). We told DTL it is on the list and cheap to try. Not built.
+10. Separate spatial / temporal sigma in the Wiener pass of CudaMDegrain3D (#59). The basic pass has it (`sigma_spatial`, 2e).
+11. Same-frame matches in CudaMDegrain3D (#59), with an admission threshold.
+12. Rest of the statistics (post 12): distribution of the admitted members 1..K, min / max of the kept share, removed noise,
+    all-pairs member distances (today: nearest member only); for CudaMDegrain3D the thSADw / thSAD / refine counters.
+13. `min_dist` in the neighbour frames (posts 17 and 21, radius > 0): they still use the old selection ("2c, refill" below).
+14. Measurement promised to DTL on 2026-12-20: CudaMCompensate `thSAD` / `thSAD2` against and together with `sigma_spatial` and
+    `thSAD_dup`, radius 0 against 3. Done without the CudaMCompensate part (profile\bm3d\b2cde\RESULTS.md).
+15. The other matching measures of post 23 (DCT distance with more weight on high frequencies, census / rank mask). Only the
+    gradient version was built (`bm_metric`) and removed again (post 28).
+16. Not planned: groups of 32 and more in CudaBM3D (doom9 #42, #49; he asked for up to 256). Built: 8 and 16. Measured in step S0
+    with the CPU VapourSynth-BM3D (profile\bm3d\dtl49\S0\RESULTS.md): 32 against 16 gives +0.2 dB spatial without block overlap,
+    about +0.1 dB at block_step 4 and nothing at radius 1 with block_step 4, for 20 to 35 % less speed. Not yet told to DTL in these words.
+17. Parked: x264 crash of two-pass CudaMDegrain3D (#59, #61), only with a script or log from DTL; then separate error codes.
+
+Issue #12 is still open on GitHub: his "group completeness" is met at min_dist 4, not at 8 (see item 3).
+
 Not in this list:
 - Soft weights for the non-local members in the second 4-D pass (post 30): MDegrain4D plan, branch mdegrain4d.
 - MDegrain4D ideas: structural (SSIM-like) matching in the search (post 28 part 2). Zero-mean covariance from
   precomputed block mean and variance plus one dot product per candidate, with a limited penalty for the brightness difference; the
-  4-D filter could take these values from its cached DCT spectra. To be added to the plan on branch mdegrain4d.
+  4-D filter could take these values from its cached DCT spectra. In the plan on branch mdegrain4d.
 - Lighting compensation inside CudaBM3D (`lt_comp`, discussion #11): item 34 of DTL_COMMENTS_TODO.md, with the MAnalyse /
   MCompensate part.
 
@@ -460,7 +479,8 @@ Then a new pre-release for DTL (CUDA arch 61).
    cudafilters of the same build; short note: new filter name, one call instead of ConvertBits + BM3D_CUDA +
    VAggregate + ConvertBits, sigma means the same, extractor_exp for deterministic output. Posting / release only
    after the user's OK.
-4. Ask DTL for his full script and the memory numbers (RAM, MVCUDA_CACHE_MB, which stage fails at start-up): the
+4. Moved to item 36 of DTL_COMMENTS_TODO.md (his full script is in discussion #3; the memory numbers are missing). Was:
+   Ask DTL for his full script and the memory numbers (RAM, MVCUDA_CACHE_MB, which stage fails at start-up): the
    single-script start-up failure (16 GB RAM, 6 GB GPU) is not looked at yet; CudaBM3D adds device memory
    (HD r=1 about 170 MB, r=3 with ref about 500 MB).
 5. Optional: a `BM3D_CUDA`-named wrapper with the old parameter set, if DTL wants drop-in calls.

@@ -6,7 +6,7 @@ user = idea only. General open work: [TODO.md](TODO.md). BM3D items live in `doc
 (developed on branch bm3d-dtl2, merged into slang-port 2026-12-22). Cleaned up 2026-12-11; the full analyses written before (UMH batch limits, predictor
 order, NVENC research, his a.32 script) are in this file at fe4773d.
 
-Posts read up to #63 (2026-12-11; #60-#63: #61 is DTL's, items 29-31 and G) and GitHub discussion
+Posts read up to #64 (his last one is #61; all 34 of his posts read again in the original on 2026-12-30: items 37 to 43) and GitHub discussion
 emcodem/mvtools#6 (BM3D, see G), #11 (item 34), #13 (item 35), #3 (item 36) and #9 (see F), read up to 2026-12-30. Single posts: `https://forum.doom9.org/showpost.php?p=<id>&postcount=<n>`
 (#54 2053242, #55 2053290, #56 2053327, #59 2053349).
 
@@ -15,11 +15,11 @@ emcodem/mvtools#6 (BM3D, see G), #11 (item 34), #13 (item 35), #3 (item 36) and 
 Cheap items with a measured or certain gain first, then what DTL hits in every script, then research. Vulkan first:
 a GPU item is done in Slang / for both backends, no CUDA-only work.
 
-1. 31 header-only token writers (+8.4 % measured, small change in three places); the per-plane mode part later.
-2. 1 QTGMC_gpu parameters `RefineMotionSearch` / `RefineMotionRadius` / `TryMany` (a script error today).
+1. DONE: 31 header-only token writers (899ac23, 2026-12-12). Left: the per-plane mode, not planned yet.
+2. DONE: 1 QTGMC parameters (46bb5ab, 2026-11-10; was listed as open by mistake until 2026-12-30).
 3. 25 `pelsearch=-1` = no finest-level search (small; his #56 wording removed our objection).
 4. 28 `multi=true` in CudaMAnalyseP with the deltas searched in parallel (his most repeated usability ask, also the
-   fast path for BM3D / MDegrainN tr 6..24).
+   fast path for BM3D / MDegrainN tr 6..24). Item 37 (CudaMDegrainN above tr 6) belongs to it: order not decided.
 5. 15 quality test against a reference, with standard and predictor-clip vectors: needed before any quality claim
    for 6, 16, 26, 27, 30 and the BM3D items.
 6. 2 MRecalculate `trymany`, then 3 hex / UMH radius above 24 on the GPU (3 needs 1 + 2).
@@ -34,10 +34,10 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
 
 ## A. Predictors and refinement in MAnalyse / MRecalculate
 
-1. QTGMC_gpu.avsi / make_qtgmc_gpu.py: add `RefineMotionSearch`, `RefineMotionRadius`, `TryMany` (his QTGMC settings
-   `RefineMotionSearch=5, RefineMotionRadius=50, search=4, searchparam=2, trymany=true, PNew=5`); pass `trymany` to
-   every MAnalyse, `search=RefineMotionSearch, searchparam=RefineMotionRadius` (+ trymany) to every MRecalculate.
-   Today passing them is a script error. Checked 2026-12-11: still open.
+1. DONE with the QTGMC 3.393s base (46bb5ab, 2026-11-10): `RefineMotionAll`, `RefineMotionSearch`, `RefineMotionRadius` and
+   `trymany` are in the generated QTGMC_gpu.avsi (checked in the releases of 2026-12-24 and 12-28). What his settings
+   `RefineMotionSearch=5, RefineMotionRadius=50, search=4, searchparam=2, trymany=true, PNew=5` still lack on the GPU: radius 50
+   (item 3) and trymany in MRecalculate (item 2).
 2. MRecalculate `trymany` (#16): CPU first, then GPU; bit-exact vs CPU. MRecalculate has none today.
 3. UMH / hex radius above 24 on the GPU classic search: `max_param()` (`Sources/cuda/mvcuda_refine.cuh`) caps hex / UMH
    at 24 (exhaustive 64), above that the filter runs on the CPU (exact, not faster). The cap comes from the one-batch
@@ -79,7 +79,7 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
    than `CudaMAnalyse(multi=true)` (our gpu.md / BM3D note, 12-09): separate instances run their searches on the GPU at
    the same time, one multi instance searches its deltas one after another. Proposal: `multi=true` in CudaMAnalyseP
    that searches all deltas in parallel inside the filter (one script call, the fast path); answer his question in
-   the docs meanwhile.
+   the docs meanwhile. The docs part is done (gpu.md, CudaMAnalyseP: 87 against 48 fps at tr 6); the option is not built.
 29. Shorter scripts for MDegrainN `SkipFrame` and the per-delta predictor clips (#56 item 1). The built-in zero
    clip (`przero_radius`) already replaces one script chain; check what is left for the global clip (a built-in global clip, like `przero_radius` for the zero clip, does
    not exist: user decision).
@@ -91,8 +91,12 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
    threshold just above the noise level. Users of it: MAnalyse (internal predictor generation), MDegrainN (skip and
    smooth weighting of blocks above the noise variance), CudaBM3D (non-local spatial and temporal group members),
    MCompensate, MDegrain3D / MDegrain4D (link to the existing auto thSCD1 derived from thSAD). DTL points to noise
-   estimation ideas in his doom9 post 2053073.
-31. Token frames cost host memory traffic. Each token frame is a full-size AviSynth frame of the declared format;
+   estimation ideas in his doom9 post 2053073 (#38, with code, not tested by him): histogram of the block SADs below thSCD1
+   (64 bins, smoothed), first real peak = noise level, sigma from the left half width of the peak, thSAD = peak + a * sigma + b.
+   thSCD1 follows (#35, #38): max(300..400, thSAD + 200..300); CudaMDegrain3D has such a link, the other filters do not.
+31. DONE for the writers (899ac23, 2026-12-12: only the header is written, +8 % HD deint; DECISIONS.md D16). Open: only the
+   per-plane mode at the end of this item. Text from before the change:
+   Token frames cost host memory traffic. Each token frame is a full-size AviSynth frame of the declared format;
    `write_token` (`Sources/GpuBackend.cpp`) writes the header and zeroes every 8th luma row (1/8 of luma, about
    0.25-0.5 MB per HD token frame) that is never read; cudafilters (`CudaFilters.cpp`) and CudaConvolution
    (`token_interop.cpp`) have their own copies of the writer. DTL's proposals: smallest possible token buffers (not
@@ -191,12 +195,36 @@ EXPERIMENTS.md.
 
 ## I. Reported problems (GitHub discussions)
 
-36. Startup problem with a long GPU script (discussion #3, 2026-12-01, https://github.com/emcodem/mvtools/discussions/3#discussioncomment-20044395;
+36. (Same report as doom9 #40 and TODO item 4 of the DTL post #40 part of DTL_TODO_BM3D.md; kept here only.)
+   Startup problem with a long GPU script (discussion #3, 2026-12-01, https://github.com/emcodem/mvtools/discussions/3#discussioncomment-20044395;
    noted here 2026-12-30). DTL: "startup issues with avsmeter or x264 encoding", 16 GB RAM, GTX 1060 6 GB; no error text, no
    build named. UHD -> HD at 16 bit, 25 x CudaMSuper pel=4, 24 x CudaMAnalyse with zero and global predictor clips, MDegrainN tr=12,
    then BM3D_CUDA. Not reproduced; unknown whether later builds changed it. Guess, not checked: device memory, because so many
    pel=4 supers are alive at once. First step: ask DTL whether it still happens with the current build, and for the message
    and an MVTOOLS_GPU_LOG=1 log; or run the script with free device memory limited to 6 GB.
+
+## J. Points of his doom9 posts that had no entry (added 2026-12-30, ideas only, not decided by the user)
+
+37. CudaMDegrainN on the GPU covers `tr` 1 to 6, `thSAD2` = `thSAD` and pel 1 / 2 only; everything else is an error or, with
+   `cuda_cpu_fallback`, the CPU. DTL works with tr 12 (#33, #35, #40, #42, #56), a separate thSAD2 and often pel 4 (#35, #36), so
+   this step of his chain runs on the CPU. pel 4 alone is in TODO.md ("Other GPU filters"). Same for his vectors: with
+   the Vulkan backend CudaMAnalyse with predictor clips runs on the CPU only (known_issues.md, will not be fixed), and
+   CudaMAnalyseP has no predictor clips. First step: measure how much of his script's time these steps take.
+38. Several vector clips combined per block (#13, #16, #21: his `MAverage`, mode 8 = keep the vector with the lowest SAD): the
+   simple way to use hardware vectors or a second search next to MAnalyse. Alternative to item 12.
+39. Motion estimation through DirectX 12 (#11, #13) for AMD / Intel cards and Pascal. Tested as an experiment only
+   (EXPERIMENTS.md E3: 8x8 vectors far worse than NVOFA, chroma ignored); no filter, Windows only.
+40. Search of several neighbouring blocks together, using equal vectors of neighbours (#48; speed). The tile search of
+   CudaMAnalyseP came after that post; his idea was not compared with it.
+41. SplatFps vectors as an MVTools vector clip (#21), to compare them in MDegrain / MCompensate: TODO.md, SplatFps list, open user
+   decision.
+42. UConvert: `AddBorders` with its `r` filter (#29), against ringing of a later scaler at the hard edge to black
+   (uconvert.avsi, `uc_Scale`). Small; needs the AviSynth+ version check and the user's eye.
+43. Documentation: for coarse film grain `SADadj_przero` / `SADadj_prglobal` should be about 0.1 to 0.15 below the automatic
+   value (#36, his measurement with x264). gpu.md does not say so.
+
+No action: motion-adaptive interlacing (#24) is ruled out by DECISIONS.md D22; new filter names with "Ex" and packed predictor
+parameters (#33, #35) were only a naming idea.
 
 ## Done (for replies)
 
