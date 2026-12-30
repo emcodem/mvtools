@@ -209,10 +209,12 @@ EXPERIMENTS.md.
 ## J. Points of his doom9 posts that had no entry (added 2026-12-30, ideas only, not decided by the user)
 
 37. CudaMDegrainN (#33, #35, #36, #40, #42, #56): DONE 2026-12-30 for `tr` 7 to 12 on the GPU, bit-identical to MDegrainN; a
-   separate `thSAD2` / `thSADC2` ran on the GPU at tr 1 to 6 before (gpu.md said otherwise) and does so at 7 to 12. pel 4 DONE 2026-12-30 (CudaMCompensate too), at the memory of pel 2. Open:
-   `limit` below 255, `tr` above 12. Same for his vectors: with
-   the Vulkan backend CudaMAnalyse with predictor clips runs on the CPU only (known_issues.md, will not be fixed), and
-   CudaMAnalyseP has no predictor clips. Next step: measure how much of his script's time the remaining CPU steps take.
+   separate `thSAD2` / `thSADC2` ran on the GPU at tr 1 to 6 before (gpu.md said otherwise) and does so at 7 to 12. pel 4
+   DONE 2026-12-30 (CudaMCompensate too), without storing the quarter-pel planes. Open: `limit` below 255, `tr` above 12.
+   His vectors: with the Vulkan backend CudaMAnalyse with predictor clips runs on the CPU only (known_issues.md, will not
+   be fixed); CudaMAnalyseP takes super_przero / super_prglobal since 2026-12-30. The predictor clips were about 75 % of his
+   chain: full chain at pel 4 457 -> 174 ms per frame, at pel 2 269 -> 158, with the clips made on the GPU too 109
+   (RTX 5090). Open: pglobal_coarse for the global clips' search; one predictor clip per delta with multi=true.
 38. Several vector clips combined per block (#13, #16, #21: his `MAverage`, mode 8 = keep the vector with the lowest SAD): the
    simple way to use hardware vectors or a second search next to MAnalyse. Alternative to item 12.
 39. Motion estimation through DirectX 12 (#11, #13) for AMD / Intel cards and Pascal. Tested as an experiment only

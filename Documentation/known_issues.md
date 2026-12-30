@@ -28,6 +28,8 @@ the wavefront search on the GPU); its general kernel makes groups of threads wai
 with a cooperative launch (CUDA); Vulkan has none. Every other `CudaMAnalyse` search runs on the GPU (`meander=false`
 is searched as `meander=true` since 2026-12-20, see gpu.md "Slices, `mt` and `meander`").
 
+Alternative on the GPU: `CudaMAnalyseP` with `super_przero` / `super_prglobal` (other vectors, much faster; gpu.md).
+
 
 ### CudaSplatFps `exact=true` is not bit-identical with SplatFps
 

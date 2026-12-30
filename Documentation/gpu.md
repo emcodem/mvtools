@@ -323,7 +323,7 @@ The predictor clips' supers must come from `CudaMSuper` (or this build's `MSuper
 super, `sharp=2` and no `pelclip`; a `dct` mode cannot be used with them. With the GPU, predictor clips need
 `meander=false` (they search in one slice); with the Vulkan backend they run on the CPU only with
 `cuda_cpu_fallback = true` (the same vectors), else `CudaMAnalyse` stops with an error (see
-[known_issues.md](known_issues.md)).
+[known_issues.md](known_issues.md)). `CudaMAnalyseP` takes them on the GPU (not `przero_radius` and `pglobal_coarse`).
 
 Single frames run on the CPU when the clip is field-based (a field shift is needed), when `delta` is 0 or less (static
 reference), or when the GPU reports that the frame needs the CPU's bad-vector wide search (`badSAD` / `badrange`).
@@ -374,7 +374,8 @@ The output is a normal vector clip; every consumer of vectors works unchanged.
 int pglobal, bool global, int plevel, bool chroma, bool debug, int threads, int search, int searchparam, int pelsearch,
 int search_coarse, int badSAD, int badrange, bool meander, bool batch, int scaleCSAD, bool truemotion, int levels,
 int divide, int dct, bool temporal, bool trymany, int blksizeV, int overlapV, bool trymanyall, int finepasses,
-bool multi)`
+bool multi, clip super_przero, int Nframes_przero, float SADadj_przero, clip super_prglobal, int Nframes_prglobal,
+float SADadj_prglobal)`
 
 The parallel block search (GPU only, `MAnalyseP` is an alias): every block of a level is searched at the same time,
 with the level above's vectors as candidates instead of the same level's left / top neighbours of a search in scan
@@ -391,6 +392,20 @@ clip one block high at level 1), (width + 2 `hpad`) x `pel` above 32767 or (heig
 | `trymany` | false | as `MAnalyse`: with 2 or more levels the levels above the finest one search around every candidate of a block, the best result is kept |
 | `trymanyall` | false | as `MAnalyse`: with `trymany=true`, the finest level too |
 | `finepasses` | 0 | 0 .. 64 refinement passes after the search of every level below the coarsest: each pass gives every block its same-level neighbours' vectors of the pass before as candidates (as a search in scan order does) and searches around the best; a coherent vector spreads one block per pass. Closer to `MAnalyse`'s vectors, about 0.5 ms per pass per frame at HD (RTX 5090) |
+| `super_przero`, `Nframes_przero`, `SADadj_przero` | none | temporal predictor clip for the zero vector, see below |
+| `super_prglobal`, `Nframes_prglobal`, `SADadj_prglobal` | none | temporal predictor clip for the global vector |
+
+**Predictor clips** have the meaning they have in `MAnalyse` (section CudaMAnalyse, "Predictor clips"), and run on the GPU with
+the Vulkan library: the zero / global vector is also measured with the block of a temporally averaged clip, its SAD times
+the factor competes with the block's other candidates, and where it wins the level's search runs on that clip. On noisy
+static areas and under global motion the vectors get steadier. One clip per delta and direction, as with `MAnalyse`
+(e.g. from `MDegrainN(SkipFrame=...)`, which leaves the reference frame out):
+
+    v = CudaMAnalyseP(sup, isb=true, delta=1, super_przero=CudaMSuper(avg_b1), Nframes_przero=3, SADadj_przero=1.1)
+
+`meander` may be true or false. Not together with `multi=true` (`Interleave` single calls), `temporal=true`, `finepasses` or
+`dct` (creation errors); `przero_radius` and `pglobal_coarse` do not exist here. The vectors are not `MAnalyse`'s, as in every
+CudaMAnalyseP search. The two directions of a frame pair do not share a launch then.
 
 `multi=true` as in `MAnalyse`: the clip holds the vectors of all deltas 1 .. `delta`, per source frame delta 1 backward,
 delta 1 forward, delta 2 backward, ... (`isb` is ignored). `MDegrainN`, `CudaMDegrainN`, `CudaMDegrain3D` and
@@ -400,7 +415,7 @@ delta 1 forward, delta 2 backward, ... (`isb` is ignored). `MDegrainN`, `CudaMDe
     CudaMDegrain3D(c, sup, vec, 6, sigma=5)
 
 It gives the same frames as an `Interleave` of the 2 * `delta` single clips, at the same speed. Every option works with
-it, also `temporal=true`. Use `Prefetch`: different deltas are then searched at the same time. At tr 6 (1080p,
+it, also `temporal=true`, except the predictor clips. Use `Prefetch`: different deltas are then searched at the same time. At tr 6 (1080p,
 Prefetch(8), RTX 5090, Vulkan) the interleaved single clips ran at 87 fps against 48 fps for CudaMAnalyse with
 `multi=true`, which searches one delta after the other.
 

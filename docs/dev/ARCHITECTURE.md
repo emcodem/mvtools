@@ -23,7 +23,7 @@ reference .md files (links to online resources are fine).
 - `avstp.dll`: thread pool. With it the CPU search runs in `min(threads, 64, blkY / 4)` slices, which changes vectors at
   slice borders; the GPU uses the same count. Without a pool (VapourSynth, Linux) CPU and GPU use 1 slice.
 - `mvtools_vsbridge`: AviSynth+ API shim for VapourSynth (below).
-- **Library API version** (`MVCUDA_API_VERSION`, now 48) is checked at load; every bump needs all DLLs from one build.
+- **Library API version** (`MVCUDA_API_VERSION`, now 49) is checked at load; every bump needs all DLLs from one build.
 
 ## Kernels in Slang (`Sources/slang`, `cudaconvolution/src/slang`; DECISIONS.md D13)
 
@@ -169,6 +169,14 @@ the band walker k_sband*) and the fixed-plan k_wave were removed with D23.
 - Limits (`GpuBackend::search_supported`, `mvc_refine::max_param`): exhaustive radius 1..64, other types 24 (one
   MAX_BATCH = 160 candidate batch); above that the whole filter runs on the CPU.
 - Profiling: `-DMVC_PHASE_PROF` (clock64 phase counters); nsys works, ncu needs admin rights.
+
+## CudaMAnalyseP predictor clips (host: `mvcuda_gnsearch1_slang.cu`; kernels: `k_g1_prc_g_*` in `gnsearch1.slang`)
+
+- One dispatch per level after the level's own search, in place on its vectors; it writes the histogram, header and
+  rescue flag instead of that search. The other kernels know nothing of it (same SPIR-V), without clips it is not issued.
+- General entry points only (specialization constants for depth and chroma): pel 1 / 2 / 4 x layout c, e, w; 32x32 uses w.
+- The block's main vector gets its cost again from cost_key (all kernels use the same rules), so the payload needs no
+  cost field. Single searches only: no pair launch, since each direction has its own clips.
 
 ## MSuper lite / CompleteLite
 

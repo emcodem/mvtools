@@ -10,7 +10,7 @@
 //   k_g1_cells_g (the others and level 0: +-1 box, +-2 box, any other search; level 0 of a pel 2 super: k_g1_plain_p2,
 //   vectors in half samples, the reference's four sub-sample planes); each level writes its payload level, the next
 //   level reads its parents there (optional, gp->fine_passes: refinement passes k_g1_fnbr after each level below the
-//   coarsest); after
+//   coarsest; with predictor clips: k_g1_prc after each level, which then writes the histogram and the header); after
 //   level 0 the bad-block rescue (k_g1_bsel, k_g1_bres; badrange != 0); then the payload goes to pinned host memory
 //   (k_pay_out_s).
 // On CUDA the sequence runs as the graph of a pooled context (mvcuda_gnsearch_pool.h); on Vulkan it is recorded per call,
@@ -100,6 +100,14 @@ namespace
     int dmode, o_dl, dln, dw;
   };
   static_assert(sizeof(G1Args) == 68 * sizeof(int), "G1Args layout");
+
+  // the Slang struct G1PrArgs
+  struct G1PrArgs
+  {
+    G1Args a;
+    int adj0, adj1;
+    int popt;
+  };
 
   // the Slang struct G1ClrArgs
   struct G1ClrArgs
@@ -509,7 +517,8 @@ namespace
 }
 
 int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, const std::shared_ptr<mvc::DevFrame> &fs,
-  const std::shared_ptr<mvc::DevFrame> &fr, int *payload, int payload_words, int *payload2)
+  const std::shared_ptr<mvc::DevFrame> &fr, int *payload, int payload_words, int *payload2,
+  const std::shared_ptr<mvc::DevFrame> &fz, const std::shared_ptr<mvc::DevFrame> &fg)
 {
   if (!sp || !gp || !fs || !fr || !payload)
     return -4;
@@ -546,6 +555,18 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   const bool dct = gp->dct != 0;
   const bool px16 = sp->bits_per_pixel > 8;
   const int esize = px16 ? 2 : 1;
+  // temporal predictor clips (k_g1_prc after each level's search): single SAD searches
+  const bool clips = fz || fg;
+  if (clips)
+  {
+#ifdef MVG_VULKAN
+    if (pair || dct || gp->fine_passes != 0 || (gp->temporal & 1) != 0 || gp->pr_adj[0] < 0 || gp->pr_adj[1] < 0
+      || (fz && !mvc::super_fits(*fz, *sp, esize)) || (fg && !mvc::super_fits(*fg, *sp, esize)))
+      return -4;
+#else
+    return -4; // no such kernels in the CUDA library
+#endif
+  }
   if (!mvc::super_fits(*fs, *sp, esize) || !mvc::super_fits(*fr, *sp, esize))
     return -4;
   if (!mvc::use_device())
@@ -682,9 +703,14 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 #define G1KNM(k) MVG_KERNEL(k)
 #endif
 #define G1PX(k) G1KX_(G1KNM, k)
-  std::shared_ptr<mvc::DevSuper> s_src, s_ref;
+  std::shared_ptr<mvc::DevSuper> s_src, s_ref, s_zero, s_glob;
   int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
-  const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
+  const mvc::DevFrame *in[4] = { fs.get(), fr.get() };
+  int n_in = 2;
+  if (fz)
+    in[n_in++] = fz.get();
+  if (fg)
+    in[n_in++] = fg.get();
   // the dispatches of one search in steps: 0 clears the histograms and global keys, 1 .. nl run the levels (coarsest
   // first), then with the rescue the bad-block list and the listed blocks
   // (the coarsest level's neighbour passes right after it, the refinement passes of a finer level right after its search)
@@ -768,62 +794,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     a.dln = nbx[nl - 1] * nby[nl - 1];
     return a;
   };
-  // the last dispatch of a step (issue_step1): a pair dispatch (grid z 2) of a pair_split kernel is not issued but marks
-  // the step, which issue_step then runs as two single steps
-  bool step_split = false;
-  auto pdispatch = [&](const mvg::Kernel &kn, dim3 g, dim3 b, cudaStream_t st, mvg::Args &k) -> cudaError_t {
-    if (g.z == 2 && pair_split(kn))
-    {
-      step_split = true;
-      return cudaSuccess;
-    }
-    return mvg::dispatch(kn, g, b, st, k);
-  };
-  // step s of one search (sa against sb into p1), or with x2 of both (the pair kernels, grid z 2: sa against sb into
-  // p1, sb against sa into p2)
-  auto issue_step1 = [&](cudaStream_t st, bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2,
-                       int s) -> cudaError_t {
-    const unsigned gz = x2 ? 2u : 1u;
-    // the neighbour passes (steps 2 .. npass + 1): pass 1 .. npass; the later steps as without them
-    int pass = 0;
-    if (npass > 0 && s >= 2)
-    {
-      if (s <= npass + 1)
-        pass = s - 1;
-      else
-        s -= npass;
-    }
-    // the finer levels' refinement passes: level nl - 2 .. 0 each take 1 + fpass steps (its search, then pass 1 .. fpass)
-    int fp = 0;
-    if (fpass > 0 && s >= 2)
-    {
-      const int k = s - 2;
-      if (k < (nl - 1) * (1 + fpass))
-      {
-        fp = k % (1 + fpass);
-        s = 2 + k / (1 + fpass);
-      }
-      else
-        s -= (nl - 1) * fpass;
-    }
-    if (s == 0)
-    {
-      // clear the histograms and global keys
-      G1ClrArgs ca = {};
-      ca.o_zero = o_bins;
-      ca.nzero = o_list + 1 - o_bins; // and the rescue list count (k_g1_bsel's candidate flag)
-      if (ph_on)
-        ca.nzero = pay_ints - o_bins; // and the phase sums
-      mvg::Args g;
-      g.val("p", ca).rw("pay", p1);
-      if (x2)
-        g.rw("pay2", p2);
-      return pdispatch(G1K8(k_g1_clear), dim3((ca.nzero + 255) / 256, 1, gz), dim3(256), st, g);
-    }
-    // level l of both supers, read in place; after level 0 the rescue steps
-    const int l = pass > 0 ? nl - 1 : s <= nl ? nl - s : 0;
-    const mvc::DevPlane &ps = sa->pl[l * 3], &pr = sb->pl[l * 3];
-    G1Args a = level_args(l, ps);
+  // the parts of level l's arguments that are offsets in the super frames' buffers (chroma, pel 4); an error when the
+  // two supers differ in their layout
+  auto level_offsets = [&](int l, const mvc::DevSuper *sa, const mvc::DevSuper *sb, G1Args &a) -> cudaError_t {
     if (ch)
     {
       // chroma: the U / V planes of the level are read from the super frames' buffers (every plane of a super in one
@@ -886,6 +859,72 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         return cudaErrorInvalidValue;
       a.lo0 = (int)(o0 / esize);
       a.lstr = (int)(d / esize);
+    }
+    return cudaSuccess;
+  };
+  // the last dispatch of a step (issue_step1): a pair dispatch (grid z 2) of a pair_split kernel is not issued but marks
+  // the step, which issue_step then runs as two single steps
+  bool step_split = false;
+  auto pdispatch = [&](const mvg::Kernel &kn, dim3 g, dim3 b, cudaStream_t st, mvg::Args &k) -> cudaError_t {
+    if (g.z == 2 && pair_split(kn))
+    {
+      step_split = true;
+      return cudaSuccess;
+    }
+    return mvg::dispatch(kn, g, b, st, k);
+  };
+  // step s of one search (sa against sb into p1), or with x2 of both (the pair kernels, grid z 2: sa against sb into
+  // p1, sb against sa into p2)
+  auto issue_step1 = [&](cudaStream_t st, bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2,
+                       int s) -> cudaError_t {
+    const unsigned gz = x2 ? 2u : 1u;
+    // the neighbour passes (steps 2 .. npass + 1): pass 1 .. npass; the later steps as without them
+    int pass = 0;
+    if (npass > 0 && s >= 2)
+    {
+      if (s <= npass + 1)
+        pass = s - 1;
+      else
+        s -= npass;
+    }
+    // the finer levels' refinement passes: level nl - 2 .. 0 each take 1 + fpass steps (its search, then pass 1 .. fpass)
+    int fp = 0;
+    if (fpass > 0 && s >= 2)
+    {
+      const int k = s - 2;
+      if (k < (nl - 1) * (1 + fpass))
+      {
+        fp = k % (1 + fpass);
+        s = 2 + k / (1 + fpass);
+      }
+      else
+        s -= (nl - 1) * fpass;
+    }
+    if (s == 0)
+    {
+      // clear the histograms and global keys
+      G1ClrArgs ca = {};
+      ca.o_zero = o_bins;
+      ca.nzero = o_list + 1 - o_bins; // and the rescue list count (k_g1_bsel's candidate flag)
+      if (ph_on)
+        ca.nzero = pay_ints - o_bins; // and the phase sums
+      mvg::Args g;
+      g.val("p", ca).rw("pay", p1);
+      if (x2)
+        g.rw("pay2", p2);
+      return pdispatch(G1K8(k_g1_clear), dim3((ca.nzero + 255) / 256, 1, gz), dim3(256), st, g);
+    }
+    // level l of both supers, read in place; after level 0 the rescue steps
+    const int l = pass > 0 ? nl - 1 : s <= nl ? nl - s : 0;
+    const mvc::DevPlane &ps = sa->pl[l * 3], &pr = sb->pl[l * 3];
+    G1Args a = level_args(l, ps);
+    if (const cudaError_t e = level_offsets(l, sa, sb, a))
+      return e;
+    // predictor clips: their dispatch after the level's search writes the histogram, the header and the rescue flag
+    if (clips && (pass > 0 || s <= nl))
+    {
+      a.o_bins = -1;
+      a.words = 0;
     }
     const int pel = a.pel;
     const bool top = l == nl - 1;
@@ -1115,10 +1154,74 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       return pdispatch(G1KC(k_g1_cells_b2), grid, dim3(256), st, k);
     return pdispatch(G1KC(k_g1_cells_g), grid, dim3(256), st, k);
   };
+#ifdef MVG_VULKAN
+  // the predictor clips' dispatch of level l (k_g1_prc: in place on the level's payload area)
+  auto issue_clips = [&](cudaStream_t st, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1,
+                       int l) -> cudaError_t {
+    const bool top = l == nl - 1;
+    // as MAnalyse: the zero clip on every level, the global clip not on the coarsest (its global vector is zero)
+    const mvc::DevSuper *sz = fz ? s_zero.get() : nullptr, *sg = fg && !top ? s_glob.get() : nullptr;
+    G1PrArgs q = {};
+    q.a = level_args(l, sa->pl[l * 3]);
+    if (const cudaError_t e = level_offsets(l, sa, sb, q.a))
+      return e;
+    // the clips' supers have the same layout (their planes are read with the source's offsets)
+    G1Args t = q.a;
+    for (const mvc::DevSuper *c : { sz, sg })
+      if (c)
+        if (const cudaError_t e = level_offsets(l, sa, c, t))
+          return e;
+    q.adj0 = gp->pr_adj[0];
+    q.adj1 = gp->pr_adj[1];
+    q.popt = (sz ? 1 : 0) | (sg ? 2 : 0) | (top ? (npass > 0 ? 8 : 4) : 0);
+    if (top && npass > 0)
+    {
+      // the vectors before the last neighbour pass
+      q.a.o_cpay = o_nbr;
+      q.a.cnbx = nbx[l];
+      q.a.cnby = nby[l];
+    }
+    const mvc::DevSuper *const cz = sz ? sz : sa, *const cg = sg ? sg : sa;
+    const mvc::DevPlane &ps = sa->pl[l * 3], &pr = sb->pl[l * 3], &pz = cz->pl[l * 3], &pg = cg->pl[l * 3];
+    mvg::Args k;
+    k.val("q", q)
+      .ro("s4", (const uint32_t *)ps.sub[0])
+      .ro("s1", (const uint32_t *)ps.sub[0])
+      .ro("r4", (const uint32_t *)pr.sub[0])
+      .ro("r1", (const uint32_t *)pr.sub[0]);
+    const int pel = q.a.pel;
+    if (pel > 1)
+    {
+      // pel 4: the reference's whole super frame buffer (see bind_subs)
+      const uint32_t *const bb = (const uint32_t *)sb->block;
+      const uint32_t *h = pel == 4 ? bb : (const uint32_t *)pr.sub[1], *v = pel == 4 ? bb : (const uint32_t *)pr.sub[2],
+                     *d = pel == 4 ? bb : (const uint32_t *)pr.sub[3];
+      k.ro("r4h", h).ro("r1h", h).ro("r4v", v).ro("r1v", v).ro("r4d", d).ro("r1d", d);
+    }
+    // chroma: the super frames' buffers (luma only: unused, the luma planes)
+    k.ro("cs", ch ? (const uint32_t *)sa->block : (const uint32_t *)ps.sub[0])
+      .ro("cr", ch ? (const uint32_t *)sb->block : (const uint32_t *)pr.sub[0])
+      .rw("pay", p1)
+      .ro("z4", (const uint32_t *)pz.sub[0])
+      .ro("z1", (const uint32_t *)pz.sub[0])
+      .ro("g4", (const uint32_t *)pg.sub[0])
+      .ro("g1", (const uint32_t *)pg.sub[0])
+      .ro("cz", ch ? (const uint32_t *)cz->block : (const uint32_t *)pz.sub[0])
+      .ro("cg", ch ? (const uint32_t *)cg->block : (const uint32_t *)pg.sub[0]);
+    const bool x2 = false;
+    const mvg::Kernel kn = pel == 4 ? G1PX(k_g1_prc_p4) : pel == 2 ? G1PX(k_g1_prc_p2) : G1PX(k_g1_prc);
+    return mvg::dispatch(kn, dim3((nbx[l] * nby[l] + 7) / 8, 1, 1), dim3(256), st, k);
+  };
+#endif
   auto issue_step = [&](cudaStream_t st, bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2,
                       int s) -> cudaError_t {
     step_split = false;
     cudaError_t e = issue_step1(st, x2, sa, sb, p1, p2, s);
+#ifdef MVG_VULKAN
+    // the predictor clips after the last dispatch of each level
+    if (clips && e == cudaSuccess && s >= npass + 1 && s <= npass + nl)
+      return issue_clips(st, sa, sb, p1, nl - (s - npass));
+#endif
     if (e != cudaSuccess || !step_split)
       return e;
     // the pair as two single steps (as two single searches: the second with the frames swapped and the opposite
@@ -1253,6 +1356,10 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     int r = mvc::frame_super(build, fs, *sp, st, s_src);
     if (!r)
       r = mvc::frame_super(build, fr, *sp, st, s_ref);
+    if (!r && fz)
+      r = mvc::frame_super(build, fz, *sp, st, s_zero);
+    if (!r && fg)
+      r = mvc::frame_super(build, fg, *sp, st, s_glob);
 #ifdef MVG_VULKAN
     for (size_t i = 0; i < part.size() && !r; i++)
     {
@@ -1372,7 +1479,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     for (;;)
     {
 #ifdef MVG_VULKAN
-      rc = mvc::leased_call(in, 2, op, issue_here(), [&] {
+      rc = mvc::leased_call(in, n_in, op, issue_here(), [&] {
         if (flag_set && !ph_on && flag_watch((const volatile int *)h_stage + flag_at))
         {
           if (pair)
@@ -1383,7 +1490,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         }
       });
 #else
-      rc = mvc::leased_call(in, 2, op, issue_here());
+      rc = mvc::leased_call(in, n_in, op, issue_here());
 #endif
 #ifdef MVG_VULKAN
       // deferred or issued by another op: wait for the turn to issue the next batch, or for the issue
@@ -1533,7 +1640,11 @@ extern "C" int mvcuda_gnsearch_token(const MvCudaSuperParams *sp, const MvCudaGn
   auto fs = mvc::frame_get(src_token), fr = mvc::frame_get(ref_token);
   if (!fs || !fr)
     return MVCUDA_TOKEN_GONE;
-  return mvc::gnsearch1_dev(sp, gp, fs, fr, payload, payload_words);
+  std::shared_ptr<mvc::DevFrame> pr[2]; // the predictor clips' frames
+  for (int k = 0; k < 2; k++)
+    if (gp->pr_token[k] && !(pr[k] = mvc::frame_get(gp->pr_token[k])))
+      return MVCUDA_TOKEN_GONE;
+  return mvc::gnsearch1_dev(sp, gp, fs, fr, payload, payload_words, nullptr, pr[0], pr[1]);
 }
 
 // The searches of both directions of a frame pair in one launch (frame a against frame b into payload_ab, b against a
@@ -1541,7 +1652,7 @@ extern "C" int mvcuda_gnsearch_token(const MvCudaSuperParams *sp, const MvCudaGn
 extern "C" int mvcuda_gnsearch2_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp,
   unsigned long long a_token, unsigned long long b_token, int *payload_ab, int *payload_ba, int payload_words)
 {
-  if (!sp || !gp || !payload_ab || !payload_ba)
+  if (!sp || !gp || !payload_ab || !payload_ba || gp->pr_token[0] || gp->pr_token[1])
     return -4;
   if (!mvc::use_device())
     return -1;

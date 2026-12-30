@@ -21,7 +21,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 48
+#define MVCUDA_API_VERSION 49
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -66,6 +66,7 @@ MVCUDA_API int mvcuda_selftest();
 // (1u << 24): CudaBM3D gradient matching distance in earlier releases (removed)
 #define MVCUDA_FEAT_ANALYSE_PRED (1u << 25) // CudaMAnalyse temporal predictor clips (the wavefront search: groups wait
                                            // for other groups, which needs a cooperative launch)
+#define MVCUDA_FEAT_GN_PRED (1u << 27)  // CudaMAnalyseP temporal predictor clips (MvCudaGnParams.pr_token)
 MVCUDA_API unsigned mvcuda_features(void);
 
 // what the GPU lacks for the filters of feat (one MVCUDA_FEAT_*), null when nothing; the text is valid until the
@@ -228,6 +229,11 @@ typedef struct
   // refinement passes after the search of every level below the coarsest (API 36; 0 none, at most 64, else -4): each
   // pass measures every block's same-level neighbour vectors of the pass before and searches around the best of them
   int fine_passes;
+  // temporal predictor clips (API 49; MAnalyse super_przero [0], super_prglobal [1]): the device frame of the source
+  // frame's number in a clip whose super has the same parameters, 0: none; their SAD factors in 1 / 65536 (>= 0).
+  // Single calls without temporal, dct and fine_passes, Vulkan backend only (else -4).
+  int pr_adj[2];
+  unsigned long long pr_token[2];
 } MvCudaGnParams;
 
 // The block sizes of the parallel search with a fixed lane layout: MAnalyse's sizes that fit an 8x8, 16x16 or 32x32

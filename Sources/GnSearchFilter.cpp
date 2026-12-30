@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -123,7 +124,7 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   int pzero, int pglobal, bool global, int plevel, bool chroma, bool debug, int search, int searchparam, int pelsearch,
   int search_coarse, int badSAD, int badrange, bool meander, bool batch, int scaleCSAD, int levels, int divide,
   int blksizeV, int overlapV, bool temporal, int dct, bool trymany, bool trymanyall, int finepasses,
-  IScriptEnvironment *env)
+  const GnPredictorClips &pr, IScriptEnvironment *env)
   : GenericVideoFilter(super)
   , _temporal(temporal)
   , _debug(debug)
@@ -318,6 +319,46 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
   gp.finepasses = finepasses;
   _gp = gp;
 
+  // temporal predictor clips as MAnalyse: supers with the same parameters as the super clip; SADadj <= 0: automatic, from
+  // the number of averaged frames N (> 1: the current frame not included, < -1: included): sqrt(2N / (N + 1)) or
+  // sqrt(2|N| / (|N| - 1))
+  for (int k = 0; k < 2; k++)
+  {
+    const char *pn = k == 0 ? "przero" : "prglobal";
+    if (!pr.clip[k])
+    {
+      if (pr.nframes[k] != 0 || pr.adj[k] != 0.0f)
+        env->ThrowError("%s: Nframes_%s and SADadj_%s need super_%s", me, pn, pn, pn);
+      continue;
+    }
+    const VideoInfo &pvi = pr.clip[k]->GetVideoInfo();
+    const SuperParams pp = GetSuperParams(pvi);
+    // the heights are compared only between supers of the same kind (a CudaMSuper super is only as high as the picture)
+    if (!vi.IsSameColorspace(pvi) || pvi.width != vi.width
+      || (MV_SUPER_IS_LITE(pp) == MV_SUPER_IS_LITE(sp) && pvi.height != vi.height) || pvi.num_frames != vi.num_frames
+      || pp.nWidth != sp.nWidth || pp.nHeight != sp.nHeight || pp.nHPad != sp.nHPad || pp.nVPad != sp.nVPad
+      || pp.nPel != sp.nPel || pp.nLevels != sp.nLevels || pp.nModeYUV != sp.nModeYUV
+      || pp.nEdgePadX != sp.nEdgePadX || pp.nEdgePadY != sp.nEdgePadY)
+      env->ThrowError("%s: super_%s must be a super clip with the same format, frame count and CudaMSuper parameters as "
+        "the super clip", me, pn);
+    if (!super_param_gpu_rebuildable(pp) || (super_param_gpu_rebuildable(sp) && super_param_rfilter(pp) != super_param_rfilter(sp)))
+      env->ThrowError("%s: super_%s must come from CudaMSuper (or MSuper of this build) with the super clip's rfilter, "
+        "sharp 2 and no pelclip", me, pn);
+    const int n = pr.nframes[k];
+    if (n >= -1 && n <= 1)
+      env->ThrowError("%s: Nframes_%s must be given with super_%s and cannot be -1, 0 or 1", me, pn, pn);
+    if (dct != 0 || temporal || finepasses > 0)
+      env->ThrowError("%s: super_%s cannot be used with dct, temporal=true or finepasses", me, pn);
+    double adj = pr.adj[k];
+    if (adj <= 0.0)
+    {
+      const double nf = std::abs((double)n);
+      adj = n > 0 ? std::sqrt(2.0 * nf / (nf + 1.0)) : std::sqrt(2.0 * nf / (nf - 1.0));
+    }
+    _pr_adj[k] = (int)std::min(adj * 65536.0 + 0.5, (double)INT_MAX);
+    _pr_clip[k] = pr.clip[k];
+  }
+
   // the GPU search reproduces its configurations bit for bit; anything else is an error (there is no CPU search)
   {
     // rfilter 2 / 4, sharp 2, no pelclip, written by our MSuper (the GPU rebuilds the pyramid from the picture)
@@ -328,11 +369,16 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
     c.need(g.gnsearch_token != nullptr, "the GPU library has no CudaMAnalyseP: use the DLLs of one build together")
       .need(super_ok, "the super clip must come from CudaMSuper (or MSuper of this build) with rfilter 2 or 4, sharp 2 and no pelclip")
       .need(_ad.nLvCount <= MVCUDA_MAX_LEVELS, "more than 12 levels are not supported");
+    if (_pr_clip[0] || _pr_clip[1])
+      c.need(g.has_feature(MVCUDA_FEAT_GN_PRED), "super_przero and super_prglobal need the Vulkan library (mvtools_gpu)");
     if (!c.ok())
       env->ThrowError("CudaMAnalyseP: cannot run on the GPU (the new search has no CPU version): %s.", c.why());
     g.add_user();
     _gpu_added = true;
     GpuBackend::set_super(_gpu_super, child, false, env);
+    for (int k = 0; k < 2; k++)
+      if (_pr_clip[k])
+        GpuBackend::set_super(_gpu_pr[k], _pr_clip[k], false, env);
   }
 
   // payload size: size word, validity word, then per level a size word and 3 words per block (block counts of the
@@ -378,8 +424,8 @@ MVAnalyseP::MVAnalyseP(PClip super, bool isb, int delta, int blksize, int overla
 #endif
 
   // pair batch: register under the key shared with the other direction's instance
-  // (temporal=true: single searches, see GetFrame)
-  if (batch && !_temporal && batch_env_on() && GpuBackend::instance().gnsearch2_token)
+  // (temporal=true: single searches, see GetFrame; predictor clips: each direction has its own)
+  if (batch && !_temporal && !_pr_clip[0] && !_pr_clip[1] && batch_env_on() && GpuBackend::instance().gnsearch2_token)
   {
     MvCudaSuperParams csp;
     MvCudaGnParams cgp;
@@ -491,12 +537,21 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
     return false; // test hook MVTOOLS_GPU_FORCE_FALLBACK: reported as an error
   GpuScope sc_total("analysep: gpu_search total");
   GpuBackend &gpu = GpuBackend::instance();
-  const gpuin::GpuFrame in[2] = { _gpu_super.get(src, nsrc), _gpu_super.get(ref, nref) };
+  gpuin::GpuFrame in[4] = { _gpu_super.get(src, nsrc), _gpu_super.get(ref, nref) };
 
   MvCudaSuperParams sp;
   MvCudaGnParams gp;
   gpu_params(sp, gp);
   gp.field_shift = field_shift(nsrc, nref);
+  // temporal predictor clips: their frame nsrc (inputs 2 and 3 when given)
+  int n_in = 2, pr_in[2] = { -1, -1 };
+  for (int k = 0; k < 2; k++)
+    if (_pr_clip[k])
+    {
+      in[n_in] = _gpu_pr[k].get(_pr_clip[k]->GetFrame(nsrc, env), nsrc);
+      pr_in[k] = n_in++;
+      gp.pr_adj[k] = _pr_adj[k];
+    }
   const int words = _payload_words;
   if (prev)
   {
@@ -509,7 +564,9 @@ bool MVAnalyseP::gpu_search(const PVideoFrame &src, const PVideoFrame &ref, int 
   try
   {
     GpuScope sc_call("analysep: gnsearch_token call");
-    rc = gpuin::run_inputs(in, 2, env, [&](const unsigned long long *tk) {
+    rc = gpuin::run_inputs(in, n_in, env, [&](const unsigned long long *tk) {
+      for (int k = 0; k < 2; k++)
+        gp.pr_token[k] = pr_in[k] >= 0 ? tk[pr_in[k]] : 0;
       return gpu.gnsearch_token(&sp, &gp, tk[0], tk[1], payload, words);
     });
   }
@@ -854,7 +911,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
   // [debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b[scaleCSAD]i
   // [truemotion]b[levels]i[divide]i[dct]i[temporal]b[trymany]b[blksizeV]i[overlapV]i[trymanyall]b[finepasses]i
-  // [multi]b
+  // [multi]b[super_przero]c[Nframes_przero]i[SADadj_przero]f[super_prglobal]c[Nframes_prglobal]i[SADadj_prglobal]f
   // (threads: ignored, kept so that old scripts load)
   // defaults as MAnalyse, except blksize 16 and overlap: 8 for blksize 16 and 32, else half of blksize, 0 for an odd
   // size (the geometries allow 0, a quarter or a half of the block size: see mvcuda_gn_geometry_ok; blksizeV 3 has no
@@ -864,7 +921,8 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   // MAnalyse
   // dct: 0 and 5 .. 10 (1 .. 4 are errors, see the constructor); trymany, trymanyall as MAnalyse; finepasses: refinement
   // passes on the finer levels (default 0: none)
-  // multi: as MAnalyse, all deltas 1 .. delta in both directions (isb is ignored)
+  // multi: as MAnalyse, all deltas 1 .. delta in both directions (isb is ignored); not with predictor clips, which are made
+  // for one delta and direction (the reference frame left out of the average)
   const int blksize = args[3].AsInt(16);
   const int blksizeV = args[30].AsInt(blksize);
   const bool tm = args[24].AsBool(true);
@@ -872,6 +930,15 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   const int overlap = args[4].AsInt(overlap_default(blksize));
   const int overlapV = args[31].AsInt(args[4].Defined() ? overlap : overlap_default(blksizeV));
   const int pnew = args[7].AsInt(tm ? 50 : 0);
+  GnPredictorClips pr;
+  for (int k = 0; k < 2; k++)
+  {
+    const int i = 35 + 3 * k;
+    if (args[i].Defined())
+      pr.clip[k] = args[i].AsClip();
+    pr.nframes[k] = args[i + 1].AsInt(0);
+    pr.adj[k] = (float)args[i + 2].AsFloat(0);
+  }
   const auto create = [&](bool isb, int d) {
     return new MVAnalyseP(
     args[0].AsClip(),
@@ -906,12 +973,16 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[29].AsBool(false),                      // trymany
     args[32].AsBool(false),                      // trymanyall
     args[33].AsInt(0),                           // finepasses
+    pr,                                          // super_przero / super_prglobal, Nframes_*, SADadj_*
     env);
   };
 
   const int delta = args[2].AsInt(1);
   if (!args[34].AsBool(false))
     return create(args[1].AsBool(false), delta);
+  if (pr.clip[0] || pr.clip[1])
+    env->ThrowError("CudaMAnalyseP: super_przero and super_prglobal cannot be used with multi=true (each delta and "
+      "direction needs its own predictor clip): one call per delta and direction, then Interleave");
   if (delta < 1)
     env->ThrowError("CudaMAnalyseP: multi=true needs delta (the largest delta) of 1 or more");
   std::vector<PClip> searches;

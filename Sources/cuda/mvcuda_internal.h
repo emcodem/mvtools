@@ -312,9 +312,11 @@ namespace mvc
   void graph_cache_clear();
 #endif
   // CudaMAnalyseP (mvcuda_gnsearch1_slang.cu): the search of one frame pair, payload as mvcuda_gnsearch_token;
-  // with payload2 also the search of fr against fs (into payload2) in the same dispatches
+  // with payload2 also the search of fr against fs (into payload2) in the same dispatches; fz / fg: the frames of the
+  // predictor clips (gp->pr_token; none: null)
   int gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, const std::shared_ptr<DevFrame> &fs,
-    const std::shared_ptr<DevFrame> &fr, int *payload, int payload_words, int *payload2 = nullptr);
+    const std::shared_ptr<DevFrame> &fr, int *payload, int payload_words, int *payload2 = nullptr,
+    const std::shared_ptr<DevFrame> &fz = nullptr, const std::shared_ptr<DevFrame> &fg = nullptr);
   std::shared_ptr<DevFrame> upload_picture(const MvCudaSuperParams &p, int esize, const void *const src[3], const int pitch[3]);
 }
 

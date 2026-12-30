@@ -2,6 +2,8 @@ Change log
 - Unreleased (GPU, review fixes)
   - Add: CudaMAnalyseP: multi=true, as in MAnalyse: one call gives the vectors of all deltas 1 .. delta in both directions,
     for MDegrainN, CudaMDegrainN, CudaMDegrain3D and CudaMCompensate(tr=...). Same frames as an Interleave of single calls.
+  - Add: CudaMAnalyseP: temporal predictor clips as in MAnalyse (super_przero, Nframes_przero, SADadj_przero,
+    super_prglobal, Nframes_prglobal, SADadj_prglobal), on the GPU, Vulkan only. Not with multi, temporal, finepasses, dct.
   - Mod: CudaMAnalyseP: searches with many deltas in one script are faster (deltas 1 .. 12, 1080p, RTX 5090: vectors at
     about 105 instead of 63 fps): results kept for the other direction were dropped before they were used. Same vectors.
   - Add: CudaMDegrainN: tr 7 to 12 on the GPU, also with thSAD2 / thSADC2 different from thSAD / thSADC. Before, tr above 6

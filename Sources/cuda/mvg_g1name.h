@@ -15,10 +15,11 @@ namespace mvg
   // k_g1_<family>_g_<l|c|b|e|w>_p<pel>[_x2], with the run-time values (fl) 16-bit, chroma, 4:4:4 and SATD (Vulkan:
   // specialization constants 2..5; CUDA: G1Args fopt bits 4..7).
   // Layouts: none = 16x16 (l without chroma parameters, c with them: chroma or SATD), c / c4 16x16 with chroma 4:2:x /
-  // 4:4:4, b / bc / bc4 32x32, e / ec / ec4 8x8, w / wc any geometry. False: not such a name.
+  // 4:4:4, b / bc / bc4 32x32, e / ec / ec4 8x8, w / wc any geometry. False: not such a name. The family prc (temporal
+  // predictor clips) has general entry points only, single: c for 16x16 (luma too), e, and w for the rest.
   inline bool g1_general(const char *name, std::string &gen, uint32_t fl[4])
   {
-    static const char *const fams[] = { "plain", "bres", "fnbr", "nbr", "top", "pgrp", "pgrp4" };
+    static const char *const fams[] = { "plain", "bres", "fnbr", "nbr", "top", "pgrp", "pgrp4", "prc" };
     if (std::strncmp(name, "k_g1_", 5) != 0)
       return false;
     const char *fam = nullptr;
@@ -61,6 +62,8 @@ namespace mvg
     const bool ch = !lay.empty() && lay.back() != 'b' && lay.back() != 'e' && lay.back() != 'w';
     const bool c4 = !lay.empty() && lay.back() == '4';
     char grp = lay.empty() ? (dct ? 'c' : 'l') : lay[0];
+    if (!std::strcmp(fam, "prc"))
+      grp = grp == 'l' ? 'c' : grp == 'b' ? 'w' : grp;
     gen = std::string("k_g1_") + fam + "_g_" + grp + "_p" + char('0' + pel) + (x2 ? "_x2" : "");
     fl[0] = w16;
     fl[1] = ch;

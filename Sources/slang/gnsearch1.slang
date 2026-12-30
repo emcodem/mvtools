@@ -22,6 +22,7 @@
 //     most frequent) measured once on shared 8x8 cells (a 16x16 block is 2x2 cells), then the level's search per block
 //   optional (host switch, off by default): after each level below the coarsest, a few refinement passes with the same
 //     level's neighbour vectors as candidates (k_g1_fnbr, see there)
+//   with temporal predictor clips: after each level's search one dispatch that measures them (k_g1_prc, see there)
 // The search of a level around its best candidate, as MAnalyse's (search / pelsearch at level 0, search_coarse /
 // searchparam at the coarser levels), radius rad:
 //   type 3 (exhaustive): every position of the +-rad box around the best candidate (a fixed centre)
@@ -12843,4 +12844,209 @@ G1G_NP(nbr, 256, 1, PC1, R2)
 G1G_P1(top, 256, R2, XR2)
 G1G_P1(pgrp, 256, R2, XR2)
 G1G_P1(pgrp4, 128, R2, XR2)
+
+#ifndef MVG_SLANG_CUDA
+// ---- temporal predictor clips: one wave per block, 8 blocks per group --------------------------------------------------
+// MAnalyse super_przero / super_prglobal: the zero and the global candidate are also measured with the block of a
+// temporally averaged clip as the source block; its SAD (less noise) times a factor competes with the block's other
+// candidates, and where it wins the level's search runs on that clip's block. This dispatch follows the level's own
+// search (one per level, in place): it reads the block's vector and SAD from the level's payload, replaces them where a
+// clip wins, and writes what the level's last dispatch writes (histogram, header, the rescue's flag), so that every
+// later step sees the final vectors.
+//   without trymany on the level: the clip's corrected cost at the anchor must be the lowest of the costs of the
+//     block's candidates (measured again here on the source block, no search); the search around the anchor on the clip
+//     then gives the block's vector
+//   with trymany: it must be lower than the source block's cost at the same anchor; the search around the anchor on the
+//     clip gives a further result, and the lower cost stays
+// The search runs with the uncorrected SADs, the SAD of its result is corrected afterwards. Costs by cost_key, with the
+// cost rules of the level's search (bc).
+struct G1PrArgs
+{
+    G1Args a;
+    int adj0, adj1; // SAD factors of the zero / the global clip, in 1 / 65536
+    int popt;       // bit 0: zero clip, 1: global clip, 2: the coarsest level, 3: the coarsest level after neighbour
+                    // passes (a.o_cpay: the vectors before the last pass, a.cnbx / a.cnby: the level's own blocks)
+};
+
+groupshared int pr_code[8];
+
+uint pr_scale(uint s, int q)
+{
+    const uint64_t v = (uint64_t(s) * uint64_t(uint(q))) >> 16;
+    return v > 0x0FFFFFFFull ? 0x0FFFFFFFu : uint(v);
+}
+
+// m4 / m1: the source plane, z4 / z1 and g4 / g1: that of the zero and of the global clip (the source again where there
+// is none); cm, cz, cg: their super frames' buffers (chroma)
+[ForceInline]
+void prc_body<let W16 : bool, let PEL : int, let CH : bool, let BK : int, let DCT : int, let C4 : bool>(uint3 gid,
+    uint3 gtid, G1PrArgs q, RoBuf<uint4> m4, RoBuf<uint> m1, RoBuf<uint4> z4, RoBuf<uint> z1, RoBuf<uint4> g4,
+    RoBuf<uint> g1, REF_PARAMS, RoBuf<uint> cm, RoBuf<uint> cz, RoBuf<uint> cg, RoBuf<uint> cr, RwBuf<int> pay)
+{
+    const G1Args a = q.a;
+    const int tid = int(gtid.x), warp = tid >> 5, lane = tid & 31;
+    const int b = int(gid.x) * 8 + warp, nblk = a.nbx * a.nby;
+    int code = -1;
+    if (b < nblk) // the same in every lane of a wave
+    {
+        const int bx = umod(b, a.nbx), by = udiv(b, a.nbx), x0 = bx * a.stp, y0 = by * a.stpV;
+        const Lim L = lim_of(a, x0, y0);
+        int gx, gy;
+        global_of(a, pay, gx, gy);
+        int cx[8], cy[8];
+        [ForceUnroll] for (int j = 0; j < 8; j++)
+        {
+            cx[j] = 0;
+            cy[j] = a.fsh;
+        }
+        BCtx bc;
+        int n = 1;
+        if ((q.popt & 4) != 0)
+            bc = top_ctx(a, by);
+        else if ((q.popt & 8) != 0)
+            n = nbr_cands(a, pay, L, bx, by, cx, cy, bc);
+        else
+            n = make_cands(a, pay, L, gx, gy, bx, by, cx, cy, bc);
+        // the anchors: the zero vector, the global vector (skipped where it is the zero vector and there is a zero clip)
+        const int zx = clampi(0, L.l0, L.l1 - 1), zy = clampi(a.fsh, L.l2, L.l3 - 1);
+        const bool use0 = (q.popt & 1) != 0, use1 = (q.popt & 2) != 0 && !(use0 && gx == 0 && gy == a.fsh);
+        gx = clampi(gx, L.l0, L.l1 - 1);
+        gy = clampi(gy, L.l2, L.l3 - 1);
+        const bool many = many_on(a);
+        // the block's result so far
+        const int o = a.o_pay + 1 + 3 * b;
+        int rx = pay[o], ry = pay[o + 1];
+        uint rs = uint(pay[o + 2]);
+        uint64_t rk = cost_key(a, bc, rs, rx, ry);
+        uint64_t km0 = ~0ull, km1 = ~0ull; // costs to beat: the zero clip's, the global clip's
+        bool ok0 = false, ok1 = false;
+        const bool d2 = BK == 0 && a.bsz == 16 && a.bszV <= 8;
+        const int ln = d2 ? (lane & 15) : lane;
+        const int rb = lane_rb<BK>(a, x0, y0, ln);
+        // one loop with a single evaluation site: 0 the source at the candidates (trymany: at zero), 1 (trymany) the
+        // source at the global vector, 2 / 3 the zero / global clip at its anchor, 4 / 5 the search on that clip
+        for (int it = 0; it < 6; it++)
+        {
+            const bool on = it == 0 ? (!many || use0) : it == 1 ? (many && use1) : it == 2 ? use0 : it == 3 ? use1
+                : it == 4 ? ok0 : ok1;
+            if (!on)
+                continue;
+            const int k = it < 2 ? 0 : 1 + (it & 1); // 0 the source, 1 the zero clip, 2 the global clip
+            const bool glob = (it & 1) != 0;
+            int px[8], py[8];
+            [ForceUnroll] for (int j = 0; j < 8; j++)
+            {
+                const bool all = it == 0 && !many;
+                px[j] = all ? cx[j] : glob ? gx : zx;
+                py[j] = all ? cy[j] : glob ? gy : zy;
+            }
+            RoBuf<uint4> s4 = k == 0 ? m4 : k == 1 ? z4 : g4;
+            RoBuf<uint> s1 = k == 0 ? m1 : k == 1 ? z1 : g1;
+            RoBuf<uint> cs = k == 0 ? cm : k == 1 ? cz : cg;
+            const uint4 s = load8<W16>(s4, s1, rb, a.ns);
+            const CLane cl = clane_bk<W16, CH, BK, C4>(cs, a, x0, y0, ln);
+            Q3 qq = q3_of<W16, CH, BK, C4>(s4, s1, cs, a, rb, x0, y0, ln);
+            qq.d2 = d2;
+            uint64_t best = ~0ull;
+            uint bsad = 0;
+            cand_search<W16, PEL, CH, BK, DCT, C4>(REF_ARGS, CREF_ARGS, a, rb, s, L, bc, px, py, it == 0 && !many ? n : 1,
+                false, 0, 0, it >= 4, -1, best, bsad);
+            if (it == 0)
+            {
+                km0 = best;
+                if (!many)
+                    km1 = best;
+                continue;
+            }
+            if (it == 1)
+            {
+                km1 = best;
+                continue;
+            }
+            const int vx = cvx(key_code(best)), vy = cvy(key_code(best));
+            const uint cs_ = pr_scale(bsad, glob ? q.adj1 : q.adj0);
+            const uint64_t ck = cost_key(a, bc, cs_, vx, vy);
+            if (it == 2)
+            {
+                ok0 = (ck >> VC_BITS) < (km0 >> VC_BITS);
+                if (ok0 && !many)
+                    km1 = ck;
+            }
+            else if (it == 3)
+            {
+                ok1 = (ck >> VC_BITS) < (km1 >> VC_BITS);
+                if (ok1 && !many)
+                    ok0 = false;
+            }
+            else if (!many || (ck >> VC_BITS) < (rk >> VC_BITS))
+            {
+                rx = vx;
+                ry = vy;
+                rs = cs_;
+                rk = ck;
+            }
+        }
+        code = vcode(rx, ry);
+        if (lane == 0)
+            put_vec(a, pay, b, code, rs);
+    }
+    if (gid.x == 0 && tid == 0 && a.words > 0)
+    {
+        pay[0] = a.words;
+        pay[1] = 1;
+    }
+    if (a.o_bins >= 0)
+    {
+        if (lane == 0)
+            pr_code[warp] = code;
+        GroupMemoryBarrierWithGroupSync();
+        if (tid < 8)
+        {
+            // one vote per distinct vector of the group
+            const int c = pr_code[tid];
+            int k = 0;
+            bool first = true;
+            for (int j = 0; j < 8; j++)
+                if (pr_code[j] == c)
+                {
+                    k++;
+                    if (j < tid)
+                        first = false;
+                }
+            if (c >= 0 && first)
+                hist_add(a, pay, c, k);
+        }
+    }
+}
+
+// general entry points only: layouts c (16x16), e (8x8) and w (any geometry, 32x32 too: that layout would be half of
+// the family's code), luma or with chroma, pel 1, 2, 4
+#define G1G_PRS uniform RoBuf<uint4> z4, uniform RoBuf<uint> z1, uniform RoBuf<uint4> g4, uniform RoBuf<uint> g1, \
+    uniform RoBuf<uint> cz, uniform RoBuf<uint> cg
+#define G1G_PRC1(L, BK) \
+[shader("compute")] \
+[numthreads(256, 1, 1)] \
+void k_g1_prc_g_##L##_p1(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1PrArgs q, G1G_PC1, \
+    G1G_PRS) \
+{ \
+    prc_body<false, 1, false, BK, 0, false>(gid, gtid, q, s4, s1, z4, z1, g4, g1, REF_ONE, cs, cz, cg, cr, pay); \
+}
+#define G1G_PRC2(PEL, L, BK) \
+[shader("compute")] \
+[numthreads(256, 1, 1)] \
+void k_g1_prc_g_##L##_p##PEL(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1PrArgs q, G1G_PC2, \
+    G1G_PRS) \
+{ \
+    prc_body<false, PEL, false, BK, 0, false>(gid, gtid, q, s4, s1, z4, z1, g4, g1, REF_ARGS, cs, cz, cg, cr, pay); \
+}
+G1G_PRC1(c, 0)
+G1G_PRC1(e, 2)
+G1G_PRC1(w, 3)
+G1G_PRC2(2, c, 0)
+G1G_PRC2(2, e, 2)
+G1G_PRC2(2, w, 3)
+G1G_PRC2(4, c, 0)
+G1G_PRC2(4, e, 2)
+G1G_PRC2(4, w, 3)
+#endif
 #endif
