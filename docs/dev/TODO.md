@@ -376,3 +376,10 @@ CUDA-only ones (marked) are frozen.
 - Stock QTGMC HD Slower differs run to run on the CPU (2-8 frames); Fast 1 frame in 1 of 6 runs.
 - SD content resized to 768x576 gives two md5 classes run to run (frame 24), release DLL too.
 - Yadifmod2 reads uninitialised memory at row ends (stock Ultra Fast not reproducible; third-party).
+
+## Barriers around `freq` in the global-vector step (found 2026-12-30)
+
+`glob_estimate` (search_fix.slang) and `w_glob_estimate` (search_wave.slang) clear, count and read the storage buffer `freq` with
+`GroupMemoryBarrierWithGroupSync` in between, which formally orders only group-shared memory. `pay` between the rows is the same case. No
+wrong output seen, and it does not explain the wrong global vectors on an AMD driver. First step: `AllMemoryBarrierWithGroupSync` at
+these places, output md5-identical, speed of the search on the 5090 and the 4060 unchanged.

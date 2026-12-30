@@ -31,6 +31,11 @@ these ideas; the earlier steps they build on are items 2c (`min_dist`), 2f (`bm_
    (adaptive_thr 0) / +0.28 dB (1) over the exact hard min_dist 4, but min_dist is then a preference, not a guarantee.
    2026-12-29 (issue #12, posts of 12-28 and 12-29): half of each candidate list now covers parts of the window, so the
    groups fill at a high thSAD_nl too (EXPERIMENTS.md E12). min_dist 8 still leaves most groups below 16.
+   2026-12-30 (issue #12, post of 06:04), OPEN, not built: 16 best + 2 x 8 parts per list, group size unchanged. Offline model, min_dist 8,
+   bm_range 24, flat picture, thSAD_nl 700: 7 / 23 % full -> 56 / 68 % (+0.2 to 0.3 dB; thSAD_nl 100: +0.1 dB; min_dist 4: nothing). Needs
+   8192 floats for the lists of the 16 references of a workgroup (B2_UNION has 4232; about 40 KB shared memory in all, over the
+   32 KB of many GPUs). First step: a compact list entry or 8 references at a time, then the speed. The other way is a larger bm_range
+   (RTX 5090, 1080p 16 bit, 24 -> 32): 9 -> 53 % full, time x 1.68 at radius 0, x 1.22 at radius 2.
 4. `nl_group_thr` + `trim_t_pow2` (posts 26, 27), after item 3. The first drops all non-local members of a group when the
    temporal members show a detail that they lack; the second drops the worst temporal member at radius 2 / 4 / 8 so that the
    Haar tree separates the two subgroups. First step: a quality study without kernel work, which also has to compare ordering
