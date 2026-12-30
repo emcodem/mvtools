@@ -6,6 +6,9 @@ Change log
     about 105 instead of 63 fps): results kept for the other direction were dropped before they were used. Same vectors.
   - Add: CudaMDegrainN: tr 7 to 12 on the GPU, also with thSAD2 / thSADC2 different from thSAD / thSADC. Before, tr above 6
     was an error, or ran on the CPU with cuda_cpu_fallback = true. The output is the same as MDegrainN's.
+  - Add: CudaMDegrain1..6, CudaMDegrainN and CudaMCompensate take super clips with pel=4 on the GPU. Before, that was an
+    error, or ran on the CPU with cuda_cpu_fallback = true. The output is the same as the CPU filters', and the references
+    need no more GPU memory than with pel=2.
   - Add: CudaMDegrain3D: centre_only=true writes back only the filtered reference block, not the estimates of the other
     members of its group. sigma_spatial now works in the final pass (ref) too; before, it was ignored there.
   - Add: MRecalculate: trymany=true searches around the 4 old vectors next to a block too, not only around the

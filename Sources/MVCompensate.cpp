@@ -307,7 +307,7 @@ MVCompensate::MVCompensate(
     _boundary_cnt_arr.resize(nBlkY);
   }
 
-  // GPU path (CudaMCompensate): 8 to 16 bit planar, pel 1 or 2, single compensation, no recursion / fields, super clip
+  // GPU path (CudaMCompensate): 8 to 16 bit planar, pel 1, 2 or 4, single compensation, no recursion / fields, super clip
   // from CudaMSuper; token frames out (the source pictures uploaded when they are normal frames)
   if (gpu_flag)
   {
@@ -317,7 +317,7 @@ MVCompensate::MVCompensate(
       .need(_super_lite, "the super clip must come from CudaMSuper")
       .need(!_edge_blocks, "vectors of an MSuper with edgepad are not supported")
       .need((pixelsize_super == 1 || pixelsize_super == 2) && !super->GetVideoInfo().IsFloat16(), "only 8 to 16 bit integer formats")
-      .need(nPel == 1 || nPel == 2, "only pel 1 or 2")
+      .need(nPel == 1 || nPel == 2 || nPel == 4, "only pel 1, 2 or 4")
       .need(recursion == 0, "recursion is not supported")
       .need(!fields, "fields=true is not supported")
       .need(vi.width >= (int)sizeof(MvCudaTokenHeader), "the clip is too narrow for a GPU frame header (68 pixels)");

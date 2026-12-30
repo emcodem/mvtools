@@ -584,7 +584,7 @@ MVDegrainX::MVDegrainX(
   }
 
 
-  // GPU path (CudaMDegrain1..6): 8 to 16 bit planar, pel 1 or 2, no limit / out16 (so no lsb either: upstream makes
+  // GPU path (CudaMDegrain1..6): 8 to 16 bit planar, pel 1, 2 or 4, no limit / out16 (so no lsb either: upstream makes
   // lsb=true an out16 MDegrain plus Stacked16), super clip from CudaMSuper; token frames out (the source pictures
   // uploaded when they are normal frames)
   if (_gpu_flag)
@@ -601,7 +601,7 @@ MVDegrainX::MVDegrainX(
       .need(_super_lite, "the super clip must come from CudaMSuper")
       .need(!_edge_blocks, "vectors of an MSuper with edgepad are not supported")
       .need((pixelsize_super == 1 || pixelsize_super == 2) && !half_flag, "only 8 to 16 bit integer formats")
-      .need(nPel == 1 || nPel == 2, "only pel 1 or 2")
+      .need(nPel == 1 || nPel == 2 || nPel == 4, "only pel 1, 2 or 4")
       .need(!out16_flag, "out16 / lsb are not supported")
       .need(nLimit >= 255 && nLimitC >= 255, "limit / limitC below 255 are not supported")
       .need(vi.width >= (int)sizeof(MvCudaTokenHeader), "the clip is too narrow for a GPU frame header (68 pixels)");

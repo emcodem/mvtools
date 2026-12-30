@@ -114,7 +114,6 @@ DTL_COMMENTS_TODO.md.
 
 ## Other GPU filters and features (not on the GPU today: error, or the CPU with cuda_cpu_fallback)
 
-- pel 4 for CudaMCompensate / CudaMDegrain (CudaMSuper is lite at pel 4, the CPU MCompensate / MDegrain complete it).
 - Lookup tables above 10 bit and at 9 bit; SharpLimit at 16 bit (Merge rounds differently); CudaNNEDI3 above 10 bit
   (other float order) and at 9 bit.
 - QTGMC 4:2:0 + ChromaMotion: the GPU search clip differs from the CPU (Slower, Very Slow, Placebo); stage not found

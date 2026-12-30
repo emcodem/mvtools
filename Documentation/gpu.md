@@ -422,7 +422,7 @@ The GPU path is used when all of these hold:
 
 - `super` comes from `CudaMSuper`
 - 8 to 16 bit, planar YUV (no Y-only), at least 68 pixels wide (the token header must fit)
-- `pel` 1 or 2
+- `pel` 1, 2 or 4
 - `recursion=0`, `fields=false`
 
 `tr` (temporal radius, default 0), `center` (default true) and `thSAD2` (default `thSAD`) match the CPU filter. With
@@ -445,14 +445,15 @@ The GPU path is used when all of these hold:
 
 - `super` comes from `CudaMSuper`
 - 8 to 16 bit, planar Y or YUV
-- `pel` 1 or 2
+- `pel` 1, 2 or 4
 - `limit` and `limitC` 255 (the default)
 - `lsb` and `out16` false. Since upstream 2.7.48 `lsb=true` is `out16=true` plus a conversion to stacked 8-bit, so it has
   no GPU path either; `out32` no longer exists
 - CudaMDegrainN: `tr` 1 to 12. `thSAD2` and `thSADC2` may differ from `thSAD` and `thSADC`
 
 The output is bit-identical to the CPU filter's with the same vectors. Every reference frame (2 x `tr` of them) stays in
-GPU memory while it is needed; with `pel=2` each one takes about four times its picture size.
+GPU memory while it is needed; with `pel=2` and `pel=4` each one takes about four times its picture size (the quarter
+positions of `pel=4` are computed when they are read, not stored). The same holds for the reference of CudaMCompensate.
 
 The output is token frames; frames made on the CPU are uploaded.
 

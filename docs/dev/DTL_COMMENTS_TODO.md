@@ -209,8 +209,8 @@ EXPERIMENTS.md.
 ## J. Points of his doom9 posts that had no entry (added 2026-12-30, ideas only, not decided by the user)
 
 37. CudaMDegrainN (#33, #35, #36, #40, #42, #56): DONE 2026-12-30 for `tr` 7 to 12 on the GPU, bit-identical to MDegrainN; a
-   separate `thSAD2` / `thSADC2` ran on the GPU at tr 1 to 6 before (gpu.md said otherwise) and does so at 7 to 12. Open:
-   pel 4 (TODO.md, "Other GPU filters"), `limit` below 255, `tr` above 12. Same for his vectors: with
+   separate `thSAD2` / `thSADC2` ran on the GPU at tr 1 to 6 before (gpu.md said otherwise) and does so at 7 to 12. pel 4 DONE 2026-12-30 (CudaMCompensate too), at the memory of pel 2. Open:
+   `limit` below 255, `tr` above 12. Same for his vectors: with
    the Vulkan backend CudaMAnalyse with predictor clips runs on the CPU only (known_issues.md, will not be fixed), and
    CudaMAnalyseP has no predictor clips. Next step: measure how much of his script's time the remaining CPU steps take.
 38. Several vector clips combined per block (#13, #16, #21: his `MAverage`, mode 8 = keep the vector with the lowest SAD): the

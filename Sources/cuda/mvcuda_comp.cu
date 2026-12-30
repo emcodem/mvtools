@@ -1,4 +1,4 @@
-// MCompensate and MDegrain1..6 / N on device frames (8 to 16 bit, pel 1 or 2, one-level super), bit for bit with MVTools'
+// MCompensate and MDegrain1..6 / N on device frames (8 to 16 bit, pel 1, 2 or 4, one-level super), bit for bit with MVTools'
 // MVCompensate::compensate_slice_overlap / _normal and MVDegrainX::GetFrame (Degrain1to6_C, Overlaps_C, Short2Bytes,
 // Short2Bytes_Int32toWord16):
 // - a block's samples: compensation takes the reference block at the vector (or the source block when the block is
@@ -13,7 +13,8 @@
 // MVPlane::GetPointer(blx, bly): sub-pel plane (blx & 1) | (bly & 1) << 1 at (blx >> 1, bly >> 1); plane 0 is the padded
 // picture, planes 1..3 the Wiener planes of the padded picture (Padding + Refine with sharp = 2: horizontal, vertical,
 // horizontal of the vertical one, MVPlane.cpp / Interpolation.cpp, clamped to the max pixel value), made once per device
-// frame (frame_subpel).
+// frame (frame_subpel). With pel 4 the half-pel planes 2, 8, 10 are the same three planes and the other 12 are averages of
+// them, computed in the kernel (comp.slang fetch4) instead of stored.
 // One thread per output sample sums the (at most 2 x 2) blocks covering it; the sum is integer, so the order does not matter.
 // The kernels (blocks, sub-pel planes) are written in Slang (Sources/slang/comp.slang, launchers in
 // mvcuda_comp_slang.cu).
@@ -67,7 +68,7 @@ namespace
     int frame, MvCudaTokenHeader *out)
   {
     if (!g || (!blocks && !(MODE == 1 && vec)) || !out || g->n_blk_x < 1 || g->n_blk_y < 1 || g->blk_x < 1 || g->blk_y < 1 || g->ov_x >= g->blk_x || g->ov_y >= g->blk_y
-      || ((g->ov_x || g->ov_y) && (!g->win_luma)) || (g->pel != 1 && g->pel != 2) || g->hpad < 0 || g->vpad < 0 || nref < 1 || nref > MAXR
+      || ((g->ov_x || g->ov_y) && (!g->win_luma)) || (g->pel != 1 && g->pel != 2 && g->pel != 4) || g->hpad < 0 || g->vpad < 0 || nref < 1 || nref > MAXR
       || (MODE == 1 && (L < 1 || L > MVCUDA_DEGRAIN_TR_MAX)))
       return -4; // (also all that mvc_slang_comp::blocks refuses: it runs inside pipe_submit, where its result is lost)
     if (!mvc::use_device())
@@ -88,11 +89,11 @@ namespace
     if (f.planes == 3 && (g->ov_x || g->ov_y) && !g->win_chroma)
       return -4;
     const int lx = log2i(f.x_ratio_uv), ly = log2i(f.y_ratio_uv);
-    if (f.planes == 3 && g->pel == 2 && (g->hpad % f.x_ratio_uv || g->vpad % f.y_ratio_uv))
+    if (f.planes == 3 && g->pel >= 2 && (g->hpad % f.x_ratio_uv || g->vpad % f.y_ratio_uv))
       return -4;
-    // pel 2: the sub-pel planes of every reference (made now if this is their first use; queued before the kernel)
+    // pel 2, 4: the pel-2 sub-pel planes of every reference (made now if this is their first use; queued before the kernel)
     std::shared_ptr<mvc::DevSubpel> sp[MAXR];
-    if (g->pel == 2)
+    if (g->pel >= 2)
       for (int r = 0; r < nref; r++)
         if (!(sp[r] = mvc::frame_subpel(fr[r], g->hpad, g->vpad)))
           return -2;

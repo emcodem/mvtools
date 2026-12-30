@@ -680,11 +680,11 @@ MVCUDA_API void mvcuda_nnedi3_free(void *net);
 MVCUDA_API int mvcuda_nnedi3(void *net, unsigned long long src, int field_n, int plane_mask, const int val_min[3],
   const int val_max[3], unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
-// ---- MCompensate / MDegrain1..6 / N on device frames (8 to 16 bit, pel 1 or 2, levels 1 super), see mvcuda_comp.cu --------
+// ---- MCompensate / MDegrain1..6 / N on device frames (8 to 16 bit, pel 1, 2 or 4), see mvcuda_comp.cu --------
 // The pictures are device frames (tokens). The pel-1 super frame is the picture with replicated edges, read through
 // clamped coordinates; the pel-2 one (sharp = 2) adds the three Wiener sub-pel planes of the padded picture, made once per
-// device frame and kept with it (mvc::frame_subpel). Per-block tables are made by the host with mvtools' own code
-// (vectors, usable flags, weights).
+// device frame and kept with it (mvc::frame_subpel); pel 4 averages its quarter positions from them. Per-block tables are
+// made by the host with mvtools' own code (vectors, usable flags, weights).
 #define MVCUDA_MAX_DEGRAIN 12 // array size of MvCudaDegrainVectors (part of the API layout)
 #define MVCUDA_DEGRAIN_TR_MAX 12 // largest radius the degrain kernels have (CudaMDegrainN tr 1 to 12)
 typedef struct
@@ -695,8 +695,8 @@ typedef struct
   // without overlap
   const short *win_luma;
   const short *win_chroma;
-  int pel;                       // 1 or 2; vectors are in units of 1 / pel sample
-  int hpad, vpad;                // luma padding of the super clip (the area the pel-2 planes cover)
+  int pel;                       // 1, 2 or 4; vectors are in units of 1 / pel sample
+  int hpad, vpad;                // luma padding of the super clip (the area the sub-pel planes cover)
 } MvCudaBlockGeom;
 
 // MCompensate: blocks = 3 ints per block: luma vector x, y (pel units) and 1 = take the reference block (SAD < thSAD), 0 =

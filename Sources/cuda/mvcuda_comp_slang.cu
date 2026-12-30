@@ -27,13 +27,13 @@ namespace mvc_slang_comp
 #define CB_ROW(p, t) { CB_K(c, p, t), CB_K(d1, p, t), CB_K(d2, p, t), CB_K(d3, p, t), CB_K(d4, p, t), CB_K(d5, p, t), \
     CB_K(d6, p, t), CB_K(dn, p, t) }
 
-  constexpr int UNROLLED_TR = 6;     // radii with entry points of their own; larger ones run the dn / dtabn entries
+  constexpr int UNROLLED_TR = 6;     // radii with entry points of their own (blocks: pel 1 and 2); larger ones run the dn / dtabn entries
   constexpr int DN_REFS = 24;        // comp.slang DN_REFS
   constexpr int DN_TR = DN_REFS / 2; // the largest radius
 
   bool blocks(dim3 g, dim3 b, cudaStream_t st, const BlocksLaunch &l)
   {
-    if ((l.pel != 1 && l.pel != 2) || (l.esize != 1 && l.esize != 2) || l.L < 1 || l.L > DN_TR || (l.mode == 0 && l.L != 1))
+    if ((l.pel != 1 && l.pel != 2 && l.pel != 4) || (l.esize != 1 && l.esize != 2) || l.L < 1 || l.L > DN_TR || (l.mode == 0 && l.L != 1))
       return false;
     CompArgsArg ca;
     ca.w = l.w;
@@ -71,21 +71,23 @@ namespace mvc_slang_comp
     static const char *const sn[12] = { "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11" };
     // reference parameters: compensate r0, s0; degrain radius L: r0, r1, s0, s1, r2, r3, s2, s3, ...
     const int nref = l.mode == 0 ? 1 : 2 * l.L;
-    if (l.L > UNROLLED_TR)
+    const bool dn = l.mode != 0 && (l.L > UNROLLED_TR || l.pel == 4); // the run-time radius entry
+    if (dn)
       a.tab<DN_REFS>("r", (const uint32_t *const *)l.ref, nref)
-        .tab<DN_REFS>("s", (const uint32_t *const *)(l.pel == 2 ? l.sub : l.ref), nref);
+        .tab<DN_REFS>("s", (const uint32_t *const *)(l.pel >= 2 ? l.sub : l.ref), nref);
     else for (int k = 0; k < nref; k += 2)
     {
       const int n = nref - k < 2 ? 1 : 2;
       for (int i = 0; i < n; i++)
         a.ro(rn[k + i], (const uint32_t *)l.ref[k + i]);
       for (int i = 0; i < n; i++)
-        a.ro(sn[k + i], (const uint32_t *)(l.pel == 2 ? l.sub[k + i] : l.ref[k + i]));
+        a.ro(sn[k + i], (const uint32_t *)(l.pel >= 2 ? l.sub[k + i] : l.ref[k + i]));
     }
     static const mvg::Kernel k8[2][8] = { CB_ROW(1, u8), CB_ROW(2, u8) };
     static const mvg::Kernel k16[2][8] = { CB_ROW(1, u16), CB_ROW(2, u16) };
-    const int mi = l.mode == 0 ? 0 : l.L > UNROLLED_TR ? UNROLLED_TR + 1 : l.L;
-    const mvg::Kernel &k = l.esize == 2 ? k16[l.pel - 1][mi] : k8[l.pel - 1][mi];
+    static const mvg::Kernel p4[2][2] = { { CB_K(c, 4, u8), CB_K(dn, 4, u8) }, { CB_K(c, 4, u16), CB_K(dn, 4, u16) } };
+    const int mi = l.mode == 0 ? 0 : dn ? UNROLLED_TR + 1 : l.L;
+    const mvg::Kernel &k = l.pel == 4 ? p4[l.esize - 1][dn] : l.esize == 2 ? k16[l.pel - 1][mi] : k8[l.pel - 1][mi];
     return mvg::dispatch(k, g, b, st, a) == cudaSuccess;
   }
 

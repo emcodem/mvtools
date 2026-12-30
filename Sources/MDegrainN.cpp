@@ -871,7 +871,7 @@ MDegrainN::MDegrainN(
       .need(_super_lite, "the super clip must come from CudaMSuper")
       .need(!_edge_blocks, "vectors of an MSuper with edgepad are not supported")
       .need((pixelsize_super == 1 || pixelsize_super == 2) && !half_flag, "only 8 to 16 bit integer formats")
-      .need(nPel == 1 || nPel == 2, "only pel 1 or 2")
+      .need(nPel == 1 || nPel == 2 || nPel == 4, "only pel 1, 2 or 4")
       .need(!out16_flag, "out16 / lsb are not supported")
       .need(nlimit >= 255 && nlimitc >= 255, "limit / limitC below 255 are not supported")
       .need(vi.width >= (int)sizeof(MvCudaTokenHeader), "the clip is too narrow for a GPU frame header (68 pixels)");

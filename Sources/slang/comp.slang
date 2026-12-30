@@ -4,9 +4,10 @@
 // Frames are one buffer each, read as 32-bit words (samples uint8_t or uint16_t, W16), planes at sample offsets
 // (plane 0 at 0, all frames of a call share the layout); the sub-pel planes of a reference are one buffer with 9 planes
 // at sample offsets. The block table and the overlap windows (int16) share one upload buffer, read as words too. Entry
-// points per mode: compensate (one reference) or degrain of radius L (2 L references), per pel (1, 2) and sample type;
+// points per mode: compensate (one reference) or degrain of radius L (2 L references), per pel and sample type;
 // the reference loops are unrolled, so each reference is a buffer parameter of its own. Larger radii (up to 12) share one
 // entry point per pel and sample type (k_cb_dn_*): the radius is a run-time value and the references are buffer tables.
+// Pel 4 has only that one and compensate, and reads the pel-2 planes (fetch4).
 
 import mvc_common;
 
@@ -19,8 +20,8 @@ struct CompArgs
     int blk_x, blk_y;    // luma block size
     int lstep_x, lstep_y; // luma block step
     int wbl, hbl;        // luma width / height of the block grid
-    int hpad, vpad;      // pel 2: luma padding of the sub-pel planes
-    int sof[9];          // pel 2: sample offsets of the sub-pel planes [plane][0 horizontal, 1 vertical, 2 both]
+    int hpad, vpad;      // pel 2, 4: luma padding of the sub-pel planes
+    int sof[9];          // pel 2, 4: sample offsets of the sub-pel planes [plane][0 horizontal, 1 vertical, 2 both]
     int boff;            // word offset of the block table in the upload buffer
     int win0, win1;      // int16 offsets of the luma / chroma window sets in the upload buffer (overlap)
     int active;          // bit p: plane p is computed (else copied from the fill frame)
@@ -205,6 +206,57 @@ void ref4<let W16 : bool, let PEL : int, RT : IRefs>(CompArgs a, RT R, int r, in
         v[k] = ref_at<W16, PEL, RT>(a, R, r, p, pl, X, Y, i0 + k, j);
 }
 
+// ref_at / ref4 for every pel. PEL 4 reads the pel-2 planes: a sample at an odd quarter position is the average
+// (a + b + 1) >> 1 of its two half-pel neighbours, at two odd ones the average of the two vertical averages. These are
+// MSuper's quarter-pel planes (MVPlane::refine_pel4), so the 12 planes need not be stored
+int avg2(int a, int b) { return (a + b + 1) >> 1; }
+
+int fetch<let W16 : bool, let PEL : int, RT : IRefs>(CompArgs a, RT R, int r, int p, Plane pl, int X, int Y, int i, int j)
+{
+    if (PEL != 4)
+        return ref_at<W16, PEL, RT>(a, R, r, p, pl, X, Y, i, j);
+    const int hx = X >> 1, hy = Y >> 1; // half-pel units
+    int v = ref_at<W16, 2, RT>(a, R, r, p, pl, hx, hy, i, j);
+    if ((Y & 1) != 0)
+        v = avg2(v, ref_at<W16, 2, RT>(a, R, r, p, pl, hx, hy + 1, i, j));
+    if ((X & 1) != 0)
+    {
+        int u = ref_at<W16, 2, RT>(a, R, r, p, pl, hx + 1, hy, i, j);
+        if ((Y & 1) != 0)
+            u = avg2(u, ref_at<W16, 2, RT>(a, R, r, p, pl, hx + 1, hy + 1, i, j));
+        v = avg2(v, u);
+    }
+    return v;
+}
+
+void fetch4<let W16 : bool, let PEL : int, RT : IRefs>(CompArgs a, RT R, int r, int p, Plane pl, int X, int Y, int i0, int j,
+    out int v[4])
+{
+    if (PEL != 4)
+    {
+        ref4<W16, PEL, RT>(a, R, r, p, pl, X, Y, i0, j, v);
+        return;
+    }
+    // q: bit 0 the lower, bit 1 the right neighbour; one loop, so that the load is compiled once
+    const int nx = X & 1, ny = Y & 1;
+    int c[4];
+    for (int q = 0; q <= 2 * nx + ny; q++)
+    {
+        const int qx = q >> 1, qy = q & 1;
+        if (qy > ny)
+            continue;
+        int t[4];
+        ref4<W16, 2, RT>(a, R, r, p, pl, (X >> 1) + qx, (Y >> 1) + qy, i0, j, t);
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+        {
+            c[k] = qy == 0 ? t[k] : avg2(c[k], t[k]);
+            if (qy == ny)
+                v[k] = qx == 0 ? c[k] : avg2(v[k], c[k]);
+        }
+    }
+}
+
 // the blocks along one axis covering coordinate v (>= 0): [b0, b1]; a power-of-two step (the usual case) shifts
 // (a branch the same for the whole dispatch), others divide
 void cover(int v, int step, int bsize, int nb, out int b0, out int b1)
@@ -239,7 +291,7 @@ int block_value<let W16 : bool, let MODE : int, let PEL : int, let L : int, RT :
     if (MODE == 0)
     {
         if (up[b + 2] != 0)
-            return ref_at<W16, PEL, RT>(a, R, 0, p, pl, pos_to_chroma(lx, int(up[b]), pl.lgx),
+            return fetch<W16, PEL, RT>(a, R, 0, p, pl, pos_to_chroma(lx, int(up[b]), pl.lgx),
                 pos_to_chroma(ly, int(up[b + 1]), pl.lgy), i, j);
         return sample<W16>(src, pl.off + y * pl.w + x);
     }
@@ -252,7 +304,7 @@ int block_value<let W16 : bool, let MODE : int, let PEL : int, let L : int, RT :
             // r: backward (even) / forward (odd) reference of radius r / 2 + 1; one of weight 0 adds nothing
             const int wr = int(up[wn + 1 + (r >> 1) + ((r & 1) != 0 ? n : 0)]);
             if (wr != 0)
-                sn += wr * ref_at<W16, PEL, RT>(a, R, r, p, pl, pos_to_chroma(lx, int(up[b + 2 * r]), pl.lgx),
+                sn += wr * fetch<W16, PEL, RT>(a, R, r, p, pl, pos_to_chroma(lx, int(up[b + 2 * r]), pl.lgx),
                     pos_to_chroma(ly, int(up[b + 2 * r + 1]), pl.lgy), i, j);
         }
         return (sn + 128) >> 8;
@@ -263,9 +315,9 @@ int block_value<let W16 : bool, let MODE : int, let PEL : int, let L : int, RT :
     for (int k = 0; k < L; k++)
     {
         const int mv = b + 4 * k;
-        const int rb = ref_at<W16, PEL, RT>(a, R, 2 * k, p, pl, pos_to_chroma(lx, int(up[mv]), pl.lgx),
+        const int rb = fetch<W16, PEL, RT>(a, R, 2 * k, p, pl, pos_to_chroma(lx, int(up[mv]), pl.lgx),
             pos_to_chroma(ly, int(up[mv + 1]), pl.lgy), i, j);
-        const int rf = ref_at<W16, PEL, RT>(a, R, 2 * k + 1, p, pl, pos_to_chroma(lx, int(up[mv + 2]), pl.lgx),
+        const int rf = fetch<W16, PEL, RT>(a, R, 2 * k + 1, p, pl, pos_to_chroma(lx, int(up[mv + 2]), pl.lgx),
             pos_to_chroma(ly, int(up[mv + 3]), pl.lgy), i, j);
         s += rf * int(up[w + 1 + L + k]) + rb * int(up[w + 1 + k]);
     }
@@ -280,7 +332,7 @@ void block_value4<let W16 : bool, let MODE : int, let PEL : int, let L : int, RT
     if (MODE == 0)
     {
         if (up[b + 2] != 0)
-            ref4<W16, PEL, RT>(a, R, 0, p, pl, pos_to_chroma(lx, int(up[b]), pl.lgx), pos_to_chroma(ly, int(up[b + 1]), pl.lgy),
+            fetch4<W16, PEL, RT>(a, R, 0, p, pl, pos_to_chroma(lx, int(up[b]), pl.lgx), pos_to_chroma(ly, int(up[b + 1]), pl.lgy),
                 i0, j, v);
         else
         {
@@ -305,7 +357,7 @@ void block_value4<let W16 : bool, let MODE : int, let PEL : int, let L : int, RT
             if (wr == 0)
                 continue;
             int rv[4];
-            ref4<W16, PEL, RT>(a, R, r, p, pl, pos_to_chroma(lx, int(up[b + 2 * r]), pl.lgx),
+            fetch4<W16, PEL, RT>(a, R, r, p, pl, pos_to_chroma(lx, int(up[b + 2 * r]), pl.lgx),
                 pos_to_chroma(ly, int(up[b + 2 * r + 1]), pl.lgy), i0, j, rv);
             [ForceUnroll]
             for (int k = 0; k < 4; k++)
@@ -327,9 +379,9 @@ void block_value4<let W16 : bool, let MODE : int, let PEL : int, let L : int, RT
     {
         const int mv = b + 4 * m;
         int rb[4], rf[4];
-        ref4<W16, PEL, RT>(a, R, 2 * m, p, pl, pos_to_chroma(lx, int(up[mv]), pl.lgx), pos_to_chroma(ly, int(up[mv + 1]), pl.lgy),
+        fetch4<W16, PEL, RT>(a, R, 2 * m, p, pl, pos_to_chroma(lx, int(up[mv]), pl.lgx), pos_to_chroma(ly, int(up[mv + 1]), pl.lgy),
             i0, j, rb);
-        ref4<W16, PEL, RT>(a, R, 2 * m + 1, p, pl, pos_to_chroma(lx, int(up[mv + 2]), pl.lgx),
+        fetch4<W16, PEL, RT>(a, R, 2 * m + 1, p, pl, pos_to_chroma(lx, int(up[mv + 2]), pl.lgx),
             pos_to_chroma(ly, int(up[mv + 3]), pl.lgy), i0, j, rf);
         const int wb = int(up[w + 1 + m]), wf = int(up[w + 1 + L + m]);
         [ForceUnroll]
@@ -492,8 +544,8 @@ void blocks_body<let W16 : bool, let MODE : int, let PEL : int, let L : int, T :
         dst[d + k] = __intCast<T>(r[k]);
 }
 
-// entry points: k_cb_<mode>_p<pel>_<type>, mode c (compensate), d1 .. d6 (degrain radius) or dn (any radius
-// up to 12)
+// entry points: k_cb_<mode>_p<pel>_<type>, mode c (compensate), d1 .. d6 (degrain radius, pel 1 and 2) or dn (any
+// radius up to 12)
 #define CB_ENTRY_C(PEL, T, W16, SFX)                                                                                   \
 [shader("compute")]                                                                                                   \
 [numthreads(BLK_NT, 1, 1)]                                                                                            \
@@ -554,6 +606,12 @@ CB_ENTRIES(1, uint8_t, false, u8)
 CB_ENTRIES(2, uint8_t, false, u8)
 CB_ENTRIES(1, uint16_t, true, u16)
 CB_ENTRIES(2, uint16_t, true, u16)
+
+// pel 4: the run-time radius entry serves every radius
+CB_ENTRY_C(4, uint8_t, false, u8)
+CB_ENTRY_C(4, uint16_t, true, u16)
+CB_ENTRY_DN(4, uint8_t, false, u8)
+CB_ENTRY_DN(4, uint16_t, true, u16)
 
 // ---- the degrain block table from the vector data (k_cb_dtab<L>) ------------------------------------------------------
 // One thread per block writes the table the degrain entries read (at word 0 of the upload buffer, stride 4 L + 2 (1 + 2 L)):

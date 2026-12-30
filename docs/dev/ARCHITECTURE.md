@@ -174,7 +174,8 @@ the band walker k_sband*) and the fixed-plan k_wave were removed with D23.
 
 - `CudaMSuper` (pel 1 / 2 / 4, sharp 2, rfilter 2 / 4, no pelclip) stores only the picture (or the token header) and
   sets the lite bit; every CPU reader rebuilds the real frame through `MVSuper::CompleteLite` / `ResolveToken`. At pel 4
-  the CPU MCompensate / MDegrain complete it (CudaMCompensate / CudaMDegrain have no pel-4 path yet).
+  CudaMCompensate / CudaMDegrain use the pel-2 sub-pel planes of `frame_subpel` and average the quarter positions in the
+  kernel (comp.slang `fetch4`, exact, 4 instead of 16 planes per reference; one run-time-radius entry for all tr).
 - `SuperParams64Bits::param`: bit 0 upstream's YUY2 flag, bits 1-4 rfilter * 3 + sharp, bit 5 pelclip, bit 6 lite, bit 7
   our marker (valid only with bit 7 set); use the `super_*` helpers.
 - CPU quirks the GPU reproduces: rfilter only for the first reduction (bilinear below); level 0 reduced before padding.
