@@ -2070,9 +2070,11 @@ namespace
     // timeline-semaphore waits. A pipeline barrier waits for all earlier work of its queue, so concurrent calls on one
     // queue serialise at every barrier; separate queues let them overlap (how far is implementation-defined).
     // Default 6 queues (HD motion search at Prefetch 8: 2 queues 116, 4 queues 102, 6 queues 90 us per search;
-    // 8 no better); MVG_VK_QUEUES=n (1..8) overrides; never more than the family offers
+    // 8 no better); MVG_VK_QUEUES=n (1..8) overrides; never more than the family offers.
+    // AMD: 1 queue. On an integrated RDNA2 GPU 4 queues gave a few wrong blocks in about 1 of 100 frames (16-bit clips,
+    // cause not known) and were often much slower with many threads (640x480: 3 instead of 106 fps)
     const char *eq = std::getenv("MVG_VK_QUEUES");
-    const int want_q = eq && std::atoi(eq) > 0 ? std::min(std::atoi(eq), 8) : 6;
+    const int want_q = eq && std::atoi(eq) > 0 ? std::min(std::atoi(eq), 8) : d.props.vendorID == 0x1002 ? 1 : 6;
     d.nq = (int)std::min<uint32_t>(qp[d.qf].queueCount, (uint32_t)want_q);
     if (d.nq < 1)
       d.nq = 1;
