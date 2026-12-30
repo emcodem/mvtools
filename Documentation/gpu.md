@@ -373,7 +373,8 @@ The output is a normal vector clip; every consumer of vectors works unchanged.
 `CudaMAnalyseP(clip super, bool isb, int delta, int blksize, int overlap, int lambda, int lsad, int pnew, int pzero,
 int pglobal, bool global, int plevel, bool chroma, bool debug, int threads, int search, int searchparam, int pelsearch,
 int search_coarse, int badSAD, int badrange, bool meander, bool batch, int scaleCSAD, bool truemotion, int levels,
-int divide, int dct, bool temporal, bool trymany, int blksizeV, int overlapV, bool trymanyall, int finepasses)`
+int divide, int dct, bool temporal, bool trymany, int blksizeV, int overlapV, bool trymanyall, int finepasses,
+bool multi)`
 
 The parallel block search (GPU only, `MAnalyseP` is an alias): every block of a level is searched at the same time,
 with the level above's vectors as candidates instead of the same level's left / top neighbours of a search in scan
@@ -391,17 +392,17 @@ clip one block high at level 1), (width + 2 `hpad`) x `pel` above 32767 or (heig
 | `trymanyall` | false | as `MAnalyse`: with `trymany=true`, the finest level too |
 | `finepasses` | 0 | 0 .. 64 refinement passes after the search of every level below the coarsest: each pass gives every block its same-level neighbours' vectors of the pass before as candidates (as a search in scan order does) and searches around the best; a coherent vector spreads one block per pass. Closer to `MAnalyse`'s vectors, about 0.5 ms per pass per frame at HD (RTX 5090) |
 
-There is no `multi` parameter: for `CudaMDegrainN`, interleave single clips in the order of
-`MAnalyse(multi=true)`, delta 1 backward, delta 1 forward, delta 2 backward, ...:
+`multi=true` as in `MAnalyse`: the clip holds the vectors of all deltas 1 .. `delta`, per source frame delta 1 backward,
+delta 1 forward, delta 2 backward, ... (`isb` is ignored). `MDegrainN`, `CudaMDegrainN`, `CudaMDegrain3D` and
+`CudaMCompensate(tr=...)` take it:
 
-    bv1 = CudaMAnalyseP(sup, isb=true,  delta=1)
-    fv1 = CudaMAnalyseP(sup, isb=false, delta=1)
-    bv2 = CudaMAnalyseP(sup, isb=true,  delta=2)
-    fv2 = CudaMAnalyseP(sup, isb=false, delta=2)
-    CudaMDegrainN(c, sup, Interleave(bv1, fv1, bv2, fv2), 2)   # tr = 2
+    vec = CudaMAnalyseP(sup, multi=true, delta=6)
+    CudaMDegrain3D(c, sup, vec, 6, sigma=5)
 
-With CudaMAnalyse the interleaved single clips give the same output as `multi=true` (md5). With 12 CudaMAnalyseP clips
-(tr 6, 1080p, Prefetch(8), RTX 5090, Vulkan) this ran at 87 fps against 48 fps for CudaMAnalyse with `multi=true`.
+It gives the same frames as an `Interleave` of the 2 * `delta` single clips, at the same speed. Every option works with
+it, also `temporal=true`. Use `Prefetch`: different deltas are then searched at the same time. At tr 6 (1080p,
+Prefetch(8), RTX 5090, Vulkan) the interleaved single clips ran at 87 fps against 48 fps for CudaMAnalyse with
+`multi=true`, which searches one delta after the other.
 
 ### CudaMRecalculate
 
@@ -424,7 +425,7 @@ The GPU path is used when all of these hold:
 - `recursion=0`, `fields=false`
 
 `tr` (temporal radius, default 0), `center` (default true) and `thSAD2` (default `thSAD`) match the CPU filter. With
-`tr > 0` the vector clip is a multi-vector clip (`CudaMAnalyse(..., multi=true)` or an `Interleave` of 2*tr single
+`tr > 0` the vector clip is a multi-vector clip (`CudaMAnalyse` / `CudaMAnalyseP(..., multi=true)` or an `Interleave` of 2*tr single
 vector clips in `(bv1, fv1, bv2, fv2, ... bvN, fvN)` order). Output is `2*tr + 1` compensated pictures per source
 frame if `center=true` (`bcN, ..., bc1, c, fc1, ..., fcN`), else `2*tr`; `thSAD2` is the per-offset interpolated
 threshold at the outermost delta. With `thSAD2` equal to `thSAD` (the default) the output is byte-identical to

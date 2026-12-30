@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 struct GnParams
 {
@@ -115,6 +116,28 @@ private:
   std::mutex _m; // timing counters (debug)
   double _ms_sum = 0.0;
   int _searches = 0;
+};
+
+// multi=true: the vector clip of the deltas 1 .. T, both directions, in the frame order of MAnalyse(multi=true): per
+// source frame delta 1 backward, delta 1 forward, delta 2 backward, ... It holds one filter per delta and direction, as
+// a script that interleaves single clips does, so the frames are those of the single clips and the two directions of a
+// delta still share a launch. One instance serves all threads (GetFrame of the single filters changes no member except the
+// debug counters, which have a lock), so the Prefetch threads search different deltas at the same time.
+class MVAnalysePMulti
+  : public GenericVideoFilter
+{
+public:
+  // searches: 2 T vector clips of the same format in output order
+  MVAnalysePMulti(PClip super, std::vector<PClip> searches, IScriptEnvironment *env);
+
+  PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override;
+  int __stdcall SetCacheHints(int cachehints, int frame_range) override
+  {
+    return cachehints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0;
+  }
+
+private:
+  std::vector<PClip> _searches;
 };
 
 AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnvironment *env);

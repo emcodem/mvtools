@@ -28,7 +28,7 @@ CudaMDegrain3D(clip, clip super, clip mvmulti, int tr, float[] "sigma", int "thS
 |---|---|---|
 | clip | | Planar Y or YUV, 8 to 16 bit integer. Normal or token frames. Output: token frames (end with `CudaDownload()`) |
 | super | | The `CudaMSuper` clip the vectors were made from (pel 1 or 2, no edgepad) |
-| mvmulti | | `CudaMAnalyse(super, multi=true, delta=tr, ...)` |
+| mvmulti | | `CudaMAnalyse(super, multi=true, delta=tr, ...)` or `CudaMAnalyseP(super, multi=true, delta=tr, ...)` (searches the deltas in parallel) |
 | tr | | 1 to 12, the temporal radius of `mvmulti` |
 | sigma | 3 | The TRUE standard deviation of the noise, on the 8-bit scale, per plane: one value, or `[Y, U, V]`; missing values repeat the last one (so one value is used for all planes). The hard threshold is 2.7 * sigma (final pass: Wiener gains with 0.5 * sigma, see "Two passes"). 0 for U or V: that plane is copied |
 | thSAD | 90 * luma sigma | A neighbour block joins the group only if its SAD to the reference block (8x8, 8-bit scale) is below thSAD. Two noisy copies of the same block have a SAD of about 72 * sigma |

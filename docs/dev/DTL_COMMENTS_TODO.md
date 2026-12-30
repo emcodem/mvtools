@@ -18,8 +18,8 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
 1. DONE: 31 header-only token writers (899ac23, 2026-12-12). Left: the per-plane mode, not planned yet.
 2. DONE: 1 QTGMC parameters (46bb5ab, 2026-11-10; was listed as open by mistake until 2026-12-30).
 3. 25 `pelsearch=-1` = no finest-level search (small; his #56 wording removed our objection).
-4. 28 `multi=true` in CudaMAnalyseP with the deltas searched in parallel (his most repeated usability ask, also the
-   fast path for BM3D / MDegrainN tr 6..24). Item 37 (CudaMDegrainN above tr 6) belongs to it: order not decided.
+4. DONE: 28 `multi=true` in CudaMAnalyseP (2026-12-30, his most repeated usability ask, also the fast path for BM3D /
+   MDegrainN tr 6..24). Item 37 (CudaMDegrainN above tr 6) belongs to it: order not decided.
 5. 15 quality test against a reference, with standard and predictor-clip vectors: needed before any quality claim
    for 6, 16, 26, 27, 30 and the BM3D items.
 6. 2 MRecalculate `trymany`, then 3 hex / UMH radius above 24 on the GPU (3 needs 1 + 2).
@@ -73,11 +73,11 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
 
 28. `multi=true` everywhere (#56 item 1, #59): tuning tr 6..12..24 (mvtools allows 128) with Interleave of single
    vector clips is too much scripting; all motion search and compensation filters should take / give multi clips.
-   `CudaMAnalyseP` has no `multi` option today. #59 asks why `Interleave` of single CudaMAnalyseP clips is ~3x faster
-   than `CudaMAnalyse(multi=true)` (our gpu.md / BM3D note, 12-09): separate instances run their searches on the GPU at
-   the same time, one multi instance searches its deltas one after another. Proposal: `multi=true` in CudaMAnalyseP
-   that searches all deltas in parallel inside the filter (one script call, the fast path); answer his question in
-   the docs meanwhile. The docs part is done (gpu.md, CudaMAnalyseP: 87 against 48 fps at tr 6); the option is not built.
+   DONE for the search 2026-12-30: `CudaMAnalyseP(multi=true)` gives the clip of `MAnalyse(multi=true)`, frames and speed
+   as `Interleave` of single clips (one filter per delta and direction inside; the Prefetch threads search different
+   deltas at the same time). #59 asked why `Interleave` of single CudaMAnalyseP clips is ~3x faster than
+   `CudaMAnalyse(multi=true)`: one CudaMAnalyse multi instance searches its deltas one after another (answered in gpu.md:
+   87 against 48 fps at tr 6). `CudaMAnalyse(multi=true)` itself is unchanged.
 29. Shorter scripts for MDegrainN `SkipFrame` and the per-delta predictor clips (#56 item 1). The built-in zero
    clip (`przero_radius`) already replaces one script chain; check what is left for the global clip (a built-in global clip, like `przero_radius` for the zero clip, does
    not exist: user decision).

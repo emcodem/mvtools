@@ -1,5 +1,7 @@
 Change log
 - Unreleased (GPU, review fixes)
+  - Add: CudaMAnalyseP: multi=true, as in MAnalyse: one call gives the vectors of all deltas 1 .. delta in both directions,
+    for MDegrainN, CudaMDegrainN, CudaMDegrain3D and CudaMCompensate(tr=...). Same frames as an Interleave of single calls.
   - Add: CudaMDegrain3D: centre_only=true writes back only the filtered reference block, not the estimates of the other
     members of its group. sigma_spatial now works in the final pass (ref) too; before, it was ignored there.
   - Add: MAnalyse, CudaMAnalyse, CudaMAnalyseP: pelsearch=-1 = no search at the finest level. Before, -1 meant the value of

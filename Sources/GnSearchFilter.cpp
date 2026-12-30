@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -826,12 +827,32 @@ PVideoFrame __stdcall MVAnalyseP::GetFrame(int n, IScriptEnvironment *env)
   return dst;
 }
 
+MVAnalysePMulti::MVAnalysePMulti(PClip super, std::vector<PClip> searches, IScriptEnvironment *env)
+  : GenericVideoFilter(super)
+  , _searches(std::move(searches))
+{
+  const int ndiv = (int)_searches.size();
+  // the first clip's format and analysis data (delta 1 backward), as MAnalyse(multi=true)
+  vi = _searches[0]->GetVideoInfo();
+  if (vi.num_frames > INT_MAX / ndiv)
+    env->ThrowError("CudaMAnalyseP: multi=true with delta=%d gives too many frames for this clip", ndiv / 2);
+  vi.num_frames *= ndiv;
+  vi.MulDivFPS(ndiv, 1);
+}
+
+PVideoFrame __stdcall MVAnalysePMulti::GetFrame(int n, IScriptEnvironment *env)
+{
+  const int ndiv = (int)_searches.size();
+  return _searches[n % ndiv]->GetFrame(n / ndiv, env);
+}
+
 // CudaMAnalyseP, and MAnalyseP as its alias
 AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnvironment *env)
 {
   // c[isb]b[delta]i[blksize]i[overlap]i[lambda]i[lsad]i[pnew]i[pzero]i[pglobal]i[global]b[plevel]i[chroma]b
   // [debug]b[threads]i[search]i[searchparam]i[pelsearch]i[search_coarse]i[badSAD]i[badrange]i[meander]b[batch]b[scaleCSAD]i
   // [truemotion]b[levels]i[divide]i[dct]i[temporal]b[trymany]b[blksizeV]i[overlapV]i[trymanyall]b[finepasses]i
+  // [multi]b
   // (threads: ignored, kept so that old scripts load)
   // defaults as MAnalyse, except blksize 16 and overlap: 8 for blksize 16 and 32, else half of blksize, 0 for an odd
   // size (the geometries allow 0, a quarter or a half of the block size: see mvcuda_gn_geometry_ok; blksizeV 3 has no
@@ -841,6 +862,7 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   // MAnalyse
   // dct: 0 and 5 .. 10 (1 .. 4 are errors, see the constructor); trymany, trymanyall as MAnalyse; finepasses: refinement
   // passes on the finer levels (default 0: none)
+  // multi: as MAnalyse, all deltas 1 .. delta in both directions (isb is ignored)
   const int blksize = args[3].AsInt(16);
   const int blksizeV = args[30].AsInt(blksize);
   const bool tm = args[24].AsBool(true);
@@ -848,10 +870,11 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
   const int overlap = args[4].AsInt(overlap_default(blksize));
   const int overlapV = args[31].AsInt(args[4].Defined() ? overlap : overlap_default(blksizeV));
   const int pnew = args[7].AsInt(tm ? 50 : 0);
-  return new MVAnalyseP(
+  const auto create = [&](bool isb, int d) {
+    return new MVAnalyseP(
     args[0].AsClip(),
-    args[1].AsBool(false),                       // isb
-    args[2].AsInt(1),                            // delta
+    isb,
+    d,
     blksize,
     overlap,
     args[5].AsInt(tm ? 1000 * blksize * blksizeV / 64 : 0), // lambda
@@ -882,4 +905,18 @@ AVSValue __cdecl Create_MVAnalyseP(AVSValue args, void *user_data, IScriptEnviro
     args[32].AsBool(false),                      // trymanyall
     args[33].AsInt(0),                           // finepasses
     env);
+  };
+
+  const int delta = args[2].AsInt(1);
+  if (!args[34].AsBool(false))
+    return create(args[1].AsBool(false), delta);
+  if (delta < 1)
+    env->ThrowError("CudaMAnalyseP: multi=true needs delta (the largest delta) of 1 or more");
+  std::vector<PClip> searches;
+  for (int d = 1; d <= delta; d++)
+  {
+    searches.push_back(create(true, d));
+    searches.push_back(create(false, d));
+  }
+  return new MVAnalysePMulti(args[0].AsClip(), std::move(searches), env);
 }
