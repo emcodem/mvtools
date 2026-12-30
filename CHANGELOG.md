@@ -2,6 +2,8 @@ Change log
 - Unreleased (GPU, review fixes)
   - Add: CudaMAnalyseP: multi=true, as in MAnalyse: one call gives the vectors of all deltas 1 .. delta in both directions,
     for MDegrainN, CudaMDegrainN, CudaMDegrain3D and CudaMCompensate(tr=...). Same frames as an Interleave of single calls.
+  - Mod: CudaMAnalyseP: searches with many deltas in one script are faster (deltas 1 .. 12, 1080p, RTX 5090: vectors at
+    107 instead of 63 fps): results kept for the other direction were dropped before they were used. Same vectors.
   - Add: CudaMDegrain3D: centre_only=true writes back only the filtered reference block, not the estimates of the other
     members of its group. sigma_spatial now works in the final pass (ref) too; before, it was ignored there.
   - Add: MAnalyse, CudaMAnalyse, CudaMAnalyseP: pelsearch=-1 = no search at the finest level. Before, -1 meant the value of

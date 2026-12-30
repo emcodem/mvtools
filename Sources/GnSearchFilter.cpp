@@ -42,11 +42,13 @@
 //    first launch with its pipeline builds stays far below it). Finished jobs whose partner never asks (seeking, the
 //    end of the clip, a partner frame served from a cache) are dropped oldest first beyond PAIR_KEEP jobs or
 //    PAIR_KEEP_BYTES of kept frames; a dropped payload only costs the partner a single search.
+//    A script with the deltas 1 .. T keeps about T * (T + 1) / 2 jobs (the partner of delta d comes d frames later):
+//    78 at T = 12, 300 at T = 24.
 //  - off: filter argument batch=false or environment MVG_GNS_BATCH=0
 namespace
 {
   const int PAIR_WAIT_MS = 2000;
-  const size_t PAIR_KEEP = 64;
+  const size_t PAIR_KEEP = 512;
   const size_t PAIR_KEEP_BYTES = size_t(192) << 20;
 
   struct PairJob
