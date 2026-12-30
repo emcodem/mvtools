@@ -745,3 +745,43 @@ Reply 2026-12-20T07:30:57Z (https://github.com/emcodem/mvtools/discussions/6#dis
 Frame crops with stats
 <img width="1636" height="1056" alt="ath1_1" src="https://github.com/user-attachments/assets/258fc949-18ed-4c51-bd1c-b6ee7a1e46bf" />
 <img width="1647" height="1060" alt="ath12_1" src="https://github.com/user-attachments/assets/ad297252-cac2-402f-8b43-92d5fa175c8d" />
+
+## Post 30: DTL2020, 2026-12-15T17:03:22Z
+
+Reply under post 3, missed until 2026-12-30 (number as in DTL_POSTS_AND_RESULTS.md on slang-port): https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20428394
+
+Addition about soft weighting for blocks (at the pass2) instead of a hard (looks not natural) thresholds:
+
+##### 8. Soft Candidate Weighting ($w_m \in (0, 1]$) in Pass 2 Adaptive KLT
+
+While a hard cutoff (`thSAD_nl`) is necessary during Pass 1 (`1D-DCT`) to preserve uniform white-noise variance across all group slots, hard thresholding creates a binary step transition at texture boundaries (a candidate at `SAD = 49` enters with full weight `1.0`, while `SAD = 51` is completely discarded).
+
+In **Pass 2 (`Adaptive 1D-KLT` + Empirical Wiener)**, because a clean oracle clip (`ref`) is already available and each block's eigenbasis $U_M$ is computed dynamically, candidates along axis can be weighted continuously using **Weighted PCA / KLT** without corrupting the noise statistics.
+
+###### 8.1 Why Soft Weighting Works Naturally in Pass 2 (KLT)
+
+1. **Structural distance measured on noise-free `ref`:** Candidate distances $D_m$ are evaluated on the Pass 1 denoised `ref` blocks rather than noisy `src`, so the resulting weights reflect true structural similarity instead of random grain spikes.
+2. **Smooth spatial transitions:** Applying a continuous decay function $w_m = f(D_m) \in [0, 1]$ (with $w_0 = 1.0$ for the reference block $m = 0$)—such as a Gaussian kernel $\exp(-D_m^2 / h^2)$ or a `DegrainWeight`-style quadratic falloff—eliminates abrupt transitions when $M$ changes across textured edges.
+
+###### 8.2 Weighted Covariance & Exact Wiener Noise Variance Propagation
+
+To integrate soft candidate weights $w_m \in [0, 1]$ into Pass 2 without biasing the eigenbasis or miscalibrating Wiener shrinkage:
+
+1. **Weighted $M \times M$ Covariance Estimation:**
+   Scale each candidate slot $m \in [0, M-1]$ by $\sqrt{w_m}$ when building $C_M$ from the clean `ref` tensor:
+   $$C_M = \frac{1}{64 \cdot T} \sum_{s=0}^{63} \sum_{t=0}^{T-1} \left( \sqrt{\mathbf{w}} \odot \mathbf{x}^{(0)}(s,t,:) \right) \left( \sqrt{\mathbf{w}} \odot \mathbf{x}^{(0)}(s,t,:) \right)^{\top} + \epsilon I_M$$
+   where $\mathbf{x}^{(0)}$ denotes the clean `ref` vector. Candidates with low similarity ($w_m \to 0$) contribute minimally to $C_M$, preventing mismatched textures from tilting the dominant eigenvectors $U_M$.
+
+2. **Weighted Projection & Exact Per-Component Noise Variance:**
+   Apply the same $\sqrt{w_m}$ scaling to both $\mathcal{X}^{(0)}$ (`ref`) and $\mathcal{X}^{(1)}$ (`noisy`) before projecting onto $U_M$. Because slot $m$ carries independent noise of variance $w_m \sigma^2$, the exact projected noise variance in principal component $j \in [0, M-1]$ becomes:
+   $$\sigma_{\mathrm{eff}}^{2}(s, i, j) = \sigma_{\mathrm{axis}}^{2}(i, j) \sum_{m=0}^{M-1} U_M(m, j)^{2} w_m$$
+   When all weights equal $1$, orthonormality ($\sum_m U_M(m,j)^2 = 1$) recovers $\sigma_{\mathrm{axis}}^2$; when distant candidates are attenuated ($w_m < 1$), empirical Wiener shrinkage automatically adjusts to the exact noise power in each eigenmode $j$.
+
+###### 8.3 Choice of Similarity Metric $D_m$ on Clean `ref` Blocks
+
+Because $D_m$ is evaluated once per candidate on the already-denoised `ref` 2D-DCT spectra, the metric can be chosen for structural accuracy with minimal GPU overhead:
+
+* **AC-Only 2D-DCT SSD / SAD (Recommended Default):**
+  By Parseval's theorem, pixel-domain SSD equals 2D-DCT SSD. Summing squared differences over only the 63 spatial AC coefficients ($s \in [1, 63]$, skipping the $s = 0$ DC bin) is virtually free on GPU and ignores smooth illumination offsets between patches—allowing the first KLT component $U_M(:, 0)$ to absorb slight brightness shifts cleanly without penalizing matching textures.
+* **Block-Level 8×8 SSIM (High-Contrast Edge Protection):**
+  Local SSIM (comparing block mean, variance, and covariance across $s \in [0, 63]$) can also be computed directly from the cached 2D-DCT coefficients without an inverse 2D-IDCT, offering stronger protection against mixing flat patches into sharp high-contrast edges.

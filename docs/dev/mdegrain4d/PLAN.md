@@ -45,6 +45,20 @@ candidate costs one dot product, about the same as SSD; with cached 2-D DCT spec
 If taken, it is one more M-choice variant for the numpy gate (section 2, step 2); its speed and quality are not measured. Post:
 https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20725240 (section 2).
 
+## Idea, not confirmed by the user: soft weights for the M members in the second pass (DTL, 2026-12-15; noted 2026-12-30)
+
+Replace the hard `thSAD_nl` cut in the KLT / Wiener pass by a weight 0..1 per non-local member, from its distance on the clean
+`ref` blocks (AC-only DCT distance, or SSIM). The weight goes into the covariance and the projection as sqrt(w), and the
+noise variance of each component becomes sigma^2 * sum(U^2 * w). The first pass keeps the hard cut. One more variant for the second
+pass in the numpy gate (section 2, step 2); not measured. Full text: DTL_SPEC.md, "Post 30". Post:
+https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20428394
+
+## Related ideas in DTL_COMMENTS_TODO.md (slang-port), not confirmed by the user
+
+- Item 34, lighting compensation (discussion #11): DTL names CudaMDegrain4D for the higher-order variant (`lt_comp` 3).
+- Item 35, MLE denoiser (discussion #13): part 1 (repeated matching against a cleaned block) could run as one more variant
+  of the numpy gate; include a pure-noise clip to check for invented detail.
+
 ## DTL posts 16 to 20 (2026-12-16 / 20): what applies to the 4-D filter
 
 1. Post 16, Multi-Scale Joint 2D-KLT (16x16 pilot -> 8x8 Wiener) for the joint 4-D transform. Added to section 1 as
