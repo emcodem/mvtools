@@ -43,7 +43,7 @@ Status 2026-12-16: issue #8 (no power-of-two cut, `pow2=true` = old) and `adapti
 | [29](#post-29) | 2026-12-25 | plain `bm_ref` clip with mc_interleaved and `bm_ref_mode=1` | done 12-27 |
 | [30](#post-30) | 2026-12-15 | soft weights for non-local members in the 4-D second pass | MDegrain4D idea, not confirmed |
 | [31](#post-31) | 2026-12-16 | AviSynth+ version of the CPU VapourSynth-BM3D as reference | open, not decided |
-| [32](#post-32) | 2026-12-16 | clearer `adaptive_thr` text in cudabm3d.md | open, not decided |
+| [32](#post-32) | 2026-12-16 | clearer `adaptive_thr` text in cudabm3d.md | done 12-30 |
 | [issue #7](#issue-7) | 2026-12-13 | kremap=1 shifts details | fixed 12-14 |
 | [issue #8](#issue-8) | 2026-12-15 | power-of-two cut drops members | done 12-15 (no cut, pow2) |
 | [issue #12](#issue-12) | 2026-12-23 | `min_dist` leaves groups underfilled; mode for most unique pixels | done 12-27 (refill); most unique pixels: not taken |
@@ -1781,7 +1781,7 @@ Addition to section ## Motion-compensated neighbours (mc_interleaved):
 
 ### What we did
 
-- 2026-12-30: DTL_TODO_BM3D.md, priority order 2026-12-27, item 8. Not decided. Nothing built.
+- 2026-12-30: taken over in cudabm3d.md (own wording, with our thSAD measurement), DTL_TODO_BM3D.md item 8.
 
 ---
 

@@ -1,5 +1,9 @@
 Change log
 - Unreleased (GPU, review fixes)
+  - Add: CudaMDegrain3D: centre_only=true writes back only the filtered reference block, not the estimates of the other
+    members of its group. sigma_spatial now works in the final pass (ref) too; before, it was ignored there.
+  - Add: MAnalyse, CudaMAnalyse, CudaMAnalyseP: pelsearch=-1 = no search at the finest level. Before, -1 meant the value of
+    pel, as 0 still does; values below -1 are an error now.
   - Add: Vulkan: GPUs without atomic addition of 32-bit floats (AMD RX 5000 / 6000, graphics of Ryzen 7000 desktop
     processors) are no longer refused. All filters run on them except CudaBM3D and CudaMDegrain3D (error at creation).
     Not tested on a real AMD card yet.

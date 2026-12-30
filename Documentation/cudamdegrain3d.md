@@ -21,7 +21,7 @@ as for every `Cuda*` function. Use the DLLs of one build together.
 ```
 CudaMDegrain3D(clip, clip super, clip mvmulti, int tr, float[] "sigma", int "thSAD", int "thSADw",
                int "thSCD1", int "thSCD2", int "block_step", int "refine", int "plane", clip "ref", int "thSADC",
-               bool "stats", bool "pow2", int "adaptive_thr", float[] "sigma_spatial")
+               bool "stats", bool "pow2", int "adaptive_thr", float[] "sigma_spatial", bool "centre_only")
 ```
 
 | Parameter | Default | Meaning |
@@ -42,7 +42,28 @@ CudaMDegrain3D(clip, clip super, clip mvmulti, int tr, float[] "sigma", int "thS
 | stats | false | true: every output frame gets frame properties with the statistics of its groups, per processed plane P (Y, U, V), counted over all reference blocks: `MD3D_P_refs` (reference blocks), `MD3D_P_listed` (candidates: on luma the reference block itself plus the vector slots with a usable vector, at most 2 tr + 1; on chroma the members of the luma group), `MD3D_P_admitted` (luma: candidates with a SAD below thSAD, before the cut to 16 (and with pow2=true to a power of two); chroma: members that pass the thSADC check, = listed with thSADC=0), `MD3D_P_members` (members filtered, all groups), `MD3D_P_groups` (array of 5: number of groups of 1, 2-3, 4-7, 8-15 and 16 members), `MD3D_P_kept` (basic pass only: 3-D coefficients kept by the hard threshold, out of members x 64). Means per block: divide by refs. The picture is the same as with stats=false; reading the numbers back waits for each frame, so it costs speed. With the environment variable `CUDAMD3D_LOG` set, one line per frame and plane with these numbers as means and shares also goes to stderr. |
 | pow2 | false | false: every admitted member is filtered (luma: the reference and the vector-compensated blocks below thSAD, at most 16; chroma: the members that pass thSADC); groups whose size is not a power of two use a Haar transform of that length along the group (orthonormal, the same as the usual Haar for 1, 2, 4, 8, 16 members). true: every group is cut to the largest power of two (1, 2, 4, 8, 16), the behaviour of the builds up to 2026-12-15; with tr 1 three admitted blocks become two (GitHub issue #8). |
 | adaptive_thr | 0 | Hard threshold per group of N members, K = min(2 tr + 1, 16). 0: the same threshold for every group (classic BM3D: the noise is the same on every coefficient of the orthonormal transform). 1: threshold x sqrt(N / K): sigma keeps its meaning for a full group, smaller groups get a lower threshold. 2: threshold x sqrt(N): sigma is tuned for a single block (tr 1 with a very low thSAD gives mostly N = 1), then K and the radius can change without retuning. A detail common to the N members grows with sqrt(N) in the transform, so 1 and 2 cut detail at the same level in every group, and leave more noise in small groups; in 1 and 2 a group's estimates are also weighted by N / K, so small groups count less where groups overlap. On Gaussian noise (numpy model, each mode at its best sigma) 1 equals 0 when all groups are the same size and loses 0.6..1.0 dB PSNR when admission makes the sizes vary; it is meant for detail-sensitive tuning (GitHub discussion #6). Basic pass only: with `ref` (the final pass) it has no effect. |
-| sigma_spatial | sigma | Per plane like sigma (same scale). The hard threshold of the first coefficient along the group (the group mean: the 2-D spectrum the members share); the other coefficients along the group keep sigma. Below sigma: more of the spatial detail common to the members stays, the differences between members are still cut with sigma (GitHub discussion #6, post 20). adaptive_thr scales both. Basic pass only: with `ref` (the final pass) it has no effect. |
+| sigma_spatial | sigma | Per plane like sigma (same scale). The sigma of the first coefficient along the group (the group mean: the 2-D spectrum the members share); the other coefficients along the group (the differences between the members) keep sigma. Without `ref` it sets the hard threshold of that coefficient, with `ref` its Wiener gain. Each call has its own value: a first pass with sigma_spatial does not pass it on to the second. Below sigma: more of the spatial detail common to the members stays, and more noise with it (GitHub discussion #6, post 20). adaptive_thr scales both thresholds of the basic pass. See "sigma_spatial and centre_only, measured" |
+| centre_only | false | false: the filtered estimates of all members of a group are added to the output at the reference block's position. true: only the filtered reference block itself is; the other members still help to filter it. The result stays closer to the source frame and is smoothed less. Works with and without `ref`, for luma and chroma |
+
+### sigma_spatial and centre_only, measured
+
+Dancers 960x540, Gaussian noise sigma 5 on luma, CudaMAnalyse 16x16 vectors at pel 2, PSNR of luma in dB against the
+clean clip (12 frames; the noisy clip has 34.14). "Basic" is one call, "two passes" the call with `ref`.
+
+| sigma 5 (the true value) | tr 3 | tr 6 |
+|---|---|---|
+| basic | 40.53 | 41.50 |
+| basic, centre_only | 40.34 | 41.30 |
+| two passes | 41.29 | 41.93 |
+| two passes, centre_only in the first | 41.32 | 42.00 |
+| two passes, centre_only in the second | 41.01 | 42.02 |
+| two passes, centre_only in both | 40.58 | 41.59 |
+| two passes, sigma_spatial 3.75 in the second | 41.25 | 41.92 |
+| two passes, sigma_spatial 2.5 in the second | 41.14 | 41.86 |
+
+With the right sigma neither option is a clear gain, so both are off by default. With sigma 10 on the same clip (twice too
+strong) centre_only in both passes gave 39.40 instead of 37.57 dB at tr 3 and 40.50 instead of 37.66 dB at tr 6: it
+limits the damage of a filter that is set too strong. One clip only; film grain was not measured.
 
 ### sigma is the true noise sigma
 

@@ -42,20 +42,21 @@ these ideas; the earlier steps they build on are items 2c (`min_dist`), 2f (`bm_
 7. CPU reference with an AviSynth+ interface (post 31, 2026-12-16; added here 2026-12-30): port VapourSynth-BM3D so DTL can compare without
    VapourSynth. Groups up to 256, MSE threshold, 1-D DCT along the group. A comparison tool, not a filter for users; our own
    tests can run the VapourSynth original. First step if wanted: check its licence and how much of the host interface has to change.
-8. Documentation (post 32, 2026-12-16; added here 2026-12-30): in cudabm3d.md a short `adaptive_thr` table row plus an own section on the modes
-   0 / 1 / 2 and K against N; under `mc_interleaved` a note that `thSAD` of MCompensate already is the temporal gate. DTL
-   supplied the text; check it against the current code and against `thSAD_dup` / `min_dist` (both newer) before taking it.
+8. DONE 2026-12-30 (branch dtl-step2): documentation (post 32), `adaptive_thr` as a short row plus own section, thSAD of
+   CudaMCompensate as the temporal gate. Written new from DTL's text and checked against our measurement (item 14).
 
 Still open from the older lists below, or without an entry until 2026-12-30 (checked in the code that day; order not decided):
 
-9. CudaMDegrain3D centre-only aggregation (post 10). We told DTL it is on the list and cheap to try. Not built.
-10. Separate spatial / temporal sigma in the Wiener pass of CudaMDegrain3D (#59). The basic pass has it (`sigma_spatial`, 2e).
+9. DONE 2026-12-30 (dtl-step2): CudaMDegrain3D `centre_only` (post 10). At the true sigma no clear gain (-0.7 to +0.1 dB), a
+   safety net when sigma is too strong. Numbers in cudamdegrain3d.md, profile\bm3d\step2.
+10. DONE 2026-12-30 (dtl-step2): `sigma_spatial` in the Wiener pass (#59). Below sigma it costs 0.01 to 0.15 dB on Gaussian noise.
 11. Same-frame matches in CudaMDegrain3D (#59), with an admission threshold.
 12. Rest of the statistics (post 12): distribution of the admitted members 1..K, min / max of the kept share, removed noise,
     all-pairs member distances (today: nearest member only); for CudaMDegrain3D the thSADw / thSAD / refine counters.
 13. `min_dist` in the neighbour frames (posts 17 and 21, radius > 0): they still use the old selection ("2c, refill" below).
-14. Measurement promised to DTL on 2026-12-20: CudaMCompensate `thSAD` / `thSAD2` against and together with `sigma_spatial` and
-    `thSAD_dup`, radius 0 against 3. Done without the CudaMCompensate part (profile\bm3d\b2cde\RESULTS.md).
+14. DONE 2026-12-30: CudaMCompensate `thSAD` / `thSAD2` alone and with `sigma_spatial` / `thSAD_dup` (profile\bm3d\step2\mc.txt,
+    mcn2.txt; summary in cudabm3d.md). thSAD below the noise SAD costs PSNR, on DTL's clip 100 to 400 changes nothing. Our
+    vectors (CudaMAnalyse, pel 2), not DTL's chain with predictor clips and pel 4. Not yet told to DTL.
 15. The other matching measures of post 23 (DCT distance with more weight on high frequencies, census / rank mask). Only the
     gradient version was built (`bm_metric`) and removed again (post 28).
 16. Not planned: groups of 32 and more in CudaBM3D (doom9 #42, #49; he asked for up to 256). Built: 8 and 16. Measured in step S0

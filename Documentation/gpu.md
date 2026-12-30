@@ -314,7 +314,7 @@ neighbouring super frames:
 |---|---|---|
 | `super_przero` | none | a super clip (same format, size, frame count and `MSuper` parameters as the main super clip; it may come from `MSuper` or `CudaMSuper` independently of the main super clip) whose pictures are searched as an additional zero-vector predictor; `Nframes_przero` must be given with it |
 | `Nframes_przero` | none | how many frames `super_przero` averages (any value except -1, 0, 1); sets the default of `SADadj_przero` |
-| `SADadj_przero` | from `Nframes_przero` | factor applied to the SAD of that predictor to make it comparable with the main search |
+| `SADadj_przero` | from `Nframes_przero` | factor applied to the SAD of that predictor to make it comparable with the main search. For coarse film grain a value about 0.1 to 0.15 below the automatic one can be better (a user's x264 measurement, doom9 t=187172 post 36; not checked by us); the same for `SADadj_prglobal` |
 | `super_prglobal`, `Nframes_prglobal`, `SADadj_prglobal` | none | the same for the global-motion predictor |
 | `przero_radius` | 0 | 1 to 10: instead of `super_przero`, the built-in zero predictor clip, the average of the super frames n - r .. n + r without the reference frame, made per frame; cannot be combined with `super_przero` or `dct`; 8 to 16 bit integer formats |
 | `pglobal_coarse` | `pglobal` | the global-vector penalty on the coarse levels |

@@ -56,10 +56,8 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
    +1 dB at medium noise on a synthetic texture. Open question of his (static texture, a temporally smoothed
    SuperCurrent beats the clean clip): our hypothesis is noise correlation with the ref frame (the average contains
    it); test with the ref frame excluded. Not built (the predictor clips are; this is the other input).
-25. `pelsearch` to switch off the finest-level search (#55 item 1, #56 item 2): the zero predictor clip
-   (`pnew=1000, pzero=-1000, search=3, searchparam=1`) can still drift in the final refine at radius 1. Today
-   `_pelSearch <= 0` means nPel (`MVAnalyse.cpp` line 459). #56: use `pelsearch=-1` for "no search" so 0 keeps its
-   meaning (this removes our objection). Also saves the refine work.
+25. DONE 2026-12-30 (branch dtl-step2): `pelsearch=-1` = no search at the finest level (#55 item 1, #56 item 2) in MAnalyse,
+   CudaMAnalyse and CudaMAnalyseP. CPU and GPU agree for search 0, 1, 3, 4, 5 at pel 1, 2, 4. Not yet told to DTL.
 26. Global predictor at full sub-pel precision (#55 item 2): it is estimated before the finest level, so with pel 2 /
    4 it stays at pel-1 precision. Ask: one extra pass after the finest level (when the global predictor is used, e.g.
    forced with `pglobal=-1000`) that re-estimates it at pel precision and re-checks its SAD.
@@ -220,8 +218,7 @@ EXPERIMENTS.md.
    decision.
 42. UConvert: `AddBorders` with its `r` filter (#29), against ringing of a later scaler at the hard edge to black
    (uconvert.avsi, `uc_Scale`). Small; needs the AviSynth+ version check and the user's eye.
-43. Documentation: for coarse film grain `SADadj_przero` / `SADadj_prglobal` should be about 0.1 to 0.15 below the automatic
-   value (#36, his measurement with x264). gpu.md does not say so.
+43. DONE 2026-12-30 (dtl-step2): `SADadj_przero` / `SADadj_prglobal` for coarse film grain (#36) noted in gpu.md.
 
 No action: motion-adaptive interlacing (#24) is ruled out by DECISIONS.md D22; new filter names with "Ex" and packed predictor
 parameters (#33, #35) were only a naming idea.

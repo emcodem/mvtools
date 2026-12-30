@@ -62,7 +62,7 @@ CudaBM3D(clip, clip "ref", float[] "sigma", int[] "block_step", int[] "bm_range"
 | thSAD_dup | 0 | radius > 0 only. 0 = off. Temporal matches of the reference block (in a neighbour frame at most frame distance x ps_range from the reference position) with an 8x8 SAD against the reference at or below thSAD_dup (8-bit scale like thSAD_nl) are treated as copies of the reference, as a motion-compensated input has them where the compensation failed (MCompensate puts the current block there). The group list is then ordered in tiers: first the matches the group keeps (by distance), then these copies, then the non-local matches that thSAD_nl will reject; so every usable match takes a place before the copies, and the copies still fill the group while it has room (they are not rejected). Typical 5..15. On static content the real temporal matches are also that close, so they are demoted too. |
 | bm_ref | none | Basic step only (not with `ref`). A clip used only for the block-matching distances, of the clip's format, size and length, normally a temporally cleaned version of the clip (e.g. `CudaMDegrain2` / `CudaMDegrainN` / `CudaMDegrain3D` output; with `mc_interleaved` the same interleaved layout, e.g. the same compensation applied to the cleaned clip, or with `bm_ref_mode=1` simply the cleaned clip itself, see bm_ref_mode). The block matching (ranking), thSAD_nl, min_dist and thSAD_dup then use distances against bm_ref's reference block (see bm_ref_mode); the 3-D transform, threshold and aggregation use only the clip's blocks, so no temporal smoothing of bm_ref reaches the output directly. Meant against grain on the noisy reference block that pulls blocks shifted by 1 to 3 samples to a low distance (discussion #6, posts 21-23). With mode 1 the SAD has noise on the candidate side only, so thSAD_nl / thSAD_dup act a little stronger than without bm_ref (lower SADs). chroma=true: bm_ref's Y. The bm_ref kernels always use the admission path (as chroma=true: a group list with fewer matches than `group` is filtered as the smaller group) |
 | bm_ref_mode | 2 | With bm_ref. 2 (default): reference and candidates from bm_ref (the matching of the final step, on a clip of your choice); with `mc_interleaved` bm_ref's neighbour slots are then used too. 1: the reference block of every distance is read from bm_ref, the spatial and temporal candidates from the clip (the asymmetric distance of the proposal; the reference position itself counts as distance 0, so it stays the first seed of the temporal search). With `mc_interleaved` mode 1 reads only the centre frame of each window from bm_ref, so bm_ref may be either a plain clip with one frame per window (as many frames as the output; frame n belongs to window n) or the interleaved layout of the clip; both give the same output when the centre frames are the same. The frame count decides which it is: equal to the clip's = interleaved, equal to the output's = plain (radius is at least 1 here, so the two counts always differ), any other count is an error. Mode 2 needs the interleaved layout. The SADs of mode 2 have no noise on either side, so thSAD_nl must be set much lower. On DTL's film clip (sigma 2, group 16, adaptive_thr 1, block_step 2, bm_range 16, bm_ref = CudaMDegrain3D of the clip) mode 2 with thSAD_nl 10 .. 15 kept the low-contrast detail of min_dist 2 / thSAD_nl 50 without bm_ref, with a third of the noise left in flat areas (radius 0), and on his radius-3 motion-compensated input the detail of the non-local-off call at about the noise of the default call; mode 1 (thSAD_nl ~35) gave about the min_dist 2 result. At the same thSAD_nl both modes admit more members than without bm_ref (lower SADs): more noise removed, less detail kept. bm_ref did not lower the share of members only 1 sample from another member of their frame; min_dist remains the tool for that |
-| adaptive_thr | 0 | Hard threshold per group of N members, K = `group` (8 or 16). 0: the same threshold for every group (classic BM3D: the noise is the same on every coefficient of the orthonormal transform). 1: threshold x sqrt(N / K): sigma keeps its meaning for a full group, smaller groups get a lower threshold. 2: threshold x sqrt(N): sigma is tuned for a single block (radius=0, ps_num=1, bm_range=0 gives N = 1), then K and the radius can change without retuning. A detail common to the N members grows with sqrt(N) in the transform, so 1 and 2 cut detail at the same level in every group, and leave more noise in small groups; in 1 and 2 a group's estimates are also weighted by N / K, so small groups count less where groups overlap. On Gaussian noise (numpy model, each mode at its best sigma) 1 equals 0 when all groups are the same size and loses 0.6..1.0 dB PSNR when admission makes the sizes vary; it is meant for detail-sensitive tuning (GitHub discussion #6). |
+| adaptive_thr | 0 | 0 to 2. Scales the hard threshold with the number N of members a group really has (1 to K, K = `group`). 0: fixed threshold. 1: threshold x sqrt(N / K), sigma is meant for a full group. 2: threshold x sqrt(N), sigma is meant for a single block. 1 and 2 also weight a group's estimates by N / K. See "adaptive_thr: the three modes" |
 
 Choosing min_dist: 2 is the value to try first, 0 stays the default. Blocks 1 sample apart share most of their noise,
 so a group of them looks full but averages little and can bend small shapes to the grain; 2 removes them. Larger values
@@ -115,6 +115,27 @@ Dancers 960x540 with Gaussian noise of sigma 5 (8-bit), sigma=6.67, luma PSNR: n
 final 36.67 dB; radius 2: basic 39.08, final 39.44 dB. With sigma equal to the noise sigma (5) the final step gains
 nothing on that test (sigma in this filter is 0.75 x the noise sigma it assumes). The roles of the clip and `ref`
 are those of upstream (match on `ref`, filter the clip).
+
+## adaptive_thr: the three modes
+
+K is the size limit set by `group` (8 or 16). N is the number of members a group really has. N differs from block to
+block: it depends on how many similar blocks exist within `bm_range` and `radius`, on `ps_num`, and on what `thSAD_nl`,
+`min_dist` and `pow2` remove. `stats=true` shows it (`BM3D_P_members / BM3D_P_refs`, `BM3D_P_groups`).
+
+A detail that all N members share grows with sqrt(N) in the 3-D transform, while the noise per coefficient stays the
+same. A small group therefore has less signal to put against the threshold.
+
+- **0 (default):** the same threshold for every group, as in classic BM3D. A small group loses faint detail that a full
+  group would keep, so weak texture can turn soft where few similar blocks are found.
+- **1:** threshold x sqrt(N / K). Full groups are filtered as with 0. Smaller groups get a lower threshold: detail is cut
+  at the same level everywhere, and small groups leave more noise.
+- **2:** threshold x sqrt(N). The same idea, but sigma is tuned for a single block (`radius=0, ps_num=1, bm_range=0` gives
+  N = 1). `group`, `radius` and `ps_num` can then change without a new sigma. A full group is filtered much harder than
+  with 0 at the same sigma.
+
+In 1 and 2 the estimates are weighted by N / K, so small groups count less where groups overlap. On Gaussian noise
+(numpy model, each mode at its best sigma) 1 equals 0 when all groups have the same size and loses 0.6 to 1.0 dB PSNR
+when the sizes vary: 1 and 2 are for tuning by eye on detail, not for the best PSNR (GitHub discussion #6).
 
 ## What it computes
 
@@ -178,6 +199,14 @@ CudaDownload()                                # the frame count and rate of c
 - The clip length must be a whole number of windows (2 * radius + 1 frames); `ref` is not available in this mode.
 - `bm_ref` with `bm_ref_mode=1` can be a plain clip with one frame per window, e.g. in the script above
   `bm_ref=CudaMDegrain3(c, sup, bv1, fv1, bv2, fv2, bv3, fv3), bm_ref_mode=1`: no compensation of bm_ref is needed.
+- `thSAD` of CudaMCompensate is the temporal gate of this mode: where a compensated block differs from the source by more
+  than thSAD, the source block takes its place (with `tr` above 0, `thSAD2` sets the value for the most distant
+  frames). That avoids ghosting, but a copy brings no new information, so such a slot removes no noise. Keep thSAD above the
+  SAD that the noise alone causes (about 72 x sigma for 8x8 blocks). Measured with `tr=3, center=true`, radius 3,
+  Gaussian noise sigma 5 (noise SAD about 360), PSNR of luma: default thSAD 39.02 dB, 1000: 38.96, 500: 38.78, 400:
+  38.72, 300: 38.63. `thSAD_dup=10` won back about 0.1 dB at 300 and 400. On a 1080p film clip that was already denoised
+  (sigma 2) thSAD 100 to 400 changed nothing visible in the numbers; at 50 more noise stayed (0.059 instead of 0.041 in
+  flat areas).
 - `ps_range`: 0 (no search, ps_num 2) and ps_num 1 / ps_range 1 depend on the vectors. With 8x8 vectors (overlap 4),
   also with zero / global predictor clips, both were within 0.05 dB (Gaussian noise sigma 5 / 10, pel 2, radius 3);
   with 16x16 vectors (overlap 8) ps_range 0 lost about 0.3 dB at sigma 10 (0 at sigma 5) and up to 1 dB with
