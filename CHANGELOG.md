@@ -1,5 +1,9 @@
 Change log
 - Unreleased (GPU, review fixes)
+  - Mod: CudaBM3D: thSAD_nl with radius > 0 (and thSAD_dup = 0): in every neighbour frame the reference block's own best
+    temporal match with SAD < thSAD_nl now takes a place in the group before every non-local block. Before, similar
+    blocks of the same frame pushed it out on noisy input. The output of such scripts changes (stronger denoising at the
+    same sigma); all other scripts give the same output as before.
   - Add: CudaMDegrain3D: centre_only=true writes back only the filtered reference block, not the estimates of the other
     members of its group. sigma_spatial now works in the final pass (ref) too; before, it was ignored there.
   - Add: MAnalyse, CudaMAnalyse, CudaMAnalyseP: pelsearch=-1 = no search at the finest level. Before, -1 meant the value of
