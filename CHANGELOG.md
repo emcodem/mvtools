@@ -21,6 +21,10 @@ Change log
   - Add: Vulkan: GPUs without atomic addition of 32-bit floats (AMD RX 5000 / 6000, graphics of Ryzen 7000 desktop
     processors) are no longer refused. All filters run on them except CudaBM3D and CudaMDegrain3D (error at creation).
     Not tested on a real AMD card yet.
+  - Fix: Vulkan: AMD GPUs: a workaround for wrong results and hangs of the motion search. On one AMD driver 8-bit writes to
+    GPU memory were lost and one barrier was observed not to be enough in the step that makes the global vector; the
+    kernels now write in another form and use two barriers there. AMD only: nothing changes on other GPUs. Not yet
+    confirmed on AMD hardware. MVG_VK_AMD_FIX=0 turns it off, =1 turns it on for any GPU (for tests).
   - Add: GPU frames for AviSynth+ plugins of other authors (gpu_api/README.md, version 0.3, experimental): they read and
     make the GPU frames of the Cuda* filters and run their own Vulkan shaders on them, without a copy to the CPU. The
     interface has a version of its own, independent of the GPU library API version. With helpers and an example plugin.

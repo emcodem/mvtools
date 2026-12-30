@@ -156,6 +156,7 @@ namespace
     bool coop = false;        // VK_KHR_cooperative_matrix with int8 16 x 8 x 32 (subgroup): <kernel>_cm entry points
     uint32_t feats = 0;       // the optional features enabled on the device (mvg::vk::Need bits): what kernels may need
     bool uma = false;      // integrated GPU
+    bool amd_fix = false;  // the AMD driver workarounds block_pointers and double_barriers
     bool pc_ubo = false;   // kernels that index push-constant arrays at run time read them from a uniform buffer
     uint32_t mt_dev = 0, mt_host = 0;
     uint32_t max_push = 128, max_push_desc = 32;
@@ -1944,6 +1945,10 @@ namespace
     d.pc_ubo = d.props.vendorID == 0x8086 && f12.uniformBufferStandardLayout;
     if (const char *e = std::getenv("MVG_VK_PC_UBO"))
       d.pc_ubo = std::atoi(e) != 0 && f12.uniformBufferStandardLayout;
+    // AMD driver workarounds (block_pointers, double_barriers). MVG_VK_AMD_FIX=0: off, =1: also on other vendors' devices
+    d.amd_fix = d.props.vendorID == 0x1002;
+    if (const char *e = std::getenv("MVG_VK_AMD_FIX"))
+      d.amd_fix = std::atoi(e) != 0;
 
     // features to enable: the needed ones, plus what is there of the optional ones
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT afe{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
@@ -2170,11 +2175,12 @@ namespace
         const char sep = '/';
 #endif
         // one file per build: the kernels of other builds (other versions, test builds) neither grow this file nor
-        // replace its entries; per-build files of this device unused for 30 days are removed
+        // replace its entries; per-build files of this device unused for 30 days are removed. The modules changed by the
+        // AMD workarounds have a file of their own
         char pre[64], nm[128];
         std::snprintf(pre, sizeof pre, "vk_pipelines_%04x_%04x_", d.props.vendorID, d.props.deviceID);
-        std::snprintf(nm, sizeof nm, "%c%s%08x_%016llx.bin", sep, pre, d.props.driverVersion,
-          (unsigned long long)kernels_hash());
+        std::snprintf(nm, sizeof nm, "%c%s%08x_%016llx%s.bin", sep, pre, d.props.driverVersion,
+          (unsigned long long)kernels_hash(), d.amd_fix ? "_amdfix" : "");
         d.pcache_path = dir + nm;
         remove_old_caches(dir, pre, d.pcache_path);
         if (FILE *f = std::fopen(d.pcache_path.c_str(), "rb"))
@@ -2528,6 +2534,134 @@ namespace
     return out;
   }
 
+  // SPIR-V, AMD workaround: every access p[i] through a device-address pointer that is still an OpPtrAccessChain (the
+  // written pointers, and those ro_pointers leaves alone) becomes an OpAccessChain into a Block struct with a runtime
+  // array, the form of a GLSL buffer_reference. On an AMD driver 8-bit stores through OpPtrAccessChain were lost, through
+  // this form they arrive. All sample sizes, loads and atomics are treated alike; the result pointers keep their type, so
+  // their users stay as they are. Returns the new module, or empty when there is nothing to change; count: the accesses
+  // rewritten, left: the OpPtrAccessChain of another form that stay.
+  std::vector<uint32_t> block_pointers(const uint32_t *w, size_t n, int &count, int &left)
+  {
+    count = left = 0;
+    std::map<uint32_t, uint32_t> pointee, stride; // PhysicalStorageBuffer pointer type -> its pointee; type -> ArrayStride
+    std::map<uint32_t, uint32_t> cast_of;         // OpBitcast result -> operand
+    std::map<uint32_t, uint32_t> block_ptr;       // pointer type in use -> pointer to the new struct
+    uint32_t t_int = 0, c0 = 0;                   // a 32-bit integer type and its constant 0
+    size_t first_type = 0, first_func = 0;
+    for (size_t i = 5; i < n;)
+    {
+      const uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+      if (!len || i + len > n)
+        return {};
+      if (op == 71 && len == 4 && w[i + 2] == 6)
+        stride[w[i + 1]] = w[i + 3]; // OpDecorate id ArrayStride s
+      else if (op == 21 && len == 4 && w[i + 2] == 32 && !t_int)
+        t_int = w[i + 1]; // OpTypeInt 32
+      else if (op == 43 && len == 4 && w[i + 1] == t_int && w[i + 3] == 0 && !c0)
+        c0 = w[i + 2]; // OpConstant 0
+      else if (op == 32 && len == 4 && w[i + 2] == 5349)
+        pointee[w[i + 1]] = w[i + 3]; // OpTypePointer PhysicalStorageBuffer T
+      else if (op == 124 && len == 4)
+        cast_of[w[i + 2]] = w[i + 3]; // OpBitcast
+      else if (op == 67)
+      {
+        // OpPtrAccessChain type result base element, without further indices
+        if (len == 5 && pointee.count(w[i + 1]) && stride.count(w[i + 1]))
+        {
+          block_ptr[w[i + 1]] = 0;
+          count++;
+        }
+        else
+          left++;
+      }
+      if (!first_type && op >= 19 && op <= 39)
+        first_type = i;
+      if (!first_func && op == 54)
+        first_func = i;
+      i += len;
+    }
+    if (!count || !t_int || !first_type || !first_func)
+    {
+      left += count;
+      count = 0;
+      return {};
+    }
+    uint32_t bound = w[3];
+    std::vector<uint32_t> decos, types;
+    if (!c0)
+    {
+      c0 = bound++;
+      types.insert(types.end(), { (4u << 16) | 43u, t_int, c0, 0u });
+    }
+    for (auto &b : block_ptr)
+    {
+      const uint32_t rt = bound++, st = bound++;
+      b.second = bound++;
+      decos.insert(decos.end(), { (4u << 16) | 71u, rt, 6u, stride[b.first] });     // ArrayStride
+      decos.insert(decos.end(), { (3u << 16) | 71u, st, 2u });                      // Block
+      decos.insert(decos.end(), { (5u << 16) | 72u, st, 0u, 35u, 0u });             // member 0 Offset 0
+      types.insert(types.end(), { (3u << 16) | 29u, rt, pointee[b.first] });        // OpTypeRuntimeArray
+      types.insert(types.end(), { (3u << 16) | 30u, st, rt });                      // OpTypeStruct
+      types.insert(types.end(), { (4u << 16) | 32u, b.second, 5349u, st });         // OpTypePointer PhysicalStorageBuffer
+    }
+    std::vector<uint32_t> out(w, w + 5);
+    out.reserve(n + decos.size() + types.size() + 5 * (size_t)count);
+    for (size_t i = 5; i < n;)
+    {
+      const uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+      if (i == first_type)
+        out.insert(out.end(), decos.begin(), decos.end());
+      if (i == first_func)
+        out.insert(out.end(), types.begin(), types.end());
+      auto b = op == 67 && len == 5 ? block_ptr.find(w[i + 1]) : block_ptr.end();
+      if (b != block_ptr.end())
+      {
+        // the base (or what it was cast from) as a pointer to the struct, then member 0, element i
+        auto c = cast_of.find(w[i + 3]);
+        const uint32_t p = bound++;
+        out.insert(out.end(), { (4u << 16) | 124u, b->second, p, c != cast_of.end() ? c->second : w[i + 3] });
+        out.insert(out.end(), { (6u << 16) | 65u, w[i + 1], w[i + 2], p, c0, w[i + 4] });
+      }
+      else
+        out.insert(out.end(), w + i, w + i + len);
+      i += len;
+    }
+    out[3] = bound;
+    return out;
+  }
+
+  // SPIR-V, AMD workaround: from the global-vector step on (glob_estimate / w_glob_estimate, found by the first access to
+  // their group-shared array g_min / w_min) every group barrier twice. One barrier was observed not to be enough there on
+  // one AMD driver (wrong global vectors); the cause is not known. Returns the new module, or empty when the module has no
+  // such step; count: the barriers doubled
+  std::vector<uint32_t> double_barriers(const uint32_t *w, size_t n, int &count)
+  {
+    count = 0;
+    uint32_t arr = 0;
+    bool in_step = false;
+    std::vector<uint32_t> out(w, w + 5);
+    for (size_t i = 5; i < n;)
+    {
+      const uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+      if (!len || i + len > n)
+        return {};
+      out.insert(out.end(), w + i, w + i + len);
+      if (op == 5 && len == 4 && (std::memcmp(w + i + 2, "g_min\0\0", 8) == 0 || std::memcmp(w + i + 2, "w_min\0\0", 8) == 0))
+        arr = w[i + 1]; // OpName
+      else if ((op == 65 || op == 66) && arr && w[i + 3] == arr)
+        in_step = true; // OpAccessChain / OpInBoundsAccessChain
+      else if (op == 224 && in_step)
+      {
+        out.insert(out.end(), w + i, w + i + len); // OpControlBarrier
+        count++;
+      }
+      i += len;
+    }
+    if (!count)
+      out.clear();
+    return out;
+  }
+
   // (MVG_VK_PIPESTATS) the driver's statistics of pipeline p on stderr, its internal representations (text ones) in
   // %TEMP%\vk_ir_<kernel>_<executable>_<n>.txt
   void pipe_stats(VkPipeline p, const char *name)
@@ -2775,6 +2909,21 @@ namespace
       std::vector<uint32_t> ro = patched.empty() ? ro_pointers(words, nwords) : ro_pointers(patched.data(), patched.size());
       if (!ro.empty())
         patched = std::move(ro);
+    }
+    if (d.amd_fix)
+    {
+      int chains = 0, left = 0, barriers = 0;
+      std::vector<uint32_t> m = patched.empty() ? block_pointers(words, nwords, chains, left) :
+        block_pointers(patched.data(), patched.size(), chains, left);
+      if (!m.empty())
+        patched = std::move(m);
+      m = patched.empty() ? double_barriers(words, nwords, barriers) :
+        double_barriers(patched.data(), patched.size(), barriers);
+      if (!m.empty())
+        patched = std::move(m);
+      if (env_on("MVG_VK_LOG"))
+        std::fprintf(stderr, "mvtools_gpu: kernel %s, AMD workarounds: %d pointer accesses rewritten, %d left, %d barriers "
+          "doubled\n", k.name, chains, left, barriers);
     }
     const bool use_patched = !patched.empty();
     // MVG_VK_SPV_OUT (diagnostics): the module as given to the driver, as <dir>\<kernel>.spv
