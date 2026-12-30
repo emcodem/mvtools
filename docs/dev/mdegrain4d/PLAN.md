@@ -53,6 +53,21 @@ noise variance of each component becomes sigma^2 * sum(U^2 * w). The first pass 
 pass in the numpy gate (section 2, step 2); not measured. Full text: DTL_SPEC.md, "Post 30". Post:
 https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20428394
 
+## Points of DTL's posts that were missing here (added 2026-12-30, not confirmed by the user)
+
+All are variants or knobs for the numpy gate (section 2, step 2) unless noted; nothing is measured.
+
+1. Second pass, M axis (post 5, 7.2): search the similar blocks and check `thSAD_nl` on the clean `ref` clip, not on the noisy
+   source. We answered on 12-15 that it was not in the plan yet.
+2. T axis, soft weights (post 5, 7.1; doom9 #56): each temporal member gets the MDegrainN weight from its SAD, `thSAD` falling to
+   `thSAD2` with the distance, applied in the transform domain as H(k). Section 6 has no `thSAD2` and only hard admission, although
+   our reply said the T axis keeps the MDegrainN weighting.
+3. Slope of the temporal threshold over spatial frequency (post 1): `sigma_temporal * (1 + slope * (u + v) / 14)`, only for t > 0.
+   A one-parameter case of the noise frequency table in section 1.
+4. First pass with a 1-D DCT instead of Haar along T and M; in the KLT pass a fixed 1-D DCT when the block is flat (post 3).
+5. Mirrored and rotated blocks as M candidates (doom9 #56, #59): 8 orientations per position. DTL calls it optional
+   (`DS_search`); 8 times the matching work. Until today only our two other lists said that it is in this plan.
+
 ## Related ideas in DTL_COMMENTS_TODO.md (slang-port), not confirmed by the user
 
 - Item 34, lighting compensation (discussion #11): DTL names CudaMDegrain4D for the higher-order variant (`lt_comp` 3).
@@ -78,8 +93,8 @@ https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20428394
    for 4-D. Numpy step 2 variants for M member choice keep the same three options (best SAD / max_overlap /
    non-overlapping first), now informed by the BM3D measurement.
 3. Post 18, `CudaMCompensate(tr > 0, center, thSAD, thSAD2)` on the GPU. GPU parity, not a new feature: CPU
-   `MCompensate` already does all of it. Done on branch `cudamc-multi` 2026-12-20 (commit 0464288 pushed, not yet
-   merged into slang-port; reaches this branch on the next slang-port merge). For 4-D: the cascade variant B test
+   `MCompensate` already does all of it. Done 2026-12-20 (commit 0464288, merged into slang-port the same day; reaches this
+   branch on the next slang-port merge). For 4-D: the cascade variant B test
    scripts (one `CudaMDegrain3D` call followed by `CudaBM3D(radius=0, engine=2, mc_interleaved=true, ...)`) get a
    shorter MC chain (one call instead of 2*tr + `Interleave`); nothing in the 4-D numpy prototype itself depends
    on it. Noted in section 5.
@@ -267,8 +282,8 @@ If the gate picks the cascade: no new filter here; the work goes to bm3d-dtl2 as
 CudaMDegrain3D handed to CudaBM3D (the remaining noise differs per block with the number of admitted members), and
 engine 2 `ref`.
 
-Note on the cascade test scripts (variant B): since 2026-12-20 (branch `cudamc-multi`, commit 0464288 pending
-merge to slang-port) `CudaMCompensate` accepts `tr > 0`, `center` and `thSAD2`, so the manual
+Note on the cascade test scripts (variant B): since 2026-12-20 (commit 0464288, in slang-port, not in this
+branch yet) `CudaMCompensate` accepts `tr > 0`, `center` and `thSAD2`, so the manual
 `2 * tr`-call `CudaMCompensate + Interleave(...)` chain that feeds `CudaBM3D(..., mc_interleaved=true)` becomes a
 single call (DTL post 18). Script-only change, same bytes out.
 

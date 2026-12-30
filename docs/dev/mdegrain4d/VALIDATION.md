@@ -195,6 +195,8 @@ purpose: round 2 is a tie-breaker between C and D, not a full re-run.
 
 - DTL's answer in #6 (post 7, 12-12): material in section 3a; he tests on the GTX 1060 6 GB, sometimes on later
   Quadro cards.
+- DTL's own short clips: he said on 2026-12-20 that he will try to prepare a test set (discussion #6, reply under post 16,
+  "may be up to a week or more"). Nothing received up to 2026-12-30.
 - Clean sources: which, and whether their own noise is low enough.
 - Tolerance values for layer 1.
 - Whether the grain strength curve can be measured well enough from the donors' flat areas.
