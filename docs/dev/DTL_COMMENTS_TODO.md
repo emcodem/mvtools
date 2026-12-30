@@ -205,6 +205,9 @@ EXPERIMENTS.md.
    then BM3D_CUDA. Not reproduced; unknown whether later builds changed it. Guess, not checked: device memory, because so many
    pel=4 supers are alive at once. First step: ask DTL whether it still happens with the current build, and for the message
    and an MVTOOLS_GPU_LOG=1 log; or run the script with free device memory limited to 6 GB.
+   Measured 2026-12-30: his tr 12 script needs 14 to 21 GB of host memory on our PC, more than his 16 GB (likely cause, not
+   proven). A start-up error of CudaMCompensate with a normal source clip was fixed the same day (evicted frames without a
+   usable reference); the script described here has no CudaMCompensate, so it is not the explanation.
 
 ## J. Points of his doom9 posts that had no entry (added 2026-12-30, ideas only, not decided by the user)
 

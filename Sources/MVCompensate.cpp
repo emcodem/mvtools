@@ -430,6 +430,12 @@ int MVCompensate::gpu_make(int n, IScriptEnvironment* env, MvCudaTokenHeader &h,
         *props_src = in[0].frame;
     }
     h = in[0].h;
+    // an uploaded picture has no producer: this filter makes it again when it was evicted (gpu_regen comes here too)
+    if (h.producer == 0)
+    {
+      h.producer = _producer;
+      h.frame = n;
+    }
     return in[0].rc;
   }
   in[1] = _gpu_super.get(nref, env);

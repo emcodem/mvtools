@@ -24,6 +24,9 @@ Change log
   - Add: GPU frames for AviSynth+ plugins of other authors (gpu_api/README.md, version 0.3, experimental): they read and
     make the GPU frames of the Cuda* filters and run their own Vulkan shaders on them, without a copy to the CPU. The
     interface has a version of its own, independent of the GPU library API version. With helpers and an example plugin.
+  - Fix: CudaMCompensate: a script could stop with "a GPU token frame was evicted and could not be made again", mostly at the
+    start, when its source clip was a normal clip (no CudaUpload): the frames without a usable reference (first and last
+    frames, scene changes) could not be made again after they had been dropped from GPU memory. Same pictures as before.
   - Fix: GPU frames passed from one script environment of a program to another could crash it when they had been dropped
     from GPU memory. They now give an error that names the cause; a host can keep them with frame_ref (gpu_api/README.md).
   - Mod: CudaUpload and CudaDownload take every AviSynth+ format (RGB, alpha, float, YUY2, 4:1:1), for such plugins. The
