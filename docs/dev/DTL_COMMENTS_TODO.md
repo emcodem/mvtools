@@ -206,8 +206,10 @@ EXPERIMENTS.md.
 37. CudaMDegrainN on the GPU covers `tr` 1 to 6, `thSAD2` = `thSAD` and pel 1 / 2 only; everything else is an error or, with
    `cuda_cpu_fallback`, the CPU. DTL works with tr 12 (#33, #35, #40, #42, #56), a separate thSAD2 and often pel 4 (#35, #36), so
    this step of his chain runs on the CPU. pel 4 alone is in TODO.md ("Other GPU filters"). Same for his vectors: with
-   the Vulkan backend CudaMAnalyse with predictor clips runs on the CPU only (known_issues.md, will not be fixed), and
-   CudaMAnalyseP has no predictor clips. First step: measure how much of his script's time these steps take.
+   the Vulkan backend CudaMAnalyse with predictor clips runs on the CPU only (known_issues.md, will not be fixed).
+   Measured 2026-12-30: the predictor clips are about 75 % of his chain. CudaMAnalyseP takes super_przero / super_prglobal
+   since 2026-12-30 (branch dtl-gn-predclips). Open: pglobal_coarse for the global clips' search; pel 4, tr above 6 and
+   thSAD2 in CudaMDegrainN; one predictor clip per delta with multi=true.
 38. Several vector clips combined per block (#13, #16, #21: his `MAverage`, mode 8 = keep the vector with the lowest SAD): the
    simple way to use hardware vectors or a second search next to MAnalyse. Alternative to item 12.
 39. Motion estimation through DirectX 12 (#11, #13) for AMD / Intel cards and Pascal. Tested as an experiment only

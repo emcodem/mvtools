@@ -59,6 +59,14 @@ struct GnParams
   int finepasses;       // refinement passes after the search of every level below the coarsest (0: none)
 };
 
+// the temporal predictor clips of MAnalyse: [0] super_przero, [1] super_prglobal
+struct GnPredictorClips
+{
+  PClip clip[2];                 // super clips (null: none)
+  int nframes[2] = { 0, 0 };     // Nframes_*: the number of averaged frames
+  float adj[2] = { 0.0f, 0.0f }; // SADadj_* (<= 0: from nframes)
+};
+
 class MVAnalyseP
   : public GenericVideoFilter
 {
@@ -67,7 +75,7 @@ public:
     int pglobal, bool global, int plevel, bool chroma, bool debug,
     int search, int searchparam, int pelsearch, int search_coarse, int badSAD, int badrange, bool meander, bool batch,
     int scaleCSAD, int levels, int divide, int blksizeV, int overlapV, bool temporal, int dct, bool trymany,
-    bool trymanyall, int finepasses, IScriptEnvironment *env);
+    bool trymanyall, int finepasses, const GnPredictorClips &pr, IScriptEnvironment *env);
   ~MVAnalyseP();
 
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override;
@@ -110,6 +118,9 @@ private:
   int _level_nblk[16] = {};
   bool _gpu_added = false;
   gpuin::GpuInput _gpu_super;
+  PClip _pr_clip[2];               // temporal predictor clips (null: none)
+  gpuin::GpuInput _gpu_pr[2];
+  int _pr_adj[2] = { 0, 0 };       // their SAD factors in 1 / 65536
   // pair batch: the key shared with the instance of the other direction (super clip, delta, every search
   // parameter), empty when batching is off
   std::string _pair_key;

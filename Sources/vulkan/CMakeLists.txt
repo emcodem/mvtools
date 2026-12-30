@@ -126,7 +126,7 @@ foreach(_name IN LISTS MVTOOLS_VULKAN_SLANG)
     # them when the table above does not have the name; the CUDA build has the same set). -O3; -O0 would be smaller
     # still, but the NVIDIA driver then takes 8..20x longer to make the pipeline (minutes).
     mvg_vk_kernels(mvtools_gpu gnsearch1g "${_slang_dir}/gnsearch1.slang" "${_slang_dir}" DEPENDS ${_slang_all}
-      FLAGS "--define=MVG_G1_SPEC" "--entries=k_g1_(plain|bres|fnbr|nbr|top|pgrp4?)_g_")
+      FLAGS "--define=MVG_G1_SPEC" "--entries=k_g1_(plain|bres|fnbr|nbr|top|pgrp4?|prc)_g_")
     list(APPEND _tables gnsearch1g)
   endif()
 endforeach()
