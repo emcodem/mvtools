@@ -47,7 +47,7 @@ MVRecalculate::MVRecalculate(
   int _blksizex, int _blksizey, int st, int stp, int lambda, bool chroma,
   int _pnew, int _overlapx, int _overlapy, const char* _outfilename,
   int _dctmode, int _divide, int _sadx264, bool _isse, bool _meander,
-  int trad, bool mt_flag, int _chromaSADScale, bool gpu_flag, int gpu_slices, IScriptEnvironment* env
+  int trad, bool mt_flag, int _chromaSADScale, bool gpu_flag, int gpu_slices, bool _tryMany, IScriptEnvironment* env
 )
   : GenericVideoFilter(_super)
   , _srd_arr()
@@ -100,6 +100,7 @@ MVRecalculate::MVRecalculate(
   vi.MulDivFPS(_nbr_srd, 1);
 
   smooth = _smooth;
+  tryMany = _tryMany;
 
   const SuperParams params = GetSuperParams(child->GetVideoInfo());
   const int nHeight = params.nHeight;
@@ -444,6 +445,7 @@ MVRecalculate::MVRecalculate(
       .need(!child->GetVideoInfo().IsYUY2() && child->GetVideoInfo().IsPlanar(), "only planar formats")
       .need(!divideExtra, "divide is not supported")
       .need(!_dctmode, "dct is not supported")
+      .need(!tryMany, "trymany is not supported")
       .need(_nbr_srd == 1, "multi-vector clips (tr > 0) are not supported")
       .need(GpuBackend::search_supported((int)searchType, nSearchParam, nSearchParam, 1),
         "search radius too large (exhaustive up to 64, other search types up to 24)")
@@ -675,7 +677,7 @@ PVideoFrame __stdcall MVRecalculate::GetFrame(int n, IScriptEnvironment* env)
       *(srd._clip_sptr), pSrcGOF, pRefGOF,
       searchType, nSearchParam, nLambda, lsad, pnew,
       srd._analysis_data.nFlags, reinterpret_cast <int *> (pDst),
-      outfilebuf, fieldShift, thSAD, smooth, meander
+      outfilebuf, fieldShift, thSAD, smooth, meander, tryMany
     );
     }
 

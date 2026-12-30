@@ -433,7 +433,7 @@ void PlaneOfBlocks::RecalculateMVs(
   MVClip & mvClip, MVFrame *_pSrcFrame, MVFrame *_pRefFrame,
   SearchType st, int stp, int lambda, sad_t lsad, int pnew,
   int flags, int *out,
-  short *outfilebuf, int fieldShift, sad_t thSAD, int divideExtra, int smooth, bool meander
+  short *outfilebuf, int fieldShift, sad_t thSAD, int divideExtra, int smooth, bool meander, bool _tryMany
 )
 {
   pPrFrame[0] = pPrFrame[1] = nullptr; // no predictor clips in MRecalculate
@@ -519,6 +519,7 @@ void PlaneOfBlocks::RecalculateMVs(
   _mv_clip_ptr = &mvClip;
   _smooth = smooth;
   _thSAD = thSAD;
+  tryMany = _tryMany;
 
   // -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -
   // fixme: consider disabling internal mt, it's giving inconsistent results when used
@@ -3452,8 +3453,9 @@ void	PlaneOfBlocks::recalculate_mv_slice(Slicer::TaskData &td)
       }
 #endif	// ALIGN_SOURCEBLOCK
 
-      // no lambda for the first row of the slice: see search_mv_slice
-      if (workarea.blky == workarea.blky_beg)
+      // no lambda for the first row of the slice: see search_mv_slice. With trymany only for the first row of the
+      // frame, so that the result does not depend on the slices.
+      if (workarea.blky == (tryMany ? 0 : workarea.blky_beg))
       {
         workarea.nLambda = 0;
       }
@@ -3579,75 +3581,54 @@ void	PlaneOfBlocks::recalculate_mv_slice(Slicer::TaskData &td)
 
       if (workarea.bestMV.sad > _thSAD)// if old interpolated vector is bad
       {
-        //				CheckMV(vectorOld1.x, vectorOld1.y);
-        //				CheckMV(vectorOld2.x, vectorOld2.y);
-        //				CheckMV(vectorOld3.x, vectorOld3.y);
-        //				CheckMV(vectorOld4.x, vectorOld4.y);
-                // then, we refine, according to the search type
+        // then, we refine, according to the search type
+        Refine<pixel_t>(workarea);
 
-        // todo PF: consider switch and not bitfield searchType
-        if (searchType & ONETIME)
+        if (tryMany)
         {
-          for (int i = nSearchParam; i > 0; i /= 2)
+          // Refine around each of the 4 old vectors around the block too, each from its own cost without the penalty
+          // for new vectors (as the predictors of MAnalyse), and keep the lowest cost; ties: the earlier start.
+          // A start equal to an earlier one would give the same result, it is left out.
+          VECTOR bestMany = workarea.bestMV;
+          sad_t nMinCostMany = workarea.nMinCost;
+          const int blkold[4] = {
+            blkxold1 + blkyold1 * nBlkXold, blkxold2 + blkyold1 * nBlkXold,
+            blkxold1 + blkyold2 * nBlkXold, blkxold2 + blkyold2 * nBlkXold };
+          VECTOR starts[5];
+          starts[0] = workarea.predictor;
+          int nStarts = 1;
+          for (int i = 0; i < 4; i++)
           {
-            OneTimeSearch<pixel_t>(workarea, i);
+            VECTOR v = _mv_clip_ptr->GetBlock(0, blkold[i]).GetMV();
+            v.x = (v.x << nLogPel) >> nLogPelold;
+            v.y = (v.y << nLogPel) >> nLogPelold;
+            v = ClipMV(workarea, v);
+            bool known = false;
+            for (int k = 0; k < nStarts; k++)
+              known = known || (starts[k].x == v.x && starts[k].y == v.y);
+            if (known)
+              continue;
+            starts[nStarts++] = v;
+
+            // left out: the motion cost alone is above any block SAD (64 bit here, it could overflow 32 bit)
+            const int64_t dist = SquareDifferenceNorm(workarea.predictor, v.x, v.y);
+            if (((workarea.nLambda * dist) >> (sizeof(pixel_t) == 1 ? 8 : 16 - bits_per_pixel)) > verybigSAD)
+              continue;
+
+            workarea.bestMV.x = v.x;
+            workarea.bestMV.y = v.y;
+            workarea.bestMV.sad = LumaSAD<pixel_t>(workarea, GetRefBlock(workarea, v.x, v.y))
+              + (chroma ? ChromaSAD(workarea, v.x, v.y) : 0);
+            workarea.nMinCost = workarea.bestMV.sad + workarea.MotionDistorsion<pixel_t>(v.x, v.y);
+            Refine<pixel_t>(workarea);
+            if (workarea.nMinCost < nMinCostMany)
+            {
+              bestMany = workarea.bestMV;
+              nMinCostMany = workarea.nMinCost;
+            }
           }
-        }
-
-        if (searchType & NSTEP)
-        {
-          NStepSearch<pixel_t>(workarea, nSearchParam);
-        }
-
-        if (searchType & LOGARITHMIC)
-        {
-          for (int i = nSearchParam; i > 0; i /= 2)
-          {
-            DiamondSearch<pixel_t>(workarea, i);
-          }
-        }
-
-        if (searchType & EXHAUSTIVE)
-        {
-          //       ExhaustiveSearch(nSearchParam);
-          int mvx = workarea.bestMV.x;
-          int mvy = workarea.bestMV.y;
-          for (int i = 1; i <= nSearchParam; i++)// region is same as exhaustive, but ordered by radius (from near to far)
-          {
-            ExpandingSearch<pixel_t>(workarea, i, 1, mvx, mvy);
-          }
-        }
-
-        if (searchType & HEX2SEARCH)
-        {
-          Hex2Search<pixel_t>(workarea, nSearchParam);
-        }
-
-        if (searchType & UMHSEARCH)
-        {
-          UMHSearch<pixel_t>(workarea, nSearchParam, workarea.bestMV.x, workarea.bestMV.y);
-        }
-
-        if (searchType & HSEARCH)
-        {
-          int mvx = workarea.bestMV.x;
-          int mvy = workarea.bestMV.y;
-          for (int i = 1; i <= nSearchParam; i++)// region is same as exhaustive, but ordered by radius (from near to far)
-          {
-            CheckMV<pixel_t>(workarea, mvx - i, mvy);
-            CheckMV<pixel_t>(workarea, mvx + i, mvy);
-          }
-        }
-
-        if (searchType & VSEARCH)
-        {
-          int mvx = workarea.bestMV.x;
-          int mvy = workarea.bestMV.y;
-          for (int i = 1; i <= nSearchParam; i++)// region is same as exhaustive, but ordered by radius (from near to far)
-          {
-            CheckMV<pixel_t>(workarea, mvx, mvy - i);
-            CheckMV<pixel_t>(workarea, mvx, mvy + i);
-          }
+          workarea.bestMV = bestMany;
+          workarea.nMinCost = nMinCostMany;
         }
       }	// if bestMV.sad > thSAD
 

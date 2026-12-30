@@ -411,6 +411,7 @@ The same super, format, `blksize` and `divide` / `dct` / `outfile` conditions as
 - `search` 0 to 7, with `searchparam` 1 to 24 (1 to 64 for `search=3`)
 - `smooth` 0 or 1
 - `tr` 0 (a single vector clip)
+- `trymany` false (`trymany=true` is CPU only: an error, or the CPU with `cuda_cpu_fallback`)
 
 Single frames of a field-based clip run on the CPU. Slices as CudaMAnalyse (`slices`, default automatic; `mt` and
 `meander` do not change the result). The output is a normal vector clip.
