@@ -11,7 +11,7 @@ Change log
     (avsresize's z_ConvertFormat: 4:2:0 <-> 4:2:2, 8 to 16 bit). Same output as the CPU filters.
   - Mod: UConvert: borders, frame-rate conversion and the interlace step stay on the GPU, with one download at the end (8 to
     12 and 16 bit without alpha). RTX 5090, 10 bit, fps before -> now: 1440x1080i 4:2:0 to 1920x1080i 181 -> 479,
-    2880x2160i 4:2:0 to 3840x2160i 52 -> 232, 1080i29.97 to 1080i25 about 119 -> 223, 2160i29.97 to 2160i25 32 -> 69.
+    2880x2160i 4:2:0 to 3840x2160i 52 -> 232, 1080i29.97 to 1080i25 121 -> 238, 2160i29.97 to 2160i25 34 -> 101.
   - Fix: UConvert: the chroma of interlaced 4:2:0 output sat about half a frame line too low in the top field and too high in
     the bottom field; it now has the positions of interlaced 4:2:0 video. The output of these conversions changes.
   - Mod: UConvert / UConvertClip: the option frc_8bit is removed. Deinterlacing and frame-rate conversion always run at
