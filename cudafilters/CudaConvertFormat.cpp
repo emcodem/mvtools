@@ -1,11 +1,13 @@
 // Cudaz_ConvertFormat: avsresize's z_ConvertFormat on device frames, for 8..16-bit integer YUV at the same size: the
 // change between 4:2:0 and 4:2:2 and / or of the bit depth, bit for bit (zimg's arithmetic, limited range on both
-// sides): luma is copied or changes depth, each chroma plane takes one vertical pass whose coefficient table is built here. The installed z_ConvertFormat with the same arguments is built
-// too: its argument checks and VideoInfo are used, and it produces the frame whenever the GPU cannot (exact fallback).
+// sides): luma is copied or changes depth, each chroma plane takes one vertical pass whose coefficient table is built
+// here. The installed z_ConvertFormat with the same arguments is built too: its argument checks and VideoInfo are used,
+// and it produces the frame whenever the GPU cannot (exact fallback).
 //
-// GPU cases: every resample_filter (and resample_filter_uv) with its parameters, interlaced = true or false, no dither,
-// default chroma location, depth change alone (4:2:0, 4:2:2, 4:4:4) or with the chroma step. A colour space or chroma location argument, a source rectangle, frame properties as input
-// (use_props other than 0), another format or size run the CPU filter (an error unless cuda_cpu_fallback).
+// GPU cases: a depth change alone (4:2:0, 4:2:2, 4:4:4), the chroma step alone, or both in one pass; every
+// resample_filter (and resample_filter_uv) with its parameters, interlaced = true or false, no dither, default chroma
+// location. A colour space or chroma location argument, a source rectangle, frame properties as input (use_props other
+// than 0), another format or size run the CPU filter (an error unless cuda_cpu_fallback).
 
 #include "CudaCommon.h"
 
