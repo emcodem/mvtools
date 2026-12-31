@@ -524,6 +524,27 @@ namespace mvc
     });
     return true;
   }
+  // up_copy's ordering for a frame another stream has filled: fr.up_done for readers outside the pipeline, a wait of the
+  // pipeline stream for the others
+  bool frame_written(DevFrame &fr, cudaStream_t s)
+  {
+    cudaEvent_t e = event_get();
+    cudaEvent_t own = e ? event_get() : nullptr;
+    if (!own || cudaEventRecord(e, s) != cudaSuccess || cudaEventRecord(own, s) != cudaSuccess)
+    {
+      cudaGetLastError();
+      cudaStreamSynchronize(s);
+      event_put(e);
+      event_put(own);
+      return false;
+    }
+    fr.up_done = own;
+    pipe_submit([e](cudaStream_t ps) {
+      cudaStreamWaitEvent(ps, e, 0);
+      event_put(e);
+    });
+    return true;
+  }
   // ---- the pipeline submitter ----------------------------------------------------------------------------------------
   // With 12+ Prefetch threads each issuing ~50 small pipeline operations per frame, the threads mostly waited for the
   // driver's launch lock (cudaLaunchKernel at 80-160 us instead of 5). Now one thread issues every pipeline operation, in

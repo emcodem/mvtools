@@ -211,6 +211,31 @@ extern "C" int mvcuda_splat_ctx_source_token(void *ctx, int q, unsigned long lon
   return static_cast<SplatCtx *>(ctx)->source_token(q, token);
 }
 
+extern "C" int mvcuda_splat_ctx_source_frame(void *ctx, int q, const void *const planes[3], const int pitch_bytes[3],
+  unsigned long long producer, int frame, MvCudaTokenHeader *out)
+{
+  if (!ctx || !planes || !pitch_bytes)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  return static_cast<SplatCtx *>(ctx)->source_frame(q, planes, pitch_bytes, producer, frame, out);
+}
+
+extern "C" int mvcuda_splat_ctx_token_output(void *ctx)
+{
+  return ctx ? static_cast<SplatCtx *>(ctx)->token_output() : -4;
+}
+
+extern "C" int mvcuda_splat_ctx_frame_finish_token(void *ctx, unsigned long long producer, int frame,
+  MvCudaTokenHeader *out)
+{
+  if (!ctx)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  return static_cast<SplatCtx *>(ctx)->frame_finish_token(producer, frame, out);
+}
+
 extern "C" int mvcuda_splat_ctx_frame_start(void *ctx, int p, double d, double strength, double *d_adj)
 {
   if (!ctx)

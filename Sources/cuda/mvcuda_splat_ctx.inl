@@ -3,7 +3,8 @@
 // spectra (three rotating slots) on the device; the fields of a picture (phase correlation to local fallback) are made
 // once and kept while output frames need them; an output frame runs the pair statistic (scene cut, temporal fallback;
 // sums on the device, the formula on the host), the picture build and the output codes, then one download (frame_start
-// queues it, frame_finish waits for it). Included last by both variants, inside namespace SPLAT_NS.
+// queues it, frame_finish waits for it). Sources can also come from device frames or be kept in them, and the output
+// codes can stay in a device frame instead of the download. Included last by both variants, inside namespace SPLAT_NS.
 
 #include "mvcuda_splat_ctx.h"
 
@@ -204,7 +205,8 @@ namespace SPLAT_NS
     // page-locked host buffers: source staging ring, frame download, temporal-fallback sums
     unsigned char *stage_[NSTAGE] = {};
     cudaEvent_t stage_ev_[NSTAGE] = {};
-    // the device frame a source_token call of the slot reads, held until the slot's event has passed
+    // the device frame a source_token / source_frame call of the slot reads or fills, held until the slot's event has
+    // passed
     std::shared_ptr<mvc::DevFrame> in_ring_[NSTAGE];
     int stage_next_ = 0;
     unsigned char *pout_[NOUT] = {};
@@ -213,6 +215,10 @@ namespace SPLAT_NS
     // started frames, oldest first: download slot (pend_head_ + i) % NOUT holds the frame of source pair p = pend_p_[]
     // pend_cut_: 0 built, 1 / 2 scene cut (nothing built, the caller passes source P / N on)
     int pend_p_[NOUT] = {}, pend_cut_[NOUT] = {}, pend_head_ = 0, pend_n_ = 0;
+    // token_output: the device frame of the slot, registered or released only once out_ev_ has passed (a slot that built
+    // nothing keeps it for the next frame)
+    std::shared_ptr<mvc::DevFrame> dst_[NOUT];
+    bool token_out_ = false, started_ = false;
     CopyPool copy_pool_{ 4 };
     // copies the 3 code planes between packed (rows of row_bytes_, planes one after the other) and pitched host memory,
     // in pieces of rows over the copy pool; to_packed: planes -> packed
@@ -231,6 +237,45 @@ namespace SPLAT_NS
             memcpy(pl, pk, row_bytes_[c]);
         }
       });
+    }
+    // the format of the source and output pictures as device frames
+    MvCudaFrameFormat format() const
+    {
+      return { W, H, 3, cf_.bits == 8 ? 1 : 2, cf_.bits, 1 << p_.sub_w, 1 << p_.sub_h };
+    }
+    // a device frame of that format has its planes packed as in codes_, so the kernels can use it in place (else they
+    // start at multiples of 256 bytes, with gaps)
+    bool packed(const mvc::DevFrame &fr) const
+    {
+      const unsigned char *const base = static_cast<const unsigned char *>(fr.plane[0]);
+      return fr.plane[1] == base + packed_off_[1] && fr.plane[2] == base + packed_off_[2];
+    }
+    // the 3 planes of codes_ into a device frame (to_frame) or the frame's into codes_
+    bool copy_codes(const mvc::DevFrame &fr, bool to_frame)
+    {
+      bool ok = true;
+      for (int c = 0; c < 3 && ok; c++)
+      {
+        unsigned char *const pk = codes_ + packed_off_[c], *const pl = static_cast<unsigned char *>(fr.plane[c]);
+        ok = cudaMemcpyAsync(to_frame ? pl : pk, to_frame ? pk : pl, row_bytes_[c] * rows_[c], cudaMemcpyDeviceToDevice,
+               st_) == cudaSuccess;
+      }
+      return ok;
+    }
+    // the next slot of the staging ring with the host planes in it (packed as in codes_), once the device has left the
+    // slot's previous source; -1: GPU error
+    int stage(const void *const planes[3], const int pitch_bytes[3])
+    {
+      const int k = stage_next_;
+      stage_next_ = (k + 1) % NSTAGE;
+      if (wait(stage_ev_[k]))
+        return -1;
+      in_ring_[k].reset();
+      unsigned char *in[3];
+      for (int c = 0; c < 3; c++)
+        in[c] = const_cast<unsigned char *>(static_cast<const unsigned char *>(planes[c])); // read only (to_packed)
+      copy_planes(stage_[k], packed_off_, in, pitch_bytes, true);
+      return k;
     }
     bool external_ = false; // fields only from candidates()
     bool ok_ = false;
@@ -570,19 +615,12 @@ namespace SPLAT_NS
       Src s;
       if (!take_src(s))
         return -2;
-      // stage the codes (Y, U, V packed as in codes_), once the slot's previous upload has left it
-      const int k = stage_next_;
-      stage_next_ = (k + 1) % NSTAGE;
-      if (wait(stage_ev_[k]))
+      const int k = stage(planes, pitch_bytes);
+      if (k < 0)
       {
         spare_src_.push_back(s);
         return -2;
       }
-      in_ring_[k].reset();
-      unsigned char *in[3];
-      for (int c = 0; c < 3; c++)
-        in[c] = const_cast<unsigned char *>(static_cast<const unsigned char *>(planes[c])); // read only (to_packed)
-      copy_planes(stage_[k], packed_off_, in, pitch_bytes, true);
       cudaMemcpyAsync(codes_, stage_[k], code_bytes, cudaMemcpyHostToDevice, st_);
       cudaEventRecord(stage_ev_[k], st_);
       return ingest(q, s, codes_);
@@ -617,17 +655,11 @@ namespace SPLAT_NS
         ok = cudaStreamWaitEvent(st_, fr->up_done, 0) == cudaSuccess;
       else if (const cudaEvent_t made = mvc::mark_after(fr->seq))
         ok = cudaStreamWaitEvent(st_, made, 0) == cudaSuccess;
-      // planes packed as in codes_: the kernels read the frame itself; else (planes start at multiples of 256 bytes)
-      // its planes are copied into codes_
-      const unsigned char *plane[3];
-      for (int c = 0; c < 3; c++)
-        plane[c] = static_cast<const unsigned char *>(fr->plane[c]);
-      const void *codes = plane[0];
-      if (ok && (plane[1] != plane[0] + packed_off_[1] || plane[2] != plane[0] + packed_off_[2]))
+      // the kernels read the frame itself where they can, else its planes copied into codes_
+      const void *codes = fr->plane[0];
+      if (ok && !packed(*fr))
       {
-        for (int c = 0; c < 3 && ok; c++)
-          ok = cudaMemcpyAsync(codes_ + packed_off_[c], plane[c], row_bytes_[c] * rows_[c], cudaMemcpyDeviceToDevice,
-                 st_) == cudaSuccess;
+        ok = copy_codes(*fr, false);
         codes = codes_;
       }
       int rc = -2;
@@ -636,6 +668,48 @@ namespace SPLAT_NS
       else
         spare_src_.push_back(s);
       // after the kernels that read the frame (also those queued before an error)
+      if (cudaEventRecord(stage_ev_[k], st_) != cudaSuccess)
+        rc = -2;
+      return rc;
+    }
+
+    // source() by way of a new device frame, which is registered; with source q here already only the frame is made
+    int source_frame(int q, const void *const planes[3], const int pitch_bytes[3], unsigned long long producer, int frame,
+      MvCudaTokenHeader *out) override
+    {
+      if (!out)
+        return source(q, planes, pitch_bytes);
+      const bool here = src_.count(q) != 0;
+      Src s;
+      if (!here && !take_src(s))
+        return -2;
+      const std::shared_ptr<mvc::DevFrame> fr = mvc::frame_alloc(format(), true);
+      const int k = fr ? stage(planes, pitch_bytes) : -1;
+      if (k < 0)
+      {
+        if (!here)
+          spare_src_.push_back(s);
+        return -2;
+      }
+      in_ring_[k] = fr;
+      // packed as the staged codes: one copy, and the kernels read the frame; else as source() does, plus the planes
+      const bool in_place = packed(*fr);
+      void *const codes = in_place ? fr->plane[0] : codes_;
+      bool ok = cudaMemcpyAsync(codes, stage_[k], code_bytes, cudaMemcpyHostToDevice, st_) == cudaSuccess;
+      if (ok && !in_place)
+        ok = copy_codes(*fr, true);
+      // right behind the copy: the frame's consumers do not wait for the analysis
+      ok = ok && mvc::frame_written(*fr, st_);
+      if (ok)
+        mvc::frame_put(fr, producer, frame, *out);
+      int rc = ok ? 0 : -2;
+      if (!here)
+      {
+        if (ok)
+          rc = ingest(q, s, codes);
+        else
+          spare_src_.push_back(s);
+      }
       if (cudaEventRecord(stage_ev_[k], st_) != cudaSuccess)
         rc = -2;
       return rc;
@@ -694,20 +768,30 @@ namespace SPLAT_NS
     // fields of P = p and N = p + 1, the pair statistic (sums on the device, formula on the host: the one host wait per
     // frame), the build with the adjusted phase, the output codes and the download into page-locked memory
     // (frame_finish copies it out). At a scene cut nothing is built (frame_finish tells the caller to pass P or N on).
-    // With NOUT frames started already, the oldest is dropped.
+    // With NOUT frames started already, the oldest is dropped. With token_output the codes are made in a device frame of
+    // the slot and there is no download (frame_finish_token waits and registers it).
     int frame_start(int p, double d, double strength, double *d_adj) override
     {
+      started_ = true;
       if (pend_n_ == NOUT)
       {
-        const int rc = frame_finish(nullptr, nullptr);
+        const int rc = finish_oldest(nullptr, nullptr, nullptr);
         if (rc < 0)
           return rc;
       }
+      const int k = (pend_head_ + pend_n_) % NOUT;
+      void *codes_out = codes_;
+      if (token_out_)
+      {
+        if (!dst_[k] && !(dst_[k] = mvc::frame_alloc(format(), true)))
+          return -2;
+        if (packed(*dst_[k]))
+          codes_out = dst_[k]->plane[0];
+      }
       int cut = 0;
-      const int rc = build(p, d, strength, d_adj, codes_, cut);
+      const int rc = build(p, d, strength, d_adj, codes_out, cut);
       if (rc)
         return rc;
-      const int k = (pend_head_ + pend_n_) % NOUT;
       if (cut)
       {
         pend_p_[k] = p;
@@ -715,7 +799,10 @@ namespace SPLAT_NS
         pend_n_++;
         return 0;
       }
-      cudaMemcpyAsync(pout_[k], codes_, code_bytes, cudaMemcpyDeviceToHost, st_);
+      if (!token_out_)
+        cudaMemcpyAsync(pout_[k], codes_, code_bytes, cudaMemcpyDeviceToHost, st_);
+      else if (codes_out == codes_ && !copy_codes(*dst_[k], true))
+        return -2;
       cudaEventRecord(out_ev_[k], st_);
       if (cudaPeekAtLastError() != cudaSuccess)
         return -2;
@@ -725,8 +812,9 @@ namespace SPLAT_NS
       return 0;
     }
 
-    // the oldest started frame into out (null: dropped); 1 / 2 for a scene cut (out is not written)
-    int frame_finish(void *const out[3], const int out_pitch_bytes[3]) override
+    // the oldest started frame once the device has made it: its host copy into out (or null), its device frame (with
+    // token_output) into *made, or released when made is null; 1 / 2 for a scene cut (nothing is written)
+    int finish_oldest(void *const out[3], const int out_pitch_bytes[3], std::shared_ptr<mvc::DevFrame> *made)
     {
       if (!pend_n_)
         return -4;
@@ -747,8 +835,36 @@ namespace SPLAT_NS
           o[c] = static_cast<unsigned char *>(out[c]);
         copy_planes(pout_[k], packed_off_, o, out_pitch_bytes, false);
       }
+      if (made)
+        *made = std::move(dst_[k]);
+      else
+        dst_[k].reset();
       trim(fld_, p, spare_fld_);
       return 0;
+    }
+
+    int frame_finish(void *const out[3], const int out_pitch_bytes[3]) override
+    {
+      return token_out_ ? -4 : finish_oldest(out, out_pitch_bytes, nullptr);
+    }
+
+    int token_output() override
+    {
+      if (started_)
+        return -4;
+      token_out_ = true;
+      return 0;
+    }
+
+    int frame_finish_token(unsigned long long producer, int frame, MvCudaTokenHeader *out) override
+    {
+      if (!token_out_)
+        return -4;
+      std::shared_ptr<mvc::DevFrame> dst;
+      const int rc = finish_oldest(nullptr, nullptr, out ? &dst : nullptr);
+      if (!rc && out)
+        mvc::frame_put(dst, producer, frame, *out); // complete: the device has passed the slot's event
+      return rc;
     }
   };
 

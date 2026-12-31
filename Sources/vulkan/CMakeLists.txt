@@ -144,7 +144,7 @@ else()
   target_link_libraries(vk_splat_test PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
-# vk_splat_token_test <library>: SplatFps sources as device frames against the same sources in host memory
+# vk_splat_token_test <library>: SplatFps sources and outputs as device frames against the same in host memory
 add_executable(vk_splat_token_test tests/vk_splat_token_test.cpp)
 target_include_directories(vk_splat_token_test PRIVATE "${_cuda_dir}")
 set_target_properties(vk_splat_token_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)

@@ -800,6 +800,11 @@ MVCUDA_API int mvcuda_splat_ctx_source(void *ctx, int q, const void *const plane
 // picture again) and call again; mvcuda_token_pin it right after making it when other frames are made in between. Like
 // every call on a context, from one thread at a time (other threads may use the token functions meanwhile).
 MVCUDA_API int mvcuda_splat_ctx_source_token(void *ctx, int q, unsigned long long token);
+// mvcuda_splat_ctx_source that also hands out the source picture as a device frame of the context's format, registered
+// for producer / frame (as mvcuda_frame_upload does); *out is filled whenever 0 is returned, also when source q was
+// there already. Other consumers may use the token at once. out null: the same as mvcuda_splat_ctx_source.
+MVCUDA_API int mvcuda_splat_ctx_source_frame(void *ctx, int q, const void *const planes[3], const int pitch_bytes[3],
+  unsigned long long producer, int frame, MvCudaTokenHeader *out);
 // The in-between picture at phase d (0..1) between source pictures p and p + 1, as codes into host planes, in two
 // halves, so the caller can stage the next source picture while the device builds this frame. Needs the sources p - 1
 // (when p > 0) .. p + 2 (-4 when one is missing). d_adj (or null): the phase after the temporal fallback (strength:
@@ -809,6 +814,14 @@ MVCUDA_API int mvcuda_splat_ctx_source_token(void *ctx, int q, unsigned long lon
 // mvcuda_splat_ctx_source may be called in between, and a second frame may be started before the first is finished
 // (the device builds it while the caller hands on the first; a third start drops the oldest); frame_finish without a
 // started frame returns -4.
+// Output as device frames: after mvcuda_splat_ctx_token_output (before the first frame_start, -4 later) the started
+// frames are built into device frames of the context's format and are not copied to the host; they are finished with
+// mvcuda_splat_ctx_frame_finish_token (frame_finish returns -4, as frame_finish_token does without token_output). It
+// waits like frame_finish, registers the frame for producer / frame and fills *out (out null: dropped); at a scene cut it
+// returns 1 / 2 and leaves *out alone.
+MVCUDA_API int mvcuda_splat_ctx_token_output(void *ctx);
+MVCUDA_API int mvcuda_splat_ctx_frame_finish_token(void *ctx, unsigned long long producer, int frame,
+  MvCudaTokenHeader *out);
 MVCUDA_API int mvcuda_splat_ctx_frame_start(void *ctx, int p, double d, double strength, double *d_adj);
 MVCUDA_API int mvcuda_splat_ctx_frame_finish(void *ctx, void *const out[3], const int out_pitch_bytes[3]);
 // External vector sources (candidate clips): after mvcuda_splat_ctx_external (before the first source) the context runs

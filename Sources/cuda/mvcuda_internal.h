@@ -237,6 +237,10 @@ namespace mvc
   void frame_layout(const MvCudaFrameFormat &f, size_t off[4], size_t *total);
   bool valid_any_format(const MvCudaFrameFormat &f); // what frame_alloc takes: also the formats of MVCUDA_FMT_*
   void frame_put(const std::shared_ptr<DevFrame> &fr, unsigned long long producer, int frame, MvCudaTokenHeader &out);
+  // a new frame (frame_alloc(f, true)) that stream s fills: call it behind the last command on s that writes the frame and
+  // before frame_put; consumers then wait for that point of s, without a host wait. False: s has been waited for instead
+  // and the frame must not be registered
+  bool frame_written(DevFrame &fr, cudaStream_t s);
   // mvcuda_frame_run with the frames themselves: fn(stream, inputs, output or nullptr)
   int frame_run(const unsigned long long *in_tokens, int n_in, const MvCudaFrameFormat *out_fmt, unsigned long long producer,
     int frame, const std::function<int(cudaStream_t, const DevFrame *const *, const DevFrame *)> &fn, MvCudaTokenHeader *out);
