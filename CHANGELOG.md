@@ -1,5 +1,7 @@
 Change log
 - Unreleased (GPU, review fixes)
+  - Mod: UConvert / UConvertClip: the option frc_8bit is removed. Deinterlacing and frame-rate conversion always run at
+    the source bit depth (32-bit float at 16 bit). A script that passes frc_8bit must drop that argument.
   - Mod: the CUDA reference build of the GPU library (mvtools_cuda) and its switches are removed: the environment
     variable MVTOOLS_GPU_BACKEND is no longer read, and the CMake options MVTOOLS_CUDA and MVTOOLS_CUDA_ARCH_SET are
     gone. mvtools_gpu (Vulkan) is the one GPU library. Internal code clean-up without output change.

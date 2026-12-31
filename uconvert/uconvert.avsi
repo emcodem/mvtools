@@ -94,8 +94,7 @@ global uc_gpu_threads = 10
 
 function UConvert(string file, int out_h, int out_w, string "out_interlace", int "out_rate_nom", int "out_rate_den",
 \                 string "source", string "cachedir", string "scan_in", int "sar_num", int "sar_den",
-\                 int "out_sar_num", int "out_sar_den", string "aspect_mode", bool "frc_8bit", int "threads",
-\                 bool "gpu")
+\                 int "out_sar_num", int "out_sar_den", string "aspect_mode", int "threads", bool "gpu")
 {
     threads = Default(threads, -1)
     c = uc_Source(file, source, cachedir)
@@ -106,7 +105,7 @@ function UConvert(string file, int out_h, int out_w, string "out_interlace", int
     threads = threads < 0 && Default(gpu, uc_gpu_default) ? uc_gpu_threads : threads
     return UConvertClip(c, out_h, out_w, out_interlace, out_rate_nom, out_rate_den, scan_in=scan_in,
     \                   sar_num=sar_num, sar_den=sar_den, out_sar_num=out_sar_num, out_sar_den=out_sar_den,
-    \                   aspect_mode=aspect_mode, frc_8bit=frc_8bit, threads=threads, gpu=gpu)
+    \                   aspect_mode=aspect_mode, threads=threads, gpu=gpu)
 }
 
 
@@ -124,7 +123,7 @@ function UConvert(string file, int out_h, int out_w, string "out_interlace", int
 # in front of it instead, with Prefetch(1) after it and at the end (each stage in its own thread).
 function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int "out_rate_nom", int "out_rate_den",
 \                     string "scan_in", int "sar_num", int "sar_den", int "out_sar_num", int "out_sar_den",
-\                     string "aspect_mode", bool "frc_8bit", int "threads", bool "gpu")
+\                     string "aspect_mode", int "threads", bool "gpu")
 {
     threads = Default(threads, 0)
     gpu = Default(gpu, uc_gpu_default)
@@ -136,7 +135,6 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
     aspect_mode = LCase(Default(aspect_mode, "pillar"))
     Assert(aspect_mode == "pillar" || aspect_mode == "crop" || aspect_mode == "stretch",
     \      "UConvert: aspect_mode must be 'pillar', 'crop' or 'stretch'")
-    frc_8bit = Default(frc_8bit, false)
 
     # ---- display window (MxfSource: MxfDisplayLeft/Top/Width/Height, set only when the MXF picture descriptor's
     # display rectangle is smaller than the frame, e.g. the 32 VBI lines of D-10 720x608): cropped to it, so the
@@ -227,7 +225,7 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
     passthrough = !spatial && uc_Same(float(c.FrameRateNumerator) / c.FrameRateDenominator,
     \             float(out_rate_nom) / out_rate_den) && scan == (i_out ? oi : "p")
     threads = threads_auto ? (gpu ? (i_in ? uc_gpu_threads : frc == "mc" ? 1 : 0) : 3) : threads
-    wbits = frc_8bit ? 8 : bits == 32 ? 16 : bits   # bit depth for deinterlacing and MC frame-rate conversion
+    wbits = bits == 32 ? 16 : bits   # bit depth for deinterlacing and MC frame-rate conversion
     uc_MemNeed(c, out_w, out_h, threads)
 
     # ---- execute

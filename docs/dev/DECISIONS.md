@@ -121,7 +121,8 @@ Measurements: profile\frcspeed (a1-a8).
 ## D18. UConvert: deinterlacing and frame-rate conversion keep the source bit depth (2026-12-13, decided)
 
 `frc_8bit` defaults to false: 10 to 16-bit sources are deinterlaced and converted at their own bit depth (32-bit float
-at 16 bit), and 8-bit stays 8-bit. `frc_8bit=true` remains as the faster, coarser option. On an RTX 4060 Ti, a 10-bit
+at 16 bit), and 8-bit stays 8-bit. `frc_8bit=true` remained as the faster, coarser option until 2026-12-31, when the
+option was removed (decided by the user during the work on the GPU chain without downloads). On an RTX 4060 Ti, a 10-bit
 HD chain 29.97i -> 25i costs about 19 % more GPU time than with 8 bit.
 
 ## D17. Downloads go through the staging buffer; no import of AviSynth frame memory (2026-12-12, decided)

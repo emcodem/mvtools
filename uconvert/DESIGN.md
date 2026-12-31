@@ -171,8 +171,8 @@ halfup 42.7 / 49.0 / 46.5 dB, stock 42.6 / 48.6 / 46.5 dB, alch 37.6 / 40.8 / 43
   greyscale interlacing, the output); there a `CudaDownload()` is inserted. CudaConvolution reads token frames itself.
 - The GPU chain stops with an error when no usable NVIDIA GPU is found. Single stages without a GPU path for a format
   (e.g. greyscale or alpha in QTGMC) run on the CPU with the same result (`cuda_cpu_fallback`).
-- Deinterlacing and MC frame-rate conversion keep the source bit depth by default (`frc_8bit=false`; 32-bit float:
-  16 bit); `frc_8bit=true` runs them in 8 bit and converts back to the input bit depth afterwards (faster, coarser).
+- Deinterlacing and MC frame-rate conversion keep the source bit depth (32-bit float: 16 bit, converted back to float
+  afterwards).
 - Interlace step: CudaConvolution's built-in preset `balanced`. The preset holds one filter set per scale factor (input
   size / output size): factor 1 (same size) is a 9-tap vertical low-pass filter and no horizontal filter; factors 2..8
   downscale and filter in one step (e.g. factor 2: 31 taps horizontal, 17 vertical). Except on the one-step path above
@@ -199,8 +199,8 @@ All verified bit-exact as round trips (`tests/run_tests.py exact_`):
 - 4:1:1 -> 4:4:4 by sample duplication, back by taking every 4th sample (MVTools crashes on 4:1:1).
 - Alpha: deinterlaced as a separate luma clip; the frame-rate conversion compensates it with the picture's motion
   vectors; scaling and the interlace filter process it directly.
-- Float (32 bit) cannot go through QTGMC / MVTools: by default (`frc_8bit=false`) deinterlacing and frame-rate conversion
-  run in 16 bit. ffmpeg cannot read float output from AviSynth.
+- Float (32 bit) cannot go through QTGMC / MVTools: deinterlacing and frame-rate conversion run in 16 bit. ffmpeg
+  cannot read float output from AviSynth.
 
 ## Threading
 
