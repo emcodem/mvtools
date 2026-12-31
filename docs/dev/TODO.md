@@ -10,7 +10,7 @@ Where else open work is kept (nowhere else):
 
 Rules: delete an item when it is done (the commit message says what was done; old versions are in git history);
 **User** = needs a decision by the user, collected in the section "Decisions for the user" at the end. Direction since
-2026-12-13: Vulkan is the default backend; the CUDA library is a local reference build (no new CUDA-only work); the
+2026-12-13: Vulkan is the default backend (the CUDA build is removed since 2026-12-31, DECISIONS.md D26); the
 NVIDIA-only hardware paths (NVOFA / NVENC) are in mvtools_nvhw. Cleaned up 2026-12-11 and 2026-12-15 (the version before is at fe4773d).
 
 ## Next
@@ -23,7 +23,7 @@ NVIDIA-only hardware paths (NVOFA / NVENC) are in mvtools_nvhw. Cleaned up 2026-
   report to NVIDIA (needs a small test program, and test runs that provoke resets). Never measured: the longest single
   submission per filter on slow cards (GT 1030, Intel iGPU) against the 2 s Windows GPU timeout.
 - **Vulkan default: remaining open points** (the 2026-12-11 top-priority item is done: since 2026-12-13 Vulkan is the
-  default backend for every GPU, mvtools_cuda is a local reference build only, NVOFA / NVENC run through mvtools_nvhw,
+  default backend for every GPU, NVOFA / NVENC run through mvtools_nvhw,
   see DECISIONS.md D20; the history of the Vulkan speed work is in git, e.g. the version of this file at ef56e92):
   - NVOFA with timeline semaphores (nvhw v2): v1 orders the NVOFA copies from the host; a semaphore pair per pooled slot
     lets the submitter thread stay off host waits. The same for VapourSynth GPU clips: they wait on the host today, so in
@@ -31,8 +31,7 @@ NVIDIA-only hardware paths (NVOFA / NVENC) are in mvtools_nvhw. Cleaned up 2026-
     much faster with it).
   - Linux: run mvtools_nvhw (file-descriptor exchange path) on a machine with an NVIDIA card; the path builds and the
     layer is written, but no Linux run has been made.
-  - Not measured since the switch: Turing (also the cooperative launch on Pascal / old drivers of the CUDA reference
-    build); AMD.
+  - Not measured since the switch: Turing; AMD.
   - Vulkan queues: default 6 (887365c). Not measured: QTGMC alone at 2 vs 6 queues (steady-state bench422 QTGMC Fast
     HD), Intel iGPU at 6 queues, long runs at 6 queues.
 - **GPU chain limited per frame on the host side** (first measured 2026-12-02: McDegrainSharp-style CudaMSuper +
@@ -42,7 +41,7 @@ NVIDIA-only hardware paths (NVOFA / NVENC) are in mvtools_nvhw. Cleaned up 2026-
   1080p 8-bit from RAM at 161-184 fps without Prefetch and 432-490 fps with Prefetch(8) (CUDA / Vulkan). Left (host
   profile 2026-12-05, profile\mcds\ap\stages\RESULTS.md): frame upload / download memcpy (~21-27 % of host time),
   vectors parsed on the host, lock / GPU waits, a driver thread busy with the 6 Vulkan queues; Intel iGPU not
-  re-measured. Related: the UConvert chain gap Vulkan vs CUDA (-11 %, 2026-12-10) is outside SplatFps.
+  re-measured.
 - **Rare md5 flips of DTL's scripts on the BM3D side branch** (also without MC): first check whether the script hashes
   GPU frames without CudaDownload. That was the cause of the run-to-run md5 change of a small CudaMSuper /
   CudaMAnalyse / CudaMDegrain1 chain (2026-12-08): 12 of 12 runs identical with CudaDownload.
@@ -60,7 +59,7 @@ NVIDIA-only hardware paths (NVOFA / NVENC) are in mvtools_nvhw. Cleaned up 2026-
   point at old builds: set the DLL folder to the current build first, run inside the GPU lock. HAGS off is not
   supported (user 2026-12-05).
 - **GpuDevice / GpuDeviceList** (API 38; VapourSynth tested 2026-12-09, behaves as gpu.md says): not tested on a
-  machine with two NVIDIA GPUs (ambiguous names, CUDA vs Vulkan device numbers). Optional: a native VapourSynth
+  machine with two NVIDIA GPUs (ambiguous names). Optional: a native VapourSynth
   function so GpuDeviceList returns a list (a VSMap cannot hold a list of dicts) and GpuDevice takes a number.
 
 ## Motion search on the GPU
@@ -83,11 +82,11 @@ DTL_COMMENTS_TODO.md.
   - trymany=false: whether luma-only 10-bit is still 1-3 % slower than before c37744f (per-candidate loop): not
     re-measured.
   Gate of every change: deterministic run to run, quality against MAnalyse at the same settings (no visible loss),
-  speed (Vulkan first); CUDA == Vulkan md5 kept where cheap, else ask the user before accepting a drift.
+  speed.
 - **Odd plane sizes** (gispos doom9 #57): not ours: a frame-0 GetFrame error crashes FFAStrans' ffmpeg (its AviSynth
   demuxer passes a NULL frame to avs_get_frame_props_ro). The won't-fix list is Documentation/known_issues.md.
 - **Vulkan CudaMAnalyse `meander=true` differs from the CPU** at YV12 528x576 8 bit pel 4, blksize 8 overlap 4
-  chroma=true, isb=false (md5 8A439ECD6F7C vs CPU 5A16D718222B; CUDA = CPU; same before and after 93ce504). The odd
+  chroma=true, isb=false (md5 8A439ECD6F7C vs CPU 5A16D718222B; same before and after 93ce504). The odd
   sizes (526x574 etc.) and pel 1 / 2 match. Case `D_YV12_b8_528x576_p4_vecm_gpu` in profile\oddsize\run_matrix.ps1
   (results res_new_vk.csv). Find the cause and how many vectors differ; if an exact fix is a hassle, ask the user
   whether the drift is acceptable (then correct gpu.md, which promises CPU = Vulkan output).
@@ -98,11 +97,7 @@ DTL_COMMENTS_TODO.md.
   filter and reason, and how many frames that is; then ask the user whether such counts are acceptable or need the
   fallback flag (log: profile\srcbuf\tsb\logs\d23ref\predclip_dtl_predfb_*.txt). The GPU wide bad-vector search
   was built and not merged (EXPERIMENTS.md E8).
-- **CudaMAnalyse slice search, follow-ups of DECISIONS.md D23** (handoff profile\slices\HANDOFF.md): (1b leftovers: the
-  dead `WF` template branches and the unused wide bad-vector search in search_fix.slang, the dead fixed-plan (G = 0)
-  branches in search_wave.slang `wave_body`; removing them made k_sfix_e8_u8 about 5 % slower on the 5090 (Dancers UHD,
-  blksize 32 / overlap 16, 2026-12-23), likely the driver's code for the flatter loop: remove only with SASS /
-  register checks and an A/B); (2, fewer slice entry points, stopped: EXPERIMENTS.md E7);
+- **CudaMAnalyse slice search, follow-ups of DECISIONS.md D23** (handoff profile\slices\HANDOFF.md): (2, fewer slice entry points, stopped: EXPERIMENTS.md E7);
   (3, the wide bad-vector search on the GPU: built, +3 % at most on the 4060 Ti, +21 % at UHD on the 5090, not
   merged: EXPERIMENTS.md E8).
 - Vulkan host cost per recorded launch (~23 us: arguments, vk_prepare, staged tables) matters at high frame rates
@@ -144,7 +139,7 @@ DTL_COMMENTS_TODO.md.
   deinterlace + SplatFps chain): 4 of 4 runs hit the timeout (120-300 s; progress stopped at output frame 4 and 17), one
   of them without the kernel profiler. The package of 2026-12-13 (cce85da) did the same (stopped at frame 50), so it is
   not new. GPU load 98 % during one stall, no driver event; `threads=10` (the default) ran every time, HD not affected.
-  Not known: hang or extreme slowness, and whether the RTX 5090 or the CUDA reference build shows it. First step: let
+  Not known: hang or extreme slowness, and whether the RTX 5090 shows it. First step: let
   one run go on for 30 minutes with progress logged, then the stacks of the stuck process. Data:
   profile\frcspeed\s0\REPORT.md ("Problems met"), box.log there.
 - UConvert's GPU chain converts frame rates with CudaSplatFps; the motion-compensated route (MBlockFps) is left only
@@ -169,8 +164,8 @@ Speed steps: todo_performance.md.
   exact copy of P (Dancers frame 347 == 346). Fix: a one-sided field for the last picture (mirror of the `single` path
   at the clip start), mark it `Built`; CPU exact / fast and GPU alike, plus a parity case on a short clip.
 - SplatFps exact on Vulkan: `CudaSplatFps(exact = true)` differs from the CPU by one code on about 0.1-0.3 % of the
-  samples (CUDA reference build: bit-identical). Fix: correctly rounded div / sqrt / exp helpers in the exact kernels
-  (about a day; call sites in `mvc_splat_kernels.slang` / `splat_pcorr.slang`, `exp_exact` in `mvc_common.slang`), then
+  samples. Fix: correctly rounded div / sqrt / exp helpers in the exact kernels
+  (about a day; call sites in `mvc_splat_kernels.slang` / `splat_pcorr.slang`, helpers in `mvc_common.slang`), then
   add `splatfps/test/check_avs.py` to release_check.
 - GPU fast is not deterministic run to run: float atomicAdd splats of `k_splat` add in a varying order (0.0002 % of
   samples, each by 1 at 10 bit). Fix (fixed-point atomics, todo_performance.md step 6) or document; until then parity
@@ -233,8 +228,6 @@ Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Nex
   8 threads, RTX 5090: GPU clip about 820, CPU clip about 890, AviSynth+ Prefetch(8) about 980 fps (2026-12-27, after the fix for
   planes far apart). Likely, not proven: threads wait for the partner direction's search (about 1.4 of 8) and in
   VapourSynth's waitGPUFrame (about 1). CPU clips whose planes are more than 4 GB apart are still copied (rare).
-- `search_wave.slang` (cooperative launch, not reachable on Vulkan) still has the read before the plane at levels one block
-  high or wide without padding; the slice kernels are fixed (2026-12-27). Needed if that kernel is ever used again.
 - Filters that keep a state (CudaBM3D, CudaMDegrain3D, SplatFps, MAnalyse temporal) still fetch missing frames inside a
   call and can stand still under a very small `core.max_vram_cache_size` / `core.max_cache_size` (CudaBM3D
   at 1080p: 256 MB / 64 MB). They would have to fetch all inputs before they touch their state.
@@ -263,7 +256,7 @@ Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Nex
   (VRAM soak, teardown with frames in flight, TDR / watchdog on a busy desktop GPU).
 - Benchmark results do not say which build made them (2026-12-13: a user's RTX 5050 UConvert result could only be
   matched to its package by the zip's sha256). Plan: the build writes the git commit and release tag into
-  mvtools_gpu.dll and mvtools_cuda.dll, and both report them in the `mvtools GPU devices:` line; the UConvert bench
+  mvtools_gpu.dll, which reports them in the `mvtools GPU devices:` line; the UConvert bench
   (and the other benches) record `build: {commit, tag, dll md5}` in every result; a save script files results under
   `profile\bench_archive\<bench>\<commit-or-tag>\` and keeps an `index.csv` (bench, commit, tag, GPU, date, fps per
   stage).
@@ -283,13 +276,6 @@ Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Nex
   priority: the 14.4x pin stays until a fixed toolset is out; to build with 14.52 before that, move the ~40 other
   nested std::min / std::max sites in Sources/ to a by-value clamp first (repro: profile\msvc1452, outside git).
 
-- Release build critical path (2026-12-10): `search_fix`'s CUDA slangc is one process for the whole module and ends
-  last (~1400-1500 s of a ~1550 s fresh build). Split it into parallel `-entry` jobs (as the Vulkan SPIR-V build).
-- Left over from the port clean-up: port `k_prz_average` (built-in zero predictor average, CUDA only, Vulkan computes
-  those frames on the CPU) to Slang, then drop the `<<<` rewrite of `Sources/vulkan/tools/cuda_host_only.py` and rename
-  `mvg::hand_kernel_missing`; one host compile of the launcher units instead of the `_8` / `_16` pair.
-- cudafilters: a common base class for the ~12 filters with a CPU twin (producer registration, regeneration, fallback,
-  about 150 to 200 lines less); no change for users.
 - splatfps has its own copy of the GPU library loader and the VapourSynth stubs: move it to `Sources/cuda/gpu_input.h`,
   which mvtools2, cudafilters and nvencmv share.
 - Vulkan library exception safety: a catch-all over the `mvcuda_*` entries of the shared C layer (`Sources/cuda`);
@@ -304,13 +290,48 @@ Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Nex
   now destroyed by their release). Contract question: wait for running calls, or document "close only when idle".
 - SplatFps code duplication (not a bug, both agree today): the backward-set selection exists on the CPU and the GPU
   side, and the candidate-sets -> fields tail exists three times. Merge in its own clean-up commit with the stage tests.
-- Two different copies of mvtools_cuda.dll in one process (cudafilters and mvtools2 from different folders) hang
-  instead of failing cleanly.
 - Upstream's `mvtools.vcxproj` builds mvtools2.dll but is not part of any test run; CMake stays the tested build.
 - Not tested: Clang, aarch64.
 
+## Left by the clean-up of 2026-12-31
+
+- `cudaconvolution`: `token_interop` still has a branch and a flag for the removed CUDA library (after the open branch
+  for that folder is merged).
+- The entry points of `bm3d2.slang` can become macro lines like those of `gnsearch1.slang` (after the open branch for
+  that file is merged).
+- At the next API version: remove `mvcuda_lut2_create` and the five `mvcuda_splat_*_host` stage entries (no caller),
+  check `mvcuda_recalc_host` / `_analyse_host` / `_flow_host` / `_flow_token_host` (exported, no caller), and decide on
+  the predictor-clip fields of classic CudaMAnalyse (`pr_token`, `prz_*`, `bad_range`, `pr_adj` are no longer read by
+  the library; `MVCUDA_FEAT_ANALYSE_PRED` is never reported; the plugin side in `MVAnalyse.cpp` is still there).
+- SplatFps fast variant: `band2` is always false there, so a block of `mvcuda_splat_ctx.inl` and two fast kernels are
+  unused.
+- `mvcuda_frames.cpp`: `Release::keep` and the `!r.p` branch of `release_now` are dead; check whether a pipeline
+  operation can read a device super frame without holding it.
+- `mvc::device_select` is declared without a definition; `device_choice().count` may be unread; `cuda_runtime.h` no
+  longer needs `<cstring>` itself.
+- `FixArgs` (host and Slang) still has the fields of the removed wavefront search; `search_fix.slang` still has the
+  generic parameter `WF` (always 0), the band walker (`BR` never passed) and the unused wide bad-vector search. Removing
+  them changes the compiled kernels (an earlier removal made `k_sfix_e8_u8` about 5 % slower on the 5090, Dancers UHD,
+  blksize 32 / overlap 16, 2026-12-23): only with SASS / register checks and an A/B.
+- `nnedi3.slang`: `has_dp2a()` returns false always; removing it changed one compiled kernel.
+- About 470 fixed-parameter entry points of `gnsearch1.slang` are never compiled by the build (the general kernels run
+  them), now one line each.
+- Bug (older than the clean-up): `CudaUpload().CudaSplatFps(...)` is accepted when the script loads and fails later in
+  `CudaDownload` ("a GPU token of another format").
+- The exchange-layer functions that only `vk_ext_test` uses (`mvg_vk_ext.cpp`).
+- cudafilters: `CudaPlanes` and `CudaMerge` could use the token-filter base class if `GetFrame` could be overridden.
+- Small Slang leftovers: the `G1G_` prefix of `gnsearch1.slang` covers more than the general entry points; its groups of
+  two entry points could use the `G1K_*` macros too; `MT_COPY_A` (kobs) is unused; `f64_add_soft` has one caller.
+- Not built after the clean-up: Linux (also `build_linux.sh` itself and the VapourSynth entry helper there).
+- Test, bench and packaging scripts that still have options for the removed CUDA library: `splatfps/test/`
+  (`check_cuda.py`, `check_motion.py`, `fastcmp.py`, `run_suite.py`, `stage_inputs.py`), `uconvert/build_dist.py`,
+  `uconvert/bench/bench_uconvert.ps1` (`-Backend`; `cuda` now runs Vulkan under that label), `vsbridge/test/`
+  (`cf_chains.py`, `cf_chains.md5`, `compare.py`, `mt_tables.py`), `cudaconvolution/tools/` (`package.ps1`,
+  `bench/*.ps1`), `cudaconvolution/tests/` (`test_avisynth.cpp`, `vs_compare.py`); `build_windows.ps1` still accepts
+  `-NoCuda` (no effect).
+
 ## Speed ideas, not planned
-- Token budget grows on one late hit (`budget_on_hit`, mvcuda_frames.cu): with Prefetch(4) QTGMC HD swings 506..950 MB
+- Token budget grows on one late hit (`budget_on_hit`, mvcuda_frames.cpp): with Prefetch(4) QTGMC HD swings 506..950 MB
   run to run (Prefetch(1) is stable at 506 MB), and the budget never shrinks. Grow only after N hits over the 80 % line
   in one BUDGET_WINDOW (median distance x 1.5, as misses do); gate: no extra regenerations in QTGMC Slower / Placebo HD.
 
@@ -379,7 +400,7 @@ CUDA-only ones (marked) are frozen.
 
 ## Barriers around `freq` in the global-vector step (found 2026-12-30)
 
-`glob_estimate` (search_fix.slang) and `w_glob_estimate` (search_wave.slang) clear, count and read the storage buffer `freq` with
+`glob_estimate` (search_fix.slang) clears, count and read the storage buffer `freq` with
 `GroupMemoryBarrierWithGroupSync` in between, which formally orders only group-shared memory. `pay` between the rows is the same case. No
 wrong output seen, and it does not explain the wrong global vectors on an AMD driver. First step: `AllMemoryBarrierWithGroupSync` at
 these places, output md5-identical, speed of the search on the 5090 and the 4060 unchanged.

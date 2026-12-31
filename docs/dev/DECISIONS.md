@@ -6,6 +6,13 @@ done, `ARCHITECTURE.md` summarises the design; this file is the short
 list of choices that later work must respect or consciously revisit. Status: **decided**, **open** (needs a decision),
 **superseded** (with a pointer).
 
+## D26. The CUDA reference build is removed (2026-12-31, decided)
+
+Decision of the user: the local CUDA build of the GPU library (`mvtools_cuda`, `MVTOOLS_CUDA`, `MVTOOLS_CUDA_ARCH_SET`,
+`MVTOOLS_GPU_BACKEND`) and the code only it used are removed; the last commit that has it is tag `cuda-reference-last`.
+From now on the Vulkan output is the only GPU reference (the CPU filters stay the reference for exactness).
+Rules out: comparisons against a CUDA build of current code, and new CUDA code.
+
 ## D25. A separate, small interface for plugins of other authors (2026-12-27, version 0.3 for trial)
 
 The user wants external plugins that work on mvtools' GPU frames and do not break with every release.
@@ -74,6 +81,8 @@ QTGMC built on a cheaper search. Faster deinterlacing goes through the shared se
 faster fused output chain from branch `fixed-deint`).
 
 ## D20. Vulkan is the default backend; mvtools_cuda is a local reference build; mvtools_nvhw for NVOFA / NVENC (2026-12-13, decided)
+
+(The local CUDA reference build is superseded by D26.)
 
 - Vulkan (mvtools_gpu) is the default GPU backend for every GPU, NVIDIA included. The full CUDA library (643 MB, long
   build, needs the CUDA toolkit) is no longer shipped; `MVTOOLS_CUDA=ON` (`-CudaReference`, `CUDA_REFERENCE=1`) builds it
@@ -159,6 +168,8 @@ safety fix.
 
 ## D13. One Slang source per GPU kernel (2026-11-28 .. 11-29, decided)
 
+(The CUDA build of the kernels is superseded by D26.)
+
 Every GPU kernel is written once in Slang and compiled to CUDA at build time (slangc, pinned version); the hand-written
 CUDA kernels were deleted module by module once the Slang form gave the same output and ran within a few per cent of
 the hand kernel. Reason: one code base for CUDA and other GPU APIs (Vulkan backend experimental, `MVTOOLS_VULKAN`, not
@@ -191,6 +202,8 @@ The user agreed to split SplatFps (agreed order: this split, sizes / formats, fa
 - Open (user): exporting our fields as MVTools vector clips (lossy) for MFlowFps and friends.
 
 ## D11. Hardware target: compute capability 6.0 and newer; mvtools_cuda is built with CUDA 12 only (2026-11-01, decided)
+
+(Superseded by D26.)
 
 **Decision.** mvtools_cuda runs on compute capability 6.0 and newer (GTX 10xx / Pascal, Volta, RTX 20xx .. 50xx). The
 instructions that need newer devices (cp.async: 8.0; ld.acquire / st.release, `__nanosleep`: 7.0)

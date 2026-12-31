@@ -10,59 +10,47 @@ reference .md files (links to online resources are fine).
 
 - `mvtools2.dll` / `libmvtools2.so`: the mvtools filters; the GPU versions are separate names (CudaMSuper, CudaMAnalyse,
   CudaMRecalculate, CudaMCompensate, CudaMDegrain1..6 / N, CudaMFlowFps; same parameters, D8); M* are pure CPU.
-- `mvtools_gpu.dll` / `libmvtools_gpu.so`: the default GPU library (Vulkan 1.3): every GPU kernel (written in Slang,
-  compiled to SPIR-V at build time; see "Kernels in Slang"), the device frame registry. `mvtools_cuda.dll` is the same
-  kernels compiled to CUDA, a local reference build (`MVTOOLS_CUDA=ON`), not shipped. The text below says "mvtools_cuda"
-  where it describes the shared C API and the CUDA build; `mvtools_nvhw` carries NVOFA / NVENC (section below). C API in
-  `Sources/cuda/mvcuda.h` (no CUDA types in the plugins), static CUDA runtime (only the driver is needed). Loaded at run
-  time; missing library, no device (cc < 6) or an API mismatch = the Cuda* filters cannot run (creation error, or the
+- `mvtools_gpu.dll` / `libmvtools_gpu.so`: the GPU library (Vulkan 1.3): every GPU kernel (written in Slang, compiled
+  to SPIR-V at build time; see "Kernels in Slang"), the device frame registry. Its host code is `Sources/cuda`
+  (ordinary C++; the folder and the `mvcuda_` / `cuda...` names keep their history), its Vulkan backend
+  `Sources/vulkan`; `mvtools_nvhw` carries NVOFA / NVENC (section below). C API in `Sources/cuda/mvcuda.h`. Loaded at
+  run time; missing library, no usable device or an API mismatch = the Cuda* filters cannot run (creation error, or the
   CPU path with `cuda_cpu_fallback`).
 - `cudafilters.dll` (GPL): every GPU filter that is not mvtools (CudaUpload / CudaDownload, Bob, TemporalSoften, Merge*,
-  resizers, RemoveGrain, a mt_* subset, CudaNNEDI3, fused QTGMC stages, CudaNVOFAnalyse). Loads mvtools_cuda the same
+  resizers, RemoveGrain, a mt_* subset, CudaNNEDI3, fused QTGMC stages, CudaNVOFAnalyse). Loads mvtools_gpu the same
   way, so mvtools2 stays a drop-in without it. All three must sit in one folder: one registry per library instance.
 - `avstp.dll`: thread pool. With it the CPU search runs in `min(threads, 64, blkY / 4)` slices, which changes vectors at
   slice borders; the GPU uses the same count. Without a pool (VapourSynth, Linux) CPU and GPU use 1 slice.
 - `mvtools_vsbridge`: AviSynth+ API shim for VapourSynth (below).
 - **Library API version** (`MVCUDA_API_VERSION`, now 49) is checked at load; every bump needs all DLLs from one build.
 
-## Kernels in Slang (`Sources/slang`, `cudaconvolution/src/slang`; DECISIONS.md D13)
+## Kernels in Slang (`Sources/slang`; DECISIONS.md D13)
 
-- Every kernel has one Slang source; the hand-written CUDA kernels were deleted after each Slang module matched them
-  (same output, kernel time within a few per cent). slangc turns each `<module>.slang` into `<module>_slang.cu` in the
-  build folder; shared code sits in `mvc_*.slang` modules (imported, not compiled alone). The generated source is
-  included by one launcher `.cu` per module (`Sources/cuda/mvcuda_*_slang.cu`), after `mvg.h`.
-- `mvg` (`Sources/cuda/mvg.h`) is the launch layer: a kernel, a grid, a block, a stream and an argument list in the
-  order of the entry point's parameters (`Args::ro / rw / val / tab / block`). On CUDA a dispatch is one
-  `cudaLaunchKernel` (no extra cost; buffer parameters are plain device pointers, `SLANG_CUDA_STRUCTURED_BUFFER_NO_COUNT`).
-  The same sources also compile to SPIR-V for an experimental Vulkan backend (`Sources/vulkan`, `MVTOOLS_VULKAN`, default
-  off, not shipped): buffers become bindings / device addresses, plain values a push-constant block.
-- CUDA-only code paths inside a Slang source use `__target_switch` (warp intrinsics without Slang's mask tracking,
-  64-bit sums, tensor-core NNEDI3); other targets get portable forms with the same results.
+- Every kernel has one Slang source; shared code sits in `mvc_*.slang` modules (imported, not compiled alone). The
+  kernel files are listed in `MVTOOLS_VULKAN_SLANG` (`Sources/vulkan/CMakeLists.txt`), those of exact variants also in
+  `MVTOOLS_VULKAN_PRECISE` (no a * b + c contraction). Many entry points that differ only in generic arguments are one
+  macro line each.
+- `mvg` (`Sources/cuda/mvg.h`) is the launch layer: a kernel (found by its entry-point name), a grid, a block, a stream
+  and an argument list in the order of the entry point's parameters (`Args::ro / rw / val / tab / block`). Buffers
+  become bindings / device addresses, plain values a push-constant block. The launchers of a module are
+  `Sources/cuda/mvcuda_*_slang.cpp`. The host code uses CUDA-runtime names, which `Sources/vulkan/compat` maps to the
+  Vulkan backend (`mvg_vk.cpp`).
 - `slangc` is needed at build time only (`cmake/MvtoolsSlang.cmake`: `SLANGC_EXECUTABLE`, `SLANG_DIR`, the PATH, else the
   pinned release is downloaded and hash-checked); the kernels are tested with the pinned version.
-- Build dependencies: every slangc step writes a depfile (`-depfile`; CMake `DEPFILE` with Ninja / Makefiles), so a
-  change to a `.slang` file rebuilds only the modules that import or include it. Split CUDA units are rewritten only
-  when their text changes. An empty file `token paste` in the build folder stops nvcc's depfile (slangc writes
-  `#line 1 "token paste"`) from recompiling the launchers on every build.
-- Vulkan: the entry-point list of a module comes from `slangc -no-codegen -reflection-json` (about 1 s; a whole-module
+- The entry-point list of a module comes from `slangc -no-codegen -reflection-json` (about 1 s; a whole-module
   compile took up to 30 min for search_fix); `slang_spv.py` then compiles one SPIR-V per entry point in parallel,
-  longest first (times kept in `times.json` in the module's work folder); `MVG_VK_SPV_JOBS` sets the parallel slangc count per
-  module (default: CPU count). Several entry points in one slangc call are not possible for SPIR-V (one output per
-  target).
+  longest first (times kept in `times.json` in the module's work folder); `MVG_VK_SPV_JOBS` sets the parallel slangc
+  count per module (default: CPU count). Several entry points in one slangc call are not possible for SPIR-V (one output
+  per target). A depfile per module makes a change to a `.slang` file rebuild only the modules that import or include it.
+- `gnsearch1.slang`: the build compiles a fixed set of the fixed-parameter entry points; the others run the general
+  entry points (specialization constants, table `gnsearch1g`).
 
-## Groups that wait for each other (cooperative launch; DECISIONS.md D14)
+## Groups that wait for each other (DECISIONS.md D14)
 
-- The general wavefront kernels `k_wavg*` (`search_wave.slang`, used only by `CudaMAnalyse` with temporal predictor
-  clips, which need `meander=false`) let a group wait for rows that other groups write (wavefront progress counters,
-  tickets). Such a wait only ends when every group it waits for keeps running, which CUDA guarantees only for a
-  cooperative launch (all groups resident at once). So these kernels run through `mvg::dispatch_coop` with the grid
-  from `mvg::coop_groups`: about 0.4 groups per SM, at least 8, at most what the device holds at once; the kernels take
-  their rows by ticket, so any grid gives the same result. Nothing else waits on another group.
-- Without a cooperative launch (the Vulkan backend, which gives no forward-progress guarantee between groups, or a
-  device without it) a predictor-clip search goes to the CPU (exact); the `k_wavg*` kernels are not part of the Vulkan
-  library (only of the CUDA reference build). Every other search (`meander=false` is searched as `meander=true` since
-  D23) is the slice search, one group per slice, which never waits on another group.
-- Switches (tests and comparisons only): `MVG_COOP=0` plain launches (unsafe), `MVG_COOP_MAX=n` grid.
+- A group that waits for rows written by other groups is only safe when every group it waits for keeps running, which
+  Vulkan does not guarantee. No GPU kernel does this: every search is the slice search, one group per slice
+  (`meander=false` is searched as `meander=true` since D23). A `CudaMAnalyse` search with temporal predictor clips
+  needs `meander=false` and therefore goes to the CPU (exact).
 
 ## Exactness rule
 
@@ -72,19 +60,19 @@ reference .md files (links to online resources are fine).
 - Every GPU filter keeps an exact CPU path. At creation (D8): a Cuda* filter that cannot run on the GPU at all (library,
   device, settings, format) stops with an error naming the reason (`GpuCheck` in GpuBackend.h, `cf::gpu_decide` in
   cudafilters), unless `cuda_cpu_fallback` (script global, else env `CUDA_CPU_FALLBACK`) allows the CPU filter, which
-  then returns normal frames. Per frame (CUDA error, `MVCUDA_NEEDS_CPU`, field-based, unusable vectors, forced fallback):
+  then returns normal frames. Per frame (GPU error, `MVCUDA_NEEDS_CPU`, field-based, unusable vectors, forced fallback):
   the CPU result is uploaded under the filter's producer id (`gpuin::cpu_token`), and the
   regeneration repeats GPU-or-CPU, so the output stays a token clip. cudafilters build the original CPU filter in the
   constructor (`env->Invoke`) and feed its inputs through CudaDownload. Per-frame fallback is only safe because both
   agree bit for bit.
 - MAnalyse reference: the CPU with the same slice count. meander=true = the multi-threaded CPU result (slice kernel);
-  meander=false = CPU `meander=false, mt=false` (wavefront kernel; vectors differ from stock).
+  meander=false is searched as meander=true (D23), except with predictor clips (CPU).
 - Non-exact output only behind its own switch, default off (CudaNVOFAnalyse is a separate filter; MAnalyse stays exact).
 - Validation: framemd5 GPU vs `MVTOOLS_GPU_FORCE_FALLBACK=1`; negative controls must differ; tiny budgets
   (`MVCUDA_CACHE_MB=1..16`) must give the same md5 (regeneration path). Vector clips are compared after the 256-byte
   MVAnalysisData header (uninitialised padding).
 
-## Token frames and the device frame registry (`mvcuda_frames.cu`)
+## Token frames and the device frame registry (`mvcuda_frames.cpp`)
 
 - A GPU filter with token output returns an ordinary frame whose luma row 0 holds `MvCudaTokenHeader` (magic `MVCUDATK`,
   version, token, producer, frame number, format); the rest of the frame is left untouched. Consumers
@@ -126,51 +114,29 @@ reference .md files (links to online resources are fine).
   Reason: WDDM launch cost grows with the number of launching threads (9 us alone, 20-56 us with many).
 - Uploads on their own stream from a pinned pool; own-input waits via `DevFrame::seq` and marks, not whole-pipeline waits.
 - `leased_call(frames, issue)`: analysis, recalc, flow and NVOF run on leased streams, ordered after their inputs, with
-  one blocking-sync event wait. Pooled events use `cudaEventBlockingSync`; context blocking-sync (`MVCUDA_SPIN=1` spins).
-- Results go to pinned host memory written by kernels through UVA (`host_out`, `k_pay_out`): no D2H copies.
+  one event wait.
+- Results go to host-visible memory written by the kernels (`k_pay_out`): no download copies.
 - Fused QTGMC kernels cut launches (`k_kobs`, `k_sharp_limit`, Binomial0, BackBlend).
 
-## Search kernels (host: `Sources/cuda/mvcuda_analyse.cu`; kernels: `Sources/slang/search_*.slang`, `mvc_search.slang`)
+## Search kernels (host: `Sources/cuda/mvcuda_analyse.cpp`; kernels: `Sources/slang/search_*.slang`, `mvc_search.slang`)
 
-The names below are the kernels as first written in CUDA; their Slang forms keep the structure, shared-memory protocol
-and launch shape. Slang entry points (`search_fix.slang`): k_search_fix EV 1 (luma 16x16) = `k_sfix16_*`, its other
-block geometries = `k_sfix_e*`; the general-plan slice search with trymany = `k_stm_*`, with exhaustive radius > 3 =
-`k_sgx_*`; k_wavg (general plans, trymany, predictor clips; CUDA reference build only) in `search_wave.slang`. The
-`meander=false`-only wavefront forms of the fixed-plan slice search (k_wfix16, k_sfix16w, the anti-diagonal k_sdiag*,
-the band walker k_sband*) and the fixed-plan k_wave were removed with D23.
+Entry points of the slice search (`search_fix.slang`): the fixed plans of luma 16x16 = `k_sfix16_*`, their other block
+geometries = `k_sfix_e*`; the general plan = `k_sgen_*`, with trymany = `k_stm_*`, exhaustive radius > 3 in one
+parallel pass = `k_sgx_*`.
 
 - Bit-exact port of PseudoEPZSearch / Refine: a candidate wins only with strictly lower cost, first on ties. Batches
   around a fixed centre are evaluated in parallel and folded in CPU order. nLambda math IEEE-exact, no FMA contraction.
-- **k_search** (meander=true): one CTA per CPU slice. A meander row starts where the row above ended, so each slice is a
-  serial chain whose length the CPU slice count fixes; this is the main exact-mode limit. 256 threads (768 spilled).
-  `k_search<TM>`: the plain instance has no trymany code (0 spills). Exhaustive radius <= 3, Hex2 range <= 3 and UMH
-  range 2..3 (`wave_plan`) run as inline batches + the ring fold; other refines through mvc_refine (AnaChecker), whose
-  out-of-line run_batch with local-memory candidate lists cost ~19k cycles per block for the default hex search vs ~6k
-  inline. nLambda is computed per row in parallel above the smallest level (`s_nl`).
-- **k_search_fix** (meander=true, ring / Hex2 / UMH fixed plans, no trymany: the QTGMC presets): k_search's candidates
-  and comparisons with a shorter serial chain per block: SAD tables per batch, the ring folded in every warp (left
-  predictor in registers), parallel cost folds (first smallest), next source block staged through registers, predictor
-  vectors two blocks ahead by warp 7 (idle in phase A), one instance per SAD routine (`eval_fix`, ~100-120 registers,
-  small enough for the instruction cache). Two barriers per block. `MVCUDA_SEARCH_FIX=0` forces k_search. The ring
-  fold keeps each lane's ring offsets in registers and takes the winner by shuffle; luma-only instances neither reduce
-  nor read chroma SADs. warp_sum (all SAD routines) is one `__reduce_add_sync` on sm_80+, shuffles below.
-- **k_wavg** (meander=false, only with temporal predictor clips): one CTA of 4 warps per block row, rows by atomic
-  ticket, per-row progress counters (release / acquire), all levels in one launch; general plans through mvc_refine,
-  trymany, predictor clips. Runs the bad-vector wide search itself (the slice kernels send such frames to the CPU).
-- **Packed SADs** (`pk_row`): a lane takes 4 columns of every 4th / 8th row; 8 bit `__vsadu4`, 16 bit `__vsadu2`.
-  `MVCUDA_WAVE_PACK=0` for A/B (`MVCUDA_SEARCH_PACK` went with the hand-written slice kernel).
-- **exhaustive_fast** (k_search, radius > 3): one block-wide minimum of (cost << 15 | ring index) when every cost part is
-  >= 0, else sequential batches; reference window in shared memory, pruning by vector cost. `MVCUDA_EXH_FAST=0`.
-- **trymany_par**: the 7 Refines in parallel warps (inputs via shared `TmIn`); dependent Refines afterwards in warp 0;
-  exhaustive radius <= 3 shares one SAD table per distinct start vector; other types through `WarpChecker`. Also in
-  k_wavg (the sequential old forms were removed with the hand-written CUDA).
+- One group per CPU slice. A meander row starts where the row above ended, so each slice is a serial chain whose length
+  the CPU slice count fixes; this is the main exact-mode limit.
+- Fixed plans (ring / Hex2 / UMH, no trymany: the QTGMC presets): the same candidates and comparisons with a shorter
+  serial chain per block (SAD tables per batch, predictor vectors ahead of the block). `MVCUDA_SEARCH_FIX=0` forces the
+  general plan. `MVCUDA_EXH_FAST=0` forces the general plan for exhaustive radius > 3.
 - search_coarse / trymanyall: refine type per level (`lvl_type[l]`), try_many at level 0 with 2+ levels.
-- MRecalculate (`mvcuda_recalc.cu`): blocks independent (one warp each); slices only change the first rows' nLambda.
+- MRecalculate (`mvcuda_recalc.cpp`): blocks independent (one wave each); slices only change the first rows' nLambda.
 - Limits (`GpuBackend::search_supported`, `mvc_refine::max_param`): exhaustive radius 1..64, other types 24 (one
   MAX_BATCH = 160 candidate batch); above that the whole filter runs on the CPU.
-- Profiling: `-DMVC_PHASE_PROF` (clock64 phase counters); nsys works, ncu needs admin rights.
 
-## CudaMAnalyseP predictor clips (host: `mvcuda_gnsearch1_slang.cu`; kernels: `k_g1_prc_g_*` in `gnsearch1.slang`)
+## CudaMAnalyseP predictor clips (host: `mvcuda_gnsearch1_slang.cpp`; kernels: `k_g1_prc_g_*` in `gnsearch1.slang`)
 
 - One dispatch per level after the level's own search, in place on its vectors; it writes the histogram, header and
   rescue flag instead of that search. The other kernels know nothing of it (same SPIR-V), without clips it is not issued.
@@ -204,7 +170,7 @@ the band walker k_sband*) and the fixed-plan k_wave were removed with D23.
 - Without the DLL, on another vendor or on a card without the unit, `CudaNVOFAvailable()` / `CudaNVENCAvailable()` return
   false (the reason is logged) and the scripts take their built-in searches.
 
-## CudaNVOFAnalyse (`cudafilters/CudaNvof.cpp`, `mvcuda_nvof_vec.cu`, `mvcuda_nvofa.*`)
+## CudaNVOFAnalyse (`cudafilters/CudaNvof.cpp`, `mvcuda_nvof_vec.cpp`, `Sources/nvhw/nvhw_ofa.cpp`)
 
 - NVIDIA optical flow accelerator vectors as a MAnalyse-format vector clip (one level), accepted by MRecalculate,
   MFlowFps, MDegrain, MCompensate. Gray input, per-block median, clamp, own SAD from a levels=1 super. Not exact.
@@ -231,12 +197,9 @@ the band walker k_sband*) and the fixed-plan k_wave were removed with D23.
 ## Builds
 
 - CMake only (`build_windows.ps1`, `build_linux.sh`); upstream's `mvtools.sln` / vcxproj are not maintained here and
-  have no GPU or VapourSynth parts. CUDA 12.8-12.x (12.9; CUDA 13 dropped Pascal / Volta); MSVC 14.4x toolset.
-  Arch sets: `-CudaArchSet full` (releases: SASS 6.1-12.0 plus PTX 6.0 / 8.0) and `nightly` (default: one SASS per
-  generation, faster build). The fatbinary stays uncompressed (compressed ones need R550+ drivers). slangc runs before
-  nvcc (see "Kernels in Slang").
+  have no GPU or VapourSynth parts. MSVC 14.4x toolset. The GPU library needs slangc and Python 3, no vendor toolkit.
 - Build folders are reused (incremental). Both build scripts write `build_stamp.txt` into the folder after a successful
-  build (source tree, arguments, cl / MSVC toolset, gcc, nvcc, slangc, CMake, Ninja, NASM versions) and wipe the
+  build (source tree, arguments, cl / MSVC toolset, gcc, slangc, CMake, Ninja, NASM versions) and wipe the
   folder's contents when the stamp is missing or differs, because CMake / Ninja do not follow a new toolchain or a kept
   cache variable; `-Fresh` / `FRESH=1` forces it. The wipe refuses drive roots, the source tree, folders with `.git`
   and non-empty folders that are not build folders. A failed incremental build keeps its stamp; an interrupted first
@@ -248,18 +211,10 @@ the band walker k_sband*) and the fixed-plan k_wave were removed with D23.
 
 ## Lessons learned (measured)
 
-- Pageable `cudaMemcpyAsync` is synchronous in the driver and stalled every thread's launches (163 us each): pinned
-  staging only.
 - H2D copies above ~100 KiB go to the copy engine, whose queue is in order across streams: one copy waiting on a kernel
-  held every upload and serialised the HD / UHD slice search (E1). Use memset + small kernels, results through UVA.
-- `cudaMalloc` synchronises the device (an oversized budget meant a malloc per frame); never destroy static pools at exit.
+  held every upload and serialised the HD / UHD slice search (E1). Use memset + small kernels for results.
 - Launches from many threads contend on the WDDM driver lock: hence one submitter thread. No MPS on Windows: processes
   time-slice the GPU.
-- Register pressure decides speed: capping at 128 registers made the wavefront kernel 30-40% slower; 768-thread k_search spilled; any
-  inlined trymany code spilled and slowed the plain search. Variants get their own template instance.
-- Out-of-line functions with by-value arguments go through local memory (3-6k cycles per block); per-thread candidate
-  arrays in local memory are effectively uncached (3.6k cycles per 8 reads): use shared memory or warp shuffles.
-- k_wavg's stack frame x resident threads is reserved as local memory (about 1 GB on a 5090): keep stacks small.
 - Evicted frames stay reachable through holds and pins, with their pyramids: eviction must drop derived data.
 - AviSynth's cache hands out evicted tokens again: redirect to the newest live token, or regeneration storms follow.
 - An AviSynth error inside a Prefetch thread shows up in ffmpeg as an access violation; test scripts must fail on a
@@ -271,5 +226,5 @@ the band walker k_sband*) and the fixed-plan k_wave were removed with D23.
   memory at row ends. FFT3DFilter with FFTW_MEASURE is non-deterministic under load (`measure=false` fixes it).
 - Benchmarks: runs under ~1 s are distorted by the GPU clock ramp; 300-frame runs by start-up allocations; use 1500
   frames. A test set without avstp.dll gives a different (valid) single-slice result.
-- NVDEC cannot decode MPEG-2 4:2:2 (silent software decode). sm_120 has no hardware SAD (`__vsadu2` ~10 instructions).
+- NVDEC cannot decode MPEG-2 4:2:2 (silent software decode).
 - `core.autocrlf` turned merge resolutions into LF; check line endings after merges.
