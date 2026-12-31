@@ -13,7 +13,8 @@ namespace cf
     X(resample_2d) X(temporal_soften) X(merge) X(lut2_create_bits) X(lut2_free) X(kobs) X(removegrain) \
     X(nnedi3_create) X(nnedi3_free) X(nnedi3) X(mt) X(qtgmc_sharp) X(qtgmc_backblend) X(temporal_binomial) X(nvof_token) \
     X(nvof_available) X(frame_planes) X(add_borders) \
-    X(convert_chroma) X(frame_fields)
+    X(convert_chroma) X(frame_fields) \
+    X(bits_program_create) X(bits_program_free) X(convert_bits)
     CF_FUNCTIONS(MV_GPU_MEMBER)
 
     static CudaLib &get();

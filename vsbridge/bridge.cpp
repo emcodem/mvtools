@@ -1855,6 +1855,40 @@ bool vi_weave(const std::vector<AVSValue> &a, VideoInfo &vi, std::string &err)
   return true;
 }
 
+// AviSynth+ ConvertBits (convert_bits.cpp): the output format, with its argument checks
+bool vi_convertbits(const std::vector<AVSValue> &a, VideoInfo &vi, std::string &err)
+{
+  vi = a[0].AsClip()->GetVideoInfo();
+  const int from = vi.BitsPerComponent(), bits = a[1].AsInt(from), dither = a[3].AsInt(-1), dither_bits = a[4].AsInt(bits);
+  if (bits != 8 && bits != 10 && bits != 12 && bits != 14 && bits != 16 && bits != 32)
+    return err = "ConvertBits: invalid bit depth: " + std::to_string(bits), false;
+  if (a[2].Defined() && !vi.IsPlanar())
+    return err = "ConvertBits: truerange specified for non-planar source", false;
+  if (a[3].Defined() && (dither < -1 || dither > 1))
+    return err = "ConvertBits: invalid dither type parameter. Only -1 (disabled), 0 (ordered dither) or 1 (Floyd-S) is allowed",
+      false;
+  if (dither >= 0)
+  {
+    if (from < bits)
+      return err = "ConvertBits: dithering is allowed only for scale down", false;
+    if (dither_bits > bits)
+      return err = "ConvertBits: dither_bits must be <= target bitdepth", false;
+    if (bits == 32)
+      return err = "ConvertBits: dithering is not allowed into 32 bit float target", false;
+    if (dither_bits != from && (dither_bits < 1 || dither_bits > 16))
+      return err = dither == 0 ? "ConvertBits: ordered dither: invalid dither_bits specified (1-16 allowed)"
+                               : "ConvertBits: Floyd-S: invalid dither_bits specified (1-16 allowed)",
+        false;
+  }
+  if (!vi.IsPlanar())
+    return err = "ConvertBits: only planar formats are supported under VapourSynth", false;
+  const int depth = bits == 8 ? VideoInfo::CS_Sample_Bits_8 : bits == 10 ? VideoInfo::CS_Sample_Bits_10
+    : bits == 12 ? VideoInfo::CS_Sample_Bits_12 : bits == 14 ? VideoInfo::CS_Sample_Bits_14
+    : bits == 16 ? VideoInfo::CS_Sample_Bits_16 : VideoInfo::CS_Sample_Bits_32;
+  vi.pixel_type = (vi.pixel_type & ~VideoInfo::CS_Sample_Bits_Mask) | depth;
+  return true;
+}
+
 // AviSynth+ resizers (resample.cpp, FilteredResizeH / V): the target size, with their size checks
 bool vi_resize(const std::vector<AVSValue> &a, VideoInfo &vi, std::string &err)
 {
@@ -2118,6 +2152,7 @@ const std::vector<StandInSpec> &stand_in_specs()
       {"addborders",
        {"clip", "left", "top", "right", "bottom", "color", "color_yuv", "resample", "param1", "param2", "param3", "r"},
        vi_addborders, nullptr, ""},
+      {"convertbits", {"clip", "bits", "truerange", "dither", "dither_bits", "fulls", "fulld"}, vi_convertbits, nullptr, ""},
       {"z_convertformat",
        {"clip", "width", "height", "pixel_type", "colorspace_op", "chromaloc_op", "interlaced", "src_left", "src_top",
         "src_width", "src_height", "resample_filter", "filter_param_a", "filter_param_b", "resample_filter_uv",
@@ -2820,6 +2855,7 @@ std::vector<std::string> positional_names(const std::string &fname, size_t count
       {"cudaseparatefields", {"clip"}},
       {"cudaweave", {"clip"}},
       {"cudaz_convertformat", {"clip"}},
+      {"cudaconvertbits", {"clip"}},
       {"cudakeeponlybobshimmerfixes", {"input", "ref"}},
       {"cudaremovegrain", {"clip"}},
       {"cudannedi3", {"clip"}},

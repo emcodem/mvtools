@@ -528,6 +528,31 @@ MVCUDA_API int mvcuda_frame_planes(const unsigned long long *in_tokens, int n_in
 MVCUDA_API int mvcuda_convert_chroma(unsigned long long program, int row_step, unsigned long long in_token,
   const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
+// ---- bit depth conversion of a device frame (AviSynth+ ConvertBits, mvcuda_bits.cpp) ------------------------------------
+// A program is 1..3 steps computed on the host, each producing a frame of `bits` bits (8..16 integer, 32 float) from the
+// one before it (the first from the input, of src_bits bits). Arrays of two: [0] luma and RGB planes, [1] chroma.
+#define MVCUDA_BITS_LUT 0     // integer input: output = table[c][x]; table: 256 (8 bit input) or 65536 output samples
+#define MVCUDA_BITS_DITHER 1  // integer input and output, ordered dither: table[c][min(max(2 * pre[c][x] + matrix value of
+                              // the position, 0) >> shift, top)]; table: top + 1 output samples
+#define MVCUDA_BITS_FLOAT 2   // float input: (x - src_offset) * mul + dst_offset, two float operations. Integer output:
+                              // limited to 0..top in float, then truncated (NaN, +inf: top). Float output: stored as it
+                              // is (offsets 0 and mul 1: the input bits)
+typedef struct
+{
+  int kind, bits;
+  const void *table[2];
+  const unsigned short *pre[2];
+  const int *matrix;          // (1 << matrix_log)^2 values, row by row; rows and columns of each plane from its first
+  int matrix_log, shift, top;
+  float src_offset[2], mul[2], dst_offset[2];
+} MvCudaBitsStep;
+MVCUDA_API unsigned long long mvcuda_bits_program_create(int src_bits, const MvCudaBitsStep *steps, int n_steps); // 0: failed
+MVCUDA_API void mvcuda_bits_program_free(unsigned long long program);
+// A new device frame of format out_fmt (planar, no alpha; size and plane layout of the input, the last step's bits).
+// Returns 0, -1 no device, -2 device error, -4 bad arguments, MVCUDA_TOKEN_GONE when the input was evicted.
+MVCUDA_API int mvcuda_convert_bits(unsigned long long program, unsigned long long in_token, const MvCudaFrameFormat *out_fmt,
+  unsigned long long producer, int frame, MvCudaTokenHeader *out);
+
 // ---- borders around a device frame (AviSynth+ AddBorders, mvcuda_merge.cpp) ---------------------------------------------
 // A new device frame of format out_fmt with the picture of in_token at (left, top), in luma samples, and one value per
 // plane around it. in_token and out_fmt: planar formats (not packed, no alpha) with the same bytes, bits and chroma

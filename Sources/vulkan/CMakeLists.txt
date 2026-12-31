@@ -44,9 +44,9 @@ set(_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/spv")
 file(MAKE_DIRECTORY "${_spv_dir}")
 
 # ---- kernels: SPIR-V per entry point ------------------------------------------------------------------------------------
-set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_aux;search_recalc;comp;flow;gnsearch1;conv;nvhw;bm3d2;bm3d_io;fields" CACHE STRING
+set(MVTOOLS_VULKAN_SLANG "splat_hot;splat_fast;splat_exact;splat_pcorr;super;resample;temporal;merge;kobs;nnedi3;search_fix;search_aux;search_recalc;comp;flow;gnsearch1;conv;nvhw;bm3d2;bm3d_io;fields;bits" CACHE STRING
   "Slang kernel files (Sources/slang/<name>.slang) compiled into mvtools_gpu")
-set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample;nvhw;bm3d_io;bm3d2" CACHE STRING
+set(MVTOOLS_VULKAN_PRECISE "splat_exact;splat_pcorr;nnedi3;temporal;resample;nvhw;bm3d_io;bm3d2;bits" CACHE STRING
   "kernel files compiled with -fp-mode precise (exact variants)")
 
 file(GLOB _slang_all CONFIGURE_DEPENDS "${_slang_dir}/*.slang")
@@ -57,7 +57,7 @@ file(GLOB _slang_all CONFIGURE_DEPENDS "${_slang_dir}/*.slang")
 # pictures reach the hardware through mvtools_nvhw, mvg_nvhw.cpp) + CudaBM3D / CudaMDegrain3D
 file(GLOB _launchers RELATIVE "${_cuda_dir}" CONFIGURE_DEPENDS "${_cuda_dir}/mvcuda_*_slang.cpp")
 set(_host_units mvcuda.cpp mvcuda_core.cpp mvcuda_frames.cpp mvcuda_splat.cpp mvcuda_splat_fast.cpp mvcuda_splat_exact.cpp
-  mvcuda_resample.cpp mvcuda_conv.cpp mvcuda_temporal.cpp mvcuda_merge.cpp mvcuda_kobs.cpp mvcuda_nnedi3.cpp mvcuda_comp.cpp
+  mvcuda_resample.cpp mvcuda_bits.cpp mvcuda_conv.cpp mvcuda_temporal.cpp mvcuda_merge.cpp mvcuda_kobs.cpp mvcuda_nnedi3.cpp mvcuda_comp.cpp
   mvcuda_analyse.cpp mvcuda_super.cpp
   mvcuda_recalc.cpp mvcuda_flow.cpp mvcuda_nvenc_vec.cpp
   mvcuda_nvof_vec.cpp mvcuda_bm3d.cpp ${_launchers})
