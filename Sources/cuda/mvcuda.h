@@ -358,7 +358,7 @@ MVCUDA_API int mvcuda_nvenc_available(int codec, char *why, int why_len);
 MVCUDA_API void mvcuda_nvhw_ref(void);
 MVCUDA_API void mvcuda_nvhw_unref(void);
 
-// ---- GPU MFlowFps (M7), see mvcuda_flow.inl -----------------------------------------------------------------------
+// ---- GPU MFlowFps (M7), see mvcuda_flow.cpp -----------------------------------------------------------------------
 
 #define MVCUDA_FLOW_DEBUG_SLOTS 40
 
@@ -383,7 +383,7 @@ typedef struct
 // are (vx, vy, sad) int triples per block: backward vectors of the left frame, forward vectors of the right frame
 // (MFlowFps names: mvClipB at nleft, mvClipF at nright), forward vectors of the left frame, backward vectors of the right
 // frame. dst[plane] / dst_pitch_bytes[plane]: host frame planes to fill. dbg: NULL or MVCUDA_FLOW_DEBUG_SLOTS host
-// pointers (entries may be NULL) that receive intermediate arrays for the tests (see mvcuda_flow.inl).
+// pointers (entries may be NULL) that receive intermediate arrays for the tests (see mvcuda_flow.cpp).
 MVCUDA_API int mvcuda_flow_host(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, const void *const src_raw[3],
   const int src_pitch_bytes[3], const void *const ref_raw[3], const int ref_pitch_bytes[3], const int *vec_b,
   const int *vec_f, const int *vec_bb, const int *vec_ff, void *const dst[3], const int dst_pitch_bytes[3],
@@ -540,7 +540,7 @@ MVCUDA_API int mvcuda_frame_run(const unsigned long long *in_tokens, int n_in, c
 MVCUDA_API int mvcuda_frame_planes(const unsigned long long *in_tokens, int n_in, const int src_frame[3], const int src_plane[3],
   const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
-// ---- MFlowFps on device frames (see mvcuda_flow.inl and mvcuda_flow_host above) -----------------------------------------
+// ---- MFlowFps on device frames (see mvcuda_flow.cpp and mvcuda_flow_host above) -----------------------------------------
 // The same with the left / right pictures as device frames (tokens); the result is a new device frame (the pictures'
 // format), out its token (producer / frame for regeneration). MVCUDA_TOKEN_GONE when a token was evicted (API 16).
 MVCUDA_API int mvcuda_flow_token(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, unsigned long long left,

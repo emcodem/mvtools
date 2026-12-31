@@ -1,4 +1,4 @@
-// Launchers of the MFlowFps kernels written in Slang (Sources/slang/flow.slang), called by mvcuda_flow.inl (the only form
+// Launchers of the MFlowFps kernels written in Slang (Sources/slang/flow.slang), called by mvcuda_flow.cpp (the only form
 // of these kernels).
 #pragma once
 

@@ -59,7 +59,7 @@ file(GLOB _launchers RELATIVE "${_cuda_dir}" CONFIGURE_DEPENDS "${_cuda_dir}/mvc
 set(_host_units mvcuda.cpp mvcuda_core.cpp mvcuda_frames.cpp mvcuda_splat.cpp mvcuda_splat_fast.cpp mvcuda_splat_exact.cpp
   mvcuda_resample.cpp mvcuda_conv.cpp mvcuda_temporal.cpp mvcuda_merge.cpp mvcuda_kobs.cpp mvcuda_nnedi3.cpp mvcuda_comp.cpp
   mvcuda_analyse_16.cpp mvcuda_analyse_8.cpp mvcuda_super.cpp
-  mvcuda_recalc.cpp mvcuda_flow_8.cpp mvcuda_flow_16.cpp mvcuda_nvenc_vec_8.cpp mvcuda_nvenc_vec_16.cpp
+  mvcuda_recalc.cpp mvcuda_flow.cpp mvcuda_nvenc_vec_8.cpp mvcuda_nvenc_vec_16.cpp
   mvcuda_nvof_vec_8.cpp mvcuda_nvof_vec_16.cpp mvcuda_bm3d.cpp ${_launchers})
 list(TRANSFORM _host_units PREPEND "${_cuda_dir}/")
 

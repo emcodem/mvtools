@@ -29,8 +29,6 @@
 
 namespace
 {
-  typedef mvc_pix pix;
-
   // ---- SimpleResize (C reference semantics) ---------------------------------------------------------------------------
   struct UpGeo
   {
@@ -64,7 +62,8 @@ static int flow_dev(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, con
   if (fp->mode != 2 || sp->levels != 1 || !sp->chroma || fp->time256 < 1 || fp->time256 > 255 || fp->width != sp->width
     || fp->height != sp->height || (sp->pel != 1 && sp->pel != 2 && sp->pel != 4))
     return -4;
-  if (!mvc::super_fits(*fl, *sp, (int)sizeof(pix)) || !mvc::super_fits(*fr, *sp, (int)sizeof(pix)))
+  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
+  if (!mvc::super_fits(*fl, *sp, bps) || !mvc::super_fits(*fr, *sp, bps))
     return -4;
   if (!mvc::use_device())
     return -1;
@@ -187,8 +186,8 @@ static int flow_dev(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, con
       fl.real_h = uh[kind];
       for (int i = 0; i < MVCUDA_MAX_SUB; i++)
       {
-        fl.left[i] = (const pix *)dl.sub[i];
-        fl.right[i] = (const pix *)dr.sub[i];
+        fl.left[i] = dl.sub[i];
+        fl.right[i] = dr.sub[i];
       }
       for (int k = 0; k < 4; k++)
       {
@@ -198,9 +197,9 @@ static int flow_dev(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, con
       fl.smask[0] = d_smask[0];
       fl.smask[1] = d_smask[1];
       fl.tmp = d_tmp;
-      fl.dst = (pix *)dst->plane[p]; // packed rows of fl.w samples
+      fl.dst = dst->plane[p]; // packed rows of fl.w samples
       const dim3 blk(32, 8), grd((fl.w + 31) / 32, (fl.h + 7) / 8, 1);
-      if (!mvc_slang_flow::flow(grd, blk, st, (int)sizeof(pix), fl))
+      if (!mvc_slang_flow::flow(grd, blk, st, bps, fl))
         return -4;
     }
     if (cudaGetLastError() != cudaSuccess)
@@ -291,7 +290,7 @@ static int flow_dev(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, con
   return 0;
 }
 
-extern "C" int MVC_API(mvcuda_flow_host)(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, const void *const src_raw[3],
+extern "C" int mvcuda_flow_host(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, const void *const src_raw[3],
   const int src_pitch_bytes[3], const void *const ref_raw[3], const int ref_pitch_bytes[3], const int *vec_b,
   const int *vec_f, const int *vec_bb, const int *vec_ff, void *const dst[3], const int dst_pitch_bytes[3],
   void *const dbg[MVCUDA_FLOW_DEBUG_SLOTS])
@@ -301,14 +300,15 @@ extern "C" int MVC_API(mvcuda_flow_host)(const MvCudaSuperParams *sp, const MvCu
   if (!mvc::use_device())
     return -1;
   // test entry point: both pictures uploaded, the result downloaded
-  auto fl = mvc::upload_picture(*sp, (int)sizeof(pix), src_raw, src_pitch_bytes);
-  auto fr = mvc::upload_picture(*sp, (int)sizeof(pix), ref_raw, ref_pitch_bytes);
+  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
+  auto fl = mvc::upload_picture(*sp, bps, src_raw, src_pitch_bytes);
+  auto fr = mvc::upload_picture(*sp, bps, ref_raw, ref_pitch_bytes);
   if (!fl || !fr)
     return -4;
   return flow_dev(sp, fp, fl, fr, vec_b, vec_f, vec_bb, vec_ff, dbg, 0, 0, nullptr, dst, dst_pitch_bytes);
 }
 
-extern "C" int MVC_API(mvcuda_flow_token)(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, unsigned long long left,
+extern "C" int mvcuda_flow_token(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, unsigned long long left,
   unsigned long long right, const int *vec_b, const int *vec_f, const int *vec_bb, const int *vec_ff, unsigned long long producer,
   int frame, MvCudaTokenHeader *out)
 {
@@ -322,7 +322,7 @@ extern "C" int MVC_API(mvcuda_flow_token)(const MvCudaSuperParams *sp, const MvC
   return flow_dev(sp, fp, fl, fr, vec_b, vec_f, vec_bb, vec_ff, nullptr, producer, frame, out);
 }
 
-extern "C" int MVC_API(mvcuda_flow_token_host)(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, unsigned long long left,
+extern "C" int mvcuda_flow_token_host(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, unsigned long long left,
   unsigned long long right, const int *vec_b, const int *vec_f, const int *vec_bb, const int *vec_ff, void *const dst[3],
   const int dst_pitch_bytes[3])
 {
