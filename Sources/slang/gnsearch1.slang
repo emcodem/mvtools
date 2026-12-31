@@ -4018,7 +4018,6 @@ groupshared uint e_src[512];  // the block's source samples (16 rows of 8 words;
 groupshared uint64_t e_key[2];
 groupshared uint e_sad[2];
 groupshared int e_ctx[11];    // the block's cost rules (BCtx)
-groupshared int e_blk;
 
 BCtx bres_ctx()
 {

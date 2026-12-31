@@ -228,13 +228,6 @@ struct KoSm16s : IKoSm
     static void st(int b, int r, int w, uint v) { ko16s[b][r][w] = v; }
 }
 
-// sample c of buffer row r
-int ko_get<T : IPix, S : IKoSm>(int b, int r, int c)
-{
-    if (sizeof(T) == 1)
-        return int((S.ld(b, r, c >> 2) >> (8 * (c & 3))) & 0xffu);
-    return int((S.ld(b, r, c >> 1) >> (16 * (c & 1))) & 0xffffu);
-}
 uint ko_pack<T : IPix>(int v[4])
 {
     if (sizeof(T) == 1)

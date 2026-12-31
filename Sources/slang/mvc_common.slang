@@ -135,34 +135,6 @@ public float wave_xor(float v, int m)
     return WaveReadLaneAt(v, int(WaveGetLaneIndex()) ^ m);
 }
 
-// value of lane (lane - d), own value for lane < d
-public int wave_up(int v, int d)
-{
-    const int l = int(WaveGetLaneIndex());
-    const int r = WaveReadLaneAt(v, max(l - d, 0));
-    return l >= d ? r : v;
-}
-public float wave_up(float v, int d)
-{
-    const int l = int(WaveGetLaneIndex());
-    const float r = WaveReadLaneAt(v, max(l - d, 0));
-    return l >= d ? r : v;
-}
-
-// value of lane (lane + d), own value for lane + d > 31
-public int wave_down(int v, int d)
-{
-    const int l = int(WaveGetLaneIndex());
-    const int r = WaveReadLaneAt(v, min(l + d, 31));
-    return l + d <= 31 ? r : v;
-}
-public float wave_down(float v, int d)
-{
-    const int l = int(WaveGetLaneIndex());
-    const float r = WaveReadLaneAt(v, min(l + d, 31));
-    return l + d <= 31 ? r : v;
-}
-
 // shift by one lane where lane 0 / lane 31 only need some value (the caller ignores it there)
 public float wave_up1(float v)
 {
@@ -203,11 +175,6 @@ public float wave_sum(float v)
     [ForceUnroll] for (int m = 16; m >= 1; m >>= 1) v += wave_xor(v, m);
     return v;
 }
-public uint wave_min(uint v)
-{
-    [ForceUnroll] for (int m = 16; m >= 1; m >>= 1) v = min(v, wave_xor(v, m));
-    return v;
-}
 
 // barrier of the wave only (a subgroup barrier): orders group-shared memory between the lanes of one wave. For data
 // that only one wave writes and reads (a window per wave), so the waves of a group can run independently, also through
@@ -228,37 +195,6 @@ public uint sad_u8x4(uint a, uint b)
         s += uint(abs(x - y));
     }
     return s;
-}
-
-// c + sum of a.byte[k] * b.byte[k], bytes signed
-public int dot_s8x4(int a, int b, int c)
-{
-    int s = c;
-    [ForceUnroll] for (int k = 0; k < 32; k += 8)
-        s += ((a << (24 - k)) >> 24) * ((b << (24 - k)) >> 24);
-    return s;
-}
-
-// c + sum of a.byte[k] * b.byte[k], bytes unsigned
-public uint dot_u8x4(uint a, uint b, uint c)
-{
-    uint s = c;
-    [ForceUnroll] for (int k = 0; k < 32; k += 8)
-        s += ((a >> k) & 0xffu) * ((b >> k) & 0xffu);
-    return s;
-}
-
-// bytes of the 8-byte value (hi:lo) selected by s
-public uint byte_perm(uint lo, uint hi, uint s)
-{
-    uint r = 0;
-    [ForceUnroll] for (int k = 0; k < 4; k++)
-    {
-        const uint sel = (s >> (4 * k)) & 7u;
-        const uint w = sel < 4 ? lo : hi;
-        r |= ((w >> (8 * (sel & 3u))) & 0xffu) << (8 * k);
-    }
-    return r;
 }
 
 // (hi:lo) >> (n & 31), low 32 bits
