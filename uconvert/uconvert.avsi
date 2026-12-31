@@ -291,9 +291,10 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
         }
         c = threads > 0 && !mc_gpu && i_out ? c.Prefetch(threads) : c
         if (i_out) {
+            gpu_fields = uc_GpuFields(c, gpu)
             c = onestep ? uc_Order(c.CudaConvolution(width=out_w, height=out_h, preset=uc_cc_preset, field_order=oi, convert=false), oi == "tff")
             \          : uc_Interlace(c, oi == "tff", gpu)
-            tok = false
+            tok = !onestep && gpu_fields
             plan = plan + (onestep ? " | scale+interlace=cc " + oi : " | interlace=" + oi + (gpu && uc_interlace_kernel != "" ? " gpu" : ""))
         }
         c = tok ? c.CudaDownload() : c
@@ -688,9 +689,33 @@ function uc_Resize(clip c, string pre, string k, int w, int h, float l, float t,
 # Progressive frames at field rate -> interlaced: a vertical low-pass filter (uc_interlace_kernel) on the
 # progressive picture, then each field's lines (first field from the earlier frame). 4:2:0 is filtered at 4:2:2
 # and subsampled per field, so the chroma of each field comes from that field's lines.
+# The result holds GPU frames when uc_GpuFields(c, gpu) says so.
 function uc_Interlace(clip c, bool tff, bool "gpu")
 {
-    # GPU chain: token frames go straight into CudaConvolution; every other way reads normal frames
+    return uc_GpuFields(c, gpu) ? uc_InterlaceTokens(c, tff) : uc_InterlaceFrames(c, tff, gpu)
+}
+
+# Whether the interlace step of clip c stays on the GPU from end to end: the formats CudaConvolution takes, and 4:2:0.
+function uc_GpuFields(clip c, bool "gpu")
+{
+    bits = c.BitsPerComponent
+    return Default(gpu, false) && uc_interlace_kernel != "" && !c.HasAlpha && !c.IsY && bits != 14 && bits != 32
+}
+
+# GPU frames in and out. CudaConvolution returns woven frames; only the 4:2:0 subsampling needs them as fields.
+function uc_InterlaceTokens(clip c, bool tff)
+{
+    pt = c.PixelType
+    x = c.Is420 ? c.Cudaz_ConvertFormat(pixel_type=uc_PT422(pt), resample_filter="spline36") : c
+    w = uc_Order(uc_InterlaceGpu(x, tff, true), tff)
+    f = c.Is420 ? w.CudaSeparateFields().AssumeFrameBased().Cudaz_ConvertFormat(pixel_type=pt, resample_filter="spline36").AssumeFieldBased() : w
+    return c.Is420 ? uc_Order(uc_Order(f, tff).CudaWeave(), tff) : w
+}
+
+# Normal frames out: the CPU chain, and the formats that need a CPU step around CudaConvolution.
+function uc_InterlaceFrames(clip c, bool tff, bool "gpu")
+{
+    # CudaConvolution reads GPU frames of the formats it takes; every other way reads normal frames
     bits = c.BitsPerComponent
     c = Default(gpu, false) && (c.Is420 || c.IsY || bits == 14 || bits == 32 || uc_interlace_kernel == "") ? c.CudaDownload() : c
     pt = c.PixelType
@@ -712,18 +737,19 @@ function uc_FieldsCpu(clip c, bool tff)
 # GPU: CudaConvolution (preset uc_interlace_preset, "" = built-in balanced) filters and takes the fields in one step
 # (same taps; 10-bit arithmetic, so 8-bit results can differ from mt_convolution by one code). Formats it does not
 # take are prepared losslessly where possible: greyscale as 4:4:4, 14 bit / float via 16 bit, alpha as a separate
-# greyscale clip.
-function uc_InterlaceGpu(clip c, bool tff)
+# greyscale clip. tokens: return GPU frames (only for clips that need none of these preparations).
+function uc_InterlaceGpu(clip c, bool tff, bool "tokens")
 {
     Assert(uc_interlace_kernel == uc_interlace_preset_kernel, "UConvert: uc_interlace_kernel differs from the taps of " +
     \      (uc_interlace_preset == "" ? "the built-in balanced preset" : uc_interlace_preset) +
     \      " (uc_interlace_preset_kernel); change both, or use gpu=false")
+    tokens = Default(tokens, false)
     m = c.HasAlpha ? c.RemoveAlphaPlane() : c
     bits = m.BitsPerComponent
     x = m.IsY ? m.ConvertToYUV444() : m
     x = bits == 14 || bits == 32 ? x.ConvertBits(16) : x
-    w = uc_interlace_preset == "" ? x.CudaConvolution(field_order=tff ? "tff" : "bff", convert=false)
-    \                             : x.CudaConvolution(preset=uc_interlace_preset, field_order=tff ? "tff" : "bff", convert=false)
+    w = uc_interlace_preset == "" ? x.CudaConvolution(field_order=tff ? "tff" : "bff", convert=false, token_out=tokens)
+    \                             : x.CudaConvolution(preset=uc_interlace_preset, field_order=tff ? "tff" : "bff", convert=false, token_out=tokens)
     w = m.IsY ? w.ExtractY() : w
     w = w.BitsPerComponent != bits ? w.ConvertBits(bits) : w
     return c.HasAlpha ? w.AddAlphaPlane(uc_InterlaceGpu(c.ExtractA(), tff)) : w

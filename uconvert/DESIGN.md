@@ -167,9 +167,10 @@ to every sample below mid-grey (flat areas, 10 bit). Against the original (UHD 5
 halfup 42.7 / 49.0 / 46.5 dB, stock 42.6 / 48.6 / 46.5 dB, alch 37.6 / 40.8 / 43.8 dB.
 
 - GPU chain frames: QTGMC (`QTGMC_gpu_out_tokens`, not with alpha), the Cuda resizers and CudaSplatFps keep the
-  pictures on the GPU as token frames up to the next stage that reads normal frames (borders, bit-depth change, 4:2:0 /
-  greyscale interlacing, the output); there a `CudaDownload()` is inserted. CudaConvolution and CudaSplatFps read token
-  frames themselves; with alpha or greyscale the frame-rate conversion starts and ends on normal frames.
+  pictures on the GPU as token frames, and so do the borders (`CudaAddBorders`) and the interlace step (4:2:0 by way of
+  `Cudaz_ConvertFormat`, `CudaSeparateFields` and `CudaWeave`), up to the next stage that reads normal frames: the change of
+  a float clip back to float, the interlace step of 14-bit, float and greyscale clips, the output. There a
+  `CudaDownload()` is inserted; with alpha or greyscale the frame-rate conversion starts and ends on normal frames.
 - The GPU chain stops with an error when no usable NVIDIA GPU is found. Single stages without a GPU path for a format
   (e.g. greyscale or alpha in QTGMC) run on the CPU with the same result (`cuda_cpu_fallback`).
 - Deinterlacing and MC frame-rate conversion keep the source bit depth (32-bit float: 16 bit, converted back to float
