@@ -7,6 +7,13 @@ Change log
   - Mod: GPU memory: the cache of GPU frames evicts frames that were already read before frames still waiting for their
     reader.
   - Mod: AviSynth+: CudaDownload returns the unchanged source frames of CudaSplatFps without a copy.
+  - Add: cudafilters: CudaAddBorders, CudaSeparateFields, CudaWeave (AviSynth+ filters on GPU frames) and Cudaz_ConvertFormat
+    (avsresize's z_ConvertFormat: 4:2:0 <-> 4:2:2, 8 to 16 bit). Same output as the CPU filters.
+  - Mod: UConvert: borders, frame-rate conversion and the interlace step stay on the GPU, with one download at the end (8 to
+    12 and 16 bit without alpha). RTX 5090, 10 bit, fps before -> now: 1440x1080i 4:2:0 to 1920x1080i 181 -> 479,
+    2880x2160i 4:2:0 to 3840x2160i 52 -> 232, 1080i29.97 to 1080i25 about 119 -> 223, 2160i29.97 to 2160i25 32 -> 69.
+  - Fix: UConvert: the chroma of interlaced 4:2:0 output sat about half a frame line too low in the top field and too high in
+    the bottom field; it now has the positions of interlaced 4:2:0 video. The output of these conversions changes.
   - Mod: UConvert / UConvertClip: the option frc_8bit is removed. Deinterlacing and frame-rate conversion always run at
     the source bit depth (32-bit float at 16 bit). A script that passes frc_8bit must drop that argument.
   - Mod: the CUDA reference build of the GPU library (mvtools_cuda) and its switches are removed: the environment

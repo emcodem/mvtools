@@ -616,6 +616,8 @@ gpu.set_output()
 | `CudaMergeChroma(clip, clip2, float weight)` | `MergeChroma` | `weight` 1.0 | same format, YUV |
 | `CudaExtractY(clip)` | `ExtractY` | | planar Y / YUV |
 | `CudaCombinePlanes(clip, clip clip2, clip clip3, string planes, string source_planes, string pixel_type, clip sample_clip)` | `CombinePlanes` | as CombinePlanes; `clip2` / `clip3` optional (pass `planes` and the rest by name) | planar Y / YUV inputs and output, every output plane named in `planes` (e.g. Y of a Y clip + U, V of a YUV clip); no alpha |
+| `CudaAddBorders(clip, int left, int top, int right, int bottom, int color, int color_yuv, string resample, float param1, float param2, float param3, int r)` | `AddBorders` | as AddBorders (`color` 0, `r` 0) | planar Y / YUV / RGB without alpha, also 32-bit float; `r` = 0 |
+| `CudaSeparateFields(clip)`, `CudaWeave(clip)` | `SeparateFields`, `Weave` | | planar Y / YUV / RGB without alpha, also 32-bit float |
 | `CudaGaussResize(clip, int width, int height, float src_left, float src_top, float src_width, float src_height, float p, float b, float s, int force, bool keep_center, string placement)` | `GaussResize` | `src_left`/`src_top` 0, `src_width`/`src_height` = source size, `p` 30, `b` 2, `s` 4, `force` 0, `keep_center` true, `placement` "auto" | any device frame format |
 | `CudaBilinearResize(clip, int width, int height, float src_left, float src_top, float src_width, float src_height, int force, bool keep_center, string placement)` | `BilinearResize` | as CudaGaussResize, without `p` / `b` / `s` | any device frame format |
 | `CudaPointResize`, `CudaSpline16Resize`, `CudaSpline36Resize`, `CudaSpline64Resize`, `CudaLanczos4Resize` (arguments as CudaBilinearResize) | `PointResize`, `Spline16Resize`, `Spline36Resize`, `Spline64Resize`, `Lanczos4Resize` | as CudaBilinearResize | any device frame format |
@@ -640,6 +642,21 @@ filter with `cuda_cpu_fallback`). The Merge
 filters follow the AviSynth+ 3.7.5 arithmetic of its SSE2 / AVX2 code (including its scalar row tails), and return a
 source frame unchanged where the CPU filter does (weight near 0, or near 1 for Merge). The resizers follow the
 AviSynth+ 3.7.5 `FilteredResize` and read `_ChromaLocation` from frame 0 when `placement` is "auto".
+
+CudaAddBorders, CudaSeparateFields and CudaWeave give the frames, frame properties, parity, frame rate and errors of the
+AviSynth+ filters. Filters that do not touch pixels (SelectEvery, Trim, AssumeTFF, AssumeFieldBased ...) can stand between
+them: they hand GPU frames on.
+
+### avsresize
+
+#### Cudaz_ConvertFormat(clip, ... the arguments of z_ConvertFormat)
+
+avsresize's `z_ConvertFormat` (`avsresize.dll` must be loaded). On the GPU: 4:2:0 to 4:2:2 and back, 8 to 16 bit integer YUV
+without alpha, at the same size and bit depth, with every `resample_filter` / `resample_filter_uv` and its parameters,
+`interlaced` true (height a multiple of 4) or false. The result is bit-identical to avsresize r25a, the tested version. Any
+other conversion (bit depth, size, float, colour space, `chromaloc_op`, dither, `use_props` other than 0) has no GPU path:
+an error, or the CPU filter with `cuda_cpu_fallback`. Frame properties are not used as input: later avsresize versions read
+`_FieldBased` and `_ChromaLocation` when `use_props` is not given, this function does not.
 
 ### RgTools, MaskTools2 (8 to 16 bit on the GPU, CudaLutxy 8 and 10 bit)
 

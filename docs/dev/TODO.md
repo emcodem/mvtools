@@ -156,6 +156,10 @@ Speed steps: todo_performance.md.
   Vulkan does not give (below): 28 of 35 cases fail, as they did before CudaSplatFps returned GPU frames.
 - UHD UConvert with frame-rate conversion: 35 to 66 frames are made again while the GPU frame budget grows (none with
   a fixed `MVCUDA_CACHE_MB` of 8100).
+- UConvert, interlaced 4:2:0 input: behind QTGMC the chroma sits about 0.3 frame lines too high in both output frames (measured
+  with a vertical chroma ramp; constant, no flicker). QTGMC treats the chroma fields like luma fields.
+- CPU steps left in UConvert's GPU chain: 14-bit and float clips (ConvertBits), greyscale, alpha. QTGMC stages above 10 bit
+  (CudaNNEDI3, shimmer fix, CudaLutxy, CudaQtgmcSharpLimit, CudaQtgmcAddNoise) run on the CPU.
 - UHD UConvert with `threads=4` collapses in speed: the host frame cache of 40 frames per thread is too small.
 
 1. Modular split (D12), left over: the NVOFA raw grid as a vector source; `CudaSplatAnalyse` with token candidate
