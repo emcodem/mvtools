@@ -431,8 +431,7 @@ namespace SPLAT_NS
             cudaEventCreateWithFlags(&stage_ev_[i], cudaEventDisableTiming) != cudaSuccess)
           return;
       for (int i = 0; i < NOUT; i++)
-        if (!(pout_[i] = (unsigned char *)mvc::pin_alloc(code_bytes)) ||
-            cudaEventCreateWithFlags(&out_ev_[i], cudaEventDisableTiming) != cudaSuccess)
+        if (cudaEventCreateWithFlags(&out_ev_[i], cudaEventDisableTiming) != cudaSuccess)
           return;
       ptf_ = (double *)mvc::pin_alloc(sizeof(double) * 2 * (size_t)h);
       if (!ptf_ || cudaEventCreateWithFlags(&tf_ev_, cudaEventDisableTiming) != cudaSuccess ||
@@ -786,6 +785,9 @@ namespace SPLAT_NS
           return rc;
       }
       const int k = (pend_head_ + pend_n_) % NOUT;
+      // (only the host output needs a download buffer)
+      if (!token_out_ && !pout_[k] && !(pout_[k] = (unsigned char *)mvc::pin_alloc(code_bytes)))
+        return -2;
       void *codes_out = codes_;
       if (token_out_)
       {
@@ -873,8 +875,28 @@ namespace SPLAT_NS
       return rc;
     }
 
+    // drops the fields far from both source pair p and the started frames' pairs: finish_oldest trims them, but
+    // frame_token can run many times without a finish (stream order makes the reuse of their buffers safe)
+    void trim_far_fields(int p)
+    {
+      const auto near_pair = [](int c, int q) { return c >= q - 4 && c <= q + 4; };
+      for (auto it = fld_.begin(); it != fld_.end();)
+      {
+        bool keep = near_pair(it->first, p);
+        for (int i = 0; i < pend_n_; i++)
+          keep = keep || near_pair(it->first, pend_p_[(pend_head_ + i) % NOUT]);
+        if (keep)
+          ++it;
+        else
+        {
+          spare_fld_.push_back(it->second);
+          it = fld_.erase(it);
+        }
+      }
+    }
+
     // one frame built and registered at once, outside the started queue: pend_*, the slots' buffers and events and the
-    // fields kept stay. The scratch it shares with started frames (codes_ and the build's device buffers) is safe by
+    // fields near them stay. The scratch it shares with started frames (codes_ and the build's device buffers) is safe by
     // stream order, the pair statistic (tfr_, ptf_, tf_ev_) is waited for inside every build.
     int frame_token(int p, double d, double strength, unsigned long long producer, int frame,
       MvCudaTokenHeader *out) override
@@ -887,6 +909,7 @@ namespace SPLAT_NS
       const bool in_place = packed(*dst);
       int cut = 0;
       int rc = build(p, d, strength, nullptr, in_place ? dst->plane[0] : codes_, cut);
+      trim_far_fields(p);
       if (!rc && cut)
         return cut;
       if (!rc && !in_place && !copy_codes(*dst, true))
