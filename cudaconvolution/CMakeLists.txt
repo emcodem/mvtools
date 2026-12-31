@@ -6,7 +6,7 @@
 #   - standalone from this folder (tools/build.ps1, tools/package.ps1): the plugin and its tests
 # The DLL has no GPU code: its GPU engine is the conv module of the shared GPU library (Sources/cuda/mvcuda_conv.cpp,
 # kernels Sources/slang/conv.slang), opened at run time from the plugin's folder like every GPU plugin of this package
-# (mvtools_cuda.dll on CUDA, mvtools_gpu.dll on Vulkan, src/avs/token_interop.cpp); CPU engines (cpu=true) built in.
+# (mvtools_gpu.dll, Vulkan, src/avs/token_interop.cpp); CPU engines (cpu=true) built in.
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   set(CUDACONVOLUTION_STANDALONE ON)
   cmake_minimum_required(VERSION 3.27)
@@ -74,8 +74,7 @@ set_source_files_properties(src/core/engine_avx2.cpp src/core/poly_avx2.cpp PROP
 target_compile_definitions(cudaconvolution_core PUBLIC CUDACONVOLUTION_VERSION="${PROJECT_VERSION}")
 
 # --- AviSynth+ plugin -----------------------------------------------------------------------------------------------
-# One DLL for both backends: the backend is chosen at run time (MVTOOLS_GPU_BACKEND, else CUDA when it has a device,
-# else Vulkan), the same choice as the other GPU plugins.
+# The GPU library (mvtools_gpu) is opened at run time, as by the other GPU plugins.
 set(_cc_gpu_api ${CMAKE_CURRENT_SOURCE_DIR}/../Sources/cuda)  # mvcuda.h, dyn_lib.h
 # src/avs/VapourSynthEntry.cpp: the VapourSynth entry (namespace cconv, through mvtools_vsbridge next to the DLL)
 add_library(CudaConvolution SHARED src/avs/plugin.cpp src/avs/token_interop.cpp src/avs/VapourSynthEntry.cpp)

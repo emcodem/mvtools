@@ -1,7 +1,6 @@
-// Device choice of the GPU libraries (mvtools_cuda: CUDA, mvtools_gpu: Vulkan), shared by both: which of the backend's
-// devices is used, from (in this order) the script function GpuDevice() (mvcuda_device_select), the library's environment
-// variable (MVCUDA_DEVICE / MVG_VK_DEVICE), else the automatic choice of the backend. A device is named by its number in
-// the backend's list or by text: a part of its name (case-insensitive; must match one device only) or its PCI address
+// Device choice of the GPU library (mvtools_gpu, Vulkan): which of its devices is used, from (in this order) the script
+// function GpuDevice() (mvcuda_device_select), the library's environment variable (MVG_VK_DEVICE), else the automatic
+// choice of the library. A device is named by its number in the library's list or by text: a part of its name (case-insensitive; must match one device only) or its PCI address
 // ("01:00.0", optionally with the domain "0000:01:00.0"). GpuDevice() says which of the two it passes (its argument
 // type: int = number, string = text); the environment variable is text, all digits there are a number. The choice is
 // fixed when the library creates the device (its first real use); listing the devices does not fix it. The line
@@ -197,8 +196,8 @@ namespace mvdevsel
     std::string sel_by;      // "GpuDevice(1)"
     int used = -1;           // the device created (the choice is fixed)
     std::string used_by;     // how it was chosen
-    std::string env_name;    // MVCUDA_DEVICE / MVG_VK_DEVICE
-    std::string backend;     // "CUDA" / "Vulkan" (the "using device" line)
+    std::string env_name;    // MVG_VK_DEVICE
+    std::string backend;     // "Vulkan" (the "using device" line)
     bool env_reported = false;
     std::atomic<bool> log_asked{ false }; // GpuDevice(log="stderr")
     bool announced = false;  // the "using device" line was printed

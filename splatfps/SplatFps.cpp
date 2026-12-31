@@ -4,7 +4,7 @@
 // picture (1/128 by default), the output is that picture (put through the output rounding); otherwise it is built
 // from the two source pictures around it (P before, N after): both are splatted along their motion vectors into a
 // Laplacian pyramid and blended, with fallbacks where the vectors are unreliable. The stages are in core/ (CPU) and
-// in mvtools_gpu (GPU; mvtools_cuda with MVTOOLS_GPU_BACKEND=cuda).
+// in mvtools_gpu (GPU).
 //
 // Per source picture: input conversion and ME pictures (source()). Per centre picture c: phase-correlation
 // candidates of the pairs (c, c+1) and (c-1, c), Lucas-Kanade refinement, match errors, forward / backward
@@ -24,9 +24,8 @@
 // except the transcendental functions, which can differ in the last bit in rare places; the phase-correlation
 // candidates of a pair are kept for the next centre picture instead of being computed twice. exact = true: the exact
 // path, the deterministic scalar path: float32 in a fixed evaluation order, no contraction, IEEE division and sqrt,
-// exp through double; the fast CPU path and the CUDA reference build (exact=true) are checked bit for bit against it
-// (Vulkan exact=true: within one code on about 0.1-0.3 % of the samples). It runs one thread
-// for most stages (about a second per built frame).
+// exp through double; the fast CPU path is checked bit for bit against it (CudaSplatFps exact=true: within one code on
+// about 0.1-0.3 % of the samples). It runs one thread for most stages (about a second per built frame).
 
 #include "avisynth.h"
 #include "dyn_lib.h"
@@ -465,7 +464,7 @@ namespace
     }
   };
 
-  // the GPU library next to this plugin, mvtools_gpu.dll or mvtools_cuda.dll (the same file mvtools2 and cudafilters load)
+  // the GPU library next to this plugin, mvtools_gpu (the same file mvtools2 and cudafilters load)
   struct CudaLib
   {
     decltype(&mvcuda_splat_ctx_create) create = nullptr;
@@ -479,7 +478,6 @@ namespace
     decltype(&mvcuda_splat_ctx_candidates) candidates = nullptr;
     decltype(&mvcuda_feature_missing) feature_missing = nullptr; // (optional)
     std::string why;
-    std::string lib_name; // the library loaded (mvtools_cuda or mvtools_gpu)
     bool ok = false;
     static CudaLib &get()
     {
@@ -496,41 +494,37 @@ namespace
         return;
       }
       const std::filesystem::path dir = dynlib::module_dir(reinterpret_cast<const void *>(&CudaLib::get));
-      // mvtools_gpu (Vulkan), or mvtools_cuda with MVTOOLS_GPU_BACKEND=cuda (dyn_lib.h open_gpu)
-      const char *name = dynlib::gpu_lib_name;
-      void *lib = dir.empty() ? nullptr : dynlib::open_gpu(dir, &name);
+      void *lib = dir.empty() ? nullptr : dynlib::open_gpu(dir);
       if (!lib)
       {
-        why = !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error()
-          : std::string(name) + " was not found or could not be loaded from the plugin folder";
+        why = std::string(dynlib::gpu_lib_name) + " was not found or could not be loaded from the plugin folder";
         return;
       }
       auto version = reinterpret_cast<int (*)()>(dynlib::symbol(lib, "mvcuda_api_version"));
       if (!version || version() != MVCUDA_API_VERSION)
       {
-        why = std::string(name) + " is from another build (library API version differs)";
+        why = std::string(dynlib::gpu_lib_name) + " is from another build (library API version differs)";
         return;
       }
-      lib_name = name;
-      create = reinterpret_cast<decltype(create)>(dynlib::symbol(lib, "mvcuda_splat_ctx_create"));
-      free = reinterpret_cast<decltype(free)>(dynlib::symbol(lib, "mvcuda_splat_ctx_free"));
-      has_source = reinterpret_cast<decltype(has_source)>(dynlib::symbol(lib, "mvcuda_splat_ctx_has_source"));
-      source = reinterpret_cast<decltype(source)>(dynlib::symbol(lib, "mvcuda_splat_ctx_source"));
-      frame_start = reinterpret_cast<decltype(frame_start)>(dynlib::symbol(lib, "mvcuda_splat_ctx_frame_start"));
-      frame_finish = reinterpret_cast<decltype(frame_finish)>(dynlib::symbol(lib, "mvcuda_splat_ctx_frame_finish"));
-      external = reinterpret_cast<decltype(external)>(dynlib::symbol(lib, "mvcuda_splat_ctx_external"));
-      has_fields = reinterpret_cast<decltype(has_fields)>(dynlib::symbol(lib, "mvcuda_splat_ctx_has_fields"));
-      candidates = reinterpret_cast<decltype(candidates)>(dynlib::symbol(lib, "mvcuda_splat_ctx_candidates"));
-      feature_missing = reinterpret_cast<decltype(feature_missing)>(dynlib::symbol(lib, "mvcuda_feature_missing"));
+      dynlib::load(lib, create, "mvcuda_splat_ctx_create");
+      dynlib::load(lib, free, "mvcuda_splat_ctx_free");
+      dynlib::load(lib, has_source, "mvcuda_splat_ctx_has_source");
+      dynlib::load(lib, source, "mvcuda_splat_ctx_source");
+      dynlib::load(lib, frame_start, "mvcuda_splat_ctx_frame_start");
+      dynlib::load(lib, frame_finish, "mvcuda_splat_ctx_frame_finish");
+      dynlib::load(lib, external, "mvcuda_splat_ctx_external");
+      dynlib::load(lib, has_fields, "mvcuda_splat_ctx_has_fields");
+      dynlib::load(lib, candidates, "mvcuda_splat_ctx_candidates");
+      dynlib::load(lib, feature_missing, "mvcuda_feature_missing");
       ok = create && free && has_source && source && frame_start && frame_finish && external && has_fields && candidates;
       if (!ok)
-        why = std::string(name) + " lacks the SplatFps entry points";
+        why = std::string(dynlib::gpu_lib_name) + " lacks the SplatFps entry points";
     }
   };
 
-  // The GPU filter: the same frames as SplatFps (exact = false: fast arithmetic, a few codes +-1; exact = true:
-  // bit-identical only with the CUDA reference library mvtools_cuda; on Vulkan exp, division and sqrt are the driver's
-  // approximations, so about 0.1-0.3 % of the samples differ by one code, about half as many as with exact = false),
+  // The GPU filter: the same frames as SplatFps (exact = false: fast arithmetic, a few codes +-1; exact = true: exp,
+  // division and sqrt are the driver's approximations, so about 0.1-0.3 % of the samples differ by one code, about half
+  // as many as with exact = false),
   // built in a device context of the GPU library (CudaLib). Copy frames are the source frames, passed on.
   class CudaSplatFps : public SplatFps
   {
@@ -552,7 +546,7 @@ namespace
       ctx_ = lib.create(&p);
       if (!ctx_)
         env->ThrowError("CudaSplatFps: no usable GPU device in %s, or not enough device memory (SplatFps is the CPU version)",
-          lib.lib_name.c_str());
+          dynlib::gpu_lib_name);
       if (vectors_)
         lib.external(ctx_);
     }
@@ -573,7 +567,7 @@ namespace
       int pitch[3];
       planes_of(f, ptr, pitch);
       if (lib.source(ctx_, q, ptr, pitch))
-        env->ThrowError("CudaSplatFps: %s error while uploading source frame %d", lib.lib_name.c_str(), q);
+        env->ThrowError("CudaSplatFps: %s error while uploading source frame %d", dynlib::gpu_lib_name, q);
     }
 
     // the fields of picture c on the device from the candidate clip (sources c-1 .. c+1 must be there)
@@ -608,7 +602,7 @@ namespace
       const int rc = lib.candidates(ctx_, c, reinterpret_cast<const float *>(f->GetReadPtr()), f->GetPitch(), bwd,
         bwd_pitch, ci.n, toward ? 1 : 0, ci.refine ? 1 : 0, ci.bias.data());
       if (rc)
-        env->ThrowError("CudaSplatFps: %s error %d with the candidates of picture %d", lib.lib_name.c_str(), rc, c);
+        env->ThrowError("CudaSplatFps: %s error %d with the candidates of picture %d", dynlib::gpu_lib_name, rc, c);
     }
 
     // the sources and fields frame e needs, then its start on the device
@@ -624,7 +618,7 @@ namespace
       }
       const int rc = lib.frame_start(ctx_, e.p, (double)e.dnum / (double)e.dden, strength_, nullptr);
       if (rc)
-        env->ThrowError("CudaSplatFps: %s error %d while building frame %d", lib.lib_name.c_str(), rc, e.k);
+        env->ThrowError("CudaSplatFps: %s error %d while building frame %d", dynlib::gpu_lib_name, rc, e.k);
     }
 
     std::deque<int> started_; // output frames started on the device and not finished yet, oldest first (at most 2)
@@ -683,7 +677,7 @@ namespace
       if (rc == 1 || rc == 2)
         return rc == 1 ? src : srcN;
       if (rc)
-        env->ThrowError("CudaSplatFps: %s error %d while building frame %d", lib.lib_name.c_str(), rc, e.k);
+        env->ThrowError("CudaSplatFps: %s error %d while building frame %d", dynlib::gpu_lib_name, rc, e.k);
       return dst;
     }
   };

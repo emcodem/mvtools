@@ -4,10 +4,8 @@
 #   cmake --build build/mingw          -> build/mingw/bin: mvtools2.dll, DePan.dll, DePanEstimate.dll,
 #                                         mvtools_vsbridge.dll, cudafilters.dll
 #
-# Not built: mvtools_cuda.dll (nvcc has no Linux-hosted Windows target; build it natively with build_windows.ps1 and put it
-# next to the cross-compiled DLLs, the C API between them is plain C). The MinGW mvtools2.dll uses the intrinsic code
-# paths instead of the NASM sources of the MSVC build, and has no avstp support (def.h), so MAnalyse runs single-sliced
-# under AviSynth+ (as on Linux): use the MSVC build for production speed.
+# The MinGW mvtools2.dll uses the intrinsic code paths instead of the NASM sources of the MSVC build, and has no avstp
+# support (def.h), so MAnalyse runs single-sliced under AviSynth+ (as on Linux): use the MSVC build for production speed.
 #
 # Compiler: the Debian / Ubuntu packages g++-mingw-w64-x86-64-posix + binutils-mingw-w64-x86-64 (any prefix: without
 # root, `apt download` them plus gcc-mingw-w64-x86-64-posix{,-runtime}, gcc-mingw-w64-base, mingw-w64-common,

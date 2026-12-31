@@ -136,12 +136,12 @@ void Registry::init() {
     return;
   }
   // the same choice as every GPU plugin of this package (one library, one registry per process)
-  void* lib = dynlib::open_gpu(dir, &lib_name_);
-  vulkan_ = std::strcmp(lib_name_, dynlib::gpu_lib_name) == 0;
+  void* lib = dynlib::open_gpu(dir);
+  lib_name_ = dynlib::gpu_lib_name;
+  vulkan_ = true;
   if (!lib) {
-    why_ = !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error()
-      : std::string(lib_name_) + " was not found in CudaConvolution's folder or could not be loaded (" +
-        dynlib::last_error() + ")";
+    why_ = std::string(lib_name_) + " was not found in CudaConvolution's folder or could not be loaded (" +
+      dynlib::last_error() + ")";
     return;
   }
   const std::string ln = lib_name_;

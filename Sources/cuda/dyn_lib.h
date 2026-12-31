@@ -1,6 +1,6 @@
 // Run-time library loading for Windows and POSIX: open a shared library, look up a symbol, find the folder of the module
-// that contains a given address. Used by GpuBackend (mvtools2), cudafilters' CudaLib and mvtools_cuda's NVOFA loader, so
-// none of them needs <windows.h> or <dlfcn.h> itself.
+// that contains a given address. Used by GpuBackend (mvtools2) and the other GPU plugins, so none of them needs
+// <windows.h> or <dlfcn.h> itself.
 
 #ifndef MV_DYN_LIB_H
 #define MV_DYN_LIB_H
@@ -83,14 +83,12 @@ namespace dynlib
 #endif
 
 #ifdef _WIN32
-  constexpr const char *cuda_lib_name = "mvtools_cuda.dll";
   constexpr const char *nvofa_lib_name = "nvofapi64.dll";
   constexpr const char *nvenc_lib_name = "nvEncodeAPI64.dll";
   constexpr const char *vsbridge_lib_name = "mvtools_vsbridge.dll";
   constexpr const char *cuda_driver_name = "nvcuda.dll";
   constexpr const char *nvhw_lib_name = "mvtools_nvhw.dll";
 #else
-  constexpr const char *cuda_lib_name = "libmvtools_cuda.so";
   constexpr const char *nvofa_lib_name = "libnvidia-opticalflow.so.1";
   constexpr const char *nvenc_lib_name = "libnvidia-encode.so.1";
   constexpr const char *vsbridge_lib_name = "libmvtools_vsbridge.so";
@@ -103,7 +101,7 @@ namespace dynlib
   // where a file of that name would be loaded in place of the driver's. Libraries are never unloaded: their functions
   // stay in use until the process ends.
   //
-  // Contract for every lazily loaded dependency (mvtools_cuda, NVOFA, NVENC, ...): a missing or broken library must never
+  // Contract for every lazily loaded dependency (mvtools_gpu, NVOFA, NVENC, ...): a missing or broken library must never
   // hang or crash the host, only switch the caller to its fallback. Hence:
   // - Windows: no modal "system error" box for a missing / broken DLL or dependency (it would block a headless encode);
   // - POSIX: RTLD_NOW, so unresolved symbols fail here instead of aborting the process at the first call;
@@ -175,46 +173,10 @@ namespace dynlib
   constexpr const char *gpu_lib_name = "libmvtools_gpu.so";
 #endif
 
-  // Text of the last open_gpu failure that has a better explanation than "not found" (empty otherwise); callers append
-  // it to their "GPU not available" reason.
-  inline std::string &gpu_open_error()
+  // The GPU library of the plugins: mvtools_gpu in the plugin's folder dir. nullptr when it is missing or cannot be
+  // loaded (last_error() says why).
+  inline void *open_gpu(const std::filesystem::path &dir)
   {
-    static std::string e;
-    return e;
-  }
-
-  // The GPU library in folder dir (same C API, mvcuda.h): mvtools_gpu (Vulkan, every vendor) by default.
-  // MVTOOLS_GPU_BACKEND=cuda loads the CUDA reference library mvtools_cuda instead (developer builds with
-  // MVTOOLS_CUDA=ON; releases do not ship it), and fails with gpu_open_error() set when the file is not there. Without
-  // the variable, a folder with mvtools_cuda but no mvtools_gpu (the CUDA-only BM3D test bundles) loads mvtools_cuda.
-  // *name (optional): the file name of the library chosen (also when it is null). Every caller gets the same choice, so
-  // all plugins of a process use one library (one frame registry).
-  inline void *open_gpu(const std::filesystem::path &dir, const char **name = nullptr)
-  {
-    const char *f = std::getenv("MVTOOLS_GPU_BACKEND");
-    const std::string force = f ? f : "";
-    gpu_open_error().clear();
-    if (force == "cuda" || force == "CUDA")
-    {
-      if (name)
-        *name = cuda_lib_name;
-      std::error_code ec;
-      if (!std::filesystem::exists(dir / cuda_lib_name, ec))
-      {
-        gpu_open_error() = "MVTOOLS_GPU_BACKEND=cuda: mvtools_cuda is not shipped in releases; build it with MVTOOLS_CUDA=ON";
-        return nullptr;
-      }
-      return open(dir / cuda_lib_name);
-    }
-    std::error_code ec;
-    if (force.empty() && !std::filesystem::exists(dir / gpu_lib_name, ec) && std::filesystem::exists(dir / cuda_lib_name, ec))
-    {
-      if (name)
-        *name = cuda_lib_name;
-      return open(dir / cuda_lib_name);
-    }
-    if (name)
-      *name = gpu_lib_name;
     return open(dir / gpu_lib_name);
   }
 

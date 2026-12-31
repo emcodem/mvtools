@@ -1,6 +1,6 @@
 // The script functions GpuDevice() and GpuDeviceList() of the GPU plugins (mvtools2, cudafilters, splatfps,
 // CudaConvolution): each plugin registers the same two functions, which talk to the one GPU library of the process
-// (dynlib::open_gpu: mvtools_cuda or mvtools_gpu) through its device-choice entries (mvcuda.h, API 38).
+// (dynlib::open_gpu: mvtools_gpu) through its device-choice entries (mvcuda.h, API 38).
 //
 //   GpuDevice(x, log)     the GPU this process uses: x int = device number, x string = part of the name or PCI address
 //                         ("01:00.0"). Must come before the first GPU filter; the same device again is fine. Returns the
@@ -45,11 +45,11 @@ namespace gpudev
         r.why = "the plugin folder could not be determined";
         return r;
       }
-      void *h = dynlib::open_gpu(dir, &r.name);
+      r.name = dynlib::gpu_lib_name;
+      void *h = dynlib::open_gpu(dir);
       if (!h)
       {
-        r.why = !dynlib::gpu_open_error().empty() ? dynlib::gpu_open_error()
-          : std::string(r.name ? r.name : "the GPU library") + " was not found in the plugin folder or could not be loaded";
+        r.why = std::string(r.name) + " was not found in the plugin folder or could not be loaded";
         return r;
       }
       auto version = reinterpret_cast<int (*)()>(dynlib::symbol(h, "mvcuda_api_version"));

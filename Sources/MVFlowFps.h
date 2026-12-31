@@ -136,7 +136,7 @@ private:
 
   bool _mt_flag;
 
-  // GPU rendering (CudaMFlowFps, GpuBackend / mvtools_cuda.dll) of the mask=2 path: decided at construction, CPU
+  // GPU rendering (CudaMFlowFps, GpuBackend / mvtools_gpu.dll) of the mask=2 path: decided at construction, CPU
   // fallback per frame. Output: token frames (made again on request through _producer); frames made on the CPU (source
   // frames at time 0, unusable vectors) are uploaded. _gpu_mutex: GetFrame and the regeneration share the vector clip state.
   bool _gpu_ok;

@@ -1,6 +1,5 @@
-// Optional GPU backend: loads the GPU library next to mvtools2 at run time (mvtools_gpu, Vulkan; mvtools_cuda with the
-// environment variable MVTOOLS_GPU_BACKEND=cuda). Only the library's plain C interface (cuda/mvcuda.h types), no link
-// dependencies; if the library, a device or a matching API version is missing, usable() is false and the filters run
+// Optional GPU backend: loads the GPU library next to mvtools2 at run time (mvtools_gpu, Vulkan). Only the library's
+// plain C interface (cuda/mvcuda.h types), no link dependencies; if the library, a device or a matching API version is missing, usable() is false and the filters run
 // their CPU code.
 
 #ifndef __MV_GPU_BACKEND__

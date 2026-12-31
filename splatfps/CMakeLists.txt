@@ -1,5 +1,5 @@
 # splatfps: motion-compensated frame-rate conversion (SplatFps / CudaSplatFps), its own plugin DLL. Plain C++ here;
-# the device code goes into mvtools_cuda, which the plugin opens at run time (as cudafilters does).
+# the device code goes into mvtools_gpu, which the plugin opens at run time (as cudafilters does).
 #
 # splat_core: the exact CPU path of the stages. It needs the float32 arithmetic in source order: no contraction of
 # a * b + c into FMA, no reassociation (MSVC /fp:precise is the default and does not contract; GCC / Clang need

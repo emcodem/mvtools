@@ -1,11 +1,11 @@
 #pragma once
-// The shared GPU library (mvtools_cuda.dll on CUDA, mvtools_gpu.dll on Vulkan, Sources/cuda/mvcuda.h): CudaConvolution's
+// The shared GPU library (mvtools_gpu.dll, Vulkan, Sources/cuda/mvcuda.h): CudaConvolution's
 // GPU engine and the device-frame registry ("token frames") of the companion GPU plugins.
 //
 // A token frame is an ordinary AviSynth frame whose luma row 0 holds a small header (magic, token, producer, frame
 // number, format); the picture lives in device memory, owned by the registry in the GPU library. Nothing links against
 // that library: it is opened from CudaConvolution's folder by the rule every GPU plugin of this package follows
-// (mvtools_gpu, or mvtools_cuda with MVTOOLS_GPU_BACKEND=cuda), so all plugins of a process share
+// (mvtools_gpu), so all plugins of a process share
 // one device and one registry. Without it CudaConvolution runs on the CPU only (cpu=true), and a token frame it cannot
 // read is an error, never picture data. The library is accepted only with a token API this file knows (see Registry).
 #include <atomic>
@@ -43,7 +43,7 @@ class Registry {
   std::string why() const;  // only meaningful while !available()
   int api_version() const { return api_; }
 
-  // file name of the library (mvtools_cuda.dll / mvtools_gpu.dll) and its backend ("CUDA" / "Vulkan")
+  // file name of the library (mvtools_gpu.dll) and its backend ("Vulkan")
   const char* lib_name() const { return lib_name_; }
   const char* backend() const { return vulkan_ ? "Vulkan" : "CUDA"; }
   // name of the GPU the library runs on

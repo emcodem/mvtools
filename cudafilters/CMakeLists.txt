@@ -1,5 +1,5 @@
 # cudafilters: AviSynth+ GPU filters (CudaUpload, CudaBob, CudaNVOFAnalyse, ...). Plain C++, no CUDA toolkit needed:
-# all device code is in mvtools_cuda, which this plugin opens at run time from its own folder.
+# all device code is in mvtools_gpu, which this plugin opens at run time from its own folder.
 
 file(GLOB CUDAFILTERS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/*.h")
 

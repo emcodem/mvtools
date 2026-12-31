@@ -1,5 +1,5 @@
 // Error statistic of a picture pair and the temporal fallback: shared by the CPU path (splat_me.cpp) and the GPU
-// (mvtools_cuda computes the row sums on the device, this finishes on the host), so both give the same double.
+// (mvtools_gpu computes the row sums on the device, this finishes on the host), so both give the same double.
 //
 // m is the mean match error of the two fields that meet at the output frame (the forward field of P and the backward
 // field of N), each error capped at error_window_cap, over the picture without a border of 1 / error_window_div of

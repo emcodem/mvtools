@@ -112,7 +112,7 @@ protected:
     int pixelsize; // PF
     int bits_per_pixel;
 
-  // GPU recalculation (GpuBackend / mvtools_cuda.dll): decided at construction, falls back to the CPU per frame
+  // GPU recalculation (GpuBackend / mvtools_gpu.dll): decided at construction, falls back to the CPU per frame
   bool _gpu_ok;
   bool _super_lite; // super clip made by CudaMSuper: picture only, completed by MVSuper::CompleteLite for the CPU search
   int _gpu_slices;

@@ -58,15 +58,12 @@ namespace gpuin
       const std::filesystem::path dir = dynlib::module_dir(self);
       if (dir.empty())
         return fail("the plugin folder could not be determined");
-      const char *file = dynlib::gpu_lib_name;
-      void *lib = dynlib::open_gpu(dir, &file);
-      const bool vulkan = std::strcmp(file, dynlib::gpu_lib_name) == 0;
+      void *lib = dynlib::open_gpu(dir);
       if (!lib)
       {
-        const std::string &e = dynlib::gpu_open_error();
         if (log)
-          std::fprintf(stderr, "%s: %s not loaded (%s)\n", who, file, (e.empty() ? dynlib::last_error() : e).c_str());
-        return fail(!e.empty() ? e : std::string(vulkan ? "mvtools_gpu" : "mvtools_cuda") + " was not found or could not be loaded from the plugin folder");
+          std::fprintf(stderr, "%s: %s not loaded (%s)\n", who, dynlib::gpu_lib_name, dynlib::last_error().c_str());
+        return fail("mvtools_gpu was not found or could not be loaded from the plugin folder");
       }
       decltype(&mvcuda_api_version) api_version;
       decltype(&mvcuda_device_count) device_count;
@@ -77,8 +74,7 @@ namespace gpuin
       if (!all || api_version() != MVCUDA_API_VERSION)
         return fail("the GPU library does not match this plugin's build (API version): use the DLLs of one release together");
       if (device_count() <= 0)
-        return fail(vulkan ? "no usable GPU (no NVIDIA GPU for mvtools_cuda, no Vulkan 1.3 device with the needed features for mvtools_gpu)"
-                           : "no usable NVIDIA GPU (needs compute capability 6.0 or newer and a current driver)");
+        return fail("no usable GPU (no Vulkan 1.3 device with the needed features)");
       features = mvfeat::of_library(dynlib::symbol(lib, "mvcuda_features"));
       ok = true;
       return lib;
