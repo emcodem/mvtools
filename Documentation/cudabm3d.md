@@ -224,6 +224,9 @@ CudaDownload()                                # the frame count and rate of c
 - Device memory besides the token frames: about 7.5 x (2 * radius + 1) float copies of a 4:2:0 frame (rows padded to
   64 samples, chroma rows as long as luma rows), 9 x (2 * radius + 1) with `ref`. HD 4:2:0 (about 17 MB per float
   copy), radius 1: about 370 MB; radius 3 with ref: about 1 GB.
+  With `mc_interleaved=true`: about 3.5 x (2 * radius + 1) + 2 float copies, and with `bm_ref` 1.5 more
+  (`bm_ref_mode=1`) or 1.5 x (2 * radius + 1) more (`bm_ref_mode=2`). HD 4:2:0, radius 1: about 210 MB.
+  `chroma=true` (4:4:4) needs more.
 - `CUDABM3D_LOG=1` prints the device, the buffer size and every window restart to stderr.
 - bm_range (block_step 2, group 16, 960x540 4:2:0 16 bit, Vulkan, RTX 5090, whole script incl. source):
   bm_range 16 / 24 / 32 / 64 = 147 / 117 / 91 / 38 fps with radius 0, 77 / 66 / 55 / 29 fps with radius 2

@@ -31,6 +31,7 @@ namespace gpuin
 #define MV_GPU_FUNCTIONS(X) X(frame_upload) X(frame_upload_keyed) X(frame_download) X(frame_stats) X(producer_register) X(producer_unregister) \
     X(token_remake) X(producer_environment) X(token_pin) X(token_unpin) X(nvhw_ref) X(nvhw_unref)
     MV_GPU_FUNCTIONS(MV_GPU_MEMBER)
+    decltype(&mvcuda_memory_shortage) memory_shortage = nullptr; // (optional)
     bool ok = false;
     std::string why; // why ok is false
     const char *const who; // the plugin, in log lines
@@ -75,6 +76,7 @@ namespace gpuin
         return fail("the GPU library does not match this plugin's build (API version): use the DLLs of one release together");
       if (device_count() <= 0)
         return fail("no usable GPU (no Vulkan 1.3 device with the needed features)");
+      dynlib::load(lib, memory_shortage, "mvcuda_memory_shortage");
       features = mvfeat::of_library(dynlib::symbol(lib, "mvcuda_features"));
       ok = true;
       return lib;
@@ -122,9 +124,20 @@ namespace gpuin
       gpu_lib().producer_environment(id, environment_id(env));
     return id;
   }
-  // what to add to an error message about a frame that could not be read
+  // what to add to an error message about a GPU call that failed with rc, or a frame that could not be read
   inline const char *why_not_read(int rc)
   {
+    // The codes a lack of memory can cause. (MVCUDA_TOKEN_GONE: frames are given back when the memory runs out, sometimes
+    // sooner than they are read)
+    unsigned long long b[3];
+    if ((rc == -2 || rc == -4 || rc == MVCUDA_TOKEN_GONE) && gpu_lib().memory_shortage && gpu_lib().memory_shortage(b) == 0)
+    {
+      static thread_local char text[400];
+      std::snprintf(text, sizeof(text), ": the GPU memory ran out: a buffer of %.0f MB was needed, %.0f of %.0f MB are free now. "
+        "What helps: fewer filter instances, a smaller radius / tr, or a smaller frame store (environment variable "
+        "MVCUDA_CACHE_MB, e.g. 400)", b[0] / 1048576.0, b[1] / 1048576.0, b[2] / 1048576.0);
+      return text;
+    }
     return rc == MVCUDA_TOKEN_FOREIGN ? ": it comes from another script environment and has been dropped from GPU memory. End that "
                                         "script with CudaDownload(), or let the host keep the frame (gpu_api, frame_ref)"
                                       : "";
@@ -337,8 +350,8 @@ namespace gpuin
     MvCudaTokenHeader h;
     if (read_token(f, vi, h))
       return f;
-    if (upload_frame(f, vi, fmt, producer, n, h) != 0)
-      env->ThrowError("%s: frame %d could not be uploaded to the GPU", gpu_lib().who, n);
+    if (const int rc = upload_frame(f, vi, fmt, producer, n, h))
+      env->ThrowError("%s: frame %d could not be uploaded to the GPU (code %d)%s", gpu_lib().who, n, rc, why_not_read(rc));
     PVideoFrame dst = new_frame(vi, f, env);
     write_token(dst, h);
     return dst;
@@ -458,6 +471,7 @@ namespace gpuin
   // registry), the inputs are pinned one after the other, so that making one again cannot evict another under a small
   // budget: evicted uploads are uploaded again from the frame in in, evicted tokens made again by their producers. Then
   // op runs once more, and only once: pinned frames stay reachable. Returns op's code.
+  // A call that failed after the device memory ran out is repeated: the library gives memory back after each.
   template <class Op>
   int run_inputs(const GpuFrame *in, int count, IScriptEnvironment *env, Op op)
   {
@@ -469,7 +483,14 @@ namespace gpuin
         return in[i].rc;
       tok[i] = in[i].h.token;
     }
-    int rc = op(tok.data());
+    const auto call = [&] {
+      int r = op(tok.data());
+      unsigned long long b[3];
+      for (int i = 0; r == -2 && i < 16 && lib.memory_shortage && lib.memory_shortage(b) == 0; i++)
+        r = op(tok.data());
+      return r;
+    };
+    int rc = call();
     if (rc != MVCUDA_TOKEN_GONE)
       return rc;
     // released on every way out, also when op throws: a pin left behind keeps its frame from ever being evicted
@@ -500,7 +521,7 @@ namespace gpuin
           tok[k] = f.h.token;
     }
     if (pinned == count)
-      rc = op(tok.data());
+      rc = call();
     else if (foreign)
       return MVCUDA_TOKEN_FOREIGN; // the cause, for the error message
     if (rc == MVCUDA_TOKEN_GONE && log_enabled())

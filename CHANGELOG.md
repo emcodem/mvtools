@@ -28,6 +28,11 @@ Change log
   - Add: Vulkan: GPUs without atomic addition of 32-bit floats (AMD RX 5000 / 6000, graphics of Ryzen 7000 desktop
     processors) are no longer refused. All filters run on them except CudaBM3D and CudaMDegrain3D (error at creation).
     Tested on an integrated Radeon (RDNA2) only.
+  - Mod: CudaBM3D: mc_interleaved=true needs about half the GPU memory for its buffers. Same output.
+  - Mod: when the GPU memory is full, all buffers that are kept for reuse and then the oldest stored frames are given back
+    and the allocation is tried again. Before, filters stopped with an error although memory could have been freed.
+  - Mod: CudaBM3D, CudaMDegrain3D: an error for lack of GPU memory says how much was needed, how much is free, and what
+    helps. So do the errors of other filters about frames that could not be read from or sent to the GPU.
   - Fix: Vulkan: AMD GPUs: a workaround for wrong results and hangs of the motion search. On one AMD driver 8-bit writes to
     GPU memory were lost and one barrier was observed not to be enough in the step that makes the global vector; the
     kernels now write in another form and use two barriers there. AMD only: nothing changes on other GPUs. Confirmed on

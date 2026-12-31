@@ -31,6 +31,20 @@ namespace mvc
   void *pin_alloc(size_t bytes);
   void pin_free(void *p, size_t bytes);
   void pool_trim();                           // returns all pooled (free) buffers to the driver
+  // New device memory for dev_alloc, up_alloc and pipe_alloc; nullptr on failure. When there is none left, the free
+  // buffers of all pools and then registry frames, the oldest first, are given back until it fits. That waits for the
+  // pipeline, so where a wait could block (NoWait) only dev_alloc's pool is given back. Then the call fails, leased_call
+  // makes room after it, and the filter calls again (run_inputs in gpu_input.h).
+  void *new_buffer(size_t bytes);
+  bool make_room(int round);                  // one step of that: round 0 the pools, then frames; false: nothing left
+  // While it lives, this thread must not wait for the submitter: it is the submitter, or holds a lock an op may take
+  struct NoWait
+  {
+    NoWait();
+    ~NoWait();
+    NoWait(const NoWait &) = delete;
+    NoWait &operator=(const NoWait &) = delete;
+  };
 
   // one stream per running call, from a pool (non-blocking streams: concurrent calls overlap on the GPU)
   struct StreamLease

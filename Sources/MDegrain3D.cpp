@@ -157,7 +157,7 @@ namespace
       ctx_ = g.md3d_create(&p_, &tf_, &bytes);
       if (!ctx_)
         env->ThrowError("CudaMDegrain3D: the GPU context could not be made (device memory, or parameters the GPU "
-          "library does not take).");
+          "library does not take)%s.", gpuin::why_not_read(-2));
       if (stats_ && g.md3d_stats(ctx_, 0, nullptr) != 0)
         env->ThrowError("CudaMDegrain3D: the statistics (\"stats\") could not be set up on the GPU.");
       producer_ = gpuin::add_producer(&CudaMDegrain3D::regen, this, env);
