@@ -96,8 +96,8 @@ Requirements:
   (`shaderBufferFloat32AtomicAdd`: AMD RX 5000 / 6000 and the graphics of Ryzen 7000 desktop processors, some old Intel
   GPUs) every filter runs except `CudaBM3D` and `CudaMDegrain3D`, which stop with an error at creation. `CudaSplatFps`
   runs a slower kernel there. AMD: only an integrated Radeon (RDNA2) was tested. `CudaMAnalyse` with
-  `pel=4` crashes in the driver there, and single frames of 16-bit clips had small errors at random with several queues;
-  one queue is the default on AMD for that reason. NNEDI3 with 48x6 windows above 8 bit needs more than 32 KB of shared
+  `pel=4` crashes in the driver there, and with `CudaMAnalyse` (`global=true`) single frames had small errors
+  at random, often with several queues, rarely with one; one queue is the default on AMD for that reason. NNEDI3 with 48x6 windows above 8 bit needs more than 32 KB of shared
   memory, which AMD's Windows driver does not offer (not checked at creation). A GPU that runs every filter is preferred by the
   automatic choice, also an integrated one. The first suitable device is used; `GpuDevice()` or `MVG_VK_DEVICE` picks another
   (see "Choosing the GPU").

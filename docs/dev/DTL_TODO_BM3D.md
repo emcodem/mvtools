@@ -36,6 +36,8 @@ these ideas; the earlier steps they build on are items 2c (`min_dist`), 2f (`bm_
    8192 floats for the lists of the 16 references of a workgroup (B2_UNION has 4232; about 40 KB shared memory in all, over the
    32 KB of many GPUs). First step: a compact list entry or 8 references at a time, then the speed. The other way is a larger bm_range
    (RTX 5090, 1080p 16 bit, 24 -> 32): 9 -> 53 % full, time x 1.68 at radius 0, x 1.22 at radius 2.
+   2026-12-31 (issue #12, comment 8244924029), OPEN: `min_dist` as a list ([8, 4]: largest spacing first, smaller ones only while places are free) with
+   a paired `thSAD_nl` ([60, 40], linear in between). First step: the offline model.
 4. `nl_group_thr` + `trim_t_pow2` (posts 26, 27), after item 3. The first drops all non-local members of a group when the
    temporal members show a detail that they lack; the second drops the worst temporal member at radius 2 / 4 / 8 so that the
    Haar tree separates the two subgroups. First step: a quality study without kernel work, which also has to compare ordering

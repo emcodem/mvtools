@@ -32,7 +32,7 @@ Change log
     GPU memory were lost and one barrier was observed not to be enough in the step that makes the global vector; the
     kernels now write in another form and use two barriers there. AMD only: nothing changes on other GPUs. Confirmed on
     an integrated Radeon (RDNA2). MVG_VK_AMD_FIX=0 turns it off, =1 turns it on for any GPU (for tests).
-  - Mod: Vulkan: AMD GPUs: one queue by default. With several queues, single frames of 16-bit clips had a small wrong area
+  - Mod: Vulkan: AMD GPUs: one queue by default. With several queues, single frames had a small wrong area
     at random on an integrated Radeon, and many filter threads were often much slower. MVG_VK_QUEUES=n (1 .. 8) overrides.
   - Fix: CudaMAnalyse: two steps of the search read GPU memory that other threads of the same group had just written without
     the memory barrier the Vulkan rules ask for. No wrong output is known to come from it. Same output and speed on NVIDIA.
