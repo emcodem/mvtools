@@ -2324,6 +2324,24 @@ const VSFrame *to_vs_frame(BridgeFilter &f, PVideoFrame &pf, VSCore *core)
   return dst;
 }
 
+// A filter that makes fields of frames or frames of fields (CudaSeparateFields, CudaWeave): the frame property that tells a
+// VS filter which of the two it has, as std.SeparateFields (_Field) and std.DoubleWeave (_FieldBased) set it. A later
+// function of the bridge reads it too (set_field_order), also behind a VS filter such as std.SelectEvery.
+const VSFrame *set_field_props(const BridgeFilter &f, const VSFrame *frame, IClip *inst, int n, VSCore *core)
+{
+  const AVSValue first = f.args.IsArray() && f.args.ArraySize() ? f.args[0] : f.args;
+  const bool fields = f.avs_vi.IsFieldBased();
+  if (!first.IsClip() || first.AsClip()->GetVideoInfo().IsFieldBased() == fields)
+    return frame;
+  VSFrame *c = g_vsapi->copyFrame(frame, core); // shares the picture
+  g_vsapi->freeFrame(frame);
+  VSMap *p = g_vsapi->getFramePropertiesRW(c);
+  g_vsapi->mapDeleteKey(p, fields ? "_FieldBased" : "_Field");
+  const bool top = inst->GetParity(n);
+  g_vsapi->mapSetInt(p, fields ? "_Field" : "_FieldBased", fields ? top : top ? 2 : 1, maReplace);
+  return c;
+}
+
 // An instance for one GetFrame call. MT_MULTI_INSTANCE: one call per instance at a time, so an idle one is taken or a
 // new one created (as AviSynth+ does per prefetch thread); other modes share the first instance.
 IClip *acquire(BridgeFilter &f)
@@ -2443,7 +2461,7 @@ const VSFrame *VS_CC filter_get_frame(int n, int ar, void *instance, void **fram
     PVideoFrame pf = inst->GetFrame(n, &g_env);
     if (!pf)
       g_env.ThrowError("%s: no frame returned", f.name.c_str());
-    out = to_vs_frame(f, pf, core);
+    out = set_field_props(f, to_vs_frame(f, pf, core), inst, n, core);
   }
   catch (const AvisynthError &e)
   {
