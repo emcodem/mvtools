@@ -21,6 +21,9 @@ struct SplatCtx
   // output frames as device frames (mvcuda_splat_ctx_token_output / _frame_finish_token in mvcuda.h)
   virtual int token_output() = 0;
   virtual int frame_finish_token(unsigned long long producer, int frame, MvCudaTokenHeader *out) = 0;
+  // one frame as a device frame, outside the started queue (mvcuda_splat_ctx_frame_token in mvcuda.h)
+  virtual int frame_token(int p, double d, double strength, unsigned long long producer, int frame,
+    MvCudaTokenHeader *out) = 0;
   // the in-between picture at phase d between source pictures p and p + 1 (needs the sources p - 1 .. p + 2, p - 1 only
   // when p > 0): frame_start queues it (d_adj, or null: the phase after the temporal fallback), frame_finish waits for
   // the oldest started frame and writes it as codes into host planes (out null: dropped). source() may be called in

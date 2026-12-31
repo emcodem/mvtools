@@ -824,6 +824,13 @@ MVCUDA_API int mvcuda_splat_ctx_frame_finish_token(void *ctx, unsigned long long
   MvCudaTokenHeader *out);
 MVCUDA_API int mvcuda_splat_ctx_frame_start(void *ctx, int p, double d, double strength, double *d_adj);
 MVCUDA_API int mvcuda_splat_ctx_frame_finish(void *ctx, void *const out[3], const int out_pitch_bytes[3]);
+// One frame outside the started queue, e.g. to make an evicted output token again: the frame of frame_start(p, d,
+// strength) in either output mode, built, waited for and registered for producer / frame in one call; *out is filled
+// when 0 is returned, 1 / 2 is a scene cut (*out is left alone). Needs the sources as frame_start does; giving the
+// context sources far from its position drops the ones kept there (ask has_source before the next frame_start).
+// Started frames are not affected.
+MVCUDA_API int mvcuda_splat_ctx_frame_token(void *ctx, int p, double d, double strength, unsigned long long producer,
+  int frame, MvCudaTokenHeader *out);
 // External vector sources (candidate clips): after mvcuda_splat_ctx_external (before the first source) the context runs
 // no phase correlation; the fields of picture c come from mvcuda_splat_ctx_candidates, which needs the sources c-1
 // (when bwd is given) .. c+1: fwd = 2n planes of the ME grid (vx, vy per candidate, from c into c+1), bwd = 2n planes or

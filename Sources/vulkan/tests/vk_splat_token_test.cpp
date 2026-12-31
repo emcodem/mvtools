@@ -3,7 +3,8 @@
 // (mvcuda_splat_ctx_token_output / _frame_finish_token) and downloaded; the output frames and the scene cut codes must
 // be identical (exact=1), also with dropped frames. Synthetic moving pictures with and without a scene change, formats
 // with the planes packed in the device frame (used in place) and not packed (copied), sources made by an upload and by a
-// GPU kernel, and the error codes.
+// GPU kernel, single frames made outside the started queue (mvcuda_splat_ctx_frame_token) between frame_start and
+// frame_finish, near the position and far behind it, and the error codes.
 //   vk_splat_token_test <library>
 // With MVCUDA_CACHE_MB=1 the source frames are evicted all the time (the test makes them again on MVCUDA_TOKEN_GONE and
 // overwrites freed buffers right away).
@@ -18,7 +19,8 @@
 #define FUNCTIONS(X) X(mvcuda_splat_ctx_create) X(mvcuda_splat_ctx_free) X(mvcuda_splat_ctx_has_source)                  \
   X(mvcuda_splat_ctx_source) X(mvcuda_splat_ctx_source_token) X(mvcuda_splat_ctx_frame_start)                           \
   X(mvcuda_splat_ctx_frame_finish) X(mvcuda_frame_upload) X(mvcuda_merge) X(mvcuda_splat_ctx_source_frame)             \
-  X(mvcuda_splat_ctx_token_output) X(mvcuda_splat_ctx_frame_finish_token) X(mvcuda_frame_download)
+  X(mvcuda_splat_ctx_token_output) X(mvcuda_splat_ctx_frame_finish_token) X(mvcuda_frame_download)     \
+  X(mvcuda_splat_ctx_frame_token)
 #define DECLARE(fn) static decltype(&::fn) p_##fn;
 FUNCTIONS(DECLARE)
 
@@ -288,6 +290,76 @@ static Result render(const MvCudaSplatParams &sp, const MvCudaFrameFormat &f, co
   return res;
 }
 
+// frames p and p + 1 (p = 1, 3, 5, 7) are started, then single frames are made with frame_token before the two are
+// finished: the frame p - 1, and from p = 5 on also frames far behind, whose sources push the current ones out of the
+// context. Every one must equal the frame made in order (ref). Returns the number that differ; singles counts them.
+static int outside_queue(const MvCudaSplatParams &sp, const std::vector<Picture> &src, const Result &ref, bool token_out,
+  int &singles)
+{
+  void *ctx = create(sp);
+  if (token_out)
+    check(p_mvcuda_splat_ctx_token_output(ctx) == 0, "token_output");
+  auto sources = [&](int p) {
+    for (int q = p - 1; q <= p + 2; q++)
+      if (q >= 0 && !p_mvcuda_splat_ctx_has_source(ctx, q))
+        check(p_mvcuda_splat_ctx_source(ctx, q, src[q].plane, src[q].pitch) == 0, "source");
+  };
+  Picture o = src[0];
+  for (int c = 0; c < 3; c++)
+    o.plane[c] = o.data.data() + (static_cast<unsigned char *>(src[0].plane[c]) - src[0].data.data());
+  auto differs = [&](int p, int rc) {
+    return (rc != ref.rc[p] || (!rc && o.data != ref.out[p].data)) ? 1 : 0;
+  };
+  int differ = 0;
+  double dadj = 0;
+  for (int p = 1; p <= 7; p += 2)
+  {
+    for (int i = 0; i < 2; i++)
+    {
+      sources(p + i);
+      check(p_mvcuda_splat_ctx_frame_start(ctx, p + i, 0.5, 1.0, &dadj) == 0, "frame_start");
+    }
+    std::vector<int> made = { p - 1 };
+    if (p >= 5)
+      made.push_back(0);
+    if (p >= 7)
+      made.push_back(5); // the scene change of the sequence that has one
+    for (int r : made)
+    {
+      sources(r);
+      MvCudaTokenHeader h = {};
+      const int rc = p_mvcuda_splat_ctx_frame_token(ctx, r, 0.5, 1.0, 9, r, &h);
+      check(rc >= 0, "frame_token");
+      if (!rc)
+      {
+        check(h.magic == MVCUDA_TOKEN_MAGIC && h.producer == 9 && h.frame == r, "frame_token header");
+        check(p_mvcuda_frame_download(h.token, o.plane, o.pitch) == 0, "frame_token download");
+      }
+      else
+        check(h.magic == 0, "frame_token wrote a header at a scene cut");
+      differ += differs(r, rc);
+      singles++;
+    }
+    for (int i = 0; i < 2; i++)
+    {
+      MvCudaTokenHeader h = {};
+      int rc = token_out ? p_mvcuda_splat_ctx_frame_finish_token(ctx, 7, p + i, &h)
+                         : p_mvcuda_splat_ctx_frame_finish(ctx, o.plane, o.pitch);
+      check(rc >= 0, "finish");
+      if (!rc && token_out)
+        check(p_mvcuda_frame_download(h.token, o.plane, o.pitch) == 0, "output download");
+      differ += differs(p + i, rc);
+    }
+  }
+  // the last frames made far behind have pushed out the sources of pair 8, whose fields may still be there
+  check(!p_mvcuda_splat_ctx_has_source(ctx, 8), "source 8 is still there");
+  MvCudaTokenHeader h = {};
+  check(p_mvcuda_splat_ctx_frame_start(ctx, 8, 0.5, 1.0, &dadj) == -4, "frame_start without its sources");
+  check(p_mvcuda_splat_ctx_frame_token(ctx, 8, 0.5, 1.0, 9, 8, &h) == -4, "frame_token without its sources");
+  p_mvcuda_splat_ctx_free(ctx);
+  return differ;
+}
+
 static void errors(const MvCudaSplatParams &sp, const MvCudaFrameFormat &f, const std::vector<Picture> &src,
   bool small_budget)
 {
@@ -338,6 +410,10 @@ static void errors(const MvCudaSplatParams &sp, const MvCudaFrameFormat &f, cons
     o.plane[c] = o.data.data() + (static_cast<unsigned char *>(pic.plane[c]) - pic.data.data());
   check(p_mvcuda_splat_ctx_frame_finish(ctx, o.plane, o.pitch) == -4, "frame_finish in token mode");
   check(p_mvcuda_splat_ctx_frame_finish_token(ctx, 0, 0, &h) == 0, "the frame is still there");
+  check(p_mvcuda_splat_ctx_frame_token(ctx, 0, 0.5, 1.0, 0, 0, nullptr) == -4, "frame_token without a header");
+  check(p_mvcuda_splat_ctx_frame_token(ctx, -1, 0.5, 1.0, 0, 0, &h) == -4, "frame_token before the clip");
+  check(p_mvcuda_splat_ctx_frame_token(ctx, 5, 0.5, 1.0, 0, 0, &h) == -4, "frame_token without sources");
+  check(p_mvcuda_splat_ctx_frame_finish_token(ctx, 0, 0, &h) == -4, "frame_token started a frame");
   check(p_mvcuda_splat_ctx_frame_start(ctx, 0, 0.5, 1.0, &dadj) == 0, "frame_start");
   p_mvcuda_splat_ctx_free(ctx); // with a started frame
 }
@@ -390,7 +466,7 @@ int main(int argc, char **argv)
           (static_cast<unsigned char *>(src[0].plane[k]) - src[0].data.data());
     }
     const int before = failures;
-    int remade = 0, cuts = 0, runs = 0, differ = 0;
+    int remade = 0, cuts = 0, runs = 0, differ = 0, singles = 0;
     // the pictures and codes of every variant against host sources and host output
     for (int seq = 0; seq < 2; seq++)
       for (int drops = 0; drops < 2; drops++)
@@ -415,14 +491,22 @@ int main(int argc, char **argv)
           remade += got.remade;
           runs++;
         }
+        if (!drops)
+          for (int token_out = 0; token_out < 2; token_out++)
+          {
+            const int d = outside_queue(sp, s, host, token_out != 0, singles);
+            if (d)
+              std::printf("  scene cut %d frame_token token_out %d: %d frames differ\n", seq, token_out, d);
+            differ += d;
+          }
       }
     check(!differ, "device frame output differs from host output");
     check(cuts > 0, "no scene cut in the sequence with a scene change");
     if (small_budget)
       check(remade > 0, "no token had to be made again under the small budget");
     errors(sp, f, src, small_budget);
-    std::printf("%s: %d frames differ in %d runs of %d, %d scene cuts, %d tokens made again: %s\n", c.name, differ, runs,
-      N - 2, cuts, remade, failures == before ? "ok" : "FAILED");
+    std::printf("%s: %d frames differ in %d runs of %d and %d single frames, %d scene cuts, %d tokens made again: %s\n",
+      c.name, differ, runs, N - 2, singles, cuts, remade, failures == before ? "ok" : "FAILED");
   }
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
   return failures ? 1 : 0;

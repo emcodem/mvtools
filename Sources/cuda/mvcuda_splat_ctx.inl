@@ -211,7 +211,7 @@ namespace SPLAT_NS
     int stage_next_ = 0;
     unsigned char *pout_[NOUT] = {};
     double *ptf_ = nullptr;
-    cudaEvent_t out_ev_[NOUT] = {}, tf_ev_ = nullptr;
+    cudaEvent_t out_ev_[NOUT] = {}, tf_ev_ = nullptr, one_ev_ = nullptr; // one_ev_: frame_token
     // started frames, oldest first: download slot (pend_head_ + i) % NOUT holds the frame of source pair p = pend_p_[]
     // pend_cut_: 0 built, 1 / 2 scene cut (nothing built, the caller passes source P / N on)
     int pend_p_[NOUT] = {}, pend_cut_[NOUT] = {}, pend_head_ = 0, pend_n_ = 0;
@@ -435,7 +435,8 @@ namespace SPLAT_NS
             cudaEventCreateWithFlags(&out_ev_[i], cudaEventDisableTiming) != cudaSuccess)
           return;
       ptf_ = (double *)mvc::pin_alloc(sizeof(double) * 2 * (size_t)h);
-      if (!ptf_ || cudaEventCreateWithFlags(&tf_ev_, cudaEventDisableTiming) != cudaSuccess)
+      if (!ptf_ || cudaEventCreateWithFlags(&tf_ev_, cudaEventDisableTiming) != cudaSuccess ||
+          cudaEventCreateWithFlags(&one_ev_, cudaEventDisableTiming) != cudaSuccess)
         return;
       S_ = splat_exact::pcorr_state_new(st_, w, h, cfg_);
       ok_ = S_ != nullptr && sync(st_) == 0;
@@ -468,6 +469,8 @@ namespace SPLAT_NS
       mvc::pin_free(ptf_, sizeof(double) * 2 * (size_t)h);
       if (tf_ev_)
         cudaEventDestroy(tf_ev_);
+      if (one_ev_)
+        cudaEventDestroy(one_ev_);
       if (S_)
         splat_exact::pcorr_state_free(S_);
       if (st_)
@@ -719,6 +722,9 @@ namespace SPLAT_NS
     int build(int p, double d, double strength, double *d_adj, void *codes_out, int &cut)
     {
       cut = 0;
+      // fields kept from an earlier frame do not say that the pictures are still here
+      if (!src_.count(p) || !src_.count(p + 1))
+        return -4;
       int rc = fields(p);
       if (!rc)
         rc = fields(p + 1);
@@ -865,6 +871,35 @@ namespace SPLAT_NS
       if (!rc && out)
         mvc::frame_put(dst, producer, frame, *out); // complete: the device has passed the slot's event
       return rc;
+    }
+
+    // one frame built and registered at once, outside the started queue: pend_*, the slots' buffers and events and the
+    // fields kept stay. The scratch it shares with started frames (codes_ and the build's device buffers) is safe by
+    // stream order, the pair statistic (tfr_, ptf_, tf_ev_) is waited for inside every build.
+    int frame_token(int p, double d, double strength, unsigned long long producer, int frame,
+      MvCudaTokenHeader *out) override
+    {
+      if (!out)
+        return -4;
+      const std::shared_ptr<mvc::DevFrame> dst = mvc::frame_alloc(format(), true);
+      if (!dst)
+        return -2;
+      const bool in_place = packed(*dst);
+      int cut = 0;
+      int rc = build(p, d, strength, nullptr, in_place ? dst->plane[0] : codes_, cut);
+      if (!rc && cut)
+        return cut;
+      if (!rc && !in_place && !copy_codes(*dst, true))
+        rc = -2;
+      if (!rc && (cudaEventRecord(one_ev_, st_) != cudaSuccess || wait(one_ev_)))
+        rc = -2;
+      if (rc)
+      {
+        cudaStreamSynchronize(st_); // nothing queued may still write dst when it is released
+        return rc;
+      }
+      mvc::frame_put(dst, producer, frame, *out);
+      return 0;
     }
   };
 
