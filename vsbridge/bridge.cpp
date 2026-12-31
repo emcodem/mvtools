@@ -2801,9 +2801,8 @@ std::string vs_arg_string(const std::string &fname, const std::vector<ArgDef> &a
   bool gpu_clips = false;
 #ifdef MVBRIDGE_VS_GPU
   // Cuda* filters take GPU clips (gpu_clip_arg makes token clips of them); VapourSynth downloads them for all others.
-  // CudaSplatFps and the pelclip of CudaMSuper read pixels only.
-  gpu_clips = g_env.reg_api->getAPIVersion() >= VAPOURSYNTH_API_VERSION && fname.compare(0, 4, "cuda") == 0 &&
-              fname != "cudasplatfps";
+  // The pelclip of CudaMSuper and the vectors of CudaSplatFps are read as pixels.
+  gpu_clips = g_env.reg_api->getAPIVersion() >= VAPOURSYNTH_API_VERSION && fname.compare(0, 4, "cuda") == 0;
 #endif
   std::string s;
   for (const ArgDef &a : args)
@@ -2819,7 +2818,7 @@ std::string vs_arg_string(const std::string &fname, const std::vector<ArgDef> &a
     }
     if (a.array)
       s += "[]";
-    if (gpu_clips && a.type == 'c' && a.name != "pelclip")
+    if (gpu_clips && a.type == 'c' && a.name != "pelclip" && !(fname == "cudasplatfps" && a.name == "vectors"))
       s += ":all";
     if (!a.required)
       s += ":opt";

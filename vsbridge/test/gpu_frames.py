@@ -145,7 +145,7 @@ def case_other_formats():
 
 def chains():
     """name -> (filter chain of two clips, whether every frame stays on the GPU). False: CudaMFlowFps makes the last ones
-    on the CPU. None: CudaSplatFps and pelclip read pixels, so no token clip can be given to them."""
+    on the CPU. None: pelclip is read as pixels, so no token clip can be given to it."""
     c = core.cuda
     out = {
         'one clip': (lambda a, b: c.CudaRemoveGrain(c.CudaTemporalSoften(a, 2, 255, 255), 11), True),
@@ -181,7 +181,8 @@ def chains():
                 out[f.name] = (lambda a, b, f=f: f(a, scan='progressive', width=a.width // 2, height=a.height // 2,
                                                    token_out=1), True)
             elif f.name == 'CudaSplatFps':
-                out[f.name] = (lambda a, b, f=f: f(a, 50, 1), None)
+                # exact: the fast path is not the same from run to run
+                out[f.name] = (lambda a, b, f=f: f(a, 50, 1, exact=1), True)
     return out
 
 

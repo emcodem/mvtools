@@ -242,9 +242,9 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
     \         (bits == 8 || bits == 10 || bits == 12 || bits == 16) &&
     \         uc_interlace_kernel != "" && uc_interlace_preset == "" && uc_interlace_kernel == uc_interlace_preset_kernel &&
     \         c.Width % out_w == 0 && c.Height % out_h == 0 && c.Width / out_w <= 8 && c.Height / out_h <= 8
-    # tok: c may hold GPU token frames (GPU chain: QTGMC's output, the Cuda resizers). Only Cuda* filters,
-    # CudaConvolution and CudaDownload read them; CudaDownload goes in front of every CPU step (it passes normal
-    # frames through, so a stage that returned normal frames after all is fine too)
+    # tok: c may hold GPU token frames (GPU chain: QTGMC's output, the Cuda resizers, CudaSplatFps). Only Cuda*
+    # filters, SplatAnalyse, CudaConvolution and CudaDownload read them; CudaDownload goes in front of every CPU step
+    # (it passes normal frames through, so a stage that returned normal frames after all is fine too)
     tok = false
     if (!passthrough) {
         c = (i_in || frc == "mc") && wbits != bits ? c.ConvertBits(wbits, dither=-1, fulls=full, fulld=full) : c
@@ -259,11 +259,12 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
             plan = plan + scale_plan
         }
         if (frc == "mc") {
-            c = tok ? c.CudaDownload() : c   # CudaSplatFps and the CPU chain read normal frames
-            tok = false
+            # CudaSplatFps takes GPU frames as they are. With alpha or greyscale uc_FRCGpu starts with CPU steps
+            c = tok && (c.HasAlpha || c.IsY) ? c.CudaDownload() : c
             c = mc_gpu && threads > 0 ? c.Prefetch(threads) : c
             c = uc_FRC(c, p_n, p_d, gpu)
             c = mc_gpu && threads > 0 ? c.Prefetch(1) : c
+            tok = mc_gpu && !c.HasAlpha && !c.IsY
             plan = plan + " | frc=" + (gpu ? "splat" + (uc_frc_nvof && uc_NvofOk() ? "-nvof " : uc_frc_nvenc && uc_NvencOk() ? "-nvenc " : " ") : "mc ") + string(p_n) + "/" + string(p_d)
         }
         if (frc == "drop") {
@@ -589,7 +590,8 @@ function uc_FRC(clip c, int num, int den, bool "gpu")
 # GPU: CudaSplatFps with its default settings. Greyscale runs as 4:4:4 with neutral chroma;
 # alpha is converted with the picture's motion candidates (SplatAnalyse of the picture). SplatFps refuses 4:2:0 sited
 # on the luma rows (_ChromaLocation 2..5): such clips are treated as left-sited here (the output gets the source's
-# property back at the end).
+# property back at the end). c may hold GPU frames (not with alpha or greyscale); the result holds GPU frames, with
+# alpha or greyscale normal frames (the planes are joined / extracted on the CPU).
 function uc_FRCGpu(clip c, int num, int den)
 {
     m = c.HasAlpha ? c.RemoveAlphaPlane() : c
@@ -609,10 +611,11 @@ function uc_FRCGpu(clip c, int num, int den)
     \   : Undefined()
     vec = nvof || nvenc ? vec.Prefetch(4) : vec
     out = nvof || nvenc ? m.CudaSplatFps(num, den, vectors=vec) : m.CudaSplatFps(num, den)
+    out = c.HasAlpha || grey ? out.CudaDownload() : out
     if (c.HasAlpha) {
         ac = c.ExtractA().ConvertToYUV444()
         vec = nvof || nvenc ? vec : m.SplatAnalyse()
-        av = ac.CudaSplatFps(num, den, vectors=vec).ExtractY()
+        av = ac.CudaSplatFps(num, den, vectors=vec).CudaDownload().ExtractY()
     }
     out = grey ? out.ExtractY() : out
     return c.HasAlpha ? out.AddAlphaPlane(av) : out
