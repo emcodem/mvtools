@@ -275,7 +275,7 @@ MVCUDA_API int mvcuda_gnsearch_token(const MvCudaSuperParams *sp, const MvCudaGn
 MVCUDA_API int mvcuda_gnsearch2_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, unsigned long long a_token,
   unsigned long long b_token, int *payload_ab, int *payload_ba, int payload_words);
 
-// ---- vectors from NVIDIA's optical flow accelerator (cudafilters' CudaNVOFAnalyse, API 17), see mvcuda_nvof_vec.inl ------
+// ---- vectors from NVIDIA's optical flow accelerator (cudafilters' CudaNVOFAnalyse, API 17), see mvcuda_nvof_vec.cpp ------
 // NOT MAnalyse's search and not bit-exact with any CPU code: the median of NVOFA's flow under each block, at 1/pel pixel,
 // clamped to MAnalyse's search area, with its SAD. Exported by mvtools_gpu only (mvtools_cuda does not build it).
 

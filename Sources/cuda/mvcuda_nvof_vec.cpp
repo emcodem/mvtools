@@ -25,8 +25,6 @@
 
 namespace
 {
-  typedef mvc_pix pix;
-
   int ilog2(int v)
   {
     int l = 0;
@@ -48,14 +46,15 @@ static int nvof_dev(const MvCudaSuperParams *sp, const MvCudaNvofParams *np, con
   const int nblk = np->n_blk_x * np->n_blk_y, words = 3 + 3 * nblk;
   if (payload_words < words)
     return -4;
+  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
   std::string err;
   mvc_hw::OfLease lease;
   if (mvc_hw::nvof_begin(sp->width, sp->height, lease, err))
   {
-    static bool told = false;
-    if (!told)
+    static bool told[2] = {}; // once per sample size
+    if (!told[bps - 1])
       fprintf(stderr, "mvcuda nvof: %s\n", err.c_str());
-    told = true;
+    told[bps - 1] = true;
     return MVCUDA_NEEDS_CPU;
   }
   struct Rel
@@ -92,7 +91,7 @@ static int nvof_dev(const MvCudaSuperParams *sp, const MvCudaNvofParams *np, con
     const int shift = sp->bits_per_pixel > 8 ? sp->bits_per_pixel - 8 : 0;
     const mvc::DevPlane *pl[2] = { &s_src->pl[0], &s_ref->pl[0] };
     for (int i = 0; i < 2; i++)
-      NV_CHECK(mvc_slang_nvhw::of_gray(pl[i]->sub[0], (int)sizeof(pix), pl[i]->d.ew, pl[i]->d.hpad, pl[i]->d.vpad,
+      NV_CHECK(mvc_slang_nvhw::of_gray(pl[i]->sub[0], bps, pl[i]->d.ew, pl[i]->d.hpad, pl[i]->d.vpad,
         sp->width, sp->height, shift, lease.gray[i], lease.gray_pitch, st));
     return 0;
   });
@@ -135,7 +134,7 @@ static int nvof_dev(const MvCudaSuperParams *sp, const MvCudaNvofParams *np, con
       }
       g.ext_w = s_ref->pl[0].d.ew;
       g.ext_h = s_ref->pl[0].d.eh;
-      NV_CHECK(mvc_slang_nvhw::of_blocks(g, bp, (int)sizeof(pix), lease.flow, lease.flow_pitch, lease.gw, lease.gh, 4,
+      NV_CHECK(mvc_slang_nvhw::of_blocks(g, bp, bps, lease.flow, lease.flow_pitch, lease.gw, lease.gh, 4,
         d_vec, st));
       NV_CHECK(cudaMemcpyAsync(h_stage, d_vec, vec_bytes, cudaMemcpyDeviceToHost, st));
       return 0;
@@ -153,7 +152,7 @@ static int nvof_dev(const MvCudaSuperParams *sp, const MvCudaNvofParams *np, con
   return 0;
 }
 
-extern "C" int MVC_API(mvcuda_nvof_token)(const MvCudaSuperParams *sp, const MvCudaNvofParams *np, unsigned long long src_token,
+extern "C" int mvcuda_nvof_token(const MvCudaSuperParams *sp, const MvCudaNvofParams *np, unsigned long long src_token,
   unsigned long long ref_token, int *payload, int payload_words)
 {
   if (!sp || !np || !payload)
@@ -163,7 +162,8 @@ extern "C" int MVC_API(mvcuda_nvof_token)(const MvCudaSuperParams *sp, const MvC
   auto fs = mvc::frame_get(src_token), fr = mvc::frame_get(ref_token);
   if (!fs || !fr)
     return MVCUDA_TOKEN_GONE;
-  if (!mvc::super_fits(*fs, *sp, (int)sizeof(mvc_pix)) || !mvc::super_fits(*fr, *sp, (int)sizeof(mvc_pix)))
+  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
+  if (!mvc::super_fits(*fs, *sp, bps) || !mvc::super_fits(*fr, *sp, bps))
     return -4;
   return nvof_dev(sp, np, fs, fr, payload, payload_words);
 }
