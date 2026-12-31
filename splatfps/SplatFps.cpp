@@ -28,8 +28,7 @@
 // about 0.1-0.3 % of the samples). It runs one thread for most stages (about a second per built frame).
 
 #include "avisynth.h"
-#include "dyn_lib.h"
-#include "mvcuda.h"
+#include "gpu_input.h"
 #include "gpu_device_avs.h"
 #include "core/splat_core.h"
 #include "core/splat_me.h"
@@ -40,13 +39,12 @@
 #include "cand_clip.h"
 #include "config_args.h"
 #include "io_format.h"
+#include "token_in.h"
 
 #include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
-#include <filesystem>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -81,6 +79,7 @@ namespace
     int n_src_ = 0;
     double strength_ = 1.0;
     PClip vectors_; // candidate clip (cand_clip.h) or null: the built-in phase correlation
+    const unsigned long long env_id_; // gpuin::environment_id, for GPU frames as input
     // per source picture: samples (4:4:4), ME picture A and the phase-correlation state, the picture-build pyramid
     // (fast path, made when a built frame first needs it); and its fields once made
     struct Source
@@ -110,7 +109,7 @@ namespace
   public:
     SplatFps(PClip c, int num, int den, PClip vectors, const Config &cfg, IScriptEnvironment *env, bool exact = true,
       const char *name = "SplatFps")
-      : GenericVideoFilter(c), cfg_(cfg), name_(name), vectors_(vectors)
+      : GenericVideoFilter(c), cfg_(cfg), name_(name), vectors_(vectors), env_id_(gpuin::environment_id(env))
     {
       if (!exact)
         fast_ = std::make_unique<FastEngine>();
@@ -182,11 +181,17 @@ namespace
           trim(held_, q);
           return a.second;
         }
-      PVideoFrame f = child->GetFrame(q, env);
+      PVideoFrame f = from_child(child->GetFrame(q, env), q, env);
       check_siting(f, fmt_, q, env, name_);
       held_[q] = f;
       trim(held_, q);
       return f;
+    }
+
+    // source frame q as this filter reads it: the CPU filter needs the pixels of a GPU frame in host memory
+    virtual PVideoFrame from_child(const PVideoFrame &f, int q, IScriptEnvironment *env)
+    {
+      return host_frame(f, child->GetVideoInfo(), q, env_id_, env, name_);
     }
 
     // plane pointers and pitches of a frame (Y, U, V)
@@ -465,67 +470,38 @@ namespace
   };
 
   // the GPU library next to this plugin, mvtools_gpu (the same file mvtools2 and cudafilters load)
-  struct CudaLib
+  struct SplatLib : gpuin::GpuLib
   {
-    decltype(&mvcuda_splat_ctx_create) create = nullptr;
-    decltype(&mvcuda_splat_ctx_free) free = nullptr;
-    decltype(&mvcuda_splat_ctx_has_source) has_source = nullptr;
-    decltype(&mvcuda_splat_ctx_source) source = nullptr;
-    decltype(&mvcuda_splat_ctx_frame_start) frame_start = nullptr;
-    decltype(&mvcuda_splat_ctx_frame_finish) frame_finish = nullptr;
-    decltype(&mvcuda_splat_ctx_external) external = nullptr;
-    decltype(&mvcuda_splat_ctx_has_fields) has_fields = nullptr;
-    decltype(&mvcuda_splat_ctx_candidates) candidates = nullptr;
-    decltype(&mvcuda_feature_missing) feature_missing = nullptr; // (optional)
-    std::string why;
-    bool ok = false;
-    static CudaLib &get()
+#define SF_FUNCTIONS(X) X(splat_ctx_create) X(splat_ctx_free) X(splat_ctx_has_source) X(splat_ctx_source) \
+    X(splat_ctx_source_token) X(splat_ctx_source_frame) X(splat_ctx_token_output) X(splat_ctx_frame_start) \
+    X(splat_ctx_frame_finish) X(splat_ctx_frame_finish_token) X(splat_ctx_frame_token) X(splat_ctx_external) \
+    X(splat_ctx_has_fields) X(splat_ctx_candidates) X(feature_missing)
+    SF_FUNCTIONS(MV_GPU_MEMBER)
+
+    static SplatLib &get()
     {
-      static CudaLib lib;
+      static SplatLib lib;
       return lib;
     }
 
   private:
-    CudaLib()
+    SplatLib() : GpuLib("splatfps", "SPLATFPS_LOG")
     {
-      if (std::getenv("MVTOOLS_GPU_DISABLE"))
+      void *lib = open(reinterpret_cast<const void *>(&SplatLib::get));
+      bool all = true;
+      if (lib)
       {
-        why = "disabled by the environment variable MVTOOLS_GPU_DISABLE";
-        return;
+        SF_FUNCTIONS(MV_GPU_LOAD)
       }
-      const std::filesystem::path dir = dynlib::module_dir(reinterpret_cast<const void *>(&CudaLib::get));
-      void *lib = dir.empty() ? nullptr : dynlib::open_gpu(dir);
-      if (!lib)
-      {
-        why = std::string(dynlib::gpu_lib_name) + " was not found or could not be loaded from the plugin folder";
-        return;
-      }
-      auto version = reinterpret_cast<int (*)()>(dynlib::symbol(lib, "mvcuda_api_version"));
-      if (!version || version() != MVCUDA_API_VERSION)
-      {
-        why = std::string(dynlib::gpu_lib_name) + " is from another build (library API version differs)";
-        return;
-      }
-      dynlib::load(lib, create, "mvcuda_splat_ctx_create");
-      dynlib::load(lib, free, "mvcuda_splat_ctx_free");
-      dynlib::load(lib, has_source, "mvcuda_splat_ctx_has_source");
-      dynlib::load(lib, source, "mvcuda_splat_ctx_source");
-      dynlib::load(lib, frame_start, "mvcuda_splat_ctx_frame_start");
-      dynlib::load(lib, frame_finish, "mvcuda_splat_ctx_frame_finish");
-      dynlib::load(lib, external, "mvcuda_splat_ctx_external");
-      dynlib::load(lib, has_fields, "mvcuda_splat_ctx_has_fields");
-      dynlib::load(lib, candidates, "mvcuda_splat_ctx_candidates");
-      dynlib::load(lib, feature_missing, "mvcuda_feature_missing");
-      ok = create && free && has_source && source && frame_start && frame_finish && external && has_fields && candidates;
-      if (!ok)
-        why = std::string(dynlib::gpu_lib_name) + " lacks the SplatFps entry points";
+      if (!all)
+        fail("the GPU library lacks functions of this splatfps build: use the DLLs of one release together");
     }
   };
 
   // The GPU filter: the same frames as SplatFps (exact = false: fast arithmetic, a few codes +-1; exact = true: exp,
   // division and sqrt are the driver's approximations, so about 0.1-0.3 % of the samples differ by one code, about half
   // as many as with exact = false),
-  // built in a device context of the GPU library (CudaLib). Copy frames are the source frames, passed on.
+  // built in a device context of the GPU library (SplatLib). Copy frames are the source frames, passed on.
   class CudaSplatFps : public SplatFps
   {
     void *ctx_ = nullptr;
@@ -534,7 +510,7 @@ namespace
     CudaSplatFps(PClip c, int num, int den, bool exact, PClip vectors, const Config &cfg, IScriptEnvironment *env)
       : SplatFps(c, num, den, vectors, cfg, env, true, "CudaSplatFps")
     {
-      CudaLib &lib = CudaLib::get();
+      SplatLib &lib = SplatLib::get();
       if (!lib.ok)
         env->ThrowError("CudaSplatFps: %s (SplatFps is the CPU version)", lib.why.c_str());
       // (exact = true adds in a fixed order, without atomics)
@@ -543,38 +519,43 @@ namespace
           "version.", m);
       MvCudaSplatParams p = { vi.width, vi.height, exact ? 1 : 0, &cfg_, fmt_.bits, fmt_.sub_w, fmt_.sub_h,
         fmt_.centre };
-      ctx_ = lib.create(&p);
+      ctx_ = lib.splat_ctx_create(&p);
       if (!ctx_)
         env->ThrowError("CudaSplatFps: no usable GPU device in %s, or not enough device memory (SplatFps is the CPU version)",
           dynlib::gpu_lib_name);
       if (vectors_)
-        lib.external(ctx_);
+        lib.splat_ctx_external(ctx_);
     }
 
     ~CudaSplatFps() override
     {
       if (ctx_)
-        CudaLib::get().free(ctx_);
+        SplatLib::get().splat_ctx_free(ctx_);
+    }
+
+    PVideoFrame from_child(const PVideoFrame &f, int, IScriptEnvironment *) override
+    {
+      return f;
     }
 
     void upload(int q, IScriptEnvironment *env)
     {
-      CudaLib &lib = CudaLib::get();
-      if (lib.has_source(ctx_, q))
+      SplatLib &lib = SplatLib::get();
+      if (lib.splat_ctx_has_source(ctx_, q))
         return;
       PVideoFrame f = src_frame(q, env);
       const void *ptr[3];
       int pitch[3];
       planes_of(f, ptr, pitch);
-      if (lib.source(ctx_, q, ptr, pitch))
+      if (lib.splat_ctx_source(ctx_, q, ptr, pitch))
         env->ThrowError("CudaSplatFps: %s error while uploading source frame %d", dynlib::gpu_lib_name, q);
     }
 
     // the fields of picture c on the device from the candidate clip (sources c-1 .. c+1 must be there)
     void cand_fields(int c, IScriptEnvironment *env)
     {
-      CudaLib &lib = CudaLib::get();
-      if (lib.has_fields(ctx_, c))
+      SplatLib &lib = SplatLib::get();
+      if (lib.splat_ctx_has_fields(ctx_, c))
         return;
       PVideoFrame f = vectors_->GetFrame(c, env);
       const CandInfo ci = cand_info(f, c, env);
@@ -599,7 +580,7 @@ namespace
         bwd_pitch = f->GetPitch();
         toward = ci.bwd == 1;
       }
-      const int rc = lib.candidates(ctx_, c, reinterpret_cast<const float *>(f->GetReadPtr()), f->GetPitch(), bwd,
+      const int rc = lib.splat_ctx_candidates(ctx_, c, reinterpret_cast<const float *>(f->GetReadPtr()), f->GetPitch(), bwd,
         bwd_pitch, ci.n, toward ? 1 : 0, ci.refine ? 1 : 0, ci.bias.data());
       if (rc)
         env->ThrowError("CudaSplatFps: %s error %d with the candidates of picture %d", dynlib::gpu_lib_name, rc, c);
@@ -608,7 +589,7 @@ namespace
     // the sources and fields frame e needs, then its start on the device
     void start(const PlanEntry &e, IScriptEnvironment *env)
     {
-      CudaLib &lib = CudaLib::get();
+      SplatLib &lib = SplatLib::get();
       for (int q = std::max(0, e.p - 1); q <= e.p + 2; q++)
         upload(q, env);
       if (vectors_)
@@ -616,7 +597,7 @@ namespace
         cand_fields(e.p, env);
         cand_fields(e.p + 1, env);
       }
-      const int rc = lib.frame_start(ctx_, e.p, (double)e.dnum / (double)e.dden, strength_, nullptr);
+      const int rc = lib.splat_ctx_frame_start(ctx_, e.p, (double)e.dnum / (double)e.dden, strength_, nullptr);
       if (rc)
         env->ThrowError("CudaSplatFps: %s error %d while building frame %d", dynlib::gpu_lib_name, rc, e.k);
     }
@@ -628,12 +609,12 @@ namespace
     // works on it; then the next source picture is decoded and staged (its fields follow on the device).
     PVideoFrame built(const PlanEntry &e, IScriptEnvironment *env) override
     {
-      CudaLib &lib = CudaLib::get();
+      SplatLib &lib = SplatLib::get();
       if (started_.empty() || started_.front() != e.k)
       {
         // out of order (a seek) or after an error: the frames started ahead are dropped
         for (; !started_.empty(); started_.pop_front())
-          lib.frame_finish(ctx_, nullptr, nullptr);
+          lib.splat_ctx_frame_finish(ctx_, nullptr, nullptr);
         start(e, env);
         started_.push_back(e.k);
       }
@@ -672,7 +653,7 @@ namespace
       planes_of(dst, ptr, pitch);
       // the oldest started frame is e (frames are finished in the order they were started)
       started_.pop_front();
-      const int rc = lib.frame_finish(ctx_, ptr, pitch);
+      const int rc = lib.splat_ctx_frame_finish(ctx_, ptr, pitch);
       // 1 / 2: a scene cut, nothing was built; source P / N passes on unchanged (as a copy frame)
       if (rc == 1 || rc == 2)
         return rc == 1 ? src : srcN;
@@ -704,6 +685,11 @@ namespace
   }
 }
 
+gpuin::GpuLib &gpuin::gpu_lib()
+{
+  return SplatLib::get();
+}
+
 void splat_register_analyse(IScriptEnvironment *env); // SplatAnalyse.cpp
 
 const AVS_Linkage *AVS_linkage = 0;
@@ -714,6 +700,7 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   // NewVideoFrameP (frame properties) is interface V8 (AviSynth+ 3.6)
   try { env->CheckVersion(8); }
   catch (const AvisynthError &) { env->ThrowError("splatfps: needs AviSynth+ 3.6 or newer (interface V8)"); }
+  gpuin::mark_environment(env);
   static const std::string sig_cpu = "cii[vectors]c[exact]b" + config_arg_string();
   static const std::string sig_gpu = "cii[exact]b[vectors]c" + config_arg_string();
   env->AddFunction("SplatFps", sig_cpu.c_str(), Create_SplatFps, 0);

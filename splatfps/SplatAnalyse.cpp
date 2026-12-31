@@ -12,6 +12,7 @@
 #include "cand_clip.h"
 #include "config_args.h"
 #include "io_format.h"
+#include "token_in.h"
 #include "core/splat_const.h"
 #include "core/splat_core.h"
 #include "core/splat_me.h"
@@ -34,6 +35,7 @@ namespace
     int n_ = 0;               // candidates per pair
     std::vector<float> costs_; // n + 1
     std::map<int, std::shared_ptr<PcorrPicture>> pics_;
+    const unsigned long long env_id_; // gpuin::environment_id, for GPU frames as input
 
     // luma -> ME picture B -> spectra (cached: each picture serves two pairs)
     std::shared_ptr<PcorrPicture> picture(int q, IScriptEnvironment *env)
@@ -41,7 +43,7 @@ namespace
       auto it = pics_.find(q);
       if (it != pics_.end())
         return it->second;
-      PVideoFrame f = child->GetFrame(q, env);
+      PVideoFrame f = host_frame(child->GetFrame(q, env), src_vi_, q, env_id_, env, "SplatAnalyse");
       const int W = src_vi_.width, H = src_vi_.height;
       Plane y(W, H);
       const unsigned char *p = f->GetReadPtr(PLANAR_Y);
@@ -61,14 +63,14 @@ namespace
 
   public:
     SplatAnalyse(PClip c, const Config &cfg, IScriptEnvironment *env)
-      : GenericVideoFilter(c), src_vi_(c->GetVideoInfo()), fmt_(io_format(src_vi_, env, "SplatAnalyse")), cfg_(cfg)
+      : GenericVideoFilter(c), src_vi_(c->GetVideoInfo()), fmt_(io_format(src_vi_, env, "SplatAnalyse")), cfg_(cfg),
+        env_id_(gpuin::environment_id(env))
     {
       const Geometry g(src_vi_.width, src_vi_.height, cfg_);
       n_ = pcorr_ncand(cfg_, g.MW, g.MH);
       float b[CFG_MAX_COSTS];
       costs_.assign(b, b + pcorr_costs(cfg_, g.MW, g.MH, b));
       vi = cand_clip_info(src_vi_, n_, false, cfg_);
-      (void)env;
     }
 
     int __stdcall SetCacheHints(int cachehints, int) override
