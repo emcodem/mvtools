@@ -146,6 +146,7 @@ namespace SPLAT_NS
     CodeFmt cf_;          // the code planes of a picture (source and output)
     size_t row_bytes_[3]; // bytes per row of the Y, U, V code planes
     int rows_[3];         // rows of the Y, U, V code planes
+    size_t packed_off_[3]; // offsets of the Y, U, V code planes in a packed picture
     cudaStream_t st_ = nullptr;
     Bufs B_; // persistent scratch
     FieldsTmp F_;
@@ -213,13 +214,10 @@ namespace SPLAT_NS
     CopyPool copy_pool_{ 4 };
     // copies the 3 code planes between packed (rows of row_bytes_, planes one after the other) and pitched host memory,
     // in pieces of rows over the copy pool; to_packed: planes -> packed
-    void copy_planes(unsigned char *packed, unsigned char *const planes[3], const int pitch[3], bool to_packed)
+    void copy_planes(unsigned char *packed, const size_t base[3], unsigned char *const planes[3], const int pitch[3],
+      bool to_packed)
     {
       const int PIECES = 8; // per plane
-      size_t base[3];
-      base[0] = 0;
-      for (int c = 1; c < 3; c++)
-        base[c] = base[c - 1] + row_bytes_[c - 1] * rows_[c - 1];
       copy_pool_.run(3 * PIECES, [&](int i) {
         const int c = i / PIECES, k = i % PIECES, y0 = rows_[c] * k / PIECES, y1 = rows_[c] * (k + 1) / PIECES;
         for (int y = y0; y < y1; y++)
@@ -353,6 +351,9 @@ namespace SPLAT_NS
       row_bytes_[1] = row_bytes_[2] = bps * cf_.cw;
       rows_[0] = H;
       rows_[1] = rows_[2] = cf_.ch;
+      packed_off_[0] = 0;
+      for (int c = 1; c < 3; c++)
+        packed_off_[c] = packed_off_[c - 1] + row_bytes_[c - 1] * rows_[c - 1];
       code_bytes = bps * (NP + 2 * (size_t)cf_.cw * cf_.ch);
       if (cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking) != cudaSuccess)
         return;
@@ -455,54 +456,40 @@ namespace SPLAT_NS
       return cudaPeekAtLastError() == cudaSuccess ? 0 : -2;
     }
 
-    int source(int q, const void *const planes[3], const int pitch_bytes[3]) override
+    // picture buffers: a spare set, else new from the pool (false: out of device memory)
+    bool take_src(Src &s)
     {
-      if (src_.count(q))
-        return 0;
-      Src s;
       if (!spare_src_.empty())
       {
         s = spare_src_.back();
         spare_src_.pop_back();
+        return true;
       }
-      else
-      {
-        s.A = (float *)mvc::dev_alloc(sizeof(float) * np);
-        s.B = (float *)mvc::dev_alloc(sizeof(float) * np);
-        s.pyr = (float *)mvc::dev_alloc(sizeof(float) * BS_.pyr_floats());
-        if (blend_)
-          s.pyr2 = (float *)mvc::dev_alloc(sizeof(float) * BS2_.pyr_floats(pyr2_first()));
-        if (!s.A || !s.B || !s.pyr || (blend_ && !s.pyr2))
-        {
-          free_src(s);
-          return -2;
-        }
-      }
-      // stage the codes (Y, U, V packed as in codes_), once the slot's previous upload has left it
-      const int k = stage_next_;
-      stage_next_ = (k + 1) % NSTAGE;
-      if (wait(stage_ev_[k]))
-      {
-        spare_src_.push_back(s);
-        return -2;
-      }
-      unsigned char *in[3];
-      for (int c = 0; c < 3; c++)
-        in[c] = const_cast<unsigned char *>(static_cast<const unsigned char *>(planes[c])); // read only (to_packed)
-      copy_planes(stage_[k], in, pitch_bytes, true);
-      cudaMemcpyAsync(codes_, stage_[k], code_bytes, cudaMemcpyHostToDevice, st_);
-      cudaEventRecord(stage_ev_[k], st_);
+      s.A = (float *)mvc::dev_alloc(sizeof(float) * np);
+      s.B = (float *)mvc::dev_alloc(sizeof(float) * np);
+      s.pyr = (float *)mvc::dev_alloc(sizeof(float) * BS_.pyr_floats());
+      if (blend_)
+        s.pyr2 = (float *)mvc::dev_alloc(sizeof(float) * BS2_.pyr_floats(pyr2_first()));
+      if (s.A && s.B && s.pyr && (!blend_ || s.pyr2))
+        return true;
+      free_src(s);
+      return false;
+    }
+
+    // the ME pictures, pyramids and (with the neighbours here) fields of source q from its codes on the device
+    int ingest(int q, Src &s, const void *codes)
+    {
       const dim3 blk(32, 8);
       // the ME pictures straight from the luma codes, and before the padded grid is written: the pyramids read the
       // grid next, while the cache still holds what it can of it
-      me_pics_dev(st_, cfg_, nullptr, W, H, w, h, tmp_, s.A, s.B, codes_, cf_.bits);
+      me_pics_dev(st_, cfg_, nullptr, W, H, w, h, tmp_, s.A, s.B, codes, cf_.bits);
       // the picture straight into the main pyramid's padded grid (the pyramids start from there; no picture is kept)
       // lows: the pyramids keep their low-pass levels (the two-build pass forms the bands in its splats): level 0,
       // the padded picture, is kept once for both pyramids
       BS_.pyr_ptrs(s.pyr, s.band);
       float *const low0 = lows_ ? s.band[0] : BS_.low[0][0];
       const PadOut po = { low0, BS_.GW, BS_.GH, cfg_.pad_x, cfg_.pad_y };
-      mvc_sl::s0(grid(W, H, 3, blk), blk, st_, cf_.bits != 8, codes_, cf_, po.pad, po.GW, po.GH, po.px, po.py);
+      mvc_sl::s0(grid(W, H, 3, blk), blk, st_, cf_.bits != 8, codes, cf_, po.pad, po.GW, po.GH, po.px, po.py);
       if (pad_border_count(po, H))
         mvc_sl::pad_border(dim3(nblk(pad_border_count(po, H)), 3), 256, st_, po.pad, po.GW, po.GH, po.px, po.py, W,
           H);
@@ -574,18 +561,34 @@ namespace SPLAT_NS
       return cudaPeekAtLastError() == cudaSuccess ? 0 : -2;
     }
 
-    // fields of P = p and N = p + 1, the pair statistic (sums on the device, formula on the host: the one host wait per
-    // frame), the build with the adjusted phase, the output codes and the download into page-locked memory
-    // (frame_finish copies it out). At a scene cut nothing is built (frame_finish tells the caller to pass P or N on).
-    // With NOUT frames started already, the oldest is dropped.
-    int frame_start(int p, double d, double strength, double *d_adj) override
+    int source(int q, const void *const planes[3], const int pitch_bytes[3]) override
     {
-      if (pend_n_ == NOUT)
+      if (src_.count(q))
+        return 0;
+      Src s;
+      if (!take_src(s))
+        return -2;
+      // stage the codes (Y, U, V packed as in codes_), once the slot's previous upload has left it
+      const int k = stage_next_;
+      stage_next_ = (k + 1) % NSTAGE;
+      if (wait(stage_ev_[k]))
       {
-        const int rc = frame_finish(nullptr, nullptr);
-        if (rc < 0)
-          return rc;
+        spare_src_.push_back(s);
+        return -2;
       }
+      unsigned char *in[3];
+      for (int c = 0; c < 3; c++)
+        in[c] = const_cast<unsigned char *>(static_cast<const unsigned char *>(planes[c])); // read only (to_packed)
+      copy_planes(stage_[k], packed_off_, in, pitch_bytes, true);
+      cudaMemcpyAsync(codes_, stage_[k], code_bytes, cudaMemcpyHostToDevice, st_);
+      cudaEventRecord(stage_ev_[k], st_);
+      return ingest(q, s, codes_);
+    }
+
+    // the frame of source pair p as output codes into codes_out; cut 1 / 2: scene cut, nothing built
+    int build(int p, double d, double strength, double *d_adj, void *codes_out, int &cut)
+    {
+      cut = 0;
       int rc = fields(p);
       if (!rc)
         rc = fields(p + 1);
@@ -599,16 +602,13 @@ namespace SPLAT_NS
       if (wait(tf_ev_))
         return -2;
       const double *hr = ptf_;
-      bool cut = false;
-      const double dd = splat::phase_pull_from_rows(pull_sums(cfg_, w, h, hr), d, strength, cfg_, nullptr, &cut);
+      bool is_cut = false;
+      const double dd = splat::phase_pull_from_rows(pull_sums(cfg_, w, h, hr), d, strength, cfg_, nullptr, &is_cut);
       if (d_adj)
         *d_adj = dd;
-      if (cut)
+      if (is_cut)
       {
-        const int k = (pend_head_ + pend_n_) % NOUT;
-        pend_p_[k] = p;
-        pend_cut_[k] = dd > 0.5 ? 2 : 1;
-        pend_n_++;
+        cut = dd > 0.5 ? 2 : 1;
         return 0;
       }
       // fast variant: both builds and the mix in one pass where the settings allow it
@@ -616,7 +616,7 @@ namespace SPLAT_NS
 #ifndef SPLAT_EXACT
       if (fused_)
         rc = build_run_blend(st_, BS_, BS2_, nullptr, nullptr, fp.fwd, fn.bwd, (float)dd, dout_, berr_, src_[p].band,
-          src_[p + 1].band, src_[p].band2, src_[p + 1].band2, codes_, cf_, code_planes_, lows_);
+          src_[p + 1].band, src_[p].band2, src_[p + 1].band2, codes_out, cf_, code_planes_, lows_);
 #endif
       if (!fused_)
         rc = build_run(st_, BS_, nullptr, nullptr, fp.fwd, fn.bwd, (float)dd, dout_, src_[p].band, src_[p + 1].band);
@@ -631,8 +631,34 @@ namespace SPLAT_NS
         return rc;
       const dim3 blk(32, 8);
       if (code_planes_ < 3)
-        mvc_sl::s11(grid(W, H, 3 - code_planes_, blk), blk, st_, cf_.bits != 8, dout_, cf_, code_planes_, codes_);
+        mvc_sl::s11(grid(W, H, 3 - code_planes_, blk), blk, st_, cf_.bits != 8, dout_, cf_, code_planes_, codes_out);
+      return 0;
+    }
+
+    // fields of P = p and N = p + 1, the pair statistic (sums on the device, formula on the host: the one host wait per
+    // frame), the build with the adjusted phase, the output codes and the download into page-locked memory
+    // (frame_finish copies it out). At a scene cut nothing is built (frame_finish tells the caller to pass P or N on).
+    // With NOUT frames started already, the oldest is dropped.
+    int frame_start(int p, double d, double strength, double *d_adj) override
+    {
+      if (pend_n_ == NOUT)
+      {
+        const int rc = frame_finish(nullptr, nullptr);
+        if (rc < 0)
+          return rc;
+      }
+      int cut = 0;
+      const int rc = build(p, d, strength, d_adj, codes_, cut);
+      if (rc)
+        return rc;
       const int k = (pend_head_ + pend_n_) % NOUT;
+      if (cut)
+      {
+        pend_p_[k] = p;
+        pend_cut_[k] = cut;
+        pend_n_++;
+        return 0;
+      }
       cudaMemcpyAsync(pout_[k], codes_, code_bytes, cudaMemcpyDeviceToHost, st_);
       cudaEventRecord(out_ev_[k], st_);
       if (cudaPeekAtLastError() != cudaSuccess)
@@ -663,7 +689,7 @@ namespace SPLAT_NS
         unsigned char *o[3];
         for (int c = 0; c < 3; c++)
           o[c] = static_cast<unsigned char *>(out[c]);
-        copy_planes(pout_[k], o, out_pitch_bytes, false);
+        copy_planes(pout_[k], packed_off_, o, out_pitch_bytes, false);
       }
       trim(fld_, p, spare_fld_);
       return 0;
