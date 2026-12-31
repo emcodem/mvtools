@@ -3,7 +3,6 @@
 
 #include "mvg.h"
 #include "mvc_slang_prelude_search.h"
-#include "search_aux_slang.cu"
 
 namespace mvc_slang_search
 {

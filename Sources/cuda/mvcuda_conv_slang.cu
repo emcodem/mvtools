@@ -1,12 +1,11 @@
 // Host launchers of the CudaConvolution resampler kernels written in Slang (see mvcuda_conv_slang.h), written against
-// the mvg launch layer. Compiled with -fmad=false (CMakeLists.txt): the kernels' only FMAs are their explicit fma_rn.
+// the mvg launch layer. The kernels are compiled with -fp-mode precise: their only FMAs are their explicit fma_rn.
 #include "mvcuda_conv_slang.h"
 
 #include <cstdint>
 #include <cstdlib>
 
 #include "mvg.h"
-#include "conv_slang.cu"
 
 namespace mvc_slang_conv
 {
@@ -25,7 +24,6 @@ namespace mvc_slang_conv
       a.ro("src", static_cast<const uint16_t *>(src));
     a.val("src_off", src_off).val("sw", sw).val("sh", sh).rw("inter", inter).val("dw", dw).val("factor", factor)
       .ro("ti", ti).ro("tw", tw).val("krec", krec).val("kw", kw).val("p", p);
-#ifdef MVG_VULKAN
     // two columns per thread (k_cc_h2: each source sample loaded once for both sums), except at factor 1 on integrated
     // GPUs (measured: RTX 5090 h pass 0.020 -> 0.013 ms per 1080 frame at factor 1, Intel iGPU 4.39 -> 3.65 ms per
     // UHD frame at factor 2 but 0.33 -> 0.37 ms at factor 1). MVC_CONV_H1=0/1 forces one.
@@ -40,7 +38,6 @@ namespace mvc_slang_conv
       mvg::dispatch(bps == 1 ? MVG_KERNEL(k_cc_h2_u8) : MVG_KERNEL(k_cc_h2_u16), dim3((dw + 255) / 256, sh), dim3(128), st, a);
       return;
     }
-#endif
     mvg::dispatch(bps == 1 ? MVG_KERNEL(k_cc_h_u8) : MVG_KERNEL(k_cc_h_u16), dim3((dw + 127) / 128, sh), dim3(128), st, a);
   }
 

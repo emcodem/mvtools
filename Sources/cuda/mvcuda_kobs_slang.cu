@@ -5,7 +5,6 @@
 #include <cstdint>
 
 #include "mvg.h"
-#include "kobs_slang.cu"
 
 namespace mvc_slang_ko
 {

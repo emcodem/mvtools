@@ -1,4 +1,4 @@
-// Internal types shared by the .cu files of mvtools_cuda.dll (not part of the C API).
+// Internal types shared by the .cu files of the GPU library (not part of the C API).
 //
 // The kernel files (mvcuda_super.cu, mvcuda_recalc.cu, mvcuda_analyse.cu) are compiled twice, through the wrappers
 // *_8.cu / *_16.cu: MVC_PIX8 selects 8-bit samples (uint8_t), otherwise 16-bit samples (uint16_t, 9..16 bit data).
@@ -15,10 +15,6 @@
 #include <memory>
 #include <mutex>
 #include <vector>
-
-// Supported devices: compute capability 6.0 (Pascal) and newer. A few instructions of the fast paths need newer
-// devices (cp.async: 8.0; ld.acquire / st.release, __nanosleep: 7.0); the helpers of the Slang kernels
-// (mvc_slang_prelude*.h) branch on __CUDA_ARCH__ to a fallback that computes the same results.
 
 #ifdef MVC_PIX8
   typedef uint8_t mvc_pix;
@@ -91,13 +87,13 @@ namespace mvc
   // luma vector (or offset) to chroma, rounded half away from zero: commonfunctions.h mv_to_chroma (upstream 2.7.48
   // #59), used by the CPU search's chroma SAD and by every consumer. log: 0 (not subsampled) or 1. Monotonic, but not
   // shift-invariant across 0: mv_to_chroma(v + 2, 1) != mv_to_chroma(v, 1) + 1 for v == -1.
-  __host__ __device__ __forceinline__ int mv_to_chroma(int v, int log)
+  inline int mv_to_chroma(int v, int log)
   {
     return (v + ((1 << log) >> 1) - ((v < 0) & (log != 0))) >> log;
   }
 
   // block position (pel units, divisible by the subsampling) plus a vector to chroma: commonfunctions.h pos_to_chroma
-  __host__ __device__ __forceinline__ int pos_to_chroma(int blockpos, int v, int log)
+  inline int pos_to_chroma(int blockpos, int v, int log)
   {
     return (blockpos >> log) + mv_to_chroma(v, log);
   }
@@ -300,17 +296,9 @@ namespace mvc
   void keyed_clear();
   // frees the pooled contexts (buffers, executable graphs) of CudaMAnalyseP's search (mvcuda_gnsearch1_slang.cu)
   void gnsearch_pool_clear();
-  // CUDA: the dispatches of issue() (mvg::dispatch calls only, nothing else) on st through an executable graph kept by
-  // the exact dispatch list (kernels, launch shapes, argument bytes): a list seen before costs one graph launch. The same
-  // list must not run on two streams at once (it writes the same buffers). Direct dispatches when MVG_SUPER_GRAPH=0,
-  // while mvg collects for an outer chain, on Vulkan, or when no graph can be made.
-#ifdef MVG_VULKAN
+  // issue() holds mvg::dispatch calls only, nothing else; they are issued directly
   inline cudaError_t graph_cache_run(cudaStream_t, const std::function<cudaError_t()> &issue) { return issue(); }
   inline void graph_cache_clear() {}
-#else
-  cudaError_t graph_cache_run(cudaStream_t st, const std::function<cudaError_t()> &issue);
-  void graph_cache_clear();
-#endif
   // CudaMAnalyseP (mvcuda_gnsearch1_slang.cu): the search of one frame pair, payload as mvcuda_gnsearch_token;
   // with payload2 also the search of fr against fs (into payload2) in the same dispatches; fz / fg: the frames of the
   // predictor clips (gp->pr_token; none: null)

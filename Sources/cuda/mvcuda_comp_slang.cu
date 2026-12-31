@@ -3,7 +3,6 @@
 #include "mvcuda_comp_slang.h"
 
 #include "mvg.h"
-#include "comp_slang.cu"
 
 #include <cstdint>
 

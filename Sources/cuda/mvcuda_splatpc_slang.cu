@@ -1,10 +1,9 @@
 // Host launchers of the SplatFps phase-correlation kernels written in Slang (Sources/slang/splat_pcorr.slang; see
-// mvcuda_splat_slang.h), written against the mvg launch layer. Compiled with -fmad=false (CMakeLists.txt) like the exact
-// variant: the generated kernels are part of this file.
+// mvcuda_splat_slang.h), written against the mvg launch layer. The kernels are compiled with -fp-mode precise like the
+// exact variant.
 #include "mvcuda_splat_slang.h"
 
 #include "mvg.h"
-#include "splat_pcorr_slang.cu"
 
 #include <cstdint>
 #include <cstdio>

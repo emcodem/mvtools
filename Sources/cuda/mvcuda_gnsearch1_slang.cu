@@ -13,11 +13,11 @@
 //   coarsest; with predictor clips: k_g1_prc after each level, which then writes the histogram and the header); after
 //   level 0 the bad-block rescue (k_g1_bsel, k_g1_bres; badrange != 0); then the payload goes to pinned host memory
 //   (k_pay_out_s).
-// On CUDA the sequence runs as the graph of a pooled context (mvcuda_gnsearch_pool.h); on Vulkan it is recorded per call,
-// or interleaved step by step with other queued pair calls (cross-call batch, see gnsearch1_dev).
+// The sequence is recorded per call, or interleaved step by step with other queued pair calls (cross-call batch, see
+// gnsearch1_dev).
 // Pair form (payload2 given): both searches in one launch, each into its own payload buffer (the payloads equal those of
 // two single searches): the same dispatches with grid z 2 and the _x2 kernels (group z 0 searching fs against fr, z 1 fr
-// against fs), or (CUDA default) the two dispatch sequences one after the other in one graph.
+// against fs), or the two dispatch sequences one after the other.
 #define MVC_PIX8 1
 #include "mvcuda_internal.h"
 
@@ -39,16 +39,6 @@ namespace mvc16
 #include <string>
 #include <thread>
 #include "mvc_slang_prelude_search.h"
-#ifndef MVG_VULKAN
-// development: phase timers of the tile kernels (G1_PH in gnsearch1.slang), printed with environment MVG_GNS_PH=1
-__device__ unsigned long long g_g1ph[32];
-__device__ __forceinline__ void mvc_g1_ph_add(int i, unsigned long long dt)
-{
-  atomicAdd(&g_g1ph[i], dt);
-}
-#endif
-#include "gnsearch1_slang.cu"
-#include "mvcuda_gnsearch_pool.h"
 #include "mvg_g1name.h"
 
 #include <algorithm>
@@ -184,16 +174,12 @@ namespace
 namespace
 {
   // a pair runs as the pair kernels (both searches in each dispatch, grid z 2), or as two single searches one after the
-  // other in the same launch. Vulkan: pair kernels; CUDA: environment MVG_GNS_PAIRK (1 pair kernels, 0 two searches)
+  // other in the same launch. Environment MVG_GNS_PAIRK=0: two searches
   bool pair_kernels()
   {
     static const bool r = [] {
       const char *e = std::getenv("MVG_GNS_PAIRK");
-#ifdef MVG_VULKAN
       return !(e && e[0] == '0');
-#else
-      return e && e[0] == '1';
-#endif
     }();
     return r;
   }
@@ -204,84 +190,33 @@ namespace
   // past the register count of 3 groups per SM (121 registers against 80 of the single kernel).
   bool pair_split(const mvg::Kernel &k)
   {
-#ifdef MVG_VULKAN
     static const char *const names[] = { "k_g1_plain_p2_x2", "k_g1_plain_p2_x2_16" };
     for (const char *n : names)
       if (std::strcmp(k.name, n) == 0)
         return true;
-#else
-    (void)k;
-#endif
     return false;
   }
 }
 
-#ifndef MVG_VULKAN
-namespace mvc
-{
-  // mvcuda_gnsearch1g.cu: the CUDA entry function of a general entry point k_g1_plain_g_* (nullptr: none)
-  const void *gnsearch1g_kernel(const char *name);
-}
-#endif
 
 namespace
 {
-  // The kernel that runs one-wave-per-block search kernel k (k_g1_plain*, by name). Vulkan: k (the backend maps a
-  // name without a SPIR-V kernel of its own to the general entry point, with specialization constants). CUDA: the
-  // fixed-parameter kernel of that name when the build has one, else the general entry point (mvg::g1_general), whose
-  // 16-bit / chroma / 4:4:4 / SATD values go into fopt bits 4..7. (tests) Environment MVG_G1_GENERAL=1: the general
-  // entry points also for the names that have a fixed kernel (CUDA).
+  // The kernel that runs one-wave-per-block search kernel k (k_g1_plain*, by name): k (the backend maps a name without
+  // a SPIR-V kernel of its own to the general entry point, with specialization constants).
   mvg::Kernel g1_plain_kernel(mvg::Kernel k, int &fopt)
   {
-#if !defined(MVG_VULKAN) && defined(g1fix_TABLE)
-    static const bool all_general = [] {
-      const char *e = std::getenv("MVG_G1_GENERAL");
-      return e && e[0] == '1';
-    }();
-    if (!all_general)
-      for (int i = 0; i < g1fix_n; i++)
-        if (std::strcmp(g1fix_names[i], k.name) == 0)
-        {
-          k.fn = g1fix_fns[i];
-          return k;
-        }
-    std::string gen;
-    uint32_t fl[4];
-    if (mvg::g1_general(k.name, gen, fl))
-    {
-      if (const void *f = mvc::gnsearch1g_kernel(gen.c_str()))
-      {
-        k.fn = f;
-        fopt = (fopt & ~0xf0) | (int)(fl[0] << 4 | fl[1] << 5 | fl[2] << 6 | fl[3] << 7);
-        return k;
-      }
-    }
-    std::fprintf(stderr, "mvtools_cuda: kernel %s is not part of this library\n", k.name);
-#else
     (void)fopt;
-#endif
     return k;
   }
 }
 
 namespace
 {
-  // CUDA: the search issues its dispatches (graph launch) from the calling thread, not from the pipeline submitter, so
-  // the searches of several threads launch in parallel (they use only their own context's buffers and leased stream).
-  // Environment MVG_GNS_HERE=0: on the submitter (the earlier behaviour). Vulkan: always on the submitter.
+  // whether the calling thread issues the dispatches itself; here always the pipeline submitter
   bool issue_here()
   {
-#ifdef MVG_VULKAN
     return false;
-#else
-    static const bool r = [] {
-      const char *e = std::getenv("MVG_GNS_HERE");
-      return !(e && e[0] == '0');
-    }();
-    return r;
-#endif
   }
-#ifdef MVG_VULKAN
   // Vulkan cross-call batch (see gnsearch1_dev): pair calls issued together at most (environment MVG_GNS_VKBATCH=n,
   // 1: each call on its own), and batches in flight before a call waits to join the next one (MVG_GNS_VKQ=n)
   int vk_batch()
@@ -513,7 +448,6 @@ namespace
       }
     return job.state == G1_ELECTED;
   }
-#endif
 }
 
 int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, const std::shared_ptr<mvc::DevFrame> &fs,
@@ -559,13 +493,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   const bool clips = fz || fg;
   if (clips)
   {
-#ifdef MVG_VULKAN
     if (pair || dct || gp->fine_passes != 0 || (gp->temporal & 1) != 0 || gp->pr_adj[0] < 0 || gp->pr_adj[1] < 0
       || (fz && !mvc::super_fits(*fz, *sp, esize)) || (fg && !mvc::super_fits(*fg, *sp, esize)))
       return -4;
-#else
-    return -4; // no such kernels in the CUDA library
-#endif
   }
   if (!mvc::super_fits(*fs, *sp, esize) || !mvc::super_fits(*fr, *sp, esize))
     return -4;
@@ -615,7 +545,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   if (lchg && nbx[nl - 1] * nby[nl - 1] >= (1 << 21))
     return -4;
   const int o_bins = (words + 63) & ~63, o_gk = o_bins + nl * NBINS, o_dl = o_gk + nl, o_list = o_dl + (lchg ? 3 : 0);
-  // development (MVG_GNS_PH, kernels built with G1_PH): 32 words of phase sums after the rescue list (non-CUDA targets)
+  // development (MVG_GNS_PH, kernels built with G1_PH): 32 words of phase sums after the rescue list
   static const bool ph_on = std::getenv("MVG_GNS_PH") != nullptr;
   // temporal: the previous frame's payload (words, copied in from the caller's payload) after the rescue list
   const bool tp = (gp->temporal & 1) != 0;
@@ -640,34 +570,17 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   // the kernels read the super planes in place: no workspace (the pooled context still holds a minimal one)
   // pair: the second search's buffer (and stage) follows at a 256-byte aligned stride (a storage buffer offset)
   const int pay_stride = (pay_ints + 63) & ~63;
-#ifdef MVG_VULKAN
   // early copy-out (flag_on): the flag word after the payload(s), at a 256-byte boundary
   const bool use_flag = flag_on();
-#else
-  const bool use_flag = false;
-#endif
   const int flag_at = (pair ? 2 : 1) * pay_stride;
   const size_t ws_bytes = 256,
     pay_bytes = (size_t)(use_flag ? flag_at + 64 : pair ? 2 * pay_stride : pay_ints) * sizeof(int);
 
   const long long t_0 = g1_time_on() ? g1_now() : 0;
   long long t_1 = 0, t_1s = 0, t_2 = 0;
-#ifdef MVG_VULKAN
   int *d_ws = (int *)mvc::dev_alloc(ws_bytes);
   int *d_pay = (int *)mvc::dev_alloc(pay_bytes);
   int *h_stage = (int *)mvc::pin_alloc(pay_bytes);
-#else
-  // CUDA: the buffers and the executable graph of a pooled context of this configuration (pair and single searches
-  // have their own contexts)
-  std::string key((const char *)sp, sizeof *sp);
-  key.append((const char *)gp, sizeof *gp);
-  key.push_back(pair ? '2' : '1');
-  mvc_gnpool::GnPool *pool = nullptr;
-  mvc_gnpool::GnCtx *ctx = mvc_gnpool::ctx_acquire(key, ws_bytes, pay_bytes, pool);
-  int *d_ws = ctx ? ctx->ws : nullptr;
-  int *d_pay = ctx ? ctx->pay : nullptr;
-  int *h_stage = ctx ? ctx->stage : nullptr;
-#endif
   int *const d_pay2 = d_pay && pair ? d_pay + pay_stride : nullptr;
   int *const h_stage2 = h_stage && pair ? h_stage + pay_stride : nullptr;
   // the kernel of a dispatch: single or pair form, 8-bit or 16-bit samples (the *_ forms: M makes the mvg::Kernel)
@@ -695,13 +608,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 #define G1K4(k) G1K4_(MVG_KERNEL, k)
 #define G1KD(k) G1KD_(MVG_KERNEL, k)
 #define G1KX(k) G1KX_(MVG_KERNEL, k)
-  // the one-wave-per-block kernels k_g1_plain*: by name, resolved by g1_plain_kernel (CUDA: fixed kernel or general
-  // entry point; without the kernel table of the split build every name is a fixed kernel)
-#if defined(MVG_VULKAN) || defined(g1fix_TABLE)
+  // the one-wave-per-block kernels k_g1_plain*: by name, resolved by g1_plain_kernel
 #define G1KNM(k) (::mvg::Kernel{ nullptr, #k })
-#else
-#define G1KNM(k) MVG_KERNEL(k)
-#endif
 #define G1PX(k) G1KX_(G1KNM, k)
   std::shared_ptr<mvc::DevSuper> s_src, s_ref, s_zero, s_glob;
   int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
@@ -1154,7 +1062,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       return pdispatch(G1KC(k_g1_cells_b2), grid, dim3(256), st, k);
     return pdispatch(G1KC(k_g1_cells_g), grid, dim3(256), st, k);
   };
-#ifdef MVG_VULKAN
   // the predictor clips' dispatch of level l (k_g1_prc: in place on the level's payload area)
   auto issue_clips = [&](cudaStream_t st, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1,
                        int l) -> cudaError_t {
@@ -1212,16 +1119,13 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     const mvg::Kernel kn = pel == 4 ? G1PX(k_g1_prc_p4) : pel == 2 ? G1PX(k_g1_prc_p2) : G1PX(k_g1_prc);
     return mvg::dispatch(kn, dim3((nbx[l] * nby[l] + 7) / 8, 1, 1), dim3(256), st, k);
   };
-#endif
   auto issue_step = [&](cudaStream_t st, bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2,
                       int s) -> cudaError_t {
     step_split = false;
     cudaError_t e = issue_step1(st, x2, sa, sb, p1, p2, s);
-#ifdef MVG_VULKAN
     // the predictor clips after the last dispatch of each level
     if (clips && e == cudaSuccess && s >= npass + 1 && s <= npass + nl)
       return issue_clips(st, sa, sb, p1, nl - (s - npass));
-#endif
     if (e != cudaSuccess || !step_split)
       return e;
     // the pair as two single steps (as two single searches: the second with the frames swapped and the opposite
@@ -1248,21 +1152,13 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   };
   // the payload(s) into pinned host memory
   auto issue_out = [&](cudaStream_t st, int *hs, int *dp, int *hs2, int *dp2) -> cudaError_t {
-#ifdef MVG_VULKAN
     // a plain buffer copy into the mapped stage (a copy command on the stream, no shader pass)
     const size_t nout = (size_t)(ph_on ? pay_ints : words) * sizeof(int);
     cudaError_t e = cudaMemcpyAsync(hs, dp, nout, cudaMemcpyDeviceToHost, st);
     if (e == cudaSuccess && hs2)
       e = cudaMemcpyAsync(hs2, dp2, nout, cudaMemcpyDeviceToHost, st);
     return e;
-#else
-    mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), hs, dp, words);
-    if (hs2)
-      mvc_slang_search::pay_out(st, std::min(64, (words + 255) / 256), hs2, dp2, words);
-    return cudaSuccess;
-#endif
   };
-#ifdef MVG_VULKAN
   // Cross-call batch (pair kernels). The device runs one call's dispatches mostly one after the other (barriers between
   // the levels), so calls of several threads are issued together: the steps of all calls of a batch run between the
   // same barriers (different payload buffers: the hazard tracking puts no barrier between them) and the device overlaps
@@ -1288,23 +1184,19 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     std::lock_guard<std::mutex> lk(b.m);
     b.pending.push_back(&job);
   }
-#endif
   bool flag_set = false; // the own call's flag is issued (set in op, read after leased_call)
   bool copied = false;   // the payload is out (early copy-out)
   if (use_flag && h_stage)
     ((volatile int *)h_stage)[flag_at] = 0;
-#ifdef MVG_VULKAN
   struct CallCount
   {
     CallCount() { g_calls++; }
     ~CallCount() { g_calls--; }
   } call_count;
-#endif
   auto op = [&](cudaStream_t st) -> int {
     if (g1_time_on())
       t_1 = g1_now();
     const mvc::SuperBuildFn build = px16 ? &mvc16::super_build_dev : &mvc8::super_build_dev;
-#ifdef MVG_VULKAN
     // the other calls this op issues (batching)
     std::vector<G1Job *> part;
     if (batching)
@@ -1352,7 +1244,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         g1_time().left += (long long)(b.pending.size() + b.deferred.size());
       }
     }
-#endif
     int r = mvc::frame_super(build, fs, *sp, st, s_src);
     if (!r)
       r = mvc::frame_super(build, fr, *sp, st, s_ref);
@@ -1360,7 +1251,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       r = mvc::frame_super(build, fz, *sp, st, s_zero);
     if (!r && fg)
       r = mvc::frame_super(build, fg, *sp, st, s_glob);
-#ifdef MVG_VULKAN
     for (size_t i = 0; i < part.size() && !r; i++)
     {
       G1Job &p = *part[i];
@@ -1370,14 +1260,12 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       if (!r)
         r = mvc::frame_super(build, *p.fr, *sp, st, p.s_ref);
     }
-#endif
     if (!r)
     {
       if (g1_time_on())
         t_1s = g1_now();
       auto issue = [&]() -> cudaError_t {
         cudaError_t e;
-#ifdef MVG_VULKAN
         if (!part.empty())
         {
           // the batch: each step for all calls, then the payload copies
@@ -1394,7 +1282,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
             e = issue_out(st, part[i]->h_stage, part[i]->d_pay, part[i]->h_stage2, part[i]->d_pay2);
           return e;
         }
-#endif
         if (!pair)
         {
           // temporal: the previous frame's payload from the stage (copied in below) into the payload buffer
@@ -1407,7 +1294,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           e = issue_seq(st, true, s_src.get(), s_ref.get(), d_pay, d_pay2);
         else
         {
-          // the two searches one after the other in the same launch (CUDA: one graph)
+          // the two searches one after the other in the same launch
           e = issue_seq(st, false, s_src.get(), s_ref.get(), d_pay, nullptr);
           if (e == cudaSuccess)
           {
@@ -1429,7 +1316,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         }
         return e;
       };
-#ifdef MVG_VULKAN
       cudaError_t err = issue();
       // the other calls: an event after the batch each (recording the first one submits it)
       for (size_t i = 0; i < part.size() && err == cudaSuccess; i++)
@@ -1444,9 +1330,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         part[i]->ev = ev;
         part[i]->rc = 0;
       }
-#else
-      cudaError_t err = mvc_gnpool::graph_run(st, pool, ctx, issue);
-#endif
       if (g1_time_on())
         t_2 = g1_now();
       if (err == cudaSuccess)
@@ -1457,7 +1340,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         r = -2;
       }
     }
-#ifdef MVG_VULKAN
     if (!part.empty())
     {
       // the other callers free their buffers once they see their state: a failed batch has finished first
@@ -1469,7 +1351,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         p->state = G1_TAKEN;
       b.cv.notify_all();
     }
-#endif
     return r;
   };
   // temporal: the caller's payload holds the previous frame's payload on input (read before it is overwritten)
@@ -1478,7 +1359,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   if (!rc)
     for (;;)
     {
-#ifdef MVG_VULKAN
       rc = mvc::leased_call(in, n_in, op, issue_here(), [&] {
         if (flag_set && !ph_on && flag_watch((const volatile int *)h_stage + flag_at))
         {
@@ -1489,10 +1369,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           copied = true;
         }
       });
-#else
-      rc = mvc::leased_call(in, n_in, op, issue_here());
-#endif
-#ifdef MVG_VULKAN
       // deferred or issued by another op: wait for the turn to issue the next batch, or for the issue
       if (batching && rc == G1_DEFER_RC)
       {
@@ -1500,10 +1376,8 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
           continue;
         rc = job.rc;
       }
-#endif
       break;
     }
-#ifdef MVG_VULKAN
   if (batching)
   {
     {
@@ -1524,26 +1398,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     }
     g1_done(job.rec);
   }
-#endif
   const long long t_3 = g1_time_on() ? g1_now() : 0;
-#ifndef MVG_VULKAN
-  if (!rc && std::getenv("MVG_GNS_PH"))
-  {
-    static std::atomic<int> ncall{0};
-    const int n = ++ncall;
-    if (n % 1000 == 0)
-    {
-      unsigned long long h[32];
-      if (cudaMemcpyFromSymbol(h, g_g1ph, sizeof h) == cudaSuccess)
-      {
-        std::fprintf(stderr, "g1ph %d", n);
-        for (int i = 0; i < 32; i++)
-          std::fprintf(stderr, " %llu", h[i]);
-        std::fprintf(stderr, "\n");
-      }
-    }
-  }
-#else
   if (!rc && ph_on)
   {
     static std::atomic<unsigned long long> acc[32];
@@ -1560,19 +1415,12 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       std::fprintf(stderr, "\n");
     }
   }
-#endif
   if (!rc && !copied)
   {
-#ifdef MVG_VULKAN
     if (pair)
       copy_two(payload, h_stage, payload2, h_stage2, (size_t)words * sizeof(int));
     else
       std::memcpy(payload, h_stage, (size_t)words * sizeof(int));
-#else
-    std::memcpy(payload, h_stage, (size_t)words * sizeof(int));
-    if (pair)
-      std::memcpy(payload2, h_stage2, (size_t)words * sizeof(int));
-#endif
   }
 #undef G1K_
 #undef G1K
@@ -1594,14 +1442,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 #undef G1KNM
 #undef G1PX
   // leased_call has waited for the stream in every case
-#ifdef MVG_VULKAN
   mvc::dev_free(d_ws, ws_bytes);
   mvc::dev_free(d_pay, pay_bytes);
   mvc::pin_free(h_stage, pay_bytes);
-#else
-  if (ctx)
-    mvc_gnpool::ctx_release(ctx);
-#endif
   if (g1_time_on() && t_2)
   {
     G1Time &t = g1_time();
@@ -1623,9 +1466,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 // still in use (not expected then) and its pool are kept.
 void mvc::gnsearch_pool_clear()
 {
-#ifndef MVG_VULKAN
-  mvc_gnpool::pool_clear();
-#endif
 }
 
 // The search with the source and reference pictures given as device frames (tokens). MVCUDA_TOKEN_GONE when a token was

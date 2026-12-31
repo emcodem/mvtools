@@ -1,11 +1,10 @@
 // Host launchers of the Slang CudaBM3D / CudaMDegrain3D conversion kernels (see mvcuda_bm3d_slang.h), written against
-// the mvg launch layer. This file is compiled with -fmad=false (CMakeLists.txt): the float steps stay in source order.
+// the mvg launch layer. The kernels are compiled with -fp-mode precise: the float steps stay in source order.
 #include "mvcuda_bm3d_slang.h"
 
 #include <cstdint>
 
 #include "mvg.h"
-#include "bm3d_io_slang.cu"
 
 namespace mvc_slang_bm3d
 {

@@ -1,10 +1,8 @@
 // Host launchers of the SplatFps exact-variant kernels written in Slang (Sources/slang/splat_exact.slang; see
-// mvcuda_splat_slang.h), written against the mvg launch layer. Compiled with -fmad=false (CMakeLists.txt): the
-// generated kernels are part of this file.
+// mvcuda_splat_slang.h), written against the mvg launch layer. The kernels are compiled with -fp-mode precise.
 #include "mvcuda_splat_slang.h"
 
 #include "mvg.h"
-#include "splat_exact_slang.cu"
 
 #include <cstdint>
 #include <cstdlib>

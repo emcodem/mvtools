@@ -6,7 +6,7 @@
 //
 // The algorithm and its exact CPU path: splatfps/core/splat_core.cpp. The exact path is the deterministic scalar
 // path: float32 in a fixed evaluation order, no contraction, IEEE division and sqrt, exp through double; the fast CPU
-// path and CUDA (exact=true) are checked bit for bit against it. Exact variant: every per-sample value is computed
+// path and the GPU (exact=true) are checked bit for bit against it. Exact variant: every per-sample value is computed
 // with the exact path's operations in the exact path's order, and the splats are added to each cell in the exact
 // path's order (sorted passes, k_ordered), so it is bit-identical. Fast variant: FMA contraction, the single-precision
 // exp and atomic splats (any order).
@@ -44,7 +44,7 @@ namespace SPLAT_NS
   namespace mvc_sl = ::mvc_slang_f;
 #endif
   // a launcher that checks its arguments (bool) and refuses ones outside its entry points (the configuration checks
-  // rule that out): the refusal is reported as a CUDA error of the calling thread (mvc_slang::refused), so the next
+  // rule that out): the refusal is reported as a launch error of the calling thread (mvc_slang::refused), so the next
   // error check of the caller fails
 #ifndef SPL_MUST
 #define SPL_MUST(call) do { if (!(call)) ::mvc_slang::refused(#call); } while (0)
@@ -105,16 +105,11 @@ namespace SPLAT_NS
   // in-place parts first.
 
 #ifdef SPLAT_EXACT
-  // the stable sort of the ordered splats on the GPU with the exact Slang kernels' counting sort: always on Vulkan
-  // (its cub stand-in sorts on the host), on CUDA with MVC_SPLAT_GPU_SORT=1 (a test of the same order); else cub
+  // the stable sort of the ordered splats on the GPU with the exact Slang kernels' counting sort (the cub stand-in sorts
+  // on the host)
   static bool gpu_sort_cells()
   {
-#ifdef MVG_VULKAN
     return true;
-#else
-    static const bool v = std::getenv("MVC_SPLAT_GPU_SORT") && std::getenv("MVC_SPLAT_GPU_SORT")[0] == '1';
-    return v;
-#endif
   }
 
   // Ordered splats (exact variant): the exact path adds the contributions side by side, corner by corner, source pixels
@@ -325,11 +320,7 @@ namespace SPLAT_NS
   static bool splat_vec_acc() { return mvc_slang::vec_acc(); }
 
   // accumulator layout of k_norm / k_norm_mix: 1 interleaved cells (vector accumulation), 0 planes
-#ifdef MVG_VULKAN
 #define SPL_VEC 0 // k_splat writes the plane layout on targets without 4-float atomics (acc_add in splat_hot.slang)
-#else
-#define SPL_VEC (splat_vec_acc() ? 1 : 0)
-#endif
 
   // true when a second build splatted with the same fields needs no weight plane of its own (3-plane accumulator,
   // the first build's weight plane counts for both): k_splat writing planes

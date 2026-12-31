@@ -672,7 +672,6 @@ namespace mvc
 
     thread_local unsigned long long t_last_seq = 0; // sequence number of this thread's last queued op
 
-#ifdef MVG_VULKAN
     // (in an op on the submitter thread) no other op waits behind the running one
     bool pipe_alone()
     {
@@ -695,7 +694,6 @@ namespace mvc
       }();
       return r;
     }
-#endif
   }
 
   void pipe_submit(std::function<void(cudaStream_t)> op)
@@ -960,13 +958,11 @@ namespace mvc
       cudaEvent_t e = rc == 0 ? mark_in_op(seq, ps) : nullptr;
       if (rc == 0)
         rc = (e && cudaStreamWaitEvent(st, e, 0) != cudaSuccess) ? -2 : issue_here ? 0 : issue(st);
-#ifdef MVG_VULKAN
       if (rc == 0 && !issue_here && op_submit() && pipe_alone())
       {
         done = event_get();
         in_op = done && cudaEventRecord(done, st) == cudaSuccess ? 1 : -1;
       }
-#endif
     });
     // issue_here: the waits above are on st, the rest of the call is issued from this thread
     if (rc == 0 && issue_here)

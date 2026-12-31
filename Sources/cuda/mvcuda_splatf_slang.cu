@@ -4,7 +4,6 @@
 #include "mvcuda_splat_slang.h"
 
 #include "mvg.h"
-#include "splat_fast_slang.cu"
 
 #include <cstdint>
 #include <cstdlib>

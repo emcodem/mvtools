@@ -4,7 +4,6 @@
 #include <cstdint>
 
 #include "mvg.h"
-#include "merge_slang.cu"
 
 namespace mvc_slang_tm
 {

@@ -2,19 +2,18 @@
 // and one argument list in the order of the entry point's parameters: buffers (read-only or read-write) and plain
 // values (scalars and structs of 4-byte fields, matching the Slang struct field by field).
 //
-// CUDA backend (this header): one cudaLaunchKernel call, the same as a <<<>>> launch, so it costs nothing extra. A
-// Slang buffer parameter is a plain device pointer in the generated code (SLANG_CUDA_STRUCTURED_BUFFER_NO_COUNT).
-// Other backends map the buffers in order to bindings 0..n-1 and pack the plain values into one push-constant block,
-// which is why the argument list keeps the kind and the name of each argument.
+// A launch goes to the Vulkan backend (Sources/vulkan/mvg_vk.cpp), which finds the kernel by its entry-point name; the
+// CUDA-runtime names of the host code come from Sources/vulkan/compat. The backend maps the buffers in order to bindings
+// 0..n-1 and packs the plain values into one push-constant block, which is why the argument list keeps the kind and the
+// name of each argument.
 //
 // Buffer tables (Args::tab, for a `uniform BufTab<T, N>` parameter): N buffers as one argument, indexed at run time
-// in the kernel (reference frames, sub-pel planes; more buffers than the 31 bindings Metal allows). CUDA: the N device
-// pointers are part of the kernel parameters, exactly like a struct of pointers passed with val, so they cost nothing.
-// Vulkan: the backend writes the N buffer device addresses into a per-dispatch upload table and puts its address into
-// the push constants; Metal: the same table as an argument buffer (GPU addresses, each entry made resident). The Slang
-// side compiles to the matching layout (MVG_TAB_INDIRECT for SPIR-V / Metal, see mvc_common.slang).
+// in the kernel (reference frames, sub-pel planes; more buffers than the 31 bindings Metal allows). Vulkan: the backend
+// writes the N buffer device addresses into a per-dispatch upload table and puts its address into the push constants;
+// Metal: the same table as an argument buffer (GPU addresses, each entry made resident). The Slang side compiles to the
+// matching layout (MVG_TAB_INDIRECT for SPIR-V / Metal, see mvc_common.slang).
 //
-// Usage (in the one .cu file that includes the generated <module>_slang.cu after this header):
+// Usage (in the launcher .cu file of a module):
 //   mvg::Args a;
 //   a.ro("in", in).val("w", w).val("h", h).rw("out", out);
 //   mvg::dispatch(MVG_KERNEL(k_box), grid, block, stream, a);
@@ -27,13 +26,7 @@
 // earlier work).
 #pragma once
 
-// MVG_VULKAN (the Vulkan build, mvtools_gpu): the CUDA-runtime names come from Sources/vulkan/compat and a launch goes
-// to the Vulkan backend (Sources/vulkan/mvg_vk.cpp), which finds the kernel by its entry-point name
-#ifdef MVG_VULKAN
 #include <cuda_runtime.h>
-#else
-#include "mvc_slang_prelude.h"
-#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -48,25 +41,18 @@ namespace mvg
 {
   using Stream = cudaStream_t;
 
-  // a kernel: the CUDA entry function and its name (the entry point name on the other backends)
+  // a kernel: its entry-point name (fn: unused, null)
   struct Kernel
   {
     const void *fn;
     const char *name;
-    // Vulkan: value of the kernel's specialization constant 6 (0..255; 0 = its default), one pipeline per value in use.
-    // CUDA: not used, the kernel tests its run-time argument instead
+    // value of the kernel's specialization constant 6 (0..255; 0 = its default), one pipeline per value in use
     unsigned char spec = 0;
   };
-#ifdef MVG_VULKAN
 #define MVG_KERNEL(k) (::mvg::Kernel{ nullptr, #k })
-#else
-#define MVG_KERNEL(k) (::mvg::Kernel{ (const void *)&(k), #k })
-#endif
 
-  // A buffer table on the host: the CUDA layout of the Slang struct BufTab<T, N> (mvc_common.slang), the count, the N
-  // device pointers, then padding to more than 128 bytes (nvcc copies a kernel parameter struct of 128 bytes or less to
-  // local memory when it is indexed at run time; above that it reads it with indexed constant loads). Passed with
-  // Args::tab.
+  // A buffer table on the host: the layout of the Slang struct BufTab<T, N> (mvc_common.slang), the count, the N device
+  // pointers, then padding to more than 128 bytes. Passed with Args::tab.
   template <class T, int N> struct BufTab
   {
     int n;
@@ -81,8 +67,8 @@ namespace mvg
   public:
     enum Kind : unsigned char { RO, RW, VAL, TAB, BLOCK };
     static constexpr int MAX_ARGS = 48;
-    // the kernel parameter limit of the oldest CUDA architecture built (sm_61: 4 KB); a multi-level search launch passes
-    // about 3.2 KB (level block + buffer tables)
+    // bytes of all arguments of one launch; a multi-level search launch passes about 3.2 KB (level block + buffer
+    // tables)
     static constexpr size_t MAX_BYTES = 4096;
 
     Args() = default;
@@ -114,17 +100,17 @@ namespace mvg
       static_assert(std::is_trivially_copyable<T>::value && !std::is_pointer<T>::value, "plain values only");
       return put(name, VAL, &v, sizeof v, alignof(T));
     }
-    // a struct of plain values larger than the plain-value budget of the other backends (256 bytes of push constants),
-    // for a `uniform ValBlock<T>` parameter: on CUDA a kernel parameter exactly like val; the other backends copy the
-    // bytes into a per-dispatch upload slice and bind it as a constant buffer (C layout)
+    // a struct of plain values larger than the plain-value budget of the backends (256 bytes of push constants), for a
+    // `uniform ValBlock<T>` parameter: the backend copies the bytes into a per-dispatch upload slice and binds it as a
+    // constant buffer (C layout)
     template <class T> Args &block(const char *name, const T &v)
     {
       static_assert(std::is_trivially_copyable<T>::value && !std::is_pointer<T>::value, "plain values only");
       return put(name, BLOCK, &v, sizeof v, alignof(T));
     }
     // a buffer table, for a `uniform BufTab<T, N>` parameter: entries 0 .. count - 1 from p, the rest repeat p[0]
-    // (count >= 1, never read by the kernel). On CUDA the table is the parameter itself (N pointers by value: no extra
-    // memory access in the kernel); other backends write the N addresses into a per-dispatch table and pass its address.
+    // (count >= 1, never read by the kernel). The backend writes the N addresses into a per-dispatch table and passes
+    // its address.
     template <int N, class T> Args &tab(const char *name, const T *const *p, int count)
     {
       static_assert(N >= 1, "empty table");
@@ -209,9 +195,7 @@ namespace mvg
   void dump(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a);
   extern bool dump_enabled;
 
-#ifdef MVG_VULKAN
   cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a);
-#endif
 
   // one launch of a chain (dispatch while collecting() is set)
   struct ChainOp
@@ -242,21 +226,13 @@ namespace mvg
       c->push_back(std::move(op));
       return cudaSuccess;
     }
-#ifdef MVG_VULKAN
     return vk_dispatch(k, g, b, s, a);
-#else
-    if (dump_enabled)
-      dump(k, g, b, s, a);
-    return cudaLaunchKernel(k.fn, g, b, a.ptrs(), 0, s);
-#endif
   }
 
   // Kernels whose groups wait for other groups of the same launch (a group polls a counter that an earlier group
-  // raises) only finish when every group they wait for keeps running. CUDA guarantees that for a cooperative launch
-  // (every group resident at once), not for a plain one. Such a kernel takes its work by ticket, so it runs with any
-  // number of groups: coop_groups is the grid to use (at most what the device holds at once; 0: no cooperative launch
-  // on this device), dispatch_coop the launch. MVG_COOP=0 (comparisons only): plain launches, no limit.
-  // MVG_COOP_MAX=n (tests only): n groups instead of the default.
+  // raises) only finish when every group they wait for keeps running, which the Vulkan backend does not guarantee for a
+  // launch. Such a kernel takes its work by ticket, so it runs with any number of groups.
+  // MVG_COOP=0 (comparisons only): plain launches, no limit.
   inline bool coop_off()
   {
     static const bool off = [] {
@@ -266,76 +242,21 @@ namespace mvg
     return off;
   }
 
-  // true when the device can launch cooperatively (CUDA backend; false on the others, which have no such guarantee)
+  // true when the device can launch cooperatively (false: the backend has no such guarantee)
   inline bool coop_device()
   {
-#ifdef MVG_VULKAN
     return false;
-#else
-    static const bool ok = [] {
-      int dev = 0, c = 0;
-      return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&c, cudaDevAttrCooperativeLaunch, dev) == cudaSuccess
-        && c != 0;
-    }();
-    return ok || coop_off();
-#endif
   }
 
   inline int coop_groups(const Kernel &k, dim3 b)
   {
-#ifdef MVG_VULKAN
     (void)k;
     (void)b;
     return 1 << 30;
-#else
-    if (coop_off())
-      return 1 << 30;
-    struct Entry
-    {
-      const void *fn;
-      int threads, n;
-    };
-    static std::mutex m;
-    static std::vector<Entry> cache;
-    const int threads = (int)(b.x * b.y * b.z);
-    std::lock_guard<std::mutex> lk(m);
-    for (const Entry &e : cache)
-      if (e.fn == k.fn && e.threads == threads)
-        return e.n;
-    int n = 0, dev = 0, sms = 0, per = 0;
-    if (coop_device() && cudaGetDevice(&dev) == cudaSuccess
-      && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess
-      && cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k.fn, threads, 0) == cudaSuccess)
-      n = per * sms;
-    // A cooperative launch starts only when all its groups fit at once: a grid that fills the device waits until the
-    // device is nearly empty, so the searches of the frames in flight stop overlapping (QTGMC on a 20-SM device: -13 %
-    // HD / -17 % SD with the full grid). About 0.4 groups per SM (at least 8) was the fastest there (+5 % HD / +18 % SD
-    // against the plain launch) and costs nothing on a 170-SM device.
-    const int want = std::max(8, sms * 2 / 5);
-    if (n > want)
-      n = want;
-    // MVG_COOP_MAX=n (tests only): at most n groups instead (still at most what the device holds)
-    if (const char *e = std::getenv("MVG_COOP_MAX"))
-      if (std::atoi(e) > 0 && n > 0)
-        n = std::min(std::atoi(e), per * sms);
-    cache.push_back({ k.fn, threads, n });
-    return n;
-#endif
   }
 
-  // g.x is capped to coop_groups by the caller (a larger grid fails with cudaErrorCooperativeLaunchTooLarge)
   inline cudaError_t dispatch_coop(const Kernel &k, dim3 g, dim3 b, Stream s, Args &a)
   {
-#ifdef MVG_VULKAN
     return dispatch(k, g, b, s, a);
-#else
-    if (coop_off())
-      return dispatch(k, g, b, s, a);
-    if (!a.ok())
-      return cudaErrorInvalidValue;
-    if (dump_enabled)
-      dump(k, g, b, s, a);
-    return cudaLaunchCooperativeKernel(k.fn, g, b, a.ptrs(), 0, s);
-#endif
   }
 }

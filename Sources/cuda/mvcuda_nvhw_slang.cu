@@ -8,7 +8,6 @@
 
 #include "mvcuda_internal.h"
 #include "mvg.h"
-#include "nvhw_slang.cu"
 
 namespace mvc_slang_nvhw
 {

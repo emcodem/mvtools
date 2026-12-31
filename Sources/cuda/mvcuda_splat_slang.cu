@@ -6,43 +6,20 @@
 #include <cstring>
 
 #include "mvg.h"
-// slangc writes no launch bounds for [numthreads]: give the 256-thread strip refinement the same bound as the CUDA
-// kernel (ptxas then keeps more values in registers: 54 instead of 40, fewer address recomputations)
-#define k_refine_strip7(...) __launch_bounds__(256) k_refine_strip7(__VA_ARGS__)
-#define k_refine_strip7_l(...) __launch_bounds__(256) k_refine_strip7_l(__VA_ARGS__)
-#include "splat_hot_slang.cu"
-#undef k_refine_strip7
-#undef k_refine_strip7_l
 
 namespace mvc_slang
 {
   bool vec_acc()
   {
-#ifdef MVG_VULKAN
     // k_splat (with the in-place parts) on every Vulkan device; it writes the plane layout there (acc_add in
     // splat_hot.slang), so the normalisation reads planes (SPL_VEC 0 in mvcuda_splat.cuh)
     return true;
-#else
-    static int v = -1;
-    if (v < 0)
-    {
-      cudaFuncAttributes a = {};
-      v = cudaFuncGetAttributes(&a, (const void *)&k_splat) == cudaSuccess && a.ptxVersion >= 90 ? 1 : 0;
-    }
-    return v == 1;
-#endif
   }
 
   void refused(const char *what)
   {
     std::fprintf(stderr, "SplatFps: launch refused (arguments outside the kernels' range): %s\n", what);
-#ifdef MVG_VULKAN
     mvg::hand_kernel_missing(what); // records a launch failure as the thread's last error
-#else
-    // an invalid runtime call leaves its error as the thread's last error
-    cudaFuncAttributes a;
-    cudaFuncGetAttributes(&a, (const void *)nullptr);
-#endif
   }
 
   // the Slang structs LevelField and Bias, field by field
@@ -61,10 +38,8 @@ namespace mvc_slang
     a.ro("P", P).ro("N", N).val("w", w).val("h", h).ro("Gp", fp.G).val("fp", lf(fp)).ro("Gn", fn.G).val("fn", lf(fn))
       .rw("acc", acc).val("wgt", wgt ? 1 : 0).val("cs", cs).ro("unused", unused).val("sk", sk).ro("Pc", Pc ? Pc : P)
       .ro("Nc", Pc ? Nc : N).val("cw", cw).val("ch", ch).val("lows", Pc ? 1 : 0);
-#ifdef MVG_VULKAN
     // integrated GPUs: k_splat_nw (no 32-lane wave operations; measured faster on an Intel iGPU); MVC_SPLAT_NOWAVE=0/1
     // forces one. Always k_splat_nw without a float atomic add: only it has a build with exchanges instead.
-    // CUDA: k_splat (its 4-float atomics make the merging worthwhile)
     static const bool nw = [] {
       if (!mvg::vk_float_add())
         return true;
@@ -78,7 +53,6 @@ namespace mvc_slang
       mvg::dispatch(MVG_KERNEL(k_splat_nw), g, b, st, a);
       return;
     }
-#endif
     // k_splat takes the side from blockIdx.x (g.z == 2: the two sides)
     mvg::dispatch(MVG_KERNEL(k_splat), dim3(g.x * g.z, g.y, 1), b, st, a);
   }
@@ -103,17 +77,12 @@ namespace mvc_slang
     mvg::Args a;
     a.ro("cur", cur).ro("vecs", vecs).ro("d", d).ro("err", err).val("w", w).val("h", h).val("neg", neg).val("eps", eps)
       .val("wscale", wscale).ro("crep", rep ? rep : (const int *)vecs).val("use_rep", rep ? 1 : 0).rw("out", out);
-    // the plain chunk loop on Vulkan (measured faster there: RTX 5090 0.149 vs 0.167 ms, Intel iGPU 10.8 vs 13.2 ms per
-    // frame) and on integrated GPUs; CUDA: the grouped chunks. MVC_REFINE_LOOP=0/1 forces one
+    // the plain chunk loop (measured faster: RTX 5090 0.149 vs 0.167 ms, Intel iGPU 10.8 vs 13.2 ms per
+    // frame), also on integrated GPUs; k_refine_strip7 has the grouped chunks. MVC_REFINE_LOOP=0/1 forces one
     static const bool loop = [] {
       if (const char *e = std::getenv("MVC_REFINE_LOOP"))
         return e[0] == '1';
-#ifdef MVG_VULKAN
       return true;
-#else
-      cudaDeviceProp p = {};
-      return cudaGetDeviceProperties(&p, 0) == cudaSuccess && p.integrated != 0;
-#endif
     }();
     mvg::dispatch(loop ? MVG_KERNEL(k_refine_strip7_l) : MVG_KERNEL(k_refine_strip7), g, b, st, a);
   }

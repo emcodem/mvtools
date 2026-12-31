@@ -4,7 +4,6 @@
 #include <cstdint>
 
 #include "mvg.h"
-#include "search_recalc_slang.cu"
 
 namespace mvc_slang_search
 {

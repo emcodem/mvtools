@@ -4,7 +4,6 @@
 
 #include "mvg.h"
 #include "mvc_slang_prelude_bm3d2.h"
-#include "bm3d2_slang.cu"
 
 namespace mvc_slang_bm3d
 {

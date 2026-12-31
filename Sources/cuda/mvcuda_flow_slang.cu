@@ -3,7 +3,6 @@
 #include "mvcuda_flow_slang.h"
 
 #include "mvg.h"
-#include "flow_slang.cu"
 #include "mvcuda_slang_table.h"
 
 #include <climits>

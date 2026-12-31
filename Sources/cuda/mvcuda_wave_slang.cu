@@ -6,7 +6,6 @@
 
 #include "mvg.h"
 #include "mvc_slang_prelude_search.h"
-#include "search_wave_slang.cu"
 
 namespace mvc_slang_wave
 {
@@ -36,7 +35,7 @@ namespace mvc_slang_wave
     // the launched grid goes into the call block (before Args copies it)
     c.grid = std::min(c0.grid, mvg::coop_groups(k, dim3(128)));
     mvg::Args a;
-    // (about 4 KB of parameters on CUDA: the call block, the source + clip table, one reference table and a
+    // (about 4 KB of parameters: the call block, the source + clip table, one reference table and a
     // placeholder buffer for the other sample size's table)
     a.block("c", c).tab<W_SRCG>("srcw", (const unsigned *const *)s, W_SRCG);
     if (bytes == 1)

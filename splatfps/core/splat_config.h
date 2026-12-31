@@ -1,6 +1,6 @@
 // splat_config: the run-time configuration of SplatFps (geometry of the motion measurement and every tuned scalar of
 // the stages), its defaults per frame size, its checks, and the small block-grid helpers shared by the CPU code and the
-// CUDA kernels. Header only; Config is plain data (copied by value into CUDA kernels).
+// GPU host code. Header only; Config is plain data.
 //
 // Life cycle: config_defaults() gives the tuned scalars and marks the size-dependent fields "auto" (0); the caller may
 // override any field (filter arguments); config_resolve(cfg, w, h) fills every field still auto from the rules below
@@ -13,11 +13,7 @@
 #include <cstdio>
 #include <cstring>
 
-#if defined(__CUDACC__)
-#define SPLAT_HD __host__ __device__
-#else
 #define SPLAT_HD
-#endif
 
 namespace splat
 {

@@ -1,12 +1,11 @@
-// Host launchers of the Slang NNEDI3 kernels (see mvcuda_nnedi3_slang.h), written against the mvg launch layer. This
-// file is compiled with -fmad=false (CMakeLists.txt): the float steps stay in source order.
+// Host launchers of the Slang NNEDI3 kernels (see mvcuda_nnedi3_slang.h), written against the mvg launch layer. The
+// kernels are compiled with -fp-mode precise: the float steps stay in source order.
 #include "mvcuda_nnedi3_slang.h"
 
 #include <cstdint>
 
 #include "mvg.h"
 #include "mvc_slang_prelude_nnedi3.h"
-#include "nnedi3_slang.cu"
 
 namespace mvc_slang_nn
 {

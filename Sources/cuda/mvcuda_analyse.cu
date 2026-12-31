@@ -208,17 +208,6 @@ struct PrzSrc
 {
   const pix *p[MVCUDA_PRZ_MAX];
 };
-__global__ void k_prz_average(pix *dst, PrzSrc s, int count, int n)
-{
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-  {
-    int sum = 0;
-    for (int k = 0; k < count; k++)
-      sum += s.p[k][i];
-    dst[i] = (pix)((sum + count / 2) / count);
-  }
-}
-
 // the values of one level for the Slang slice search (mvcuda_search_slang.h FixArgs); pointers into the payload buffer
 // become offsets from pay
 static mvc_slang_search::FixArgs slang_fix_args(const LevelArgs &a, const int *pay)
@@ -380,10 +369,9 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
     return -4;
   // meander=false (only with predictor clips): the wavefront kernel k_wavg = CPU result with meander=false, mt=false
   // (slice_threads is ignored); meander=true: the slice kernels = the fixed slice result.
-  // The wavefront kernels let groups wait for other groups. That is only guaranteed to end when every group is resident:
-  // a cooperative launch (CUDA, mvg::dispatch_coop). Without one (the Vulkan backend, or a device without cooperative
-  // launch) the waits could hang: the CPU search (exact).
-  // (the built-in zero predictor clip's average, k_prz_average, has no Vulkan kernel: it is only reached on CUDA)
+  // The wavefront kernels let groups wait for other groups. That is only guaranteed to end when every group is resident
+  // (a cooperative launch, mvg::dispatch_coop). Without one the waits could hang: the CPU search (exact).
+  // (the built-in zero predictor clip's average, k_prz_average, has no kernel: it is only reached after that)
   const bool wave = !ap->meander;
   if (use_pr && !wave)
     return MVCUDA_NEEDS_CPU; // predictor clips need the wavefront search
@@ -484,7 +472,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
           for (size_t i = 0; i < prz->size(); i++)
             ps.p[i] = (const pix *)s_nb[i]->pl[l * 3 + p].sub[0];
           const int grid = (n + 255) / 256 < 1024 ? (n + 255) / 256 : 1024;
-          k_prz_average<<<grid, 256, 0, st>>>((pix *)dp.sub[0], ps, (int)prz->size(), n);
+          mvg::hand_kernel_missing("k_prz_average");
           AN_CHECK(cudaGetLastError());
         }
       s_pr[0] = avg;

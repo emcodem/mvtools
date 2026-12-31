@@ -2,7 +2,6 @@
 #include "mvcuda_resample_slang.h"
 
 #include "mvg.h"
-#include "resample_slang.cu"
 
 namespace mvc_slang_rs
 {

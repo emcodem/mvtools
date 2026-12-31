@@ -5,7 +5,6 @@
 #include <cstdint>
 
 #include "mvg.h"
-#include "temporal_slang.cu"
 
 namespace mvc_slang_tm
 {
