@@ -134,7 +134,7 @@ extern "C" int mvcuda_resample_2d(const unsigned long long prog_h[3], const unsi
   return 0;
 }
 
-// The chroma step of a subsampling change, see mvcuda.h
+// The chroma step of a subsampling change and / or a change of bit depth, see mvcuda.h
 extern "C" int mvcuda_convert_chroma(unsigned long long program, int row_step, unsigned long long src_token,
   const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out)
 {
@@ -146,40 +146,75 @@ extern "C" int mvcuda_convert_chroma(unsigned long long program, int row_step, u
   if (!src)
     return MVCUDA_TOKEN_GONE;
   const MvCudaFrameFormat &f = src->f, &o = *out_fmt;
-  auto prog = program_get(program);
-  const int bps = f.bytes_per_sample;
-  if (!prog || f.planes != 3 || o.width != f.width || o.height != f.height || o.bytes_per_sample != bps
-    || o.bits_per_sample != f.bits_per_sample || o.x_ratio_uv != f.x_ratio_uv || bps > 2 || MVCUDA_FMT_PER_PIXEL(f.bits_per_sample))
+  std::shared_ptr<DevProgram> prog;
+  if (program && !(prog = program_get(program)))
+    return -4;
+  const int bps = f.bytes_per_sample, obps = o.bytes_per_sample;
+  const int a = f.bits_per_sample, b = o.bits_per_sample;
+  const bool depth = a != b;
+  if ((!prog && !depth) || f.planes != 3 || o.width != f.width || o.height != f.height || o.x_ratio_uv != f.x_ratio_uv
+    || (!prog && o.y_ratio_uv != f.y_ratio_uv) || bps > 2 || obps > 2 || bps != (a == 8 ? 1 : 2) || obps != (b == 8 ? 1 : 2)
+    || MVCUDA_FMT_PER_PIXEL(a) || MVCUDA_FMT_PER_PIXEL(b))
     return -4;
   auto dst = mvc::frame_alloc(o);
   if (!dst)
     return -2;
-  if (prog->target_size != dst->h[1])
+  if (prog && prog->target_size != dst->h[1])
     return -4;
-  mvc_slang_rs::CvLaunch c = {};
-  c.src = src->plane[0];
-  c.dst = dst->plane[0];
-  for (int p = 0; p < 2; p++)
+  if (depth)
   {
-    c.src_off[p] = (int)(((const char *)src->plane[p + 1] - (const char *)src->plane[0]) / bps);
-    c.dst_off[p] = (int)(((const char *)dst->plane[p + 1] - (const char *)dst->plane[0]) / bps);
-    c.src_pitch[p] = (int)(src->pitch[p + 1] / bps);
-    c.dst_pitch[p] = (int)(dst->pitch[p + 1] / bps);
+    // The depth the filter works at (zimg): not 8 bit; of two deeper ones the source's when rows are dropped, the
+    // target's when rows are added. Without a filter the two moves together are the one depth change.
+    const int w = !prog ? b : a == 8 ? b : b == 8 ? a : dst->h[1] > src->h[1] ? b : a;
+    mvc_slang_rs::CfLaunch c = {};
+    c.src = src->plane[0];
+    c.dst = dst->plane[0];
+    for (int p = 0; p < 3; p++)
+    {
+      c.src_off[p] = (int)(((const char *)src->plane[p] - (const char *)src->plane[0]) / bps);
+      c.dst_off[p] = (int)(((const char *)dst->plane[p] - (const char *)dst->plane[0]) / obps);
+      c.src_pitch[p] = (int)(src->pitch[p] / bps);
+      c.dst_pitch[p] = (int)(dst->pitch[p] / obps);
+      c.width[p] = dst->w[p];
+      c.height[p] = dst->h[p];
+      c.taps[p] = p && prog ? prog->taps : 0;
+    }
+    c.offset = prog ? prog->offset : nullptr;
+    c.coeff = prog ? prog->coeff : nullptr;
+    c.step = row_step;
+    c.sh_in = w - a;
+    c.peak_w = (1 << w) - 1;
+    c.sh_out = b - w;
+    c.peak_d = (1 << b) - 1;
+    mvc::pipe_submit([=](cudaStream_t st) { mvc_slang_rs::depth(c, bps, obps, st); });
   }
-  c.offset = prog->offset;
-  c.coeff = prog->coeff;
-  c.width = dst->w[1];
-  c.height = dst->h[1];
-  c.taps = prog->taps;
-  c.step = row_step;
-  c.bits = f.bits_per_sample;
-  void *yd = dst->plane[0];
-  const void *ys = src->plane[0];
-  const size_t luma = src->pitch[0] * (size_t)src->h[0]; // same width and samples: same pitch
-  mvc::pipe_submit([=](cudaStream_t st) {
-    cudaMemcpyAsync(yd, ys, luma, cudaMemcpyDeviceToDevice, st);
-    mvc_slang_rs::chroma(c, bps, st);
-  });
+  else
+  {
+    mvc_slang_rs::CvLaunch c = {};
+    c.src = src->plane[0];
+    c.dst = dst->plane[0];
+    for (int p = 0; p < 2; p++)
+    {
+      c.src_off[p] = (int)(((const char *)src->plane[p + 1] - (const char *)src->plane[0]) / bps);
+      c.dst_off[p] = (int)(((const char *)dst->plane[p + 1] - (const char *)dst->plane[0]) / bps);
+      c.src_pitch[p] = (int)(src->pitch[p + 1] / bps);
+      c.dst_pitch[p] = (int)(dst->pitch[p + 1] / bps);
+    }
+    c.offset = prog->offset;
+    c.coeff = prog->coeff;
+    c.width = dst->w[1];
+    c.height = dst->h[1];
+    c.taps = prog->taps;
+    c.step = row_step;
+    c.bits = a;
+    void *yd = dst->plane[0];
+    const void *ys = src->plane[0];
+    const size_t luma = src->pitch[0] * (size_t)src->h[0]; // same width and samples: same pitch
+    mvc::pipe_submit([=](cudaStream_t st) {
+      cudaMemcpyAsync(yd, ys, luma, cudaMemcpyDeviceToDevice, st);
+      mvc_slang_rs::chroma(c, bps, st);
+    });
+  }
   mvc::frame_put(dst, producer, frame, *out);
   return 0;
 }

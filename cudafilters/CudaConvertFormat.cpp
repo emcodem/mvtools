@@ -1,10 +1,10 @@
-// Cudaz_ConvertFormat: avsresize's z_ConvertFormat on device frames, for the change between 4:2:0 and 4:2:2 of 8..16-bit
-// integer YUV at the same size and depth, bit for bit (zimg's arithmetic): luma is copied, each chroma plane takes one
-// vertical pass whose coefficient table is built here. The installed z_ConvertFormat with the same arguments is built
+// Cudaz_ConvertFormat: avsresize's z_ConvertFormat on device frames, for 8..16-bit integer YUV at the same size: the
+// change between 4:2:0 and 4:2:2 and / or of the bit depth, bit for bit (zimg's arithmetic, limited range on both
+// sides): luma is copied or changes depth, each chroma plane takes one vertical pass whose coefficient table is built here. The installed z_ConvertFormat with the same arguments is built
 // too: its argument checks and VideoInfo are used, and it produces the frame whenever the GPU cannot (exact fallback).
 //
 // GPU cases: every resample_filter (and resample_filter_uv) with its parameters, interlaced = true or false, no dither,
-// default chroma location. A colour space or chroma location argument, a source rectangle, frame properties as input
+// default chroma location, depth change alone (4:2:0, 4:2:2, 4:4:4) or with the chroma step. A colour space or chroma location argument, a source rectangle, frame properties as input
 // (use_props other than 0), another format or size run the CPU filter (an error unless cuda_cpu_fallback).
 
 #include "CudaCommon.h"
@@ -186,11 +186,11 @@ namespace
       });
     }
 
-    // planar YUV without alpha, 8..16-bit integer, chroma half as wide, rows that hold a frame token
+    // planar YUV without alpha, 8..16-bit integer, chroma as wide or half as wide, rows that hold a frame token
     static bool format_of(const VideoInfo &vi, MvCudaFrameFormat &f)
     {
       return vi.IsPlanar() && vi.IsYUV() && !vi.IsY() && !vi.IsYUVA() && vi.ComponentSize() <= 2 && !vi.IsFloat16()
-        && make_format(vi, f) && f.x_ratio_uv == 2 && f.y_ratio_uv <= 2;
+        && make_format(vi, f) && f.x_ratio_uv <= 2 && f.y_ratio_uv <= 2;
     }
 
     // The table of a chroma step from src_h to dst_h rows. Interlaced: each field by itself, with the fields' vertical
@@ -274,8 +274,10 @@ namespace
         && !args[SRC_TOP].Defined() && !args[SRC_WIDTH].Defined() && !args[SRC_HEIGHT].Defined()
         && (!args[DITHER].Defined() || equals_ci(args[DITHER].AsString(), "none")) && (use_props == -1 || use_props == 0);
       const bool formats = _src.fmt_ok && format_of(vi, _fmt) && vi.width == in.width && vi.height == in.height
-        && vi.BitsPerComponent() == in.BitsPerComponent() && _fmt.y_ratio_uv != _src.fmt.y_ratio_uv
+        && _fmt.x_ratio_uv == _src.fmt.x_ratio_uv
+        && (_fmt.y_ratio_uv != _src.fmt.y_ratio_uv ? _fmt.x_ratio_uv == 2 : vi.BitsPerComponent() != in.BitsPerComponent())
         && (!interlaced || vi.height % 4 == 0);
+      const bool resampled = formats && _fmt.y_ratio_uv != _src.fmt.y_ratio_uv;
       // chroma uses the _uv filter when one is given, else the filter; zimg's default is bicubic
       const bool uv = args[FILTER_UV].Defined();
       const int first = uv ? FILTER_UV : FILTER;
@@ -285,11 +287,11 @@ namespace
         named ? args[first + 1].AsFloat(NAN) : NAN, named ? args[first + 2].AsFloat(NAN) : NAN);
       _step = interlaced ? 2 : 1;
       _ok = CudaLib::get().ok && plain && formats && filter_ok
-        && make_program(filter, in.height / _src.fmt.y_ratio_uv, vi.height / _fmt.y_ratio_uv, interlaced);
+        && (!resampled || make_program(filter, in.height / _src.fmt.y_ratio_uv, vi.height / _fmt.y_ratio_uv, interlaced));
       _ok = gpu_decide("Cudaz_ConvertFormat", "z_ConvertFormat", _ok,
         !plain ? "a colour space, chroma location, source rectangle, dither or use_props argument is not supported"
-          : !formats ? "only 4:2:0 <-> 4:2:2 of 8..16-bit YUV at the same size and depth (interlaced: height mod 4), "
-              "rows of at least 72 bytes"
+          : !formats ? "only 4:2:0 <-> 4:2:2 and / or a bit depth change of 8..16-bit YUV at the same size (interlaced: "
+              "height mod 4), rows of at least 72 bytes"
           : "this resample filter cannot run on the GPU", env);
       start(env);
     }

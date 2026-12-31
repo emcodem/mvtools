@@ -517,9 +517,11 @@ MVCUDA_API int mvcuda_frame_run(const unsigned long long *in_tokens, int n_in, c
 MVCUDA_API int mvcuda_frame_planes(const unsigned long long *in_tokens, int n_in, const int src_frame[3], const int src_plane[3],
   const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
-// ---- chroma subsampling change of a device frame (4:2:0 <-> 4:2:2, see mvcuda_resample.cpp) ----------------------------
+// ---- chroma subsampling (4:2:0 <-> 4:2:2) and bit depth change of a device frame (see mvcuda_resample.cpp) -------------
 // A new YUV device frame of format out_fmt: luma copied, each chroma plane resampled vertically. in_token and out_fmt
-// have 3 planes and the same size, sample type, bits and horizontal subsampling. program (mvcuda_resample_program_create,
+// have 3 planes and the same size and horizontal subsampling. The bit depths (8..16 integer, limited range) may differ:
+// then each sample is shifted (down: half to even, clamped), before or after the filter as zimg orders it. program 0:
+// no resampling, only the depth change (then the same vertical subsampling and different depths). program (mvcuda_resample_program_create,
 // one entry per output chroma row): output row y is the weighted sum of the source rows offset[y] + i * row_step, with
 // signed coefficients of sum 16384 on samples minus 32768 (8 bit: samples * 256), rounded half up, clamped, and for
 // 8 bit brought back half to even (the arithmetic of zimg). The caller keeps the rows inside the plane and the sum of

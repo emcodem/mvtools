@@ -60,6 +60,17 @@ namespace mvc_slang_rs
     int width, height, taps, step, bits;
   };
   void chroma(const CvLaunch &c, int bytes_per_sample, cudaStream_t st);
+  // a change of bit depth, all 3 planes (offsets and pitches in samples from the frames' starts); taps 0: no filter
+  struct CfLaunch
+  {
+    const void *src;
+    void *dst;
+    int src_off[3], dst_off[3], src_pitch[3], dst_pitch[3], width[3], height[3], taps[3];
+    const int *offset;     // the chroma table (planes with taps); may be null
+    const short *coeff;
+    int step, sh_in, peak_w, sh_out, peak_d;
+  };
+  void depth(const CfLaunch &c, int in_bytes_per_sample, int out_bytes_per_sample, cudaStream_t st);
   // the three back-blend kernels
   void backblend(const mvc_rs::BbParams &b, int planes, int bytes_per_sample, int max_w, int max_h, cudaStream_t st);
 }

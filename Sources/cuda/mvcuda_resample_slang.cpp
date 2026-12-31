@@ -34,6 +34,24 @@ namespace mvc_slang_rs
       dim3((c.width + 511) / 512, c.height, 2), dim3(128), st, a);
   }
 
+  void depth(const CfLaunch &c, int in_bps, int out_bps, cudaStream_t st)
+  {
+    // the Slang struct CfPlane
+    struct CfArg { int src_off, dst_off, src_pitch, dst_pitch, width, height, taps, pad[5]; } pa[3] = {};
+    for (int p = 0; p < 3; p++)
+      pa[p] = { c.src_off[p], c.dst_off[p], c.src_pitch[p], c.dst_pitch[p], c.width[p], c.height[p], c.taps[p], {} };
+    // a buffer parameter needs an address also when no plane reads the table
+    const int *off = c.offset ? c.offset : (const int *)c.src;
+    const short *co = c.coeff ? c.coeff : (const short *)c.src;
+    mvg::Args a;
+    a.ro("s", (const uint8_t *)c.src).ro("sw", (const unsigned *)c.src).rw("d", (uint8_t *)c.dst).rw("dw", (unsigned *)c.dst);
+    a.ro("off", off).ro("co", co);
+    a.val("pl", pa).val("step", c.step).val("sh_in", c.sh_in).val("peak_w", c.peak_w).val("sh_out", c.sh_out).val("peak_d", c.peak_d);
+    const int w = c.width[0] > c.width[1] ? c.width[0] : c.width[1], h = c.height[0] > c.height[1] ? c.height[0] : c.height[1];
+    mvg::dispatch(in_bps == 1 ? MVG_KERNEL(k_cf_u8_u16) : out_bps == 1 ? MVG_KERNEL(k_cf_u16_u8) : MVG_KERNEL(k_cf_u16_u16),
+      dim3((w + 511) / 512, h, 3), dim3(128), st, a);
+  }
+
   void launch(const RsPlanes &r, int planes, int bps, bool horizontal, cudaStream_t st)
   {
     int max_w = 0, max_h = 0;

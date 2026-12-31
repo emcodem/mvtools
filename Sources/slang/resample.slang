@@ -244,6 +244,77 @@ void k_rs_chroma_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uni
 CV_ENTRY(u8, uint8_t)
 CV_ENTRY(u16, uint16_t)
 
+// ---- bit depth change, with or without the chroma step --------------------------------------------------------------------
+// Limited range to limited range, integer (zimg): a change of depth is a shift, up without loss, down rounded half to
+// even and clamped. A sample is moved to the working depth (in), filtered there as above when the plane has taps, and
+// moved to the output depth (out). Planes without taps (luma, or no change of subsampling) only do the two moves.
+struct CfPlane
+{
+    int src_off, dst_off, src_pitch, dst_pitch;
+    int width, height, taps;
+    int pad0, pad1, pad2, pad3, pad4; // 3 x 48 bytes (PARAM_ARRAY_MIN in mvc_pipe.slang)
+}
+
+int cf_move(int v, int sh, int peak)
+{
+    if (sh >= 0)
+        return v << sh;
+    const int down = -sh;
+    return min((v + (1 << (down - 1)) - 1 + ((v >> down) & 1)) >> down, peak);
+}
+
+void cf_depth<S : IPix, D : IPix>(int x, int y, RoBuf<S> s, RoBuf<uint> sw, RwBuf<D> d, RwBuf<D.Word4> dw,
+    RoBuf<int> off, RoBuf<int16_t> co, CfPlane q, int step, int sh_in, int peak_w, int sh_out, int peak_d)
+{
+    if (x >= q.width || y >= q.height)
+        return;
+    const int n = min(4, q.width - x);
+    int v[4];
+    int r[4];
+    if (q.taps == 0)
+    {
+        ld4n<S>(s, sw, q.src_off + y * q.src_pitch + x, n, v);
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            r[k] = cf_move(cf_move(v[k], sh_in, peak_w), sh_out, peak_d);
+    }
+    else
+    {
+        int at = q.src_off + off[y] * q.src_pitch + x;
+        int acc[4] = { 0, 0, 0, 0 };
+        const int cb = y * q.taps;
+        for (int i = 0; i < q.taps; i++)
+        {
+            ld4n<S>(s, sw, at, n, v);
+            const int c = int(co[cb + i]);
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+                acc[k] += (cf_move(v[k], sh_in, peak_w) - 32768) * c;
+            at += step * q.src_pitch;
+        }
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            r[k] = cf_move(clampi(((acc[k] + 8192) >> 14) + 32768, 0, peak_w), sh_out, peak_d);
+    }
+    st4n<D>(d, dw, q.dst_off + y * q.dst_pitch + x, n, r);
+}
+
+// group (x, y, z = plane), 4 samples per thread
+#define CF_ENTRY(SUF, S, D) \
+[shader("compute")] [numthreads(128, 1, 1)] \
+void k_cf_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<S> s, \
+    uniform RoBuf<uint> sw, uniform RwBuf<D> d, uniform RwBuf<D.Word4> dw, uniform RoBuf<int> off, \
+    uniform RoBuf<int16_t> co, uniform CfPlane pl[3], uniform int step, uniform int sh_in, uniform int peak_w, \
+    uniform int sh_out, uniform int peak_d) \
+{ \
+    cf_depth<S, D>((int(gid.x) * 128 + int(tid.x)) * 4, int(gid.y), s, sw, d, dw, off, co, pl[gid.z], step, sh_in, \
+        peak_w, sh_out, peak_d); \
+}
+
+CF_ENTRY(u8_u16, uint8_t, uint16_t)
+CF_ENTRY(u16_u8, uint16_t, uint8_t)
+CF_ENTRY(u16_u16, uint16_t, uint16_t)
+
 // ---- horizontal pass -----------------------------------------------------------------------------------------------
 // the program runs over the columns; one output sample per thread, block 128
 void resample_h<T : IPix>(int x, int y, RoBuf<T> s, RwBuf<T> d, RoBuf<int> off,
