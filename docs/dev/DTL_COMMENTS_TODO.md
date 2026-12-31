@@ -73,6 +73,10 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
    one more candidate next to its own and keeps the cheaper one (his 3-step workflow in #55).
    2026-12-31 (discussion #3): he asks for a higher priority: `ExtractGlobalMV()` with MDepan's method on finished pel=4 vectors; the vector also as frame
    properties (`EGMV_globalMV_dx`, `_dy`), passed on by MCompensate / MDegrain for display. First step: measure the gain of the pel-4 vector.
+   Measured the same day (profile\dtl1231\globalmv): he is right that the vector is rounded to whole pixels. A precise compensated clip alone (possible
+   today with MDepan + DePan, script_today.avs) gives +0.00 to +0.07 dB (flat synthetic pans up to +0.2), because MAnalyse still tests that clip at its own rounded vector. With the
+   vector given to MAnalyse as well: up to +0.7 dB on synthetic pans, but 0 to -0.24 dB on two real pans. Not built; needs a real clip that gains
+   (about 200 lines on the CPU, the GPU search extra).
    Info (#54, no action): with zero + global predictor clips more grain stays on flat areas at equal thSAD (more
    stable zero / global vectors, higher SAD); thSCD1 400 is too low for grainy sources, he uses 700.
 
@@ -216,7 +220,10 @@ EXPERIMENTS.md.
    usable reference); the script described here has no CudaMCompensate, so it is not the explanation.
    2026-12-31, HIGH PRIORITY (user): new report (discussion #6, https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20938712): scripts that make bm_ref
    clips for CudaBM3D (CudaMDegrain3D and others) often stop at the start with a message like "GPU memory too small"; two ways in one script
-   do not fit. Asked for the exact text, a script and Prefetch. Being measured with a 6 GB limit.
+   do not fit. Asked for the exact text, a script and Prefetch.
+   His answer: 1080p 16 bit, one CudaMDegrain3D (tr 3 to 6) as bm_ref of two CudaBM3D calls, no Prefetch for the GPU part; no exact text.
+   DONE the same day, not released: CudaBM3D with mc_interleaved needs about half (996 -> 443 MB in the study), memory kept for reuse is given back
+   before an allocation fails, errors name the sizes (profile\dtl1231\memory and memfix). Tested with a simulated limit, not on a 6 GB card.
 
 ## J. Points of his doom9 posts that had no entry (added 2026-12-30, ideas only, not decided by the user)
 
