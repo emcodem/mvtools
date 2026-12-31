@@ -3073,771 +3073,100 @@ void k_sfix16_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform
         freq);
 }
 
+// the slice-search entry points below differ only in the instance of fix_kernel (...: its generic arguments)
+#define SFIX_ONE(NM, ...) \
+[shader("compute")] \
+[numthreads(256, 1, 1)] \
+void NM(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a, uniform BufTab<uint, 3> srcw, \
+    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay, \
+    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq) \
+{ \
+    fix_kernel<__VA_ARGS__>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq); \
+}
+
 // the slice search (meander=true) of the other block geometries (EV: 0 any, 2 / 3 16x16 with 8x8 /
 // 8x16 chroma, 4 luma blocks of 8 rows, 5 32x32 luma); srcw: the source planes as words; rw32 / rw64: the 16
 // sub-pel planes of Y, U, V (index 16 * plane + sub, unused entries null)
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e0_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 0, SrcM>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e0_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 0, SrcM>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e2_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 2, SrcS>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e2_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 2, SrcN>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e3_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 3, SrcS>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e3_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 3, SrcN>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e4_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 4, SrcS>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e4_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 4, SrcS>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e5_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 5, SrcN>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e5_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 5, SrcM>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
+SFIX_ONE(k_sfix_e0_u8, uint, 1, 0, 0, SrcM)
+SFIX_ONE(k_sfix_e0_u16, uint, 2, 0, 0, SrcM)
+SFIX_ONE(k_sfix_e2_u8, uint, 1, 0, 2, SrcS)
+SFIX_ONE(k_sfix_e2_u16, uint, 2, 0, 2, SrcN)
+SFIX_ONE(k_sfix_e3_u8, uint, 1, 0, 3, SrcS)
+SFIX_ONE(k_sfix_e3_u16, uint, 2, 0, 3, SrcN)
+SFIX_ONE(k_sfix_e4_u8, uint, 1, 0, 4, SrcS)
+SFIX_ONE(k_sfix_e4_u16, uint, 2, 0, 4, SrcS)
+SFIX_ONE(k_sfix_e5_u8, uint, 1, 0, 5, SrcN)
+SFIX_ONE(k_sfix_e5_u16, uint, 2, 0, 5, SrcM)
 
 // the slice search (meander=true) with the general plans (PlaneOfBlocks::Refine: search types and radii without a fixed
 // plan, separated fields), instance EV as above (1: luma-only 16x16); exhaustive radii above 3 stay with the hand
 // kernel's windowed form
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e0_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 0, SrcM, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e0_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 0, SrcM, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e1_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 6, SrcS, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e1_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 6, SrcS, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e2_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 2, SrcS, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e2_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 2, SrcN, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e3_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 3, SrcS, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e3_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 3, SrcN, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e4_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 4, SrcS, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e4_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 4, SrcS, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e5_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 5, SrcN, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e5_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 5, SrcM, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
+SFIX_ONE(k_sgen_e0_u8, uint, 1, 0, 0, SrcM, 48, 1)
+SFIX_ONE(k_sgen_e0_u16, uint, 2, 0, 0, SrcM, 48, 1)
+SFIX_ONE(k_sgen_e1_u8, uint, 1, 0, 6, SrcS, 48, 1)
+SFIX_ONE(k_sgen_e1_u16, uint, 2, 0, 6, SrcS, 48, 1)
+SFIX_ONE(k_sgen_e2_u8, uint, 1, 0, 2, SrcS, 48, 1)
+SFIX_ONE(k_sgen_e2_u16, uint, 2, 0, 2, SrcN, 48, 1)
+SFIX_ONE(k_sgen_e3_u8, uint, 1, 0, 3, SrcS, 48, 1)
+SFIX_ONE(k_sgen_e3_u16, uint, 2, 0, 3, SrcN, 48, 1)
+SFIX_ONE(k_sgen_e4_u8, uint, 1, 0, 4, SrcS, 48, 1)
+SFIX_ONE(k_sgen_e4_u16, uint, 2, 0, 4, SrcS, 48, 1)
+SFIX_ONE(k_sgen_e5_u8, uint, 1, 0, 5, SrcN, 48, 1)
+SFIX_ONE(k_sgen_e5_u16, uint, 2, 0, 5, SrcM, 48, 1)
 
 // instance 0 with blocks of more than 512 source words (the large buffer)
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e0l_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 0, SrcL>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e0l_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 0, SrcL>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob, freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e0l_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 0, SrcL, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e0l_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 0, SrcL, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
+SFIX_ONE(k_sfix_e0l_u8, uint, 1, 0, 0, SrcL)
+SFIX_ONE(k_sfix_e0l_u16, uint, 2, 0, 0, SrcL)
+SFIX_ONE(k_sgen_e0l_u8, uint, 1, 0, 0, SrcL, 48, 1)
+SFIX_ONE(k_sgen_e0l_u16, uint, 2, 0, 0, SrcL, 48, 1)
 
 // 32x32 blocks with chroma (7: 16x32, 8: 16x16), packed SADs
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e7_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 7, SrcM>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e7_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 7, SrcL>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e8_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 8, SrcM>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sfix_e8_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 8, SrcL>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e7_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 7, SrcM, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e7_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 7, SrcL, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e8_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 8, SrcM, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgen_e8_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 8, SrcL, 48, 1>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
+SFIX_ONE(k_sfix_e7_u8, uint, 1, 0, 7, SrcM)
+SFIX_ONE(k_sfix_e7_u16, uint, 2, 0, 7, SrcL)
+SFIX_ONE(k_sfix_e8_u8, uint, 1, 0, 8, SrcM)
+SFIX_ONE(k_sfix_e8_u16, uint, 2, 0, 8, SrcL)
+SFIX_ONE(k_sgen_e7_u8, uint, 1, 0, 7, SrcM, 48, 1)
+SFIX_ONE(k_sgen_e7_u16, uint, 2, 0, 7, SrcL, 48, 1)
+SFIX_ONE(k_sgen_e8_u8, uint, 1, 0, 8, SrcM, 48, 1)
+SFIX_ONE(k_sgen_e8_u16, uint, 2, 0, 8, SrcL, 48, 1)
 
 // trymany (PseudoEPZSearch with tryMany): the general-plan instances with the 7 Refines one per wave (not for the
 // exhaustive radii > 3)
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e0_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 0, SrcM, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e0_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 0, SrcM, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e1_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 6, SrcS, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e1_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 6, SrcS, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e2_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 2, SrcS, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e2_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 2, SrcN, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e3_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 3, SrcS, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e3_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 3, SrcN, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e4_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 4, SrcS, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e4_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 4, SrcS, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e5_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 5, SrcN, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e5_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 5, SrcM, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e0l_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 0, SrcL, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e0l_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 0, SrcL, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e7_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 7, SrcM, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e7_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 7, SrcL, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e8_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 8, SrcM, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_stm_e8_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 8, SrcL, 48, 2>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
+SFIX_ONE(k_stm_e0_u8, uint, 1, 0, 0, SrcM, 48, 2)
+SFIX_ONE(k_stm_e0_u16, uint, 2, 0, 0, SrcM, 48, 2)
+SFIX_ONE(k_stm_e1_u8, uint, 1, 0, 6, SrcS, 48, 2)
+SFIX_ONE(k_stm_e1_u16, uint, 2, 0, 6, SrcS, 48, 2)
+SFIX_ONE(k_stm_e2_u8, uint, 1, 0, 2, SrcS, 48, 2)
+SFIX_ONE(k_stm_e2_u16, uint, 2, 0, 2, SrcN, 48, 2)
+SFIX_ONE(k_stm_e3_u8, uint, 1, 0, 3, SrcS, 48, 2)
+SFIX_ONE(k_stm_e3_u16, uint, 2, 0, 3, SrcN, 48, 2)
+SFIX_ONE(k_stm_e4_u8, uint, 1, 0, 4, SrcS, 48, 2)
+SFIX_ONE(k_stm_e4_u16, uint, 2, 0, 4, SrcS, 48, 2)
+SFIX_ONE(k_stm_e5_u8, uint, 1, 0, 5, SrcN, 48, 2)
+SFIX_ONE(k_stm_e5_u16, uint, 2, 0, 5, SrcM, 48, 2)
+SFIX_ONE(k_stm_e0l_u8, uint, 1, 0, 0, SrcL, 48, 2)
+SFIX_ONE(k_stm_e0l_u16, uint, 2, 0, 0, SrcL, 48, 2)
+SFIX_ONE(k_stm_e7_u8, uint, 1, 0, 7, SrcM, 48, 2)
+SFIX_ONE(k_stm_e7_u16, uint, 2, 0, 7, SrcL, 48, 2)
+SFIX_ONE(k_stm_e8_u8, uint, 1, 0, 8, SrcM, 48, 2)
+SFIX_ONE(k_stm_e8_u16, uint, 2, 0, 8, SrcL, 48, 2)
 
 // exhaustive radius > 3 (exh_fast): the general-plan instances with the parallel exhaustive pass
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e0_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 0, SrcM, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e0_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 0, SrcM, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e1_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 6, SrcS, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e1_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 6, SrcS, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e2_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 2, SrcS, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e2_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 2, SrcN, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e3_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 3, SrcS, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e3_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 3, SrcN, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e4_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 4, SrcS, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e4_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 4, SrcS, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e5_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 5, SrcN, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e5_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 5, SrcM, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e0l_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 0, SrcL, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e0l_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 0, SrcL, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e7_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 7, SrcM, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e7_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 7, SrcL, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e8_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 1, 0, 8, SrcM, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
-
-[shader("compute")]
-[numthreads(256, 1, 1)]
-void k_sgx_e8_u16(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform FixArgs a,
-    uniform BufTab<uint, 3> srcw,
-    uniform RefTab32<48> rw32, uniform RefTab64<48> rw64, uniform RWStructuredBuffer<int> pay,
-    uniform RWStructuredBuffer<int> glob, uniform RWStructuredBuffer<int> freq)
-{
-    fix_kernel<uint, 2, 0, 8, SrcL, 48, 3>(int(gtid.x), int(gid.x), a, srcw, srcw, rw32, rw64, pay, glob,
-        freq);
-}
+SFIX_ONE(k_sgx_e0_u8, uint, 1, 0, 0, SrcM, 48, 3)
+SFIX_ONE(k_sgx_e0_u16, uint, 2, 0, 0, SrcM, 48, 3)
+SFIX_ONE(k_sgx_e1_u8, uint, 1, 0, 6, SrcS, 48, 3)
+SFIX_ONE(k_sgx_e1_u16, uint, 2, 0, 6, SrcS, 48, 3)
+SFIX_ONE(k_sgx_e2_u8, uint, 1, 0, 2, SrcS, 48, 3)
+SFIX_ONE(k_sgx_e2_u16, uint, 2, 0, 2, SrcN, 48, 3)
+SFIX_ONE(k_sgx_e3_u8, uint, 1, 0, 3, SrcS, 48, 3)
+SFIX_ONE(k_sgx_e3_u16, uint, 2, 0, 3, SrcN, 48, 3)
+SFIX_ONE(k_sgx_e4_u8, uint, 1, 0, 4, SrcS, 48, 3)
+SFIX_ONE(k_sgx_e4_u16, uint, 2, 0, 4, SrcS, 48, 3)
+SFIX_ONE(k_sgx_e5_u8, uint, 1, 0, 5, SrcN, 48, 3)
+SFIX_ONE(k_sgx_e5_u16, uint, 2, 0, 5, SrcM, 48, 3)
+SFIX_ONE(k_sgx_e0l_u8, uint, 1, 0, 0, SrcL, 48, 3)
+SFIX_ONE(k_sgx_e0l_u16, uint, 2, 0, 0, SrcL, 48, 3)
+SFIX_ONE(k_sgx_e7_u8, uint, 1, 0, 7, SrcM, 48, 3)
+SFIX_ONE(k_sgx_e7_u16, uint, 2, 0, 7, SrcL, 48, 3)
+SFIX_ONE(k_sgx_e8_u8, uint, 1, 0, 8, SrcM, 48, 3)
+SFIX_ONE(k_sgx_e8_u16, uint, 2, 0, 8, SrcL, 48, 3)
