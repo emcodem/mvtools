@@ -64,8 +64,8 @@ MVCUDA_API int mvcuda_selftest();
 #define MVCUDA_FEAT_MD3D (1u << 22)      // CudaMDegrain3D (mvcuda_md3d_*)
 #define MVCUDA_FEAT_BM3D_BMREF (1u << 23) // CudaBM3D block-matching reference (MvCudaBm3dParams.bm_ref)
 // (1u << 24): CudaBM3D gradient matching distance in earlier releases (removed)
-#define MVCUDA_FEAT_ANALYSE_PRED (1u << 25) // CudaMAnalyse temporal predictor clips (the wavefront search: groups wait
-                                           // for other groups, which needs a cooperative launch)
+#define MVCUDA_FEAT_ANALYSE_PRED (1u << 25) // CudaMAnalyse temporal predictor clips on the GPU (never reported by this
+                                           // library: there is no kernel for them)
 #define MVCUDA_FEAT_GN_PRED (1u << 27)  // CudaMAnalyseP temporal predictor clips (MvCudaGnParams.pr_token)
 MVCUDA_API unsigned mvcuda_features(void);
 
@@ -168,13 +168,13 @@ typedef struct
   unsigned long long src_key, ref_key;    // ignored since API 16 (pictures are device frames, see mvcuda_frame_upload_keyed)
   int search_type;                        // SearchType.h value used at level 0 (and at every level for 64 / 128); 0 = exhaustive.
                                           // Coarse levels use search_type_coarse (radius search_param) for every other type, as on the CPU
-  int bad_range;                          // MAnalyse badrange (wide search for blocks above badSAD; used by the meander=false search)
+  int bad_range;                          // MAnalyse badrange (not read: a block above bad_sad returns MVCUDA_NEEDS_CPU)
   int try_many;                           // MAnalyse trymany: refine around every predictor at the coarse levels (API 18)
   int search_type_coarse;                 // MAnalyse search_coarse as a SearchType.h value; 0 = exhaustive (the default, API 19)
   int try_many_all;                       // MAnalyse trymanyall: with try_many, the finest level too (if there are 2+ levels, API 19)
   int pglobal_coarse;                     // MAnalyse pglobal_coarse: pglobal of the coarse levels (pglobal: level 0) (API 34)
   // temporal predictor clips (MAnalyse super_przero / super_prglobal, API 34): device frames of the clips' frame n (the
-  // source frame), 0 = not used, and their SADadj. Wavefront search only (meander=false), else MVCUDA_NEEDS_CPU.
+  // source frame), 0 = not used, and their SADadj. No kernel for them: the call returns MVCUDA_NEEDS_CPU.
   unsigned long long pr_token[2];
   float pr_adj[2];
   int field_shift;                        // MAnalyse on separated fields: the zero vector of level 0 is (0, field_shift) (API 34)

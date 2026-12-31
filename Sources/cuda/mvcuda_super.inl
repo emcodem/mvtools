@@ -121,9 +121,8 @@ namespace MVC_NS
             rpl[l * 3 + plane].sub[s] = (unsigned char *)out.block + roff[l * 3 + plane][s];
       }
 
-    // CUDA: the dispatches through a graph kept by their arguments (the pooled buffers recur, so a picture's build is
-    // mostly one graph launch)
-    const cudaError_t ge = graph_cache_run(st, [&]() -> cudaError_t {
+    // the dispatches of the build
+    auto build = [&]() -> cudaError_t {
       for (int plane = 0; plane < nplanes; plane++)
       {
         MvCudaPlaneDims d0;
@@ -167,7 +166,8 @@ namespace MVC_NS
           }
       }
       return cudaSuccess;
-    });
+    };
+    const cudaError_t ge = build();
     CUDA_CHECK(ge);
     CUDA_CHECK(cudaGetLastError());
     // nothing was waited for: readers on other streams wait for this event (frame_super)

@@ -211,11 +211,9 @@ namespace mvc
   // ordered after the work that made the input frames (an uploaded frame: its copy on the upload stream; else the
   // pipeline op that wrote it); then waits for st. issue must not wait for the submitter. Returns issue's code, or -2 when
   // the wait fails; st has finished in every case on return.
-  // issue_here: issue runs on the calling thread (after the submitter has ordered the stream after the frames) instead
-  // of on the pipeline submitter; for issue functions that touch no pipeline state (only their own buffers and stream)
   // before_wait (if set): runs on the calling thread once the work is submitted, before the wait (issue's code 0 only)
   int leased_call(const DevFrame *const *frames, int count, const std::function<int(cudaStream_t)> &issue,
-    bool issue_here = false, const std::function<void()> &before_wait = nullptr);
+    const std::function<void()> &before_wait = nullptr);
   // Inside a pipeline op (submitter thread): orders st after the work that made the frames, as leased_call does for its
   // own frames (for an op that also issues the work of other queued calls). 1: done (check_only: possible), 0: an op that
   // made a frame is not issued yet (nothing done), -2: CUDA error.
@@ -294,11 +292,6 @@ namespace mvc
   // a host picture (planes of p's format) as a transient device frame (for the host-memory test entry points); nullptr on failure
   // forgets the upload keys (mvcuda_frame_upload_keyed): the clips they name may be gone, and a new clip may get the address
   void keyed_clear();
-  // frees the pooled contexts (buffers, executable graphs) of CudaMAnalyseP's search (mvcuda_gnsearch1_slang.cpp)
-  void gnsearch_pool_clear();
-  // issue() holds mvg::dispatch calls only, nothing else; they are issued directly
-  inline cudaError_t graph_cache_run(cudaStream_t, const std::function<cudaError_t()> &issue) { return issue(); }
-  inline void graph_cache_clear() {}
   // CudaMAnalyseP (mvcuda_gnsearch1_slang.cpp): the search of one frame pair, payload as mvcuda_gnsearch_token;
   // with payload2 also the search of fr against fs (into payload2) in the same dispatches; fz / fg: the frames of the
   // predictor clips (gp->pr_token; none: null)

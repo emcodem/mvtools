@@ -11,7 +11,7 @@
 // in the kernel (reference frames, sub-pel planes; more buffers than the 31 bindings Metal allows). Vulkan: the backend
 // writes the N buffer device addresses into a per-dispatch upload table and puts its address into the push constants;
 // Metal: the same table as an argument buffer (GPU addresses, each entry made resident). The Slang side compiles to the
-// matching layout (MVG_TAB_INDIRECT for SPIR-V / Metal, see mvc_common.slang).
+// matching layout (see mvc_common.slang).
 //
 // Usage (in the launcher .cpp file of a module):
 //   mvg::Args a;
@@ -19,11 +19,6 @@
 //   mvg::dispatch(MVG_KERNEL(k_box), grid, block, stream, a);
 //   a.tab<16>("refs", ref_ptrs, n_refs);   // const T *ref_ptrs[]: Slang `uniform BufTab<T, 16> refs`
 //   a.block("w", levels);                  // plain struct over 256 bytes: Slang `uniform ValBlock<Levels> w`
-//
-// MVC_SLANG_DUMP=<folder> with MVC_SLANG_DUMP_FROM / MVC_SLANG_DUMP_N: writes the launches in that range (counted over
-// all mvg launches) for a standalone replay: call_<seq>.txt (kernel, grid, block, the arguments) and one
-// call_<seq>_<name>.bin per buffer (the whole device allocation from the pointer on, after the stream has finished the
-// earlier work).
 #pragma once
 
 #include <cuda_runtime.h>
@@ -41,23 +36,21 @@ namespace mvg
 {
   using Stream = cudaStream_t;
 
-  // a kernel: its entry-point name (fn: unused, null)
+  // a kernel: its entry-point name
   struct Kernel
   {
-    const void *fn;
     const char *name;
     // value of the kernel's specialization constant 6 (0..255; 0 = its default), one pipeline per value in use
     unsigned char spec = 0;
   };
-#define MVG_KERNEL(k) (::mvg::Kernel{ nullptr, #k })
+#define MVG_KERNEL(k) (::mvg::Kernel{ #k })
 
-  // A buffer table on the host: the layout of the Slang struct BufTab<T, N> (mvc_common.slang), the count, the N device
-  // pointers, then padding to more than 128 bytes. Passed with Args::tab.
+  // A buffer table on the host: the count, then the N device pointers (the Slang struct BufTab<T, N> of
+  // mvc_common.slang; the backend writes the N addresses into a per-dispatch table). Passed with Args::tab.
   template <class T, int N> struct BufTab
   {
     int n;
     const T *p[N];
-    unsigned long long pad[N < 16 ? 16 - N : 1];
   };
   using BufTabCheck = BufTab<int, 1>;
   static_assert(offsetof(BufTabCheck, p) == sizeof(void *), "BufTab layout");
@@ -67,8 +60,8 @@ namespace mvg
   public:
     enum Kind : unsigned char { RO, RW, VAL, TAB, BLOCK };
     static constexpr int MAX_ARGS = 48;
-    // bytes of all arguments of one launch; a multi-level search launch passes about 3.2 KB (level block + buffer
-    // tables)
+    // size of the buffer that holds all arguments of one launch; a multi-level search launch passes about 3.2 KB
+    // (level block + buffer tables)
     static constexpr size_t MAX_BYTES = 4096;
 
     Args() = default;
@@ -127,7 +120,6 @@ namespace mvg
     }
     template <class T, int N> Args &tab(const char *name, const BufTab<T, N> &t)
     {
-      static_assert(sizeof(BufTab<T, N>) > 128, "BufTab padding");
       put(name, TAB, &t, sizeof t, alignof(BufTab<T, N>));
       if (ok_)
         tab_n_[n_ - 1] = (unsigned short)N;
@@ -159,7 +151,7 @@ namespace mvg
     bool ok() const { return ok_; }
 
   private:
-    static constexpr size_t TAB_PTRS = sizeof(void *); // offset of the pointers in BufTab (after n and the padding)
+    static constexpr size_t TAB_PTRS = sizeof(void *); // offset of the pointers in BufTab (after n, aligned)
 
     Args &put(const char *name, Kind k, const void *v, size_t bytes, size_t align)
     {
@@ -190,10 +182,6 @@ namespace mvg
     int n_ = 0;
     bool ok_ = true;
   };
-
-  // the launch dump (MVC_SLANG_DUMP); a no-op unless the variable is set
-  void dump(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a);
-  extern bool dump_enabled;
 
   cudaError_t vk_dispatch(const Kernel &k, dim3 g, dim3 b, Stream s, const Args &a);
 
@@ -227,36 +215,5 @@ namespace mvg
       return cudaSuccess;
     }
     return vk_dispatch(k, g, b, s, a);
-  }
-
-  // Kernels whose groups wait for other groups of the same launch (a group polls a counter that an earlier group
-  // raises) only finish when every group they wait for keeps running, which the Vulkan backend does not guarantee for a
-  // launch. Such a kernel takes its work by ticket, so it runs with any number of groups.
-  // MVG_COOP=0 (comparisons only): plain launches, no limit.
-  inline bool coop_off()
-  {
-    static const bool off = [] {
-      const char *e = std::getenv("MVG_COOP");
-      return e && e[0] == '0';
-    }();
-    return off;
-  }
-
-  // true when the device can launch cooperatively (false: the backend has no such guarantee)
-  inline bool coop_device()
-  {
-    return false;
-  }
-
-  inline int coop_groups(const Kernel &k, dim3 b)
-  {
-    (void)k;
-    (void)b;
-    return 1 << 30;
-  }
-
-  inline cudaError_t dispatch_coop(const Kernel &k, dim3 g, dim3 b, Stream s, Args &a)
-  {
-    return dispatch(k, g, b, s, a);
   }
 }

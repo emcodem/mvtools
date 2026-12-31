@@ -301,8 +301,6 @@ namespace mvc
 
 extern "C" void mvcuda_cache_clear()
 {
-  mvc::gnsearch_pool_clear();
-  mvc::graph_cache_clear();
   mvc::keyed_clear();
   mvc::pool_trim();
 }

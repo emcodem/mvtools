@@ -16,19 +16,6 @@
 #include <cstdint>
 #include <cstring>
 
-// CUDA keywords (the host code has no device functions)
-#define __host__
-#define __device__
-#define __global__
-#define __forceinline__ inline
-#define __shared__
-#define __constant__
-#define __launch_bounds__(...)
-#define __maxnreg__(...)
-#define __align__(n) alignas(n)
-#define __restrict__ __restrict
-#define __grid_constant__
-
 enum cudaError_t
 {
   cudaSuccess = 0,
@@ -107,12 +94,6 @@ struct cudaDeviceProp
   int warpSize;
 };
 
-struct cudaFuncAttributes
-{
-  int ptxVersion, binaryVersion, numRegs, maxThreadsPerBlock;
-  size_t sharedSizeBytes, localSizeBytes;
-};
-
 enum cudaDeviceAttr
 {
   cudaDevAttrMaxSharedMemoryPerBlock = 8,
@@ -124,12 +105,6 @@ enum cudaDeviceAttr
   cudaDevAttrMaxSharedMemoryPerBlockOptin = 97,
   cudaDevAttrReservedSharedMemoryPerBlock = 111
 };
-enum cudaFuncAttribute
-{
-  cudaFuncAttributeMaxDynamicSharedMemorySize = 8,
-  cudaFuncAttributePreferredSharedMemoryCarveout = 9
-};
-#define cudaSharedmemCarveoutMaxShared 100
 
 // ---- device ------------------------------------------------------------------------------------------------------
 cudaError_t cudaGetDeviceCount(int *n);
@@ -143,18 +118,6 @@ cudaError_t cudaMemGetInfo(size_t *free_bytes, size_t *total_bytes);
 cudaError_t cudaGetLastError();
 cudaError_t cudaPeekAtLastError();
 const char *cudaGetErrorString(cudaError_t e);
-// kernel attributes: the Vulkan kernels have fixed group-shared memory (attributes are accepted and ignored); the
-// version reported is that of the newest CUDA code paths (so host code picks the paths the Slang kernels implement)
-cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *a, const void *fn);
-cudaError_t cudaFuncSetAttribute(const void *fn, cudaFuncAttribute a, int v);
-template <class F> cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *a, F *fn)
-{
-  return cudaFuncGetAttributes(a, (const void *)fn);
-}
-template <class F> cudaError_t cudaFuncSetAttribute(F *fn, cudaFuncAttribute a, int v)
-{
-  return cudaFuncSetAttribute((const void *)fn, a, v);
-}
 
 // ---- memory --------------------------------------------------------------------------------------------------------
 cudaError_t cudaMalloc(void **p, size_t bytes);
@@ -173,7 +136,7 @@ cudaError_t cudaMemcpy2DAsync(void *dst, size_t dpitch, const void *src, size_t 
   cudaMemcpyKind kind, cudaStream_t s = nullptr);
 cudaError_t cudaMemcpy2D(void *dst, size_t dpitch, const void *src, size_t spitch, size_t width, size_t height,
   cudaMemcpyKind kind);
-// device symbols (__device__ / __constant__ variables) are host variables here: a copy from one is a plain copy
+// device symbols are host variables here: a copy from one is a plain copy
 template <class T> cudaError_t cudaMemcpyFromSymbol(void *dst, const T &sym, size_t bytes, size_t offset = 0,
   cudaMemcpyKind = cudaMemcpyDeviceToHost)
 {
@@ -198,14 +161,11 @@ cudaError_t cudaEventSynchronize(cudaEvent_t e);
 cudaError_t cudaEventQuery(cudaEvent_t e);
 cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t a, cudaEvent_t b);
 
-// ---- launches of CUDA kernels (none exist in this backend) -----------------------------------------------------------
-cudaError_t cudaLaunchKernel(const void *fn, dim3 g, dim3 b, void **args, size_t smem, cudaStream_t s);
-
 namespace mvg
 {
-  // the launch site of a kernel that does not exist in this backend was reached: records a launch
-  // error and names the kernel once on stderr; returns 0 so it can stand where the launch expression stood
-  int hand_kernel_missing(const char *kernel);
+  // a launch whose arguments are outside the kernels' range: records a launch error and names the kernel once on stderr
+  // (returns 0)
+  int launch_refused(const char *kernel);
   // the device adds floats in buffers atomically
   bool vk_float_add();
 }

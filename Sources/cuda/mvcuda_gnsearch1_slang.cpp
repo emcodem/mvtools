@@ -200,22 +200,6 @@ namespace
 
 namespace
 {
-  // The kernel that runs one-wave-per-block search kernel k (k_g1_plain*, by name): k (the backend maps a name without
-  // a SPIR-V kernel of its own to the general entry point, with specialization constants).
-  mvg::Kernel g1_plain_kernel(mvg::Kernel k, int &fopt)
-  {
-    (void)fopt;
-    return k;
-  }
-}
-
-namespace
-{
-  // whether the calling thread issues the dispatches itself; here always the pipeline submitter
-  bool issue_here()
-  {
-    return false;
-  }
   // Vulkan cross-call batch (see gnsearch1_dev): pair calls issued together at most (environment MVG_GNS_VKBATCH=n,
   // 1: each call on its own), and batches in flight before a call waits to join the next one (MVG_GNS_VKQ=n)
   int vk_batch()
@@ -607,8 +591,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 #define G1K4(k) G1K4_(MVG_KERNEL, k)
 #define G1KD(k) G1KD_(MVG_KERNEL, k)
 #define G1KX(k) G1KX_(MVG_KERNEL, k)
-  // the one-wave-per-block kernels k_g1_plain*: by name, resolved by g1_plain_kernel
-#define G1KNM(k) (::mvg::Kernel{ nullptr, #k })
+  // the one-wave-per-block kernels k_g1_plain*: by name (the backend maps a name without a SPIR-V kernel of its own to
+  // the general entry point, with specialization constants)
+#define G1KNM(k) (::mvg::Kernel{ #k })
 #define G1PX(k) G1KX_(G1KNM, k)
   std::shared_ptr<mvc::DevSuper> s_src, s_ref, s_zero, s_glob;
   int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
@@ -992,8 +977,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     }
     // the one-wave-per-block kernel of the step (the k_g1_plain dispatches below). One without a fixed-parameter kernel
     // runs a general entry point, with 16-bit / chroma / 4:4:4 / SATD in fopt bits 4..7 (no other kernel reads them)
-    const mvg::Kernel kplain = g1_plain_kernel(pel == 4 ? G1PX(k_g1_plain_p4) : pel == 2 ? G1PX(k_g1_plain_p2)
-                                                                         : G1PX(k_g1_plain), a.fopt);
+    const mvg::Kernel kplain = pel == 4 ? G1PX(k_g1_plain_p4) : pel == 2 ? G1PX(k_g1_plain_p2) : G1PX(k_g1_plain);
     mvg::Args k;
     k.val("a", a)
       .ro("s4", (const uint32_t *)ps.sub[0])
@@ -1358,7 +1342,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   if (!rc)
     for (;;)
     {
-      rc = mvc::leased_call(in, n_in, op, issue_here(), [&] {
+      rc = mvc::leased_call(in, n_in, op, [&] {
         if (flag_set && !ph_on && flag_watch((const volatile int *)h_stage + flag_at))
         {
           if (pair)
@@ -1459,12 +1443,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         t.post / 1e3 / n, t.bat.load(), t.taken.load(), t.left.load());
   }
   return rc;
-}
-
-// Frees the pooled search contexts (buffers and executable graphs); called when the last GPU filter goes away. A context
-// still in use (not expected then) and its pool are kept.
-void mvc::gnsearch_pool_clear()
-{
 }
 
 // The search with the source and reference pictures given as device frames (tokens). MVCUDA_TOKEN_GONE when a token was

@@ -1,18 +1,15 @@
 // MAnalyse on the GPU (mvcuda_analyse_host / mvcuda_analyse_token): the host side of the hierarchical search, bit-exact
 // against GroupOfPlanes::SearchMVs / PlaneOfBlocks::search_mv_slice for every configuration GpuBackend::search_supported
-// admits. The search kernels are written in Slang (Sources/slang/search_*.slang, launchers mvcuda_search_slang.h /
-// mvcuda_wave_slang.h); this file prepares the levels, the buffers and the predictor clips and picks the kernels:
-// - meander=false (only with temporal predictor clips): the wavefront search of the general kernels k_wavg (one launch for
-//   all levels; needs a cooperative launch: without one the call returns MVCUDA_NEEDS_CPU);
-// - meander=true: the slice search, one group per slice as the multi-threaded CPU result (slices = min(slice_threads,
-//   64, blkY / 4), at least 1): k_sfix16 / k_sfix_e* (fixed plans), k_sgen_e* (general plans), k_stm_e* (trymany),
-//   k_sgx_e* (exhaustive radius > 3).
-// A block that would take the CPU's "bad vector" wide search on the slice path makes the call return MVCUDA_NEEDS_CPU.
+// admits. The search kernels are written in Slang (Sources/slang/search_*.slang, launchers mvcuda_search_slang.h); this
+// file prepares the levels and the buffers and picks the kernels. The slice search runs one group per slice, as the
+// multi-threaded CPU result (slices = min(slice_threads, 64, blkY / 4), at least 1): k_sfix16 / k_sfix_e* (fixed plans),
+// k_sgen_e* (general plans), k_stm_e* (trymany), k_sgx_e* (exhaustive radius > 3).
+// meander=false (the single-slice scan order), temporal predictor clips and a block that would take the CPU's "bad
+// vector" wide search make the call return MVCUDA_NEEDS_CPU.
 
 #include "mvcuda_internal.h"
 #include "mvcuda_refine.inl"
 #include "mvcuda_search_slang.h"
-#include "mvcuda_wave_slang.h"
 #include "mvg.h"
 
 #include <cuda_runtime.h>
@@ -23,8 +20,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
-#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -35,11 +30,11 @@ namespace
 
   const int FREQ_HALF = 8192; // PlaneOfBlocks: freqArray size 8192 * pel * 2, coarse levels have pel 1
 
-  // the values and buffers of one level, as the host prepares them (handed to the Slang kernels as FixArgs / WaveLvArg:
-  // slang_fix_args, slang_wave)
+  // the values and buffers of one level, as the host prepares them (handed to the Slang kernels as FixArgs:
+  // slang_fix_args)
   struct LevelArgs
   {
-    int level, n_blk_x, n_blk_y;
+    int n_blk_x, n_blk_y;
     int pel, log_pel, n_scale, log_scale, smallest;
     int bs_x, bs_y, ov_x, ov_y, cw, ch, log_x_uv, log_y_uv;
     int ext_w, ext_h, ew[3], hpad[3], vpad[3];
@@ -50,15 +45,10 @@ namespace
     int search_type;  // mvc_refine::S_*: the refine step of this level
     int has_chroma;   // 0: luma-only search, cw = ch = 0
     int async_src;  // 1: the source block can be copied as words (all plane rows word aligned)
-    int packed;     // 1: packed SADs in the fixed-plan wavefront kernel (bs_x == GW, aligned rows), see analyse_dev
     int packed_s;   // 1: the slice kernels may use their packed SAD routines (fix_eval_id)
     const int *glob;   // device: doubled global MV estimate of this level (x, y), already in units of this level's pel
     int *vec;          // device: (vx, vy, sad) triples of this level
     int *bad_flag;
-    // wavefront kernels only
-    int *prog;         // device: per block row, number of finished blocks of that row
-    int *rowbad;       // device: per block row, number of blocks that took the wide "bad vector" search
-    int bad_range;     // MAnalyse badrange (> 0 UMH, < 0 exhaustive rings, 0 none)
     int try_many;      // PseudoEPZSearch with tryMany (coarse levels of MAnalyse trymany=true, level 0 with trymanyall)
     int exh_fast;      // exhaustive radius > 3 in one parallel pass (k_sgx_e*; MVCUDA_EXH_FAST=0: the general k_sgen_e*)
     // MAnalyse on separated fields (level 0 only, else 0): the zero vector is (0, fshift), the global predictor is shifted
@@ -74,34 +64,7 @@ namespace
     int *freq;
   };
 
-  // One whole analysis call for the wavefront kernels (one launch for all levels, slang_wave): the rows of all levels,
-  // coarsest level first, form one ticket sequence. A row of a finer level starts when the coarser level is complete and
-  // its global MV estimate is known; the group that finishes the last row of a level makes that estimate.
-  struct WaveCall
-  {
-    LevelArgs lv[MVCUDA_MAX_LEVELS];
-    int nl;            // number of levels, lv[nl - 1] is the coarsest
-    int use_global;
-    int *ticket;       // device: next row ticket
-    int *level_done;   // device, per level: finished rows
-    int *level_ready;  // device, per level: 1 once lv[l].glob is written (not used for the coarsest level)
-    int *freq;         // device scratch of the global estimate
-    int *payload;      // device payload: its header words are written here (total words, 1, per level the size word)
-    int words;
-    // When host_out is set, the CTA that finishes last copies the payload and the bad flag (state[bad_word]) to host_out
-    // (pinned host memory, same layout as payload + state) and clears the state (state_words, finished included) for the
-    // next call on this buffer: no memset before and no copy after the launch.
-    int *host_out;
-    int *state;
-    unsigned *finished; // device: CTAs done (in the state)
-    int state_words, bad_word;
-    // temporal predictor clips (MAnalyse super_przero / super_prglobal): per level the source planes of clip k, null where
-    // the clip is not used on that level; their SADadj
-    const pix *pr[MVCUDA_MAX_LEVELS][2][3];
-    float pr_adj[2];
-  };
-
-  // payload header of the slice path, written on the device into the cleared buffer by the Slang k_pay_init_s (no
+  // payload header, written on the device into the cleared buffer by the Slang k_pay_init_s (no
   // host-to-device copy: a copy above about 100 KiB goes to the copy engine, whose in-order queue then held every later
   // upload behind this call's stream and serialised all analyses from 752x576 frames up, E1)
   struct PayHeader
@@ -169,45 +132,6 @@ namespace
 }
 
 
-// Payload + wave-state buffers whose state part is zero (k_wavg clears it at the end of every completed call), by size.
-// fresh: a new buffer, its state still to be cleared once.
-namespace
-{
-  std::mutex g_wave_mutex;
-  std::multimap<size_t, void *> *g_wave_free = new std::multimap<size_t, void *>; // never destroyed (static destruction order)
-
-  int *wave_buf_get(size_t bytes, bool &fresh)
-  {
-    {
-      std::lock_guard<std::mutex> lk(g_wave_mutex);
-      auto it = g_wave_free->find(bytes);
-      if (it != g_wave_free->end())
-      {
-        void *p = it->second;
-        g_wave_free->erase(it);
-        fresh = false;
-        return (int *)p;
-      }
-    }
-    fresh = true;
-    return (int *)mvc::dev_alloc(bytes);
-  }
-
-  void wave_buf_put(int *p, size_t bytes)
-  {
-    std::lock_guard<std::mutex> lk(g_wave_mutex);
-    g_wave_free->emplace(bytes, p);
-  }
-}
-
-// The search on two device frames (source and reference picture); their super frames are kept with them (frame_super).
-// Issued by the pipeline submitter on a leased stream ordered after the ops that made the frames (leased_call).
-// Built-in zero predictor clip (MAnalyse przero_radius): one plane (extended area, packed) of the rounded average of the
-// same plane of count super frames, as MVAnalyse::make_przero
-struct PrzSrc
-{
-  const pix *p[MVCUDA_PRZ_MAX];
-};
 // the values of one level for the Slang slice search (mvcuda_search_slang.h FixArgs); pointers into the payload buffer
 // become offsets from pay
 static mvc_slang_search::FixArgs slang_fix_args(const LevelArgs &a, const int *pay)
@@ -230,89 +154,12 @@ static mvc_slang_search::FixArgs slang_fix_args(const LevelArgs &a, const int *p
   return fa;
 }
 
-// the wavefront call as the Slang kernels k_wavg of search_wave.slang (general plans, trymany, temporal predictor clips); the levels as offsets into the payload buffer pay, the planes
-// as tables (mvcuda_wave_slang.h)
-static void slang_wave(const WaveCall &wc, int gw, const int *pay, cudaStream_t st)
-{
-  using namespace mvc_slang_wave;
-  static_assert(W_LEVELS == MVCUDA_MAX_LEVELS && MVCUDA_MAX_SUB == 16, "level / plane tables");
-  static_assert(W_SRCG == W_PR_BASE + W_LEVELS * 6, "clip plane table");
-  WaveCallArg c = {};
-  const void *src[W_SRCG] = {};
-  const void *refs[W_REFS] = {};
-  c.nl = wc.nl;
-  c.use_global = wc.use_global;
-  c.grid = wc.lv[0].n_blk_y;
-  c.ticket_off = (int)(wc.ticket - pay);
-  c.done_off = (int)(wc.level_done - pay);
-  c.ready_off = (int)(wc.level_ready - pay);
-  c.words = wc.words;
-  c.host_on = wc.host_out ? 1 : 0;
-  if (wc.host_out)
-  {
-    c.state_off = (int)(wc.state - pay);
-    c.state_words = wc.state_words;
-    c.bad_word = wc.bad_word;
-    c.fin_off = (int)((const int *)wc.finished - pay);
-  }
-  for (int l = 0; l < wc.nl; l++)
-  {
-    const LevelArgs &a = wc.lv[l];
-    WaveLvArg &w = c.lv[l];
-    w.n_blk_x = a.n_blk_x; w.n_blk_y = a.n_blk_y; w.pel = a.pel; w.log_pel = a.log_pel; w.log_scale = a.log_scale;
-    w.smallest = a.smallest; w.bs_x = a.bs_x; w.bs_y = a.bs_y; w.ov_x = a.ov_x; w.ov_y = a.ov_y; w.cw = a.cw; w.ch = a.ch;
-    w.log_x_uv = a.log_x_uv; w.log_y_uv = a.log_y_uv; w.ext_w = a.ext_w; w.ext_h = a.ext_h;
-    w.ew0 = a.ew[0]; w.ew1 = a.ew[1]; w.ew2 = a.ew[2];
-    w.hpad0 = a.hpad[0]; w.hpad1 = a.hpad[1]; w.hpad2 = a.hpad[2]; w.vpad0 = a.vpad[0]; w.vpad1 = a.vpad[1]; w.vpad2 = a.vpad[2];
-    w.lambda_level = a.lambda_level; w.lsad = a.lsad; w.pnew = a.pnew; w.pzero = a.pzero; w.pglobal = a.pglobal;
-    w.bits = a.bits; w.chroma_scale = a.chroma_scale; w.radius = a.radius; w.search_type = a.search_type;
-    w.async_src = a.async_src; w.packed = a.packed; w.bad_sad = a.bad_sad; w.bad_range = a.bad_range; w.fshift = a.fshift;
-    w.vec_off = (int)(a.vec - pay);
-    w.prog_off = (int)(a.prog - pay);
-    w.rowbad_off = (int)(a.rowbad - pay);
-    w.glob_off = (int)(a.glob - pay);
-    w.gnext_off = l > 0 ? (int)(wc.lv[l - 1].glob - pay) : 0;
-    if (l < wc.nl - 1)
-    {
-      w.c_vec_off = (int)(wc.lv[l + 1].vec - pay);
-      w.c_blk_x = wc.lv[l + 1].n_blk_x;
-      w.c_blk_y = wc.lv[l + 1].n_blk_y;
-    }
-    // trymany and the temporal predictor clips of this level
-    if (a.try_many)
-      c.tm_mask |= 1 << l;
-    for (int k = 0; k < 2; k++)
-      if (wc.pr[l][k][0])
-      {
-        c.pr_mask |= 1 << (2 * l + k);
-        for (int p = 0; p < 3; p++)
-          src[W_PR_BASE + (2 * l + k) * 3 + p] = wc.pr[l][k][p];
-      }
-    w.rbase = l == 0 ? 0 : 45 + 3 * l;
-    w.rpl = l == 0 ? 16 : 1;
-    w.sbase = 3 * l;
-    for (int p = 0; p < 3; p++)
-    {
-      src[3 * l + p] = a.src[p];
-      if (l == 0)
-        for (int s = 0; s < 16; s++)
-          refs[16 * p + s] = a.ref[p][s];
-      else
-        refs[45 + 3 * l + p] = a.ref[p][0];
-    }
-  }
-  c.pr_adj0 = wc.pr_adj[0];
-  c.pr_adj1 = wc.pr_adj[1];
-  wave((int)sizeof(pix), gw, st, c, src, refs, const_cast<int *>(pay), wc.freq, wc.host_out ? wc.host_out : const_cast<int *>(pay));
-}
-
+// The search on two device frames (source and reference picture); their super frames are kept with them (frame_super).
+// Issued by the pipeline submitter on a leased stream ordered after the ops that made the frames (leased_call).
+// use_pr: the call has temporal predictor clips (no kernel for them).
 static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, const std::shared_ptr<mvc::DevFrame> &fs,
-  const std::shared_ptr<mvc::DevFrame> &fr, int *payload, int payload_words, const std::shared_ptr<mvc::DevFrame> *fpr = nullptr,
-  const std::vector<std::shared_ptr<mvc::DevFrame>> *prz = nullptr)
+  const std::shared_ptr<mvc::DevFrame> &fr, int *payload, int payload_words, bool use_pr = false)
 {
-  // temporal predictor clips (wavefront kernel only): given as frames, or the built-in zero clip (prz: its frames)
-  const bool use_prz = prz && !prz->empty();
-  const bool use_pr = (fpr && (fpr[0] || fpr[1])) || use_prz;
   if (!sp || !ap || !fs || !fr || !payload)
     return -4;
   // supported: luma only or luma + chroma, pel 1 or 2, field shift 0, every search type of mvcuda_refine.inl
@@ -367,33 +214,9 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   }
   if (payload_words < words)
     return -4;
-  // meander=false (only with predictor clips): the wavefront kernel k_wavg = CPU result with meander=false, mt=false
-  // (slice_threads is ignored); meander=true: the slice kernels = the fixed slice result.
-  // The wavefront kernels let groups wait for other groups. That is only guaranteed to end when every group is resident
-  // (a cooperative launch, mvg::dispatch_coop). Without one the waits could hang: the CPU search (exact).
-  // (the built-in zero predictor clip's average, k_prz_average, has no kernel: it is only reached after that)
-  const bool wave = !ap->meander;
-  if (use_pr && !wave)
-    return MVCUDA_NEEDS_CPU; // predictor clips need the wavefront search
-  if (wave && !mvg::coop_device())
+  // meander=false (the single-slice scan order) and temporal predictor clips have no kernel: the CPU search (exact)
+  if (!ap->meander || use_pr)
     return MVCUDA_NEEDS_CPU;
-  int row_off[MVCUDA_MAX_LEVELS], rows_total = 0;
-  for (int l = 0; l < nl; l++)
-  {
-    row_off[l] = rows_total;
-    rows_total += nby[l];
-  }
-  int wave_gw = 4;
-  while (wave_gw < ap->blk_x)
-    wave_gw *= 2;
-  if (wave)
-  {
-    // the source block must fit the group-shared buffer of the wavefront kernels (always true for blk_x <= 32 and
-    // blk_y <= 32)
-    const int cw = sp->chroma ? ap->blk_x / sp->x_ratio_uv : 0, ch = sp->chroma ? ap->blk_y / sp->y_ratio_uv : 0;
-    if (ap->blk_x * ap->blk_y + 2 * cw * ch > 32 * 32 * 3)
-      return -4;
-  }
 
   const bool timing = getenv("MVCUDA_TIMING") != nullptr;
   auto t0 = std::chrono::steady_clock::now();
@@ -407,25 +230,15 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
 
   int rc = 0;
   cudaStream_t st = nullptr; // the leased stream of the call (leased_call)
-  std::shared_ptr<mvc::DevSuper> s_src, s_ref, s_pr[2];
-  // the supers the built-in zero predictor clip averages: held until the end of the call (a super the frame does not keep
-  // would otherwise go back to the pool while the averaging kernel is still queued)
-  std::vector<std::shared_ptr<mvc::DevSuper>> s_nb;
-  int *d_pay = nullptr, *d_freq = nullptr, *d_glob = nullptr, *d_bad = nullptr, *d_wave = nullptr;
+  std::shared_ptr<mvc::DevSuper> s_src, s_ref;
+  int *d_pay = nullptr, *d_freq = nullptr, *d_glob = nullptr, *d_bad = nullptr;
   const size_t pay_bytes = (size_t)words * sizeof(int), freq_bytes = 2 * 2 * FREQ_HALF * sizeof(int);
-  // wavefront, all cleared per call: [row progress, all levels][bad blocks per row, all levels][ticket][finished rows per
-  // level][global estimate ready per level][global estimate (x, y) per level][bad flag]
-  const size_t w_rowbad = rows_total, w_ticket = 2 * (size_t)rows_total, w_done = w_ticket + 1, w_ready = w_done + MVCUDA_MAX_LEVELS;
-  const size_t w_glob = w_ready + MVCUDA_MAX_LEVELS, w_bad = w_glob + 2 * MVCUDA_MAX_LEVELS, w_fin = w_bad + 1, wave_words = w_fin + 1;
-  const size_t wave_bytes = wave ? wave_words * sizeof(int) : 2 * sizeof(int);
-  // the wave state (slice kernel: the bad flag) follows the payload in one buffer, so one copy brings back the vectors and
-  // the bad flag
-  const size_t pay_alloc = pay_bytes + wave_bytes;
+  // two words follow the payload in the same buffer, so one copy brings back the vectors and the flag: the bad-vector
+  // flag and the ticket counter of the fixed-plan kernels' glob_tail (both cleared by k_pay_init)
+  const size_t pay_alloc = pay_bytes + 2 * sizeof(int);
   int *h_stage = (int *)mvc::pin_alloc(pay_alloc); // pinned copy of that buffer (pageable copies block inside the driver)
-  WaveCall wc = {};
 
   int bad = 0;
-  bool self_finish = false, fresh = false;
   // Everything up to the copy of the result, queued without a host wait: the super frames (cache), the buffers, the
   // kernels, the copy. 0 or the error.
   auto issue = [&]() -> int {
@@ -441,74 +254,18 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
     int r = mvc::frame_super(&MVC_NS::super_build_dev, fs, *sp, st, s_src);
     if (!r)
       r = mvc::frame_super(&MVC_NS::super_build_dev, fr, *sp, st, s_ref);
-    for (int k = 0; k < 2 && !r; k++)
-      if (fpr && fpr[k])
-        r = mvc::frame_super(&MVC_NS::super_build_dev, fpr[k], *sp, st, s_pr[k]);
     if (r)
       return r;
-    if (use_prz)
-    {
-      // built-in zero predictor clip: the super frames of prz averaged plane by plane (the searched levels) into a super
-      // of its own, then used as predictor clip 0
-      s_nb.assign(prz->size(), nullptr);
-      for (size_t i = 0; i < prz->size() && !r; i++)
-        r = mvc::frame_super(&MVC_NS::super_build_dev, (*prz)[i], *sp, st, s_nb[i]);
-      if (r)
-        return r;
-      auto avg = std::make_shared<mvc::DevSuper>();
-      avg->p = *sp;
-      avg->esize = (int)sizeof(pix);
-      for (int l = 0; l < ap->n_levels; l++)
-        for (int p = 0; p < (sp->chroma ? 3 : 1); p++)
-        {
-          mvc::DevPlane &dp = avg->pl[l * 3 + p];
-          mvc::plane_dims(*sp, l, p, dp.d);
-          dp.nsub = 1;
-          const int n = dp.d.ew * dp.d.eh;
-          dp.sub[0] = mvc::dev_alloc((size_t)n * sizeof(pix));
-          if (!dp.sub[0])
-            return -2;
-          PrzSrc ps = {};
-          for (size_t i = 0; i < prz->size(); i++)
-            ps.p[i] = (const pix *)s_nb[i]->pl[l * 3 + p].sub[0];
-          const int grid = (n + 255) / 256 < 1024 ? (n + 255) / 256 : 1024;
-          mvg::hand_kernel_missing("k_prz_average");
-          AN_CHECK(cudaGetLastError());
-        }
-      s_pr[0] = avg;
-    }
   }
   lap("2 x super (kept with the frames)");
 
   d_freq = (int *)mvc::dev_alloc(freq_bytes);
-  if (wave)
-  {
-    // one launch for the whole call (WaveCall): the kernel writes the payload header and every vector, and with the
-    // pinned buffer also hands them over and clears its state (self_finish)
-    self_finish = h_stage != nullptr;
-    d_pay = self_finish ? wave_buf_get(pay_alloc, fresh) : (int *)mvc::dev_alloc(pay_alloc);
-    d_wave = d_pay ? d_pay + words : nullptr;
-    if (d_wave)
-    {
-      d_glob = d_wave + w_glob;
-      d_bad = d_wave + w_bad;
-    }
-  }
-  else
-  {
-    d_pay = (int *)mvc::dev_alloc(pay_alloc);
-    d_glob = (int *)mvc::dev_alloc(2 * sizeof(int));
-    d_bad = d_pay ? d_pay + words : nullptr;
-  }
-  if (!d_pay || !d_freq || !d_glob || !d_bad || (wave && !d_wave))
+  d_pay = (int *)mvc::dev_alloc(pay_alloc);
+  d_glob = (int *)mvc::dev_alloc(2 * sizeof(int));
+  d_bad = d_pay ? d_pay + words : nullptr;
+  if (!d_pay || !d_freq || !d_glob || !d_bad)
     return -2;
   {
-    if (wave)
-    {
-      if (!self_finish || fresh) // a self-finishing call leaves the state cleared for the next one
-        AN_CHECK(cudaMemsetAsync(d_wave, 0, wave_bytes, st));
-    }
-    else
     {
       // the payload header and a cleared bad flag, made on the device (k_pay_init; see PayHeader for why not a copy of
       // a host buffer)
@@ -527,11 +284,10 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       mvc_slang_search::pay_init(st, (n_init + 255) / 256 < 128 ? (n_init + 255) / 256 : 128, d_pay, n_init, h, d_glob);
       AN_CHECK(cudaGetLastError());
     }
-    bool prev_fix = false; // slice path: the coarser level ran a fixed-plan slice kernel (k_sfix*, with glob_tail)
+    bool prev_fix = false; // the coarser level ran a fixed-plan slice kernel (k_sfix*, with glob_tail)
     for (int l = nl - 1; l >= 0; l--)
     {
       LevelArgs a = {};
-      a.level = l;
       a.n_blk_x = nbx[l];
       a.n_blk_y = nby[l];
       a.pel = (l == 0) ? sp->pel : 1;
@@ -560,27 +316,13 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         a.vpad[p] = dr.d.vpad;
       }
       a.async_src = (async_geo && a.ew[0] % SPW == 0 && a.ew[1] % SPW == 0 && a.ew[2] % SPW == 0) ? 1 : 0;
-      {
-        // packed SADs: the block fills the lane group (bs_x == GW), chroma absent or paired with cw == GW / 2, rows in
-        // groups of 4, every reference row 4-byte (8 bit) / 8-byte (16 bit) aligned (word reads around each row)
-        static const bool pack_allowed = [] { const char *e = getenv("MVCUDA_WAVE_PACK"); return !(e && e[0] == '0'); }();
-        bool pk = pack_allowed && wave && wave_gw >= 16 && ap->blk_x == wave_gw && a.bs_y % 4 == 0
-          && (!a.has_chroma || (2 * a.cw == wave_gw && a.ch % 4 == 0));
-        for (int p = 0; p < (a.has_chroma ? 3 : 1) && pk; p++)
-        {
-          pk = a.ew[p] % 4 == 0;
-          for (int i = 0; i < MVCUDA_MAX_SUB; i++)
-            pk = pk && ((size_t)a.ref[p][i] & (4 * sizeof(pix) - 1)) == 0;
-        }
-        a.packed = pk ? 1 : 0;
-        // the slice kernel's packed form (eval_candidate_pk / eval_multi_pk pick the block geometries they have). Their
-        // reads need no aligned planes: a lane reads every RP-th row (RP = 4 or 8 in every packed geometry), so its rows
-        // share one offset in the aligned words (RP * ew is a multiple of 4 samples), which pk_fetch takes per lane at
-        // run time. (Before section 33 this also required ew % 4 == 0 and aligned sub-planes, which left the coarse
-        // levels of SD material, e.g. PAL 4:2:2 level 2 chroma ew = 106, on the one-candidate-at-a-time form.) The word
-        // after a row's 4 samples stays inside the plane: a vector in range never reads the last row.
-        a.packed_s = 1;
-      }
+      // the slice kernel's packed form (eval_candidate_pk / eval_multi_pk pick the block geometries they have). Their
+      // reads need no aligned planes: a lane reads every RP-th row (RP = 4 or 8 in every packed geometry), so its rows
+      // share one offset in the aligned words (RP * ew is a multiple of 4 samples), which pk_fetch takes per lane at
+      // run time. (Before section 33 this also required ew % 4 == 0 and aligned sub-planes, which left the coarse
+      // levels of SD material, e.g. PAL 4:2:2 level 2 chroma ew = 106, on the one-candidate-at-a-time form.) The word
+      // after a row's 4 samples stays inside the plane: a vector in range never reads the last row.
+      a.packed_s = 1;
       a.ext_w = s_ref->pl[l * 3].d.ew;
       a.ext_h = s_ref->pl[l * 3].d.eh;
       // _lambda_level = lambda / (pel * pel) * nScale (plevel 1) or * nScale^2 (plevel 2)
@@ -605,37 +347,21 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       // GroupOfPlanes::SearchMVs: the finest level only with trymanyall, and never when it is the only level
       a.try_many = (ap->try_many && (l > 0 || (ap->try_many_all && nl > 1))) ? 1 : 0;
       static_assert(mvc_refine::S_EXHAUSTIVE == 8, "open_empty_window");
-      if (!wave && mvc::open_empty_window(a.hpad[0], a.vpad[0], a.vpad[0] >> l, a.has_chroma ? a.vpad[1] : a.vpad[0], a.log_y_uv,
+      if (mvc::open_empty_window(a.hpad[0], a.vpad[0], a.vpad[0] >> l, a.has_chroma ? a.vpad[1] : a.vpad[0], a.log_y_uv,
         a.bs_x, a.bs_y, a.ext_w, a.ext_h, a.search_type, a.radius))
         a.try_many = 0;
       a.meander = ap->meander;
       a.use_global = ap->use_global;
       a.bad_sad = ap->bad_sad;
-      a.glob = wave ? d_glob + 2 * l : d_glob;
+      a.glob = d_glob;
       a.vec = d_pay + offs[l];
       a.bad_flag = d_bad;
-      int slices = ap->meander ? ap->slice_threads : 1; // meander=false: the single-slice result, as the wavefront kernel
+      int slices = ap->slice_threads;
       if (slices > 64)
         slices = 64;
       if (slices > a.n_blk_y / 4)
         slices = a.n_blk_y / 4;
       a.n_slices = slices < 1 ? 1 : slices;
-      if (wave)
-      {
-        a.prog = d_wave + row_off[l];
-        a.rowbad = d_wave + w_rowbad + row_off[l];
-        a.bad_range = ap->bad_range;
-        wc.lv[l] = a;
-        // predictor clips (GroupOfPlanes::SearchMVs): the zero clip on every level, the global clip not on the coarsest
-        // level (the global vector is still zero there)
-        for (int k = 0; k < 2; k++)
-          for (int p = 0; p < 3; p++)
-            wc.pr[l][k][p] = (s_pr[k] && (k == 0 || l < nl - 1) && (p == 0 || sp->chroma)) ? (const pix *)s_pr[k]->pl[l * 3 + p].sub[0] : nullptr;
-        wc.pr_adj[0] = ap->pr_adj[0];
-        wc.pr_adj[1] = ap->pr_adj[1];
-        continue; // launched once for all levels below
-      }
-
       // (the coarsest level: the global vector is still the zero k_pay_init wrote)
       {
         size_t shm = 2 * ((size_t)a.bs_x * a.bs_y + 2 * (size_t)a.cw * a.ch) * sizeof(pix); // double-buffered source block
@@ -712,32 +438,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       }
       AN_CHECK(cudaGetLastError());
     }
-    if (wave)
-    {
-      wc.nl = nl;
-      wc.use_global = ap->use_global;
-      wc.ticket = d_wave + w_ticket;
-      wc.level_done = d_wave + w_done;
-      wc.level_ready = d_wave + w_ready;
-      wc.freq = d_freq;
-      wc.payload = d_pay;
-      wc.words = words;
-      if (self_finish)
-      {
-        wc.host_out = h_stage;
-        wc.state = d_wave;
-        wc.finished = (unsigned *)(d_wave + w_fin);
-        wc.state_words = (int)wave_words;
-        wc.bad_word = (int)w_bad;
-      }
-      // the Slang kernels k_wavg (general plans, trymany, predictor clips); the call is a kernel
-      // parameter below 4 KB on every device
-      slang_wave(wc, wave_gw, d_pay, st);
-      AN_CHECK(cudaGetLastError());
-    }
-    if (self_finish)
-      ; // the wavefront kernel hands the result over itself
-    else if (h_stage)
+    if (h_stage)
     {
       const int n = (int)(pay_alloc / sizeof(int));
       mvc_slang_search::pay_out(st, (n + 255) / 256 < 64 ? (n + 255) / 256 : 64, h_stage, d_pay, n);
@@ -757,14 +458,8 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   // thread for all launches, mvcuda_internal.h) on a leased stream ordered after the ops that made the frames; the host
   // waits for that stream only.
   // every input picture: the stream is ordered after the work that made each of them (an upload still in flight
-  // otherwise gives a stale picture): source, reference, predictor clips, the built-in zero clip's frames
+  // otherwise gives a stale picture): source, reference
   std::vector<const mvc::DevFrame *> in = { fs.get(), fr.get() };
-  for (int k = 0; k < 2; k++)
-    if (fpr && fpr[k])
-      in.push_back(fpr[k].get());
-  if (use_prz)
-    for (const auto &f : *prz)
-      in.push_back(f.get());
   rc = mvc::leased_call(in.data(), (int)in.size(), [&](cudaStream_t s) {
     st = s;
     return issue();
@@ -774,7 +469,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   if (h_stage)
   {
     memcpy(payload, h_stage, pay_bytes);
-    bad = h_stage[words + (wave ? w_bad : 0)];
+    bad = h_stage[words];
   }
   lap("analysis kernels");
   if (bad)
@@ -782,15 +477,10 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
 
 done:
   // leased_call has waited for the stream in every case: the buffers can go back
-  // a buffer of a completed self-finishing call has its state cleared: back to the wave pool (else the general pool)
-  if (self_finish && d_pay && (rc == 0 || rc == MVCUDA_NEEDS_CPU))
-    wave_buf_put(d_pay, pay_alloc);
-  else
-    mvc::dev_free(d_pay, pay_alloc);
+  mvc::dev_free(d_pay, pay_alloc);
   mvc::dev_free(d_freq, freq_bytes);
   mvc::pin_free(h_stage, pay_alloc);
-  if (!wave)
-    mvc::dev_free(d_glob, 2 * sizeof(int));
+  mvc::dev_free(d_glob, 2 * sizeof(int));
   return rc;
 }
 
@@ -847,7 +537,7 @@ extern "C" int MVC_API(mvcuda_analyse_token)(const MvCudaSuperParams *sp, const 
       return -4;
     prz.push_back(f);
   }
-  return analyse_dev(sp, ap, fs, fr, payload, payload_words, fpr, &prz);
+  return analyse_dev(sp, ap, fs, fr, payload, payload_words, fpr[0] || fpr[1] || !prz.empty());
 }
 
 // ---- build-split parts (see the top of this file) ----

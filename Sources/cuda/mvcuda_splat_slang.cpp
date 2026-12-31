@@ -19,7 +19,7 @@ namespace mvc_slang
   void refused(const char *what)
   {
     std::fprintf(stderr, "SplatFps: launch refused (arguments outside the kernels' range): %s\n", what);
-    mvg::hand_kernel_missing(what); // records a launch failure as the thread's last error
+    mvg::launch_refused(what); // records a launch failure as the thread's last error
   }
 
   // the Slang structs LevelField and Bias, field by field

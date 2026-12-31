@@ -421,9 +421,6 @@ bool refine_fused(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, dev);
     cudaDeviceGetAttribute(&per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev);
-    // latency-bound: prefer the largest shared-memory carve-out so more tiles fit per SM
-    for (const mvg::Kernel &q : ks)
-      cudaFuncSetAttribute(q.fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
   }
   const size_t need = sizeof(float) * 5 * (16 + 2 * r) * (32 + 2 * r);
   if (2 * (need + (size_t)reserved) > (size_t)per_sm)

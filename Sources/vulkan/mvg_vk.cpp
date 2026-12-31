@@ -3444,14 +3444,11 @@ namespace
 // ---- mvg ---------------------------------------------------------------------------------------------------------------
 namespace mvg
 {
-  bool dump_enabled = false;
-  void dump(const Kernel &, dim3, dim3, Stream, const Args &) {}
-
-  int hand_kernel_missing(const char *kernel)
+  int launch_refused(const char *kernel)
   {
     warn_once(std::string("hand:") + kernel,
-      std::string("no Vulkan kernel for the launch of ") + kernel +
-        " (CUDA-only path); the launch fails (no output written)");
+      std::string("the launch of ") + kernel +
+        " is outside the kernels' range; it fails (no output written)");
     fail(cudaErrorLaunchFailure);
     return 0;
   }
@@ -4069,16 +4066,6 @@ const char *cudaGetErrorString(cudaError_t e)
   }
 }
 
-cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *a, const void *)
-{
-  std::memset(a, 0, sizeof *a);
-  a->ptxVersion = 90;
-  a->binaryVersion = 90;
-  a->maxThreadsPerBlock = 1024;
-  return cudaSuccess;
-}
-cudaError_t cudaFuncSetAttribute(const void *, cudaFuncAttribute, int) { return cudaSuccess; }
-
 cudaError_t cudaMalloc(void **p, size_t bytes)
 {
   *p = nullptr;
@@ -4400,11 +4387,6 @@ cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t a, cudaEvent_t b)
     return fail(cudaErrorLaunchFailure);
   *ms = (float)((double)(int64_t)(tb - ta) * D().props.limits.timestampPeriod * 1e-6);
   return cudaSuccess;
-}
-
-cudaError_t cudaLaunchKernel(const void *, dim3, dim3, void **, size_t, cudaStream_t)
-{
-  return fail(cudaErrorNotSupported);
 }
 
 // ---- exchange layer internals (mvg_vk_ext.cpp) -------------------------------------------------------------------------
