@@ -112,7 +112,7 @@ MVCUDA_API int mvcuda_super_plane_dims(const MvCudaSuperParams *p, int level, in
 MVCUDA_API int mvcuda_super_host(const MvCudaSuperParams *p, const void *const src[3], const int src_pitch_bytes[3],
   void *const out[]);
 
-// ---- GPU MRecalculate (M4), see mvcuda_recalc.inl ------------------------------------------------------------
+// ---- GPU MRecalculate (M4), see mvcuda_recalc.cpp ------------------------------------------------------------
 
 typedef struct
 {

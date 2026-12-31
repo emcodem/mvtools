@@ -24,13 +24,11 @@
 
 namespace
 {
-  typedef mvc_pix pix;
-
   // the values of one call (host side; the Slang launch takes them as RecalcArgs + buffers)
   struct KArgs
   {
-    const pix *ref[3][MVCUDA_MAX_SUB];
-    const pix *src[3];
+    const void *ref[3][MVCUDA_MAX_SUB];
+    const void *src[3];
     int ew[3];
     int hpad[3], vpad[3];
     int ext_w0, ext_h0;       // luma extended size (search bounds)
@@ -70,7 +68,8 @@ static int recalc_dev(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp,
     || rp->n_blk_x < 1 || rp->n_blk_y < 1 || rp->old_blk_x < 1 || rp->old_blk_y < 1 || rp->lambda_level < 0
     || !mvc_refine::supported_type(search_type) || rp->search_radius > mvc_refine::max_param(search_type))
     return -4;
-  if (!mvc::super_fits(*fs, *sp, (int)sizeof(pix)) || !mvc::super_fits(*fr, *sp, (int)sizeof(pix)))
+  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
+  if (!mvc::super_fits(*fs, *sp, bps) || !mvc::super_fits(*fr, *sp, bps))
     return -4;
   if (!mvc::use_device())
     return -1;
@@ -154,9 +153,9 @@ static int recalc_dev(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp,
         return r;
       for (int p = 0; p < 3; p++)
       {
-        a.src[p] = (const pix *)s_src->pl[p].sub[0];
+        a.src[p] = s_src->pl[p].sub[0];
         for (int i = 0; i < MVCUDA_MAX_SUB; i++)
-          a.ref[p][i] = (const pix *)s_ref->pl[p].sub[i];
+          a.ref[p][i] = s_ref->pl[p].sub[i];
         a.ew[p] = s_ref->pl[p].d.ew;
         a.hpad[p] = s_ref->pl[p].d.hpad;
         a.vpad[p] = s_ref->pl[p].d.vpad;
@@ -194,7 +193,7 @@ static int recalc_dev(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp,
           for (int p = 0; p < 3; p++)
             for (int i = 0; i < MVCUDA_MAX_SUB; i++)
               refs[p * 16 + i] = a.ref[p][i];
-          mvc_slang_search::recalc((int)sizeof(pix), blocks, st, sa, src, refs, a.old_vec, a.out);
+          mvc_slang_search::recalc(bps, blocks, st, sa, src, refs, a.old_vec, a.out);
         }
       }
       RC_CHECK(cudaGetLastError());
@@ -211,7 +210,7 @@ static int recalc_dev(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp,
   return rc;
 }
 
-extern "C" int MVC_API(mvcuda_recalc_host)(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp, const void *const src[3],
+extern "C" int mvcuda_recalc_host(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp, const void *const src[3],
   const int src_pitch_bytes[3], const void *const ref[3], const int ref_pitch_bytes[3], const int *old_vectors,
   int *out_vectors)
 {
@@ -219,14 +218,15 @@ extern "C" int MVC_API(mvcuda_recalc_host)(const MvCudaSuperParams *sp, const Mv
     return -4;
   if (!mvc::use_device())
     return -1;
-  auto fs = mvc::upload_picture(*sp, (int)sizeof(pix), src, src_pitch_bytes);
-  auto fr = mvc::upload_picture(*sp, (int)sizeof(pix), ref, ref_pitch_bytes);
+  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
+  auto fs = mvc::upload_picture(*sp, bps, src, src_pitch_bytes);
+  auto fr = mvc::upload_picture(*sp, bps, ref, ref_pitch_bytes);
   if (!fs || !fr)
     return -4;
   return recalc_dev(sp, rp, fs, fr, old_vectors, out_vectors);
 }
 
-extern "C" int MVC_API(mvcuda_recalc_token)(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp, unsigned long long src_token,
+extern "C" int mvcuda_recalc_token(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp, unsigned long long src_token,
   unsigned long long ref_token, const int *old_vectors, int *out_vectors)
 {
   if (!sp || !rp || !old_vectors || !out_vectors)
