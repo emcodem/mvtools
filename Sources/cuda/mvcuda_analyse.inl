@@ -251,9 +251,9 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
     } \
   } while (0)
   {
-    int r = mvc::frame_super(&MVC_NS::super_build_dev, fs, *sp, st, s_src);
+    int r = mvc::frame_super(&mvc::super_build_dev, fs, *sp, st, s_src);
     if (!r)
-      r = mvc::frame_super(&MVC_NS::super_build_dev, fr, *sp, st, s_ref);
+      r = mvc::frame_super(&mvc::super_build_dev, fr, *sp, st, s_ref);
     if (r)
       return r;
   }

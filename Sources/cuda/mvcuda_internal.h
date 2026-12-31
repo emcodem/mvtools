@@ -153,17 +153,10 @@ namespace mvc
   // device bytes of a super frame with parameters p (all levels, sub-pel planes; esize bytes per sample)
   size_t super_bytes(const MvCudaSuperParams &p, int esize);
 
-}
-
-namespace MVC_NS
-{
-  // the per-type builder (mvcuda_super.inl): src[] are device plane pointers (pitch in bytes), ordered before s by the caller
-  int super_build_dev(const MvCudaSuperParams &p, const void *const src[3], const int src_pitch_bytes[3], mvc::DevSuper &out,
+  // the builder (mvcuda_super.cpp): src[] are device plane pointers (pitch in bytes), ordered before s by the caller
+  int super_build_dev(const MvCudaSuperParams &p, const void *const src[3], const int src_pitch_bytes[3], DevSuper &out,
     cudaStream_t s);
-}
 
-namespace mvc
-{
   // ---- the pipeline stream (mvcuda_frames.cpp) -----------------------------------------------------------------------
   // Every operation on device frames (the cudafilters stages, MCompensate / MDegrain, the waits for uploads) runs on this
   // one stream, issued by one submitter thread in submission order, without a host wait: the submission order of the

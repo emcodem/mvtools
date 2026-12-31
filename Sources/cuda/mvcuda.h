@@ -73,7 +73,7 @@ MVCUDA_API unsigned mvcuda_features(void);
 // thread's next call. Optional export; does not make the device
 MVCUDA_API const char *mvcuda_feature_missing(unsigned feat);
 
-// ---- GPU MSuper (M2), see mvcuda_super.inl ------------------------------------------------------------------
+// ---- GPU MSuper (M2), see mvcuda_super.cpp ------------------------------------------------------------------
 // All planes are packed (no pitch gap) padded planes of 16-bit samples: (w + 2*hpad) x (h + 2*vpad).
 
 #define MVCUDA_MAX_LEVELS 12

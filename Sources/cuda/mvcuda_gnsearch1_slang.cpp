@@ -18,15 +18,7 @@
 // Pair form (payload2 given): both searches in one launch, each into its own payload buffer (the payloads equal those of
 // two single searches): the same dispatches with grid z 2 and the _x2 kernels (group z 0 searching fs against fr, z 1 fr
 // against fs), or the two dispatch sequences one after the other.
-#define MVC_PIX8 1
 #include "mvcuda_internal.h"
-
-namespace mvc16
-{
-  // the 16-bit sample builder (mvcuda_super.inl built with 16-bit samples)
-  int super_build_dev(const MvCudaSuperParams &p, const void *const src[3], const int src_pitch_bytes[3], mvc::DevSuper &out,
-    cudaStream_t s);
-}
 #include "mvcuda_search_slang.h"
 
 #include "mvg.h"
@@ -1179,7 +1171,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   auto op = [&](cudaStream_t st) -> int {
     if (g1_time_on())
       t_1 = g1_now();
-    const mvc::SuperBuildFn build = px16 ? &mvc16::super_build_dev : &mvc8::super_build_dev;
+    const mvc::SuperBuildFn build = &mvc::super_build_dev;
     // the other calls this op issues (batching)
     std::vector<G1Job *> part;
     if (batching)

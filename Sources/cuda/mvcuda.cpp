@@ -23,8 +23,6 @@
 
 // ---- public entry points: dispatch on the sample type (8-bit -> *_8, 9..16 bit -> *_16) ------------------------------
 
-extern "C" int mvcuda_super_host_8(const MvCudaSuperParams *, const void *const[3], const int[3], void *const[]);
-extern "C" int mvcuda_super_host_16(const MvCudaSuperParams *, const void *const[3], const int[3], void *const[]);
 extern "C" int mvcuda_recalc_host_8(const MvCudaSuperParams *, const MvCudaRecalcParams *, const void *const[3], const int[3],
   const void *const[3], const int[3], const int *, int *);
 extern "C" int mvcuda_recalc_host_16(const MvCudaSuperParams *, const MvCudaRecalcParams *, const void *const[3], const int[3],
@@ -40,15 +38,6 @@ extern "C" int mvcuda_super_plane_dims(const MvCudaSuperParams *p, int level, in
     return -4;
   mvc::plane_dims(*p, level, plane, *d);
   return 0;
-}
-
-extern "C" int mvcuda_super_host(const MvCudaSuperParams *p, const void *const src[3], const int src_pitch_bytes[3],
-  void *const out[])
-{
-  if (!p)
-    return -4;
-  return p->bits_per_pixel <= 8 ? mvcuda_super_host_8(p, src, src_pitch_bytes, out)
-                                : mvcuda_super_host_16(p, src, src_pitch_bytes, out);
 }
 
 extern "C" int mvcuda_recalc_host(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp, const void *const src[3],

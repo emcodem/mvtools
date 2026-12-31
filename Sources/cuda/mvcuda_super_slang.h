@@ -1,5 +1,5 @@
 // Launchers of the MSuper kernels written in Slang (Sources/slang/super.slang, compiled to CUDA at build time), called
-// by mvcuda_super.inl. bps: bytes per sample (1 or 2).
+// by mvcuda_super.cpp. bps: bytes per sample (1 or 2).
 #pragma once
 
 #include "mvcuda.h"

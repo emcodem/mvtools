@@ -211,9 +211,9 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
   } while (0)
   // 1. super frames and the grey pictures
   int rc = mvc::leased_call(in, 2, [&](cudaStream_t st) -> int {
-    int r = mvc::frame_super(&MVC_NS::super_build_dev, fs, *sp, st, s_src);
+    int r = mvc::frame_super(&mvc::super_build_dev, fs, *sp, st, s_src);
     if (!r)
-      r = mvc::frame_super(&MVC_NS::super_build_dev, fr, *sp, st, s_ref);
+      r = mvc::frame_super(&mvc::super_build_dev, fr, *sp, st, s_ref);
     if (r)
       return r;
     PicArgs a = {};

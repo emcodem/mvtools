@@ -28,21 +28,19 @@
     } \
   } while (0)
 
-namespace MVC_NS
+namespace mvc
 {
-  using namespace ::mvc;
-  typedef mvc_pix pix;
-
   // src[] are the device planes of a device frame (pitch in bytes), already ordered before st by the caller. Only queues
   // kernels (no host wait); readers on other streams wait for out.ready.
   int super_build_dev(const MvCudaSuperParams &p, const void *const src[3], const int src_pitch_bytes[3], DevSuper &out,
     cudaStream_t st)
   {
     int rc = 0;
+    const int bps = p.bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
     out.p = p;
-    out.esize = (int)sizeof(pix);
-    // supported: pel 1, 2 or 4, Wiener sharp, cubic / bilinear reduction (rfilter 4 / 2); bit depth matches the sample type
-    if ((sizeof(pix) == 1 ? (p.bits_per_pixel != 8) : (p.bits_per_pixel < 9 || p.bits_per_pixel > 16))
+    out.esize = bps;
+    // supported: pel 1, 2 or 4, Wiener sharp, cubic / bilinear reduction (rfilter 4 / 2); bit depth matches the sample size
+    if ((bps == 1 ? (p.bits_per_pixel != 8) : (p.bits_per_pixel < 9 || p.bits_per_pixel > 16))
       || (p.pel != 1 && p.pel != 2 && p.pel != 4) || p.levels < 1 || p.levels > MVCUDA_MAX_LEVELS || (p.rfilter != 4 && p.rfilter != 2) || p.sharp != 2)
       return -4;
     if (!use_device())
@@ -84,7 +82,7 @@ namespace MVC_NS
         for (int s = 0; s < dp.nsub; s++)
         {
           off[l * 3 + plane][s] = total;
-          total += ((size_t)dp.d.ew * dp.d.eh * sizeof(pix) + 255) & ~(size_t)255;
+          total += ((size_t)dp.d.ew * dp.d.eh * bps + 255) & ~(size_t)255;
         }
       }
     }
@@ -98,7 +96,7 @@ namespace MVC_NS
           for (int s = 0; s < dp.nsub; s++)
           {
             roff[l * 3 + plane][s] = total;
-            total += ((size_t)dp.d.ew * dp.d.eh * sizeof(pix) + 255) & ~(size_t)255;
+            total += ((size_t)dp.d.ew * dp.d.eh * bps + 255) & ~(size_t)255;
           }
         }
     // a block can end at the last sample of the last plane: the search loads whole words and the word after them (its bits
@@ -130,12 +128,11 @@ namespace MVC_NS
         // level 0 with its padding straight from the device frame, then each pyramid level with its padding (one
         // kernel per level, Sources/slang/super.slang: the reduction reads the inner area of the level above and, for
         // an odd size, the padding just beyond it, which the kernel of that level has written already)
-        const int bps = (int)sizeof(pix);
         mvc_slang_su::level0(bps, st, bp[plane].sub[0], d0, src[plane], src_pitch_bytes[plane] / bps);
         for (int l = 0; l + 1 < p.levels; l++)
         {
           const MvCudaPlaneDims &s = bp[l * 3 + plane].d, &d = bp[(l + 1) * 3 + plane].d;
-          pix *cur = (pix *)bp[l * 3 + plane].sub[0], *next = (pix *)bp[(l + 1) * 3 + plane].sub[0];
+          void *cur = bp[l * 3 + plane].sub[0], *next = bp[(l + 1) * 3 + plane].sub[0];
           // CPU quirk: MVGroupOfFrames::set_interp only configures level 0, so only the first reduction uses rfilter
           // (cubic); every deeper level keeps the MVPlane constructor default RB2BilinearFiltered
           const int cubic = (l == 0 && p.rfilter == 4) ? 1 : 0;
@@ -143,18 +140,17 @@ namespace MVC_NS
         }
         if (p.pel == 2)
         {
-          pix *sub[4] = { (pix *)bp[plane].sub[0], (pix *)bp[plane].sub[1], (pix *)bp[plane].sub[2],
-            (pix *)bp[plane].sub[3] };
+          void *const *sub = bp[plane].sub;
           mvc_slang_su::wiener3(bps, st, sub[1], sub[2], sub[3], sub[0], d0.ew, d0.eh, maxv);
         }
         else if (p.pel == 4)
         {
           // refine_pel4: the half-pel planes 2, 8, 10 as pel 2's 1, 2, 3, then the quarter-pel averages (one kernel)
-          pix **sub = (pix **)bp[plane].sub;
+          void *const *sub = bp[plane].sub;
           mvc_slang_su::wiener_h(bps, st, sub[2], sub[0], d0.ew, d0.eh, maxv);
           mvc_slang_su::wiener_v(bps, st, sub[8], sub[0], d0.ew, d0.eh, maxv);
           mvc_slang_su::wiener_h(bps, st, sub[10], sub[8], d0.ew, d0.eh, maxv);
-          mvc_slang_su::quarter(bps, st, (void *const *)sub, d0.ew, d0.eh);
+          mvc_slang_su::quarter(bps, st, sub, d0.ew, d0.eh);
         }
         // edge padding: every plane and sub-pel plane extended to the layout size
         if (edge)
@@ -192,14 +188,15 @@ namespace MVC_NS
 }
 
 // host-memory test interface of the super builder: copies every plane back
-extern "C" int MVC_API(mvcuda_super_host)(const MvCudaSuperParams *p, const void *const src[3], const int src_pitch_bytes[3],
+extern "C" int mvcuda_super_host(const MvCudaSuperParams *p, const void *const src[3], const int src_pitch_bytes[3],
   void *const out[])
 {
   if (!p || !src || !src_pitch_bytes || !out)
     return -4;
   if (!mvc::use_device())
     return -1;
-  auto fr = mvc::upload_picture(*p, (int)sizeof(mvc_pix), src, src_pitch_bytes);
+  const int bps = p->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
+  auto fr = mvc::upload_picture(*p, bps, src, src_pitch_bytes);
   if (!fr)
     return -4;
   mvc::DevSuper s;
@@ -212,7 +209,7 @@ extern "C" int MVC_API(mvcuda_super_host)(const MvCudaSuperParams *p, const void
       dsrc[k] = fr->plane[k];
       dpitch[k] = (int)fr->pitch[k];
     }
-    return MVC_NS::super_build_dev(*p, dsrc, dpitch, s, st);
+    return mvc::super_build_dev(*p, dsrc, dpitch, s, st);
   });
   if (rc)
     return rc;
@@ -223,7 +220,7 @@ extern "C" int MVC_API(mvcuda_super_host)(const MvCudaSuperParams *p, const void
       for (int sub = 0; sub < dp.nsub; sub++)
       {
         void *dst = out[(l * 3 + plane) * MVCUDA_MAX_SUB + sub];
-        if (dst && cudaMemcpy(dst, dp.sub[sub], (size_t)dp.d.ew * dp.d.eh * sizeof(mvc_pix), cudaMemcpyDeviceToHost) != cudaSuccess)
+        if (dst && cudaMemcpy(dst, dp.sub[sub], (size_t)dp.d.ew * dp.d.eh * bps, cudaMemcpyDeviceToHost) != cudaSuccess)
           rc = -2;
       }
     }
