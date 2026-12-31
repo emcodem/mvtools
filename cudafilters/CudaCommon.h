@@ -101,4 +101,55 @@ namespace cf
     write_token(dst, h);
     return dst;
   }
+
+  // Base of the filters that return token frames: the CPU filter with the same arguments (VideoInfo, exact fallback),
+  // the output format, the producer (frames evicted from GPU memory are made again through make) and GetFrame. A filter
+  // sets _cpu, vi, _fmt and _ok in its constructor and calls start() last; its destructor calls stop() first.
+  class TokenFilter : public GenericVideoFilter
+  {
+    static int regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
+    {
+      TokenFilter *self = static_cast<TokenFilter *>(user);
+      if (self->make(frame, static_cast<IScriptEnvironment *>(env), *out) == 0)
+        return 0;
+      return cpu_regen(self->_cpu, frame, self->vi, self->_fmt, self->_producer, env, out); // as GetFrame
+    }
+
+  protected:
+    const char *const _name;     // the filter, in log lines
+    PClip _cpu;
+    MvCudaFrameFormat _fmt = {}; // of the output
+    bool _ok = false;            // the GPU path runs
+    unsigned long long _producer = 0;
+
+    TokenFilter(PClip c, const char *name) : GenericVideoFilter(c), _name(name) {}
+    // the token of output frame n; 0 on success
+    virtual int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h) = 0;
+    // the frame of child whose properties output frame n gets
+    virtual int props_frame(int n) { return n; }
+    void start(IScriptEnvironment *env)
+    {
+      if (_ok)
+        _producer = add_producer(&TokenFilter::regen, this, env);
+    }
+    // no frame is made again after this: before a destructor frees what make() uses
+    void stop()
+    {
+      if (_producer)
+        CudaLib::get().producer_unregister(_producer);
+      _producer = 0;
+    }
+
+  public:
+    ~TokenFilter() { stop(); }
+    PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
+    {
+      return token_or_cpu(_name, _ok, _cpu, child, vi, _fmt, _producer, n, env,
+        [&](MvCudaTokenHeader &h) { return make(n, env, h); }, props_frame(n));
+    }
+    int __stdcall SetCacheHints(int cachehints, int) override
+    {
+      return cachehints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0;
+    }
+  };
 }

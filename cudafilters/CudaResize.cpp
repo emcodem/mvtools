@@ -130,35 +130,24 @@ namespace
     return names;
   }
 
-  class CudaResize : public GenericVideoFilter
+  class CudaResize : public TokenFilter
   {
-    PClip _cpu;
     VideoInfo _src_vi;
-    const char *_who; // the filter's name
     GpuInput _src;
-    MvCudaFrameFormat _out_fmt = {};
-    bool _ok = false, _h_first = true;
-    unsigned long long _ph[3] = {}, _pv[3] = {}, _producer = 0;
+    bool _h_first = true;
+    unsigned long long _ph[3] = {}, _pv[3] = {};
 
-    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
+    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h) override
     {
       const GpuFrame in = _src.get(n, env);
       return run_inputs(&in, 1, env, [&](const unsigned long long *tok) {
-        return CudaLib::get().resample_2d(_ph, _pv, _h_first ? 1 : 0, tok[0], &_out_fmt, _producer, n, &h);
+        return CudaLib::get().resample_2d(_ph, _pv, _h_first ? 1 : 0, tok[0], &_fmt, _producer, n, &h);
       });
-    }
-
-    static int regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
-    {
-      CudaResize *self = static_cast<CudaResize *>(user);
-      if (self->make(frame, static_cast<IScriptEnvironment *>(env), *out) == 0)
-        return 0;
-      return cpu_regen(self->_cpu, frame, self->vi, self->_out_fmt, self->_producer, env, out); // as GetFrame
     }
 
   public:
     CudaResize(const AVSValue &args, const ResizeKind &kind, IScriptEnvironment *env)
-      : GenericVideoFilter(args[0].AsClip()), _src(child, env), _src_vi(args[0].AsClip()->GetVideoInfo()), _who(kind.gpu_name)
+      : TokenFilter(args[0].AsClip(), kind.gpu_name), _src(child, env), _src_vi(args[0].AsClip()->GetVideoInfo())
     {
       require_args(args, 1, 3, kind.gpu_name, "width and height are", env);
       // the CPU filter reads pixels: token inputs go through CudaDownload (cpu_input); undefined optional arguments left out;
@@ -180,7 +169,7 @@ namespace
       CudaLib &lib = CudaLib::get();
       const char *const fmt_why = "only planar Y / YUV 8 to 16 bit, 4:2:0 / 4:2:2 / 4:4:0 / 4:4:4, at least 68 bytes wide";
       const MvCudaFrameFormat &src_fmt = _src.fmt;
-      _ok = lib.ok && _src.fmt_ok && make_format(vi, _out_fmt);
+      _ok = lib.ok && _src.fmt_ok && make_format(vi, _fmt);
       if (!_ok)
       {
         gpu_decide(kind.gpu_name, kind.cpu_name, false, fmt_why, env);
@@ -244,15 +233,13 @@ namespace
         }
       }
       _ok = gpu_decide(kind.gpu_name, kind.cpu_name, _ok, "a resampling program could not be made on the GPU", env);
-      if (_ok)
-        _producer = add_producer(&CudaResize::regen, this, env);
+      start(env);
     }
 
     ~CudaResize()
     {
+      stop();
       CudaLib &lib = CudaLib::get();
-      if (_producer)
-        lib.producer_unregister(_producer);
       for (int p = 0; p < 3; p++)
       {
         if (_ph[p])
@@ -260,17 +247,6 @@ namespace
         if (_pv[p])
           lib.resample_program_free(_pv[p]);
       }
-    }
-
-    PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
-    {
-      return token_or_cpu(_who, _ok, _cpu, child, vi, _out_fmt, _producer, n, env,
-        [&](MvCudaTokenHeader &h) { return make(n, env, h); });
-    }
-
-    int __stdcall SetCacheHints(int cachehints, int frame_range) override
-    {
-      return cachehints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0;
     }
   };
 

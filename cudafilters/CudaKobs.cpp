@@ -113,16 +113,13 @@ unsigned long long cf::lut_from_cpu(const char *filter, const char *expr, int us
 
 namespace
 {
-  class CudaKobs : public GenericVideoFilter
+  class CudaKobs : public TokenFilter
   {
-    PClip _cpu;
     GpuInput _src, _ref;
-    MvCudaFrameFormat _fmt = {};
-    bool _ok = false;
     int _rep, _mask;
-    unsigned long long _lut1 = 0, _lut2 = 0, _producer = 0;
+    unsigned long long _lut1 = 0, _lut2 = 0;
 
-    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
+    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h) override
     {
       const GpuFrame in[2] = { _src.get(n, env), _ref.get(n, env) };
       return run_inputs(in, 2, env, [&](const unsigned long long *tok) {
@@ -130,17 +127,9 @@ namespace
       });
     }
 
-    static int regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
-    {
-      CudaKobs *self = static_cast<CudaKobs *>(user);
-      if (self->make(frame, static_cast<IScriptEnvironment *>(env), *out) == 0)
-        return 0;
-      return cpu_regen(self->_cpu, frame, self->vi, self->_fmt, self->_producer, env, out); // as GetFrame
-    }
-
   public:
     CudaKobs(PClip input, PClip ref, int rep, bool chroma, IScriptEnvironment *env)
-      : GenericVideoFilter(input), _src(child, env), _ref(ref, env), _rep(rep)
+      : TokenFilter(input, "CudaKeepOnlyBobShimmerFixes"), _src(child, env), _ref(ref, env), _rep(rep)
     {
       // QTGMC 3.387 and later take a fifth argument (MaTo: mt_inflate / mt_deflate instead of RemoveGrain 20 + mt_logic);
       // false is the GPU's computation. Older QTGMC versions have only four.
@@ -167,43 +156,26 @@ namespace
       _ok = gpu_decide("CudaKeepOnlyBobShimmerFixes", "QTGMC_KeepOnlyBobShimmerFixes", _ok,
         (ed == 2 || ed == 5 || od >= 3) ? "rep 2x, 5x and x3..x9 are not supported"
                                         : "only planar Y / YUV 8 or 10 bit, both clips in the same format", env);
-      if (_ok)
-        _producer = add_producer(&CudaKobs::regen, this, env);
+      start(env);
     }
 
     ~CudaKobs()
     {
+      stop();
       CudaLib &lib = CudaLib::get();
-      if (_producer)
-        lib.producer_unregister(_producer);
       if (_lut1)
         lib.lut2_free(_lut1);
       if (_lut2)
         lib.lut2_free(_lut2);
     }
-
-    PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
-    {
-      return token_or_cpu("CudaKeepOnlyBobShimmerFixes", _ok, _cpu, child, vi, _fmt, _producer, n, env,
-        [&](MvCudaTokenHeader &h) { return make(n, env, h); });
-    }
-
-    int __stdcall SetCacheHints(int cachehints, int frame_range) override
-    {
-      return cachehints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0;
-    }
   };
 
-  class CudaRemoveGrain : public GenericVideoFilter
+  class CudaRemoveGrain : public TokenFilter
   {
-    PClip _cpu;
     GpuInput _src;
-    MvCudaFrameFormat _fmt = {};
-    bool _ok = false;
     int _mode[3];
-    unsigned long long _producer = 0;
 
-    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
+    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h) override
     {
       const GpuFrame in = _src.get(n, env);
       return run_inputs(&in, 1, env, [&](const unsigned long long *tok) {
@@ -211,17 +183,9 @@ namespace
       });
     }
 
-    static int regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
-    {
-      CudaRemoveGrain *self = static_cast<CudaRemoveGrain *>(user);
-      if (self->make(frame, static_cast<IScriptEnvironment *>(env), *out) == 0)
-        return 0;
-      return cpu_regen(self->_cpu, frame, self->vi, self->_fmt, self->_producer, env, out); // as GetFrame
-    }
-
   public:
     CudaRemoveGrain(PClip c, int mode, int modeU, int modeV, IScriptEnvironment *env)
-      : GenericVideoFilter(c), _src(child, env)
+      : TokenFilter(c, "CudaRemoveGrain"), _src(child, env)
     {
       AVSValue args[4] = { cpu_input(c, env), mode, modeU, modeV };
       const char *names[4] = { nullptr, "mode", "modeU", "modeV" };
@@ -237,25 +201,12 @@ namespace
           || (_mode[p] == 11 && (env->GetCPUFlags() & CPUF_SSE4_1))); // RgTools' SSE4.1 mode 11 is mode 12
       _ok = gpu_decide("CudaRemoveGrain", "RemoveGrain", _ok,
         make_format(vi, _fmt) ? "only modes -1, 0, 11 (on SSE4.1 CPUs), 12 and 20" : "only planar Y / YUV 8 to 16 bit", env);
-      if (_ok)
-        _producer = add_producer(&CudaRemoveGrain::regen, this, env);
+      start(env);
     }
 
     ~CudaRemoveGrain()
     {
-      if (_producer)
-        CudaLib::get().producer_unregister(_producer);
-    }
-
-    PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
-    {
-      return token_or_cpu("CudaRemoveGrain", _ok, _cpu, child, vi, _fmt, _producer, n, env,
-        [&](MvCudaTokenHeader &h) { return make(n, env, h); });
-    }
-
-    int __stdcall SetCacheHints(int cachehints, int frame_range) override
-    {
-      return cachehints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0;
+      stop();
     }
   };
 }

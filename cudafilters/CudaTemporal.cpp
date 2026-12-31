@@ -11,16 +11,12 @@ using namespace cf;
 
 namespace
 {
-  class CudaTemporalSoften : public GenericVideoFilter
+  class CudaTemporalSoften : public TokenFilter
   {
-    PClip _cpu;
     GpuInput _src;
-    MvCudaFrameFormat _fmt = {};
-    bool _ok = false;
     int _radius, _luma, _chroma, _scenechange;
-    unsigned long long _producer = 0;
 
-    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
+    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h) override
     {
       GpuFrame in[2 * 7 + 1];
       const int count = 2 * _radius + 1;
@@ -31,17 +27,9 @@ namespace
       });
     }
 
-    static int regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
-    {
-      CudaTemporalSoften *self = static_cast<CudaTemporalSoften *>(user);
-      if (self->make(frame, static_cast<IScriptEnvironment *>(env), *out) == 0)
-        return 0;
-      return cpu_regen(self->_cpu, frame, self->vi, self->_fmt, self->_producer, env, out); // as GetFrame
-    }
-
   public:
     CudaTemporalSoften(PClip c, int radius, int luma, int chroma, int scenechange, int mode, IScriptEnvironment *env)
-      : GenericVideoFilter(c), _src(child, env)
+      : TokenFilter(c, "CudaTemporalSoften"), _src(child, env)
     {
       AVSValue args[6] = { cpu_input(c, env), radius, luma, chroma, scenechange, mode };
       const char *names[6] = { nullptr, nullptr, nullptr, nullptr, "scenechange", "mode" };
@@ -58,25 +46,12 @@ namespace
         !make_format(vi, _fmt) ? "only planar Y / YUV 8 to 16 bit"
         : !thr_ok ? "a threshold that is a multiple of 256 (TemporalSoften cuts it to a byte: threshold 0) has no GPU path"
                   : "radius 0 or both thresholds 0 (TemporalSoften returns the clip unchanged): leave the filter out", env);
-      if (_ok)
-        _producer = add_producer(&CudaTemporalSoften::regen, this, env);
+      start(env);
     }
 
     ~CudaTemporalSoften()
     {
-      if (_producer)
-        CudaLib::get().producer_unregister(_producer);
-    }
-
-    PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
-    {
-      return token_or_cpu("CudaTemporalSoften", _ok, _cpu, child, vi, _fmt, _producer, n, env,
-        [&](MvCudaTokenHeader &h) { return make(n, env, h); });
-    }
-
-    int __stdcall SetCacheHints(int cachehints, int frame_range) override
-    {
-      return cachehints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0;
+      stop();
     }
   };
 }

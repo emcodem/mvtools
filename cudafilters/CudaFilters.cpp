@@ -1,4 +1,4 @@
-// cudafilters.dll: AviSynth+ filters that run on the GPU through mvtools_cuda.dll. This file:
+// cudafilters.dll: AviSynth+ filters that run on the GPU through mvtools_gpu.dll. This file:
 // the library loader, the GPU / CPU decision, CudaUpload, CudaDownload and the plugin entry point.
 //
 // Token frames: a GPU filter keeps its result in device memory and returns an ordinary frame of the declared format
@@ -276,5 +276,5 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   env->AddFunction("CudaExtractY", "c", Create_CudaExtractY, 0);
   env->AddFunction("CudaCombinePlanes", "c[clip2]c[clip3]c[planes]s[source_planes]s[pixel_type]s[sample_clip]c", Create_CudaCombinePlanes, 0);
   gpudev::register_functions(env); // GpuDevice, GpuDeviceList (as mvtools2: the GPU of the process)
-  return "cudafilters: GPU filters for AviSynth+ (token frames through mvtools_cuda.dll)";
+  return "cudafilters: GPU filters for AviSynth+ (token frames through mvtools_gpu.dll)";
 }

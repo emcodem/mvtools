@@ -1,4 +1,4 @@
-// CudaNNEDI3: plugins_JPSDR 4.1.0 nnedi3 on the GPU (mvtools_cuda.dll mvcuda_nnedi3), bit for bit for what the plugin runs
+// CudaNNEDI3: plugins_JPSDR 4.1.0 nnedi3 on the GPU (mvtools_gpu.dll mvcuda_nnedi3), bit for bit for what the plugin runs
 // on this machine when that is its opt 6, 7 or 8 path (AVX2 + FMA3 / FMA4, or AVX-512): 8 or 10-bit planar input,
 // dh = false, new prescreener (pscrn 2..4), int16 predictor with the fastest exp (fapprox with bits 2 and 8 set; default
 // 15), qual 1 / 2, any nsize / nns / etype. Anything else, or a CPU whose rcpps / rsqrtps tables do not have the
@@ -95,20 +95,18 @@ namespace
     return t;
   }
 
-  class CudaNnedi3 : public GenericVideoFilter
+  class CudaNnedi3 : public TokenFilter
   {
-    PClip _cpu;
     GpuInput _src;
-    MvCudaFrameFormat _fmt = {};
-    bool _ok = false;
     int _field = 0;     // as the plugin normalises it: 0 / 1 single rate, 2 / 3 double rate (3 = top field first)
     int _mask = 0;
     int _vmin[3] = { 0, 0, 0 }, _vmax[3] = { 255, 255, 255 };
     void *_net = nullptr;
-    unsigned long long _producer = 0;
     const char *_why = "";
 
-    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
+    int props_frame(int n) override { return _field > 1 ? n >> 1 : n; }
+
+    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h) override
     {
       int field_n = _field, x = n;
       if (_field > 1)
@@ -120,14 +118,6 @@ namespace
       return run_inputs(&in, 1, env, [&](const unsigned long long *tok) {
         return CudaLib::get().nnedi3(_net, tok[0], field_n, _mask, _vmin, _vmax, _producer, n, &h);
       });
-    }
-
-    static int regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
-    {
-      CudaNnedi3 *self = static_cast<CudaNnedi3 *>(user);
-      if (self->make(frame, static_cast<IScriptEnvironment *>(env), *out) == 0)
-        return 0;
-      return cpu_regen(self->_cpu, frame, self->vi, self->_fmt, self->_producer, env, out); // as GetFrame
     }
 
     // The raw nnedi3 weights (the standard nnedi3_weights.bin, 13574928 bytes): resource 101 of the loaded
@@ -309,7 +299,7 @@ namespace
   public:
     // args as nnedi3: c, field, dh, Y, U, V, nsize, nns, qual, etype, pscrn, threads, opt, fapprox
     CudaNnedi3(const AVSValue &args, IScriptEnvironment *env)
-      : GenericVideoFilter(args[0].AsClip()), _src(child, env)
+      : TokenFilter(args[0].AsClip(), "CudaNNEDI3"), _src(child, env)
     {
       const char *names[14] = { nullptr, "field", "dh", "Y", "U", "V", "nsize", "nns", "qual", "etype", "pscrn", "threads", "opt", "fapprox" };
       AVSValue cargs[14];
@@ -367,27 +357,14 @@ namespace
         _ok = true;
       }
       _ok = gpu_decide("CudaNNEDI3", "nnedi3", _ok, _why, env); // false also when the library has no NNEDI3
-      if (_ok)
-        _producer = add_producer(&CudaNnedi3::regen, this, env);
+      start(env);
     }
 
     ~CudaNnedi3()
     {
-      if (_producer)
-        CudaLib::get().producer_unregister(_producer);
+      stop();
       if (_net)
         CudaLib::get().nnedi3_free(_net);
-    }
-
-    PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
-    {
-      return token_or_cpu("CudaNNEDI3", _ok, _cpu, child, vi, _fmt, _producer, n, env,
-        [&](MvCudaTokenHeader &h) { return make(n, env, h); }, _field > 1 ? n >> 1 : n);
-    }
-
-    int __stdcall SetCacheHints(int cachehints, int frame_range) override
-    {
-      return cachehints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0;
     }
   };
 }

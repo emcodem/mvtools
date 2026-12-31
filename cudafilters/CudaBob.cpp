@@ -11,39 +11,28 @@ using namespace cf;
 
 namespace
 {
-  class CudaBob : public GenericVideoFilter
+  class CudaBob : public TokenFilter
   {
-    PClip _cpu;
     VideoInfo _src_vi;
     GpuInput _src;
-    MvCudaFrameFormat _out_fmt = {};
-    bool _ok = false;
     unsigned long long _prog[2][3] = {}; // [0]: bottom fields (subrange_top -0.25), [1]: top fields (+0.25)
-    unsigned long long _producer = 0;
 
-    // the token of output frame n; 0 on success
-    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
+    int props_frame(int n) override { return n >> 1; }
+
+    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h) override
     {
       const bool top = child->GetParity(n >> 1) ^ ((n & 1) != 0); // SeparateFields::GetParity
       const GpuFrame src = _src.get(n >> 1, env);
       const int start = top ? 0 : 1; // the bottom field starts at row 1 (SeparateFields: Subframe offset one pitch)
       const int row_start[3] = { start, start, start }, row_step[3] = { 2, 2, 2 };
       return run_inputs(&src, 1, env, [&](const unsigned long long *tok) {
-        return CudaLib::get().resample_v(_prog[top ? 1 : 0], tok[0], row_start, row_step, &_out_fmt, _producer, n, &h);
+        return CudaLib::get().resample_v(_prog[top ? 1 : 0], tok[0], row_start, row_step, &_fmt, _producer, n, &h);
       });
-    }
-
-    static int regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
-    {
-      CudaBob *self = static_cast<CudaBob *>(user);
-      if (self->make(frame, static_cast<IScriptEnvironment *>(env), *out) == 0)
-        return 0;
-      return cpu_regen(self->_cpu, frame, self->vi, self->_out_fmt, self->_producer, env, out); // as GetFrame
     }
 
   public:
     CudaBob(PClip c, double b, double cc, int height, IScriptEnvironment *env)
-      : GenericVideoFilter(c), _src(child, env), _src_vi(c->GetVideoInfo())
+      : TokenFilter(c, "CudaBob"), _src(child, env), _src_vi(c->GetVideoInfo())
     {
       AVSValue args[4] = { cpu_input(c, env), b, cc, height };
       const char *names[4] = { nullptr, "b", "c", "height" };
@@ -51,7 +40,7 @@ namespace
       vi = _cpu->GetVideoInfo();
 
       CudaLib &lib = CudaLib::get();
-      _ok = lib.ok && !_src_vi.IsFieldBased() && _src.fmt_ok && make_format(vi, _out_fmt);
+      _ok = lib.ok && !_src_vi.IsFieldBased() && _src.fmt_ok && make_format(vi, _fmt);
       if (_ok)
       {
         const MitchellNetravaliKernel kernel(b, cc);
@@ -73,35 +62,22 @@ namespace
       }
       _ok = gpu_decide("CudaBob", "Bob", _ok,
         _src_vi.IsFieldBased() ? "field-based clips are not supported" : "only planar Y / YUV 8 to 16 bit, 4:2:0 / 4:2:2 / 4:4:0 / 4:4:4", env);
-      if (_ok)
-        _producer = add_producer(&CudaBob::regen, this, env);
+      start(env);
     }
 
     ~CudaBob()
     {
+      stop();
       CudaLib &lib = CudaLib::get();
-      if (_producer)
-        lib.producer_unregister(_producer);
       for (auto &t : _prog)
         for (unsigned long long p : t)
           if (p)
             lib.resample_program_free(p);
     }
 
-    PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
-    {
-      return token_or_cpu("CudaBob", _ok, _cpu, child, vi, _out_fmt, _producer, n, env,
-        [&](MvCudaTokenHeader &h) { return make(n, env, h); }, n >> 1);
-    }
-
     bool __stdcall GetParity(int n) override
     {
       return _cpu->GetParity(n);
-    }
-
-    int __stdcall SetCacheHints(int cachehints, int frame_range) override
-    {
-      return cachehints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0;
     }
   };
 }

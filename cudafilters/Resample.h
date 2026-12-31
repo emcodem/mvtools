@@ -1,4 +1,4 @@
-// AviSynth+ resampling programs on the host (integer form), for the GPU resamplers of mvtools_cuda.dll.
+// AviSynth+ resampling programs on the host (integer form), for the GPU resamplers of mvtools_gpu.dll.
 // Ported from AviSynth+ 3.7.5 (avs_core\filters\resample_functions.cpp: ResamplingFunction::GetResamplingProgram and the
 // filter kernels; resample.cpp: resize_prepare_coeffs, GetCenterShiftForResizers), GPL v2 or later, Copyright 2002 Ben
 // Rudiak-Gould et al. and the AviSynth+ authors. Only the allocation was changed (std::vector instead of env->Allocate);

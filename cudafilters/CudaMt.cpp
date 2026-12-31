@@ -13,18 +13,14 @@ using namespace cf;
 
 namespace
 {
-  class CudaMtOp : public GenericVideoFilter
+  class CudaMtOp : public TokenFilter
   {
-    PClip _cpu;
     GpuInput _a, _b, _c;
-    MvCudaFrameFormat _fmt = {};
-    bool _ok = false;
     int _op[3] = { MVCUDA_MT_COPY_A, MVCUDA_MT_COPY_A, MVCUDA_MT_COPY_A };
-    unsigned long long _lut = 0, _producer = 0;
+    unsigned long long _lut = 0;
     int _p1 = 0, _p2 = 0;
-    const char *_who; // the filter's name
 
-    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h)
+    int make(int n, IScriptEnvironment *env, MvCudaTokenHeader &h) override
     {
       const GpuFrame in[3] = { _a.get(n, env), _b.get(n, env), _c.get(n, env) };
       return run_inputs(in, 3, env, [&](const unsigned long long *tok) {
@@ -32,20 +28,13 @@ namespace
       });
     }
 
-    static int regen(void *user, int frame, void *env, MvCudaTokenHeader *out)
-    {
-      CudaMtOp *self = static_cast<CudaMtOp *>(user);
-      if (self->make(frame, static_cast<IScriptEnvironment *>(env), *out) == 0)
-        return 0;
-      return cpu_regen(self->_cpu, frame, self->vi, self->_fmt, self->_producer, env, out); // as GetFrame
-    }
-
   public:
     // op: the operation of a processed plane; modes: masktools Y / U / V; cpu: the CPU filter (same arguments)
     CudaMtOp(PClip a, PClip b, PClip c, int op, const int modes[3], PClip cpu, unsigned long long lut, int p1, int p2, const char *who,
       const char *cpu_name, IScriptEnvironment *env)
-      : GenericVideoFilter(a), _a(child, env), _cpu(cpu), _b(b, env), _c(c, env), _lut(lut), _p1(p1), _p2(p2), _who(who)
+      : TokenFilter(a, who), _a(child, env), _b(b, env), _c(c, env), _lut(lut), _p1(p1), _p2(p2)
     {
+      _cpu = cpu;
       vi = _cpu->GetVideoInfo();
       CudaLib &lib = CudaLib::get();
       // masktools takes clips of another size or depth, the GPU does not
@@ -64,27 +53,14 @@ namespace
                                 "CudaExpand / CudaInpand only mode vertical; CudaClamp over- / undershoot 0..255; CudaLutxy 8 or 10 bit; "
                                 "all clips in one format)"
                               : "only planar Y / YUV 8 to 16 bit", env);
-      if (_ok)
-        _producer = add_producer(&CudaMtOp::regen, this, env);
+      start(env);
     }
 
     ~CudaMtOp()
     {
-      if (_producer)
-        CudaLib::get().producer_unregister(_producer);
+      stop();
       if (_lut)
         CudaLib::get().lut2_free(_lut);
-    }
-
-    PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment *env) override
-    {
-      return token_or_cpu(_who, _ok, _cpu, child, vi, _fmt, _producer, n, env,
-        [&](MvCudaTokenHeader &h) { return make(n, env, h); });
-    }
-
-    int __stdcall SetCacheHints(int cachehints, int frame_range) override
-    {
-      return cachehints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0;
     }
   };
 
