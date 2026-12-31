@@ -38,7 +38,6 @@ namespace mvc16
 #include <mutex>
 #include <string>
 #include <thread>
-#include "mvc_slang_prelude_search.h"
 #include "mvg_g1name.h"
 
 #include <algorithm>

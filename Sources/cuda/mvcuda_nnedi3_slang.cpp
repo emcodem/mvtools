@@ -5,7 +5,6 @@
 #include <cstdint>
 
 #include "mvg.h"
-#include "mvc_slang_prelude_nnedi3.h"
 
 namespace mvc_slang_nn
 {

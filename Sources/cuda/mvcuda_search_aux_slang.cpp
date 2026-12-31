@@ -2,7 +2,6 @@
 #include "mvcuda_search_slang.h"
 
 #include "mvg.h"
-#include "mvc_slang_prelude_search.h"
 
 namespace mvc_slang_search
 {

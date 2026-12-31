@@ -3,7 +3,6 @@
 #include "mvcuda_bm3d_slang.h"
 
 #include "mvg.h"
-#include "mvc_slang_prelude_bm3d2.h"
 
 namespace mvc_slang_bm3d
 {
