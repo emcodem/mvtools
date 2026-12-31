@@ -300,7 +300,7 @@ MVCUDA_API int mvcuda_nvof_token(const MvCudaSuperParams *sp, const MvCudaNvofPa
 // 1 when NVOFA can be used (device present, nvofapi64.dll of the driver loaded, a session can be made), else 0.
 MVCUDA_API int mvcuda_nvof_available(void);
 
-// ---- vectors from the video encoder's motion estimation (nvencmv's CudaNVENCAnalyse, API 33), see mvcuda_nvenc_vec.inl --
+// ---- vectors from the video encoder's motion estimation (nvencmv's CudaNVENCAnalyse, API 33), see mvcuda_nvenc_vec.cpp --
 // NOT MAnalyse's search and not bit-exact with any CPU code. Per call: one or more grey pictures per frame (luma, or
 // three colour channels), NVENC ME-only runs on them (8x8 grid, quarter pel), per grid cell the candidate with the lowest
 // cost (SAD + optional smoothness / consistency terms), then per block the median of the cells under it at 1/pel pixel,

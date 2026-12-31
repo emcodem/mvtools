@@ -40,11 +40,9 @@ static inline short2 make_short2(short x, short y)
 
 namespace
 {
-  typedef mvc_pix pix;
-
   struct NvPlanes
   {
-    const pix *p[3];   // integer-pel plane of the super frame (padded)
+    const void *p[3];   // integer-pel plane of the super frame (padded)
     int ew[3], hpad[3], vpad[3];
   };
 
@@ -70,8 +68,8 @@ namespace
   {
     int n_blk_x, n_blk_y, bs_x, bs_y, ov_x, ov_y, cw, ch, log_x_uv, log_y_uv;
     int pel, log_pel, ext_w, ext_h, ew[3], hpad[3], vpad[3];
-    const pix *src[3];
-    const pix *ref[3][4];
+    const void *src[3];
+    const void *ref[3][4];
     int has_chroma, chroma_scale, cs, s, gw, gh;
     const short2 *sel;
     int *vec; // (vx, vy, sad) per block
@@ -91,7 +89,7 @@ namespace
     std::memset(&o, 0, sizeof o);
     for (int p = 0; p < np; p++)
     {
-      o.p[p] = (const pix *)s.pl[p].sub[0];
+      o.p[p] = s.pl[p].sub[0];
       o.ew[p] = s.pl[p].d.ew;
       o.hpad[p] = s.pl[p].d.hpad;
       o.vpad[p] = s.pl[p].d.vpad;
@@ -138,6 +136,7 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
     || ep->blk_x < 1 || ep->blk_y < 1 || ep->blk_x > 64 || ep->blk_y > 64 || ep->channels < 0 || ep->channels > 2 || ep->hints < 0
     || ep->hints > 4 || ep->qp > 51 || ep->fresh < 0 || ep->fresh > 2 || (ep->fb_penalty && !ep->swap))
     return -4;
+  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
   const int nblk = ep->n_blk_x * ep->n_blk_y, words = 3 + 3 * nblk;
   if (payload_words < words)
     return -4;
@@ -174,10 +173,10 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
   mvc_hw::EncLease lease;
   if (mvc_hw::nvenc_begin(cfg.width, cfg.height, nch, lease, err))
   {
-    static bool told = false;
-    if (!told)
+    static bool told[2] = {}; // once per sample size
+    if (!told[bps - 1])
       fprintf(stderr, "mvcuda nvenc: %s\n", err.c_str());
-    told = true;
+    told[bps - 1] = true;
     return MVCUDA_NEEDS_CPU;
   }
   struct Rel
@@ -244,7 +243,7 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
       planes_of(f ? *s_ref : *s_src, has_chroma ? 3 : 1, pp.s);
       for (int k = 0; k < nch; k++)
         pp.dst[k] = lease.pic[f * nch + k];
-      NV_CHECK(mvc_slang_nvhw::nv_pic(pp, (int)sizeof(pix), st));
+      NV_CHECK(mvc_slang_nvhw::nv_pic(pp, bps, st));
     }
     return 0;
   });
@@ -322,7 +321,7 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
     const int eh0 = s_ref->pl[0].d.eh, eh1 = has_chroma ? s_ref->pl[1].d.eh : 0;
     a.eh0 = eh0;
     a.eh1 = eh1;
-    NV_CHECK(mvc_slang_nvhw::nv_select(a, (int)sizeof(pix), st));
+    NV_CHECK(mvc_slang_nvhw::nv_select(a, bps, st));
     mvc_nvhw::BlkGeo k = {};
     mvc_nvhw::BlkPlanes kpl = {};
     mvc_nvhw::NvCellParams kc = {};
@@ -343,9 +342,9 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
     for (int p = 0; p < (has_chroma ? 3 : 1); p++)
     {
       const mvc::DevPlane &dr = s_ref->pl[p];
-      kpl.src[p] = (const pix *)s_src->pl[p].sub[0];
+      kpl.src[p] = s_src->pl[p].sub[0];
       for (int i = 0; i < 4; i++)
-        kpl.ref[p][i] = (const pix *)dr.sub[i < dr.nsub ? i : 0];
+        kpl.ref[p][i] = dr.sub[i < dr.nsub ? i : 0];
       k.ew[p] = dr.d.ew;
       k.hpad[p] = dr.d.hpad;
       k.vpad[p] = dr.d.vpad;
@@ -357,7 +356,7 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
     kc.gw = gw;
     kc.gh = gh;
     kc.sel = d_sel;
-    NV_CHECK(mvc_slang_nvhw::nv_blocks(k, kpl, kc, (int)sizeof(pix), d_vec, st));
+    NV_CHECK(mvc_slang_nvhw::nv_blocks(k, kpl, kc, bps, d_vec, st));
     NV_CHECK(cudaMemcpyAsync(h_vec, d_vec, vec_bytes, cudaMemcpyDeviceToHost, st));
     if (h_stats)
       NV_CHECK(cudaMemcpyAsync(h_stats, d_stats, 64 * sizeof(int), cudaMemcpyDeviceToHost, st));
@@ -380,7 +379,7 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
   return 0;
 }
 
-extern "C" int MVC_API(mvcuda_nvenc_token)(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, unsigned long long src_token,
+extern "C" int mvcuda_nvenc_token(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, unsigned long long src_token,
   unsigned long long ref_token, const short *hints, int *payload, int payload_words, short *grid_out, int grid_words, long long *stats)
 {
   if (!sp || !ep || !payload)
@@ -390,7 +389,8 @@ extern "C" int MVC_API(mvcuda_nvenc_token)(const MvCudaSuperParams *sp, const Mv
   auto fs = mvc::frame_get(src_token), fr = mvc::frame_get(ref_token);
   if (!fs || !fr)
     return MVCUDA_TOKEN_GONE;
-  if (!mvc::super_fits(*fs, *sp, (int)sizeof(mvc_pix)) || !mvc::super_fits(*fr, *sp, (int)sizeof(mvc_pix)))
+  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
+  if (!mvc::super_fits(*fs, *sp, bps) || !mvc::super_fits(*fr, *sp, bps))
     return -4;
   return nvenc_dev(sp, ep, fs, fr, hints, payload, payload_words, grid_out, grid_words, stats);
 }
