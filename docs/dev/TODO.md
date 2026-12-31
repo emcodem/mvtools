@@ -290,6 +290,8 @@ Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Nex
   now destroyed by their release). Contract question: wait for running calls, or document "close only when idle".
 - SplatFps code duplication (not a bug, both agree today): the backward-set selection exists on the CPU and the GPU
   side, and the candidate-sets -> fields tail exists three times. Merge in its own clean-up commit with the stage tests.
+- Two different copies of the GPU library in one process (cudafilters and mvtools2 loaded from different folders): seen
+  to hang instead of failing cleanly with the former CUDA library; not checked again with mvtools_gpu.
 - Upstream's `mvtools.vcxproj` builds mvtools2.dll but is not part of any test run; CMake stays the tested build.
 - Not tested: Clang, aarch64.
 

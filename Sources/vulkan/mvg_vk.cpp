@@ -3986,7 +3986,6 @@ cudaError_t cudaGetDevice(int *device)
   *device = 0;
   return cudaSuccess;
 }
-cudaError_t cudaSetDeviceFlags(unsigned) { return cudaSuccess; }
 
 cudaError_t cudaDeviceGetAttribute(int *v, cudaDeviceAttr a, int)
 {
