@@ -33,11 +33,13 @@ namespace mvc
       unsigned long long used_at; // g_put_bytes at the last put / lookup (reuse distance, budget_on_miss)
       unsigned long long key;     // frame_key (g_latest)
       unsigned long long ukey;    // upload key (g_keyed), 0 = none
+      bool read;                  // looked up at least once since it was put
     };
 
     std::mutex g_mutex;
     std::unordered_map<unsigned long long, Slot> g_frames;
     std::list<unsigned long long> g_lru;     // front = most recently used
+    size_t g_unread_bytes = 0; // pictures of the registered frames nobody has read yet (Slot::read)
     size_t g_bytes = 0;
     struct Pin
     {
@@ -1066,7 +1068,8 @@ namespace mvc
       g_lru.push_front(token);
       g_put_bytes += fr->bytes;
       const unsigned long long key = frame_key(producer, frame);
-      g_frames[token] = Slot{ fr, g_lru.begin(), g_put_bytes, key, 0 };
+      g_frames[token] = Slot{ fr, g_lru.begin(), g_put_bytes, key, 0, false };
+      g_unread_bytes += fr->bytes;
       if (key)
         (*g_latest)[key] = token;
       g_bytes += fr->bytes;
@@ -1076,10 +1079,25 @@ namespace mvc
       const size_t whole = budget(), cap = std::max(whole / 4, whole - std::min(whole, g_ref_bytes));
       while (g_bytes > cap && g_lru.size() > 1)
       {
-        const unsigned long long victim = g_lru.back();
+        // Frames nobody has read yet wait for their reader (behind a thread pool for many frames): the oldest frame that
+        // was read goes first, unread ones only when they hold more than half of the budget or nothing else is left
+        auto lv = std::prev(g_lru.end());
+        if (g_unread_bytes <= whole / 2)
+          for (auto l = lv; l != g_lru.begin(); --l)
+          {
+            const auto s = g_frames.find(*l);
+            if (s == g_frames.end() || s->second.read)
+            {
+              lv = l;
+              break;
+            }
+          }
+        const unsigned long long victim = *lv;
         auto it = g_frames.find(victim);
         if (it != g_frames.end())
         {
+          if (!it->second.read)
+            g_unread_bytes -= it->second.fr->bytes;
           g_bytes -= it->second.fr->bytes + it->second.fr->extra_acct;
           it->second.fr->extra_acct = 0;
           if (it->second.fr->refs > 0)
@@ -1097,7 +1115,7 @@ namespace mvc
           evicted.push_back(it->second.fr);
           g_frames.erase(it); // the memory goes back to the pool when the last holder lets go
         }
-        g_lru.pop_back();
+        g_lru.erase(lv);
         g_stats.evictions++;
       }
     }
@@ -1118,6 +1136,18 @@ namespace mvc
     out.producer = producer;
     out.frame = frame;
     out.format = fr->f;
+  }
+
+  namespace
+  {
+    void mark_read(Slot &s) // under g_mutex
+    {
+      if (!s.read)
+      {
+        s.read = true;
+        g_unread_bytes -= s.fr->bytes;
+      }
+    }
   }
 
   std::shared_ptr<DevFrame> frame_get(unsigned long long token)
@@ -1144,6 +1174,7 @@ namespace mvc
           {
             g_lru.splice(g_lru.begin(), g_lru, nw->second.lru);
             nw->second.used_at = g_put_bytes;
+            mark_read(nw->second);
             g_stats.redirects++;
             return nw->second.fr;
           }
@@ -1158,6 +1189,7 @@ namespace mvc
     if (t_regen_depth == 0)
       budget_on_hit(g_put_bytes - it->second.used_at);
     it->second.used_at = g_put_bytes;
+    mark_read(it->second);
     return it->second.fr;
   }
 
@@ -1369,6 +1401,7 @@ extern "C" int mvcuda_frame_upload_keyed(const MvCudaFrameFormat *f, const void 
         if (mvc::t_regen_depth == 0)
           mvc::budget_on_hit(mvc::g_put_bytes - it->second.used_at);
         it->second.used_at = mvc::g_put_bytes;
+        mvc::mark_read(it->second);
         mvc::Held &hold = mvc::t_held[mvc::t_held_pos++ % mvc::HOLDS];
         hold.token = kt->second;
         hold.fr = it->second.fr;
