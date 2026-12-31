@@ -57,12 +57,12 @@ namespace mvc
     pr.edge_x = pr.edge_y = 0;
     DevPlane rpl[MVCUDA_MAX_LEVELS * 3];
     DevPlane *const bp = edge ? rpl : out.pl; // the planes the build writes
-    // every plane of every level in one pooled buffer, each plane at a 256-byte aligned offset
+    // every plane of every level in one pooled buffer, each plane at a 256-byte aligned offset; level by level, so the
+    // offsets of a level do not depend on the number of levels (a search can pair supers with different level counts)
     size_t off[MVCUDA_MAX_LEVELS * 3][MVCUDA_MAX_SUB] = {};
     size_t roff[MVCUDA_MAX_LEVELS * 3][MVCUDA_MAX_SUB] = {};
     size_t total = 0;
     for (int plane = 0; plane < nplanes; plane++)
-    {
       for (int l = 1; l < p.levels; l++)
       {
         MvCudaPlaneDims d, s;
@@ -74,7 +74,8 @@ namespace mvc
         if (d.w < 1 || d.h < 1)
           return -4;
       }
-      for (int l = 0; l < p.levels; l++)
+    for (int l = 0; l < p.levels; l++)
+      for (int plane = 0; plane < nplanes; plane++)
       {
         DevPlane &dp = out.pl[l * 3 + plane];
         plane_dims(p, l, plane, dp.d);
@@ -85,7 +86,6 @@ namespace mvc
           total += ((size_t)dp.d.ew * dp.d.eh * bps + 255) & ~(size_t)255;
         }
       }
-    }
     if (edge)
       for (int plane = 0; plane < nplanes; plane++)
         for (int l = 0; l < p.levels; l++)

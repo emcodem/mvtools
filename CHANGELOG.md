@@ -28,6 +28,9 @@ Change log
   - Add: Vulkan: GPUs without atomic addition of 32-bit floats (AMD RX 5000 / 6000, graphics of Ryzen 7000 desktop
     processors) are no longer refused. All filters run on them except CudaBM3D and CudaMDegrain3D (error at creation).
     Tested on an integrated Radeon (RDNA2) only.
+  - Fix: CudaMAnalyseP: two or more calls with different level counts (other blksize, overlap or levels) on one super clip
+    or on super clips of the same picture stopped with "the GPU search of frame ... failed" (with chroma=true or pel=4).
+    Since the release of 2026-12-08.
   - Fix: Vulkan: AMD GPUs: a workaround for wrong results and hangs of the motion search. On one AMD driver 8-bit writes to
     GPU memory were lost and one barrier was observed not to be enough in the step that makes the global vector; the
     kernels now write in another form and use two barriers there. AMD only: nothing changes on other GPUs. Confirmed on
