@@ -80,7 +80,7 @@ namespace mvc_slang_flow
     mvg::dispatch(MVG_KERNEL(k_fl_occ_pack), g, b, st, a);
   }
 
-  // the Slang structs FlowArgs / UpGeo / MatArgs, field by field
+  // the Slang structs FlowArgs / UpGeo, field by field
   struct UpGeoArg { int new_w, new_h, old_w; };
   // SimpleResize's tables of one direction: source position of output sample i, block centre aligned,
   // (i + 0.5) * oldsize / newsize - 0.5 in double, the edge samples held; index, next index, float weight of the next
@@ -120,7 +120,6 @@ namespace mvc_slang_flow
     UpGeoArg geo;
     int real_w, real_h;
   };
-  struct MatArg { UpGeoArg geo; int real_w, real_h, lp, pitch; };
 
   // the sub-planes of one side: one buffer parameter at pel 1, else one buffer table (4 or 16 entries)
   template <class T> static void add_subs(mvg::Args &a, const void *const *s, int pel, const char *one, const char *tab)
@@ -179,26 +178,5 @@ namespace mvc_slang_flow
     const mvg::Kernel k8[3] = { MVG_KERNEL(k_fl_flow1_u8), MVG_KERNEL(k_fl_flow2_u8), MVG_KERNEL(k_fl_flow4_u8) };
     const int ki = l.pel == 1 ? 0 : l.pel == 2 ? 1 : 2;
     return mvg::dispatch(esize == 2 ? k16[ki] : k8[ki], g, b, st, a) == cudaSuccess;
-  }
-
-  void mat_vec(dim3 g, dim3 b, cudaStream_t st, const void *tmp, const short *small, int new_w, int new_h, int old_w,
-    int old_h, int real_w, int real_h, int lp, int pitch, short *out, bool is_x)
-  {
-    mvg::Args a;
-    a.ro("sm", (const int16_t *)tmp).val("os", eoff(tmp, small))
-      .val("m", MatArg{ UpGeoArg{ new_w, new_h, old_w }, real_w, real_h, lp, pitch })
-      .ro("rt", resize_table(new_w, new_h, old_w, old_h)).rw("out", (int16_t *)out)
-      .val("is_x", is_x ? 1 : 0);
-    mvg::dispatch(MVG_KERNEL(k_fl_mat_vec), g, b, st, a);
-  }
-
-  void mat_mask(dim3 g, dim3 b, cudaStream_t st, const void *tmp, const unsigned char *small, int new_w, int new_h,
-    int old_w, int old_h, int real_w, int real_h, int lp, int pitch, unsigned char *out)
-  {
-    mvg::Args a;
-    a.ro("mk", (const uint8_t *)tmp).val("om", eoff(tmp, small))
-      .val("m", MatArg{ UpGeoArg{ new_w, new_h, old_w }, real_w, real_h, lp, pitch })
-      .ro("rt", resize_table(new_w, new_h, old_w, old_h)).rw("out", (uint8_t *)out);
-    mvg::dispatch(MVG_KERNEL(k_fl_mat_mask), g, b, st, a);
   }
 }

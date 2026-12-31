@@ -103,11 +103,6 @@ extern "C" unsigned long long mvcuda_lut2_create_bits(const void *luma, const vo
   return h;
 }
 
-extern "C" unsigned long long mvcuda_lut2_create(const unsigned char *table)
-{
-  return mvcuda_lut2_create_bits(table, table, 8);
-}
-
 extern "C" void mvcuda_lut2_free(unsigned long long lut)
 {
   std::lock_guard<std::mutex> lk(g_lut_mutex);

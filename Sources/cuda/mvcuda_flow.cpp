@@ -11,8 +11,7 @@
 //      the fly instead of being materialised: 10 arrays of frame size would cost about 220 MB per frame) and the
 //      FlowInterExtra blend, reading the reference frames through the pel-interleaved "finest" layout (MVFinest: sample (X, Y) of the finest plane is
 //      sub-plane (Y mod pel) * pel + (X mod pel) at (X / pel, Y / pel))
-// The kernels are written in Slang (Sources/slang/flow.slang, launchers in mvcuda_flow_slang.cpp); they can also
-// materialise the full-size arrays for the golden-data tests (dbg slots in the header).
+// The kernels are written in Slang (Sources/slang/flow.slang, launchers in mvcuda_flow_slang.cpp).
 
 #include "mvcuda_internal.h"
 #include "mvcuda_flow_slang.h"
@@ -44,20 +43,17 @@ namespace
       l++;
     return l;
   }
-
-  int align16(int v) { return (v + 15) & ~15; }
 }
 
-// One interpolated frame from two device frames (left / right picture): a new device frame (out), or with host_dst the
-// picture in host memory. Issued by the submitter on a leased stream ordered after the work that made the pictures
-// (leased_call), not on the pipeline stream: there it would wait for every upload queued before it. The super frames are
-// kept with the pictures (frame_super); the vector fields go up and the picture comes back through pinned memory.
+// One interpolated frame from two device frames (left / right picture): a new device frame (out). Issued by the submitter
+// on a leased stream ordered after the work that made the pictures (leased_call), not on the pipeline stream: there it
+// would wait for every upload queued before it. The super frames are kept with the pictures (frame_super); the vector
+// fields go up through pinned memory.
 static int flow_dev(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, const std::shared_ptr<mvc::DevFrame> &fl,
   const std::shared_ptr<mvc::DevFrame> &fr, const int *vec_b, const int *vec_f, const int *vec_bb, const int *vec_ff,
-  void *const dbg[MVCUDA_FLOW_DEBUG_SLOTS], unsigned long long producer, int frame, MvCudaTokenHeader *out,
-  void *const host_dst[3] = nullptr, const int host_pitch[3] = nullptr)
+  unsigned long long producer, int frame, MvCudaTokenHeader *out)
 {
-  if (!sp || !fp || !fl || !fr || !vec_b || !vec_f || !vec_bb || !vec_ff || (!out && !host_dst))
+  if (!sp || !fp || !fl || !fr || !vec_b || !vec_f || !vec_bb || !vec_ff || !out)
     return -4;
   if (fp->mode != 2 || sp->levels != 1 || !sp->chroma || fp->time256 < 1 || fp->time256 > 255 || fp->width != sp->width
     || fp->height != sp->height || (sp->pel != 1 && sp->pel != 2 && sp->pel != 4))
@@ -111,14 +107,13 @@ static int flow_dev(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, con
     }
     d_acc = (int *)(d_tmp + o);
   }
-  // pinned staging: the 4 vector fields on the way up, the picture (host output) on the way back
-  const size_t stage_bytes = host_dst && dst->bytes > vecs_bytes ? dst->bytes : vecs_bytes;
-  unsigned char *pin = (unsigned char *)mvc::pin_alloc(stage_bytes);
+  // pinned staging of the 4 vector fields on the way up
+  unsigned char *pin = (unsigned char *)mvc::pin_alloc(vecs_bytes);
   std::vector<unsigned char> pageable;
   unsigned char *stage = pin;
   if (!stage)
   {
-    pageable.resize(stage_bytes);
+    pageable.resize(vecs_bytes);
     stage = pageable.data();
   }
   const int *fields[4] = { vec_b, vec_f, vec_bb, vec_ff };
@@ -204,108 +199,15 @@ static int flow_dev(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, con
     }
     if (cudaGetLastError() != cudaSuccess)
       return -2;
-
-    // optional debug arrays (tests only: pageable copies, waited for here)
-    if (dbg)
-    {
-      for (int k = 0; k < 4; k++)
-      {
-        if (dbg[k])
-          cudaMemcpyAsync(dbg[k], d_svx[0][k], small_bytes, cudaMemcpyDeviceToHost, st);
-        if (dbg[4 + k])
-          cudaMemcpyAsync(dbg[4 + k], d_svy[0][k], small_bytes, cudaMemcpyDeviceToHost, st);
-      }
-      for (int m = 0; m < 2; m++)
-        if (dbg[8 + m])
-          cudaMemcpyAsync(dbg[8 + m], d_smask[m], mask_bytes, cudaMemcpyDeviceToHost, st);
-      for (int kind = 0; kind <= distinct; kind++)
-      {
-        const int base = 10 + 10 * kind;
-        const UpGeo &mg = geo[kind];
-        const int pitch = align16(mg.new_w);
-        const size_t full_el = (size_t)pitch * mg.new_h;
-        short *d_full = nullptr;
-        unsigned char *d_fullm = nullptr;
-        if (cudaMalloc(&d_full, full_el * sizeof(short)) != cudaSuccess || cudaMalloc(&d_fullm, full_el) != cudaSuccess)
-        {
-          cudaFree(d_full);
-          return -2;
-        }
-        const dim3 blk(32, 8), grd((geo[kind].new_w + 31) / 32, (geo[kind].new_h + 7) / 8);
-        // slot order within a kind: vxB vyB vxF vyF maskB maskF vxBB vyBB vxFF vyFF
-        const int slot_vx[4] = { 0, 2, 6, 8 }, slot_vy[4] = { 1, 3, 7, 9 };
-        for (int k = 0; k < 4; k++)
-        {
-          if (dbg[base + slot_vx[k]])
-          {
-            cudaMemsetAsync(d_full, 0, full_el * sizeof(short), st);
-            mvc_slang_flow::mat_vec(grd, blk, st, d_tmp, d_svx[kind][k], mg.new_w, mg.new_h, mg.old_w, mg.old_h, uw[kind],
-              uh[kind], lp, pitch, d_full, true);
-            cudaMemcpyAsync(dbg[base + slot_vx[k]], d_full, full_el * sizeof(short), cudaMemcpyDeviceToHost, st);
-            cudaStreamSynchronize(st);
-          }
-          if (dbg[base + slot_vy[k]])
-          {
-            cudaMemsetAsync(d_full, 0, full_el * sizeof(short), st);
-            mvc_slang_flow::mat_vec(grd, blk, st, d_tmp, d_svy[kind][k], mg.new_w, mg.new_h, mg.old_w, mg.old_h, uw[kind],
-              uh[kind], lp, pitch, d_full, false);
-            cudaMemcpyAsync(dbg[base + slot_vy[k]], d_full, full_el * sizeof(short), cudaMemcpyDeviceToHost, st);
-            cudaStreamSynchronize(st);
-          }
-        }
-        for (int m = 0; m < 2; m++)
-          if (dbg[base + 4 + m])
-          {
-            cudaMemsetAsync(d_fullm, 0, full_el, st);
-            mvc_slang_flow::mat_mask(grd, blk, st, d_tmp, d_smask[m], mg.new_w, mg.new_h, mg.old_w, mg.old_h, uw[kind],
-              uh[kind], lp, pitch, d_fullm);
-            cudaMemcpyAsync(dbg[base + 4 + m], d_fullm, full_el, cudaMemcpyDeviceToHost, st);
-            cudaStreamSynchronize(st);
-          }
-        cudaStreamSynchronize(st);
-        cudaFree(d_full);
-        cudaFree(d_fullm);
-      }
-      if (cudaStreamSynchronize(st) != cudaSuccess)
-        return -2;
-    }
-    // host output: the whole frame buffer back in one copy
-    if (host_dst && cudaMemcpyAsync(stage, dst->plane[0], dst->bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess)
-      return -2;
     return 0;
   });
   // leased_call has waited for the stream in every case
   mvc::dev_free(d_tmp, tmp_bytes);
-  if (!rc && host_dst)
-    for (int p = 0; p < dst->f.planes; p++)
-    {
-      const unsigned char *s = stage + ((unsigned char *)dst->plane[p] - (unsigned char *)dst->plane[0]);
-      for (int y = 0; y < dst->h[p]; y++)
-        std::memcpy((unsigned char *)host_dst[p] + (size_t)y * host_pitch[p], s + y * dst->pitch[p], dst->pitch[p]);
-    }
-  mvc::pin_free(pin, stage_bytes);
-  if (rc || host_dst)
+  mvc::pin_free(pin, vecs_bytes);
+  if (rc)
     return rc;
   mvc::frame_put(dst, producer, frame, *out);
   return 0;
-}
-
-extern "C" int mvcuda_flow_host(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, const void *const src_raw[3],
-  const int src_pitch_bytes[3], const void *const ref_raw[3], const int ref_pitch_bytes[3], const int *vec_b,
-  const int *vec_f, const int *vec_bb, const int *vec_ff, void *const dst[3], const int dst_pitch_bytes[3],
-  void *const dbg[MVCUDA_FLOW_DEBUG_SLOTS])
-{
-  if (!sp || !fp || !src_raw || !ref_raw || !src_pitch_bytes || !ref_pitch_bytes || !dst || !dst_pitch_bytes)
-    return -4;
-  if (!mvc::use_device())
-    return -1;
-  // test entry point: both pictures uploaded, the result downloaded
-  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
-  auto fl = mvc::upload_picture(*sp, bps, src_raw, src_pitch_bytes);
-  auto fr = mvc::upload_picture(*sp, bps, ref_raw, ref_pitch_bytes);
-  if (!fl || !fr)
-    return -4;
-  return flow_dev(sp, fp, fl, fr, vec_b, vec_f, vec_bb, vec_ff, dbg, 0, 0, nullptr, dst, dst_pitch_bytes);
 }
 
 extern "C" int mvcuda_flow_token(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, unsigned long long left,
@@ -319,22 +221,5 @@ extern "C" int mvcuda_flow_token(const MvCudaSuperParams *sp, const MvCudaFlowPa
   auto fl = mvc::frame_get(left), fr = mvc::frame_get(right);
   if (!fl || !fr)
     return MVCUDA_TOKEN_GONE;
-  return flow_dev(sp, fp, fl, fr, vec_b, vec_f, vec_bb, vec_ff, nullptr, producer, frame, out);
-}
-
-extern "C" int mvcuda_flow_token_host(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, unsigned long long left,
-  unsigned long long right, const int *vec_b, const int *vec_f, const int *vec_bb, const int *vec_ff, void *const dst[3],
-  const int dst_pitch_bytes[3])
-{
-  if (!sp || !fp || !dst || !dst_pitch_bytes)
-    return -4;
-  if (!mvc::use_device())
-    return -1;
-  auto fl = mvc::frame_get(left), fr = mvc::frame_get(right);
-  if (!fl || !fr)
-    return MVCUDA_TOKEN_GONE;
-  for (int p = 0; p < fl->f.planes; p++)
-    if (!dst[p] || dst_pitch_bytes[p] < (int)fl->pitch[p])
-      return -4;
-  return flow_dev(sp, fp, fl, fr, vec_b, vec_f, vec_bb, vec_ff, nullptr, 0, 0, nullptr, dst, dst_pitch_bytes);
+  return flow_dev(sp, fp, fl, fr, vec_b, vec_f, vec_bb, vec_ff, producer, frame, out);
 }

@@ -21,7 +21,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 49
+#define MVCUDA_API_VERSION 50
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -132,16 +132,10 @@ typedef struct
   int search_type;                        // SearchType.h value (1, 2, 4, 8, 16, 32, 64, 128); 0 = exhaustive. search_radius is its parameter
 } MvCudaRecalcParams;
 
-// Recalculates the vectors of one frame on the GPU. The super frames (level 0, chroma, pel 1 or 2) are built from the
-// raw planes of the source and the reference frame (host memory, as for mvcuda_super_host). old_vectors and
-// out_vectors are the (vx, vy, sad) int triples of the old and the new vector plane, block by block.
-// Returns like mvcuda_super_host. Test entry point (uploads both pictures); filters use mvcuda_recalc_token.
-MVCUDA_API int mvcuda_recalc_host(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp, const void *const src[3],
-  const int src_pitch_bytes[3], const void *const ref[3], const int ref_pitch_bytes[3], const int *old_vectors,
-  int *out_vectors);
-
-// The same with the pictures as device frames (tokens): the super frames are kept with them (made on first use).
-// MVCUDA_TOKEN_GONE when a token was evicted (API 16).
+// Recalculates the vectors of one frame on the GPU. The source and the reference picture are device frames (tokens);
+// their super frames (level 0, chroma, pel 1 or 2) are kept with them (made on first use). old_vectors and out_vectors
+// are the (vx, vy, sad) int triples of the old and the new vector plane, block by block.
+// Returns like mvcuda_super_host, or MVCUDA_TOKEN_GONE when a token was evicted (API 16).
 MVCUDA_API int mvcuda_recalc_token(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp, unsigned long long src_token,
   unsigned long long ref_token, const int *old_vectors, int *out_vectors);
 
@@ -184,16 +178,12 @@ typedef struct
   unsigned long long prz_token[MVCUDA_PRZ_MAX];
 } MvCudaAnalyseParams;
 
-// Runs the whole coarse-to-fine search of one frame on the GPU. The super frames (all levels, chroma, pel 1 or 2) are
-// built from the raw planes as for mvcuda_super_host. payload receives the vector frame payload exactly as MAnalyse
+// Runs the whole coarse-to-fine search of one frame on the GPU. The source and the reference picture are device frames
+// (tokens, see "device frames and tokens" below); their super frames (all levels, chroma, pel 1 or 2) are kept with them
+// (made on first use, counted in the registry budget). payload receives the vector frame payload exactly as MAnalyse
 // writes it: int32 [total words, 1], then per level, coarse to fine, [size, (vx, vy, sad) * blocks]; payload_words is
-// its capacity. Returns like mvcuda_super_host, or MVCUDA_NEEDS_CPU. Test entry point (uploads both pictures).
-MVCUDA_API int mvcuda_analyse_host(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, const void *const src[3],
-  const int src_pitch_bytes[3], const void *const ref[3], const int ref_pitch_bytes[3], int *payload, int payload_words);
-
-// The same with the source / reference pictures as device frames (tokens, see "device frames and tokens" below): no
-// upload; the super frames are kept with the device frames (made on first use, counted in the registry budget).
-// MVCUDA_TOKEN_GONE when a token was evicted (make it again and retry).
+// its capacity. Returns like mvcuda_super_host, or MVCUDA_NEEDS_CPU, or MVCUDA_TOKEN_GONE when a token was evicted
+// (make it again and retry).
 MVCUDA_API int mvcuda_analyse_token(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, unsigned long long src_token,
   unsigned long long ref_token, int *payload, int payload_words);
 
@@ -360,8 +350,6 @@ MVCUDA_API void mvcuda_nvhw_unref(void);
 
 // ---- GPU MFlowFps, see mvcuda_flow.cpp -----------------------------------------------------------------------
 
-#define MVCUDA_FLOW_DEBUG_SLOTS 40
-
 typedef struct
 {
   int width, height;                       // frame size (luma)
@@ -377,17 +365,6 @@ typedef struct
   int mode;                                // 2 (extra frames), the only one implemented
   unsigned long long src_key, ref_key;     // ignored since API 16
 } MvCudaFlowParams;
-
-// Renders one interpolated frame (MFlowFps mask=2 path) on the GPU. The super frames (level 0, chroma, pel 1 or 2) of the
-// left and the right frame come from the frame cache or are built from the raw planes. vec_b / vec_f / vec_bb / vec_ff
-// are (vx, vy, sad) int triples per block: backward vectors of the left frame, forward vectors of the right frame
-// (MFlowFps names: mvClipB at nleft, mvClipF at nright), forward vectors of the left frame, backward vectors of the right
-// frame. dst[plane] / dst_pitch_bytes[plane]: host frame planes to fill. dbg: NULL or MVCUDA_FLOW_DEBUG_SLOTS host
-// pointers (entries may be NULL) that receive intermediate arrays for the tests (see mvcuda_flow.cpp).
-MVCUDA_API int mvcuda_flow_host(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, const void *const src_raw[3],
-  const int src_pitch_bytes[3], const void *const ref_raw[3], const int ref_pitch_bytes[3], const int *vec_b,
-  const int *vec_f, const int *vec_bb, const int *vec_ff, void *const dst[3], const int dst_pitch_bytes[3],
-  void *const dbg[MVCUDA_FLOW_DEBUG_SLOTS]);
 
 // gives the pooled device memory back to the driver and forgets the upload keys (call when the last user of the library
 // goes away)
@@ -540,16 +517,16 @@ MVCUDA_API int mvcuda_frame_run(const unsigned long long *in_tokens, int n_in, c
 MVCUDA_API int mvcuda_frame_planes(const unsigned long long *in_tokens, int n_in, const int src_frame[3], const int src_plane[3],
   const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
-// ---- MFlowFps on device frames (see mvcuda_flow.cpp and mvcuda_flow_host above) -----------------------------------------
-// The same with the left / right pictures as device frames (tokens); the result is a new device frame (the pictures'
-// format), out its token (producer / frame for regeneration). MVCUDA_TOKEN_GONE when a token was evicted (API 16).
+// ---- MFlowFps on device frames (see mvcuda_flow.cpp) --------------------------------------------------------------------
+// Renders one interpolated frame (MFlowFps mask=2 path) on the GPU. The left and the right picture are device frames
+// (tokens); their super frames (level 0, chroma, pel 1, 2 or 4) are kept with them. vec_b / vec_f / vec_bb / vec_ff are
+// (vx, vy, sad) int triples per block: backward vectors of the left frame, forward vectors of the right frame (MFlowFps
+// names: mvClipB at nleft, mvClipF at nright), forward vectors of the left frame, backward vectors of the right frame.
+// The result is a new device frame (the pictures' format), out its token (producer / frame for regeneration).
+// MVCUDA_TOKEN_GONE when a token was evicted (API 16).
 MVCUDA_API int mvcuda_flow_token(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, unsigned long long left,
   unsigned long long right, const int *vec_b, const int *vec_f, const int *vec_bb, const int *vec_ff, unsigned long long producer,
   int frame, MvCudaTokenHeader *out);
-// The same with the result copied into host planes (dst[plane], pitch in bytes) instead of a device frame (API 16).
-MVCUDA_API int mvcuda_flow_token_host(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, unsigned long long left,
-  unsigned long long right, const int *vec_b, const int *vec_f, const int *vec_bb, const int *vec_ff, void *const dst[3],
-  const int dst_pitch_bytes[3]);
 
 // ---- resampling (AviSynth+ FilteredResizeV / H semantics), see mvcuda_resample.cpp ------------------------------------
 // A program is the AviSynth integer resampling program of one plane after resize_prepare_coeffs: for each of target_size
@@ -593,10 +570,9 @@ MVCUDA_API int mvcuda_merge(unsigned long long a, unsigned long long b, const in
 // ---- MaskTools / RgTools building blocks and QTGMC_KeepOnlyBobShimmerFixes, see mvcuda_kobs.cpp ------------------------
 // 8 bit, and 9..16 bit in 16-bit containers; functions that take a lookup table work up to 10 bit (the table's bit depth
 // must be the frames').
-// 256 x 256 lookup table of a two-clip function (index x * 256 + y, as mt_lutxy(x, y)); kept on the device, 0 on failure
-MVCUDA_API unsigned long long mvcuda_lut2_create(const unsigned char *table);
-// the same for bits 8..10 with one table for luma and one for chroma (nullptr: the luma table): (1 << bits) x (1 << bits)
-// entries each, index x << bits | y, uint8_t entries for 8 bit, uint16_t above (API 15)
+// Lookup table of a two-clip function (as mt_lutxy(x, y)) for bits 8..10, one table for luma and one for chroma
+// (nullptr: the luma table): (1 << bits) x (1 << bits) entries each, index x << bits | y, uint8_t entries for 8 bit,
+// uint16_t above (API 15). Kept on the device, 0 on failure.
 MVCUDA_API unsigned long long mvcuda_lut2_create_bits(const void *luma, const void *chroma, int bits);
 MVCUDA_API void mvcuda_lut2_free(unsigned long long lut);
 
@@ -619,7 +595,7 @@ MVCUDA_API int mvcuda_removegrain(unsigned long long src, const int mode[3], uns
 #define MVCUDA_MT_CLAMP 3   // mt_clamp(a, bright b, dark c, overshoot p1, undershoot p2) (p1 / p2 in sample units)
 #define MVCUDA_MT_VEXPAND 4 // mt_expand(mode="vertical") of a
 #define MVCUDA_MT_VINPAND 5 // mt_inpand(mode="vertical") of a
-#define MVCUDA_MT_LUT 6     // mt_lutxy(a, b) through the table lut (mvcuda_lut2_create)
+#define MVCUDA_MT_LUT 6     // mt_lutxy(a, b) through the table lut (mvcuda_lut2_create_bits)
 #define MVCUDA_MT_COPY_B 7  // b
 MVCUDA_API int mvcuda_mt(const int op[3], unsigned long long a, unsigned long long b, unsigned long long c, unsigned long long lut,
   int p1, int p2, unsigned long long producer, int frame, MvCudaTokenHeader *out);
@@ -640,7 +616,7 @@ typedef struct
 {
   int tr1, w1, inv1, w2, inv2;
   int smode;
-  unsigned long long lut, lut_precise;  // mvcuda_lut2_create tables
+  unsigned long long lut, lut_precise;  // mvcuda_lut2_create_bits tables
   int nref, sovs;
 } MvCudaQtgmcSharp;
 MVCUDA_API int mvcuda_qtgmc_sharp(const MvCudaQtgmcSharp *p, unsigned long long edi, unsigned long long deg1, unsigned long long deg2,

@@ -301,9 +301,10 @@ Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Nex
   for that folder is merged).
 - The entry points of `bm3d2.slang` can become macro lines like those of `gnsearch1.slang` (after the open branch for
   that file is merged).
-- At the next API version: remove `mvcuda_lut2_create` and the five `mvcuda_splat_*_host` stage entries (no caller),
-  check `mvcuda_recalc_host` / `_analyse_host` / `_flow_host` / `_flow_token_host` (exported, no caller), and decide on
-  the predictor-clip fields of classic CudaMAnalyse (`pr_token`, `prz_*`, `bad_range`, `pr_adj` are no longer read by
+- The five `mvcuda_splat_*_host` stage entries (build_part, pyr_reduce, border_weight, blend_error_map, blend_mix) are
+  only called by `splatfps/test/check_cuda.py` (through `stage_inputs.py`): remove them together with that test or keep.
+- The kernels `k_fl_mat_vec` / `k_fl_mat_mask` of `flow.slang` are no longer launched.
+- Decide on the predictor-clip fields of classic CudaMAnalyse (`pr_token`, `prz_*`, `bad_range`, `pr_adj` are no longer read by
   the library; `MVCUDA_FEAT_ANALYSE_PRED` is never reported; the plugin side in `MVAnalyse.cpp` is still there).
 - SplatFps fast variant: `band2` is always false there, so a block of `mvcuda_splat_ctx.inl` and two fast kernels are
   unused.

@@ -1,4 +1,4 @@
-// MAnalyse on the GPU (mvcuda_analyse_host / mvcuda_analyse_token): the host side of the hierarchical search, bit-exact
+// MAnalyse on the GPU (mvcuda_analyse_token): the host side of the hierarchical search, bit-exact
 // against GroupOfPlanes::SearchMVs / PlaneOfBlocks::search_mv_slice for every configuration GpuBackend::search_supported
 // admits. The search kernels are written in Slang (Sources/slang/search_*.slang, launchers mvcuda_search_slang.h); this
 // file prepares the levels and the buffers and picks the kernels. The slice search runs one group per slice, as the
@@ -487,24 +487,7 @@ done:
   return rc;
 }
 
-extern "C" int mvcuda_analyse_host(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, const void *const src[3],
-  const int src_pitch_bytes[3], const void *const ref[3], const int ref_pitch_bytes[3], int *payload, int payload_words)
-{
-  if (!sp || !ap || !src || !ref || !src_pitch_bytes || !ref_pitch_bytes || !payload)
-    return -4;
-  if (ap->pr_token[0] || ap->pr_token[1] || ap->prz_count) // predictor clips: device frames only (mvcuda_analyse_token)
-    return -4;
-  if (!mvc::use_device())
-    return -1;
-  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
-  auto fs = mvc::upload_picture(*sp, bps, src, src_pitch_bytes);
-  auto fr = mvc::upload_picture(*sp, bps, ref, ref_pitch_bytes);
-  if (!fs || !fr)
-    return -4;
-  return analyse_dev(sp, ap, fs, fr, payload, payload_words);
-}
-
-// The same search with the source and reference pictures given as device frames (tokens: cudafilters pipeline frames or
+// The search of one frame with the source and reference pictures given as device frames (tokens: cudafilters pipeline frames or
 // pictures uploaded by the plugin, mvcuda_frame_upload_keyed). MVCUDA_TOKEN_GONE when a token was evicted.
 extern "C" int mvcuda_analyse_token(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, unsigned long long src_token,
   unsigned long long ref_token, int *payload, int payload_words)

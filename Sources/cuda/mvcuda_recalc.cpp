@@ -210,22 +210,6 @@ static int recalc_dev(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp,
   return rc;
 }
 
-extern "C" int mvcuda_recalc_host(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp, const void *const src[3],
-  const int src_pitch_bytes[3], const void *const ref[3], const int ref_pitch_bytes[3], const int *old_vectors,
-  int *out_vectors)
-{
-  if (!sp || !rp || !src || !ref || !src_pitch_bytes || !ref_pitch_bytes || !old_vectors || !out_vectors)
-    return -4;
-  if (!mvc::use_device())
-    return -1;
-  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
-  auto fs = mvc::upload_picture(*sp, bps, src, src_pitch_bytes);
-  auto fr = mvc::upload_picture(*sp, bps, ref, ref_pitch_bytes);
-  if (!fs || !fr)
-    return -4;
-  return recalc_dev(sp, rp, fs, fr, old_vectors, out_vectors);
-}
-
 extern "C" int mvcuda_recalc_token(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp, unsigned long long src_token,
   unsigned long long ref_token, const int *old_vectors, int *out_vectors)
 {
