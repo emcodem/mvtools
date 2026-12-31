@@ -148,7 +148,6 @@ filter lives in A, and the host may not have A's input any more. For every frame
   of a frame into one record function.
 - No vectors: `CudaMAnalyse` clips are ordinary frames with mvtools' vector layout, not part of this interface.
 - Memory a plugin allocates itself is outside the library's budget.
-- Not for `mvtools_cuda` (the local CUDA reference build).
 
 ## Changes
 

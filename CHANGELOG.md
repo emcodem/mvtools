@@ -1,5 +1,8 @@
 Change log
 - Unreleased (GPU, review fixes)
+  - Mod: the CUDA reference build of the GPU library (mvtools_cuda) and its switches are removed: the environment
+    variable MVTOOLS_GPU_BACKEND is no longer read, and the CMake options MVTOOLS_CUDA and MVTOOLS_CUDA_ARCH_SET are
+    gone. mvtools_gpu (Vulkan) is the one GPU library. Internal code clean-up without output change.
   - Add: CudaMAnalyseP: multi=true, as in MAnalyse: one call gives the vectors of all deltas 1 .. delta in both directions,
     for MDegrainN, CudaMDegrainN, CudaMDegrain3D and CudaMCompensate(tr=...). Same frames as an Interleave of single calls.
   - Add: CudaMAnalyseP: temporal predictor clips as in MAnalyse (super_przero, Nframes_przero, SADadj_przero,

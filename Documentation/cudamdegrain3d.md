@@ -13,7 +13,7 @@ same groups (minus the members whose chroma does not match) and its own sigma.
 
 ## Installation
 
-Part of `mvtools2.dll`. The GPU work runs in `mvtools_cuda.dll` (CUDA) or in `mvtools_gpu.dll` (Vulkan), next to it,
+Part of `mvtools2.dll`. The GPU work runs in `mvtools_gpu.dll` (Vulkan), next to it,
 as for every `Cuda*` function. Use the DLLs of one build together.
 
 ## Syntax
@@ -284,9 +284,6 @@ search costs most of the time.
   basic pass. With chroma, a group table of 260 bytes per reference block (about 33 MB at
   1080p, block_step 4).
 - `MVTOOLS_MD3D_DUMP=<folder>` writes the inputs of every frame (vectors, reference frames, block table) for test models.
-- The output does not change from run to run, one or two passes (checked on CUDA and Vulkan with fixed vectors).
-  CUDA and Vulkan outputs are not bit-identical, but equal in quality (Dancers sigma 10 tr 6, one and two passes:
-  PSNR Y / U / V and SSIM equal to 0.0001).
+- The output does not change from run to run, one or two passes (checked with fixed vectors).
 - Vulkan speed (RTX 5090, the grain clip above, end to end, the Vulkan vector search included): 8.6 / 8.1 fps at tr 6,
-  4.6 / 4.6 fps at tr 12 (one / two passes), against CUDA 11.5 / 10.6 and 6.2 / 5.9; the difference is mostly the
-  vector search.
+  4.6 / 4.6 fps at tr 12 (one / two passes).

@@ -8,14 +8,13 @@ The algorithm follows the BM3D kernel of VapourSynth-BM3DCUDA by WolframRhodium
 (https://github.com/WolframRhodium/VapourSynth-BM3DCUDA, GPL-2.0-or-later): its reference grid, block matching (the
 best matches by distance in a spatial window, a predictive search in the neighbour frames), hard thresholding in the
 basic step, Wiener filtering in the final step, and its strength for a given `sigma`. The kernel itself is written for
-any GPU (Sources/slang/bm3d2.slang, Slang, compiled for CUDA and Vulkan): the 2-D transform is an orthonormal DCT-8,
+any GPU (Sources/slang/bm3d2.slang, Slang, compiled for Vulkan): the 2-D transform is an orthonormal DCT-8,
 the transform along the group an orthonormal Haar transform, a group holds 8 or 16 blocks (`group`), and the sums of
-the aggregation are exact, so the output is deterministic. Results on the CUDA and the Vulkan library are close, not
-bit-identical. What CudaBM3D adds besides: token frames in and out, 8 to 16 bit integer input, the temporal aggregation
+the aggregation are exact, so the output is deterministic. What CudaBM3D adds besides: token frames in and out, 8 to 16 bit integer input, the temporal aggregation
 built in (no separate `VAggregate`), and options for the group building (`thSAD_nl`, `min_dist`, `thSAD_dup`,
 `sigma_spatial`, `adaptive_thr`, `kremap`, `stats`).
 
-Engine 1 (the earlier port of the upstream CUDA kernel, CUDA library only, up to the 2026-12-21 builds) was removed;
+Engine 1 (the earlier port of the upstream CUDA kernel, up to the 2026-12-21 builds) was removed;
 the implementation described here was `engine=2` then and is the only one now. `engine=1` stops with an error;
 `engine=2` still works (it is the default). Scripts written for engine 1 run without `engine=1`, with these
 differences: the output is not the upstream kernel's any more (DCT / Haar instead of its transforms, see above); with
@@ -24,8 +23,8 @@ differences: the output is not the upstream kernel's any more (DCT / Haar instea
 
 ## Installation
 
-Part of `mvtools2.dll`; the GPU work runs in the GPU library next to it (`mvtools_gpu.dll`, Vulkan, the default, or
-`mvtools_cuda.dll`), as for every `Cuda*` function. AviSynth+ x64 3.6 or newer. Earlier test builds had a separate
+Part of `mvtools2.dll`; the GPU work runs in the GPU library next to it (`mvtools_gpu.dll`, Vulkan), as for every
+`Cuda*` function. AviSynth+ x64 3.6 or newer. Earlier test builds had a separate
 `CudaBM3D.dll`: delete it (two functions of the same name).
 
 ## Syntax
@@ -97,8 +96,7 @@ are not used. A plane with sigma 0 is copied from the clip (with sigma 0 for Y t
 group, kremap, thSAD_nl, pow2, adaptive_thr, min_dist and thSAD_dup work as with chroma=false. Y's output is the same
 as with chroma=false, except where a group list holds fewer matches than `group` (a search window with fewer
 positions than `group`, thSAD_nl off): chroma=false then fills the group with copies of the reference block,
-chroma=true filters the smaller group (with the CUDA library the final step's Y can also differ by 1 in the last bit of
-16 bit in about 0.1 % of the samples: float rounding). `stats` with chroma=true: one set of properties, `BM3D_Y_*`, for the groups
+chroma=true filters the smaller group. `stats` with chroma=true: one set of properties, `BM3D_Y_*`, for the groups
 that all planes share (`BM3D_Y_kept` counts Y's coefficients); there are no `BM3D_U_*` / `BM3D_V_*`.
 
 Final step (`ref`, normally the basic estimate of a first `CudaBM3D` pass with the same settings): the

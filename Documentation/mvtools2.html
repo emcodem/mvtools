@@ -336,7 +336,7 @@ c.MDegrain1(s, bv, fv, thSAD=400)        # or MCompensate(s, bv), MFlowFps(s, bv
     <p>
         <code>MSuper</code>, <code>MAnalyse</code>, <code>MRecalculate</code>, <code>MCompensate</code>,
         <code>MDegrain1</code> .. <code>MDegrain6</code> and <code>MFlowFps</code> only.
-        Runs the filter on an NVIDIA GPU through <code>mvtools_cuda.dll</code> (next to
+        Runs the filter on the GPU through <code>mvtools_gpu.dll</code> (next to
         <code>mvtools2.dll</code>), bit-exact with the CPU result. Settings or formats the GPU does
         not cover run on the CPU without an error. See <a href="gpu.md">gpu.md</a> for what each
         filter covers, the GPU filters of <code>cudafilters.dll</code> and the environment variables.

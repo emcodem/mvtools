@@ -15,7 +15,7 @@ CPU search (another algorithm); with the variable unset the output is unchanged 
 Clip: UHD 10-bit 4:2:2, pole and wires against sky (`seg1_wires_pole.mp4`). Chain as in our frame-rate converter:
 MAnalyse 32/16 → MRecalculate 16/8, `thSAD=100, search=3, searchparam=2, truemotion=true, chroma=true`, pel 2 →
 MFlowFps 24000/1001 `mask=2, ml=200`. Script: [scripts/avs/frc_flow.avs](scripts/avs/frc_flow.avs).
-RTX 5090, driver 616.92, CUDA 13.4, test set `profile\build_nvofa` (= build_m1 + the new mvtools_cuda.dll).
+RTX 5090, driver 616.92, CUDA 13.4, test set `profile\build_nvofa` (= build_m1 + the new GPU library, then the CUDA build).
 
 ## Speed
 

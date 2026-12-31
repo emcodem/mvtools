@@ -42,13 +42,11 @@ This page describes what the functions do now (library API version 44). Design n
 | `mvtools_gpu.dll` | root CMake with `-DMVTOOLS_VULKAN=ON` (the default of the build scripts) | The GPU library every release ships: the Slang kernels on Vulkan 1.3, for NVIDIA, AMD and Intel GPUs. Must sit next to `mvtools2.dll` |
 | `mvtools_nvhw.dll` (`libmvtools_nvhw.so`) | root CMake | Optional. Only needed for `CudaNVOFAnalyse` (NVIDIA optical flow accelerator, Turing or newer, not TU117) and nvencmv's `CudaNVENCAnalyse` (NVENC, Pascal or newer). It talks to the NVIDIA driver directly (driver R525 or newer for CudaNVOFAnalyse, R570 or newer for CudaNVENCAnalyse; no CUDA toolkit, no CUDA runtime) and the frames stay on the GPU. Without it, or on a non-NVIDIA GPU, `CudaNVOFAvailable()` / `CudaNVENCAvailable()` return false and the scripts use their built-in searches |
 | `cudafilters.dll` | root CMake | Optional. Must sit in the same folder as the other two |
-| `mvtools_cuda.dll` | root CMake with `-DMVTOOLS_CUDA=ON` (`-CudaReference` of `build_windows.ps1`, `CUDA_REFERENCE=1` for `build_linux.sh`; CUDA 12.9 toolkit) | Local reference build only, **not shipped in releases**. The same kernels compiled to CUDA, for comparisons; `MVTOOLS_GPU_BACKEND=cuda` forces it |
 
-### Vulkan (default backend)
+### Vulkan
 
 `mvtools_gpu.dll` (`libmvtools_gpu.so`) is the GPU library, built from the Slang kernels for Vulkan 1.3. Since
-2026-12-13 it is the default for every GPU, NVIDIA included. If a local `mvtools_cuda` reference build is present next to
-the plugins, `MVTOOLS_GPU_BACKEND=cuda` forces it and `MVTOOLS_GPU_BACKEND=vulkan` forces Vulkan.
+2026-12-13 it is the default for every GPU, NVIDIA included.
 
 - Same output as the CPU (checked on an RTX 5090 and an Intel integrated GPU; AMD GPUs are not tested yet).
 - Every `Cuda*` function of mvtools2 and cudafilters runs on Vulkan. The NVIDIA hardware paths (`CudaNVOFAnalyse`,
@@ -56,7 +54,7 @@ the plugins, `MVTOOLS_GPU_BACKEND=cuda` forces it and `MVTOOLS_GPU_BACKEND=vulka
   stay `Cuda*`.
 - Minimum NVIDIA driver: a Vulkan 1.3 driver (R525 or newer for `mvtools_nvhw`, R570 or newer for its NVENC path). A card or driver that cannot provide the
   Vulkan features the kernels need is an error at creation, with the missing feature named.
-- Searches without a Vulkan kernel compute those frames on the CPU, with the same vectors. The only Vulkan-only case is
+- Searches without a GPU kernel compute those frames on the CPU, with the same vectors. The exception is
   `CudaMAnalyse` with temporal predictor clips (they need `meander=false`): it needs `cuda_cpu_fallback = true`, else
   it stops with an error, see [known_issues.md](known_issues.md).
   QTGMC with `QTGMC_gpu=true` uses `CudaMAnalyseP` by default (no CPU frames), and so does UConvert.
@@ -65,11 +63,11 @@ the plugins, `MVTOOLS_GPU_BACKEND=cuda` forces it and `MVTOOLS_GPU_BACKEND=vulka
   GPU, Vulkan against the former CUDA build): HD Fast 1004 / 1004 fps, HD Slow 766 / 651, HD Slower 421 / 343, SD Fast
   3032 / 2641.
 - Device: the first suitable discrete GPU, else any suitable one; `GpuDevice()` or `MVG_VK_DEVICE` picks another (see
-  "Choosing the GPU"). Vulkan may number the cards differently from CUDA and from other tools: take the number from
+  "Choosing the GPU"). Vulkan may number the cards differently from other tools: take the number from
   `GpuDeviceList()`. `GpuDevice(log="stderr")` prints the choice on stderr.
-- CudaConvolution: `CudaConvolution.dll` runs on Vulkan as well (same backend choice as the other GPU plugins).
+- CudaConvolution: `CudaConvolution.dll` runs on Vulkan as well.
 
-The GPU kernels are written in Slang and compiled to SPIR-V (and to CUDA when the local `mvtools_cuda` reference build is made), so the build needs `slangc`
+The GPU kernels are written in Slang and compiled to SPIR-V, so the build needs `slangc`
 (CMake finds it or downloads the pinned release, README "Build Instructions"); nothing of Slang is needed at run time.
 Build with `build_windows.ps1` or `build_linux.sh` (README "Build Instructions"); on Linux the files are
 `libmvtools2.so`, `libmvtools_gpu.so`, `libcudafilters.so`. Upstream's `mvtools.sln` / vcxproj files have no GPU or
@@ -100,14 +98,12 @@ Requirements:
   AMD's Windows driver does not offer (not checked at creation): exhaustive search with a radius above 3, NNEDI3 with 48x6
   windows above 8 bit. A GPU that runs every filter is preferred by the
   automatic choice, also an integrated one. The first suitable device is used; `GpuDevice()` or `MVG_VK_DEVICE` picks another
-  (see "Choosing the GPU"). Only for the local CUDA reference build: an NVIDIA GPU with compute capability 6.0 or newer
-  (`MVCUDA_DEVICE` picks the device); Pascal / Volta are verified only as PTX 6.1 on an RTX 50xx.
+  (see "Choosing the GPU").
 - Windows: hardware-accelerated GPU scheduling on (Settings > System > Display > Graphics > Change default graphics
   settings; a restart is needed after changing it). The GPU work of the frames in flight (`Prefetch`) only runs at the
   same time with it on; with it off Windows runs it one after another, and the speed drops several times, most at SD
-  (RTX 5090, CUDA backend, QTGMC Fast: 576i 1125 -> 210 frames/s, 1080i 375 -> 74 frames/s; measured with the CUDA
-  backend, not repeated with Vulkan, so keep it on there too). The environment variable
-  `CUDA_DEVICE_MAX_CONNECTIONS=1` has the same effect on CUDA. Windows 10 and older drivers often have it off.
+  (RTX 5090, QTGMC Fast: 576i 1125 -> 210 frames/s, 1080i 375 -> 74 frames/s; measured with the former CUDA build,
+  not repeated with Vulkan, so keep it on). Windows 10 and older drivers often have it off.
 - `CudaNNEDI3` needs the nnedi3 weights: from a loaded `plugins_JPSDR.dll` (nnedi3), else `nnedi3_weights.bin` next to
   cudafilters (under AviSynth+ its CPU fallback still needs nnedi3 itself). `CudaKeepOnlyBobShimmerFixes` needs
   `QTGMC.avsi` (`QTGMC_KeepOnlyBobShimmerFixes`) with masktools2 and RgTools loaded.
@@ -115,11 +111,10 @@ Requirements:
 ## Choosing the GPU
 
 A process uses one GPU for all GPU plugins (mvtools2, cudafilters, splatfps, CudaConvolution). Without any setting the
-choice is automatic: Vulkan takes the first suitable discrete GPU, else any suitable one (the CUDA reference build the
-first device with compute capability 6.0 or newer). Two script functions (registered by every GPU plugin) show and change it:
+choice is automatic: the first suitable discrete GPU, else any suitable one. Two script functions (registered by every GPU plugin) show and change it:
 
 ```
-GpuDeviceList()             # a clip showing the GPU backend and its devices (like Version())
+GpuDeviceList()             # a clip showing the GPU library and its devices (like Version())
 GpuDeviceList(text=true)    # the same as a string
 GpuDevice(1)                # use device 1 of the list
 GpuDevice("5090")           # ... or the device whose name contains this text (case-insensitive)
@@ -138,22 +133,21 @@ GpuDevice(log="stderr")     # keep the automatic / environment choice, only prin
   the RTX 5090, `GpuDevice("02:00.0")` the card at that address. A name that matches more than one device (two cards
   of the same model) is an error that lists the matches; use the number or the PCI address then. A device the library
   cannot use (old GPU, missing Vulkan features) is an error too.
-- Precedence: `GpuDevice` > the environment variable (`MVG_VK_DEVICE` for Vulkan, `MVCUDA_DEVICE` for CUDA) > the
+- Precedence: `GpuDevice` > the environment variable `MVG_VK_DEVICE` > the
   automatic choice. The environment variable is text, so there a value of digits only is the device number, anything
   else a part of the name or a PCI address: `MVG_VK_DEVICE=1` is device 1, `MVG_VK_DEVICE=RTX 5090` the RTX 5090,
-  `MVCUDA_DEVICE=02:00.0` the card at that address. `MVG_VK_DEVICE=5090` is device number 5090 (an error): a name
+  `MVG_VK_DEVICE=02:00.0` the card at that address. `MVG_VK_DEVICE=5090` is device number 5090 (an error): a name
   part there needs a character other than a digit. Same errors as `GpuDevice`.
 - `log` (string, default `""`): `log="stderr"` prints one line on stderr when the GPU is first used (at once when it
   is in use already), e.g.
   `mvtools gpu: using device 0 "NVIDIA GeForce RTX 5090" (Vulkan, PCI 01:00.0), automatic choice: first discrete GPU`.
   Without it nothing is printed. Any other value is an error. `GpuDevice(log="stderr")` without a device changes
   nothing else. The debug variables `MVTOOLS_GPU_LOG=1` and `MVG_VK_LOG=1` print the line too.
-- The numbers are those of the backend in use (CUDA and Vulkan may number the same cards differently): take them from
-  `GpuDeviceList()` of the same setup (`MVTOOLS_GPU_BACKEND` included).
+- Take the numbers from `GpuDeviceList()` of the same setup (other tools may number the same cards differently).
 - `GpuDeviceList` columns: number, name, VRAM total and free (Vulkan: free = the driver's memory budget, `-` when the
-  driver does not report it), driver (Vulkan: the driver version; CUDA: the CUDA version of the driver), PCI address,
+  driver does not report it), driver version, PCI address,
   type (discrete / integrated), and why a device cannot be used. `*` marks the device that is in use, or would be used
-  if a GPU filter started now, with how it was chosen. The first line names the backend, library and its versions.
+  if a GPU filter started now, with how it was chosen. The first line names the library and its versions.
   Listing does not fix the choice: `GpuDeviceList()` before `GpuDevice()` is fine.
 - `GpuDeviceList` also writes the list to stderr (ffmpeg and vspipe show it; stdout is left alone, it may carry the
   video).
@@ -321,7 +315,7 @@ neighbouring super frames:
 
 The predictor clips' supers must come from `CudaMSuper` (or this build's `MSuper`) with the same `rfilter` as the main
 super, `sharp=2` and no `pelclip`; a `dct` mode cannot be used with them. With the GPU, predictor clips need
-`meander=false` (they search in one slice); with the Vulkan backend they run on the CPU only with
+`meander=false` (they search in one slice); they run on the CPU only, with
 `cuda_cpu_fallback = true` (the same vectors), else `CudaMAnalyse` stops with an error (see
 [known_issues.md](known_issues.md)). `CudaMAnalyseP` takes them on the GPU (not `przero_radius` and `pglobal_coarse`).
 
@@ -495,7 +489,7 @@ source frame); those are uploaded.
 ### CudaBM3D
 
 BM3D / V-BM3D denoising (block matching and strength as VapourSynth-BM3DCUDA, own kernel) with the float conversion and
-the temporal aggregation built in; GPU only (no CPU path), CUDA and Vulkan library. Normal or token frames in, token
+the temporal aggregation built in; GPU only (no CPU path). Normal or token frames in, token
 frames out. Parameters and details: [cudabm3d.md](cudabm3d.md).
 
 Motion-compensated neighbours: interleave the compensated neighbours around the source and make one call,
@@ -860,23 +854,14 @@ Read once per process.
 | `CUDAFILTERS_LOG` | Print for every filter whether it runs on the GPU or the CPU and why, and per-frame fallbacks |
 | `CUDAFILTERS_STATS` | When CudaUpload / CudaDownload are destroyed: device frame registry statistics (frames, MB, uploads, downloads, evictions, regenerations) |
 
-### GPU library (`mvtools_gpu.dll`, `mvtools_cuda.dll`)
-
-The `MVCUDA_*` variables are read by host code that both libraries are built from, so `MVCUDA_CACHE_MB` works on Vulkan
-too. The ones that only choose between CUDA kernel forms or CUDA runtime modes (`MVCUDA_WAVE=0`, `MVCUDA_WAVE_PACK`, `MVCUDA_EXH_FAST`,
-`MVCUDA_SEARCH_FIX`, `MVCUDA_SPIN`, `MVCUDA_NOPIN`, `MVCUDA_NNEDI3_MMA`) are for the CUDA reference build and may change
-nothing on Vulkan.
+### GPU library (`mvtools_gpu.dll`)
 
 | Variable | Effect |
 |---|---|
-| `MVTOOLS_GPU_BACKEND` | `vulkan` or `cuda`: which GPU library the plugins load (default: `mvtools_gpu`, Vulkan; `cuda` needs a local `mvtools_cuda` reference build, see "Vulkan") |
-| `MVG_VK_DEVICE` | Vulkan library only: the device to use, by number, part of its name or PCI address (`GpuDevice()` in the script takes precedence; see "Choosing the GPU") |
-| `MVCUDA_DEVICE` | CUDA library only: the device to use, by number, part of its name or PCI address (it must have compute capability 6.0 or newer; `GpuDevice()` takes precedence) |
+| `MVG_VK_DEVICE` | The device to use, by number, part of its name or PCI address (`GpuDevice()` in the script takes precedence; see "Choosing the GPU") |
 | `MVCUDA_CACHE_MB=n` | Fixed byte budget of the device frame registry (token frames, uploaded pictures and the super pyramids kept with them), in MB. Default: automatic; starts at 256 MB (or 128 frames, whichever is larger, at most 1024 MB) and grows while frames have to be made again, up to a third of the free device memory at first use, at most 4096 |
-| `MVCUDA_SPIN` | Waits for the GPU spin a CPU core instead of sleeping |
 | `MVCUDA_TIMING` | Kernel timings to stderr |
 
 For comparisons only (same output, older or slower code forms): `MVCUDA_EXH_FAST=0` (no parallel exhaustive pass),
-`MVCUDA_WAVE_PACK=0` (no packed SADs in the wavefront search), `MVCUDA_NNEDI3_MMA=0` (CudaNNEDI3 without the tensor
-cores), `MVCUDA_SEARCH_FIX=0` (the general slice kernel also for the ring / hexagon / UMH searches of the QTGMC presets),
-`MVCUDA_NOPIN` (no pinned host staging).
+`MVCUDA_NNEDI3_MMA=0` (CudaNNEDI3 without the tensor cores), `MVCUDA_SEARCH_FIX=0` (the general slice kernel also for
+the ring / hexagon / UMH searches of the QTGMC presets), `MVCUDA_NOPIN` (no pinned host staging).

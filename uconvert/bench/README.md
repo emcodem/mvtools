@@ -7,7 +7,7 @@ Measures how fast UConvert's stages run on this machine, in about a minute, and 
 Double-click `bench_uconvert.cmd` (in `UConvert\bench\`), or from a command prompt:
 
 ```
-bench_uconvert.cmd [-FFmpeg C:\path\ffmpeg.exe] [-Seconds 5] [-NoCpu] [-Stages deint,frc] [-Threads n] [-Backend vulkan|cuda|both]
+bench_uconvert.cmd [-FFmpeg C:\path\ffmpeg.exe] [-Seconds 5] [-NoCpu] [-Stages deint,frc] [-Threads n]
 ```
 
 Needs:
@@ -57,10 +57,8 @@ estimation (Pascal or newer) with the built-in motion searches. Both run on thei
 so the whole stage is timed, not the search alone. Where the hardware (or `nvencmv.dll`) is missing they are listed
 as skipped.
 
-Every GPU stage runs on Vulkan (`mvtools_gpu.dll`, the default). `-Backend cuda` runs it on the local CUDA reference
-build instead (`mvtools_cuda.dll`, not shipped; `MVTOOLS_GPU_BACKEND=cuda`), `-Backend both` runs both when that DLL is
-present in the UConvert folder. The `_nvof` and `_nvenc` stages use NVIDIA hardware units through `mvtools_nvhw.dll`;
-`chain_cpu` runs once. Before the stages, the benchmark asks each library which device it would use (`GpuDeviceList`) and lists
+Every GPU stage runs on Vulkan (`mvtools_gpu.dll`). The `_nvof` and `_nvenc` stages use NVIDIA hardware units through `mvtools_nvhw.dll`;
+Before the stages, the benchmark asks the library which device it would use (`GpuDeviceList`) and lists
 a library that cannot run here (no driver, no usable GPU) with the reason; its stages are then skipped.
 
 Every stage runs with UConvert's default number of frames in flight (GPU chain: `uc_gpu_threads`, 10; CPU chain: 3);

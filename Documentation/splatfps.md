@@ -83,8 +83,8 @@ The CPU path.
   the same float result except in a few cases in 10^8, which can (rarely) change a motion decision and with it a few
   output samples. In the tests so far every frame was identical with `exact = true`.
 - `exact = true`: the exact path: the deterministic scalar path: float32 in a fixed evaluation order, no
-  contraction, IEEE division and sqrt, exp through double; the fast CPU path and the CUDA reference build
-  (`MVTOOLS_GPU_BACKEND=cuda`, exact=true) are checked bit for bit against it. On Vulkan (the default backend)
+  contraction, IEEE division and sqrt, exp through double; the fast CPU path
+  is checked bit for bit against it. On the GPU
   `CudaSplatFps(exact = true)` is not bit-identical: see `CudaSplatFps` below. Scalar C++, mostly one thread, about
   1 frame per second at 1080p. Use it for checks.
 
@@ -97,8 +97,8 @@ frames; `exact = true` over 60 source pictures), Core Ultra 9 285K (24 cores, 24
 The GPU path; same parameters as `SplatFps`, returns normal frames.
 
 - `exact = false` (default): fast arithmetic; a few output samples per frame differ from `SplatFps` by one code.
-- `exact = true`: about half the speed of the fast mode. Bit-identical with `SplatFps(exact = true)` only in the CUDA
-  reference build (`MVTOOLS_GPU_BACKEND=cuda`). On Vulkan (the default backend) it runs the same operations in the same
+- `exact = true`: about half the speed of the fast mode. Not bit-identical with `SplatFps(exact = true)`:
+  it runs the same operations in the same
   order without contraction, but exp, division and sqrt are the driver's approximations: about 0.1-0.3 % of the
   samples of a built frame differ by one code (about half as many as with `exact = false`); copied source frames are
   identical. See [known_issues.md](known_issues.md).

@@ -1,7 +1,7 @@
 # splatfps (in development)
 
 Motion-compensated frame-rate conversion, any progressive rate to any other: `SplatFps` (CPU) and `CudaSplatFps`
-(GPU). Its own plugin DLL, `splatfps.dll`; the device code goes into `mvtools_gpu.dll` (or the local `mvtools_cuda.dll` reference build), which the plugin opens at
+(GPU). Its own plugin DLL, `splatfps.dll`; the device code goes into `mvtools_gpu.dll`, which the plugin opens at
 run time, as cudafilters does. User documentation: `Documentation/splatfps.md`. Vector sources: the built-in phase
 correlation, or any candidate clip (`vectors=`, layout in `cand_clip.h`): `SplatAnalyse` (the built-in one as a clip),
 `MSplatVectors` of mvtools2 (MAnalyse / CudaMAnalyse / CudaNVOFAnalyse vector clips).
@@ -23,20 +23,22 @@ The descriptions are in the headers of `core/` (`splat_core.h`, `splat_me.h`, `s
 
 ## State
 
-| Stage | Exact CPU path (`core/`) | CUDA exact | CUDA fast |
+| Stage | Exact CPU path (`core/`) | GPU exact | GPU fast |
 |---|---|---|---|
-| input YUV 4:2:0 / 4:2:2 / 4:4:4, 8-16 bit -> 4:4:4 float | done | done, bit-identical | shared with exact |
-| ME pictures | done | done, bit-identical | done (FMA: up to 3e-5 off) |
-| phase-correlation vector source | done | done, bit-identical | uses the exact variant |
+| input YUV 4:2:0 / 4:2:2 / 4:4:4, 8-16 bit -> 4:4:4 float | done | done | shared with exact |
+| ME pictures | done | done | done (FMA: up to 3e-5 off) |
+| phase-correlation vector source | done | done | uses the exact variant |
 | other vector sources (candidate clips: MVTools, NVOFA) | done (`vectors=`) | done (candidates uploaded) | same |
-| refinement, match errors, assignment, local fallback | done | done, bit-identical | done (FMA): same decisions on >= 99.999 % of ME pixels |
+| refinement, match errors, assignment, local fallback | done | done | done (FMA): same decisions on >= 99.999 % of ME pixels |
 | schedule, pair statistic | done | sums on the GPU, formula shared (`core/splat_phase_pull.h`); schedule on the host | same |
-| build | done | done, bit-identical (sorted splats) | done (FMA, atomics): a few dozen codes +-1 per frame |
-| output float -> the input format | done | done, bit-identical | shared with exact |
+| build | done | done (sorted splats) | done (FMA, atomics): a few dozen codes +-1 per frame |
+| output float -> the input format | done | done | shared with exact |
 | AviSynth+ filter front-end | `SplatFps` (fast path by default, `exact=true`) | `CudaSplatFps(exact=true)` | `CudaSplatFps` (default) |
 
 The exact path is the deterministic scalar path: float32 in a fixed evaluation order, no contraction, IEEE division
-and sqrt, exp through double; the fast CPU path and CUDA (exact=true) are checked bit for bit against it. Formats:
+and sqrt, exp through double; the fast CPU path is checked bit for bit against it. On the GPU exp, division and sqrt
+are the driver's approximations, so built frames of `CudaSplatFps(exact=true)` differ from it by one code on about
+0.1-0.3 % of the samples. Formats:
 planar YUV 4:2:0 / 4:2:2 / 4:4:4 at 8-16 bit, output = input format, copy frames passed on unchanged.
 
 ## Phase correlation
@@ -50,7 +52,7 @@ pixel, a global candidate by weighted vote. Design and arithmetic in `core/splat
 `secondary_peak_cost`.
 - Defaults `block_peaks=[1, 2, 3]` (25 candidates at 1080p), `highpass_sigma=8`.
 - Arithmetic: float only, two real blocks per complex FFT both ways, no trigonometric functions, fixed-point vote
-  sums; exact CPU path == fast CPU path (AVX2 FFT lines) == CUDA, bit for bit.
+  sums; exact CPU path == fast CPU path (AVX2 FFT lines), bit for bit.
 - Speed (Core Ultra 9 285K 24 threads / RTX 5090, 1080p 50 -> 59.94): ingest 3.7 ms, pair 4 ms per picture on the
   CPU; GPU kernels 196 ms per 600 frames.
 
@@ -74,15 +76,15 @@ Stage times in ms at 1080p (`sc_profile`, best of 5, Core Ultra 9 285K, 24 threa
 twice); fields 126 -> 8.2 (assignment 49 -> 1.5, local fallback 12 -> 1.7); build 442 -> 26. Through AviSynth+ (1080p
 50 -> 59.94, 300 source pictures, decode included, High priority): 1.5 fps -> 20.4 fps.
 
-## CUDA
+## GPU
 
 `CudaSplatFps(clip, num, den, exact=false)`: a device context in the GPU library (`mvcuda_splat_ctx_*`: source pictures
-uploaded and analysed once, fields kept per picture). exact=true gives the frames of the exact CPU path; exact=false
-(FMA, single-precision exp, atomic splats) differs by a few dozen codes +-1 per frame. Kernels: written in Slang
+uploaded and analysed once, fields kept per picture). exact=true runs the operations of the exact CPU path in its
+order; exact=false (FMA, single-precision exp, atomic splats) differs from it by a few dozen codes +-1 per frame. Kernels: written in Slang
 (`Sources/slang/splat_exact.slang`, `splat_fast.slang`, `splat_hot.slang`, phase correlation in `splat_pcorr.slang`,
-shared code in `mvc_splat_*.slang`); the host driver is `Sources/cuda/mvcuda_splat.cuh` (build), `mvcuda_splat_me.cuh`
-(ME pictures, match errors, local fallback, pair-statistic sums) and `mvcuda_splat_mo.cuh` (phase correlation,
-refinement, assignment), compiled twice as `mvcuda_splat_exact.cu` (`-fmad=false`) and `mvcuda_splat_fast.cu`.
+shared code in `mvc_splat_*.slang`); the host driver is `Sources/cuda/mvcuda_splat.inl` (build), `mvcuda_splat_me.inl`
+(ME pictures, match errors, local fallback, pair-statistic sums) and `mvcuda_splat_mo.inl` (phase correlation,
+refinement, assignment), compiled twice as `mvcuda_splat_exact.cpp` and `mvcuda_splat_fast.cpp`.
 Returns normal frames (no device-token output
 yet). Speed at 1080p 50 -> 59.94 (RTX 5090, High priority): about 200 fps, host-bound; GPU time per source picture
 (kernels only) about 2.4 ms. MT_SERIALIZED.
@@ -110,10 +112,10 @@ the clip by the exact CPU path (`test/stage_inputs.py`), so no stored data is ne
 - `test/check_fast.py`: every stage of the fast CPU path (with and without the AVX2 kernels) against the exact path,
   and the whole filter `exact=false` against `exact=true`; bounds: final vectors equal on >= 99.9 % of ME pixels,
   built frames <= 500 codes different, none by more than 2 (expected: 0).
-- `test/check_motion.py`: phase correlation, refinement, assignment, the fields and the chain from luma on CUDA exact
-  (bit-identical with the exact CPU path) and CUDA fast (final vectors within 0.01 px on >= 99 % of ME pixels).
-- `test/check_cuda.py`: ME pictures, match errors, local and temporal fallback and the build on CUDA exact
-  (bit-identical) and CUDA fast (reported).
+- `test/check_motion.py`: phase correlation, refinement, assignment, the fields and the chain from luma on GPU exact
+  (against the exact CPU path) and GPU fast (final vectors within 0.01 px on >= 99 % of ME pixels).
+- `test/check_cuda.py`: ME pictures, match errors, local and temporal fallback and the build on GPU exact
+  (against the exact CPU path) and GPU fast (reported).
 - `test/check_avs.py`: the whole filter through AviSynth+, random access: every copy frame equals its source picture,
   built frames equal the other backend.
 - `test/check_vectors.py`: the candidate-clip sources (SplatAnalyse round trip, MSplatVectors from MAnalyse and NVOFA,
