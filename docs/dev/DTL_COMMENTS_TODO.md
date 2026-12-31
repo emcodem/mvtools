@@ -197,6 +197,8 @@ EXPERIMENTS.md.
    rejects with and without the mean offset, before any filter work. (b) after the selection work of issue #12.
    2026-12-31, his test: a still picture with AddGrain and FadeOut over about 1 second (frames = fps), MDegrainN with tr 3 to 6 or more; count
    how many frame pairs keep their weight and how many run into the scene-change limit, against the same clip without the fade.
+   His result (comment 20950054, 2.7.50 on the CPU, tr 6, thSAD 250, thSCD1 400): from the first frames of the fade the bright areas stay noisy, in
+   the middle single blocks at random, at the end the whole frame, with coloured patches in the difference. A good test case for this item.
 35. MLE denoising filter with a texture library (discussion #13, 2026-12-27), for very noisy sources (SNR below 1). Align many
    candidate blocks to a clean estimate (normalised correlation; shift, lighting, optional rotation and scale), take the
    first principal component, repeat; clean blocks are kept in a library per shot and optionally per film. Research, a new

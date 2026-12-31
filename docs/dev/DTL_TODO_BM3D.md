@@ -40,7 +40,8 @@ these ideas; the earlier steps they build on are items 2c (`min_dist`), 2f (`bm_
    a paired `thSAD_nl` ([60, 40], linear in between).
    Offline model the same day (320 cases, radius 0, profile\dtl1231\mindist): no gain. Against min_dist 4: [8, 4] -0.01 dB, with 65 % of thSAD_nl for the
    second -0.01 / -0.03 dB, plain min_dist 2 +0.02 / +0.04 dB (adaptive_thr 0 / 1). Not built.
-   2026-12-31 (discussion #6, comment 20951909): with `thSAD_dup` only the copies should lose the temporal-first place, not every match. Being measured.
+   2026-12-31 (discussion #6, comment 20951909): with `thSAD_dup` only the copies should lose the temporal-first place, not every match.
+   Built and measured the same day, not merged; the temporal-first rule itself was removed again: it loses quality below noise 5 (EXPERIMENTS.md E13).
 4. `nl_group_thr` + `trim_t_pow2` (posts 26, 27), after item 3. The first drops all non-local members of a group when the
    temporal members show a detail that they lack; the second drops the worst temporal member at radius 2 / 4 / 8 so that the
    Haar tree separates the two subgroups. First step: a quality study without kernel work, which also has to compare ordering
