@@ -49,6 +49,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -472,9 +473,9 @@ namespace
   // the GPU library next to this plugin, mvtools_gpu (the same file mvtools2 and cudafilters load)
   struct SplatLib : gpuin::GpuLib
   {
-#define SF_FUNCTIONS(X) X(splat_ctx_create) X(splat_ctx_free) X(splat_ctx_has_source) X(splat_ctx_source) \
+#define SF_FUNCTIONS(X) X(splat_ctx_create) X(splat_ctx_free) X(splat_ctx_has_source) \
     X(splat_ctx_source_token) X(splat_ctx_source_frame) X(splat_ctx_token_output) X(splat_ctx_frame_start) \
-    X(splat_ctx_frame_finish) X(splat_ctx_frame_finish_token) X(splat_ctx_frame_token) X(splat_ctx_external) \
+    X(splat_ctx_frame_finish_token) X(splat_ctx_frame_token) X(splat_ctx_external) \
     X(splat_ctx_has_fields) X(splat_ctx_candidates) X(feature_missing)
     SF_FUNCTIONS(MV_GPU_MEMBER)
 
@@ -485,7 +486,7 @@ namespace
     }
 
   private:
-    SplatLib() : GpuLib("splatfps", "SPLATFPS_LOG")
+    SplatLib() : GpuLib("splatfps", "CUDAFILTERS_LOG")
     {
       void *lib = open(reinterpret_cast<const void *>(&SplatLib::get));
       bool all = true;
@@ -501,10 +502,94 @@ namespace
   // The GPU filter: the same frames as SplatFps (exact = false: fast arithmetic, a few codes +-1; exact = true: exp,
   // division and sqrt are the driver's approximations, so about 0.1-0.3 % of the samples differ by one code, about half
   // as many as with exact = false),
-  // built in a device context of the GPU library (SplatLib). Copy frames are the source frames, passed on.
+  // built in a device context of the GPU library (SplatLib). The output is a clip of GPU frames (token frames): built
+  // frames are registered device frames of the context, copy and scene-cut frames are the source frames on the device.
+  // The input can be normal frames or GPU frames.
   class CudaSplatFps : public SplatFps
   {
     void *ctx_ = nullptr;
+    MvCudaFrameFormat dev_fmt_ = {}; // the device frames (input and output)
+    // the makers of the registry frames: built frames (frame = output frame) and uploaded sources (frame = source)
+    unsigned long long producer_ = 0, src_producer_ = 0;
+    // GetFrame and the regeneration callbacks (which come from the threads of the consumers)
+    std::mutex mu_;
+    std::map<int, MvCudaTokenHeader> tok_; // the device frames of the normal source frames uploaded, so each is made once
+
+    // making an evicted built frame again is not implemented: the consumer reports an error
+    static int regen_built(void *, int, void *, MvCudaTokenHeader *)
+    {
+      return -2;
+    }
+
+    // the registry asks for an uploaded source frame it evicted
+    static int regen_src(void *user, int q, void *env, MvCudaTokenHeader *out)
+    {
+      CudaSplatFps *self = static_cast<CudaSplatFps *>(user);
+      try
+      {
+        std::lock_guard<std::mutex> lock(self->mu_);
+        const PVideoFrame f = self->child->GetFrame(q, static_cast<IScriptEnvironment *>(env));
+        return gpuin::upload_frame(f, self->vi, self->dev_fmt_, self->src_producer_, q, *out);
+      }
+      catch (...)
+      {
+        return -2;
+      }
+    }
+
+    // whether f, source frame q, is a GPU frame; one of another format than the clip is an error
+    bool input_token(const PVideoFrame &f, int q, MvCudaTokenHeader &h, IScriptEnvironment *env)
+    {
+      if (!gpuin::read_token(f, vi, h))
+        return false;
+      if (!gpuin::same_format(h.format, dev_fmt_))
+        env->ThrowError("CudaSplatFps: frame %d is a GPU frame of another format than the clip", q);
+      return true;
+    }
+
+    // (headers only; the window is wider than the held frames' so that a copy or scene-cut frame behind the look-ahead
+    // still finds its source)
+    void keep_token(int q, const MvCudaTokenHeader &h)
+    {
+      tok_[q] = h;
+      for (auto it = tok_.begin(); it != tok_.end();)
+        it = (it->first < q - 32 || it->first > q + 32) ? tok_.erase(it) : std::next(it);
+    }
+
+    // the uploaded source q when it is still in the registry, pinned (the caller unpins), else null
+    const MvCudaTokenHeader *pinned_token(int q)
+    {
+      const auto it = tok_.find(q);
+      return it != tok_.end() && SplatLib::get().token_pin(it->second.token) == 0 ? &it->second : nullptr;
+    }
+
+    // source frame q, read from the child as f, as an output frame (copy frames and scene cuts): a GPU frame as it is,
+    // a normal frame as the GPU frame of its upload, with the properties of f
+    PVideoFrame pass(int q, const PVideoFrame &f, IScriptEnvironment *env)
+    {
+      MvCudaTokenHeader h;
+      if (input_token(f, q, h, env))
+        return f;
+      SplatLib &lib = SplatLib::get();
+      if (const MvCudaTokenHeader *t = pinned_token(q))
+      {
+        h = *t;
+        lib.token_unpin(h.token);
+      }
+      else
+      {
+        const void *ptr[3];
+        int pitch[3];
+        planes_of(f, ptr, pitch);
+        if (lib.frame_upload(&dev_fmt_, ptr, pitch, src_producer_, q, &h))
+          env->ThrowError("CudaSplatFps: %s error while uploading source frame %d", dynlib::gpu_lib_name, q);
+        keep_token(q, h);
+      }
+      PVideoFrame src = f;
+      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
+      gpuin::write_token(dst, h);
+      return dst;
+    }
 
   public:
     CudaSplatFps(PClip c, int num, int den, bool exact, PClip vectors, const Config &cfg, IScriptEnvironment *env)
@@ -517,6 +602,8 @@ namespace
       if (const char *m = !exact && lib.feature_missing ? lib.feature_missing(MVCUDA_FEAT_SPLAT) : nullptr)
         env->ThrowError("CudaSplatFps: cannot run on this GPU: %s. exact = true runs without them, SplatFps is the CPU "
           "version.", m);
+      if (!gpuin::make_format(vi, dev_fmt_))
+        env->ThrowError("CudaSplatFps: this format cannot be a GPU frame (SplatFps is the CPU version)");
       MvCudaSplatParams p = { vi.width, vi.height, exact ? 1 : 0, &cfg_, fmt_.bits, fmt_.sub_w, fmt_.sub_h,
         fmt_.centre };
       ctx_ = lib.splat_ctx_create(&p);
@@ -525,10 +612,17 @@ namespace
           dynlib::gpu_lib_name);
       if (vectors_)
         lib.splat_ctx_external(ctx_);
+      lib.splat_ctx_token_output(ctx_);
+      // (nothing throws from here on: the destructor unregisters them)
+      producer_ = gpuin::add_producer(&CudaSplatFps::regen_built, this, env);
+      src_producer_ = gpuin::add_producer(&CudaSplatFps::regen_src, this, env);
     }
 
     ~CudaSplatFps() override
     {
+      for (const unsigned long long id : { producer_, src_producer_ })
+        if (id)
+          SplatLib::get().producer_unregister(id);
       if (ctx_)
         SplatLib::get().splat_ctx_free(ctx_);
     }
@@ -538,16 +632,46 @@ namespace
       return f;
     }
 
-    void upload(int q, IScriptEnvironment *env)
+    // source picture q into the context: a GPU frame as it is, a normal frame by way of a registered device frame,
+    // which copy frames of q then use
+    void ensure_source(int q, IScriptEnvironment *env)
     {
       SplatLib &lib = SplatLib::get();
       if (lib.splat_ctx_has_source(ctx_, q))
         return;
       PVideoFrame f = src_frame(q, env);
-      const void *ptr[3];
-      int pitch[3];
-      planes_of(f, ptr, pitch);
-      if (lib.splat_ctx_source(ctx_, q, ptr, pitch))
+      MvCudaTokenHeader h;
+      if (input_token(f, q, h, env))
+      {
+        gpuin::GpuFrame in;
+        in.frame = f;
+        in.fmt = &dev_fmt_;
+        in.environment = env_id_;
+        in.h = h;
+        in.rc = 0;
+        const int rc = gpuin::run_inputs(&in, 1, env,
+          [&](const unsigned long long *tok) { return lib.splat_ctx_source_token(ctx_, q, tok[0]); });
+        if (rc)
+          env->ThrowError("CudaSplatFps: %s error %d with the GPU source frame %d%s", dynlib::gpu_lib_name, rc, q,
+            gpuin::why_not_read(rc));
+        return;
+      }
+      int rc;
+      if (const MvCudaTokenHeader *t = pinned_token(q)) // uploaded for a copy frame before
+      {
+        rc = lib.splat_ctx_source_token(ctx_, q, t->token);
+        lib.token_unpin(t->token);
+      }
+      else
+      {
+        const void *ptr[3];
+        int pitch[3];
+        planes_of(f, ptr, pitch);
+        rc = lib.splat_ctx_source_frame(ctx_, q, ptr, pitch, src_producer_, q, &h);
+        if (!rc)
+          keep_token(q, h);
+      }
+      if (rc)
         env->ThrowError("CudaSplatFps: %s error while uploading source frame %d", dynlib::gpu_lib_name, q);
     }
 
@@ -591,7 +715,7 @@ namespace
     {
       SplatLib &lib = SplatLib::get();
       for (int q = std::max(0, e.p - 1); q <= e.p + 2; q++)
-        upload(q, env);
+        ensure_source(q, env);
       if (vectors_)
       {
         cand_fields(e.p, env);
@@ -604,9 +728,20 @@ namespace
 
     std::deque<int> started_; // output frames started on the device and not finished yet, oldest first (at most 2)
 
+    PVideoFrame __stdcall GetFrame(int k, IScriptEnvironment *env) override
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (plan_.empty()) // as SplatFps
+        return child->GetFrame(0, env);
+      k = k < 0 ? 0 : (k >= vi.num_frames ? vi.num_frames - 1 : k);
+      const PlanEntry &e = plan_[k];
+      const int q = copy_source(e);
+      return q >= 0 ? pass(q, src_frame(q, env), env) : built(e, env);
+    }
+
     // Frame k is usually started already (by the call for an earlier frame). Before it is handed on, the next built
-    // frame (up to 3 frames on) is started, so the device builds it while the host copies frame k out and the caller
-    // works on it; then the next source picture is decoded and staged (its fields follow on the device).
+    // frame (up to 3 frames on) is started, so the device builds it while the caller works on frame k; then the next
+    // source picture is decoded and staged (its fields follow on the device).
     PVideoFrame built(const PlanEntry &e, IScriptEnvironment *env) override
     {
       SplatLib &lib = SplatLib::get();
@@ -614,7 +749,7 @@ namespace
       {
         // out of order (a seek) or after an error: the frames started ahead are dropped
         for (; !started_.empty(); started_.pop_front())
-          lib.splat_ctx_frame_finish(ctx_, nullptr, nullptr);
+          lib.splat_ctx_frame_finish_token(ctx_, 0, 0, nullptr);
         start(e, env);
         started_.push_back(e.k);
       }
@@ -632,7 +767,7 @@ namespace
       for (int j = e.k + 1; j <= std::min(e.k + 3, vi.num_frames - 1); j++)
         if (plan_[j].kind == PlanEntry::Built)
         {
-          // already started when an error after this start (upload below) made the caller ask for frame e again
+          // already started when an error after this start (ensure_source below) made the caller ask for frame e again
           if (started_.size() < 2)
           {
             start(plan_[j], env);
@@ -643,22 +778,21 @@ namespace
         }
       if (last->p + 3 < n_src_)
       {
-        upload(last->p + 3, env);
+        ensure_source(last->p + 3, env);
         if (vectors_)
           cand_fields(last->p + 2, env); // the next frames' fields, queued behind the started frames
       }
-      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
-      void *ptr[3];
-      int pitch[3];
-      planes_of(dst, ptr, pitch);
       // the oldest started frame is e (frames are finished in the order they were started)
       started_.pop_front();
-      const int rc = lib.splat_ctx_frame_finish(ctx_, ptr, pitch);
-      // 1 / 2: a scene cut, nothing was built; source P / N passes on unchanged (as a copy frame)
+      MvCudaTokenHeader h;
+      const int rc = lib.splat_ctx_frame_finish_token(ctx_, producer_, e.k, &h);
+      // 1 / 2: a scene cut, nothing was built; source P / N passes on (as a copy frame)
       if (rc == 1 || rc == 2)
-        return rc == 1 ? src : srcN;
+        return rc == 1 ? pass(e.p, src, env) : pass(e.p + 1, srcN, env);
       if (rc)
         env->ThrowError("CudaSplatFps: %s error %d while building frame %d", dynlib::gpu_lib_name, rc, e.k);
+      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
+      gpuin::write_token(dst, h);
       return dst;
     }
   };
