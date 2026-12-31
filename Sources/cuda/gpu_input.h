@@ -290,12 +290,56 @@ namespace gpuin
     std::memcpy(dst->GetWritePtr(plane_id(h.format, 0)), &h, sizeof(h));
   }
 
+  // A token frame whose picture is an unchanged normal frame carries that frame in two frame properties (the frame and
+  // the token it belongs to), so that CudaDownload returns it without a copy. The token number tells a property that a
+  // later filter copied to its own output from a valid one.
+  inline constexpr const char *host_frame_key = "_MvGpuHostFrame", *host_token_key = "_MvGpuHostToken";
+
+  // takes the two properties off a frame that is about to be handed on (its properties were copied from another one)
+  inline void drop_host_frame(PVideoFrame &f, IScriptEnvironment *env)
+  {
+    if (env->propNumElements(env->getFramePropsRO(f), host_token_key) < 1)
+      return;
+    AVSMap *m = env->getFramePropsRW(f);
+    env->propDeleteKey(m, host_frame_key);
+    env->propDeleteKey(m, host_token_key);
+  }
+
+  inline void set_host_frame(PVideoFrame &dst, const MvCudaTokenHeader &h, const PVideoFrame &host, IScriptEnvironment *env)
+  {
+    AVSMap *m = env->getFramePropsRW(dst);
+    // a host without frame properties of this type (the VapourSynth bridge) refuses: the frame is downloaded then
+    if (env->propSetFrame(m, host_frame_key, host, PROPAPPENDMODE_REPLACE) == 0)
+      env->propSetInt(m, host_token_key, (int64_t)h.token, PROPAPPENDMODE_REPLACE);
+  }
+
+  // the picture of token frame src (header h) from its normal frame, with the properties src has now; null: download it
+  inline PVideoFrame host_frame_of(const PVideoFrame &src, const MvCudaTokenHeader &h, IScriptEnvironment *env)
+  {
+    const AVSMap *m = env->getFramePropsRO(src);
+    if (env->propNumElements(m, host_token_key) < 1)
+      return nullptr;
+    int e1 = 0, e2 = 0;
+    const int64_t token = env->propGetInt(m, host_token_key, 0, &e1);
+    PVideoFrame f = env->propGetFrame(m, host_frame_key, 0, &e2);
+    if (e1 || e2 || !f || (unsigned long long)token != h.token)
+      return nullptr;
+    try { env->CheckVersion(9); }
+    catch (const AvisynthError &) { return nullptr; }
+    env->MakePropertyWritable(&f); // the same picture with properties of its own
+    env->copyFrameProps(src, f);
+    drop_host_frame(f, env);
+    return f;
+  }
+
   // a new frame with the frame properties of src, where the host has them
   inline PVideoFrame new_frame(const VideoInfo &vi, const PVideoFrame &src, IScriptEnvironment *env)
   {
     try { env->CheckVersion(8); }
     catch (const AvisynthError &) { return env->NewVideoFrame(vi); }
-    return env->NewVideoFrameP(vi, const_cast<PVideoFrame *>(&src));
+    PVideoFrame dst = env->NewVideoFrameP(vi, const_cast<PVideoFrame *>(&src));
+    drop_host_frame(dst, env);
+    return dst;
   }
 
   // the plane pointers and pitches of a frame's picture, as the library's uploads take them. hpad, vpad: the luma

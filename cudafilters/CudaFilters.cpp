@@ -157,7 +157,9 @@ namespace
       CudaLib &lib = CudaLib::get();
       if (!lib.ok || !_fmt_ok || !same_format(h.format, _fmt))
         env->ThrowError("CudaDownload: frame %d is a GPU token of another format, or the GPU library is not loaded", n);
-      PVideoFrame dst = env->NewVideoFrameP(vi, &src);
+      if (PVideoFrame host = host_frame_of(src, h, env))
+        return host;
+      PVideoFrame dst = new_frame(vi, src, env);
       void *planes[4] = {};
       int pitches[4] = {};
       for (int p = 0; p < _fmt.planes; p++)

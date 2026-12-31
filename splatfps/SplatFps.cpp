@@ -597,6 +597,7 @@ namespace
       PVideoFrame src = f;
       PVideoFrame dst = env->NewVideoFrameP(vi, &src);
       gpuin::write_token(dst, h);
+      gpuin::set_host_frame(dst, h, f, env);
       return dst;
     }
 
