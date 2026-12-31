@@ -769,39 +769,20 @@ groupshared float bh_row2k[2112];
 groupshared float bh_row4k[4160];
 groupshared float bh_row12k[12288];
 
-[shader("compute")]
-[numthreads(BOX_H_THREADS, 1, 1)]
-void k_boxs_h_1k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp,
-    uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
-    uniform StructuredBuffer<int> crep, uniform int use_rep, uniform RWStructuredBuffer<float> outp)
-{
-    boxs_h_body<1088>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, crep, use_rep, outp, bh_row1k);
+// one entry point per row capacity: CAP floats of group-shared memory (ROW)
+#define BOXS_H(NM, CAP, ROW) \
+[shader("compute")] \
+[numthreads(BOX_H_THREADS, 1, 1)] \
+void NM(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp, \
+    uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val, \
+    uniform StructuredBuffer<int> crep, uniform int use_rep, uniform RWStructuredBuffer<float> outp) \
+{ \
+    boxs_h_body<CAP>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, crep, use_rep, outp, ROW); \
 }
 
-[shader("compute")]
-[numthreads(BOX_H_THREADS, 1, 1)]
-void k_boxs_h_2k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp,
-    uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
-    uniform StructuredBuffer<int> crep, uniform int use_rep, uniform RWStructuredBuffer<float> outp)
-{
-    boxs_h_body<2112>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, crep, use_rep, outp, bh_row2k);
-}
-
-[shader("compute")]
-[numthreads(BOX_H_THREADS, 1, 1)]
-void k_boxs_h_4k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp,
-    uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
-    uniform StructuredBuffer<int> crep, uniform int use_rep, uniform RWStructuredBuffer<float> outp)
-{
-    boxs_h_body<4160>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, crep, use_rep, outp, bh_row4k);
-}
+BOXS_H(k_boxs_h_1k, 1088, bh_row1k)
+BOXS_H(k_boxs_h_2k, 2112, bh_row2k)
+BOXS_H(k_boxs_h_4k, 4160, bh_row4k)
 
 // rows up to 12288 floats (48 KB of group-shared memory; wide ME pictures)
-[shader("compute")]
-[numthreads(BOX_H_THREADS, 1, 1)]
-void k_boxs_h_12k(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform StructuredBuffer<float> inp,
-    uniform int w, uniform int h, uniform int size, uniform int average, uniform float max_val,
-    uniform StructuredBuffer<int> crep, uniform int use_rep, uniform RWStructuredBuffer<float> outp)
-{
-    boxs_h_body<12288>(int(gtid.x), int(gid.x), int(gid.y), inp, w, h, size, average, max_val, crep, use_rep, outp, bh_row12k);
-}
+BOXS_H(k_boxs_h_12k, 12288, bh_row12k)
