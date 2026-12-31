@@ -150,6 +150,9 @@ does, a token clip in front of a CPU filter is a script error (CudaDownload miss
 crash, and the check would cost every CPU filter for a case the user must fix anyway. Rules out: token frames smaller
 than the declared size; fake VideoInfo on token clips; token checks in CPU filters.
 
+(Our CPU filters that accept token frames, such as MSuper, MAnalyse, SplatFps and SplatAnalyse, download them; that
+is a supported input, not a check for the script error above.)
+
 ## D15. slang-port is the default branch; gpu_work stays at the 2026-11-27 release (2026-11-30, decided)
 
 Development continues on `slang-port` (the GitHub default branch from 2026-11-30). `gpu_work` is not moved any more: it
@@ -291,6 +294,8 @@ fits small, stable filters whose only contract is parameters in, pixels out; mvt
 ## D8. How scripts call the GPU paths: Cuda* names, token out, explicit fallback (2026-11-02, decided and implemented)
 
 Asked 2026-10-30, decided by the user 2026-11-02. Supersedes D6 and the "silent fallback, opt-in" part of D5.
+(2026-12-31: `CudaSplatFps` of splatfps follows the usage rule too; before, it read and returned normal frames. It
+has no CPU fallback: `SplatFps` is its CPU version.)
 - **Names.** mvtools2 gets `CudaMSuper`, `CudaMAnalyse`, `CudaMRecalculate`, `CudaMCompensate`, `CudaMDegrain1..6` /
   `CudaMDegrainN`, `CudaMFlowFps` (same parameters as the CPU filter). The `gpu` parameter is **removed**: MSuper,
   MAnalyse, ... are pure CPU again, exactly as upstream. `make_qtgmc_gpu.py`, the bundle examples, uconvert's

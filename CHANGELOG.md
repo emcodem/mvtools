@@ -1,5 +1,12 @@
 Change log
 - Unreleased (GPU, review fixes)
+  - Mod: CudaSplatFps always returns GPU frames. A script needs CudaDownload() (cudafilters) behind it, also in
+    VapourSynth, wherever a filter or program that does not read GPU frames gets its output; without it the first
+    line(s) show garbage and the other pixels are undefined.
+  - Add: SplatFps and SplatAnalyse read GPU frames (they download them by themselves).
+  - Mod: GPU memory: the cache of GPU frames evicts frames that were already read before frames still waiting for their
+    reader.
+  - Mod: AviSynth+: CudaDownload returns the unchanged source frames of CudaSplatFps without a copy.
   - Mod: UConvert / UConvertClip: the option frc_8bit is removed. Deinterlacing and frame-rate conversion always run at
     the source bit depth (32-bit float at 16 bit). A script that passes frc_8bit must drop that argument.
   - Mod: the CUDA reference build of the GPU library (mvtools_cuda) and its switches are removed: the environment

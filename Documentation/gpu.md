@@ -23,7 +23,7 @@ This page describes what the functions do now (library API version 50). Design n
   their output there differs from builds of this branch before that date.
 - **Explicit names.** A `Cuda*` function runs on the GPU; the function without the prefix is the CPU filter. A `Cuda*`
   function takes the same parameters and defaults as its CPU filter (CudaMAnalyse / CudaMRecalculate add `slices`).
-- **Token frames out.** Every `Cuda*` function (mvtools2 and cudafilters) accepts normal or token frames and returns
+- **Token frames out.** Every `Cuda*` function (mvtools2, cudafilters and splatfps) accepts normal or token frames and returns
   token frames (normal input is uploaded inside the filter). End the GPU part of a script with `CudaDownload`. Vector
   clips are the exception: they stay normal frames.
 - **Explicit fallback.** A `Cuda*` function that cannot run on the GPU at all stops with an error at creation, unless
@@ -168,16 +168,16 @@ declared format whose first luma bytes hold a `MvCudaTokenHeader` (magic `MVCUDA
 filter and frame number that produced it, the format). Only the header is written; the rest of the frame is left
 untouched, so its pixels are meaningless until `CudaDownload` turns the token into a normal frame.
 
-- **Readers.** Every `Cuda*` function except `CudaSplatFps` reads token frames and uses the device frame directly. Of the CPU filters, `MSuper`,
-  `MCompensate`, `MDegrain1..6`, `MAnalyse`, `MRecalculate` and `MFlowFps` accept token frames too and download the
-  picture. Any other filter needs `CudaDownload` in front of it.
+- **Readers.** Every `Cuda*` function reads token frames and uses the device frame directly. Of the CPU filters, `MSuper`,
+  `MCompensate`, `MDegrain1..6`, `MAnalyse`, `MRecalculate`, `MFlowFps`, `SplatFps` and `SplatAnalyse` accept token
+  frames too and download the picture. Any other filter needs `CudaDownload` in front of it.
 - **Other plugins.** Plugins built against `mvtools_gpu.dll` (library API 31 or newer) can read and write token
   frames through it (device frame lookup, checked download, registering their own results): `CudaConvolution.dll`
   and `nvencmv.dll` do, so `Cuda*` filters followed by `CudaConvolution` stay on the GPU without a download in
   between. For plugins of other authors there is a small C interface with its own version and a complete example, which
   also runs their Vulkan shaders on the frames: `gpu_api/README.md` (AviSynth+, version 0.3,
   experimental).
-- **Usage rule.** One rule for mvtools2 and cudafilters: a `Cuda*` function accepts normal or token frames and always
+- **Usage rule.** One rule for mvtools2, cudafilters and splatfps: a `Cuda*` function accepts normal or token frames and always
   returns token frames; given normal frames, it uploads them itself (`CudaUpload` is not needed). End the GPU part with
   `CudaDownload` (it passes normal frames of any format through unchanged), and put it in front of every filter that
   does not read token frames. The mvtools2 functions upload each picture of a super clip once, shared by every GPU
@@ -189,7 +189,9 @@ untouched, so its pixels are meaningless until `CudaDownload` turns the token in
   for the `Cuda*` functions.
 - **Eviction.** The device frames live in a registry with a memory budget (`MVCUDA_CACHE_MB`). When a frame is evicted
   before it is read, the filter that produced it makes it again (an uploaded picture is uploaded again), so evictions cost
-  time but never change the result. The super pyramids that MAnalyse, MRecalculate and MFlowFps make on the device are
+  time but never change the result. Frames that were read at least once are evicted first, the longest unused one
+  before the others; frames nobody has read yet wait for their reader and are evicted only when they hold more than
+  half of the budget or nothing else is left. The super pyramids that MAnalyse, MRecalculate and MFlowFps make on the device are
   kept with the device frame of their picture and counted in the same budget.
 - **Supported formats.** The filters process planar Y or YUV (no RGB, no alpha), 8 to 16 bit integer, chroma subsampling 1
   or 2 in each direction (4:2:0, 4:2:2, 4:4:4, Y only), and at least 72 bytes per luma row (the header must fit).
@@ -543,7 +545,8 @@ needed.
 Under VapourSynth it also has `vs_gpu` (int, default 0), see "VapourSynth GPU clips" below.
 
 Turns token frames into normal frames and lets normal frames of any format pass through (it never stops at creation).
-An evicted frame is made again by its producer. It stops with an error when a token is of another format than the clip, or when the GPU library is not loaded.
+An evicted frame is made again by its producer. Under AviSynth+, the copy and scene-cut frames of `CudaSplatFps` that
+it made from normal source frames come back as those source frames, without a copy. It stops with an error when a token is of another format than the clip, or when the GPU library is not loaded.
 
 #### VapourSynth GPU clips (R82 and newer)
 
@@ -570,9 +573,11 @@ gpu = core.std.BoxBlur(gpu, hradius=1, vradius=1)    # VapourSynth, on the GPU
 gpu.set_output()
 ```
 
-- **Exception.** `CudaSplatFps` reads normal frames only: VapourSynth downloads a GPU clip for it by itself. (The same goes
-  for the `pelclip` of `CudaMSuper`, which the GPU does not support: it is an error, or with `cuda_cpu_fallback` /
-  `CUDA_CPU_FALLBACK=1` the CPU code uses it.)
+- **Read as pixels.** The `vectors` clip of `CudaSplatFps` and the `pelclip` of `CudaMSuper` are read as pixels:
+  VapourSynth downloads a GPU clip for them by itself. (The GPU does not support `pelclip`: it is an error, or with
+  `cuda_cpu_fallback` / `CUDA_CPU_FALLBACK=1` the CPU code uses it.)
+- **CudaSplatFps** returns token frames like the other `Cuda*` filters: put `CudaDownload` behind it, also when the
+  next filter is a VapourSynth filter.
 - **Mixing.** A `Cuda*` filter takes GPU and CPU clips together. VapourSynth filters that combine the pictures of
   several clips need them all on the same side: all GPU or all CPU.
 - **Output.** vspipe and other programs that use VapourSynth's script interface in the normal way get a CPU clip:
@@ -853,7 +858,7 @@ Read once per process.
 
 | Variable | Effect |
 |---|---|
-| `CUDAFILTERS_LOG` | Print for every filter whether it runs on the GPU or the CPU and why, and per-frame fallbacks |
+| `CUDAFILTERS_LOG` | Print for every filter whether it runs on the GPU or the CPU and why, and per-frame fallbacks. `splatfps.dll` and `nvencmv.dll` read it too, for their messages about the GPU library |
 | `CUDAFILTERS_STATS` | When CudaUpload / CudaDownload are destroyed: device frame registry statistics (frames, MB, uploads, downloads, evictions, regenerations) |
 
 ### GPU library (`mvtools_gpu.dll`)

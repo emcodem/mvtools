@@ -262,6 +262,7 @@ occlusion handling, and a Laplacian-pyramid splat picture build. The vectors can
 progressive, SD to UHD (per-size default settings).
 
     CudaSplatFps(c, 60000, 1001)
+    CudaDownload()    # cudafilters; CudaSplatFps returns GPU frames
 
 * Reference: `Documentation/splatfps.md`. Sources: `splatfps/` (CPU stages in `splatfps/core/`, GPU stages in
   `Sources/cuda/mvcuda_splat*`).

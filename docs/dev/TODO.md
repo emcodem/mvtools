@@ -152,6 +152,12 @@ DTL_COMMENTS_TODO.md.
 
 Speed steps: todo_performance.md.
 
+- Test suite: `splatfps/test/run_suite.py` expects `CudaSplatFps(exact=true)` to equal `SplatFps` bit for bit, which
+  Vulkan does not give (below): 28 of 35 cases fail, as they did before CudaSplatFps returned GPU frames.
+- UHD UConvert with frame-rate conversion: 35 to 66 frames are made again while the GPU frame budget grows (none with
+  a fixed `MVCUDA_CACHE_MB` of 8100).
+- UHD UConvert with `threads=4` collapses in speed: the host frame cache of 40 frames per thread is too small.
+
 1. Modular split (D12), left over: the NVOFA raw grid as a vector source; `CudaSplatAnalyse` with token candidate
    clips (needs float / 4-byte frames in the registry; low value, it duplicates the built-in path); overlap of the
    vector source with the build; tests in the suites, docs. `MSplatVectors(CudaMAnalyse(...))` works: 42 fps against
@@ -319,8 +325,6 @@ Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Nex
 - `nnedi3.slang`: `has_dp2a()` returns false always; removing it changed one compiled kernel.
 - About 470 fixed-parameter entry points of `gnsearch1.slang` are never compiled by the build (the general kernels run
   them), now one line each.
-- Bug (older than the clean-up): `CudaUpload().CudaSplatFps(...)` is accepted when the script loads and fails later in
-  `CudaDownload` ("a GPU token of another format").
 - The exchange-layer functions that only `vk_ext_test` uses (`mvg_vk_ext.cpp`).
 - cudafilters: `CudaPlanes` and `CudaMerge` could use the token-filter base class if `GetFrame` could be overridden.
 - Small Slang leftovers: the `G1G_` prefix of `gnsearch1.slang` covers more than the general entry points; its groups of

@@ -94,7 +94,10 @@ frames; `exact = true` over 60 source pictures), Core Ultra 9 285K (24 cores, 24
 
 ## CudaSplatFps(clip, int num, int den, bool exact = false, clip vectors, ...settings)
 
-The GPU path; same parameters as `SplatFps`, returns normal frames.
+The GPU path; same parameters as `SplatFps`. It returns GPU frames (token frames, see [gpu.md](gpu.md)) and takes
+normal or GPU frames. **Put `CudaDownload()` (`cudafilters.dll`) behind it** in front of every filter or program that
+does not read GPU frames (`Cuda*` filters, `SplatFps`, `SplatAnalyse` and `CudaConvolution` do). A script without it
+shows garbage in the first line(s) and undefined pixels.
 
 - `exact = false` (default): fast arithmetic; a few output samples per frame differ from `SplatFps` by one code.
 - `exact = true`: about half the speed of the fast mode. Not bit-identical with `SplatFps(exact = true)`:
@@ -114,6 +117,10 @@ reaches about 190 fps):
 | NVOFA (`CudaNVOFAnalyse`, see below) | ~86 |
 | `CudaMAnalyse(..., meander=false)` | ~47 |
 | `MAnalyse` (CPU) | ~24 |
+
+With `CudaDownload()` behind it, compared with the earlier filter that returned normal frames (RTX 5090, 4:2:2 10 bit,
+25 -> 50 fps): UHD without `Prefetch` is about 15 % slower, as the download no longer overlaps the build; with
+`Prefetch` it is not slower.
 
 ## SplatAnalyse(clip, ...settings)
 
@@ -141,8 +148,10 @@ Any filter that makes MAnalyse-format vector clips works: `MAnalyse`, `MRecalcul
 
 ```
 LoadPlugin("splatfps.dll")
+LoadPlugin("cudafilters.dll")                # CudaDownload
 c = LWLibavVideoSource("in.mov")             # YUV422P10 1920 x 1080
 CudaSplatFps(c, 60000, 1001)                 # built-in vectors
+CudaDownload()                               # GPU frames back to normal frames
 ```
 
 MVTools vectors (CPU analysis):
@@ -153,6 +162,7 @@ sup = MSuper(c, pel=2, hpad=16, vpad=16)
 bw = MAnalyse(sup, isb=true, delta=1, blksize=16, overlap=8)
 fw = MAnalyse(sup, isb=false, delta=1, blksize=16, overlap=8)
 CudaSplatFps(c, 60000, 1001, vectors=MSplatVectors(bw, fw))
+CudaDownload()
 ```
 
 The same with the GPU analysis: `CudaMSuper` / `CudaMAnalyse`. Use `meander=false` there: with the default
@@ -166,6 +176,7 @@ LoadPlugin("cudafilters.dll")
 bw = CudaNVOFAnalyse(c, isb=true, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64)
 fw = CudaNVOFAnalyse(c, isb=false, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64)
 CudaSplatFps(c, 60000, 1001, vectors=MSplatVectors(bw, fw))
+CudaDownload()
 ```
 
 ## Candidate clips

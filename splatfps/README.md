@@ -85,8 +85,10 @@ order; exact=false (FMA, single-precision exp, atomic splats) differs from it by
 shared code in `mvc_splat_*.slang`); the host driver is `Sources/cuda/mvcuda_splat.inl` (build), `mvcuda_splat_me.inl`
 (ME pictures, match errors, local fallback, pair-statistic sums) and `mvcuda_splat_mo.inl` (phase correlation,
 refinement, assignment), compiled twice as `mvcuda_splat_exact.cpp` and `mvcuda_splat_fast.cpp`.
-Returns normal frames (no device-token output
-yet). Speed at 1080p 50 -> 59.94 (RTX 5090, High priority): about 200 fps, host-bound; GPU time per source picture
+Reads normal or GPU frames and returns GPU
+frames (built frames are the context's device frames, copy and scene-cut frames the source frames on the device): a
+script puts `CudaDownload()` (cudafilters) behind it. `SplatFps` and `SplatAnalyse` download GPU frames themselves
+(`token_in.h`). Speed at 1080p 50 -> 59.94 (RTX 5090, High priority): about 200 fps, host-bound; GPU time per source picture
 (kernels only) about 2.4 ms. MT_SERIALIZED.
 
 ## Build

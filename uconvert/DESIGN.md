@@ -152,7 +152,7 @@ SD -> HD after it). Repetition runs after the scaling, so identical frames are s
 | stage | GPU chain (`gpu=true`, default) | CPU chain (`gpu=false`) |
 |---|---|---|
 | deinterlace | QTGMC (`QTGMC_gpu.avsi`) with its GPU switches; motion vectors optionally from the NVIDIA optical flow accelerator (`uc_qtgmc_nvof`) or NVENC's motion estimation (`uc_qtgmc_nvenc`, nvencmv) | QTGMC; preset `uc_qtgmc_preset` (default "Fast") in both chains |
-| frame-rate conversion (MC) | `CudaSplatFps`; candidates optionally from the NVIDIA optical flow accelerator (`uc_frc_nvof`: `CudaNVOFAnalyse` via `MSplatVectors`) or NVENC's motion estimation (`uc_frc_nvenc`: `CudaNVENCAnalyse`) | MVTools `MSuper` / `MAnalyse` (truemotion) / `MBlockFps(mode=3, blend=false)`; up to 2.5 Mpixel pel 4 / 16x16, above pel 2 / 32x32 |
+| frame-rate conversion (MC) | `CudaSplatFps` (GPU frames in and out); candidates optionally from the NVIDIA optical flow accelerator (`uc_frc_nvof`: `CudaNVOFAnalyse` via `MSplatVectors`) or NVENC's motion estimation (`uc_frc_nvenc`: `CudaNVENCAnalyse`) | MVTools `MSuper` / `MAnalyse` (truemotion) / `MBlockFps(mode=3, blend=false)`; up to 2.5 Mpixel pel 4 / 16x16, above pel 2 / 32x32 |
 | scale | `Cuda*Resize` (cudafilters, bit-identical with the CPU resizer); borders on the CPU | the AviSynth+ core resizer (`uc_scale_*`) |
 | interlace | `CudaConvolution`, built-in preset `balanced` | `mt_convolution` with the same taps |
 
@@ -166,9 +166,10 @@ CudaConvolution's `balanced` with `round_half_up` in the measured profile: the s
 to every sample below mid-grey (flat areas, 10 bit). Against the original (UHD 50p scaled to HD, Carmen clip, PSNR Y/U/V):
 halfup 42.7 / 49.0 / 46.5 dB, stock 42.6 / 48.6 / 46.5 dB, alch 37.6 / 40.8 / 43.8 dB.
 
-- GPU chain frames: QTGMC (`QTGMC_gpu_out_tokens`, not with alpha) and the Cuda resizers keep the pictures on the GPU
-  as token frames up to the next stage that reads normal frames (borders, bit-depth change, CudaSplatFps, 4:2:0 /
-  greyscale interlacing, the output); there a `CudaDownload()` is inserted. CudaConvolution reads token frames itself.
+- GPU chain frames: QTGMC (`QTGMC_gpu_out_tokens`, not with alpha), the Cuda resizers and CudaSplatFps keep the
+  pictures on the GPU as token frames up to the next stage that reads normal frames (borders, bit-depth change, 4:2:0 /
+  greyscale interlacing, the output); there a `CudaDownload()` is inserted. CudaConvolution and CudaSplatFps read token
+  frames themselves; with alpha or greyscale the frame-rate conversion starts and ends on normal frames.
 - The GPU chain stops with an error when no usable NVIDIA GPU is found. Single stages without a GPU path for a format
   (e.g. greyscale or alpha in QTGMC) run on the CPU with the same result (`cuda_cpu_fallback`).
 - Deinterlacing and MC frame-rate conversion keep the source bit depth (32-bit float: 16 bit, converted back to float
