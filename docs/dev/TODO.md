@@ -228,6 +228,8 @@ Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Nex
 
 ## VapourSynth / bridge
 
+- `CudaBM3D` and `CudaMDegrain3D` have no argument names for their unnamed parameters in the bridge (`arg1` ...):
+  `vsbridge/test/fields_names.py` fails for them.
 - MDepan under VS not verified (upstream now zeroes the reserved header field: byte-for-byte test possible); DePan /
   DePanEstimate through the shim (optional).
 - GitHub issue #4 (Selur): VapourSynth R82 GPU clips are released (gpu.md, "VapourSynth GPU clips"). Selur's test of the

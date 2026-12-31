@@ -2817,6 +2817,8 @@ std::vector<std::string> positional_names(const std::string &fname, size_t count
       {"cudaextracty", {"clip"}},
       {"cudacombineplanes", {"clip"}},
       {"cudaaddborders", {"clip", "left", "top", "right", "bottom"}},
+      {"cudaseparatefields", {"clip"}},
+      {"cudaweave", {"clip"}},
       {"cudaz_convertformat", {"clip"}},
       {"cudakeeponlybobshimmerfixes", {"input", "ref"}},
       {"cudaremovegrain", {"clip"}},
