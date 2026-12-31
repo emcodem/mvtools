@@ -59,3 +59,75 @@ void k_mg_merge_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, unif
 
 MERGE_ENTRY(u8, uint8_t)
 MERGE_ENTRY(u16, uint16_t)
+
+// ---- AddBorders: a frame inside a larger one, constant colour around it -------------------------------------------------
+// The planes of a device frame are packed rows of bytes that start at multiples of 4 (and of 256) in the buffer, so the
+// kernel writes a whole plane as words, for every sample size: fill is the border sample repeated over 32 bits.
+
+// one plane, all positions and lengths in bytes (rows: top, rows); 3 x 48 bytes (PARAM_ARRAY_MIN in mvc_pipe.slang)
+struct BdPlane
+{
+    int src, src_pitch;  // plane start in the source buffer, source row (the picture's row)
+    int dst, dst_pitch;  // plane start in the output buffer, output row
+    int left, top, rows; // where the picture sits
+    int words;           // output words of the plane
+    uint fill;
+    int pad[3];
+}
+
+// 4 output words per thread; block 128, group g = gid.y * 1024 + gid.x, gid.z = plane
+[shader("compute")] [numthreads(128, 1, 1)]
+void k_mg_borders(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<uint> a, uniform RwBuf<uint> d,
+    uniform BdPlane pl[3])
+{
+    const BdPlane q = pl[gid.z];
+    const int w0 = ((int(gid.y) * 1024 + int(gid.x)) * 128 + int(tid.x)) * 4;
+    if (w0 >= q.words)
+        return;
+    int y = (w0 * 4) / q.dst_pitch, x = w0 * 4 - y * q.dst_pitch;
+    const int n = min(4, q.words - w0);
+    for (int k = 0; k < n; k++)
+    {
+        const int sy = y - q.top, cx = x - q.left;
+        const bool one_row = x + 4 <= q.dst_pitch;
+        uint v = q.fill;
+        if (one_row && sy >= 0 && sy < q.rows && cx >= 0 && cx + 4 <= q.src_pitch)
+        {
+            // inside the picture: 4 bytes of the source row, at any alignment
+            const int at = q.src + sy * q.src_pitch + cx;
+            const int s = (at & 3) * 8;
+            v = a[at >> 2];
+            if (s != 0)
+                v = funnel_r(v, a[(at >> 2) + 1], uint(s));
+        }
+        else if (!one_row || (sy >= 0 && sy < q.rows && cx + 4 > 0 && cx < q.src_pitch))
+        {
+            // on an edge of the picture or across two output rows: byte by byte
+            v = 0;
+            for (int j = 0; j < 4; j++)
+            {
+                int bx = x + j, by = y;
+                while (bx >= q.dst_pitch)
+                {
+                    bx -= q.dst_pitch;
+                    by++;
+                }
+                const int ry = by - q.top, rx = bx - q.left;
+                uint byte = (q.fill >> (8 * j)) & 0xffu;
+                if (ry >= 0 && ry < q.rows && rx >= 0 && rx < q.src_pitch)
+                {
+                    const int at = q.src + ry * q.src_pitch + rx;
+                    byte = (a[at >> 2] >> ((at & 3) * 8)) & 0xffu;
+                }
+                v |= byte << (8 * j);
+            }
+        }
+        d[(q.dst >> 2) + w0 + k] = v;
+        x += 4;
+        while (x >= q.dst_pitch)
+        {
+            x -= q.dst_pitch;
+            y++;
+        }
+    }
+}

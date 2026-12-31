@@ -33,6 +33,7 @@ namespace mvfeat
       { "CudaMCompensate", MVCUDA_FEAT_COMPENSATE }, { "CudaMDegrain", MVCUDA_FEAT_DEGRAIN },
       { "CudaSplatFps", MVCUDA_FEAT_SPLAT }, { "CudaUpload", MVCUDA_FEAT_FRAMES }, { "CudaDownload", MVCUDA_FEAT_FRAMES },
       { "CudaExtractY", MVCUDA_FEAT_FRAMES }, { "CudaCombinePlanes", MVCUDA_FEAT_FRAMES },
+      { "CudaAddBorders", MVCUDA_FEAT_FRAMES },
       { "CudaBob", MVCUDA_FEAT_RESAMPLE }, { "CudaTemporalSoften", MVCUDA_FEAT_TEMPORAL },
       { "CudaQtgmcBinomial", MVCUDA_FEAT_TEMPORAL }, { "CudaMerge", MVCUDA_FEAT_MERGE },
       { "CudaKeepOnlyBobShimmerFixes", MVCUDA_FEAT_KOBS }, { "CudaRemoveGrain", MVCUDA_FEAT_REMOVEGRAIN },

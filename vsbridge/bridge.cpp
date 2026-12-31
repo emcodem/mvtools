@@ -1748,6 +1748,35 @@ bool vi_bob(const std::vector<AVSValue> &a, VideoInfo &vi, std::string &err)
   return true;
 }
 
+// AviSynth+ AddBorders (transform.cpp): the size with the borders (negative ones count as 0), with its argument checks
+bool vi_addborders(const std::vector<AVSValue> &a, VideoInfo &vi, std::string &err)
+{
+  vi = a[0].AsClip()->GetVideoInfo();
+  if (a[6].Defined())
+  {
+    if (a[5].AsInt(0) != 0)
+      return err = "AddBorders: color and color_yuv are mutually exclusive", false;
+    if (!vi.IsYUV() && !vi.IsYUVA())
+      return err = "AddBorders: color_yuv only valid for YUV color spaces", false;
+  }
+  const int b[4] = { std::max(a[1].AsInt(0), 0), std::max(a[2].AsInt(0), 0), std::max(a[3].AsInt(0), 0),
+    std::max(a[4].AsInt(0), 0) }; // left, top, right, bottom
+  if ((vi.IsYUV() || vi.IsYUVA()) && vi.NumComponents() > 1)
+  {
+    const int mw = (1 << vi.GetPlaneWidthSubsampling(PLANAR_U)) - 1, mh = (1 << vi.GetPlaneHeightSubsampling(PLANAR_U)) - 1;
+    const char *const side[4] = { "left side", "top", "right side", "bottom" };
+    for (const int i : { 0, 2, 1, 3 })
+    {
+      const int m = i & 1 ? mh : mw;
+      if (b[i] & m)
+        return err = "AddBorders: YUV image can only add by Mod " + std::to_string(m + 1) + " (" + side[i] + ").", false;
+    }
+  }
+  vi.width += b[0] + b[2];
+  vi.height += b[1] + b[3];
+  return true;
+}
+
 // AviSynth+ resizers (resample.cpp, FilteredResizeH / V): the target size, with their size checks
 bool vi_resize(const std::vector<AVSValue> &a, VideoInfo &vi, std::string &err)
 {
@@ -2008,6 +2037,9 @@ const std::vector<StandInSpec> &stand_in_specs()
       {"mergechroma", {"clip", "clip2", "weight"}, vi_first2, nearest_merge, "std.Merge"},
       {"bob", {"clip", "b", "c", "height"}, vi_bob, nearest_bob, "std.SeparateFields + resize.Bicubic"},
       {"temporalsoften", {"clip", "radius", "luma_threshold", "chroma_threshold", "scenechange", "mode"}, vi_first, nullptr, ""},
+      {"addborders",
+       {"clip", "left", "top", "right", "bottom", "color", "color_yuv", "resample", "param1", "param2", "param3", "r"},
+       vi_addborders, nullptr, ""},
       {"gaussresize",
        {"clip", "target_width", "target_height", "src_left", "src_top", "src_width", "src_height", "p", "b", "s", "force",
         "keep_center", "placement"},
@@ -2680,6 +2712,7 @@ std::vector<std::string> positional_names(const std::string &fname, size_t count
       {"cudamergechroma", {"clip", "clip2"}},
       {"cudaextracty", {"clip"}},
       {"cudacombineplanes", {"clip"}},
+      {"cudaaddborders", {"clip", "left", "top", "right", "bottom"}},
       {"cudakeeponlybobshimmerfixes", {"input", "ref"}},
       {"cudaremovegrain", {"clip"}},
       {"cudannedi3", {"clip"}},

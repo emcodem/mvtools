@@ -517,6 +517,15 @@ MVCUDA_API int mvcuda_frame_run(const unsigned long long *in_tokens, int n_in, c
 MVCUDA_API int mvcuda_frame_planes(const unsigned long long *in_tokens, int n_in, const int src_frame[3], const int src_plane[3],
   const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
+// ---- borders around a device frame (AviSynth+ AddBorders, mvcuda_merge.cpp) ---------------------------------------------
+// A new device frame of format out_fmt with the picture of in_token at (left, top), in luma samples, and one value per
+// plane around it. in_token and out_fmt: planar formats (not packed, no alpha) with the same bytes, bits and chroma
+// subsampling; left and top fit that subsampling and the picture fits inside out_fmt. fill[p]: the border sample of
+// plane p repeated over 32 bits. Returns 0, -1 no device, -2 device error, -4 bad arguments, MVCUDA_TOKEN_GONE when
+// the input was evicted.
+MVCUDA_API int mvcuda_add_borders(unsigned long long in_token, int left, int top, const MvCudaFrameFormat *out_fmt,
+  const unsigned fill[3], unsigned long long producer, int frame, MvCudaTokenHeader *out);
+
 // ---- MFlowFps on device frames (see mvcuda_flow.cpp) --------------------------------------------------------------------
 // Renders one interpolated frame (MFlowFps mask=2 path) on the GPU. The left and the right picture are device frames
 // (tokens); their super frames (level 0, chroma, pel 1, 2 or 4) are kept with them. vec_b / vec_f / vec_bb / vec_ff are

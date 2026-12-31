@@ -19,6 +19,15 @@ namespace mvc_tm
     int width[3], height[3], plane_ids[3], slot_of_plane[3];
   };
 
+  struct BordersParams
+  {
+    const void *src;                 // first plane of the source frame
+    void *dst;                       // first plane of the output frame
+    // per plane, positions and lengths in bytes (top, rows in rows)
+    int src_off[3], src_pitch[3], dst_off[3], dst_pitch[3], left[3], top[3], rows[3], words[3];
+    unsigned fill[3];                // the border sample repeated over 32 bits
+  };
+
   struct MergeParams
   {
     const void *a[3], *b[3];
@@ -38,4 +47,5 @@ namespace mvc_slang_tm
     int merge_chroma, int tail_c, void *scr, cudaStream_t st);
   void merge(const mvc_tm::MergeParams &prm, int planes, int bps, dim3 grid, int weight_i, int invweight_i, int bits,
     cudaStream_t st);
+  void borders(const mvc_tm::BordersParams &prm, int planes, dim3 grid, cudaStream_t st);
 }

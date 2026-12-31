@@ -13,6 +13,19 @@ namespace mvc_slang_tm
   {
     // the Slang struct MgPlane (48 bytes)
     struct MgPlane { int off, pitch_a, pitch_b, pitch_d, width, height, mode, tail, pad[4]; };
+    // the Slang struct BdPlane (48 bytes)
+    struct BdPlane { int src, src_pitch, dst, dst_pitch, left, top, rows, words; unsigned fill; int pad[3]; };
+  }
+
+  void borders(const BordersParams &prm, int planes, dim3 grid, cudaStream_t st)
+  {
+    BdPlane pl[3] = {};
+    for (int p = 0; p < planes; p++)
+      pl[p] = { prm.src_off[p], prm.src_pitch[p], prm.dst_off[p], prm.dst_pitch[p], prm.left[p], prm.top[p], prm.rows[p],
+        prm.words[p], prm.fill[p], {} };
+    mvg::Args a;
+    a.ro("a", (const unsigned *)prm.src).rw("d", (unsigned *)prm.dst).val("pl", pl);
+    mvg::dispatch(MVG_KERNEL(k_mg_borders), grid, dim3(128), st, a);
   }
 
   void merge(const MergeParams &prm, int planes, int bps, dim3 grid, int weight_i, int invweight_i, int bits,
