@@ -33,6 +33,9 @@ Change log
     and the allocation is tried again. Before, filters stopped with an error although memory could have been freed.
   - Mod: CudaBM3D, CudaMDegrain3D: an error for lack of GPU memory says how much was needed, how much is free, and what
     helps. So do the errors of other filters about frames that could not be read from or sent to the GPU.
+  - Fix: CudaMAnalyseP: two or more calls with different level counts (other blksize, overlap or levels) on one super clip
+    or on super clips of the same picture stopped with "the GPU search of frame ... failed" (with chroma=true or pel=4).
+    Since the release of 2026-12-08.
   - Fix: Vulkan: AMD GPUs: a workaround for wrong results and hangs of the motion search. On one AMD driver 8-bit writes to
     GPU memory were lost and one barrier was observed not to be enough in the step that makes the global vector; the
     kernels now write in another form and use two barriers there. AMD only: nothing changes on other GPUs. Confirmed on
