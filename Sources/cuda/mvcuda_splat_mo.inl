@@ -1,6 +1,6 @@
 // SplatFps motion estimation on the GPU: the phase-correlation vector source, the refinement, the forward / backward
 // assignment and the chain from the ME pictures to the local fallback of a source picture. Included after
-// mvcuda_splat_me.cuh by both variants, inside namespace SPLAT_NS (same exactness rules). Exact CPU path and
+// mvcuda_splat_me.inl by both variants, inside namespace SPLAT_NS (same exactness rules). Exact CPU path and
 // description: splatfps/core/splat_pcorr.h (phase correlation) and splatfps/core/splat_motion.h (refinement,
 // assignment).
 //

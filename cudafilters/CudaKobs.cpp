@@ -1,6 +1,6 @@
 // CudaKeepOnlyBobShimmerFixes(input, ref, rep, chroma): QTGMC_KeepOnlyBobShimmerFixes of QTGMC.avsi on the GPU (8 to 10
 // bit), and CudaRemoveGrain(clip, mode, modeU, modeV) for
-// the modes the GPU has (12, 20; 8 to 16 bit). Bit for bit with masktools2 / RgTools; the arithmetic is in mvcuda_kobs.cu.
+// the modes the GPU has (12, 20; 8 to 16 bit). Bit for bit with masktools2 / RgTools; the arithmetic is in mvcuda_kobs.cpp.
 //
 // The function's two mt_lutxy expressions are not re-implemented: the plugin runs the installed mt_lutxy once on an
 // n x n pattern of all (x, y) pairs (n = 256 at 8 bit, 1024 at 10 bit; 4:4:4, the pattern in every plane) and uses its

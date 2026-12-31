@@ -1,5 +1,5 @@
 // Launchers of the NNEDI3 kernels written in Slang (Sources/slang/nnedi3.slang, compiled to CUDA at build time), called
-// by mvcuda_nnedi3.cu.
+// by mvcuda_nnedi3.cpp.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -8,7 +8,7 @@
 
 namespace mvc_slang_nn
 {
-  // the device network (pointers of mvcuda_nnedi3.cu's NnNet)
+  // the device network (pointers of mvcuda_nnedi3.cpp's NnNet)
   struct Net
   {
     int xdia, ydia, nns, qual, asize, ks;

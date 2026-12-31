@@ -4,7 +4,7 @@
 # Two ways to build it:
 #   - as part of mvtools (root CMakeLists.txt, option MVTOOLS_CUDACONVOLUTION)
 #   - standalone from this folder (tools/build.ps1, tools/package.ps1): the plugin and its tests
-# The DLL has no GPU code: its GPU engine is the conv module of the shared GPU library (Sources/cuda/mvcuda_conv.cu,
+# The DLL has no GPU code: its GPU engine is the conv module of the shared GPU library (Sources/cuda/mvcuda_conv.cpp,
 # kernels Sources/slang/conv.slang), opened at run time from the plugin's folder like every GPU plugin of this package
 # (mvtools_cuda.dll on CUDA, mvtools_gpu.dll on Vulkan, src/avs/token_interop.cpp); CPU engines (cpu=true) built in.
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
@@ -97,7 +97,7 @@ endif()
 # VapourSynth bridge) next to the plugin after each build, so this build folder can be loaded and tested in place. Only
 # targets of this configuration (none in the standalone build).
 set(_cc_runtime_cmds "")
-foreach(_t mvtools_cuda mvtools_gpu mvtools_nvhw cudafilters mvtools_vsbridge)
+foreach(_t mvtools_gpu mvtools_nvhw cudafilters mvtools_vsbridge)
   if(TARGET ${_t})
     add_dependencies(CudaConvolution ${_t})
     list(APPEND _cc_runtime_cmds COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${_t}>"

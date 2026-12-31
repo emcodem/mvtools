@@ -1,4 +1,4 @@
-// Launch bounds of the portable BM3D kernels (Sources/slang/bm3d2.slang), included by mvcuda_bm3d2_slang.cu before
+// Launch bounds of the portable BM3D kernels (Sources/slang/bm3d2.slang), included by mvcuda_bm3d2_slang.cpp before
 // the generated source: 128 threads per workgroup, about 24 KB of group-shared memory; 3 workgroups per SM caps the
 // registers at 168.
 #pragma once

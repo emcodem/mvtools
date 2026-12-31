@@ -11,7 +11,7 @@
 //      the fly instead of being materialised: 10 arrays of frame size would cost about 220 MB per frame) and the
 //      FlowInterExtra blend, reading the reference frames through the pel-interleaved "finest" layout (MVFinest: sample (X, Y) of the finest plane is
 //      sub-plane (Y mod pel) * pel + (X mod pel) at (X / pel, Y / pel))
-// The kernels are written in Slang (Sources/slang/flow.slang, launchers in mvcuda_flow_slang.cu); they can also
+// The kernels are written in Slang (Sources/slang/flow.slang, launchers in mvcuda_flow_slang.cpp); they can also
 // materialise the full-size arrays for the golden-data tests (dbg slots in the header).
 
 #include "mvcuda_internal.h"

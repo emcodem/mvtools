@@ -185,7 +185,7 @@ namespace mvc_slang_pc
   bool wp_fill(dim3 g, dim3 b, cudaStream_t st, const float *x, const float *y, int W, int H, int T, const float *wx,
     const float *wy, const float *mean, void *X);
   bool wp_glob(dim3 g, dim3 b, cudaStream_t st, const float *vec, const float *h0, int replace, float *wp, float *glob);
-  // the global-candidate vote (k_pc_votes, k_pc_vote_sums, k_pc_glob): v0[4], vo[3] as mvcuda_splat_mo.cuh's PcVotes
+  // the global-candidate vote (k_pc_votes, k_pc_vote_sums, k_pc_glob): v0[4], vo[3] as mvcuda_splat_mo.inl's PcVotes
   bool votes(cudaStream_t st, const float *bv, const float *h0, const int *v0, const int *vo, int nv, long long *key,
     long long *wq, long long *sum, float *glob);
 }

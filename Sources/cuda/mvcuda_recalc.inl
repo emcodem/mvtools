@@ -6,11 +6,11 @@
 // neighbour results of the current pass), so one warp handles one block. The CPU code evaluates candidates
 // with early exits (cost so far >= best cost => skip); all partial costs are non-negative, so "full cost < best cost"
 // selects exactly the same candidate, which is what is done here, with the same early exits only to save work.
-// The kernels are written in Slang (Sources/slang/search_recalc.slang, launcher mvcuda_recalc_slang.cu); this file
+// The kernels are written in Slang (Sources/slang/search_recalc.slang, launcher mvcuda_recalc_slang.cpp); this file
 // holds the host side.
 
 #include "mvcuda_internal.h"
-#include "mvcuda_refine.cuh"
+#include "mvcuda_refine.inl"
 #include "mvcuda_search_slang.h"
 
 #include <cuda_runtime.h>
@@ -63,7 +63,7 @@ static int recalc_dev(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp,
 {
   if (!sp || !rp || !fs || !fr || !old_vectors || !out_vectors)
     return -4;
-  // supported: level-0-only super, luma only or luma + chroma, pel 1, 2 or 4, every search type of mvcuda_refine.cuh
+  // supported: level-0-only super, luma only or luma + chroma, pel 1, 2 or 4, every search type of mvcuda_refine.inl
   // (0 = exhaustive), smooth 0/1
   const int search_type = rp->search_type ? rp->search_type : mvc_refine::S_EXHAUSTIVE;
   if (sp->levels != 1 || rp->smooth < 0 || rp->smooth > 1 || rp->search_radius < 1 || rp->old_pel < 1

@@ -17,7 +17,7 @@
 // them, computed in the kernel (comp.slang fetch4) instead of stored.
 // One thread per output sample sums the (at most 2 x 2) blocks covering it; the sum is integer, so the order does not matter.
 // The kernels (blocks, sub-pel planes) are written in Slang (Sources/slang/comp.slang, launchers in
-// mvcuda_comp_slang.cu).
+// mvcuda_comp_slang.cpp).
 
 #include "mvcuda_internal.h"
 #include "mvcuda_comp_slang.h"
@@ -28,7 +28,7 @@
 
 namespace mvc
 {
-  // (mvcuda_frames.cu) pinned host memory -> upload buffer on the upload stream, the pipeline stream ordered after it;
+  // (mvcuda_frames.cpp) pinned host memory -> upload buffer on the upload stream, the pipeline stream ordered after it;
   // false when nothing could be queued
   bool up_copy(void *d, void *pin, size_t bytes, cudaEvent_t *done);
 }

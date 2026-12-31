@@ -1,7 +1,7 @@
 // mvtools_gpu (Vulkan) <-> mvtools_nvhw: leases of exportable device buffers for the hardware motion engines and the
 // calls into the helper library (loaded next to this library on first use). Host-ordered: the caller's GPU work that
 // writes a lease has finished (its stream was waited for) before a run call, and a run call returns when the engine
-// has finished. Used by the host code of the encoder motion estimation (mvcuda_nvenc_vec.cu).
+// has finished. Used by the host code of the encoder motion estimation (mvcuda_nvenc_vec.inl).
 #pragma once
 
 #include <cstddef>

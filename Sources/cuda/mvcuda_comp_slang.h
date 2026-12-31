@@ -1,4 +1,4 @@
-// Launchers of the MCompensate / MDegrain kernels written in Slang (Sources/slang/comp.slang), called by mvcuda_comp.cu
+// Launchers of the MCompensate / MDegrain kernels written in Slang (Sources/slang/comp.slang), called by mvcuda_comp.cpp
 // (the only form of these kernels): the blocks kernels and the pel-2 sub-pel planes.
 #pragma once
 

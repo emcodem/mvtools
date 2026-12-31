@@ -1,5 +1,5 @@
 // Launcher bodies of the SplatFps Slang kernels of one variant (mvc_splat_kernels.slang), included inside the variant's
-// namespace by mvcuda_splatf_slang.cu (fast, SPLAT_SL_EXACT 0) and mvcuda_splatx_slang.cu (exact, SPLAT_SL_EXACT 1)
+// namespace by mvcuda_splatf_slang.cpp (fast, SPLAT_SL_EXACT 0) and mvcuda_splatx_slang.cpp (exact, SPLAT_SL_EXACT 1)
 // after the generated source; SPLK(name) names the variant's entry point. Arguments in the order of the entry points'
 // parameters; an absent (null) optional buffer is replaced by another valid buffer of the call and flagged.
 

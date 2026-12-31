@@ -23,7 +23,7 @@
 
 namespace mvc16
 {
-  // the 16-bit sample builder (mvcuda_super.cu built with 16-bit samples)
+  // the 16-bit sample builder (mvcuda_super.inl built with 16-bit samples)
   int super_build_dev(const MvCudaSuperParams &p, const void *const src[3], const int src_pitch_bytes[3], mvc::DevSuper &out,
     cudaStream_t s);
 }

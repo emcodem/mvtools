@@ -73,7 +73,7 @@ MVCUDA_API unsigned mvcuda_features(void);
 // thread's next call. Optional export; does not make the device
 MVCUDA_API const char *mvcuda_feature_missing(unsigned feat);
 
-// ---- GPU MSuper (M2), see mvcuda_super.cu ------------------------------------------------------------------
+// ---- GPU MSuper (M2), see mvcuda_super.inl ------------------------------------------------------------------
 // All planes are packed (no pitch gap) padded planes of 16-bit samples: (w + 2*hpad) x (h + 2*vpad).
 
 #define MVCUDA_MAX_LEVELS 12
@@ -112,7 +112,7 @@ MVCUDA_API int mvcuda_super_plane_dims(const MvCudaSuperParams *p, int level, in
 MVCUDA_API int mvcuda_super_host(const MvCudaSuperParams *p, const void *const src[3], const int src_pitch_bytes[3],
   void *const out[]);
 
-// ---- GPU MRecalculate (M4), see mvcuda_recalc.cu ------------------------------------------------------------
+// ---- GPU MRecalculate (M4), see mvcuda_recalc.inl ------------------------------------------------------------
 
 typedef struct
 {
@@ -145,7 +145,7 @@ MVCUDA_API int mvcuda_recalc_host(const MvCudaSuperParams *sp, const MvCudaRecal
 MVCUDA_API int mvcuda_recalc_token(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp, unsigned long long src_token,
   unsigned long long ref_token, const int *old_vectors, int *out_vectors);
 
-// ---- GPU MAnalyse search (M3), see mvcuda_analyse.cu --------------------------------------------------------
+// ---- GPU MAnalyse search (M3), see mvcuda_analyse.inl --------------------------------------------------------
 
 // returned when the frame contains blocks that would need the CPU's "bad vector" wide search: use the CPU result
 #define MVCUDA_NEEDS_CPU -5
@@ -197,7 +197,7 @@ MVCUDA_API int mvcuda_analyse_host(const MvCudaSuperParams *sp, const MvCudaAnal
 MVCUDA_API int mvcuda_analyse_token(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, unsigned long long src_token,
   unsigned long long ref_token, int *payload, int payload_words);
 
-// ---- CudaMAnalyseP: the parallel block search (MAnalyseP), see mvcuda_gnsearch1_slang.cu ------------------------------
+// ---- CudaMAnalyseP: the parallel block search (MAnalyseP), see mvcuda_gnsearch1_slang.cpp ------------------------------
 // Optional export (feature MVCUDA_FEAT_GNSEARCH): a library without it has no CudaMAnalyseP.
 typedef struct
 {
@@ -275,7 +275,7 @@ MVCUDA_API int mvcuda_gnsearch_token(const MvCudaSuperParams *sp, const MvCudaGn
 MVCUDA_API int mvcuda_gnsearch2_token(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, unsigned long long a_token,
   unsigned long long b_token, int *payload_ab, int *payload_ba, int payload_words);
 
-// ---- vectors from NVIDIA's optical flow accelerator (cudafilters' CudaNVOFAnalyse, API 17), see mvcuda_nvof_vec.cu ------
+// ---- vectors from NVIDIA's optical flow accelerator (cudafilters' CudaNVOFAnalyse, API 17), see mvcuda_nvof_vec.inl ------
 // NOT MAnalyse's search and not bit-exact with any CPU code: the median of NVOFA's flow under each block, at 1/pel pixel,
 // clamped to MAnalyse's search area, with its SAD. Exported by mvtools_gpu only (mvtools_cuda does not build it).
 
@@ -300,7 +300,7 @@ MVCUDA_API int mvcuda_nvof_token(const MvCudaSuperParams *sp, const MvCudaNvofPa
 // 1 when NVOFA can be used (device present, nvofapi64.dll of the driver loaded, a session can be made), else 0.
 MVCUDA_API int mvcuda_nvof_available(void);
 
-// ---- vectors from the video encoder's motion estimation (nvencmv's CudaNVENCAnalyse, API 33), see mvcuda_nvenc_vec.cu --
+// ---- vectors from the video encoder's motion estimation (nvencmv's CudaNVENCAnalyse, API 33), see mvcuda_nvenc_vec.inl --
 // NOT MAnalyse's search and not bit-exact with any CPU code. Per call: one or more grey pictures per frame (luma, or
 // three colour channels), NVENC ME-only runs on them (8x8 grid, quarter pel), per grid cell the candidate with the lowest
 // cost (SAD + optional smoothness / consistency terms), then per block the median of the cells under it at 1/pel pixel,
@@ -358,7 +358,7 @@ MVCUDA_API int mvcuda_nvenc_available(int codec, char *why, int why_len);
 MVCUDA_API void mvcuda_nvhw_ref(void);
 MVCUDA_API void mvcuda_nvhw_unref(void);
 
-// ---- GPU MFlowFps (M7), see mvcuda_flow.cu -----------------------------------------------------------------------
+// ---- GPU MFlowFps (M7), see mvcuda_flow.inl -----------------------------------------------------------------------
 
 #define MVCUDA_FLOW_DEBUG_SLOTS 40
 
@@ -383,7 +383,7 @@ typedef struct
 // are (vx, vy, sad) int triples per block: backward vectors of the left frame, forward vectors of the right frame
 // (MFlowFps names: mvClipB at nleft, mvClipF at nright), forward vectors of the left frame, backward vectors of the right
 // frame. dst[plane] / dst_pitch_bytes[plane]: host frame planes to fill. dbg: NULL or MVCUDA_FLOW_DEBUG_SLOTS host
-// pointers (entries may be NULL) that receive intermediate arrays for the tests (see mvcuda_flow.cu).
+// pointers (entries may be NULL) that receive intermediate arrays for the tests (see mvcuda_flow.inl).
 MVCUDA_API int mvcuda_flow_host(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, const void *const src_raw[3],
   const int src_pitch_bytes[3], const void *const ref_raw[3], const int ref_pitch_bytes[3], const int *vec_b,
   const int *vec_f, const int *vec_bb, const int *vec_ff, void *const dst[3], const int dst_pitch_bytes[3],
@@ -393,7 +393,7 @@ MVCUDA_API int mvcuda_flow_host(const MvCudaSuperParams *sp, const MvCudaFlowPar
 // goes away)
 MVCUDA_API void mvcuda_cache_clear();
 
-// ---- device frames and tokens, see mvcuda_frames.cu ---------------------
+// ---- device frames and tokens, see mvcuda_frames.cpp ---------------------
 // A token stands for one frame kept in device memory. GPU filters return ordinary AviSynth frames whose first bytes hold a
 // MvCudaTokenHeader instead of the picture ("token frames"); a consumer finds the device frame by the token. The registry
 // has a byte budget (MVCUDA_CACHE_MB fixes it; default 256 MB, grown while frames have to be made again, up to a third of
@@ -540,7 +540,7 @@ MVCUDA_API int mvcuda_frame_run(const unsigned long long *in_tokens, int n_in, c
 MVCUDA_API int mvcuda_frame_planes(const unsigned long long *in_tokens, int n_in, const int src_frame[3], const int src_plane[3],
   const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
-// ---- MFlowFps on device frames (see mvcuda_flow.cu and mvcuda_flow_host above) -----------------------------------------
+// ---- MFlowFps on device frames (see mvcuda_flow.inl and mvcuda_flow_host above) -----------------------------------------
 // The same with the left / right pictures as device frames (tokens); the result is a new device frame (the pictures'
 // format), out its token (producer / frame for regeneration). MVCUDA_TOKEN_GONE when a token was evicted (API 16).
 MVCUDA_API int mvcuda_flow_token(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, unsigned long long left,
@@ -551,7 +551,7 @@ MVCUDA_API int mvcuda_flow_token_host(const MvCudaSuperParams *sp, const MvCudaF
   unsigned long long right, const int *vec_b, const int *vec_f, const int *vec_bb, const int *vec_ff, void *const dst[3],
   const int dst_pitch_bytes[3]);
 
-// ---- resampling (AviSynth+ FilteredResizeV / H semantics), see mvcuda_resample.cu ------------------------------------
+// ---- resampling (AviSynth+ FilteredResizeV / H semantics), see mvcuda_resample.cpp ------------------------------------
 // A program is the AviSynth integer resampling program of one plane after resize_prepare_coeffs: for each of target_size
 // output positions the first source position (offset) and taps coefficients (zero padded), fixed point with 14 bits
 // (8-bit data) or 13 bits (10..16-bit data), as the host made it for that bit depth. Kept on the device; 0 on failure.
@@ -570,7 +570,7 @@ MVCUDA_API int mvcuda_resample_v(const unsigned long long prog[3], unsigned long
 MVCUDA_API int mvcuda_resample_2d(const unsigned long long prog_h[3], const unsigned long long prog_v[3], int h_first,
   unsigned long long src_token, const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
-// ---- AviSynth+ TemporalSoften (focus.cpp), see mvcuda_temporal.cu ----------------------------------------------------
+// ---- AviSynth+ TemporalSoften (focus.cpp), see mvcuda_temporal.cpp ----------------------------------------------------
 // tokens[0 .. 2 * radius]: the frames n - radius .. n + radius (already clamped to the clip), the centre is tokens[radius].
 // luma_thresh / chroma_thresh 0..255 as the filter's arguments; scenechange already scaled as the filter's constructor does
 // (0 = off). MVCUDA_TOKEN_GONE when one of the inputs was evicted.
@@ -583,14 +583,14 @@ MVCUDA_API int mvcuda_temporal_soften(const unsigned long long *tokens, int radi
 MVCUDA_API int mvcuda_temporal_binomial(const unsigned long long tokens[5], int luma_thresh, int chroma_thresh, int scenechange,
   int w1, int inv1, int w2, int inv2, int tail_y, int merge_chroma, int tail_c, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
-// ---- AviSynth+ Merge / MergeLuma / MergeChroma (merge.cpp), see mvcuda_merge.cu ----------------------------------------
+// ---- AviSynth+ Merge / MergeLuma / MergeChroma (merge.cpp), see mvcuda_merge.cpp ----------------------------------------
 // Per plane: mode 0 keeps clip a's plane, 1 weighted merge (weight_i / invweight_i as the SIMD path computes them), 2
 // average, 3 clip b's plane. tail_start[p]: first sample of a row that the SIMD code leaves to its scalar tail (16-bit data
 // only: the vector body and the tail round differently).
 MVCUDA_API int mvcuda_merge(unsigned long long a, unsigned long long b, const int mode[3], int weight_i, int invweight_i,
   const int tail_start[3], unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
-// ---- MaskTools / RgTools building blocks and QTGMC_KeepOnlyBobShimmerFixes, see mvcuda_kobs.cu ------------------------
+// ---- MaskTools / RgTools building blocks and QTGMC_KeepOnlyBobShimmerFixes, see mvcuda_kobs.cpp ------------------------
 // 8 bit, and 9..16 bit in 16-bit containers; functions that take a lookup table work up to 10 bit (the table's bit depth
 // must be the frames').
 // 256 x 256 lookup table of a two-clip function (index x * 256 + y, as mt_lutxy(x, y)); kept on the device, 0 on failure
@@ -655,7 +655,7 @@ MVCUDA_API int mvcuda_qtgmc_backblend(unsigned long long thin, unsigned long lon
   unsigned long long prog_v, int h_first, const unsigned long long *refs, int nref, int sovs, unsigned long long producer, int frame,
   MvCudaTokenHeader *out);
 
-// ---- NNEDI3 field interpolation, see mvcuda_nnedi3.cu ------------------------------------------------------------------
+// ---- NNEDI3 field interpolation, see mvcuda_nnedi3.cpp ------------------------------------------------------------------
 // Bit for bit what plugins_JPSDR 4.1.0 nnedi3 computes for 8-bit data on CPUs it runs with opt = 6 (AVX2 + FMA3, no
 // AVX-512): new prescreener (pscrn 2..4) and int16 predictor (fapprox 15). The weights come prepared by the host exactly
 // as the plugin prepares them (see cudafilters\CudaNnedi3.cpp), in plain (unshuffled) order.
@@ -686,7 +686,7 @@ MVCUDA_API void mvcuda_nnedi3_free(void *net);
 MVCUDA_API int mvcuda_nnedi3(void *net, unsigned long long src, int field_n, int plane_mask, const int val_min[3],
   const int val_max[3], unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
-// ---- MCompensate / MDegrain1..6 / N on device frames (8 to 16 bit, pel 1, 2 or 4), see mvcuda_comp.cu --------
+// ---- MCompensate / MDegrain1..6 / N on device frames (8 to 16 bit, pel 1, 2 or 4), see mvcuda_comp.cpp --------
 // The pictures are device frames (tokens). The pel-1 super frame is the picture with replicated edges, read through
 // clamped coordinates; the pel-2 one (sharp = 2) adds the three Wiener sub-pel planes of the padded picture, made once per
 // device frame and kept with it (mvc::frame_subpel); pel 4 averages its quarter positions from them. Per-block tables are
@@ -717,7 +717,7 @@ MVCUDA_API int mvcuda_compensate(const MvCudaBlockGeom *g, unsigned long long sr
 MVCUDA_API int mvcuda_degrain(const MvCudaBlockGeom *g, int level, unsigned long long src, const unsigned long long *ref_b,
   const unsigned long long *ref_f, const int *blocks, int plane_mask, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
-// ---- SplatFps picture build (mvcuda_splat.cu) ---------------------------------------------------------------------
+// ---- SplatFps picture build (mvcuda_splat.cpp) ---------------------------------------------------------------------
 // Motion-compensated in-between picture from its two source pictures P and N (Laplacian-pyramid splatting; the
 // description and the exact CPU path are in splatfps/core/splat_core.h). Samples are float32 in 8-bit units,
 // value = (code - 2^(b-1)) / 2^(b-8). The motion behind it: block phase correlation gives candidate vectors, a
@@ -838,7 +838,7 @@ MVCUDA_API int mvcuda_splat_ctx_has_fields(void *ctx, int c); // 1 when the fiel
 MVCUDA_API int mvcuda_splat_ctx_candidates(void *ctx, int c, const float *fwd, int fwd_pitch_bytes, const float *bwd,
   int bwd_pitch_bytes, int n, int bwd_toward, int refine, const float *bias);
 
-// ---- CudaBM3D: BM3D / V-BM3D on device frames (mvcuda_bm3d.cu) (API 43) ----------------------------------------------
+// ---- CudaBM3D: BM3D / V-BM3D on device frames (mvcuda_bm3d.cpp) (API 43) ----------------------------------------------
 // Optional exports (feature MVCUDA_FEAT_BM3D): a library without them has no CudaBM3D.
 // A context holds the frames of a temporal window as float planes (source and reference clip, slot = frame % window),
 // the estimates of one centre frame and window accumulators (one per output frame being summed). The float conversion
@@ -910,7 +910,7 @@ MVCUDA_API int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsi
                                    // away: MVCUDA_BM3D_ST_D1 + 0..3 (members alone in their frame: not counted)
 MVCUDA_API int mvcuda_bm3d_stats(void *ctx, unsigned long long *out);
 
-// ---- CudaMDegrain3D: BM3D groups from motion vectors (mvcuda_bm3d.cu) (API 43) ---------------------------------------
+// ---- CudaMDegrain3D: BM3D groups from motion vectors (mvcuda_bm3d.cpp) (API 43) ---------------------------------------
 // Optional exports (feature MVCUDA_FEAT_MD3D). Per reference block of the centre frame's luma the group holds the block
 // itself and the vector-compensated, refined blocks of the 2 tr neighbour frames (admitted by SAD, ranked by SSD),
 // filtered with a 3-D hard threshold; every member's estimate goes back into the centre frame at the reference block's
@@ -964,7 +964,7 @@ MVCUDA_API int mvcuda_md3d_run(void *ctx, unsigned long long src, const unsigned
 // pass; 0 in the final pass); REFT, NLS, NLT = 0.
 MVCUDA_API int mvcuda_md3d_stats(void *ctx, int frame, unsigned long long *out);
 
-// ---- CudaConvolution resampler (integer downscale per axis, progressive or interlaced output), see mvcuda_conv.cu ------
+// ---- CudaConvolution resampler (integer downscale per axis, progressive or interlaced output), see mvcuda_conv.cpp ------
 // Output sample (y, x) of a plane is centred on source (y * factor_v, x * factor_h): a horizontal pass with the plane's H
 // kernel (luma_h for plane 0, chroma_h for planes 1 and 2) into a float intermediate, the optional intermediate clip, a
 // vertical pass with v, the output rule (offset + trunc / floor of the sum + 0.5) and the output limits. Every tap is one

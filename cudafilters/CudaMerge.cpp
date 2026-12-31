@@ -1,6 +1,6 @@
 // CudaMerge / CudaMergeLuma / CudaMergeChroma(clip, clip2, weight): AviSynth+ Merge, MergeLuma, MergeChroma on the GPU
 // bit for bit with what AviSynth+ 3.7.3 .. 3.7.5 (no Merge change between them) run on SSE2 / AVX2 CPUs. The per-plane
-// decisions follow the GetFrame functions of merge.cpp; the arithmetic is in mvcuda_merge.cu. Returns token frames (or a
+// decisions follow the GetFrame functions of merge.cpp; the arithmetic is in mvcuda_merge.cpp. Returns token frames (or a
 // source frame unchanged where the CPU filter returns it unchanged). The CPU filter is built too (VideoInfo, fallback).
 
 #include "CudaCommon.h"

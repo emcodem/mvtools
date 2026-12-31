@@ -1,8 +1,8 @@
 // The C API of mvtools_gpu (Vulkan) that is not compiled from the shared host sources of Sources/cuda: the library
 // information, the self-test and the NVIDIA hardware-engine entries (encoder motion estimation through mvtools_nvhw).
 //
-// What runs on Vulkan: SplatFps (mvcuda_splat_*, compiled from mvcuda_splat*.cu / .cuh) and the device frames behind
-// tokens (mvcuda_frame_*, mvcuda_token_*, mvcuda_producer_*: mvcuda_frames.cu). mvcuda_features() tells the plugins
+// What runs on Vulkan: SplatFps (mvcuda_splat_*, compiled from mvcuda_splat*.cpp / .inl) and the device frames behind
+// tokens (mvcuda_frame_*, mvcuda_token_*, mvcuda_producer_*: mvcuda_frames.cpp). mvcuda_features() tells the plugins
 // which filters have Vulkan kernels; for the others they take their CPU fallback or report that the GPU library has no
 // GPU version of the filter. The entries themselves are present (the plugins check that every symbol exists) and
 // return "no device" (-1), a null handle or nothing.

@@ -1,5 +1,5 @@
 // Single masktools2 operations on the GPU (8 to 16 bit, CudaLutxy up to 10 bit), bit for bit with masktools2 2.2.30 as
-// it runs on SSE2+ CPUs; the arithmetic is mvcuda_mt (mvcuda_kobs.cu):
+// it runs on SSE2+ CPUs; the arithmetic is mvcuda_mt (mvcuda_kobs.cpp):
 //   CudaLogic(a, b, mode, Y, U, V)                       mt_logic "min" / "max"
 //   CudaClamp(c, bright, dark, overshoot, undershoot, Y, U, V)   mt_clamp
 //   CudaExpand(c, mode, Y, U, V) / CudaInpand(...)       mt_expand / mt_inpand, mode "vertical"

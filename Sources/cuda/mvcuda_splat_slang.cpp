@@ -12,7 +12,7 @@ namespace mvc_slang
   bool vec_acc()
   {
     // k_splat (with the in-place parts) on every Vulkan device; it writes the plane layout there (acc_add in
-    // splat_hot.slang), so the normalisation reads planes (SPL_VEC 0 in mvcuda_splat.cuh)
+    // splat_hot.slang), so the normalisation reads planes (SPL_VEC 0 in mvcuda_splat.inl)
     return true;
   }
 

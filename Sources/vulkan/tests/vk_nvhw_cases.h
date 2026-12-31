@@ -1,6 +1,6 @@
 // Test cases of the hardware-engine helper kernels (nvhw.slang) and their CPU reference, transcribed line by line from
-// the CUDA kernels k_of_gray / k_of_blocks (mvcuda_nvof_vec.cu) and k_nv_pic / k_nv_select / k_nv_blocks
-// (mvcuda_nvenc_vec.cu), one warp's work done serially. A case is made from its spec and a seed, so building it twice
+// the CUDA kernels k_of_gray / k_of_blocks (mvcuda_nvof_vec.inl) and k_nv_pic / k_nv_select / k_nv_blocks
+// (mvcuda_nvenc_vec.inl), one warp's work done serially. A case is made from its spec and a seed, so building it twice
 // gives two identical, independent buffer sets (one for the GPU, one for the reference).
 #pragma once
 

@@ -5,7 +5,7 @@
 // GaussResize(w, h, 0, 0, w + eps, h + eps, p=2); SrchClipPP 1 uses BilinearResize to half size and back). The passes,
 // their order and the programs follow FilteredResize::CreateResize / CreateResizeH / CreateResizeV and the
 // FilteredResizeH / V constructors of AviSynth+ 3.7.5 (resample.cpp, GPL v2 or later); the kernels are in Resample.cpp,
-// the arithmetic in mvcuda_resample.cu. The CPU filter with the same arguments is built too (VideoInfo, exact fallback).
+// the arithmetic in mvcuda_resample.cpp. The CPU filter with the same arguments is built too (VideoInfo, exact fallback).
 // Chroma placement (_ChromaLocation, placement) is that of 3.7.4 and later; 3.7.3 always centres the chroma, so its
 // resizers give other chroma for 4:2:0 / 4:2:2 sources that carry _ChromaLocation (e.g. left).
 

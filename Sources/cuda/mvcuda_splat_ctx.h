@@ -1,5 +1,5 @@
 // SplatFps device pipeline: the per-filter context behind mvcuda_splat_ctx_* (mvcuda.h). One implementation per variant
-// (mvcuda_splat_ctx.cuh, compiled into mvcuda_splat_exact.cu and mvcuda_splat_fast.cu).
+// (mvcuda_splat_ctx.inl, compiled into mvcuda_splat_exact.cpp and mvcuda_splat_fast.cpp).
 #ifndef MVCUDA_SPLAT_CTX_H
 #define MVCUDA_SPLAT_CTX_H
 

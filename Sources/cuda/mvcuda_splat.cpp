@@ -1,7 +1,7 @@
-// SplatFps on the GPU: the C entries (mvcuda.h) for all stages; the kernels are in mvcuda_splat.cuh (picture build),
-// mvcuda_splat_me.cuh (ME pictures, match errors, local fallback, pair-statistic sums), mvcuda_splat_mo.cuh (phase
-// correlation, refinement, assignment) and mvcuda_splat_ctx.cuh (input / output conversion and the per-filter device
-// pipeline), built as an exact and a fast variant (mvcuda_splat_exact.cu, mvcuda_splat_fast.cu). The entries pick the variant by p->exact.
+// SplatFps on the GPU: the C entries (mvcuda.h) for all stages; the kernels are in mvcuda_splat.inl (picture build),
+// mvcuda_splat_me.inl (ME pictures, match errors, local fallback, pair-statistic sums), mvcuda_splat_mo.inl (phase
+// correlation, refinement, assignment) and mvcuda_splat_ctx.inl (input / output conversion and the per-filter device
+// pipeline), built as an exact and a fast variant (mvcuda_splat_exact.cpp, mvcuda_splat_fast.cpp). The entries pick the variant by p->exact.
 #include "mvcuda_internal.h"
 #include "mvcuda_splat_ctx.h"
 

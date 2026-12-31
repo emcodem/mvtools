@@ -94,7 +94,7 @@ public:
   void add_user() { ++_users; }
   void remove_user();
 
-  // Search configurations the GPU kernels implement (mvcuda_refine.cuh). type is a SearchType.h value. MAnalyse: p_fine is
+  // Search configurations the GPU kernels implement (mvcuda_refine.inl). type is a SearchType.h value. MAnalyse: p_fine is
   // pelsearch (level 0; -1: no search there), p_coarse is searchparam, coarse_type the search type of the coarse levels (search_coarse,
   // exhaustive by default; horizontal / vertical search every level with their own type); MRecalculate has one level,
   // p_fine = p_coarse = searchparam, n_levels = 1.

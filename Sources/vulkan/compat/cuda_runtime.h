@@ -1,6 +1,5 @@
 // The host API of the Vulkan backend of mvg, under the names of the CUDA runtime: the subset the host code of the GPU
-// library uses (streams, events, device / page-locked memory, copies, the last-error state), so the same host sources
-// build for CUDA (mvtools_cuda) and for Vulkan (mvtools_gpu). Implemented in Sources/vulkan/mvg_vk.cpp.
+// library uses (streams, events, device / page-locked memory, copies, the last-error state). Implemented in Sources/vulkan/mvg_vk.cpp.
 //
 // Semantics as in CUDA, with these mappings:
 //   - device pointers are Vulkan buffer device addresses: pointer arithmetic works as with CUDA pointers, and a kernel
@@ -17,8 +16,7 @@
 #include <cstdint>
 #include <cstring>
 
-// CUDA keywords in host code: device-only functions and kernel bodies are removed from the sources compiled here
-// (Sources/vulkan/tools/cuda_host_only.py); what is left is host code
+// CUDA keywords (the host code has no device functions)
 #define __host__
 #define __device__
 #define __global__
@@ -205,7 +203,7 @@ cudaError_t cudaLaunchKernel(const void *fn, dim3 g, dim3 b, void **args, size_t
 
 namespace mvg
 {
-  // a hand-written CUDA kernel launch site was reached (the host-only sources keep them as this call): records a launch
+  // the launch site of a kernel that does not exist in this backend was reached: records a launch
   // error and names the kernel once on stderr; returns 0 so it can stand where the launch expression stood
   int hand_kernel_missing(const char *kernel);
   // the device adds floats in buffers atomically

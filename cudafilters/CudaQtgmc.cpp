@@ -4,7 +4,7 @@
 // 15 bit, BackBlend up to 16 bit, YUV / Y).
 //
 // CudaQtgmcSharpLimit(edi, degrain1, fComp1, bComp1, resharpExpr, rgBlur, Sovs, degrain2, fComp3, bComp3, tr1 = 1,
-// smode = 2, precise = false, nref = 3): binomial1 .. sharpLimit1 in one step (mvcuda_qtgmc_sharp, mvcuda_kobs.cu):
+// smode = 2, precise = false, nref = 3): binomial1 .. sharpLimit1 in one step (mvcuda_qtgmc_sharp, mvcuda_kobs.cpp):
 //   binomial1 = TR1 0: edi;  1: degrain1.Merge(edi, 0.25);  2: degrain1.Merge(degrain2, 0.2).Merge(edi, 0.0625)
 //   SMode 0: resharp = binomial1
 //   SMode 1: resharp = binomial1.mt_lutxy(binomial1.RemoveGrain(rgBlur), resharpExpr, use_expr=1, U=3,V=3)
@@ -191,7 +191,7 @@ namespace
   // back blend (Sbb), followed with nref > 0 by the temporal limit of CudaQtgmcSharpLimit:
   //   thin.mt_makediff(mt_makediff(thin, lossed, U=1,V=1).RemoveGrain(12, -1).GaussResize(w,h, 0,0, src_width,src_height, p=5), U=2,V=2)
   // (QTGMC passes src_width / src_height = w + epsilon / h + epsilon). Only the luma of the inner chain matters (the outer
-  // mt_makediff copies thin's chroma), so the GPU resizes the luma alone (mvcuda_qtgmc_backblend, mvcuda_resample.cu).
+  // mt_makediff copies thin's chroma), so the GPU resizes the luma alone (mvcuda_qtgmc_backblend, mvcuda_resample.cpp).
   class CudaBackBlend : public GenericVideoFilter
   {
   public:

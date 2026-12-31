@@ -1,7 +1,7 @@
-// Internal types shared by the .cu files of the GPU library (not part of the C API).
+// Internal types shared by the .cpp files of the GPU library (not part of the C API).
 //
-// The kernel files (mvcuda_super.cu, mvcuda_recalc.cu, mvcuda_analyse.cu) are compiled twice, through the wrappers
-// *_8.cu / *_16.cu: MVC_PIX8 selects 8-bit samples (uint8_t), otherwise 16-bit samples (uint16_t, 9..16 bit data).
+// The kernel files (mvcuda_super.inl, mvcuda_recalc.inl, mvcuda_analyse.inl) are compiled twice, through the wrappers
+// *_8.cpp / *_16.cpp: MVC_PIX8 selects 8-bit samples (uint8_t), otherwise 16-bit samples (uint16_t, 9..16 bit data).
 // pix, MVC_NS and MVC_API() are the per-type names; everything in namespace mvc is type independent.
 #ifndef MVCUDA_INTERNAL_H
 #define MVCUDA_INTERNAL_H
@@ -28,7 +28,7 @@
 
 namespace mvc
 {
-  // ---- device selection (mvcuda_core.cu) -------------------------------------------------------------------------
+  // ---- device selection (mvcuda_core.cpp) -------------------------------------------------------------------------
   // The device used: GpuDevice() (device_select), else MVCUDA_DEVICE, else the first with compute capability >= 6.0;
   // fixed at the first use_device(). Every public entry point calls use_device() first (cudaSetDevice is per thread);
   // it returns false when there is no usable device. usable_device_count() does not fix the choice.
@@ -38,7 +38,7 @@ namespace mvc
   int device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max);
   int device_select(const char *spec, int flags, const char *who, char *err, int err_len);
 
-  // ---- pooled device memory and streams (mvcuda_core.cu) ---------------------------------------------------------
+  // ---- pooled device memory and streams (mvcuda_core.cpp) ---------------------------------------------------------
   // cudaMalloc / cudaFree synchronise the whole device and cost milliseconds; frame-sized buffers repeat every call,
   // so they are kept in a pool by exact size and reused. Thread safe.
   void *dev_alloc(size_t bytes);              // nullptr on failure
@@ -157,14 +157,14 @@ namespace mvc
 
 namespace MVC_NS
 {
-  // the per-type builder (mvcuda_super.cu): src[] are device plane pointers (pitch in bytes), ordered before s by the caller
+  // the per-type builder (mvcuda_super.inl): src[] are device plane pointers (pitch in bytes), ordered before s by the caller
   int super_build_dev(const MvCudaSuperParams &p, const void *const src[3], const int src_pitch_bytes[3], mvc::DevSuper &out,
     cudaStream_t s);
 }
 
 namespace mvc
 {
-  // ---- the pipeline stream (mvcuda_frames.cu) -----------------------------------------------------------------------
+  // ---- the pipeline stream (mvcuda_frames.cpp) -----------------------------------------------------------------------
   // Every operation on device frames (the cudafilters stages, MCompensate / MDegrain, the waits for uploads) runs on this
   // one stream, issued by one submitter thread in submission order, without a host wait: the submission order of the
   // AviSynth filters already orders producers before consumers. Uploads are copied ahead on their own stream, downloads
@@ -226,8 +226,8 @@ namespace mvc
   void *pipe_scratch(int id, size_t bytes);
   enum { SCRATCH_TEMPORAL = 0, SCRATCH_NNEDI3 = 1, SCRATCH_BINOMIAL = 2, SCRATCH_COUNT = 3 };
 
-  // ---- device frames behind tokens (mvcuda_frames.cu) -----------------------------------------------------------
-  // The pel-2 sub-pel planes of a frame as MSuper(pel=2, sharp=2) makes them (mvcuda_comp.cu): for each plane the three
+  // ---- device frames behind tokens (mvcuda_frames.cpp) -----------------------------------------------------------
+  // The pel-2 sub-pel planes of a frame as MSuper(pel=2, sharp=2) makes them (mvcuda_comp.cpp): for each plane the three
   // Wiener planes (horizontal, vertical, both) of the padded picture, ew x eh samples each, packed. Made once on the
   // pipeline stream by the first consumer that needs them and kept with the frame.
   struct DevSubpel
@@ -294,12 +294,12 @@ namespace mvc
   // a host picture (planes of p's format) as a transient device frame (for the host-memory test entry points); nullptr on failure
   // forgets the upload keys (mvcuda_frame_upload_keyed): the clips they name may be gone, and a new clip may get the address
   void keyed_clear();
-  // frees the pooled contexts (buffers, executable graphs) of CudaMAnalyseP's search (mvcuda_gnsearch1_slang.cu)
+  // frees the pooled contexts (buffers, executable graphs) of CudaMAnalyseP's search (mvcuda_gnsearch1_slang.cpp)
   void gnsearch_pool_clear();
   // issue() holds mvg::dispatch calls only, nothing else; they are issued directly
   inline cudaError_t graph_cache_run(cudaStream_t, const std::function<cudaError_t()> &issue) { return issue(); }
   inline void graph_cache_clear() {}
-  // CudaMAnalyseP (mvcuda_gnsearch1_slang.cu): the search of one frame pair, payload as mvcuda_gnsearch_token;
+  // CudaMAnalyseP (mvcuda_gnsearch1_slang.cpp): the search of one frame pair, payload as mvcuda_gnsearch_token;
   // with payload2 also the search of fr against fs (into payload2) in the same dispatches; fz / fg: the frames of the
   // predictor clips (gp->pr_token; none: null)
   int gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, const std::shared_ptr<DevFrame> &fs,

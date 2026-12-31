@@ -1,6 +1,6 @@
 // SplatFps stages around the motion vectors on the GPU: ME pictures, match errors (filtered displaced frame
 // difference), local fallback (vector-field inconsistency) and the sums of the pair statistic (scene cut, temporal
-// fallback). Included after mvcuda_splat.cuh by both variants, inside namespace SPLAT_NS (same exactness rules). Exact
+// fallback). Included after mvcuda_splat.inl by both variants, inside namespace SPLAT_NS (same exactness rules). Exact
 // CPU path and description: splatfps/core/splat_me.cpp.
 
 #include "../../splatfps/core/splat_const.h"

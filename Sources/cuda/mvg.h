@@ -13,7 +13,7 @@
 // Metal: the same table as an argument buffer (GPU addresses, each entry made resident). The Slang side compiles to the
 // matching layout (MVG_TAB_INDIRECT for SPIR-V / Metal, see mvc_common.slang).
 //
-// Usage (in the launcher .cu file of a module):
+// Usage (in the launcher .cpp file of a module):
 //   mvg::Args a;
 //   a.ro("in", in).val("w", w).val("h", h).rw("out", out);
 //   mvg::dispatch(MVG_KERNEL(k_box), grid, block, stream, a);

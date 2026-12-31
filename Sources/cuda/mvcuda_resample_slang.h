@@ -1,5 +1,5 @@
 // Launchers of the resampling kernels written in Slang (Sources/slang/resample.slang, compiled to CUDA at build time)
-// and their launch descriptions (mvcuda_resample.cu fills them).
+// and their launch descriptions (mvcuda_resample.cpp fills them).
 #pragma once
 
 #include <cuda_runtime.h>

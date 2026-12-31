@@ -1,5 +1,5 @@
 // Launchers of the MaskTools / RgTools / fused QTGMC kernels written in Slang (Sources/slang/kobs.slang, compiled to
-// CUDA at build time) and their launch descriptions (mvcuda_kobs.cu fills them).
+// CUDA at build time) and their launch descriptions (mvcuda_kobs.cpp fills them).
 #pragma once
 
 #include <cuda_runtime.h>
@@ -46,14 +46,14 @@ namespace mvc_ko
     Plane edi[3], d1[3], d2[3], ref[SL_REFS][3], d[3];
     const void *lut[2];             // the resharp mt_lutxy tables (luma, chroma)
     const void *lutp[2];            // Precise: the vresharp limit tables, else nullptr
-    int tr1, w1, inv1, w2, inv2;    // binomial: Merge weights (mvcuda_merge.cu weighted mode)
+    int tr1, w1, inv1, w2, inv2;    // binomial: Merge weights (mvcuda_merge.cpp weighted mode)
     int smode, nref, sovs, maxv;
   };
 }
 
 namespace mvc_slang_ko
 {
-  // the kernels on the grids mvcuda_kobs.cu computes; planes: planes of the frames, bps: bytes per sample
+  // the kernels on the grids mvcuda_kobs.cpp computes; planes: planes of the frames, bps: bytes per sample
   void rg(const mvc_ko::RgPlanes &g, int planes, int bps, dim3 grid, cudaStream_t st);
   void mt(const mvc_ko::MtPlanes &m, int planes, int bps, dim3 grid, cudaStream_t st);
   void kobs(const mvc_ko::KobsPlanes &k, int planes, int bps, dim3 grid, cudaStream_t st);

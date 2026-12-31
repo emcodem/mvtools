@@ -67,7 +67,7 @@ extern const int mvg_vk_ntables = (int)(sizeof(mvg_vk_tables) / sizeof(mvg_vk_ta
     "${tables}")
   target_include_directories(${target} BEFORE PRIVATE "${MVG_VK_DIR}/compat" "${MVG_VK_DIR}" "${MVG_VK_DIR}/../cuda"
     "${MVG_VK_HEADERS}" "${MVG_VK_VOLK_DIR}")
-  target_compile_definitions(${target} PRIVATE MVG_VULKAN VK_NO_PROTOTYPES)
+  target_compile_definitions(${target} PRIVATE VK_NO_PROTOTYPES)
   if(WIN32)
     target_compile_definitions(${target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN VK_USE_PLATFORM_WIN32_KHR)
   else()

@@ -1,5 +1,5 @@
-# slangc, the Slang compiler that turns the GPU kernels (Sources/slang, cudaconvolution/src/slang) into CUDA C++ /
-# SPIR-V at build time. Only a build tool: the plugins do not load any Slang library at run time.
+# slangc, the Slang compiler that turns the GPU kernels (Sources/slang, cudaconvolution/src/slang) into SPIR-V at
+# build time. Only a build tool: the plugins do not load any Slang library at run time.
 #
 # mvtools_find_slangc() sets SLANGC_EXECUTABLE (cache), in this order:
 #   1. SLANGC_EXECUTABLE given on the command line (-DSLANGC_EXECUTABLE=.../slangc)
@@ -60,7 +60,7 @@ function(mvtools_find_slangc)
   endif()
   if(NOT SLANGC_EXECUTABLE)
     message(FATAL_ERROR "slangc (the Slang compiler, release ${MVTOOLS_SLANG_VERSION}) is needed to build the GPU kernels "
-      "of mvtools_cuda / CudaConvolution / mvtools_gpu. Install it from https://github.com/shader-slang/slang/releases and "
+      "of mvtools_gpu. Install it from https://github.com/shader-slang/slang/releases and "
       "set SLANG_DIR (or put slangc on the PATH, or pass -DSLANGC_EXECUTABLE=...), or allow the automatic download "
       "(-DMVTOOLS_SLANG_DOWNLOAD=ON).")
   endif()

@@ -10,7 +10,7 @@
 // A block that would take the CPU's "bad vector" wide search on the slice path makes the call return MVCUDA_NEEDS_CPU.
 
 #include "mvcuda_internal.h"
-#include "mvcuda_refine.cuh"
+#include "mvcuda_refine.inl"
 #include "mvcuda_search_slang.h"
 #include "mvcuda_wave_slang.h"
 #include "mvg.h"
@@ -315,7 +315,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
   const bool use_pr = (fpr && (fpr[0] || fpr[1])) || use_prz;
   if (!sp || !ap || !fs || !fr || !payload)
     return -4;
-  // supported: luma only or luma + chroma, pel 1 or 2, field shift 0, every search type of mvcuda_refine.cuh
+  // supported: luma only or luma + chroma, pel 1 or 2, field shift 0, every search type of mvcuda_refine.inl
   // (the coarse levels use search_type_coarse, exhaustive by default, as on the CPU, except for the horizontal / vertical
   // types, which search every level with their own type)
   const int user_type = ap->search_type ? ap->search_type : mvc_refine::S_EXHAUSTIVE;
