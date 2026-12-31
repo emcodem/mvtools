@@ -901,11 +901,6 @@ public void st_release(RWStructuredBuffer<int> b, int i, int v)
 }
 
 // waits until b[i] >= need (acquire loads) and returns the value read; seen: a value read before or 0
-// short pause in a polling loop: none is issued here
-public void poll_pause()
-{
-}
-
 public int wait_at_least(RWStructuredBuffer<int> b, int i, int need, int seen)
 {
     while (seen < need)

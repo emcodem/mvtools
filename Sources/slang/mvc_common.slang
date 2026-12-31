@@ -269,14 +269,6 @@ public uint funnel_r(uint lo, uint hi, uint n)
     return uint(((uint64_t(hi) << 32) | uint64_t(lo)) >> (n & 31u));
 }
 
-// ---- exact math (appended) -----------------------------------------------------------------------------------------
-// exp of the exact variant: the float exp (not every device has fp64), so not bit-identical with the CPU's
-// (float)exp((double)x)
-public float exp_exact(float x)
-{
-    return exp(x);
-}
-
 // ---- buffer tables (appended) --------------------------------------------------------------------------------------
 // BufTab<T, N>: N buffers of element type T as ONE kernel parameter, indexed at run time (reference frames, sub-pel
 // planes). Use it instead of many single buffer parameters or buffer arrays. The host passes it with mvg::Args::tab.

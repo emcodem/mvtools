@@ -20,7 +20,7 @@ static const bool EX = SPLAT_EXACT != 0;
 float exp_ref(float x)
 {
     if (EX)
-        return exp_exact(x);
+        return exp(x); // not every device has fp64: not bit-identical with the CPU's (float)exp((double)x)
     return fast_exp(x);
 }
 
@@ -1840,13 +1840,6 @@ float fmin_cap(float c, float v)
 // CPU does. One thread per sum (2 x n_rows threads: P rows, then N rows): each thread runs one dependent chain of
 // double adds, twice as many threads share the latency. rows holds the binary64 bits (2 words per value). The double
 // addition is the integer form of mvc_wide.slang; SOFT: in chunks of 8 columns (test entry k_tf_rows_s)
-uint2 tf_add<let SOFT : bool>(uint2 acc, float v)
-{
-    if (SOFT)
-        return f64_add_soft(acc, f64_of_f32(v));
-    return f64_add_f32(acc, v);
-}
-
 void tf_rows_body<let SOFT : bool>(uint3 t, StructuredBuffer<float> fP, StructuredBuffer<float> fN, int W, int H, int x0,
     int x1, int y0, int y1, float cap, RWStructuredBuffer<uint> rows)
 {
@@ -1862,7 +1855,7 @@ void tf_rows_body<let SOFT : bool>(uint3 t, StructuredBuffer<float> fP, Structur
     {
         // one plain loop
         for (int x = x0; x < x1; x++)
-            acc = tf_add<SOFT>(acc, fmin_cap(cap, ld_plain(f, o + x)));
+            acc = f64_add_f32(acc, fmin_cap(cap, ld_plain(f, o + x)));
     }
     else
     {
@@ -1876,10 +1869,10 @@ void tf_rows_body<let SOFT : bool>(uint3 t, StructuredBuffer<float> fP, Structur
                 a[u] = fmin_cap(cap, ld_plain(f, o + x + u));
             [ForceUnroll]
             for (int u = 0; u < 8; u++)
-                acc = tf_add<SOFT>(acc, a[u]);
+                acc = f64_add_f32(acc, a[u]);
         }
         for (; x < x1; x++)
-            acc = tf_add<SOFT>(acc, fmin_cap(cap, ld_plain(f, o + x)));
+            acc = f64_add_f32(acc, fmin_cap(cap, ld_plain(f, o + x)));
     }
     rows[2 * k] = acc.x;
     rows[2 * k + 1] = acc.y;
