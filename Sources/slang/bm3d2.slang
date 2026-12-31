@@ -26,7 +26,9 @@
 //      chosen from all 8 lists with the spacing instead (b2_spaced_list);
 //   3. temporal matching (radius >= 1): per neighbour frame (-1 .. -radius, then +1 .. +radius) the candidates of
 //      +-ps_range around the ps_num best positions of the previous frame's list (the spatial list for the first frame)
-//      give a frame list of K entries the same way; it is merged into the group list (earlier lists win ties);
+//      give a frame list of K entries the same way; it is merged into the group list (earlier lists win ties). With
+//      thSAD_nl (and without thSAD_dup) the reference's own temporal match of each frame, when its SAD is below thSAD_nl,
+//      comes before all other entries (b2_traj_match);
 //   4. the reference block is forced in as entry 0 when the group does not hold it;
 //   5. group filtering in batches of R = 64 / K references (all R * K member patches in group-shared memory): row DCT,
 //      column DCT, 3rd-dimension Haar + hard threshold + inverse (one task per reference and coefficient position),
@@ -62,6 +64,8 @@ static const uint B2_PAD = 0x40000000u; // candidate indices of the empty list e
 // list distance of a demoted entry (thSAD_dup): behind every real distance, before the empty entries (B2_INF); demoted
 // entries keep their list order among themselves
 static const float B2_DEMOTE = 1.0e30f;
+
+static const float B2_NO_THSAD = 1.0e38f; // a.thsad above this: thSAD_nl is off (the launcher passes 3e38)
 
 // the plain values of a launch (Bm3d2Args in the launcher)
 struct Bm3d2Args
@@ -865,6 +869,32 @@ void b2_tiers<let K : int>(bool frame_list, int base, int team, int lane, int z,
     GroupMemoryBarrierWithGroupSync();
 }
 
+// thSAD_nl without thSAD_dup: the reference's temporal match in a neighbour frame is the first entry of the frame list
+// (b2_fp + base, sorted by distance) at most `reach` = |frame distance| * ps_range from the reference position. With
+// SAD < thSAD_nl against the reference it goes into the group list with the distance key b2_first_key, i.e. before
+// every other entry, so no non-local block takes its place. One per frame: with ps_range > 0 the windows of the seeds
+// overlap, and the list holds the same block several times and blocks shifted by a sample; these compete by distance as
+// all others do.
+float b2_first_key(float d)
+{
+    // strictly increasing in d and negative for every real distance (0 <= d < 2^126), without rounding: ties stay ties
+    return -asfloat(0x7f000000u - asuint(d));
+}
+
+// index of the match in the frame list, K: none
+int b2_traj_match<let K : int>(int base, int reach, int rx, int ry)
+{
+    int jm = K;
+    [ForceUnroll]
+    for (int j = K - 1; j >= 0; --j)
+    {
+        const uint p = b2_fp[base + j];
+        if (b2_fd[base + j] < B2_INF && max(abs(b2_px(p) - rx), abs(b2_py(p) - ry)) <= reach)
+            jm = j;
+    }
+    return jm;
+}
+
 // ---- final step (Wiener filtering) ----------------------------------------------------------------------------------
 // Each group, found on the basic estimate (src), is read twice: the pilot group from src (member slots 0 .. 31 of a
 // batch) and the noisy group from fsrc at the same positions (slots 32 .. 63), so a batch holds R = 32 / K references.
@@ -1389,6 +1419,36 @@ void bm3d2_core_r<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : 
                         b2_seed[team * 8 + lane] = b2_fp[gb + lane];
                     b2_tiers<K>(true, gb, team, lane, z, radius, rx, ry, pr, plane, stride, src, rp, a);
                 }
+                // thSAD_nl: the reference's temporal match of this frame goes first (b2_traj_match): entry jm of the
+                // frame list, its key km; K: none. Its SAD: one row per thread
+                int jm = K;
+                float dm = 0.0f, km = 0.0f;
+                if (ADMIT && a.thsad < B2_NO_THSAD && !(a.thsad_dup > 0.0f))
+                {
+                    jm = b2_traj_match<K>(gb, t * pr, rx, ry);
+                    if (jm < K)
+                    {
+                        const uint p = b2_fp[gb + jm];
+                        const int sp = fb + (b2_py(p) + lane) * stride + b2_px(p);
+                        float sad = 0.0f;
+                        [ForceUnroll]
+                        for (int k = 0; k < 8; ++k)
+                            sad += abs(rp[lane * 8 + k] - src[sp + k]);
+                        b2_u[tid] = sad; // the team lists are dead until the next b2_dump
+                    }
+                    GroupMemoryBarrierWithGroupSync();
+                    if (jm < K)
+                    {
+                        float sad = 0.0f;
+                        [ForceUnroll]
+                        for (int k = 0; k < 8; ++k)
+                            sad += b2_u[team * 8 + k];
+                        dm = b2_fd[gb + jm];
+                        km = b2_first_key(dm);
+                        if (!(sad < a.thsad))
+                            jm = K;
+                    }
+                }
                 // group list (cur) + frame list -> group list (cur ^ 1); the group list wins ties
                 {
                     const int gc = cur * B2_REFS * K + gb, gn = (cur ^ 1) * B2_REFS * K + gb;
@@ -1397,14 +1457,18 @@ void bm3d2_core_r<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : 
                     {
                         const int j = j0 + lane;
                         const float dg = b2_gd[gc + j];
-                        const int rg = j + b2_count_d<K, LOGK>(true, gb, dg, false);
+                        int rg = j + b2_count_d<K, LOGK>(true, gb, dg, false);
+                        if (ADMIT && jm < K) // the match counts with its key, not with its distance
+                            rg += (km < dg ? 1 : 0) - (dm < dg ? 1 : 0);
                         if (rg < K)
                         {
                             b2_gd[gn + rg] = dg;
                             b2_gp[gn + rg] = b2_gp[gc + j];
                         }
-                        const float df = b2_fd[gb + j];
-                        const int rf = j + b2_count_d<K, LOGK>(false, gc, df, true);
+                        const bool first = ADMIT && j == jm;
+                        const float df = first ? km : b2_fd[gb + j];
+                        const int jf = first ? 0 : ADMIT && jm < K && j < jm ? j + 1 : j;
+                        const int rf = jf + b2_count_d<K, LOGK>(false, gc, df, true);
                         if (rf < K)
                         {
                             b2_gd[gn + rf] = df;
@@ -1458,8 +1522,8 @@ void bm3d2_core_r<let K : int, let LOGK : int, let TEMPORAL : bool, let ADMIT : 
     // the centre frame's entries were chosen with thSAD_nl and the spacing (b2_spaced_list) and all stay; a non-local
     // entry of a neighbour frame also leaves when it lies closer than min_dist (max(|dx|, |dy|)) to a member of its own
     // frame admitted before it: the reference's temporal matches (never removed themselves) and the non-local entries
-    // kept earlier in the list. List order kept, the reference first, the group is cut to the largest
-    // power of two with pow2; empty list entries are never admitted
+    // kept earlier in the list. List order kept (so the matches of b2_traj_match stay in front), the reference first,
+    // the group is cut to the largest power of two with pow2; empty list entries are never admitted
     if (ADMIT)
     {
         for (int j = lane; j < K; j += 8)

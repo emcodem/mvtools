@@ -14,6 +14,10 @@ Change log
   - Add: CudaMDegrain1..6, CudaMDegrainN and CudaMCompensate take super clips with pel=4 on the GPU. Before, that was an
     error, or ran on the CPU with cuda_cpu_fallback = true. The output is the same as the CPU filters', and the references
     need no more GPU memory than with pel=2.
+  - Mod: CudaBM3D: thSAD_nl with radius > 0 (and thSAD_dup = 0): the reference block's own best temporal match in every
+    neighbour frame now takes a place in the group before every non-local block, when its SAD is below thSAD_nl. Before,
+    similar blocks of the same frame pushed it out on noisy input. The output of such scripts changes (stronger
+    denoising at the same sigma); all other scripts give the same output as before.
   - Add: CudaMDegrain3D: centre_only=true writes back only the filtered reference block, not the estimates of the other
     members of its group. sigma_spatial now works in the final pass (ref) too; before, it was ignored there.
   - Add: MRecalculate: trymany=true searches around the 4 old vectors next to a block too, not only around the
