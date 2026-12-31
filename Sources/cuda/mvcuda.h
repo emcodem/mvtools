@@ -534,7 +534,7 @@ MVCUDA_API int mvcuda_convert_chroma(unsigned long long program, int row_step, u
 #define MVCUDA_BITS_LUT 0     // integer input: output = table[c][x]; table: 256 (8 bit input) or 65536 output samples
 #define MVCUDA_BITS_DITHER 1  // integer input and output, ordered dither: table[c][min(max(2 * pre[c][x] + matrix value of
                               // the position, 0) >> shift, top)]; table: top + 1 output samples
-#define MVCUDA_BITS_FLOAT 2   // float input: (x - src_offset) * mul + dst_offset, two float operations. Integer output:
+#define MVCUDA_BITS_FLOAT 2   // float input: (x - src_offset) * mul + dst_offset. Integer output, rounded once:
                               // limited to 0..top in float, then truncated (NaN, +inf: top). Float output: stored as it
                               // is (offsets 0 and mul 1: the input bits)
 typedef struct

@@ -3,7 +3,7 @@
 // frame whenever the GPU cannot (exact fallback).
 //
 // The arguments become a list of at most 3 steps (plan_of), each with tables and constants made here: integer input goes
-// through a table per plane kind, float input is computed in the kernel as two float operations (mvcuda_convert_bits).
+// through a table per plane kind, float input is computed in the kernel (mvcuda_convert_bits).
 //
 // GPU cases: planar Y, YUV 4:2:0 / 4:2:2 / 4:4:0 / 4:4:4 and planar RGB, 8..16 bit and float, ordered dither. CPU filter
 // (an error unless cuda_cpu_fallback, like every Cuda* filter): dither=1 (Floyd-Steinberg), alpha, packed formats, and
@@ -12,7 +12,7 @@
 // Differences from the CPU filter:
 // - limited to limited down-conversion 14->12, 14->10, 12->10: the top codes stay at the target maximum (the CPU's SIMD
 //   paths give maximum + 1)
-// - float input: multiply and add are two operations; a CPU with AVX2 fuses them, single samples differ by 1
+// - float to float: a denormal input sample counts as 0
 // - ordered dither is also applied where source bits - dither_bits > 8 asks for an intermediate depth below the target
 // - fulls omitted: the range is read from the _ColorRange property of every frame, not of frame 0 only
 

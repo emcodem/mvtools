@@ -1,7 +1,7 @@
 // Bit depth conversion of device frames (launched by Sources/cuda/mvcuda_bits_slang.cpp for mvcuda_convert_bits): one
 // launch per step, one group layer (z) per plane, 4 samples per thread. Integer sources go through tables made on the
 // host (entries of the output sample type), so no argument of the conversion reaches the kernels' arithmetic; float
-// sources are computed as two separate float operations (this file is compiled without contraction).
+// sources are computed here (this file is compiled without contraction).
 
 import mvc_common;
 import mvc_pipe;
@@ -104,8 +104,27 @@ CB_DITHER_ENTRY(k_cb_dither_u16_u8, uint16_t, uint8_t)
 CB_DITHER_ENTRY(k_cb_dither_u16_u16, uint16_t, uint16_t)
 
 // ---- float source -----------------------------------------------------------------------------------------------------
-// integer target: (x - src_offset) * mul, then + dst_offset (which holds the rounding 0.5), limited in float and
-// truncated; NaN and +inf give top
+// a * m + o rounded once, as a fused multiply-add gives it (Vulkan does not promise that for fma): the rounding errors of
+// the product (Dekker) and of the sum (Knuth) are computed exactly and added at the end.
+float cb_fused(float a, float m, float o)
+{
+    precise float p = a * m;
+    precise float ca = a * 4097.0f;
+    precise float ah = ca - (ca - a);
+    precise float al = a - ah;
+    precise float cm = m * 4097.0f;
+    precise float mh = cm - (cm - m);
+    precise float ml = m - mh;
+    precise float e = ((ah * mh - p) + ah * ml + al * mh) + al * ml;
+    precise float s = p + o;
+    precise float b = s - p;
+    precise float t = (p - (s - b)) + (o - b);
+    precise float v = s + (t + e);
+    return v;
+}
+
+// integer target: (x - src_offset) * mul + dst_offset (which holds the rounding 0.5), limited in float and truncated; NaN
+// and +inf give top. Beyond +-1e6 the result is outside every integer range and the correction could overflow.
 #define CB_FLOAT_INT_ENTRY(NAME, D) \
 [shader("compute")] [numthreads(128, 1, 1)] \
 void NAME(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<uint> s, uniform RwBuf<D> d, \
@@ -123,8 +142,7 @@ void NAME(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<ui
         if (k < n) \
         { \
             precise float a = asfloat(s[at + k]) - q.src_offset; \
-            precise float b = a * q.mul; \
-            precise float v = b + q.dst_offset; \
+            float v = abs(a) < 1.0e6f ? cb_fused(a, q.mul, q.dst_offset) : a * q.mul; \
             v = v < top ? v : top; \
             r[k] = v > 0.0f ? int(v) : 0; \
         } \
