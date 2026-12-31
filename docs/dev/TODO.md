@@ -400,9 +400,11 @@ CUDA-only ones (marked) are frozen.
 - SD content resized to 768x576 gives two md5 classes run to run (frame 24), release DLL too.
 - Yadifmod2 reads uninitialised memory at row ends (stock Ultra Fast not reproducible; third-party).
 
-## Barriers around `freq` in the global-vector step (found 2026-12-30)
+## AMD: open after 2026-12-31
 
-`glob_estimate` (search_fix.slang) clears, count and read the storage buffer `freq` with
-`GroupMemoryBarrierWithGroupSync` in between, which formally orders only group-shared memory. `pay` between the rows is the same case. No
-wrong output seen, and it does not explain the wrong global vectors on an AMD driver. First step: `AllMemoryBarrierWithGroupSync` at
-these places, output md5-identical, speed of the search on the 5090 and the 4060 unchanged.
+- Random small errors in single frames of 16-bit clips (integrated RDNA2 GPU, several queues, about 1 of 100 frames; once also with one queue).
+  Cause not known. The missing buffer barriers (`freq`, `pay` in search_fix.slang) and the waits between queues (`MVG_VK_HOST_WAITS`)
+  are in; whether they help needs a test on that GPU. Not explained: why 8-bit clips never failed.
+- `CudaMAnalyse` with pel=4 crashes while the driver compiles `k_sgen_e2_u8`. Suspicion: a buffer address kept in group-shared memory.
+  The compile test (profile\amd_fix\compile_test) decides.
+- NNEDI3 with 48x6 windows above 8 bit needs more than 32 KB of group-shared memory: no check at creation.

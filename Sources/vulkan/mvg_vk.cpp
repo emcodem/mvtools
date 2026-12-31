@@ -157,6 +157,7 @@ namespace
     uint32_t feats = 0;       // the optional features enabled on the device (mvg::vk::Need bits): what kernels may need
     bool uma = false;      // integrated GPU
     bool amd_fix = false;  // the AMD driver workarounds block_pointers and double_barriers
+    bool host_waits = false; // a submission also waits for what the host has seen finish on other streams (collect_waits)
     bool pc_ubo = false;   // kernels that index push-constant arrays at run time read them from a uniform buffer
     uint32_t mt_dev = 0, mt_host = 0;
     uint32_t max_push = 128, max_push_desc = 32;
@@ -183,6 +184,19 @@ namespace
     std::set<MvgVkStream *> streams;
     std::condition_variable stcv; // a pin count fell to 0
     std::atomic<uint64_t> next_sid{ 1 };
+    // the streams' timeline semaphores. A stream takes a free one and gives it back when it is destroyed; the next stream
+    // goes on counting from its last value. None is ever destroyed, so a submission may name any of them at any time.
+    // seen: the highest value the host knows to be reached (host_seen)
+    struct Line
+    {
+      VkSemaphore tl = VK_NULL_HANDLE;
+      uint64_t last = 0; // (stmu) free: the last value of the stream that had it
+      std::atomic<uint64_t> seen{ 0 };
+    };
+    static constexpr int MAX_LINES = 1024;
+    Line lines[MAX_LINES];
+    std::atomic<int> nlines{ 0 };
+    std::vector<int> free_lines; // (stmu)
     Alloc dummy;     // bound for null buffer arguments
     std::atomic<bool> lost{ false };
   };
@@ -764,6 +778,7 @@ struct MvgVkStream
   bool foreign = false; // the recording copies foreign memory (stream_own): short work, on an analysis stream too
   VkCommandPool pool = VK_NULL_HANDLE;
   VkSemaphore tl = VK_NULL_HANDLE;
+  int line = -1; // tl's index in Dev::lines
   std::atomic<uint64_t> submitted{ 0 }; // value signalled by the last submission
   VkCommandBuffer cb = VK_NULL_HANDLE; // recording
   int ncmd = 0;
@@ -771,7 +786,17 @@ struct MvgVkStream
   bool full_pending = false;       // the last command's buffers are unknown: the next command orders after it
   std::vector<VkBuffer> rd_set, wr_set; // buffers read / written since the last barrier
   VkPipeline bound = VK_NULL_HANDLE;
-  std::vector<std::pair<VkSemaphore, uint64_t>> waits; // for the next submission
+  struct Wait
+  {
+    VkSemaphore sem;
+    uint64_t value;
+    int line; // index in Dev::lines, -1: a semaphore of the exchange layer
+  };
+  std::vector<Wait> waits;      // for the next submission
+  std::vector<uint64_t> waited; // per Dev::lines entry: the highest value a submission of this stream has waited for
+  std::vector<VkSemaphore> wsem; // the wait list of a submission (collect_waits; members: no allocation per submission)
+  std::vector<uint64_t> wval;
+  std::vector<VkPipelineStageFlags> wstage;
   std::vector<std::pair<VkSemaphore, uint64_t>> sigs;  // more semaphores the next submission signals (exchange layer)
   bool legacy = false; // stream 0
   struct Pending
@@ -808,11 +833,35 @@ struct MvgVkStream
     if (vkCreateCommandPool(d.dev, &pci, nullptr, &pool) != VK_SUCCESS)
       return false;
     qi = d.next_q++ % d.nq;
+    {
+      std::lock_guard<std::mutex> lk(d.stmu);
+      if (!d.free_lines.empty())
+      {
+        line = d.free_lines.back();
+        d.free_lines.pop_back();
+        tl = d.lines[line].tl;
+        submitted = d.lines[line].last;
+        return true;
+      }
+    }
     VkSemaphoreTypeCreateInfo ti{ VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
     ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo si{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     si.pNext = &ti;
-    return vkCreateSemaphore(d.dev, &si, nullptr, &tl) == VK_SUCCESS;
+    VkSemaphore sem = VK_NULL_HANDLE;
+    if (vkCreateSemaphore(d.dev, &si, nullptr, &sem) != VK_SUCCESS)
+      return false;
+    std::lock_guard<std::mutex> lk(d.stmu);
+    const int n = d.nlines.load();
+    if (n >= Dev::MAX_LINES)
+    {
+      vkDestroySemaphore(d.dev, sem, nullptr);
+      return false;
+    }
+    tl = d.lines[n].tl = sem;
+    line = n;
+    d.nlines.store(n + 1, std::memory_order_release);
+    return true;
   }
   void destroy()
   {
@@ -826,8 +875,54 @@ struct MvgVkStream
       vkDestroyCommandPool(d.dev, pool, nullptr);
     if (xpool)
       vkDestroyCommandPool(d.dev, xpool, nullptr);
-    if (tl)
-      vkDestroySemaphore(d.dev, tl, nullptr);
+    if (line >= 0)
+    {
+      std::lock_guard<std::mutex> lk(d.stmu);
+      d.lines[line].last = submitted;
+      if (d.lines[line].seen.load() >= submitted) // (else the final wait failed: never used again)
+        d.free_lines.push_back(line);
+    }
+  }
+  // (lock held) the wait list of the next submission, into wsem / wval / wstage:
+  // - this stream's previous submission, also when it has finished already: the wait is what makes its writes visible to
+  //   this submission (which may run on another queue); a host read of the timeline value does not (a wait on a reached
+  //   value costs next to nothing)
+  // - the pending waits
+  // - Dev::host_waits: for the same reason what the host has seen finish on other streams since this stream last waited
+  //   for them: the host may have handed their results on without an event (reached values: the GPU is not held up).
+  //   Default on AMD only: no wrong output seen without it on other GPUs, and small frames got 1.6 % slower (RTX 5090)
+  void collect_waits()
+  {
+    Dev &d = D();
+    const int n = d.nlines.load(std::memory_order_acquire);
+    if ((int)waited.size() < n)
+      waited.resize(n, 0);
+    wsem.clear();
+    wval.clear();
+    if (submitted)
+    {
+      wsem.push_back(tl);
+      wval.push_back(submitted.load());
+    }
+    for (const Wait &w : waits)
+    {
+      uint64_t v = w.value;
+      if (w.line >= 0)
+        waited[w.line] = v = std::max(v, d.lines[w.line].seen.load(std::memory_order_acquire));
+      wsem.push_back(w.sem);
+      wval.push_back(v);
+    }
+    for (int i = 0; d.host_waits && i < n; i++)
+    {
+      const uint64_t v = d.lines[i].seen.load(std::memory_order_acquire);
+      if (v > waited[i] && i != line)
+      {
+        waited[i] = v;
+        wsem.push_back(d.lines[i].tl);
+        wval.push_back(v);
+      }
+    }
+    wstage.assign(wsem.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
   }
   // (lock held) completed submissions give back their command buffers and staging
   void recycle()
@@ -1047,9 +1142,7 @@ struct MvgVkStream
       return false;
     }
     const uint64_t value = submitted + 1;
-    std::vector<VkSemaphore> ws;
-    std::vector<uint64_t> wv;
-    std::vector<VkPipelineStageFlags> wst;
+    collect_waits();
     // MVG_VK_SYNC_ALL=N (diagnostics): the first N submissions of the process also wait for the latest submission of
     // every other stream (a full cross-queue order at start-up, to bisect a missing dependency); the other streams'
     // submitted values are read without their locks (atomic; a value read stale only waits for less)
@@ -1061,29 +1154,14 @@ struct MvgVkStream
       for (MvgVkStream *o : d.streams)
         if (o != this && o->submitted)
         {
-          ws.push_back(o->tl);
-          wv.push_back(o->submitted.load());
-          wst.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+          wsem.push_back(o->tl);
+          wval.push_back(o->submitted.load());
+          wstage.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         }
     }
-    // in-stream order: after this stream's previous submission, also when it has finished already: the wait is what
-    // makes its writes visible to this submission (which may run on another queue); a host read of the timeline value
-    // does not (a wait on a reached value costs next to nothing)
-    if (submitted)
-    {
-      ws.push_back(tl);
-      wv.push_back(submitted.load());
-      wst.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-    }
-    for (auto &w : waits)
-    {
-      ws.push_back(w.first);
-      wv.push_back(w.second);
-      wst.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-    }
     VkTimelineSemaphoreSubmitInfo ti{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
-    ti.waitSemaphoreValueCount = (uint32_t)wv.size();
-    ti.pWaitSemaphoreValues = wv.data();
+    ti.waitSemaphoreValueCount = (uint32_t)wval.size();
+    ti.pWaitSemaphoreValues = wval.data();
     // the stream's timeline, and the exchange layer's semaphores when there are (no allocation otherwise)
     std::vector<VkSemaphore> ss;
     std::vector<uint64_t> sv;
@@ -1101,9 +1179,9 @@ struct MvgVkStream
     ti.pSignalSemaphoreValues = sigs.empty() ? &value : sv.data();
     VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.pNext = &ti;
-    si.waitSemaphoreCount = (uint32_t)ws.size();
-    si.pWaitSemaphores = ws.data();
-    si.pWaitDstStageMask = wst.data();
+    si.waitSemaphoreCount = (uint32_t)wsem.size();
+    si.pWaitSemaphores = wsem.data();
+    si.pWaitDstStageMask = wstage.data();
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
     si.signalSemaphoreCount = sigs.empty() ? 1 : (uint32_t)ss.size();
@@ -1225,29 +1303,17 @@ struct MvgVkStream
       return false;
     }
     const uint64_t value = submitted + 1;
-    std::vector<VkSemaphore> ws;
-    std::vector<uint64_t> wv;
-    if (submitted) // (also when reached: see submit)
-    {
-      ws.push_back(tl);
-      wv.push_back(submitted.load());
-    }
-    for (auto &w : waits)
-    {
-      ws.push_back(w.first);
-      wv.push_back(w.second);
-    }
-    const std::vector<VkPipelineStageFlags> wst(ws.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    collect_waits();
     VkTimelineSemaphoreSubmitInfo ti{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
-    ti.waitSemaphoreValueCount = (uint32_t)wv.size();
-    ti.pWaitSemaphoreValues = wv.data();
+    ti.waitSemaphoreValueCount = (uint32_t)wval.size();
+    ti.pWaitSemaphoreValues = wval.data();
     ti.signalSemaphoreValueCount = 1;
     ti.pSignalSemaphoreValues = &value;
     VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.pNext = &ti;
-    si.waitSemaphoreCount = (uint32_t)ws.size();
-    si.pWaitSemaphores = ws.data();
-    si.pWaitDstStageMask = wst.data();
+    si.waitSemaphoreCount = (uint32_t)wsem.size();
+    si.pWaitSemaphores = wsem.data();
+    si.pWaitDstStageMask = wstage.data();
     si.commandBufferCount = 1;
     si.pCommandBuffers = &x;
     si.signalSemaphoreCount = 1;
@@ -1382,13 +1448,25 @@ namespace
       (unsigned long long)n, (unsigned long long)std::min(n, RECENT_N), (unsigned long long)left_out);
   }
 
-  bool wait_value(VkSemaphore tl, uint64_t v)
+  // the host knows that stream s has reached value v: with host_waits every later submission of another stream waits for it
+  // (collect_waits). Called before the host hands anything of that work on, so also before the submission that uses it.
+  // (Not needed where the host only takes staging memory back, MvgVkStream::recycle: it writes that memory before the
+  // GPU reads it again, and a submission sees the host's writes.)
+  void host_seen(MvgVkStream *s, uint64_t v)
   {
-    if (!v)
+    std::atomic<uint64_t> &a = D().lines[s->line].seen;
+    uint64_t o = a.load(std::memory_order_relaxed);
+    while (o < v && !a.compare_exchange_weak(o, v, std::memory_order_acq_rel))
+      ;
+  }
+
+  bool wait_value(MvgVkStream *s, uint64_t v)
+  {
+    if (v <= D().lines[s->line].seen.load(std::memory_order_acquire))
       return true;
     VkSemaphoreWaitInfo wi{ VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
     wi.semaphoreCount = 1;
-    wi.pSemaphores = &tl;
+    wi.pSemaphores = &s->tl;
     wi.pValues = &v;
     // in slices: where no watchdog turns a hung GPU into a lost device (Linux), a wait that does not end says so once
     // (with the last dispatch) and goes on waiting
@@ -1409,6 +1487,7 @@ namespace
       vkfail(r);
       return false;
     }
+    host_seen(s, v);
     return true;
   }
 
@@ -1472,7 +1551,7 @@ namespace
         return -1;
       v = s->submitted;
     }
-    if (!wait_value(s->tl, v))
+    if (!wait_value(s, v))
       return -1;
     {
       std::lock_guard<std::mutex> lk(s->m);
@@ -1949,6 +2028,10 @@ namespace
     d.amd_fix = d.props.vendorID == 0x1002;
     if (const char *e = std::getenv("MVG_VK_AMD_FIX"))
       d.amd_fix = std::atoi(e) != 0;
+    // MVG_VK_HOST_WAITS=0 / 1 overrides
+    d.host_waits = d.props.vendorID == 0x1002;
+    if (const char *e = std::getenv("MVG_VK_HOST_WAITS"))
+      d.host_waits = std::atoi(e) != 0;
 
     // features to enable: the needed ones, plus what is there of the optional ones
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT afe{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
@@ -2070,9 +2153,11 @@ namespace
     // timeline-semaphore waits. A pipeline barrier waits for all earlier work of its queue, so concurrent calls on one
     // queue serialise at every barrier; separate queues let them overlap (how far is implementation-defined).
     // Default 6 queues (HD motion search at Prefetch 8: 2 queues 116, 4 queues 102, 6 queues 90 us per search;
-    // 8 no better); MVG_VK_QUEUES=n (1..8) overrides; never more than the family offers
+    // 8 no better); MVG_VK_QUEUES=n (1..8) overrides; never more than the family offers.
+    // AMD: 1 queue. On an integrated RDNA2 GPU 4 queues gave a few wrong blocks in about 1 of 100 frames (16-bit clips,
+    // cause not known) and were often much slower with many threads (640x480: 3 instead of 106 fps)
     const char *eq = std::getenv("MVG_VK_QUEUES");
-    const int want_q = eq && std::atoi(eq) > 0 ? std::min(std::atoi(eq), 8) : 6;
+    const int want_q = eq && std::atoi(eq) > 0 ? std::min(std::atoi(eq), 8) : d.props.vendorID == 0x1002 ? 1 : 6;
     d.nq = (int)std::min<uint32_t>(qp[d.qf].queueCount, (uint32_t)want_q);
     if (d.nq < 1)
       d.nq = 1;
@@ -3276,7 +3361,7 @@ namespace
         }
         v = s->submitted;
       }
-      const bool ok = wait_value(s->tl, v);
+      const bool ok = wait_value(s, v);
       if (ok)
         for (size_t y = 0; y < height; y++)
           std::memcpy((char *)dst + y * dpitch, tmp->host + y * width, width);
@@ -4211,18 +4296,9 @@ cudaError_t cudaStreamDestroy(cudaStream_t s)
     d.streams.erase(s);
     d.stcv.wait(lk, [s] { return s->pins == 0; });
   }
-  wait_value(s->tl, s->submitted);
   // its timeline has reached every value an event of it named: waits other streams still hold for it (from
-  // cudaStreamWaitEvent, not submitted yet) are met and go, so no later submission names the destroyed semaphore
-  std::vector<MvgVkStream *> all = pin_all();
-  for (MvgVkStream *o : all)
-  {
-    std::lock_guard<std::mutex> lk(o->m);
-    o->waits.erase(std::remove_if(o->waits.begin(), o->waits.end(),
-                     [s](const std::pair<VkSemaphore, uint64_t> &w) { return w.first == s->tl; }),
-      o->waits.end());
-  }
-  unpin(all.data(), all.size());
+  // cudaStreamWaitEvent, not submitted yet) are met; the semaphore itself lives on (Dev::lines)
+  wait_value(s, s->submitted);
   s->destroy();
   delete s;
   return cudaSuccess;
@@ -4248,16 +4324,22 @@ cudaError_t cudaStreamWaitEvent(cudaStream_t st, cudaEvent_t e, unsigned)
   std::lock_guard<std::mutex> lk(s->m);
   if (s->bad)
     return fail(cudaErrorLaunchFailure);
+  // an earlier submission of s has waited for it, or (host_waits) the host has seen it finish (then the next submission waits for it
+  // in any case, collect_waits)
+  const int line = es.s->line;
+  if ((line < (int)s->waited.size() && s->waited[line] >= value) ||
+    (D().host_waits && D().lines[line].seen.load() >= value))
+    return cudaSuccess;
   // copies queued for a copy engine come before the wait: they go out now
   if (!s->xpend.empty() && !s->submit())
     return fail(cudaErrorLaunchFailure);
   for (auto &w : s->waits)
-    if (w.first == es.s->tl)
+    if (w.line == line)
     {
-      w.second = std::max(w.second, value);
+      w.value = std::max(w.value, value);
       return cudaSuccess;
     }
-  s->waits.push_back({ es.s->tl, value });
+  s->waits.push_back({ es.s->tl, value, line });
   return cudaSuccess;
 }
 
@@ -4285,7 +4367,7 @@ cudaError_t cudaEventDestroy(cudaEvent_t e)
     {
       const EventStream es(e);
       if (es.s)
-        wait_value(es.s->tl, e->value.load()); // the timestamp write may still be queued
+        wait_value(es.s, e->value.load()); // the timestamp write may still be queued
     }
     std::lock_guard<std::mutex> lk(D().qsmu);
     D().qfree.push_back((uint32_t)e->slot);
@@ -4323,7 +4405,7 @@ cudaError_t cudaEventSynchronize(cudaEvent_t e)
     const EventStream es(e);
     if (!es.s)
       return cudaSuccess;
-    if (!wait_value(es.s->tl, e->value.load()))
+    if (!wait_value(es.s, e->value.load()))
       return cudaErrorLaunchFailure;
   }
   save_pipeline_cache(false);
@@ -4340,7 +4422,11 @@ cudaError_t cudaEventQuery(cudaEvent_t e)
   uint64_t done = 0;
   if (const VkResult r = vkGetSemaphoreCounterValue(D().dev, es.s->tl, &done); r != VK_SUCCESS)
     return vkfail(r);
-  return done >= e->value.load() ? cudaSuccess : cudaErrorNotReady;
+  const uint64_t v = e->value.load();
+  if (done < v)
+    return cudaErrorNotReady;
+  host_seen(es.s, v);
+  return cudaSuccess;
 }
 cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t a, cudaEvent_t b)
 {
@@ -4350,7 +4436,7 @@ cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t a, cudaEvent_t b)
   {
     // (a destroyed stream has finished its work: nothing to wait for)
     const EventStream ea(a), eb(b);
-    if ((ea.s && !wait_value(ea.s->tl, a->value.load())) || (eb.s && !wait_value(eb.s->tl, b->value.load())))
+    if ((ea.s && !wait_value(ea.s, a->value.load())) || (eb.s && !wait_value(eb.s, b->value.load())))
       return cudaErrorLaunchFailure;
   }
   uint64_t ta = 0, tb = 0;
@@ -4518,12 +4604,12 @@ namespace mvg
         if (!s->xpend.empty() && !s->submit())
           return false;
         for (auto &w : s->waits)
-          if (w.first == (VkSemaphore)sem)
+          if (w.sem == (VkSemaphore)sem)
           {
-            w.second = std::max(w.second, value);
+            w.value = std::max(w.value, value);
             return true;
           }
-        s->waits.push_back({ (VkSemaphore)sem, value });
+        s->waits.push_back({ (VkSemaphore)sem, value, -1 });
         return true;
       }
 

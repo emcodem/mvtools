@@ -263,6 +263,21 @@ Vec interp_pred(FixArgs a, RWStructuredBuffer<int> pay, int index)
     return r;
 }
 
+// group barrier that also orders buffer memory between the threads of the group (AllMemoryBarrierWithGroupSync does it
+// for the whole device)
+void group_sync_buffers()
+{
+    __target_switch
+    {
+    case spirv:
+        spirv_asm { OpControlBarrier Workgroup Workgroup AcquireRelease|UniformMemory|WorkgroupMemory; };
+        return;
+    default:
+        AllMemoryBarrierWithGroupSync();
+        return;
+    }
+}
+
 // PlaneOfBlocks::estimate_global_mv_doubled_slice on this level's vectors (pay from vec_off, n_blk triples), by the
 // whole group (every thread calls it); freq: scratch of 2 * 2 * FREQ_HALF ints; result into glob[0..1]
 void glob_estimate(RWStructuredBuffer<int> pay, int vec_off, int n_blk, RWStructuredBuffer<int> freq,
@@ -288,7 +303,7 @@ void glob_estimate(RWStructuredBuffer<int> pay, int vec_off, int n_blk, RWStruct
     }
     if (tid == 0)
         g_num = 0;
-    GroupMemoryBarrierWithGroupSync();
+    group_sync_buffers(); // also buffer memory: pay of the caller, the cleared freq
     for (int i = tid; i < n_blk; i += nt)
     {
         [ForceUnroll]
@@ -304,7 +319,7 @@ void glob_estimate(RWStructuredBuffer<int> pay, int vec_off, int n_blk, RWStruct
             }
         }
     }
-    GroupMemoryBarrierWithGroupSync();
+    group_sync_buffers(); // also the counts in freq
     // most frequent value, the first (lowest) one on ties, as the CPU's ascending scan: one wave per component, each
     // lane over a stride of the occupied range, then a wave reduction
     if (tid < 64)
@@ -2393,9 +2408,10 @@ void fix_body<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrcBu
         // WF: blocks of this row that took the wide search (WF 2: those of the blocks to the left, from earlier dispatches)
         int row_bad = (WF == 2 && seg_x0 > 0) ? ld_cg(pay, a.rowbad_off + blky) : 0;
         int seen = 0;                                           // WF: progress of the row above as last read
-        // the previous row's last vector (thread 0's store) is read below as the up predictor, and the previous row's
-        // last reads of s_nl and of both source buffers are done
-        GroupMemoryBarrierWithGroupSync();
+        // the interpolated predictions and the previous rows' vectors (thread 0's stores) are read as predictors in this
+        // row: also buffer memory (nothing stored in a row is read by other threads before the next row's barrier); and
+        // the previous row's last reads of s_nl and of both source buffers are done
+        group_sync_buffers();
         // the ring offsets of the candidates lane and lane + 32 (the ring fold's; ring_n <= 48), for the whole row
         int rdx[2], rdy[2];
         [ForceUnroll]

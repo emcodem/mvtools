@@ -23,11 +23,19 @@ Change log
     pel, as 0 still does; values below -1 are an error now.
   - Add: Vulkan: GPUs without atomic addition of 32-bit floats (AMD RX 5000 / 6000, graphics of Ryzen 7000 desktop
     processors) are no longer refused. All filters run on them except CudaBM3D and CudaMDegrain3D (error at creation).
-    Not tested on a real AMD card yet.
+    Tested on an integrated Radeon (RDNA2) only.
   - Fix: Vulkan: AMD GPUs: a workaround for wrong results and hangs of the motion search. On one AMD driver 8-bit writes to
     GPU memory were lost and one barrier was observed not to be enough in the step that makes the global vector; the
-    kernels now write in another form and use two barriers there. AMD only: nothing changes on other GPUs. Not yet
-    confirmed on AMD hardware. MVG_VK_AMD_FIX=0 turns it off, =1 turns it on for any GPU (for tests).
+    kernels now write in another form and use two barriers there. AMD only: nothing changes on other GPUs. Confirmed on
+    an integrated Radeon (RDNA2). MVG_VK_AMD_FIX=0 turns it off, =1 turns it on for any GPU (for tests).
+  - Mod: Vulkan: AMD GPUs: one queue by default. With several queues, single frames of 16-bit clips had a small wrong area
+    at random on an integrated Radeon, and many filter threads were often much slower. MVG_VK_QUEUES=n (1 .. 8) overrides.
+  - Fix: CudaMAnalyse: two steps of the search read GPU memory that other threads of the same group had just written without
+    the memory barrier the Vulkan rules ask for. No wrong output is known to come from it. Same output and speed on NVIDIA.
+  - Fix: Vulkan: work whose end only the CPU had waited for could be read on another queue without a wait on the GPU, which
+    the Vulkan rules ask for. On by default on AMD GPUs only, as it can cost some speed: MVG_VK_HOST_WAITS=0 / 1.
+  - Fix: CudaMAnalyse: exhaustive search with a radius above 3 used kernels that need more group-shared memory than some
+    GPUs have (AMD: 32 KB). These GPUs take slower kernels with the same result.
   - Add: GPU frames for AviSynth+ plugins of other authors (gpu_api/README.md, version 0.3, experimental): they read and
     make the GPU frames of the Cuda* filters and run their own Vulkan shaders on them, without a copy to the CPU. The
     interface has a version of its own, independent of the GPU library API version. With helpers and an example plugin.
