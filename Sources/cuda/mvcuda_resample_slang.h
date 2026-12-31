@@ -48,6 +48,18 @@ namespace mvc_slang_rs
 {
   // all planes of one pass in one launch
   void launch(const mvc_rs::RsPlanes &r, int planes, int bytes_per_sample, bool horizontal, cudaStream_t st);
+
+  // the chroma step of a subsampling change: planes 1 and 2 (offsets and pitches in samples from the frames' starts)
+  struct CvLaunch
+  {
+    const void *src;
+    void *dst;
+    int src_off[2], dst_off[2], src_pitch[2], dst_pitch[2];
+    const int *offset;
+    const short *coeff;
+    int width, height, taps, step, bits;
+  };
+  void chroma(const CvLaunch &c, int bytes_per_sample, cudaStream_t st);
   // the three back-blend kernels
   void backblend(const mvc_rs::BbParams &b, int planes, int bytes_per_sample, int max_w, int max_h, cudaStream_t st);
 }

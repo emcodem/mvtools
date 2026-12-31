@@ -134,6 +134,56 @@ extern "C" int mvcuda_resample_2d(const unsigned long long prog_h[3], const unsi
   return 0;
 }
 
+// The chroma step of a subsampling change, see mvcuda.h
+extern "C" int mvcuda_convert_chroma(unsigned long long program, int row_step, unsigned long long src_token,
+  const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out)
+{
+  if (!out_fmt || !out || row_step < 1 || out_fmt->planes != 3)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  auto src = mvc::frame_get(src_token);
+  if (!src)
+    return MVCUDA_TOKEN_GONE;
+  const MvCudaFrameFormat &f = src->f, &o = *out_fmt;
+  auto prog = program_get(program);
+  const int bps = f.bytes_per_sample;
+  if (!prog || f.planes != 3 || o.width != f.width || o.height != f.height || o.bytes_per_sample != bps
+    || o.bits_per_sample != f.bits_per_sample || o.x_ratio_uv != f.x_ratio_uv || bps > 2 || MVCUDA_FMT_PER_PIXEL(f.bits_per_sample))
+    return -4;
+  auto dst = mvc::frame_alloc(o);
+  if (!dst)
+    return -2;
+  if (prog->target_size != dst->h[1])
+    return -4;
+  mvc_slang_rs::CvLaunch c = {};
+  c.src = src->plane[0];
+  c.dst = dst->plane[0];
+  for (int p = 0; p < 2; p++)
+  {
+    c.src_off[p] = (int)(((const char *)src->plane[p + 1] - (const char *)src->plane[0]) / bps);
+    c.dst_off[p] = (int)(((const char *)dst->plane[p + 1] - (const char *)dst->plane[0]) / bps);
+    c.src_pitch[p] = (int)(src->pitch[p + 1] / bps);
+    c.dst_pitch[p] = (int)(dst->pitch[p + 1] / bps);
+  }
+  c.offset = prog->offset;
+  c.coeff = prog->coeff;
+  c.width = dst->w[1];
+  c.height = dst->h[1];
+  c.taps = prog->taps;
+  c.step = row_step;
+  c.bits = f.bits_per_sample;
+  void *yd = dst->plane[0];
+  const void *ys = src->plane[0];
+  const size_t luma = src->pitch[0] * (size_t)src->h[0]; // same width and samples: same pitch
+  mvc::pipe_submit([=](cudaStream_t st) {
+    cudaMemcpyAsync(yd, ys, luma, cudaMemcpyDeviceToDevice, st);
+    mvc_slang_rs::chroma(c, bps, st);
+  });
+  mvc::frame_put(dst, producer, frame, *out);
+  return 0;
+}
+
 // ---- QTGMC's back blend (Sbb), see mvcuda.h ---------------------------------------------------------------------------
 namespace
 {

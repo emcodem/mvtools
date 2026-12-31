@@ -517,6 +517,17 @@ MVCUDA_API int mvcuda_frame_run(const unsigned long long *in_tokens, int n_in, c
 MVCUDA_API int mvcuda_frame_planes(const unsigned long long *in_tokens, int n_in, const int src_frame[3], const int src_plane[3],
   const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
+// ---- chroma subsampling change of a device frame (4:2:0 <-> 4:2:2, see mvcuda_resample.cpp) ----------------------------
+// A new YUV device frame of format out_fmt: luma copied, each chroma plane resampled vertically. in_token and out_fmt
+// have 3 planes and the same size, sample type, bits and horizontal subsampling. program (mvcuda_resample_program_create,
+// one entry per output chroma row): output row y is the weighted sum of the source rows offset[y] + i * row_step, with
+// signed coefficients of sum 16384 on samples minus 32768 (8 bit: samples * 256), rounded half up, clamped, and for
+// 8 bit brought back half to even (the arithmetic of zimg). The caller keeps the rows inside the plane and the sum of
+// the absolute coefficients of a row below 65536. Returns 0, -1 no device, -2 device error, -4 bad arguments,
+// MVCUDA_TOKEN_GONE when the input was evicted.
+MVCUDA_API int mvcuda_convert_chroma(unsigned long long program, int row_step, unsigned long long in_token,
+  const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out);
+
 // ---- borders around a device frame (AviSynth+ AddBorders, mvcuda_merge.cpp) ---------------------------------------------
 // A new device frame of format out_fmt with the picture of in_token at (left, top), in luma samples, and one value per
 // plane around it. in_token and out_fmt: planar formats (not packed, no alpha) with the same bytes, bits and chroma

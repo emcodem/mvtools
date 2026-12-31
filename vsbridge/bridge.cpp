@@ -1777,6 +1777,51 @@ bool vi_addborders(const std::vector<AVSValue> &a, VideoInfo &vi, std::string &e
   return true;
 }
 
+// avsresize's z_ConvertFormat: size and format of the output, for changes of size, bit depth and chroma subsampling of
+// YUV clips (a pixel_type of the form YUV4xxPn or YV12 / YV16 / YV24). Other conversions have no stand-in.
+bool vi_zconvert(const std::vector<AVSValue> &a, VideoInfo &vi, std::string &err)
+{
+  vi = a[0].AsClip()->GetVideoInfo();
+  if (!vi.IsPlanar() || !vi.IsYUV() || vi.IsY())
+    return err = "z_ConvertFormat: only planar YUV is supported under VapourSynth", false;
+  int bits = vi.BitsPerComponent(), sx = vi.GetPlaneWidthSubsampling(PLANAR_U), sy = vi.GetPlaneHeightSubsampling(PLANAR_U);
+  std::string sub;
+  if (a[3].Defined())
+  {
+    std::string t = a[3].AsString();
+    for (char &c : t)
+      c = (char)std::toupper((unsigned char)c);
+    if (t == "YV12" || t == "YV16" || t == "YV24")
+      sub = t == "YV12" ? "420" : t == "YV16" ? "422" : "444", bits = 8;
+    else if (t.size() > 7 && t.compare(0, 3, "YUV") == 0 && t[6] == 'P')
+      sub = t.substr(3, 3), bits = t.substr(7) == "S" ? 32 : std::atoi(t.c_str() + 7);
+    else
+      return err = "z_ConvertFormat: this pixel_type is not supported under VapourSynth", false;
+  }
+  else
+  {
+    bits = a[23].AsInt(bits);
+    if (a[24].Defined())
+      sub = a[24].AsString();
+  }
+  if (sub == "420" || sub == "422" || sub == "444")
+    sx = sub != "444", sy = sub == "420";
+  else if (!sub.empty())
+    return err = "z_ConvertFormat: wrong chroma_subsampling value", false;
+  const int depth = bits == 8 ? VideoInfo::CS_Sample_Bits_8 : bits == 10 ? VideoInfo::CS_Sample_Bits_10
+    : bits == 12 ? VideoInfo::CS_Sample_Bits_12 : bits == 14 ? VideoInfo::CS_Sample_Bits_14
+    : bits == 16 ? VideoInfo::CS_Sample_Bits_16 : bits == 32 ? VideoInfo::CS_Sample_Bits_32 : -1;
+  if (depth < 0)
+    return err = "z_ConvertFormat: wrong bit depth", false;
+  vi.width = a[1].AsInt(vi.width);
+  vi.height = a[2].AsInt(vi.height);
+  if (vi.width <= 0 || vi.height <= 0 || vi.width & sx || vi.height & sy)
+    return err = "z_ConvertFormat: the size does not fit the chroma subsampling", false;
+  vi.pixel_type = VideoInfo::CS_PLANAR | VideoInfo::CS_YUV | VideoInfo::CS_VPlaneFirst | depth
+    | (sx ? VideoInfo::CS_Sub_Width_2 : VideoInfo::CS_Sub_Width_1) | (sy ? VideoInfo::CS_Sub_Height_2 : VideoInfo::CS_Sub_Height_1);
+  return true;
+}
+
 // AviSynth+ resizers (resample.cpp, FilteredResizeH / V): the target size, with their size checks
 bool vi_resize(const std::vector<AVSValue> &a, VideoInfo &vi, std::string &err)
 {
@@ -2040,6 +2085,12 @@ const std::vector<StandInSpec> &stand_in_specs()
       {"addborders",
        {"clip", "left", "top", "right", "bottom", "color", "color_yuv", "resample", "param1", "param2", "param3", "r"},
        vi_addborders, nullptr, ""},
+      {"z_convertformat",
+       {"clip", "width", "height", "pixel_type", "colorspace_op", "chromaloc_op", "interlaced", "src_left", "src_top",
+        "src_width", "src_height", "resample_filter", "filter_param_a", "filter_param_b", "resample_filter_uv",
+        "filter_param_a_uv", "filter_param_b_uv", "dither_type", "cpu_type", "nominal_luminance", "approximate_gamma",
+        "use_props", "scene_referred", "bit_depth", "chroma_subsampling"},
+       vi_zconvert, nullptr, ""},
       {"gaussresize",
        {"clip", "target_width", "target_height", "src_left", "src_top", "src_width", "src_height", "p", "b", "s", "force",
         "keep_center", "placement"},
@@ -2713,6 +2764,7 @@ std::vector<std::string> positional_names(const std::string &fname, size_t count
       {"cudaextracty", {"clip"}},
       {"cudacombineplanes", {"clip"}},
       {"cudaaddborders", {"clip", "left", "top", "right", "bottom"}},
+      {"cudaz_convertformat", {"clip"}},
       {"cudakeeponlybobshimmerfixes", {"input", "ref"}},
       {"cudaremovegrain", {"clip"}},
       {"cudannedi3", {"clip"}},

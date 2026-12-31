@@ -187,6 +187,63 @@ RSV_ENTRY16(k_rs_v4_u16_t0, 0)
 RSV_ENTRY16(k_rs_v4_u16_t4, 4)
 RSV_ENTRY16(k_rs_v4_u16_t8, 8)
 
+// ---- chroma step of a subsampling change (Cudaz_ConvertFormat) --------------------------------------------------------
+// One vertical pass over both chroma planes, same width in and out: output row y = sum of the source rows off[y] +
+// i * step with the signed 14-bit coefficients co[y * taps + i] (sum 16384), on samples moved to a signed range, half
+// up, clamped to the working depth. 8-bit data works at 16 bits (samples * 256) and returns half to even. The host
+// bounds the coefficients so that the int32 sum cannot overflow.
+struct CvPlane
+{
+    int src_off, dst_off, src_pitch, dst_pitch; // plane start and row in the frame buffers (samples)
+    int pad0, pad1, pad2, pad3, pad4, pad5, pad6, pad7; // 3 x 48 bytes (PARAM_ARRAY_MIN in mvc_pipe.slang)
+}
+
+void cv_chroma<T : IPix>(int x, int y, RoBuf<T> s, RoBuf<uint> sw, RwBuf<T> d, RwBuf<T.Word4> dw, RoBuf<int> off,
+    RoBuf<int16_t> co, CvPlane q, int width, int taps, int step, int bits)
+{
+    if (x >= width)
+        return;
+    const int n = min(4, width - x), up = bits == 8 ? 8 : 0, peak = bits == 8 ? 65535 : (1 << bits) - 1;
+    int at = q.src_off + off[y] * q.src_pitch + x;
+    int acc[4] = { 0, 0, 0, 0 };
+    int v[4];
+    const int cb = y * taps;
+    for (int i = 0; i < taps; i++)
+    {
+        ld4n<T>(s, sw, at, n, v);
+        const int c = int(co[cb + i]);
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            acc[k] += ((v[k] << up) - 32768) * c;
+        at += step * q.src_pitch;
+    }
+    int r[4];
+    [ForceUnroll]
+    for (int k = 0; k < 4; k++)
+    {
+        int o = clampi(((acc[k] + 8192) >> 14) + 32768, 0, peak);
+        if (bits == 8)
+            o = min((o + 127 + ((o >> 8) & 1)) >> 8, 255);
+        r[k] = o;
+    }
+    st4n<T>(d, dw, q.dst_off + y * q.dst_pitch + x, n, r);
+}
+
+// group (x, y, z = chroma plane), 4 samples per thread
+#define CV_ENTRY(SUF, T) \
+[shader("compute")] [numthreads(128, 1, 1)] \
+void k_rs_chroma_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> s, \
+    uniform RoBuf<uint> sw, uniform RwBuf<T> d, uniform RwBuf<T.Word4> dw, uniform RoBuf<int> off, \
+    uniform RoBuf<int16_t> co, uniform CvPlane pl[3], uniform int width, uniform int taps, uniform int step, \
+    uniform int bits) \
+{ \
+    cv_chroma<T>((int(gid.x) * 128 + int(tid.x)) * 4, int(gid.y), s, sw, d, dw, off, co, pl[gid.z], width, taps, step, \
+        bits); \
+}
+
+CV_ENTRY(u8, uint8_t)
+CV_ENTRY(u16, uint16_t)
+
 // ---- horizontal pass -----------------------------------------------------------------------------------------------
 // the program runs over the columns; one output sample per thread, block 128
 void resample_h<T : IPix>(int x, int y, RoBuf<T> s, RwBuf<T> d, RoBuf<int> off,

@@ -20,6 +20,20 @@ namespace mvc_slang_rs
     }
   }
 
+  void chroma(const CvLaunch &c, int bps, cudaStream_t st)
+  {
+    // the Slang struct CvPlane
+    struct CvArg { int src_off, dst_off, src_pitch, dst_pitch, pad[8]; } pa[3] = {};
+    for (int p = 0; p < 2; p++)
+      pa[p] = { c.src_off[p], c.dst_off[p], c.src_pitch[p], c.dst_pitch[p], {} };
+    mvg::Args a;
+    a.ro("s", (const uint8_t *)c.src).ro("sw", (const unsigned *)c.src).rw("d", (uint8_t *)c.dst).rw("dw", (unsigned *)c.dst);
+    a.ro("off", c.offset).ro("co", c.coeff);
+    a.val("pl", pa).val("width", c.width).val("taps", c.taps).val("step", c.step).val("bits", c.bits);
+    mvg::dispatch(bps == 1 ? MVG_KERNEL(k_rs_chroma_u8) : MVG_KERNEL(k_rs_chroma_u16),
+      dim3((c.width + 511) / 512, c.height, 2), dim3(128), st, a);
+  }
+
   void launch(const RsPlanes &r, int planes, int bps, bool horizontal, cudaStream_t st)
   {
     int max_w = 0, max_h = 0;

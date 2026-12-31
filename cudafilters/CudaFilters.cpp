@@ -228,6 +228,7 @@ AVSValue __cdecl Create_CudaMergeChroma(AVSValue args, void *, IScriptEnvironmen
 AVSValue __cdecl Create_CudaKobs(AVSValue args, void *, IScriptEnvironment *env); // CudaKobs.cpp
 AVSValue __cdecl Create_CudaRemoveGrain(AVSValue args, void *, IScriptEnvironment *env);
 AVSValue __cdecl Create_CudaAddBorders(AVSValue args, void *, IScriptEnvironment *env); // CudaBorders.cpp
+AVSValue __cdecl Create_Cudaz_ConvertFormat(AVSValue args, void *, IScriptEnvironment *env); // CudaConvertFormat.cpp
 void register_cuda_resizers(IScriptEnvironment *env); // CudaResize.cpp: every Cuda*Resize
 AVSValue __cdecl Create_CudaNnedi3(AVSValue args, void *, IScriptEnvironment *env); // CudaNnedi3.cpp
 AVSValue __cdecl Create_CudaLogic(AVSValue args, void *, IScriptEnvironment *env); // CudaMt.cpp
@@ -279,6 +280,10 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   env->AddFunction("CudaExtractY", "c", Create_CudaExtractY, 0);
   env->AddFunction("CudaCombinePlanes", "c[clip2]c[clip3]c[planes]s[source_planes]s[pixel_type]s[sample_clip]c", Create_CudaCombinePlanes, 0);
   env->AddFunction("CudaAddBorders", "ciiii[color]i[color_yuv]i[resample]s[param1]f[param2]f[param3]f[r]i", Create_CudaAddBorders, 0);
+  env->AddFunction("Cudaz_ConvertFormat", "c[width]i[height]i[pixel_type]s[colorspace_op]s[chromaloc_op]s[interlaced]b"
+    "[src_left]f[src_top]f[src_width]f[src_height]f[resample_filter]s[filter_param_a]f[filter_param_b]f"
+    "[resample_filter_uv]s[filter_param_a_uv]f[filter_param_b_uv]f[dither_type]s[cpu_type]s[nominal_luminance]f"
+    "[approximate_gamma]b[use_props]i[scene_referred]b[bit_depth]i[chroma_subsampling]s", Create_Cudaz_ConvertFormat, 0);
   gpudev::register_functions(env); // GpuDevice, GpuDeviceList (as mvtools2: the GPU of the process)
   return "cudafilters: GPU filters for AviSynth+ (token frames through mvtools_gpu.dll)";
 }
