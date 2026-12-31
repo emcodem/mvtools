@@ -1,5 +1,5 @@
 // Launchers of the motion search kernels written in Slang (Sources/slang/search_*.slang, compiled to CUDA at build time):
-// the slice search of MAnalyse (mvcuda_analyse.inl) and MRecalculate (mvcuda_recalc.cpp), and their helper kernels.
+// the slice search of MAnalyse (mvcuda_analyse.cpp) and MRecalculate (mvcuda_recalc.cpp), and their helper kernels.
 #pragma once
 
 #include <cuda_runtime.h>

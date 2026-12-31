@@ -1118,7 +1118,7 @@ static void prz_average(MVPlane *dst, MVPlane *const *src, int c)
 
 // The built-in zero predictor clip of source frame nsrc and reference frame nref (MAnalyse przero_radius): the super frames
 // nsrc - r .. nsrc + r inside the clip, without nref, averaged level by level (the planes the search reads), into out
-// (a new super frame) loaded into _pr_gof[0]. The GPU path does the same with the device supers (mvcuda_analyse.inl).
+// (a new super frame) loaded into _pr_gof[0]. The GPU path does the same with the device supers (mvcuda_analyse.cpp).
 bool MVAnalyse::make_przero(int nsrc, int nref, IScriptEnvironment *env, PVideoFrame &out)
 {
   const MVAnalysisData &a = _srd_arr[0]._analysis_data;

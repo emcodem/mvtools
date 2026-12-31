@@ -25,9 +25,6 @@
 
 namespace
 {
-  typedef mvc_pix pix;
-  static constexpr int SPW = 4 / (int)sizeof(mvc_pix); // samples per 4-byte word
-
   const int FREQ_HALF = 8192; // PlaneOfBlocks: freqArray size 8192 * pel * 2, coarse levels have pel 1
 
   // the values and buffers of one level, as the host prepares them (handed to the Slang kernels as FixArgs:
@@ -38,8 +35,8 @@ namespace
     int pel, log_pel, n_scale, log_scale, smallest;
     int bs_x, bs_y, ov_x, ov_y, cw, ch, log_x_uv, log_y_uv;
     int ext_w, ext_h, ew[3], hpad[3], vpad[3];
-    const pix *src[3];
-    const pix *ref[3][MVCUDA_MAX_SUB]; // sub-pel planes (pel * pel at level 0, MVPlane order), the rest null
+    const void *src[3];
+    const void *ref[3][MVCUDA_MAX_SUB]; // sub-pel planes (pel * pel at level 0, MVPlane order), the rest null
     int lambda_level, lsad, pnew, pzero, pglobal, bits, chroma_scale, radius, meander, use_global;
     int bad_sad, n_slices;
     int search_type;  // mvc_refine::S_*: the refine step of this level
@@ -162,6 +159,8 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
 {
   if (!sp || !ap || !fs || !fr || !payload)
     return -4;
+  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
+  const int SPW = 4 / bps; // samples per 4-byte word
   // supported: luma only or luma + chroma, pel 1 or 2, field shift 0, every search type of mvcuda_refine.inl
   // (the coarse levels use search_type_coarse, exhaustive by default, as on the CPU, except for the horizontal / vertical
   // types, which search every level with their own type)
@@ -308,9 +307,9 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       for (int p = 0; p < 3; p++)
       {
         const mvc::DevPlane &dr = s_ref->pl[l * 3 + p];
-        a.src[p] = (const pix *)s_src->pl[l * 3 + p].sub[0];
+        a.src[p] = s_src->pl[l * 3 + p].sub[0];
         for (int i = 0; i < MVCUDA_MAX_SUB; i++)
-          a.ref[p][i] = (const pix *)dr.sub[i];
+          a.ref[p][i] = dr.sub[i];
         a.ew[p] = dr.d.ew;
         a.hpad[p] = dr.d.hpad;
         a.vpad[p] = dr.d.vpad;
@@ -364,7 +363,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       a.n_slices = slices < 1 ? 1 : slices;
       // (the coarsest level: the global vector is still the zero k_pay_init wrote)
       {
-        size_t shm = 2 * ((size_t)a.bs_x * a.bs_y + 2 * (size_t)a.cw * a.ch) * sizeof(pix); // double-buffered source block
+        size_t shm = 2 * ((size_t)a.bs_x * a.bs_y + 2 * (size_t)a.cw * a.ch) * bps; // double-buffered source block
         // exhaustive radius > 3 in one parallel pass (k_sgx_e*) unless MVCUDA_EXH_FAST=0 (the general k_sgen_e*)
         static const bool exh_allowed = [] { const char *e = getenv("MVCUDA_EXH_FAST"); return !(e && e[0] == '0'); }();
         a.exh_fast = (exh_allowed && a.search_type == mvc_refine::S_EXHAUSTIVE && a.radius > 3) ? 1 : 0;
@@ -401,7 +400,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
         {
           // trymany with the Refines one per wave (k_stm_e*), also for the exhaustive radius > 3 levels
           const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay);
-          mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), 2, st, fa, (const void *const *)a.src,
+          mvc_slang_search::search_fix_any(bps, fix_eval_id(a), 2, st, fa, (const void *const *)a.src,
             (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
         }
         else
@@ -411,27 +410,27 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
           if (fix_level && fix_eval_id(a) == 1)
           {
             const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay);
-            mvc_slang_search::search_fix16((int)sizeof(pix), st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
+            mvc_slang_search::search_fix16(bps, st, fa, a.src[0], (const void *const *)a.ref[0], d_pay,
               const_cast<int *>(a.glob), a.freq);
           }
           else if (fix_level)
           {
             const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay);
-            mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), false, st, fa, (const void *const *)a.src,
+            mvc_slang_search::search_fix_any(bps, fix_eval_id(a), false, st, fa, (const void *const *)a.src,
               (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
           }
           else if (a.exh_fast)
           {
             // the parallel exhaustive pass of radius > 3: the Slang kernels
             const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay);
-            mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), 3, st, fa, (const void *const *)a.src,
+            mvc_slang_search::search_fix_any(bps, fix_eval_id(a), 3, st, fa, (const void *const *)a.src,
               (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
           }
           else
           {
             // the general plans (k_sgen_e*)
             const mvc_slang_search::FixArgs fa = slang_fix_args(a, d_pay);
-            mvc_slang_search::search_fix_any((int)sizeof(pix), fix_eval_id(a), true, st, fa, (const void *const *)a.src,
+            mvc_slang_search::search_fix_any(bps, fix_eval_id(a), true, st, fa, (const void *const *)a.src,
               (const void *const *)a.ref, d_pay, const_cast<int *>(a.glob), a.freq);
           }
         }
@@ -484,7 +483,7 @@ done:
   return rc;
 }
 
-extern "C" int MVC_API(mvcuda_analyse_host)(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, const void *const src[3],
+extern "C" int mvcuda_analyse_host(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, const void *const src[3],
   const int src_pitch_bytes[3], const void *const ref[3], const int ref_pitch_bytes[3], int *payload, int payload_words)
 {
   if (!sp || !ap || !src || !ref || !src_pitch_bytes || !ref_pitch_bytes || !payload)
@@ -493,8 +492,9 @@ extern "C" int MVC_API(mvcuda_analyse_host)(const MvCudaSuperParams *sp, const M
     return -4;
   if (!mvc::use_device())
     return -1;
-  auto fs = mvc::upload_picture(*sp, (int)sizeof(mvc_pix), src, src_pitch_bytes);
-  auto fr = mvc::upload_picture(*sp, (int)sizeof(mvc_pix), ref, ref_pitch_bytes);
+  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
+  auto fs = mvc::upload_picture(*sp, bps, src, src_pitch_bytes);
+  auto fr = mvc::upload_picture(*sp, bps, ref, ref_pitch_bytes);
   if (!fs || !fr)
     return -4;
   return analyse_dev(sp, ap, fs, fr, payload, payload_words);
@@ -502,7 +502,7 @@ extern "C" int MVC_API(mvcuda_analyse_host)(const MvCudaSuperParams *sp, const M
 
 // The same search with the source and reference pictures given as device frames (tokens: cudafilters pipeline frames or
 // pictures uploaded by the plugin, mvcuda_frame_upload_keyed). MVCUDA_TOKEN_GONE when a token was evicted.
-extern "C" int MVC_API(mvcuda_analyse_token)(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, unsigned long long src_token,
+extern "C" int mvcuda_analyse_token(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *ap, unsigned long long src_token,
   unsigned long long ref_token, int *payload, int payload_words)
 {
   if (!sp || !ap || !payload)
@@ -513,7 +513,8 @@ extern "C" int MVC_API(mvcuda_analyse_token)(const MvCudaSuperParams *sp, const 
   if (!fs || !fr)
     return MVCUDA_TOKEN_GONE;
   // the frames must be the pictures the super parameters describe
-  if (!mvc::super_fits(*fs, *sp, (int)sizeof(mvc_pix)) || !mvc::super_fits(*fr, *sp, (int)sizeof(mvc_pix)))
+  const int bps = sp->bits_per_pixel <= 8 ? 1 : 2; // bytes per sample
+  if (!mvc::super_fits(*fs, *sp, bps) || !mvc::super_fits(*fr, *sp, bps))
     return -4;
   std::shared_ptr<mvc::DevFrame> fpr[2];
   for (int k = 0; k < 2; k++)
@@ -522,7 +523,7 @@ extern "C" int MVC_API(mvcuda_analyse_token)(const MvCudaSuperParams *sp, const 
       fpr[k] = mvc::frame_get(ap->pr_token[k]);
       if (!fpr[k])
         return MVCUDA_TOKEN_GONE;
-      if (!mvc::super_fits(*fpr[k], *sp, (int)sizeof(mvc_pix)))
+      if (!mvc::super_fits(*fpr[k], *sp, bps))
         return -4;
     }
   std::vector<std::shared_ptr<mvc::DevFrame>> prz;
@@ -533,7 +534,7 @@ extern "C" int MVC_API(mvcuda_analyse_token)(const MvCudaSuperParams *sp, const 
     auto f = mvc::frame_get(ap->prz_token[i]);
     if (!f)
       return MVCUDA_TOKEN_GONE;
-    if (!mvc::super_fits(*f, *sp, (int)sizeof(mvc_pix)))
+    if (!mvc::super_fits(*f, *sp, bps))
       return -4;
     prz.push_back(f);
   }

@@ -145,7 +145,7 @@ MVCUDA_API int mvcuda_recalc_host(const MvCudaSuperParams *sp, const MvCudaRecal
 MVCUDA_API int mvcuda_recalc_token(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp, unsigned long long src_token,
   unsigned long long ref_token, const int *old_vectors, int *out_vectors);
 
-// ---- GPU MAnalyse search (M3), see mvcuda_analyse.inl --------------------------------------------------------
+// ---- GPU MAnalyse search (M3), see mvcuda_analyse.cpp --------------------------------------------------------
 
 // returned when the frame contains blocks that would need the CPU's "bad vector" wide search: use the CPU result
 #define MVCUDA_NEEDS_CPU -5

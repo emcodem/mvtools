@@ -1,6 +1,6 @@
 // Internal types shared by the .cpp files of the GPU library (not part of the C API).
 //
-// The kernel files (mvcuda_super.inl, mvcuda_recalc.cpp, mvcuda_analyse.inl) are compiled twice, through the wrappers
+// The kernel files (mvcuda_super.inl, mvcuda_recalc.cpp, mvcuda_analyse.cpp) are compiled twice, through the wrappers
 // *_8.cpp / *_16.cpp: MVC_PIX8 selects 8-bit samples (uint8_t), otherwise 16-bit samples (uint16_t, 9..16 bit data).
 // pix, MVC_NS and MVC_API() are the per-type names; everything in namespace mvc is type independent.
 #ifndef MVCUDA_INTERNAL_H
