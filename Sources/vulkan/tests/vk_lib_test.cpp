@@ -40,7 +40,6 @@ int main(int argc, char **argv)
   LOAD(mvcuda_device_info);
   LOAD(mvcuda_selftest);
   LOAD(mvcuda_frame_upload);
-  LOAD(mvcuda_frame_download);
   LOAD(mvcuda_frame_download_checked);
   LOAD(mvcuda_frame_stats);
   LOAD(mvcuda_token_pin);

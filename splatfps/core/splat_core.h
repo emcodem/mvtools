@@ -92,8 +92,6 @@ namespace splat
   float exp32(float x); // float32 exp, correctly rounded through double
 
   // ---- input / output: I/O in the sample domain
-  float to_val(int code10); // (code10 - 512) / 4
-  int to_code(float v); // 512 + trunc(4 v + 0.5), clamped to 0..1023
   // 4:2:2 -> 4:4:4 of one row (half-band chroma interpolation): even outputs keep the input, odd ones (half way
   // between two input samples) a 14-tap symmetric half-band FIR (edge clamp)
   void chroma_upsample_row(const float *in, int w2, float *out);

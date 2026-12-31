@@ -138,9 +138,9 @@ static int flow_dev(const MvCudaSuperParams *sp, const MvCudaFlowParams *fp, con
   std::shared_ptr<mvc::DevSuper> s_left, s_right; // held until the host wait
   const mvc::DevFrame *in[2] = { fl.get(), fr.get() };
   int rc = mvc::leased_call(in, 2, [&](cudaStream_t st) -> int {
-    int r = mvc::frame_super(&mvc::super_build_dev, fl, *sp, st, s_left);
+    int r = mvc::frame_super(fl, *sp, st, s_left);
     if (!r)
-      r = mvc::frame_super(&mvc::super_build_dev, fr, *sp, st, s_right);
+      r = mvc::frame_super(fr, *sp, st, s_right);
     if (r)
       return r;
     if (cudaMemcpyAsync(d_vecs, stage, vecs_bytes, cudaMemcpyHostToDevice, st) != cudaSuccess)

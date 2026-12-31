@@ -83,9 +83,9 @@ static int nvof_dev(const MvCudaSuperParams *sp, const MvCudaNvofParams *np, con
   } while (0)
   const mvc::DevFrame *in[2] = { fs.get(), fr.get() };
   int rc = mvc::leased_call(in, 2, [&](cudaStream_t st) -> int {
-    int r = mvc::frame_super(&mvc::super_build_dev, fs, *sp, st, s_src);
+    int r = mvc::frame_super(fs, *sp, st, s_src);
     if (!r)
-      r = mvc::frame_super(&mvc::super_build_dev, fr, *sp, st, s_ref);
+      r = mvc::frame_super(fr, *sp, st, s_ref);
     if (r)
       return r;
     const int shift = sp->bits_per_pixel > 8 ? sp->bits_per_pixel - 8 : 0;

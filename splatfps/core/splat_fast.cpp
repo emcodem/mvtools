@@ -781,7 +781,6 @@ namespace splat
   FastEngine::FastEngine(int threads, bool simd) : impl_(new Impl(threads, simd && cpu_has_avx2_fma())) {}
   FastEngine::~FastEngine() = default;
   bool FastEngine::simd() const { return impl_->simd; }
-  int FastEngine::threads() const { return impl_->pool.threads(); }
   void FastEngine::rows(int n, const std::function<void(int, int)> &fn) { impl_->pool.rows(n, fn); }
 
   // ------------------------------------------------------------------------------------------------------- ME pictures

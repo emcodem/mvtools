@@ -134,23 +134,6 @@ namespace splat
   }
 
   // ---------------------------------------------------------------------------------------------------- local fallback
-  double sum64(const Plane &a, int x0, int y0, int x1, int y1)
-  {
-    if (x1 < 0)
-      x1 = a.w;
-    if (y1 < 0)
-      y1 = a.h;
-    double t = 0.0;
-    for (int y = y0; y < y1; y++)
-    {
-      double r = 0.0;
-      for (int x = x0; x < x1; x++)
-        r = r + (double)a.at(x, y);
-      t = t + r;
-    }
-    return t;
-  }
-
   // 3-tap Gaussian along one direction, edge repeat: centre, then the pair
   static Plane g3(const Plane &a, bool horizontal)
   {

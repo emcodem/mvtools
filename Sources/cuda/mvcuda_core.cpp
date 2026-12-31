@@ -39,12 +39,6 @@ namespace mvc
     }
   }
 
-  int usable_device_count()
-  {
-    return device_choice().index >= 0 ? device_choice().count : 0;
-  }
-
-
   bool use_device()
   {
     const int d = device_choice().index;
@@ -251,7 +245,7 @@ namespace mvc
     }
   }
 
-  int frame_super(SuperBuildFn build, const std::shared_ptr<DevFrame> &fr, const MvCudaSuperParams &p, cudaStream_t s,
+  int frame_super(const std::shared_ptr<DevFrame> &fr, const MvCudaSuperParams &p, cudaStream_t s,
     std::shared_ptr<DevSuper> &out)
   {
     if (!fr || !super_fits(*fr, p, fr->f.bytes_per_sample))
@@ -277,7 +271,7 @@ namespace mvc
           pitch[k] = (int)fr->pitch[k];
         }
         auto sp = std::make_shared<DevSuper>();
-        const int rc = build(p, src, pitch, *sp, s);
+        const int rc = super_build_dev(p, src, pitch, *sp, s);
         if (rc)
           return rc;
         fr->supers.push_back(sp);

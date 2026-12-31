@@ -583,10 +583,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 #define G1K4(k) G1K4_(MVG_KERNEL, k)
 #define G1KD(k) G1KD_(MVG_KERNEL, k)
 #define G1KX(k) G1KX_(MVG_KERNEL, k)
-  // the one-wave-per-block kernels k_g1_plain*: by name (the backend maps a name without a SPIR-V kernel of its own to
-  // the general entry point, with specialization constants)
-#define G1KNM(k) (::mvg::Kernel{ #k })
-#define G1PX(k) G1KX_(G1KNM, k)
   std::shared_ptr<mvc::DevSuper> s_src, s_ref, s_zero, s_glob;
   int rc = (!d_ws || !d_pay || !h_stage) ? -2 : 0;
   const mvc::DevFrame *in[4] = { fs.get(), fr.get() };
@@ -969,7 +965,9 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     }
     // the one-wave-per-block kernel of the step (the k_g1_plain dispatches below). One without a fixed-parameter kernel
     // runs a general entry point, with 16-bit / chroma / 4:4:4 / SATD in fopt bits 4..7 (no other kernel reads them)
-    const mvg::Kernel kplain = pel == 4 ? G1PX(k_g1_plain_p4) : pel == 2 ? G1PX(k_g1_plain_p2) : G1PX(k_g1_plain);
+    // (kernels by name: the backend maps a name without a SPIR-V kernel of its own to the general entry point, with
+    // specialization constants)
+    const mvg::Kernel kplain = pel == 4 ? G1KX(k_g1_plain_p4) : pel == 2 ? G1KX(k_g1_plain_p2) : G1KX(k_g1_plain);
     mvg::Args k;
     k.val("a", a)
       .ro("s4", (const uint32_t *)ps.sub[0])
@@ -1091,7 +1089,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
       .ro("cz", ch ? (const uint32_t *)cz->block : (const uint32_t *)pz.sub[0])
       .ro("cg", ch ? (const uint32_t *)cg->block : (const uint32_t *)pg.sub[0]);
     const bool x2 = false;
-    const mvg::Kernel kn = pel == 4 ? G1PX(k_g1_prc_p4) : pel == 2 ? G1PX(k_g1_prc_p2) : G1PX(k_g1_prc);
+    const mvg::Kernel kn = pel == 4 ? G1KX(k_g1_prc_p4) : pel == 2 ? G1KX(k_g1_prc_p2) : G1KX(k_g1_prc);
     return mvg::dispatch(kn, dim3((nbx[l] * nby[l] + 7) / 8, 1, 1), dim3(256), st, k);
   };
   auto issue_step = [&](cudaStream_t st, bool x2, const mvc::DevSuper *sa, const mvc::DevSuper *sb, int *p1, int *p2,
@@ -1171,7 +1169,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
   auto op = [&](cudaStream_t st) -> int {
     if (g1_time_on())
       t_1 = g1_now();
-    const mvc::SuperBuildFn build = &mvc::super_build_dev;
     // the other calls this op issues (batching)
     std::vector<G1Job *> part;
     if (batching)
@@ -1219,21 +1216,21 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
         g1_time().left += (long long)(b.pending.size() + b.deferred.size());
       }
     }
-    int r = mvc::frame_super(build, fs, *sp, st, s_src);
+    int r = mvc::frame_super(fs, *sp, st, s_src);
     if (!r)
-      r = mvc::frame_super(build, fr, *sp, st, s_ref);
+      r = mvc::frame_super(fr, *sp, st, s_ref);
     if (!r && fz)
-      r = mvc::frame_super(build, fz, *sp, st, s_zero);
+      r = mvc::frame_super(fz, *sp, st, s_zero);
     if (!r && fg)
-      r = mvc::frame_super(build, fg, *sp, st, s_glob);
+      r = mvc::frame_super(fg, *sp, st, s_glob);
     for (size_t i = 0; i < part.size() && !r; i++)
     {
       G1Job &p = *part[i];
       r = mvc::order_frames_in_op(p.in, 2, st, false) == 1 ? 0 : -2;
       if (!r)
-        r = mvc::frame_super(build, *p.fs, *sp, st, p.s_src);
+        r = mvc::frame_super(*p.fs, *sp, st, p.s_src);
       if (!r)
-        r = mvc::frame_super(build, *p.fr, *sp, st, p.s_ref);
+        r = mvc::frame_super(*p.fr, *sp, st, p.s_ref);
     }
     if (!r)
     {
@@ -1414,8 +1411,6 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
 #undef G1KW
 #undef G1KX_
 #undef G1KX
-#undef G1KNM
-#undef G1PX
   // leased_call has waited for the stream in every case
   mvc::dev_free(d_ws, ws_bytes);
   mvc::dev_free(d_pay, pay_bytes);

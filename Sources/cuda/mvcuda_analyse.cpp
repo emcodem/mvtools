@@ -250,9 +250,9 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
     } \
   } while (0)
   {
-    int r = mvc::frame_super(&mvc::super_build_dev, fs, *sp, st, s_src);
+    int r = mvc::frame_super(fs, *sp, st, s_src);
     if (!r)
-      r = mvc::frame_super(&mvc::super_build_dev, fr, *sp, st, s_ref);
+      r = mvc::frame_super(fr, *sp, st, s_ref);
     if (r)
       return r;
   }
@@ -363,7 +363,6 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       a.n_slices = slices < 1 ? 1 : slices;
       // (the coarsest level: the global vector is still the zero k_pay_init wrote)
       {
-        size_t shm = 2 * ((size_t)a.bs_x * a.bs_y + 2 * (size_t)a.cw * a.ch) * bps; // double-buffered source block
         // exhaustive radius > 3 in one parallel pass (k_sgx_e*) unless MVCUDA_EXH_FAST=0 (the general k_sgen_e*)
         static const bool exh_allowed = [] { const char *e = getenv("MVCUDA_EXH_FAST"); return !(e && e[0] == '0'); }();
         a.exh_fast = (exh_allowed && a.search_type == mvc_refine::S_EXHAUSTIVE && a.radius > 3) ? 1 : 0;
@@ -540,5 +539,3 @@ extern "C" int mvcuda_analyse_token(const MvCudaSuperParams *sp, const MvCudaAna
   }
   return analyse_dev(sp, ap, fs, fr, payload, payload_words, fpr[0] || fpr[1] || !prz.empty());
 }
-
-// ---- build-split parts (see the top of this file) ----

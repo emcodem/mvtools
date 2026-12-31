@@ -95,7 +95,7 @@ namespace
     CudaUpload(PClip c, IScriptEnvironment *env)
       : GenericVideoFilter(c), _ok(false), _producer(0)
     {
-      CudaLib &lib = CudaLib::get();
+      CudaLib::get(); // loads the library
       _ok = gpu_decide("CudaUpload", "the clip without CudaUpload", make_any_format(vi, _fmt),
         "the picture needs rows of at least 72 bytes", env);
       if (_ok)

@@ -2,23 +2,6 @@
 
 #include "mvcuda.h"
 #include "mvcuda_internal.h"
-#include <cuda_runtime.h>
-
-#include <algorithm>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <vector>
-
-#define CUDA_CHECK(call) \
-  do { \
-    cudaError_t err_ = (call); \
-    if (err_ != cudaSuccess) { \
-      fprintf(stderr, "mvcuda: %s failed: %s\n", #call, cudaGetErrorString(err_)); \
-      return -2; \
-    } \
-  } while (0)
 
 extern "C" int mvcuda_super_plane_dims(const MvCudaSuperParams *p, int level, int plane, MvCudaPlaneDims *d)
 {

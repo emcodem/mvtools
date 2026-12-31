@@ -366,7 +366,7 @@ namespace mvc
       void *p;
       size_t bytes;
       bool up;    // upload buffer, else pinned staging buffer
-      std::shared_ptr<void> keep = nullptr; // pipe_keep: an object held until then (p is null)
+      std::shared_ptr<void> keep = nullptr; // an object held until then (p is null)
     };
     struct PinBatch
     {
@@ -383,7 +383,7 @@ namespace mvc
     void release_now(const Release &r)
     {
       if (!r.p)
-        return; // pipe_keep: the object goes with the list entry
+        return; // the object goes with the list entry
       if (r.up)
       {
         std::lock_guard<std::mutex> lk(g_up_mutex);
@@ -834,11 +834,6 @@ namespace mvc
     return (e && cudaStreamWaitEvent(st, e, 0) != cudaSuccess) ? -2 : 1;
   }
 
-  bool pipeline_order(cudaStream_t st, unsigned long long seq)
-  {
-    cudaEvent_t e = mark_after(seq);
-    return !e || cudaStreamWaitEvent(st, e, 0) == cudaSuccess;
-  }
   cudaStream_t copy_stream()
   {
     static cudaStream_t s = [] {
@@ -928,12 +923,6 @@ namespace mvc
     PipePool &pp = pipe_pool();
       std::lock_guard<std::mutex> lk(pp.m);
     pp.free.emplace(bytes, p);
-  }
-
-  void pipe_keep(std::shared_ptr<void> obj)
-  {
-    if (obj)
-      g_unsealed->push_back(Release{ nullptr, 0, false, std::move(obj) });
   }
 
   int leased_call(const DevFrame *const *frames, int count, const std::function<int(cudaStream_t)> &issue,
@@ -1077,7 +1066,7 @@ namespace mvc
     }
     // An evicted frame can stay reachable (the holds of the thread that made it, pins, readers in flight), but the data
     // kept with it (super pyramids, sub-pel planes: several times the picture) leaves the budget with it: drop it now,
-    // a later reader makes it again. Readers in flight hold their own references (and pipeline ops pipe_keep them).
+    // a later reader makes it again. Readers in flight hold their own references.
     for (const auto &e : evicted)
     {
       std::lock_guard<std::mutex> lk(e->extra_m);

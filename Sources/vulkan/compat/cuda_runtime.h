@@ -48,13 +48,11 @@ struct MvgVkEvent;
 typedef MvgVkStream *cudaStream_t;
 typedef MvgVkEvent *cudaEvent_t;
 
-#define cudaStreamDefault 0x00
 #define cudaStreamNonBlocking 0x01
 #define MVG_STREAM_ANALYSIS 0x100 // mvg only: a stream for long analysis calls (queue choice per submission)
 #define cudaEventDefault 0x00
 #define cudaEventBlockingSync 0x01
 #define cudaEventDisableTiming 0x02
-#define cudaHostAllocDefault 0x00
 #define cudaHostAllocPortable 0x01
 #define cudaDeviceScheduleBlockingSync 0x04
 
@@ -65,22 +63,12 @@ struct dim3
 };
 
 struct float2 { float x, y; };
-struct float3 { float x, y, z; };
 struct alignas(16) float4 { float x, y, z, w; };
 struct int2 { int x, y; };
 struct int4 { int x, y, z, w; };
 struct uint2 { unsigned x, y; };
 struct uint4 { unsigned x, y, z, w; };
-inline float2 make_float2(float x, float y) { return { x, y }; }
-inline float4 make_float4(float x, float y, float z, float w) { return { x, y, z, w }; }
-inline int2 make_int2(int x, int y) { return { x, y }; }
-inline uint2 make_uint2(unsigned x, unsigned y) { return { x, y }; }
 inline uint4 make_uint4(unsigned x, unsigned y, unsigned z, unsigned w) { return { x, y, z, w }; }
-inline int4 make_int4(int x, int y, int z, int w) { return { x, y, z, w }; }
-inline float __int_as_float(int v) { float f; std::memcpy(&f, &v, 4); return f; }
-inline int __float_as_int(float v) { int i; std::memcpy(&i, &v, 4); return i; }
-inline float __uint_as_float(unsigned v) { float f; std::memcpy(&f, &v, 4); return f; }
-inline unsigned __float_as_uint(float v) { unsigned i; std::memcpy(&i, &v, 4); return i; }
 
 struct cudaDeviceProp
 {
@@ -128,21 +116,11 @@ template <class T> cudaError_t cudaHostAlloc(T **p, size_t bytes, unsigned flags
 {
   return cudaHostAlloc((void **)p, bytes, flags);
 }
-cudaError_t cudaMallocHost(void **p, size_t bytes);
 cudaError_t cudaFreeHost(void *p);
 cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t bytes, cudaMemcpyKind kind, cudaStream_t s = nullptr);
 cudaError_t cudaMemcpy(void *dst, const void *src, size_t bytes, cudaMemcpyKind kind);
 cudaError_t cudaMemcpy2DAsync(void *dst, size_t dpitch, const void *src, size_t spitch, size_t width, size_t height,
   cudaMemcpyKind kind, cudaStream_t s = nullptr);
-cudaError_t cudaMemcpy2D(void *dst, size_t dpitch, const void *src, size_t spitch, size_t width, size_t height,
-  cudaMemcpyKind kind);
-// device symbols are host variables here: a copy from one is a plain copy
-template <class T> cudaError_t cudaMemcpyFromSymbol(void *dst, const T &sym, size_t bytes, size_t offset = 0,
-  cudaMemcpyKind = cudaMemcpyDeviceToHost)
-{
-  std::memcpy(dst, (const char *)&sym + offset, bytes);
-  return cudaSuccess;
-}
 cudaError_t cudaMemsetAsync(void *p, int value, size_t bytes, cudaStream_t s = nullptr);
 cudaError_t cudaMemset(void *p, int value, size_t bytes);
 
@@ -152,7 +130,6 @@ cudaError_t cudaStreamCreateWithFlags(cudaStream_t *s, unsigned flags);
 cudaError_t cudaStreamDestroy(cudaStream_t s);
 cudaError_t cudaStreamSynchronize(cudaStream_t s);
 cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned flags = 0);
-cudaError_t cudaStreamQuery(cudaStream_t s);
 cudaError_t cudaEventCreate(cudaEvent_t *e);
 cudaError_t cudaEventCreateWithFlags(cudaEvent_t *e, unsigned flags);
 cudaError_t cudaEventDestroy(cudaEvent_t e);

@@ -64,17 +64,6 @@ namespace
     int *stats;             // 64 counters or null
   };
 
-  struct BlkArgs
-  {
-    int n_blk_x, n_blk_y, bs_x, bs_y, ov_x, ov_y, cw, ch, log_x_uv, log_y_uv;
-    int pel, log_pel, ext_w, ext_h, ew[3], hpad[3], vpad[3];
-    const void *src[3];
-    const void *ref[3][4];
-    int has_chroma, chroma_scale, cs, s, gw, gh;
-    const short2 *sel;
-    int *vec; // (vx, vy, sad) per block
-  };
-
   int ilog2(int v)
   {
     int l = 0;
@@ -210,9 +199,9 @@ static int nvenc_dev(const MvCudaSuperParams *sp, const MvCudaNvencParams *ep, c
   } while (0)
   // 1. super frames and the grey pictures
   int rc = mvc::leased_call(in, 2, [&](cudaStream_t st) -> int {
-    int r = mvc::frame_super(&mvc::super_build_dev, fs, *sp, st, s_src);
+    int r = mvc::frame_super(fs, *sp, st, s_src);
     if (!r)
-      r = mvc::frame_super(&mvc::super_build_dev, fr, *sp, st, s_ref);
+      r = mvc::frame_super(fr, *sp, st, s_ref);
     if (r)
       return r;
     PicArgs a = {};

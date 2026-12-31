@@ -28,7 +28,7 @@ namespace mvc_nvhw
     const void *ref[3][4]; // the reference's sub-pel planes [plane][sub], sub = (x & (pel-1)) | (y & (pel-1)) << log_pel
   };
 
-  // block geometry of the vector field (the fields of NvofArgs / BlkArgs of the CUDA kernels)
+  // block geometry of the vector field
   struct BlkGeo
   {
     int n_blk_x, n_blk_y, bs_x, bs_y, ov_x, ov_y, cw, ch, log_x_uv, log_y_uv;

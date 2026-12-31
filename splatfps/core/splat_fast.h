@@ -55,7 +55,6 @@ namespace splat
     // AVX2 and FMA usable (CPU and operating system)
     static bool cpu_has_avx2_fma();
     bool simd() const;
-    int threads() const;
     // fn(y0, y1) over row ranges of [0, n) on the engine's threads
     void rows(int n, const std::function<void(int, int)> &fn);
 

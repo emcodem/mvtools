@@ -17,11 +17,8 @@ namespace mvc
   // ---- device selection (mvcuda_core.cpp) -------------------------------------------------------------------------
   // The device used: GpuDevice() (device_select), else MVCUDA_DEVICE, else the first with compute capability >= 6.0;
   // fixed at the first use_device(). Every public entry point calls use_device() first (cudaSetDevice is per thread);
-  // it returns false when there is no usable device. usable_device_count() does not fix the choice.
-  int usable_device_count();
+  // it returns false when there is no usable device.
   bool use_device();
-  // mvcuda_device_list / mvcuda_device_select of the CUDA library (the Vulkan library has its own)
-  int device_list(MvCudaDeviceListInfo *info, MvCudaDeviceEntry *out, int max);
   int device_select(const char *spec, int flags, const char *who, char *err, int err_len);
 
   // ---- pooled device memory and streams (mvcuda_core.cpp) ---------------------------------------------------------
@@ -132,14 +129,11 @@ namespace mvc
     return true;
   }
 
-  // builds the super frame from a device frame on stream s without a host wait (records DevSuper::ready); 0 on success
-  typedef int (*SuperBuildFn)(const MvCudaSuperParams &p, const void *const src[3], const int src_pitch_bytes[3],
-    DevSuper &out, cudaStream_t s);
-
   // device bytes of a super frame with parameters p (all levels, sub-pel planes; esize bytes per sample)
   size_t super_bytes(const MvCudaSuperParams &p, int esize);
 
-  // the builder (mvcuda_super.cpp): src[] are device plane pointers (pitch in bytes), ordered before s by the caller
+  // builds the super frame on stream s without a host wait (records DevSuper::ready); 0 on success (mvcuda_super.cpp).
+  // src[] are device plane pointers (pitch in bytes), ordered before s by the caller
   int super_build_dev(const MvCudaSuperParams &p, const void *const src[3], const int src_pitch_bytes[3], DevSuper &out,
     cudaStream_t s);
 
@@ -153,9 +147,6 @@ namespace mvc
   cudaStream_t pipeline_stream();
   // second stream for device -> host copies of pipeline results (ordered after the pipeline by events)
   cudaStream_t copy_stream();
-  // makes st wait for the pipeline ops up to sequence number seq (DevFrame::seq: the op that made a frame), not for what
-  // was queued after it (no host wait); false on a CUDA error
-  bool pipeline_order(cudaStream_t st, unsigned long long seq);
   // an event recorded on the pipeline stream after op seq; nullptr when there is nothing to wait for
   cudaEvent_t mark_after(unsigned long long seq);
   unsigned long long pipe_last_seq();          // sequence number of the calling thread's last queued op
@@ -182,9 +173,6 @@ namespace mvc
   void *up_alloc(size_t bytes);                // upload buffer (no queued pipeline work uses it); nullptr on failure
   void up_free(void *p, size_t bytes);         // back to the upload pool once the pipeline stream has passed this point
   void pipe_free(void *p, size_t bytes);
-  // Inside a pipeline op: holds obj until the pipeline stream has passed the work queued so far (for objects whose memory
-  // is not stream-ordered, e.g. a DevSuper the op reads: its buffers come from dev_alloc and may go to any stream at once)
-  void pipe_keep(std::shared_ptr<void> obj);
   struct DevFrame;
   // Runs issue(st) on a leased stream, issued by the submitter thread (no launches from the worker threads), with st
   // ordered after the work that made the input frames (an uploaded frame: its copy on the upload stream; else the
@@ -259,10 +247,10 @@ namespace mvc
   // The super frame (MSuper pyramid with sub-pel planes) of fr for the parameters p, kept with the frame and counted in the
   // registry budget. A stored one serves when it covers p: same padding, pel and
   // sharp, at least p's levels and chroma, and the same rfilter when p has more than one level (only the first reduction
-  // uses it; level 0 does not depend on it). Otherwise build makes it on s, which the caller has ordered after the work
-  // that made fr; a stored one built on another stream is waited for on s. The caller keeps out until s has passed its
-  // reads (host wait, or pipe_keep on the pipeline stream). 0, -2 or build's code (-4: parameters not supported).
-  int frame_super(SuperBuildFn build, const std::shared_ptr<DevFrame> &fr, const MvCudaSuperParams &p, cudaStream_t s,
+  // uses it; level 0 does not depend on it). Otherwise super_build_dev makes it on s, which the caller has ordered
+  // after the work that made fr; a stored one built on another stream is waited for on s. The caller keeps out until s
+  // has passed its reads (host wait). 0, -2 or super_build_dev's code (-4: parameters not supported).
+  int frame_super(const std::shared_ptr<DevFrame> &fr, const MvCudaSuperParams &p, cudaStream_t s,
     std::shared_ptr<DevSuper> &out);
   // the format of the pictures a super with parameters p is made from (chroma: 3 planes)
   MvCudaFrameFormat super_format(const MvCudaSuperParams &p, int esize);

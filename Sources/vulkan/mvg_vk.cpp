@@ -2311,7 +2311,7 @@ namespace
     // scratch cleared with plain stores, counted with atomics, read with plain loads by other groups). Older values from
     // a stale cache line change that average, and with it the global vector where the average is close to a rounding
     // step. The other slice searches (k_sgen*, k_stm*, k_sgx*) have no such step: coherent buffers would only cost speed
-    if (std::strncmp(name, "k_wavg", 6) == 0 || std::strncmp(name, "k_sfix", 6) == 0 ||
+    if (std::strncmp(name, "k_sfix", 6) == 0 ||
         std::strncmp(name, "k_glob_interp_s", 15) == 0)
       return true;
     return false;
@@ -4147,8 +4147,6 @@ cudaError_t cudaHostAlloc(void **p, size_t bytes, unsigned)
   *p = a->host;
   return cudaSuccess;
 }
-cudaError_t cudaMallocHost(void **p, size_t bytes) { return cudaHostAlloc(p, bytes, 0); }
-
 cudaError_t cudaFreeHost(void *p)
 {
   if (!p)
@@ -4184,11 +4182,6 @@ cudaError_t cudaMemcpy2DAsync(void *dst, size_t dpitch, const void *src, size_t 
   cudaMemcpyKind kind, cudaStream_t s)
 {
   return copy2d(dst, dpitch, src, spitch, width, height, kind, s, false);
-}
-cudaError_t cudaMemcpy2D(void *dst, size_t dpitch, const void *src, size_t spitch, size_t width, size_t height,
-  cudaMemcpyKind kind)
-{
-  return copy2d(dst, dpitch, src, spitch, width, height, kind, nullptr, true);
 }
 cudaError_t cudaMemsetAsync(void *p, int value, size_t bytes, cudaStream_t s)
 {
@@ -4241,24 +4234,6 @@ cudaError_t cudaStreamSynchronize(cudaStream_t s)
     return fail(cudaErrorNoDevice);
   return stream_sync(S(s)) ? fail(cudaErrorLaunchFailure) : cudaSuccess;
 }
-cudaError_t cudaStreamQuery(cudaStream_t st)
-{
-  if (!ready())
-    return fail(cudaErrorNoDevice);
-  MvgVkStream *s = S(st);
-  uint64_t v, done = 0;
-  {
-    std::lock_guard<std::mutex> lk(s->m);
-    if (!s->submit())
-      return cudaErrorLaunchFailure;
-    v = s->submitted;
-  }
-  // (a lost device: an error, not "not ready" for ever)
-  if (const VkResult r = vkGetSemaphoreCounterValue(D().dev, s->tl, &done); r != VK_SUCCESS)
-    return vkfail(r);
-  return done >= v ? cudaSuccess : cudaErrorNotReady;
-}
-
 cudaError_t cudaStreamWaitEvent(cudaStream_t st, cudaEvent_t e, unsigned)
 {
   if (!ready())

@@ -11,15 +11,6 @@ namespace splat
   float exp32(float x) { return (float)std::exp((double)x); }
 
   // ---------------------------------------------------------------------------------------------------- input / output
-  float to_val(int code10) { return ((float)code10 - 512.0f) * 0.25f; }
-
-  int to_code(float v)
-  {
-    float t = v * 4.0f + 0.5f;
-    int c = 512 + (int)std::trunc(t);
-    return c < 0 ? 0 : (c > 1023 ? 1023 : c);
-  }
-
   // half-band taps: CHROMA_HB (splat_const.h)
   static const float *const HB = CHROMA_HB;
 
