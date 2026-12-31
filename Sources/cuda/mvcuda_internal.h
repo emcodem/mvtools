@@ -233,6 +233,8 @@ namespace mvc
   };
   // nullptr on failure or bad format; upload: the buffer comes from up_alloc (for frames filled from the host)
   std::shared_ptr<DevFrame> frame_alloc(const MvCudaFrameFormat &f, bool upload = false);
+  // where the planes of such a frame start in its one buffer (byte offsets) and the buffer's size
+  void frame_layout(const MvCudaFrameFormat &f, size_t off[4], size_t *total);
   bool valid_any_format(const MvCudaFrameFormat &f); // what frame_alloc takes: also the formats of MVCUDA_FMT_*
   void frame_put(const std::shared_ptr<DevFrame> &fr, unsigned long long producer, int frame, MvCudaTokenHeader &out);
   // mvcuda_frame_run with the frames themselves: fn(stream, inputs, output or nullptr)

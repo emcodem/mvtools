@@ -793,6 +793,13 @@ MVCUDA_API void *mvcuda_splat_ctx_create(const MvCudaSplatParams *p); // null: n
 MVCUDA_API void mvcuda_splat_ctx_free(void *ctx);
 MVCUDA_API int mvcuda_splat_ctx_has_source(void *ctx, int q);         // 1 when source picture q is on the device
 MVCUDA_API int mvcuda_splat_ctx_source(void *ctx, int q, const void *const planes[3], const int pitch_bytes[3]); // returns once staged
+// The same with source picture q as a device frame (token) of the context's format (size, subsampling, bits, three
+// integer YUV planes; -4 otherwise). 0 also when source q is already there (the token is not looked at). The context
+// keeps the frame for as long as its own device work reads it, so the caller may drop the token once this returns.
+// MVCUDA_TOKEN_GONE: the frame was evicted and nothing was done: make it again (mvcuda_token_remake, or upload the
+// picture again) and call again; mvcuda_token_pin it right after making it when other frames are made in between. Like
+// every call on a context, from one thread at a time (other threads may use the token functions meanwhile).
+MVCUDA_API int mvcuda_splat_ctx_source_token(void *ctx, int q, unsigned long long token);
 // The in-between picture at phase d (0..1) between source pictures p and p + 1, as codes into host planes, in two
 // halves, so the caller can stage the next source picture while the device builds this frame. Needs the sources p - 1
 // (when p > 0) .. p + 2 (-4 when one is missing). d_adj (or null): the phase after the temporal fallback (strength:

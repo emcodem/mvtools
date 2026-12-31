@@ -202,6 +202,15 @@ extern "C" int mvcuda_splat_ctx_source(void *ctx, int q, const void *const plane
   return static_cast<SplatCtx *>(ctx)->source(q, planes, pitch_bytes);
 }
 
+extern "C" int mvcuda_splat_ctx_source_token(void *ctx, int q, unsigned long long token)
+{
+  if (!ctx)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  return static_cast<SplatCtx *>(ctx)->source_token(q, token);
+}
+
 extern "C" int mvcuda_splat_ctx_frame_start(void *ctx, int p, double d, double strength, double *d_adj)
 {
   if (!ctx)

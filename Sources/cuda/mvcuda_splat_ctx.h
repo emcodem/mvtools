@@ -13,6 +13,8 @@ struct SplatCtx
   // source picture q: 10-bit 4:2:2 codes in host planes (Y width x height, U / V width / 2 x height); returns once they
   // are staged (the planes may be released), the device work runs on
   virtual int source(int q, const void *const planes[3], const int pitch_bytes[3]) = 0;
+  // source picture q from a device frame of the same format (mvcuda_splat_ctx_source_token in mvcuda.h)
+  virtual int source_token(int q, unsigned long long token) = 0;
   // the in-between picture at phase d between source pictures p and p + 1 (needs the sources p - 1 .. p + 2, p - 1 only
   // when p > 0): frame_start queues it (d_adj, or null: the phase after the temporal fallback), frame_finish waits for
   // the oldest started frame and writes it as codes into host planes (out null: dropped). source() may be called in

@@ -144,6 +144,17 @@ else()
   target_link_libraries(vk_splat_test PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
+# vk_splat_token_test <library>: SplatFps sources as device frames against the same sources in host memory
+add_executable(vk_splat_token_test tests/vk_splat_token_test.cpp)
+target_include_directories(vk_splat_token_test PRIVATE "${_cuda_dir}")
+set_target_properties(vk_splat_token_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+if(WIN32)
+  target_compile_definitions(vk_splat_token_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  set_target_properties(vk_splat_token_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+else()
+  target_link_libraries(vk_splat_token_test PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 # vk_stage_test <library A> <library B> <in.raw> ...: the SplatFps stages through the host-memory test entries of two
 # libraries, compared (and B against itself)
 add_executable(vk_stage_test tests/vk_stage_test.cpp)

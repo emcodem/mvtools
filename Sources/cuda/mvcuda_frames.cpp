@@ -987,24 +987,40 @@ namespace mvc
 
   bool valid_any_format(const MvCudaFrameFormat &f) { return valid_format(f) || valid_foreign_format(f); }
 
+  // size (in samples, packed formats: pixels) and bytes per row of plane p
+  static void plane_size(const MvCudaFrameFormat &f, int p, int &w, int &h, size_t &pitch)
+  {
+    const bool chroma = p == 1 || p == 2; // (plane 3 is alpha: full size)
+    w = chroma ? f.width / f.x_ratio_uv : f.width;
+    h = chroma ? f.height / f.y_ratio_uv : f.height;
+    pitch = (size_t)w * f.bytes_per_sample * std::max(1, MVCUDA_FMT_PER_PIXEL(f.bits_per_sample));
+  }
+
+  // one buffer, planes at 256-byte aligned offsets: a frame moves in one copy
+  void frame_layout(const MvCudaFrameFormat &f, size_t off[4], size_t *total)
+  {
+    size_t o = 0;
+    for (int p = 0; p < f.planes; p++)
+    {
+      int w, h;
+      size_t pitch;
+      plane_size(f, p, w, h, pitch);
+      off[p] = o;
+      o += (pitch * (size_t)h + 255) & ~(size_t)255;
+    }
+    *total = o;
+  }
+
   std::shared_ptr<DevFrame> frame_alloc(const MvCudaFrameFormat &f, bool upload)
   {
     if (!valid_any_format(f) || !use_device())
       return nullptr;
     auto fr = std::make_shared<DevFrame>();
     fr->f = f;
-    // one buffer, planes at 256-byte aligned offsets: a frame moves in one copy
     size_t off[4] = {}, total = 0;
-    const int per_pixel = std::max(1, MVCUDA_FMT_PER_PIXEL(f.bits_per_sample));
+    frame_layout(f, off, &total);
     for (int p = 0; p < f.planes; p++)
-    {
-      const bool chroma = p == 1 || p == 2; // (plane 3 is alpha: full size)
-      fr->w[p] = chroma ? f.width / f.x_ratio_uv : f.width;
-      fr->h[p] = chroma ? f.height / f.y_ratio_uv : f.height;
-      fr->pitch[p] = (size_t)fr->w[p] * f.bytes_per_sample * per_pixel;
-      off[p] = total;
-      total += (fr->pitch[p] * (size_t)fr->h[p] + 255) & ~(size_t)255;
-    }
+      plane_size(f, p, fr->w[p], fr->h[p], fr->pitch[p]);
     unsigned char *base = (unsigned char *)(upload ? up_alloc(total) : pipe_alloc(total));
     if (!base)
       return nullptr;
