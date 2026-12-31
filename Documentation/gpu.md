@@ -11,7 +11,7 @@ This page covers the GPU part of this mvtools build (Vulkan by default; the func
 Until 2026-11-02 the mvtools2 GPU paths were switched on with a `gpu=true` parameter on MSuper, MAnalyse, ...; that
 parameter is gone. MSuper, MAnalyse and the other M* functions are the CPU filters, as upstream.
 
-This page describes what the functions do now (library API version 44). Design notes for developers:
+This page describes what the functions do now (library API version 49). Design notes for developers:
 `docs/dev/ARCHITECTURE.md`.
 
 ## Principles
@@ -50,7 +50,8 @@ This page describes what the functions do now (library API version 44). Design n
 2026-12-13 it is the default for every GPU, NVIDIA included. If a local `mvtools_cuda` reference build is present next to
 the plugins, `MVTOOLS_GPU_BACKEND=cuda` forces it and `MVTOOLS_GPU_BACKEND=vulkan` forces Vulkan.
 
-- Same output as the CPU (checked on an RTX 5090 and an Intel integrated GPU; AMD GPUs are not tested yet).
+- Same output as the CPU (checked on an RTX 5090 and an Intel integrated GPU; on AMD only an integrated Radeon was tested, with open problems, see
+  below).
 - Every `Cuda*` function of mvtools2 and cudafilters runs on Vulkan. The NVIDIA hardware paths (`CudaNVOFAnalyse`,
   nvencmv's `CudaNVENCAnalyse`) additionally need `mvtools_nvhw` and an NVIDIA driver R525 or newer (R570 or newer for CudaNVENCAnalyse); the function names
   stay `Cuda*`.
@@ -96,9 +97,10 @@ Requirements:
   need counts as "no usable device", with one exception: without atomic addition of 32-bit floats in buffers
   (`shaderBufferFloat32AtomicAdd`: AMD RX 5000 / 6000 and the graphics of Ryzen 7000 desktop processors, some old Intel
   GPUs) every filter runs except `CudaBM3D` and `CudaMDegrain3D`, which stop with an error at creation. `CudaSplatFps`
-  runs a slower kernel there. Not tested on a real AMD card yet. Some settings need more than 32 KB of shared memory, which
-  AMD's Windows driver does not offer (not checked at creation): exhaustive search with a radius above 3, NNEDI3 with 48x6
-  windows above 8 bit. A GPU that runs every filter is preferred by the
+  runs a slower kernel there. AMD: only an integrated Radeon (RDNA2) was tested. `CudaMAnalyse` with
+  `pel=4` crashes in the driver there, and single frames of 16-bit clips had small errors at random with several queues;
+  one queue is the default on AMD for that reason. NNEDI3 with 48x6 windows above 8 bit needs more than 32 KB of shared
+  memory, which AMD's Windows driver does not offer (not checked at creation). A GPU that runs every filter is preferred by the
   automatic choice, also an integrated one. The first suitable device is used; `GpuDevice()` or `MVG_VK_DEVICE` picks another
   (see "Choosing the GPU"). Only for the local CUDA reference build: an NVIDIA GPU with compute capability 6.0 or newer
   (`MVCUDA_DEVICE` picks the device); Pascal / Volta are verified only as PTX 6.1 on an RTX 50xx.
@@ -871,6 +873,9 @@ nothing on Vulkan.
 |---|---|
 | `MVTOOLS_GPU_BACKEND` | `vulkan` or `cuda`: which GPU library the plugins load (default: `mvtools_gpu`, Vulkan; `cuda` needs a local `mvtools_cuda` reference build, see "Vulkan") |
 | `MVG_VK_DEVICE` | Vulkan library only: the device to use, by number, part of its name or PCI address (`GpuDevice()` in the script takes precedence; see "Choosing the GPU") |
+| `MVG_VK_QUEUES=n` | Vulkan library only: at most n compute queues (1 to 8). Default: 6, on AMD GPUs 1 |
+| `MVG_VK_HOST_WAITS` | Vulkan library only: 1 = work also waits on the GPU for results that only the CPU had waited for, 0 = off. Default: on for AMD GPUs, off for others (same output there, slightly slower with small frames) |
+| `MVG_VK_AMD_FIX` | Vulkan library only: 0 = without the workarounds for the AMD driver, 1 = with them on any GPU (for tests). Default: on for AMD GPUs |
 | `MVCUDA_DEVICE` | CUDA library only: the device to use, by number, part of its name or PCI address (it must have compute capability 6.0 or newer; `GpuDevice()` takes precedence) |
 | `MVCUDA_CACHE_MB=n` | Fixed byte budget of the device frame registry (token frames, uploaded pictures and the super pyramids kept with them), in MB. Default: automatic; starts at 256 MB (or 128 frames, whichever is larger, at most 1024 MB) and grows while frames have to be made again, up to a third of the free device memory at first use, at most 4096 |
 | `MVCUDA_SPIN` | Waits for the GPU spin a CPU core instead of sleeping |
