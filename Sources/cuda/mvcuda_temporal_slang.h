@@ -1,5 +1,5 @@
 // Launchers of the TemporalSoften / binomial / Merge kernels written in Slang (Sources/slang/temporal.slang,
-// merge.slang, compiled to CUDA at build time) and their launch descriptions.
+// merge.slang, compiled to SPIR-V at build time) and their launch descriptions.
 #pragma once
 
 #include <cuda_runtime.h>

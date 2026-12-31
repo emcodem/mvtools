@@ -14,7 +14,7 @@
 
 #include "mvcuda_internal.h"
 // Only the Vulkan library (mvtools_gpu) compiles this unit: the helper kernels are Slang (mvcuda_nvhw_slang), the
-// pictures go to the encoder through mvtools_nvhw. The CUDA reference library has no encoder motion estimation entry.
+// pictures go to the encoder through mvtools_nvhw.
 #include "mvcuda_nvhw_slang.h"
 #include "mvg_nvhw.h"
 

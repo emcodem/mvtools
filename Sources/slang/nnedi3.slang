@@ -1,6 +1,6 @@
 // NNEDI3 field interpolation in Slang: the prescreener / cubic kernel (k_nn_pre), the predictor (k_nn_pred) and the
 // predictor with the integer dot products on the tensor cores (k_nn_pred_mma), bit for bit with the CPU plugin (the float
-// steps and table lookups are described at the top of Sources/cuda/mvcuda_nnedi3.cu); compiled with -fp-mode precise,
+// steps and table lookups are described at the top of Sources/cuda/mvcuda_nnedi3.cpp); compiled with -fp-mode precise,
 // every fused multiply-add is an explicit fma_rn.
 //
 // Frames: one buffer each (first plane start) plus the plane offsets. The network's buffers come as the views the

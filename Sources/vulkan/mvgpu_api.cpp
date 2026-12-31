@@ -53,7 +53,7 @@ extern "C" unsigned mvcuda_features(void)
     return std::strcmp(e, "all") == 0 ? ~0u : (unsigned)std::strtoul(e, nullptr, 0);
   // checked against the CPU filters (identical output, QTGMC SD Fast / HD Slow with the search clip, NNEDI3 and the
   // output side on the GPU, MFlowFps pel 1 / 2 / 4 at 8 and 10 bits, on an RTX 5090 and an Intel iGPU). MAnalyse /
-  // MRecalculate: the search calls without a Slang kernel (general / trymany wavefront kernel, trymany with the Refines
+  // MRecalculate: the search calls without a Slang kernel (wavefront searches, meander = false; trymany with the Refines
   // one after the other) return -2 before any launch and the filter's
   // CPU search takes that frame (same vectors; the log still says "using the GPU")
   return MVCUDA_FEAT_FRAMES | MVCUDA_FEAT_FLOW | MVCUDA_FEAT_SPLAT | MVCUDA_FEAT_SUPER | MVCUDA_FEAT_ANALYSE |

@@ -36,7 +36,7 @@ Import(QTGMC_gpu_bundle + "scripts\QTGMC_gpu.avsi")
 # CudaMAnalyseP; with global QTGMC_searchp = false the classic search CudaMAnalyse in fixed slices (the same vectors on
 # every machine, slightly different from the stock CPU QTGMC, whose slices follow the CPU thread count)
 # QTGMC_gpu_nvof (global QTGMC_gpu_nvof = true after QTGMC_gpu_on()): the vectors come from the NVIDIA optical flow
-# accelerator instead of a search; not exact, about as fast as the wavefront search
+# accelerator instead of a search; not exact, about as fast as the built-in search
 # QTGMC_gpu_nvenc (global QTGMC_gpu_nvenc = true after QTGMC_gpu_on()): the vectors come from the video encoder's motion
 # estimation (CudaNVENCAnalyse of nvencmv.dll, also on cards without NVOFA); not exact; further arguments in
 # QTGMC_gpu_nvenc_args, e.g. global QTGMC_gpu_nvenc_args = """, channels="yuv" """

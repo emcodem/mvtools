@@ -43,7 +43,7 @@
 // transform (third_party/pocketfft/fftp_pow2.h; rows first, the inverse scaled by 1 / S per axis). Two real blocks
 // share one complex FFT in both directions: forward, a + i b is transformed and the two spectra are separated by
 // their symmetry (G(k) = (Z(k) + Z*(-k)) / 2 for a, (Z(k) - Z*(-k)) / 2i for b); inverse, X_a + i X_b gives the two
-// real surfaces in the real and the imaginary part. The fast CPU path and the CUDA kernels compute the same bits.
+// real surfaces in the real and the imaginary part. The fast CPU path computes the same bits.
 #pragma once
 
 #include "splat_core.h"

@@ -318,8 +318,7 @@ static int analyse_dev(const MvCudaSuperParams *sp, const MvCudaAnalyseParams *a
       // the slice kernel's packed form (eval_candidate_pk / eval_multi_pk pick the block geometries they have). Their
       // reads need no aligned planes: a lane reads every RP-th row (RP = 4 or 8 in every packed geometry), so its rows
       // share one offset in the aligned words (RP * ew is a multiple of 4 samples), which pk_fetch takes per lane at
-      // run time. (Before section 33 this also required ew % 4 == 0 and aligned sub-planes, which left the coarse
-      // levels of SD material, e.g. PAL 4:2:2 level 2 chroma ew = 106, on the one-candidate-at-a-time form.) The word
+      // run time. The word
       // after a row's 4 samples stays inside the plane: a vector in range never reads the last row.
       a.packed_s = 1;
       a.ext_w = s_ref->pl[l * 3].d.ew;

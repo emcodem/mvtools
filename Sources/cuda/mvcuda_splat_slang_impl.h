@@ -432,7 +432,7 @@ bool refine_fused(dim3 g, dim3 b, cudaStream_t st, const float *cur, const float
 }
 #endif
 
-// MVC_F64SOFT=1: the integer double addition also on CUDA (the form other targets take; a test of its exactness).
+// MVC_F64SOFT=1: the kernel with the integer double addition (a test of its exactness).
 // The kernel takes one thread per sum: 2 x (y1 - y0) threads in blocks of 64 (g of the caller counts one per row).
 void tf_rows(dim3, dim3 b, cudaStream_t st, const float *fP, const float *fN, int W, int H, int x0, int x1, int y0,
   int y1, float cap, double *rows)

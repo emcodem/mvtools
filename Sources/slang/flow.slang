@@ -1,5 +1,5 @@
 // MFlowFps (mask = 2) kernels in Slang: the small vector fields, the occlusion masks and the per-pixel interpolation,
-// bit-exact against the CPU filter (host side: Sources/cuda/mvcuda_flow.cu); entry names k_fl_*. The upsizing and the
+// bit-exact against the CPU filter (host side: Sources/cuda/mvcuda_flow.cpp); entry names k_fl_*. The upsizing and the
 // blend are float in the CPU's order of the operations (compiled without contraction); the occlusion weight
 // int(255 * occlusion * norm) (a double product on the CPU) is found in a table of the smallest occlusion reaching each
 // weight, made on the host from the same double arithmetic.

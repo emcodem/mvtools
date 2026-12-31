@@ -1,4 +1,4 @@
-// Launchers of the MSuper kernels written in Slang (Sources/slang/super.slang, compiled to CUDA at build time), called
+// Launchers of the MSuper kernels written in Slang (Sources/slang/super.slang, compiled to SPIR-V at build time), called
 // by mvcuda_super.cpp. bps: bytes per sample (1 or 2).
 #pragma once
 

@@ -1,5 +1,5 @@
 // Launchers of the CudaBM3D / CudaMDegrain3D kernels written in Slang (Sources/slang/bm3d2.slang: the BM3D kernel;
-// Sources/slang/bm3d_io.slang: the float conversions, compiled with -fmad=false). Each call only queues work on st and
+// Sources/slang/bm3d_io.slang: the float conversions, compiled in precise float mode). Each call only queues work on st and
 // returns 0, or -2 when the launch fails.
 #pragma once
 

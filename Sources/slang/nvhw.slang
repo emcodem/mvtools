@@ -1,7 +1,7 @@
 // The device helpers of the two hardware motion engines (optical flow accelerator, video encoder motion estimation):
 // the grey pictures they read, and their vectors turned into MAnalyse's payload (one vector per block: lower median of
 // the cells under the block, rounded to 1/pel, clamped to MAnalyse's search area, SAD against the reference's super
-// frame). Integer math only (the RGB picture: fused multiply-adds), launched by Sources/cuda/mvcuda_nvhw_slang.cu.
+// frame). Integer math only (the RGB picture: fused multiply-adds), launched by Sources/cuda/mvcuda_nvhw_slang.cpp.
 //
 // Sample planes come as buffer tables (pl): blocks kernels [0..2] the source's integer-pel planes, [3 + 4 p + sub] the
 // reference's sub-pel planes of plane p; select [0..2] source, [3..5] reference; picture [0..2] the source planes.

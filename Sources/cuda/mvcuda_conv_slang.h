@@ -1,5 +1,5 @@
-// Launchers of the CudaConvolution resampler kernels written in Slang (Sources/slang/conv.slang, compiled to CUDA at
-// build time, SPIR-V in the Vulkan build) and their parameters (mvcuda_conv.cpp fills them).
+// Launchers of the CudaConvolution resampler kernels written in Slang (Sources/slang/conv.slang, compiled to SPIR-V at
+// build time) and their parameters (mvcuda_conv.cpp fills them).
 #pragma once
 
 #include <cuda_runtime.h>

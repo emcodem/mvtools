@@ -1,4 +1,4 @@
-// Launchers of the SplatFps kernels written in Slang (compiled to CUDA at build time): the fast variant's hot kernels
+// Launchers of the SplatFps kernels written in Slang (compiled to SPIR-V at build time): the fast variant's hot kernels
 // (Sources/slang/splat_hot.slang, namespace mvc_slang), the other kernels of the variants (Sources/slang/splat_fast.slang,
 // splat_exact.slang: namespaces mvc_slang_f and mvc_slang_x, one launcher per kernel) and the phase correlation
 // (Sources/slang/splat_pcorr.slang, mvc_slang_pc).
@@ -12,11 +12,10 @@
 
 namespace mvc_slang
 {
-  // true when k_splat runs (adding the in-place parts too); CUDA: when it accumulates with float4 atomics (interleaved
-  // cells), decided by the PTX version of the code the driver runs (compute capability 9.0+), which can be older than
-  // the device (PTX JIT-compiled for a newer GPU); else k_splat_s and k_inplace (planes). Vulkan: always (planes)
+  // true when k_splat runs (adding the in-place parts too), else k_splat_s and k_inplace. Always true: k_splat writes
+  // planes.
   bool vec_acc();
-  // reports a launch a launcher refused (arguments outside its entry points) as a CUDA error of the calling thread, so
+  // reports a launch a launcher refused (arguments outside its entry points) as a GPU error of the calling thread, so
   // the caller's next cudaGetLastError / cudaPeekAtLastError fails; what: the launch, for the message on stderr
   void refused(const char *what);
 

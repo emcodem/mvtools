@@ -3,8 +3,8 @@
 // (SPLAT_EXACT 1, k_<name>_x) #include after `import mvc_common;`. It is named mvc_* so the build does not compile it on
 // its own and rebuilds both files when it changes.
 //
-// Launched by the host code of Sources/cuda/mvcuda_splat.cuh, mvcuda_splat_me.cuh, mvcuda_splat_mo.cuh and
-// mvcuda_splat_ctx.cuh (algorithm descriptions there and in splatfps/core). Exact variant:
+// Launched by the host code of Sources/cuda/mvcuda_splat.inl, mvcuda_splat_me.inl, mvcuda_splat_mo.inl and
+// mvcuda_splat_ctx.inl (algorithm descriptions there and in splatfps/core). Exact variant:
 // float operations in source order, compiled without a * b + c contraction, IEEE division and square root. Fast variant:
 // contraction, the single-precision exp, atomic splats in any order.
 // Planes are float32 with packed rows; a sub-range of a buffer is the buffer plus an element offset.

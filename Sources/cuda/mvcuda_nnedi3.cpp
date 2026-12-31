@@ -15,8 +15,8 @@
 // The plugin pads the kept field by mirroring (32 columns, 3 field lines on each side, the edge not repeated); the
 // kernels read the field through the same reflection. Work per frame (kernels in Sources/slang/nnedi3.slang): k_nn_pre
 // makes every missing pixel by the cubic kernel and queues the ones the prescreener sends to the predictor; k_nn_pred
-// runs the predictor on the queue (k_nn_pred_mma on sm_80 and newer: the same results with the integer dot products on
-// the tensor cores).
+// runs the predictor on the queue (the k_nn_mma_* kernels: the same results with the integer dot products as matrix
+// products).
 
 #include "mvcuda_internal.h"
 #include "mvcuda_nnedi3_slang.h"
@@ -39,7 +39,7 @@ namespace
     unsigned *rcp_tab;     // [2048]
     unsigned *rsq_tab;     // [2048]
     float r_asize;         // rcpss((float)asize) as the CPU computes it
-    // tensor core predictor (sm_80 and newer): weights as B fragments of mma m16n8k32, per quality
+    // matrix-product predictor: weights as B fragments (16 x 8 x 32 products), per quality
     // [neuron group jt][softmax / elliott][k step][lane] uint4 (high bytes b0 b1, low bytes b0 b1)
     uint4 *pred_mma[2];
     int ks;                // k steps of 32 taps (asize rounded up to 32, the extra taps have weight 0)
@@ -162,7 +162,7 @@ extern "C" void *mvcuda_nnedi3_create(const MvCudaNnediParams *p)
     const unsigned r = p->rcp_tab ? p->rcp_tab[(u >> 12) & 2047u] - ((unsigned)e << 23) : 0;
     std::memcpy(&n->r_asize, &r, 4);
   }
-  // tensor core predictor on sm_80 and newer (MVCUDA_NNEDI3_MMA=0: the plain kernel)
+  // matrix-product predictor (MVCUDA_NNEDI3_MMA=0: the plain kernel)
   {
     int dev = 0, major = 0;
     const char *ev = std::getenv("MVCUDA_NNEDI3_MMA");
@@ -174,7 +174,8 @@ extern "C" void *mvcuda_nnedi3_create(const MvCudaNnediParams *p)
     {
       const int16_t *w = (const int16_t *)p->pred_w[q]; // [2 * nns][asize]
       // the fragments, then the same bytes as cooperative-matrix B tiles, then the tiles' constant terms (the
-      // cooperative-matrix products of Sources/slang/nnedi3.slang; the tensor core kernels read the fragments only)
+      // cooperative-matrix products of Sources/slang/nnedi3.slang; the other matrix-product kernels read the
+      // fragments only)
       const size_t nfr = (size_t)(nns / 8) * 2 * ks * 32;
       std::vector<uint4> fr(2 * nfr + (size_t)(nns / 8) * 2 * 2);
       // 4 taps from k on as bytes (tap k in the lowest), high or low byte of the weights, 0 beyond asize

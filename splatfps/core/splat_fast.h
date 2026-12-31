@@ -1,7 +1,7 @@
 // splat_fast: the fast CPU path of SplatFps (SplatFps(exact=false)): the stages of the exact path (ME pictures to
 // local fallback, picture build) spread over all cores and, on CPUs with AVX2 and FMA, computed 8 floats (or 4
 // doubles) at a time. The exact path is the deterministic scalar path: float32 in a fixed evaluation order, no
-// contraction, IEEE division and sqrt, exp through double; the fast CPU path and CUDA (exact=true) are checked bit for
+// contraction, IEEE division and sqrt, exp through double; the fast CPU path is checked bit for
 // bit against it.
 //
 // Same algorithm, same constants (splat_const.h, splat::Config) and, wherever it costs nothing, the same float32

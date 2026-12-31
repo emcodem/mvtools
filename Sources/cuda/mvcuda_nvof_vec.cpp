@@ -11,7 +11,7 @@
 
 #include "mvcuda_internal.h"
 // Only the Vulkan library (mvtools_gpu) compiles this unit: the helper kernels are Slang (mvcuda_nvhw_slang), the flow
-// comes from mvtools_nvhw (mvg_nvhw.cpp). The CUDA reference library has no optical flow accelerator entry.
+// comes from mvtools_nvhw (mvg_nvhw.cpp).
 #include "mvcuda_nvhw_slang.h"
 #include "mvg_nvhw.h"
 

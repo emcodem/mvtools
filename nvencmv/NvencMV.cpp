@@ -9,7 +9,7 @@
 // MCompensate of any MVTools2 build accept it. It takes the plain clip, not a super clip. Input frames may be ordinary
 // frames (uploaded once per picture) or token frames of the Cuda* filters. The device work runs in the process's GPU
 // library (next to this plugin, the one mvtools2 / cudafilters load): mvtools_gpu (Vulkan) with mvtools_nvhw beside
-// it for the encoder (the CUDA reference library has no encoder entry and reports NVENC as unavailable); NVENC needs
+// it for the encoder; NVENC needs
 // Pascal (GTX 10xx) or newer. Token frames are used in place.
 // NOT MAnalyse's search and not bit-exact with anything: an encoder's block matching plus our candidate selection, made
 // for experiments with every engine option (see the parameter list in AvisynthPluginInit3).

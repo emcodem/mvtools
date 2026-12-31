@@ -13,7 +13,7 @@ namespace mvg
   // the host code launches; families plain, bres, fnbr, nbr, top, pgrp, pgrp4), except a frequently used set that stays
   // fixed kernels, are one general entry point per family, parameter list, pel and block layout,
   // k_g1_<family>_g_<l|c|b|e|w>_p<pel>[_x2], with the run-time values (fl) 16-bit, chroma, 4:4:4 and SATD (Vulkan:
-  // specialization constants 2..5; CUDA: G1Args fopt bits 4..7).
+  // specialization constants 2..5).
   // Layouts: none = 16x16 (l without chroma parameters, c with them: chroma or SATD), c / c4 16x16 with chroma 4:2:x /
   // 4:4:4, b / bc / bc4 32x32, e / ec / ec4 8x8, w / wc any geometry. False: not such a name. The family prc (temporal
   // predictor clips) has general entry points only, single: c for 16x16 (luma too), e, and w for the rest.

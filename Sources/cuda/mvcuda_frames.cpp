@@ -529,10 +529,10 @@ namespace mvc
   // driver's launch lock (cudaLaunchKernel at 80-160 us instead of 5). Now one thread issues every pipeline operation, in
   // submission order (the order that already defines correctness); the worker threads only queue closures.
   //
-  // Process exit. On Linux exit() runs the static destructors (the CUDA runtime's included) while this detached thread
+  // Process exit. On Linux exit() runs the static destructors (the GPU library's own included) while this detached thread
   // still runs; ops queued by filters released at exit would then call into a runtime being torn down and crash. An
   // atexit handler, registered after the runtime initialised and so run before its teardown, sets g_exiting and waits
-  // (bounded) for the op in progress; from then on nothing touches CUDA: queued ops are leaked, not run (their device
+  // (bounded) for the op in progress; from then on nothing touches the GPU: queued ops are leaked, not run (their device
   // memory goes with the process), and waiters return. On Windows ExitProcess has already ended this thread when the
   // handler runs, so it only sets the flag.
   namespace

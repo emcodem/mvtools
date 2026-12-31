@@ -1,4 +1,4 @@
-// MSuper in Slang (launched by Sources/cuda/mvcuda_super.cu): pyramid reduction (rfilter 4 / 2) with padding and the
+// MSuper in Slang (launched by Sources/cuda/mvcuda_super.cpp): pyramid reduction (rfilter 4 / 2) with padding and the
 // Wiener sub-pel planes of pel 2 / 4 in integer arithmetic, bit-exact with the CPU (MVPlane.cpp, Interpolation.cpp, Padding.cpp). Samples are 8-bit (uint8_t) or
 // 16-bit containers (uint16_t, 9..16-bit data); entry points k_su_<name>_u8 / _u16.
 //

@@ -1,7 +1,7 @@
 // SplatFps phase correlation in Slang (entry names k_pc_*, k_wp*): block phase correlation of the ME pictures (windowed
 // blocks, mixed-radix float FFT passes, normalised cross power, inverse transform, highest peaks, per-pixel candidate
-// fields) and the whole-picture correlation, launched by Sources/cuda/mvcuda_splat_mo.cuh (exact variant) through
-// mvcuda_splatpc_slang.cu: the same operations in the same order as splatfps/core/splat_pcorr.cpp, bit-identical with
+// fields) and the whole-picture correlation, launched by Sources/cuda/mvcuda_splat_mo.inl (exact variant) through
+// mvcuda_splatpc_slang.cpp: the same operations in the same order as splatfps/core/splat_pcorr.cpp, bit-identical with
 // the exact CPU path (the exact variant is compiled without a * b + c contraction). Both SplatFps variants use these
 // kernels.
 //

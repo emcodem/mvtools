@@ -45,7 +45,7 @@ namespace mvc
     if (d < 0)
       return false;
     // waiting for a stream spins a CPU core by default; blocking sync lets the thread sleep (set once, before the
-    // context is created). MVCUDA_SPIN=1 keeps the spinning mode.
+    // context is created). MVCUDA_SPIN=1 keeps the spinning mode (no effect in the Vulkan backend).
     static const bool flags_set = [] {
       if (!std::getenv("MVCUDA_SPIN"))
         cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
@@ -188,7 +188,7 @@ namespace mvc
         }
   }
 
-  // ---- super frames kept with their device frames (section 25, M2) ---------------------------------------------------
+  // ---- super frames kept with their device frames ---------------------------------------------------------------
   // They replace the earlier frame cache of their own (24 super frames by content key, outside the registry budget, also
   // built from host memory): the pictures are device frames now (uploaded once, mvcuda_frame_upload_keyed), and a super
   // frame lives as long as its picture, counted in the registry budget. MVCUDA_CACHE_FRAMES is no longer read.

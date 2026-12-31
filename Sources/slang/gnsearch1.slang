@@ -1,6 +1,6 @@
 // CudaMAnalyseP: the hierarchical block search of one frame pair in one dispatch per level (blocks 16x16,
 // overlap 8, or 32x32 with overlap 16 or 8: the _b / _bc kernels, one wave per block on every level; pel 1, 2 or 4,
-// luma or luma + chroma: the _c kernels). Host side: Sources/cuda/mvcuda_gnsearch1_slang.cu.
+// luma or luma + chroma: the _c kernels). Host side: Sources/cuda/mvcuda_gnsearch1_slang.cpp.
 // pel 2 (MAnalyse's meaning): level 0's vectors, limits, predictors, global vector and search radii (pelsearch, badrange)
 // are in half samples, its lambda is lambda / 4; level 0 then runs one wave per block (k_g1_plain_p2: the block's own
 // candidates, no tile union) and reads the reference's half-sample planes of the super clip; the coarser levels are
@@ -108,7 +108,7 @@ void g1_ph(int i, int tid, inout uint64_t t, RwBuf<int> pay, int o)
     }
 }
 
-// the plain values of a level dispatch, field by field as the host struct G1Args (mvcuda_gnsearch1_slang.cu)
+// the plain values of a level dispatch, field by field as the host struct G1Args (mvcuda_gnsearch1_slang.cpp)
 struct G1Args
 {
     int w, h, pitch, eh;               // level picture (samples), plane row stride (ew), plane rows (with the padding)

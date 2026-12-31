@@ -220,7 +220,7 @@ MVSuper::MVSuper(
   params.nPel = nPel;
   params.nModeYUV = nModeYUV;
   params.nLevels = nLevels;
-  // bit 0: YUY2 source (upstream); bits 1-7: our settings for the GPU paths and lite clips (SuperParams64Bits.h, D4)
+  // bit 0: YUY2 source (upstream); bits 1-7: our settings for the GPU paths and lite clips (SuperParams64Bits.h)
   params.param = super_param_make(yuy2_source, rfilter, sharp, usePelClip, _lite);
   params.nEdgePadX = nEdgePadX;
   params.nEdgePadY = nEdgePadY;

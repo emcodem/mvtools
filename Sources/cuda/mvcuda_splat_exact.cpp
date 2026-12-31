@@ -1,4 +1,5 @@
-// SplatFps picture build, exact variant (host side; kernels: mvcuda_splatx_slang.cpp, -fmad=false), exp through double.
+// SplatFps picture build, exact variant (host side; kernels: mvcuda_splatx_slang.cpp, precise float mode),
+// exp through double.
 #define SPLAT_EXACT
 #define SPLAT_NS splat_exact
 #include "mvcuda_splat.inl"

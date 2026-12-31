@@ -1,4 +1,4 @@
-// Launchers of the NNEDI3 kernels written in Slang (Sources/slang/nnedi3.slang, compiled to CUDA at build time), called
+// Launchers of the NNEDI3 kernels written in Slang (Sources/slang/nnedi3.slang, compiled to SPIR-V at build time), called
 // by mvcuda_nnedi3.cpp.
 #pragma once
 

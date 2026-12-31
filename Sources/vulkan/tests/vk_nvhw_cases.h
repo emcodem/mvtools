@@ -1,6 +1,6 @@
 // Test cases of the hardware-engine helper kernels (nvhw.slang) and their CPU reference, transcribed line by line from
-// the CUDA kernels k_of_gray / k_of_blocks (mvcuda_nvof_vec.cpp) and k_nv_pic / k_nv_select / k_nv_blocks
-// (mvcuda_nvenc_vec.cpp), one warp's work done serially. A case is made from its spec and a seed, so building it twice
+// the kernels k_of_gray / k_of_blocks / k_nv_pic / k_nv_select / k_nv_blocks (Sources/slang/nvhw.slang),
+// one wave's work done serially. A case is made from its spec and a seed, so building it twice
 // gives two identical, independent buffer sets (one for the GPU, one for the reference).
 #pragma once
 
@@ -543,7 +543,7 @@ namespace nvhw_test
         c[2] = v;
         return;
       }
-      // as nvcc compiles fy + k * fv etc.: one fused multiply-add per product (fy itself a rounded product)
+      // fy + k * fv etc. as the kernel computes them: one fused multiply-add per product (fy itself a rounded product)
       const float fy = 1.16438f * (float)(yy - 16), fu = (float)u - 128.0f, fv = (float)v - 128.0f;
       c[0] = std::min(255, std::max(0, f2i_rn(std::fmaf(1.79274f, fv, fy))));
       c[1] = std::min(255, std::max(0, f2i_rn(std::fmaf(-0.53291f, fv, std::fmaf(-0.21325f, fu, fy)))));

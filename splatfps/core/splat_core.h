@@ -14,7 +14,7 @@
 // backward field of N: a forward and a backward field per input picture, both projected to the output time.
 //
 // Exact path: the deterministic scalar path: float32 in a fixed evaluation order, no contraction, IEEE division and
-// sqrt, exp through double; the fast CPU path and CUDA (exact=true) are checked bit for bit against it. Rules for this
+// sqrt, exp through double; the fast CPU path is checked bit for bit against it. Rules for this
 // file and its .cpp: no fused multiply-add (the build disables contraction), sums accumulated left to right as
 // written, and exp through double (exp32).
 //

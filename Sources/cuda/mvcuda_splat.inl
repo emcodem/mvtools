@@ -98,11 +98,8 @@ namespace SPLAT_NS
   static mvc_slang::Field slang_field(const LevelField &f) { return { f.G, f.gw, f.gh, f.stride, f.sh, f.still }; }
 
   // ---- one level ---------------------------------------------------------------------------------------------------
-  // Accumulator layout. Vector accumulation (fast variant where the GPU code has float4 atomicAdd, compute capability
-  // 9.0+: mvc_slang::vec_acc): a cell's four values (3 channels, weight) interleaved, one vector atomic per
-  // contribution, and k_splat adds the in-place parts itself. Otherwise planes (the exact variant's ordered splats add
-  // plane by plane; scalar atomics on interleaved cells measured several times slower) and k_inplace writes the
-  // in-place parts first.
+  // Accumulator layout: planes. In the fast variant k_splat adds the in-place parts itself (mvc_slang::vec_acc); in the
+  // exact variant the ordered splats add plane by plane and k_inplace writes the in-place parts first.
 
 #ifdef SPLAT_EXACT
   // the stable sort of the ordered splats on the GPU with the exact Slang kernels' counting sort (the cub stand-in sorts

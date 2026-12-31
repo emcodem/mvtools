@@ -1,5 +1,5 @@
-// C API of the optional CUDA helper library (mvtools_cuda.dll).
-// Loaded at runtime, like avstp.dll: mvtools2.dll does not link against CUDA, and falls
+// C API of the GPU library (mvtools_gpu, Vulkan).
+// Loaded at runtime, like avstp.dll: mvtools2.dll does not link against it, and falls
 // back to the CPU code when the library or a usable GPU is missing.
 // Every function returns 0 on success unless stated otherwise.
 
@@ -26,18 +26,18 @@ extern "C"
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
 
-// number of usable CUDA devices (0 = no GPU or no driver), negative on error
+// number of usable GPU devices (0 = no GPU or no driver), negative on error
 MVCUDA_API int mvcuda_device_count();
 
 MVCUDA_API int mvcuda_device_info(int device, char *name, int name_len, int *cc_major, int *cc_minor,
   unsigned long long *total_mem);
 
 // runs the SAD kernel on device 0 and compares it with a CPU reference
-// -1: no device, -2: CUDA error, -3: result differs from the CPU
+// -1: no device, -2: GPU error, -3: result differs from the CPU
 MVCUDA_API int mvcuda_selftest();
 
 // The features this library has (bit mask of MVCUDA_FEAT_*), when it has a device. Optional export: a library without
-// it has all of them (mvtools_cuda reports all; mvtools_gpu, the Vulkan library, the ported ones). The plugins check
+// it has all of them. The plugins check
 // the feature of a filter before they use the GPU (mvcuda_features.h maps filter names to features).
 #define MVCUDA_FEAT_FRAMES (1u << 0)      // device frames behind tokens: upload, download, registry
 #define MVCUDA_FEAT_SPLAT (1u << 1)       // CudaSplatFps
@@ -73,7 +73,7 @@ MVCUDA_API unsigned mvcuda_features(void);
 // thread's next call. Optional export; does not make the device
 MVCUDA_API const char *mvcuda_feature_missing(unsigned feat);
 
-// ---- GPU MSuper (M2), see mvcuda_super.cpp ------------------------------------------------------------------
+// ---- GPU MSuper, see mvcuda_super.cpp ------------------------------------------------------------------
 // All planes are packed (no pitch gap) padded planes of 16-bit samples: (w + 2*hpad) x (h + 2*vpad).
 
 #define MVCUDA_MAX_LEVELS 12
@@ -108,11 +108,11 @@ MVCUDA_API int mvcuda_super_plane_dims(const MvCudaSuperParams *p, int level, in
 // Builds the super frame planes on the GPU from the raw frame in host memory and copies them back.
 // src[plane] / src_pitch_bytes[plane]: raw planes (w x h samples). out[(level * 3 + plane) * MVCUDA_MAX_SUB + sub]:
 // host buffer of ew*eh samples for that plane and sub-pel index, or NULL to skip it (level > 0 only has sub 0).
-// -1 no device, -2 CUDA error, -4 unsupported parameters or bad arguments (caller falls back to the CPU).
+// -1 no device, -2 GPU error, -4 unsupported parameters or bad arguments (caller falls back to the CPU).
 MVCUDA_API int mvcuda_super_host(const MvCudaSuperParams *p, const void *const src[3], const int src_pitch_bytes[3],
   void *const out[]);
 
-// ---- GPU MRecalculate (M4), see mvcuda_recalc.cpp ------------------------------------------------------------
+// ---- GPU MRecalculate, see mvcuda_recalc.cpp ------------------------------------------------------------
 
 typedef struct
 {
@@ -145,7 +145,7 @@ MVCUDA_API int mvcuda_recalc_host(const MvCudaSuperParams *sp, const MvCudaRecal
 MVCUDA_API int mvcuda_recalc_token(const MvCudaSuperParams *sp, const MvCudaRecalcParams *rp, unsigned long long src_token,
   unsigned long long ref_token, const int *old_vectors, int *out_vectors);
 
-// ---- GPU MAnalyse search (M3), see mvcuda_analyse.cpp --------------------------------------------------------
+// ---- GPU MAnalyse search, see mvcuda_analyse.cpp --------------------------------------------------------
 
 // returned when the frame contains blocks that would need the CPU's "bad vector" wide search: use the CPU result
 #define MVCUDA_NEEDS_CPU -5
@@ -277,7 +277,7 @@ MVCUDA_API int mvcuda_gnsearch2_token(const MvCudaSuperParams *sp, const MvCudaG
 
 // ---- vectors from NVIDIA's optical flow accelerator (cudafilters' CudaNVOFAnalyse, API 17), see mvcuda_nvof_vec.cpp ------
 // NOT MAnalyse's search and not bit-exact with any CPU code: the median of NVOFA's flow under each block, at 1/pel pixel,
-// clamped to MAnalyse's search area, with its SAD. Exported by mvtools_gpu only (mvtools_cuda does not build it).
+// clamped to MAnalyse's search area, with its SAD.
 
 typedef struct
 {
@@ -304,7 +304,7 @@ MVCUDA_API int mvcuda_nvof_available(void);
 // NOT MAnalyse's search and not bit-exact with any CPU code. Per call: one or more grey pictures per frame (luma, or
 // three colour channels), NVENC ME-only runs on them (8x8 grid, quarter pel), per grid cell the candidate with the lowest
 // cost (SAD + optional smoothness / consistency terms), then per block the median of the cells under it at 1/pel pixel,
-// clamped to MAnalyse's search area, with its SAD. Exported by mvtools_gpu only (mvtools_cuda does not build it).
+// clamped to MAnalyse's search area, with its SAD.
 
 typedef struct
 {
@@ -358,7 +358,7 @@ MVCUDA_API int mvcuda_nvenc_available(int codec, char *why, int why_len);
 MVCUDA_API void mvcuda_nvhw_ref(void);
 MVCUDA_API void mvcuda_nvhw_unref(void);
 
-// ---- GPU MFlowFps (M7), see mvcuda_flow.cpp -----------------------------------------------------------------------
+// ---- GPU MFlowFps, see mvcuda_flow.cpp -----------------------------------------------------------------------
 
 #define MVCUDA_FLOW_DEBUG_SLOTS 40
 
@@ -398,7 +398,7 @@ MVCUDA_API void mvcuda_cache_clear();
 // MvCudaTokenHeader instead of the picture ("token frames"); a consumer finds the device frame by the token. The registry
 // has a byte budget (MVCUDA_CACHE_MB fixes it; default 256 MB, grown while frames have to be made again, up to a third of
 // the free device memory at first use, at most 4096 MB) and evicts the least recently used frames. A consumer whose token was evicted asks the producer to make the frame again
-// (mvcuda_token_regenerate). All plugins of a process must load the same mvtools_cuda.dll (same folder): the registry
+// (mvcuda_token_regenerate). All plugins of a process must load the same mvtools_gpu.dll (same folder): the registry
 // is per library instance.
 
 #define MVCUDA_TOKEN_MAGIC 0x4B5441445543564DULL // "MVCUDATK" read as a little-endian 64-bit integer
@@ -429,7 +429,7 @@ typedef struct
 {
   unsigned long long magic;    // MVCUDA_TOKEN_MAGIC
   int layout;                  // MVCUDA_TOKEN_LAYOUT
-  int device;                  // CUDA device index the frame lives on
+  int device;                  // device index the frame lives on
   unsigned long long token;    // registry key
   unsigned long long producer; // mvcuda_producer_register id of the filter that made it (0: none)
   int frame;                   // frame number at the producer
@@ -447,7 +447,7 @@ typedef struct
 } MvCudaFrameStats;
 
 // Copies a host frame (src[plane], pitch in bytes) to the device and registers it. out receives the header to write into
-// the token frame. producer / frame: the regeneration source (0 / any if none). Returns 0, -1 no device, -2 CUDA error,
+// the token frame. producer / frame: the regeneration source (0 / any if none). Returns 0, -1 no device, -2 GPU error,
 // -4 bad arguments.
 MVCUDA_API int mvcuda_frame_upload(const MvCudaFrameFormat *f, const void *const src[3], const int src_pitch_bytes[3],
   unsigned long long producer, int frame, MvCudaTokenHeader *out);
@@ -520,7 +520,7 @@ MVCUDA_API int mvcuda_frame_download_checked(unsigned long long token, const MvC
 // fn runs on the submitter thread and must only queue work on `stream` (kernel launches, async copies with pinned host
 // memory): no host waits, no cudaMalloc / cudaFree / cudaHostAlloc (they synchronise the device), no calls into this
 // library (the submitter would wait for itself), no other stream, no device change, no exceptions. It returns 0 or an
-// error code, which mvcuda_frame_run returns. Returns 0, -1 no device, -2 CUDA error, -4 bad arguments,
+// error code, which mvcuda_frame_run returns. Returns 0, -1 no device, -2 GPU error, -4 bad arguments,
 // MVCUDA_TOKEN_GONE when an input token was evicted (make it again and retry, or read it another way).
 // n_in: up to MVCUDA_FRAME_RUN_MAX.
 #define MVCUDA_RUN_MAX_INPUTS 8 // pictures per call of the BM3D context
@@ -725,7 +725,7 @@ MVCUDA_API int mvcuda_degrain(const MvCudaBlockGeom *g, int level, unsigned long
 // errors) gives a forward and a backward field per source picture, with occlusion handling (the assignment); the
 // local fallback and the pair statistic (scene cut, temporal fallback) guard against unreliable vectors. The exact
 // path is the deterministic scalar path: float32 in a fixed evaluation order, no contraction, IEEE division and sqrt,
-// exp through double; the fast CPU path and CUDA (exact=true) are checked bit for bit against it.
+// exp through double; the fast CPU path is checked bit for bit against it.
 
 typedef struct
 {
@@ -743,7 +743,7 @@ typedef struct
 
 // Host-memory entry (tests): P, N, out: 3 planes width x height (Y, Cb, Cr 4:4:4, packed); fwd_P / bwd_N: 4 planes
 // (vx, vy, err, local-fallback weight) of the ME grid, the forward field of P and the backward field of N; d: phase of
-// the output between P (0) and N (1) after the temporal fallback. -1 no device, -2 CUDA error, -4 bad arguments.
+// the output between P (0) and N (1) after the temporal fallback. -1 no device, -2 GPU error, -4 bad arguments.
 MVCUDA_API int mvcuda_splat_build_host(const MvCudaSplatParams *p, const float *P, const float *N, const float *fwd_P,
   const float *bwd_N, float d, float *out);
 
@@ -844,7 +844,7 @@ MVCUDA_API int mvcuda_splat_ctx_candidates(void *ctx, int c, const float *fwd, i
 // the estimates of one centre frame and window accumulators (one per output frame being summed). The float conversion
 // equals AviSynth+ ConvertBits(32) (range: full_range), the output ConvertBits(bits) after the temporal aggregation
 // (estimates and weights summed over the window, then divided). Every call except create / free runs on a leased
-// stream and returns once its work has finished; 0, -1 no device, -2 CUDA error, -4 bad arguments, MVCUDA_TOKEN_GONE
+// stream and returns once its work has finished; 0, -1 no device, -2 GPU error, -4 bad arguments, MVCUDA_TOKEN_GONE
 // when an input token was evicted.
 typedef struct
 {
@@ -917,7 +917,7 @@ MVCUDA_API int mvcuda_bm3d_stats(void *ctx, unsigned long long *out);
 // position, weighted by its guard weight. Chroma planes use the groups found on luma (the luma reference nearest to the
 // chroma block, displacements converted to chroma as for vectors) with their own threshold; planes not selected are
 // copied from the source frame. The run queues its work
-// on the pipeline stream (as mvcuda_degrain); 0, -1 no device, -2 CUDA error, -4 bad arguments, MVCUDA_TOKEN_GONE.
+// on the pipeline stream (as mvcuda_degrain); 0, -1 no device, -2 GPU error, -4 bad arguments, MVCUDA_TOKEN_GONE.
 #define MVCUDA_MD3D_MAX_TR 12
 typedef struct
 {
@@ -1069,8 +1069,8 @@ MVCUDA_API int mvcuda_degrain_vec(const MvCudaBlockGeom *g, int level, unsigned 
 
 // ---- Device choice (API 38; optional for the plugins) -----------------------------------------------------------------
 // The library uses one device per process. It is chosen, in this order, by mvcuda_device_select (the script function
-// GpuDevice), the environment variable (MVCUDA_DEVICE for CUDA, MVG_VK_DEVICE for Vulkan), else automatically (CUDA: the
-// first device with compute capability 6.0 or newer; Vulkan: the first suitable discrete GPU, else any suitable one). A
+// GpuDevice), the environment variable MVG_VK_DEVICE, else automatically (the first suitable discrete GPU, else any
+// suitable one). A
 // device is named by its number in the backend's list, a part of its name (case-insensitive, must match one device) or
 // its PCI address ("01:00.0"); mvcuda_device_select says which (flags), the environment variable counts all digits as
 // a number. The choice is fixed when the device is created (the first real use of the GPU). The line
@@ -1093,7 +1093,7 @@ typedef struct
 } MvCudaDeviceEntry;
 typedef struct
 {
-  char backend[16];    // "CUDA" or "Vulkan"
+  char backend[16];    // "Vulkan"
   char library[64];    // file name of the library
   char version[128];   // API / driver versions of the backend
   int chosen;          // the device in use, or the one that would be used now; -1 when there is none (see error)

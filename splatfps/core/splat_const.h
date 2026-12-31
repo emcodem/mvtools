@@ -1,6 +1,6 @@
 // Numeric constants of the stages (half filters, centre first; exact float32 bit patterns where computed values could
 // round differently): the local-fallback smoothing, the chroma filters (input, output) and the pyramid kernels
-// (build). Shared by the CPU code (splatfps/core) and the CUDA kernels, so both use the same bits.
+// (build). Shared by the CPU code (splatfps/core) and the GPU kernels, so both use the same bits.
 #pragma once
 
 #include <cmath>

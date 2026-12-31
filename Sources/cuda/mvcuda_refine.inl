@@ -1,6 +1,6 @@
 // Host-side limits of the GPU PlaneOfBlocks search (Refine and everything it calls): the search types the kernels
 // implement and the largest search parameter per type. The device search itself is Slang (refine / refine_next of
-// Sources/slang/mvc_search.slang, used by search_fix, search_wave and search_recalc); it groups the candidates of one
+// Sources/slang/mvc_search.slang, used by search_fix and search_recalc); it groups the candidates of one
 // fixed centre into batches of at most MAX_BATCH, which it evaluates in parallel and folds in the CPU's order.
 // SearchType values are those of SearchType.h.
 

@@ -32,7 +32,7 @@
 //      column DCT, 3rd-dimension Haar + hard threshold + inverse (one task per reference and coefficient position),
 //      inverse column DCT, inverse row DCT fused with the weighting and the aggregation.
 //
-// Buffers (floats, launched by Sources/cuda/mvcuda_bm3d2_slang.cu):
+// Buffers (floats, launched by Sources/cuda/mvcuda_bm3d2_slang.cpp):
 //   src:    [2 * radius + 1][height][stride], the frames centre - radius .. centre + radius (final step: of the basic
 //           estimate; fsrc: the noisy frames, same layout)
 //   res_hi, res_lo: [2 * radius + 1][2][height][stride] each, zeroed by the caller: weighted estimates (index 0) and

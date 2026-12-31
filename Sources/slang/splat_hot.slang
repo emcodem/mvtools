@@ -1,7 +1,7 @@
 // SplatFps fast-variant kernels in Slang: the bilinear forward splat with vector accumulation (k_splat), the box
 // refinement with a fixed radius of 7 (k_refine_strip7), the vector assignment (k_assign) and the horizontal sliding
-// box sum (k_boxs_h_*), launched by the fast variant's host code (Sources/cuda/mvcuda_splat*.cuh through
-// mvcuda_splat_slang.cu). Index arithmetic is 32-bit: every buffer here has fewer than 2^32 elements.
+// box sum (k_boxs_h_*), launched by the fast variant's host code (Sources/cuda/mvcuda_splat*.inl through
+// mvcuda_splat_slang.cpp). Index arithmetic is 32-bit: every buffer here has fewer than 2^32 elements.
 
 import mvc_common;
 

@@ -15,9 +15,9 @@
 namespace mvc
 {
   // ---- device selection (mvcuda_core.cpp) -------------------------------------------------------------------------
-  // The device used: GpuDevice() (device_select), else MVCUDA_DEVICE, else the first with compute capability >= 6.0;
-  // fixed at the first use_device(). Every public entry point calls use_device() first (cudaSetDevice is per thread);
-  // it returns false when there is no usable device.
+  // The device used: GpuDevice() (device_select), else MVG_VK_DEVICE, else the first suitable discrete GPU, else any
+  // suitable one; fixed at the first use_device(). Every public entry point calls use_device() first (cudaSetDevice is
+  // per thread); it returns false when there is no usable device.
   bool use_device();
   int device_select(const char *spec, int flags, const char *who, char *err, int err_len);
 
@@ -183,7 +183,7 @@ namespace mvc
     const std::function<void()> &before_wait = nullptr);
   // Inside a pipeline op (submitter thread): orders st after the work that made the frames, as leased_call does for its
   // own frames (for an op that also issues the work of other queued calls). 1: done (check_only: possible), 0: an op that
-  // made a frame is not issued yet (nothing done), -2: CUDA error.
+  // made a frame is not issued yet (nothing done), -2: GPU error.
   int order_frames_in_op(const DevFrame *const *frames, int count, cudaStream_t st, bool check_only);
   // Device scratch shared by all pipeline ops of one kind (id), zeroed once at creation and never freed; nullptr on
   // failure. Its users run one after the other on the pipeline stream and leave it zeroed for the next one, which saves

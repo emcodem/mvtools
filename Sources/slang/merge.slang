@@ -1,4 +1,4 @@
-// Merge / MergeLuma / MergeChroma on device frames in Slang (launched by Sources/cuda/mvcuda_merge.cu; bit for bit
+// Merge / MergeLuma / MergeChroma on device frames in Slang (launched by Sources/cuda/mvcuda_merge.cpp; bit for bit
 // with AviSynth+'s SIMD paths): weighted merge (a * invweight + b * weight +
 // 16384) >> 15, for 16-bit data the signed variant in the vector part of a row; average (a + b + 1) >> 1.
 // a, b and dst are frames of one format: one buffer each (first plane start) plus the plane offsets; each also as a

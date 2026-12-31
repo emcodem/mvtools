@@ -1,8 +1,8 @@
 # mvtools_gpu: the GPU library (C API: Sources/cuda/mvcuda.h) on Vulkan, for AMD, Intel (incl. iGPUs) and NVIDIA GPUs:
 # the backend of every plugin (Sources/cuda/dyn_lib.h).
 #
-# - Kernels: the Slang sources (Sources/slang), compiled by slangc to SPIR-V at build time, one module per entry point,
-#   with MVG_TAB_INDIRECT (buffer tables as one address list), embedded in the library with their parameter layout
+# - Kernels: the Slang sources (Sources/slang), compiled by slangc to SPIR-V at build time, one module per entry point
+#   (buffer tables as one address list), embedded in the library with their parameter layout
 #   (tools/slang_spv.py). MVTOOLS_VULKAN_SLANG lists the kernel files; MVTOOLS_VULKAN_PRECISE those of exact variants
 #   (no a * b + c contraction).
 # - Host code: the sources of Sources/cuda, compiled against the Vulkan backend of mvg (mvg_vk.cpp, CUDA-runtime names

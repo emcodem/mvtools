@@ -1,4 +1,4 @@
-// CudaConvolution resampler kernels in Slang (launched by Sources/cuda/mvcuda_conv_slang.cu): the horizontal pass into
+// CudaConvolution resampler kernels in Slang (launched by Sources/cuda/mvcuda_conv_slang.cpp): the horizontal pass into
 // the float intermediate and the vertical pass into the output rows, bit-identical with the plugin's CPU engine
 // (cudaconvolution/src/core/engine_ref.cpp): the only FMAs are the explicit fma_rn per tap, in ascending tap order; the
 // file is compiled with -fp-mode precise (no FMA contraction). 8-bit (uint8_t) or

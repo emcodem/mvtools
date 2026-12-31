@@ -16,7 +16,7 @@
 // input: no search in the neighbour frames, each takes the blocks at the ps_num seed positions (the best matches of
 // the previous frame; with ps_num = 1 the reference block's own position).
 //
-// The kernel (CUDA and Vulkan library alike; basic and final step, chroma = true too) works with group = 8 / 16
+// The kernel (basic and final step, chroma = true too) works with group = 8 / 16
 // members; kremap = 1 puts every member's estimate into the centre frame (the reference's temporal matches at the
 // reference position, the other members at their own position). sigma has the strength of the upstream BM3D kernel
 // (VapourSynth-BM3DCUDA). engine: 2 (the default) is this kernel; engine = 1 (the earlier port of the upstream kernel,

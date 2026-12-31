@@ -1,5 +1,5 @@
 // MCompensate / MDegrain kernels in Slang (k_cb_*) and the pel-2 sub-pel planes of a frame (k_cb_subpel_*),
-// bit-exact with the CPU filters (host side: Sources/cuda/mvcuda_comp.cu).
+// bit-exact with the CPU filters (host side: Sources/cuda/mvcuda_comp.cpp).
 //
 // Frames are one buffer each, read as 32-bit words (samples uint8_t or uint16_t, W16), planes at sample offsets
 // (plane 0 at 0, all frames of a call share the layout); the sub-pel planes of a reference are one buffer with 9 planes

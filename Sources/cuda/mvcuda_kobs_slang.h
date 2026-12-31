@@ -1,5 +1,5 @@
 // Launchers of the MaskTools / RgTools / fused QTGMC kernels written in Slang (Sources/slang/kobs.slang, compiled to
-// CUDA at build time) and their launch descriptions (mvcuda_kobs.cpp fills them).
+// SPIR-V at build time) and their launch descriptions (mvcuda_kobs.cpp fills them).
 #pragma once
 
 #include <cuda_runtime.h>

@@ -405,8 +405,8 @@ MVAnalyse::MVAnalyse(
   badSAD = _badSAD * (_blksizex * _blksizey) / 64 * (1 << (bits_per_pixel - 8));
   badrange = _badrange;
   // CudaMAnalyse has one block scan order: meander=false is searched as meander=true (the slice search, faster and as
-  // good or better on the GPU). Only the temporal predictor clips keep meander=false (their GPU search is the
-  // wavefront search, which needs it).
+  // good or better on the GPU). Only the temporal predictor clips keep meander=false (their one-slice wavefront
+  // search has no GPU kernel: the CPU runs it).
   meander = _meander || (gpu_flag && !pr.clip[0] && !pr.clip[1] && pr.przero_radius == 0);
   tryMany = _tryMany;
   tryManyAll = _tryManyAll;
@@ -504,8 +504,8 @@ MVAnalyse::MVAnalyse(
     (_dct_factory_ptr.get() != 0) ? &_dct_pool : 0,
     _mt_flag,
     // CudaMAnalyse: the GPU's slice count also on the CPU (fallback frames, unsupported settings), so the output does not
-    // depend on where a frame was searched; meander=false (predictor clips) is the single-slice result (the GPU
-    // wavefront search)
+    // depend on where a frame was searched; meander=false (predictor clips) is the single-slice result of the
+    // wavefront search
     gpu_flag ? (meander ? GpuBackend::slice_threads(gpu_slices) : 1) : 0,
     analysisData.chromaSADScale,
     env

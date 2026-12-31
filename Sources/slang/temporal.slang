@@ -1,10 +1,10 @@
 // TemporalSoften and QTGMC's search-clip binomial (two TemporalSoften radii merged) on device frames in Slang, bit for
-// bit with the CPU filter (launched by Sources/cuda/mvcuda_temporal.cu, which describes the CPU order of work).
+// bit with the CPU filter (launched by Sources/cuda/mvcuda_temporal.cpp, which describes the CPU order of work).
 //
 // The frames of the window (frame k = n - radius + k, k <= 14) have one format: one buffer each (first plane start),
 // passed as one buffer table (f, BufTab), plus the plane offsets. Entry points are specialised by the neighbour count NN = 2 * radius (2 .. 14), so the frame
 // of each neighbour is known at compile time in the per-sample loop. The scratch (shared by all calls, left zeroed by
-// the decide kernels) is a uint buffer with the layout of TsScratch / TbScratch (mvcuda_temporal.cu): 64-bit SADs as (low, high) word
+// the decide kernels) is a uint buffer with the layout of TsScratch / TbScratch (mvcuda_temporal.cpp): 64-bit SADs as (low, high) word
 // pairs at 2 * (slot * 32 + j), then mask[3] at 192, count[3] at 195 (binomial: mask1[3] at 198, count1[3] at 201).
 // The SADs are summed with 32-bit atomics and a carry into the high word (no 64-bit atomics needed).
 

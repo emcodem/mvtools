@@ -2296,9 +2296,9 @@ namespace
     return out;
   }
 
-  // kernels whose groups read what other groups of the same dispatch wrote (wavefront searches: progress counters and
-  // the vectors of the rows above); plain loads of those may come from a stale incoherent cache (on CUDA they are
-  // L2 loads, __ldcg). MVG_VK_COHERENT=all: every kernel, =0: none (diagnostics)
+  // kernels whose groups read what other groups of the same dispatch wrote; plain loads of those may
+  // come from a stale incoherent cache.
+  // MVG_VK_COHERENT=all: every kernel, =0: none (diagnostics)
   bool cross_group_kernel(const char *name)
   {
     static const char *e = std::getenv("MVG_VK_COHERENT");
