@@ -20,8 +20,6 @@
     } \
   } while (0)
 
-// ---- public entry points: dispatch on the sample type (8-bit -> *_8, 9..16 bit -> *_16) ------------------------------
-
 extern "C" int mvcuda_super_plane_dims(const MvCudaSuperParams *p, int level, int plane, MvCudaPlaneDims *d)
 {
   if (!p || !d || level < 0 || level >= p->levels || plane < 0 || plane > 2)
