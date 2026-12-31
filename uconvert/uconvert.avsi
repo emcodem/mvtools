@@ -255,7 +255,7 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
         }
         if (spatial && pre_scale && !onestep) {
             c = uc_Scale(c, sc_w, sc_h, s_left, s_top, s_w, s_h, pad_l, pad_t, out_w, out_h, full, was_rgb, gpu, i_out)
-            tok = gpu && sc_w == out_w && sc_h == out_h   # the borders are added on the CPU
+            tok = gpu && (uc_GpuBorders(c) || sc_w == out_w && sc_h == out_h)
             plan = plan + scale_plan
         }
         if (frc == "mc") {
@@ -277,7 +277,7 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
         c = back ? c.ConvertBits(bits, dither=-1, fulls=full, fulld=full) : c
         if (spatial && !pre_scale && !onestep) {
             c = uc_Scale(c, sc_w, sc_h, s_left, s_top, s_w, s_h, pad_l, pad_t, out_w, out_h, full, was_rgb, gpu, i_out)
-            tok = gpu && sc_w == out_w && sc_h == out_h
+            tok = gpu && (uc_GpuBorders(c) || sc_w == out_w && sc_h == out_h)
             plan = plan + scale_plan
         }
         # repeating after scaling: identical frames are scaled once
@@ -653,7 +653,7 @@ function uc_FRCCpu(clip c, int num, int den)
 
 # Resize the source window to w x h (kernels uc_scale_*), then pad to out_w x out_h with black. Resize only: no
 # matrix, range or subsampling change. gpu: the Cuda resizers (they take normal and token frames and return token
-# frames; formats without a GPU path run the CPU resizer, cuda_cpu_fallback); the borders are added on the CPU.
+# frames; formats without a GPU path run the CPU resizer, cuda_cpu_fallback); the borders too (uc_GpuBorders).
 function uc_Scale(clip c, int w, int h, float s_left, float s_top, float s_w, float s_h, int pad_l, int pad_t,
 \                 int out_w, int out_h, bool full, bool rgb, bool "gpu", bool "i_out")
 {
@@ -665,7 +665,15 @@ function uc_Scale(clip c, int w, int h, float s_left, float s_top, float s_w, fl
     \   : uc_Resize(uc_Resize(c, pre, kh, w, c.Height, s_left, 0.0, s_w, float(c.Height)), pre, kv, w, h, 0.0, s_top, float(w), s_h)
     black = rgb ? (full ? $000000 : $101010) : full ? $008080 : $108080
     return w == out_w && h == out_h ? c
+    \      : gpu && uc_GpuBorders(c) ? c.CudaAddBorders(pad_l, pad_t, out_w - w - pad_l, out_h - h - pad_t, color_yuv=black)
     \      : (gpu ? c.CudaDownload() : c).AddBorders(pad_l, pad_t, out_w - w - pad_l, out_h - h - pad_t, color_yuv=black)
+}
+
+# Whether the borders of clip c are added on the GPU: not with alpha (no GPU path), and not for float, which the
+# Cuda resizers scale on the CPU (an upload for the borders alone would cost more than it saves).
+function uc_GpuBorders(clip c)
+{
+    return !c.HasAlpha && c.BitsPerComponent < 32
 }
 
 # One resizer call: pre + the resizer named in k (with the arguments after its first comma) on the source window.
