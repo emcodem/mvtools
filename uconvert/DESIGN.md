@@ -168,7 +168,7 @@ halfup 42.7 / 49.0 / 46.5 dB, stock 42.6 / 48.6 / 46.5 dB, alch 37.6 / 40.8 / 43
 
 - GPU chain frames: QTGMC (`QTGMC_gpu_out_tokens`, not with alpha), the Cuda resizers and CudaSplatFps keep the
   pictures on the GPU as token frames, and so do the borders (`CudaAddBorders`) and the interlace step (4:2:0 by way of
-  `Cudaz_ConvertFormat`, `CudaSeparateFields` and `CudaWeave`), up to the next stage that reads normal frames: the change of
+  `Cudaz_ConvertFormat`), up to the next stage that reads normal frames: the change of
   a float clip back to float, the interlace step of 14-bit, float and greyscale clips, the output. There a
   `CudaDownload()` is inserted; with alpha or greyscale the frame-rate conversion starts and ends on normal frames.
 - The GPU chain stops with an error when no usable NVIDIA GPU is found. Single stages without a GPU path for a format
@@ -181,8 +181,9 @@ halfup 42.7 / 49.0 / 46.5 dB, stock 42.6 / 48.6 / 46.5 dB, alch 37.6 / 40.8 / 43
   (which uses the factor 2..8 sets of `uc_cc_preset`), UConvert scales first (scale step) and runs the interlace step at
   the output size, so it uses factor 1, also for UHD -> HD: taps `43 -195 -765 4211 9796 4211 -765 -195 43` / 16384
   (`uc_interlace_kernel` / `uc_interlace_divisor`; `""` takes the fields without filtering) on the progressive picture,
-  then each output frame's fields from two consecutive progressive frames. 4:2:0 is filtered at 4:2:2 and subsampled per
-  field, so each field's chroma comes from that field's lines. Other taps: a CudaConvolution preset file with the same
+  then each output frame's fields from two consecutive progressive frames. 4:2:0 is filtered and woven at 4:2:2 and
+  subsampled with `interlaced=true`, so each field's chroma comes from that field's lines and has the position interlaced
+  4:2:0 defines. Other taps: a CudaConvolution preset file with the same
   taps in `uc_interlace_preset` and the taps in `uc_interlace_preset_kernel`.
 
 ### 5. Output

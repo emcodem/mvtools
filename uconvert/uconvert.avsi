@@ -687,8 +687,9 @@ function uc_Resize(clip c, string pre, string k, int w, int h, float l, float t,
 }
 
 # Progressive frames at field rate -> interlaced: a vertical low-pass filter (uc_interlace_kernel) on the
-# progressive picture, then each field's lines (first field from the earlier frame). 4:2:0 is filtered at 4:2:2
-# and subsampled per field, so the chroma of each field comes from that field's lines.
+# progressive picture, then each field's lines (first field from the earlier frame). 4:2:0 is filtered and woven at
+# 4:2:2 and subsampled as interlaced video: the chroma of each field comes from that field's lines, at the positions
+# interlaced 4:2:0 has (a quarter field line below / above the field's middle, not the middle).
 # The result holds GPU frames when uc_GpuFields(c, gpu) says so.
 function uc_Interlace(clip c, bool tff, bool "gpu")
 {
@@ -702,14 +703,13 @@ function uc_GpuFields(clip c, bool "gpu")
     return Default(gpu, false) && uc_interlace_kernel != "" && !c.HasAlpha && !c.IsY && bits != 14 && bits != 32
 }
 
-# GPU frames in and out. CudaConvolution returns woven frames; only the 4:2:0 subsampling needs them as fields.
+# GPU frames in and out. CudaConvolution returns woven frames.
 function uc_InterlaceTokens(clip c, bool tff)
 {
     pt = c.PixelType
     x = c.Is420 ? c.Cudaz_ConvertFormat(pixel_type=uc_PT422(pt), resample_filter="spline36") : c
     w = uc_Order(uc_InterlaceGpu(x, tff, true), tff)
-    f = c.Is420 ? w.CudaSeparateFields().AssumeFrameBased().Cudaz_ConvertFormat(pixel_type=pt, resample_filter="spline36").AssumeFieldBased() : w
-    return c.Is420 ? uc_Order(uc_Order(f, tff).CudaWeave(), tff) : w
+    return c.Is420 ? uc_Order(w.Cudaz_ConvertFormat(pixel_type=pt, resample_filter="spline36", interlaced=true), tff) : w
 }
 
 # Normal frames out: the CPU chain, and the formats that need a CPU step around CudaConvolution.
@@ -723,8 +723,8 @@ function uc_InterlaceFrames(clip c, bool tff, bool "gpu")
     f = Default(gpu, false) && uc_interlace_kernel != "" ? uc_Order(uc_InterlaceGpu(x, tff), tff).SeparateFields()
     \                                                    : uc_FieldsCpu(x, tff)
     # the fields are woven last: with an odd number of input frames the missing last field repeats the field before
-    f = c.Is420 ? f.AssumeFrameBased().z_ConvertFormat(pixel_type=pt, resample_filter="spline36").AssumeFieldBased() : f
-    return uc_Order(uc_Order(f, tff).Weave(), tff)
+    w = uc_Order(uc_Order(f, tff).Weave(), tff)
+    return c.Is420 ? uc_Order(w.z_ConvertFormat(pixel_type=pt, resample_filter="spline36", interlaced=true), tff) : w
 }
 
 # CPU: filter (mt_convolution; none with uc_interlace_kernel = ""), then the two fields of each output frame.
