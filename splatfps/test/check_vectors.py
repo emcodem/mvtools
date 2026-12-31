@@ -28,7 +28,10 @@ def main():
     margs = rest[0] if rest else 'blksize=16, overlap=8'
     num, den = rate.split('/')
     frames = [int(x) for x in which.split(',')]
-    head = AU.source_script(src, [os.path.join(ddir, 'splatfps.dll'), os.path.join(ddir, 'mvtools2.dll')], var='c')
+    plugins = [os.path.join(ddir, 'splatfps.dll'), os.path.join(ddir, 'mvtools2.dll')]
+    if cuda or nvof:
+        plugins.append(os.path.join(ddir, 'cudafilters.dll'))
+    head = AU.source_script(src, plugins, var='c')
     _, _, w, h, _ = AU.probe(src)
     sup = 'sup = MSuper(c, pel=2, hpad=16, vpad=16)\n'
     mv = (f'bw = MAnalyse(sup, isb=true, delta=1, {margs})\nfw = MAnalyse(sup, isb=false, delta=1, {margs})\n')
@@ -41,12 +44,12 @@ def main():
     if nvof:
         nv = ''.join(f'{s} = CudaNVOFAnalyse(c, isb={b}, delta=1, blksize=4, overlap=0, pel=2, hpad=64, vpad=64)' + chr(10)
                      for s, b in (('nbw', 'true'), ('nfw', 'false')))
-        variants['MSplatVectors NVOFA'] = (f'LoadPlugin("{os.path.join(ddir, "cudafilters.dll")}")' + chr(10) + nv +
+        variants['MSplatVectors NVOFA'] = (nv +
                                            f's = SplatFps(c, {num}, {den}, exact=true, vectors=MSplatVectors(nbw, nfw))' + chr(10))
     if cuda:
-        variants['Cuda exact SplatAnalyse'] = f's = CudaSplatFps(c, {num}, {den}, exact=true, vectors=SplatAnalyse(c))\n'
+        variants['Cuda exact SplatAnalyse'] = f's = CudaSplatFps(c, {num}, {den}, exact=true, vectors=SplatAnalyse(c)).CudaDownload()\n'
         variants['Cuda exact MSplatVectors'] = (sup + mv + f's = CudaSplatFps(c, {num}, {den}, exact=true, '
-                                                'vectors=MSplatVectors(bw, fw))\n')
+                                                'vectors=MSplatVectors(bw, fw)).CudaDownload()\n')
     out = {name: AU.avs_frames(head + v, frames, w, h)[0] for name, v in variants.items()}
     ref = out['builtin']
     ok = True

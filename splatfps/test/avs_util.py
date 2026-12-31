@@ -42,6 +42,12 @@ def load_script(plugins=()):
     return ''.join(f'LoadPlugin("{p}")\n' for p in paths)
 
 
+def splat_plugins(ddir):
+    """splatfps.dll and cudafilters.dll of a plugin folder: CudaSplatFps returns GPU frames, and a script that wants the
+    pictures puts CudaDownload() behind it"""
+    return [os.path.join(ddir, n) for n in ('splatfps.dll', 'cudafilters.dll')]
+
+
 def source_expr(src, buffered=True):
     """AviSynth+ expression of the source clip; buffered: through SrcBuffer (unless SRCBUFFER_DLL=none)"""
     s = f'LWLibavVideoSource("{os.path.abspath(src)}", cache=false)'

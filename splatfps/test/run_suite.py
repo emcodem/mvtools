@@ -151,7 +151,7 @@ def main():
     check('check_vectors', ['check_vectors.py', ddir, src, f'{(2 * rin).numerator}/{(2 * rin).denominator}', '1,3,5',
                             'cuda', 'nvof'])
     r_num, r_den = rout.numerator, rout.denominator
-    base = AU.load_script([splat])
+    base = AU.load_script(AU.splat_plugins(ddir))
     source = 'c = ' + AU.source_expr(src)
     # the frame buffer must not change a frame; read without it, a filter that asks for frames in a bad order also shows
     if buffered:
@@ -161,7 +161,7 @@ def main():
             direct = 'c = ' + AU.source_expr(src, buffered=False)
             out = []
             for label, tail in (('in order', f'c.Trim(0, {n - 1})\n'), ('in jumps', jumps + '\n'),
-                                ('CudaSplatFps exact', f'CudaSplatFps(c.Trim(0, 9), {r_num}, {r_den}, exact=true)\n')):
+                                ('CudaSplatFps exact', f'CudaSplatFps(c.Trim(0, 9), {r_num}, {r_den}, exact=true).CudaDownload()\n')):
                 (a, ea), (b, eb) = md5s(f'{base}{source}\n{tail}', f'{base}{direct}\n{tail}')
                 out.append((f'source buffer: with == without, {label}', 0 if a and a == b else 1,
                             f'{len(a)} / {len(b)} frames, {sum(x != y for x, y in zip(a, b))} differ {ea} {eb}'.strip()))
@@ -176,7 +176,7 @@ def main():
         for label, extra in (('built-in', ''), ('MSplatVectors', ', vectors=v'), (OPTIONS, ', ' + OPTIONS)):
             def seq(label=label, extra=extra):
                 scripts = [head_v + f'SplatFps(c, {r_num}, {r_den}{extra})\n',
-                           head_v + f'CudaSplatFps(c, {r_num}, {r_den}, exact=true{extra})\n']
+                           head_v + f'CudaSplatFps(c, {r_num}, {r_den}, exact=true{extra}).CudaDownload()\n']
                 if not extra:
                     # the exact variant must not depend on the order of work on the device
                     scripts.append(scripts[1])
@@ -196,7 +196,7 @@ def main():
             def seq_uhd():
                 h = base + f'c = {AU.source_expr(uhd)}.Trim(0, 8)\n'
                 u_rate = 'c.FrameRateNumerator * 2, c.FrameRateDenominator'
-                (a, ea), (b, eb) = md5s(h + f'SplatFps(c, {u_rate})\n', h + f'CudaSplatFps(c, {u_rate}, exact=true)\n')
+                (a, ea), (b, eb) = md5s(h + f'SplatFps(c, {u_rate})\n', h + f'CudaSplatFps(c, {u_rate}, exact=true).CudaDownload()\n')
                 return [('sequential UHD CPU == CUDA exact', 0 if a and a == b else 1,
                          f'{len(a)} / {len(b)} frames, {sum(x != y for x, y in zip(a, b))} differ {ea} {eb}'.strip())]
             add(seq_uhd)
@@ -206,7 +206,7 @@ def main():
         def size(w=w, h=h):
             hd = base + f'{source}.Trim(0, 4).Spline36Resize({w}, {h})\n'
             (a, ea), (g, eg) = md5s(hd + f'SplatFps(c, {r_num}, {r_den})\n',
-                                    hd + f'CudaSplatFps(c, {r_num}, {r_den}, exact=true)\n')
+                                    hd + f'CudaSplatFps(c, {r_num}, {r_den}, exact=true).CudaDownload()\n')
             return [(f'size {w}x{h}: CPU == CUDA exact', 0 if a and a == g else 1,
                      f'{len(a)} / {len(g)} frames, {sum(x != y for x, y in zip(a, g))} differ {ea} {eg}'.strip())]
         add(size)
@@ -225,7 +225,7 @@ def main():
     for k, extra in enumerate(params[:1] if quick else params):
         def param(k=k, extra=extra):
             (a, ea), (g, eg) = md5s(head + f'SplatFps(c, {r_num}, {r_den}, {extra})\n',
-                                    head + f'CudaSplatFps(c, {r_num}, {r_den}, exact=true, {extra})\n')
+                                    head + f'CudaSplatFps(c, {r_num}, {r_den}, exact=true, {extra}).CudaDownload()\n')
             d, ed = defaults.result()
             return [(f'parameters {k + 1}: CPU == CUDA exact (and not the defaults)', 0 if a and a == g and a != d else 1,
                      f'{len(a)} / {len(g)} frames, {sum(x != y for x, y in zip(a, g))} differ, '
@@ -246,7 +246,7 @@ def main():
         def fmt(name=name, conv=conv):
             h = head + f'c = c.{conv}\n'
             (s, es), (a, ea), (g, eg) = md5s(h + 'c\n', h + f'SplatFps(c, {rate2})\n',
-                                             h + f'CudaSplatFps(c, {rate2}, exact=true)\n')
+                                             h + f'CudaSplatFps(c, {rate2}, exact=true).CudaDownload()\n')
             copies = md5_of(a)[0::2] == md5_of(s)[:len(a[0::2])]
             return [(f'format {name}: CPU == CUDA exact, copies == source', 0 if a and a == g and copies else 1,
                      f'{len(a)} / {len(g)} frames, {sum(x != y for x, y in zip(a, g))} differ, copies '

@@ -66,7 +66,10 @@ def main():
     r = Fraction(args.rate)
     procs = []
     for call, ddir in ((args.a, args.dlls_a), (args.b, args.dlls_b)):
-        script = (AU.source_script(args.src, [os.path.join(ddir, 'splatfps.dll')], var='c')
+        plugins = AU.splat_plugins(ddir) if 'CudaSplatFps' in call else [os.path.join(ddir, 'splatfps.dll')]
+        if 'CudaSplatFps' in call:
+            call += '.CudaDownload()' # its frames are GPU frames
+        script = (AU.source_script(args.src, plugins, var='c')
                   + f'num = {r.numerator}\nden = {r.denominator}\n{call}.Trim(0, {args.frames - 1})\n')
         procs.append(start(script))
     ny, nc = w * h, 2 * (w // 2) * h

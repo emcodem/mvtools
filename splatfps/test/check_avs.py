@@ -48,10 +48,10 @@ def main():
     random.Random(1).shuffle(frames)
     r = f'{rout.numerator}, {rout.denominator}'
     if variant == 'cpu':
-        test, other = f'SplatFps({r}, exact=false{extra})', f'CudaSplatFps({r}, exact=true{extra})'
+        test, other = f'SplatFps({r}, exact=false{extra})', f'CudaSplatFps({r}, exact=true{extra}).CudaDownload()'
     else:
-        test, other = f'CudaSplatFps({r}, exact=true{extra})', f'SplatFps({r}, exact=true{extra})'
-    head = AU.source_script(src, [os.path.join(ddir, 'splatfps.dll')])
+        test, other = f'CudaSplatFps({r}, exact=true{extra}).CudaDownload()', f'SplatFps({r}, exact=true{extra})'
+    head = AU.source_script(src, AU.splat_plugins(ddir))
     src_script = AU.source_script(src, var='s')
 
     def src_index(k):
