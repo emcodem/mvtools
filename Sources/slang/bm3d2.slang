@@ -89,14 +89,10 @@ struct Bm3d2Args
     float thr0_u, thr0_v;      // CHROMA: thr0 of the U and V planes
 };
 
-// min_dist > 1. SPIR-V: a specialization constant that the launcher sets (one pipeline per class, the driver removes the
-// other class's code); CUDA: the run-time value
-#ifdef MVG_SLANG_CUDA
-#define B2_SPACED (a.min_dist > 1)
-#else
+// min_dist > 1: a specialization constant that the launcher sets (one pipeline per class, the driver removes the other
+// class's code)
 [vk::constant_id(6)] const bool SC_SPACED = false;
 #define B2_SPACED SC_SPACED
-#endif
 
 groupshared float b2_u[B2_UNION];             // phase 1-2: tile, 2-3: team lists, 5: group data
 groupshared float b2_gd[2 * B2_REFS * B2_KMAX]; // group lists (ping-pong): distances

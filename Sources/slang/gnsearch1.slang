@@ -54,19 +54,11 @@ import mvc_search;
 
 // Value uses of the body parameters W16 / CH / C4 / DCT in the functions of the one-wave-per-block search (V_*).
 // MVG_G1_SPEC (a second compile of this file, only for the general entry points k_g1_<family>_g*): they read run-time
-// values instead, so one general entry point per pel and block layout serves every combination. SPIR-V: specialization
-// constants (the driver removes the paths they switch off when it makes the pipeline). CUDA: bits 4..7 of G1Args fopt,
-// copied into g1_rt by the entry point; the host sets them from the launched name. The generic arguments of those
-// entry points are then placeholders: only PEL and BK (code layout, buffers) come from them. Without MVG_G1_SPEC the
-// macros are the generic parameters themselves.
+// values instead, so one general entry point per pel and block layout serves every combination: specialization
+// constants (the driver removes the paths they switch off when it makes the pipeline); the host sets them from the
+// launched name. The generic arguments of those entry points are then placeholders: only PEL and BK (code layout,
+// buffers) come from them. Without MVG_G1_SPEC the macros are the generic parameters themselves.
 #ifdef MVG_G1_SPEC
-#ifdef MVG_SLANG_CUDA
-static int g1_rt = 0; // G1Args fopt of the launch: bit 4 16-bit, 5 chroma, 6 4:4:4, 7 SATD
-#define V_W16 ((g1_rt & 16) != 0)
-#define V_CH ((g1_rt & 32) != 0)
-#define V_C4 ((g1_rt & 64) != 0)
-#define V_DCT ((g1_rt >> 7) & 1)
-#else
 [vk::constant_id(2)] const bool SC_W16 = false; // 9..16-bit super
 [vk::constant_id(3)] const bool SC_CH = false;  // with chroma
 [vk::constant_id(4)] const bool SC_C4 = false;  // chroma 4:4:4
@@ -75,7 +67,6 @@ static int g1_rt = 0; // G1Args fopt of the launch: bit 4 16-bit, 5 chroma, 6 4:
 #define V_CH SC_CH
 #define V_C4 SC_C4
 #define V_DCT SC_DCT
-#endif
 #else
 #define V_W16 W16
 #define V_CH CH
@@ -89,15 +80,13 @@ static const int UP = 16;    // union vectors measured per tile
 static const int HS = 512;   // hash slots per tile (64 blocks x 8 candidates fit)
 
 // development: phase timers of the tile kernels (the host prints them with environment MVG_GNS_PH=1). Cycles of the
-// group's first thread between the phase marks, summed over the groups: CUDA into a device variable, other targets into
-// the payload buffer at G1Args.o_ph (32 words, cleared per search; the host enables the shader clock feature)
+// group's first thread between the phase marks, summed over the groups into the payload buffer at G1Args.o_ph (32
+// words, cleared per search; the host enables the shader clock feature)
 static const bool G1_PH = false;
 uint64_t g1_clock()
 {
     __target_switch
     {
-    case cuda:
-        __intrinsic_asm "clock64()";
     case spirv:
         return clockARB();
     default:
@@ -106,15 +95,8 @@ uint64_t g1_clock()
 }
 void g1_ph_add(int i, uint64_t dt, RwBuf<int> pay, int o)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_g1_ph_add($0, $1)";
-    default:
-        if (o >= 0)
-            buf_atomic_add(pay, o + i, int(uint(dt)));
-        return;
-    }
+    if (o >= 0)
+        buf_atomic_add(pay, o + i, int(uint(dt)));
 }
 void g1_ph(int i, int tid, inout uint64_t t, RwBuf<int> pay, int o)
 {
@@ -496,36 +478,23 @@ bool tp_cand(G1Args a, RwBuf<int> pay, int b, Lim L, BCtx bc, out int tx, out in
 // acc + the SAD of two 16-bit lanes
 uint sada(uint acc, uint s, uint r)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_sad_u16x2($0, $1, $2)";
-    default:
-        const int x = int(s & 0xffffu) - int(r & 0xffffu), y = int(s >> 16) - int(r >> 16);
-        return acc + uint(abs(x) + abs(y));
-    }
+    const int x = int(s & 0xffffu) - int(r & 0xffffu), y = int(s >> 16) - int(r >> 16);
+    return acc + uint(abs(x) + abs(y));
 }
 
 // acc + the SAD of four bytes
 uint sadb(uint acc, uint s, uint r)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_sad_u8x4($0, $1, $2)";
-    default:
-        uint t = acc;
-        [ForceUnroll] for (int k = 0; k < 32; k += 8)
-            t += uint(abs(int((s >> uint(k)) & 255u) - int((r >> uint(k)) & 255u)));
-        return t;
-    }
+    uint t = acc;
+    [ForceUnroll] for (int k = 0; k < 32; k += 8)
+        t += uint(abs(int((s >> uint(k)) & 255u) - int((r >> uint(k)) & 255u)));
+    return t;
 }
 
-// true where 8-bit samples are compared as bytes (a 4-byte SAD instruction: CUDA); elsewhere the tile kernels widen them to
-// 16-bit lanes. MVG_NO_F16 (the second SPIR-V build of the kernels that use 16-bit floats, for devices without them):
-// bytes on every target (scalar byte SADs, the same sums), and the packed-half code below is not compiled at all, so
-// the modules do not declare the Float16 capability. The CUDA compile (MVG_SLANG_CUDA) leaves the packed-half code out
-// too: CUDA always takes the byte path, and its prelude has no half types
+// true where 8-bit samples are compared as bytes; elsewhere the tile kernels widen them to 16-bit lanes. MVG_NO_F16
+// (the second SPIR-V build of the kernels that use 16-bit floats, for devices without them): bytes (scalar byte SADs,
+// the same sums), and the packed-half code below is not compiled at all, so the modules do not declare the Float16
+// capability.
 bool bytes_sad()
 {
     __target_switch
@@ -2948,7 +2917,7 @@ uint hwh(uint v) { return ((v >> 8) & 0x00FF00FFu) | 0x64006400u; }
 // has packed half arithmetic): (1024 + s) - (1024 + r) = s - r exactly, |s - r| from the abs of the difference, and a
 // lane sums at most 8 differences of a row (8 x 255 = 2040 < 2048: every sum is an exact integer). Same sums as
 // refine_s; measured on one Vulkan driver: the box phase about 1.5x faster than refine_s.
-#if !defined(MVG_NO_F16) && !defined(MVG_SLANG_CUDA)
+#if !defined(MVG_NO_F16)
 void refine_h<let R : int, let NP : int>(RoBuf<uint> r1, int rb, int pitch, int ns, int sw, inout uint acc[NP])
 {
     const int D = 2 * R + 1;
@@ -3022,7 +2991,7 @@ void refine_h<let R : int, let NP : int>(RoBuf<uint> r1, int rb, int pitch, int 
 void refine_s<let W16 : bool, let R : int, let NP : int>(RoBuf<uint> r1, int rb, int pitch, int ns, int sw,
     inout uint acc[NP])
 {
-#if !defined(MVG_NO_F16) && !defined(MVG_SLANG_CUDA)
+#if !defined(MVG_NO_F16)
     if (!W16)
     {
         refine_h<R, NP>(r1, rb, pitch, ns, sw, acc);
@@ -3558,7 +3527,7 @@ void cells_body_c<let W16 : bool, let MODE : int, let CH : bool, let BK : int>(u
         if (xa >= 0 && xa + 8 <= a.pitch && ya >= 0 && ya + 8 <= a.eh)
         {
             acc = 0;
-#if !defined(MVG_NO_F16) && !defined(MVG_SLANG_CUDA)
+#if !defined(MVG_NO_F16)
             // !W16 spelled out: folded here, the half code (and the Float16 capability) stays out of the 16-bit kernels
             if (!W16 && src8<W16>())
             {
@@ -4485,10 +4454,9 @@ void k_g1_bres_p2_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, unif
 // payload buffer), so each payload is bit-identical to a single search. Planes: s4 / s1 frame A's level plane, r4 / r1
 // frame B's; pel 2: r4h..r1d B's sub-sample planes, q4h..q1d A's. The choice depends only on z, the same in the whole
 // group, so the group barriers of the bodies are reached by every thread of the group.
-// The buffers are picked by z once, before one call of the body (one copy of its code in the binary): CUDA device
-// pointers, on SPIR-V device addresses (RoBuf / RwBuf with MVG_BUF_ADDR), the payload buffers included. (A storage
-// buffer descriptor cannot be held in a variable: slangc would branch on z between the two descriptors at every
-// access, copying the body's code at each.)
+// The buffers are picked by z once, before one call of the body (one copy of its code in the binary): device addresses
+// (RoBuf / RwBuf), the payload buffers included. (A storage buffer descriptor cannot be held in a variable: slangc
+// would branch on z between the two descriptors at every access, copying the body's code at each.)
 #define PAIR_PEL1 uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, \
     uniform RoBuf<uint4> r4, uniform RoBuf<uint> r1, uniform RwBuf<int> pay, \
     uniform RwBuf<int> pay2
@@ -12722,15 +12690,10 @@ void k_g1_fnbr_p4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 // k_g1_<family>_g_<layout>_p<pel>[_x2] for the families plain, bres, fnbr, nbr, top, pgrp and pgrp4: one entry point
 // per family, parameter list, pel and block layout BK (l: 16x16 layout luma without chroma parameters, c: 16x16 layout
 // with them, b: 32x32, e: 8x8, w: any geometry). 8/16-bit samples, chroma (4:2:0 / 4:2:2 / 4:4:4) and SATD are
-// run-time values (V_*): on SPIR-V the specialization constants SC_W16, SC_CH, SC_C4 and SC_DCT (the backend makes one
-// pipeline per set), on CUDA bits 4..7 of G1Args fopt. A launch of a fixed-parameter name (k_g1_bres_p2_bc4_d_16, ...)
-// that has no kernel of its own runs this code with the values of that name. The parameter lists, group sizes and
-// buffer picks are those of the fixed-parameter kernels of the same family, layout and pel.
-#ifdef MVG_SLANG_CUDA
-#define G1G_SET g1_rt = a.fopt;
-#else
-#define G1G_SET
-#endif
+// run-time values (V_*): the specialization constants SC_W16, SC_CH, SC_C4 and SC_DCT (the backend makes one pipeline
+// per set). A launch of a fixed-parameter name (k_g1_bres_p2_bc4_d_16, ...) that has no kernel of its own runs this
+// code with the values of that name. The parameter lists, group sizes and buffer picks are those of the
+// fixed-parameter kernels of the same family, layout and pel.
 #define G1G_L1 uniform RoBuf<uint4> s4, uniform RoBuf<uint> s1, uniform RoBuf<uint4> r4, \
     uniform RoBuf<uint> r1
 #define G1G_L2 G1G_L1, uniform RoBuf<uint4> r4h, uniform RoBuf<uint> r1h, \
@@ -12780,7 +12743,6 @@ void k_g1_fnbr_p4_wc_d_16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID,
 [numthreads(NT, 1, 1)] \
 void NM(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, G1G_##PRM) \
 { \
-    G1G_SET \
     G1G_B_##F(PEL, BK)(gid, gtid, a, s4, s1, G1G_REF_##REF, CS, CR, pay); \
 }
 
@@ -12794,7 +12756,6 @@ void NM(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a,
 [numthreads(NT, 1, 1)] \
 void NM(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uniform G1Args a, G1G_##PRM) \
 { \
-    G1G_SET \
     G1G_SEL_##PEL \
     RoBuf<uint> xcs = z1 ? CB : CA; \
     RoBuf<uint> xcr = z1 ? CA : CB; \
@@ -12845,7 +12806,6 @@ G1G_P1(top, 256, R2, XR2)
 G1G_P1(pgrp, 256, R2, XR2)
 G1G_P1(pgrp4, 128, R2, XR2)
 
-#ifndef MVG_SLANG_CUDA
 // ---- temporal predictor clips: one wave per block, 8 blocks per group --------------------------------------------------
 // MAnalyse super_przero / super_prglobal: the zero and the global candidate are also measured with the block of a
 // temporally averaged clip as the source block; its SAD (less noise) times a factor competes with the block's other
@@ -13048,5 +13008,4 @@ G1G_PRC2(2, w, 3)
 G1G_PRC2(4, c, 0)
 G1G_PRC2(4, e, 2)
 G1G_PRC2(4, w, 3)
-#endif
 #endif

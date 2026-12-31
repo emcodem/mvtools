@@ -1,12 +1,11 @@
 // The device helpers of the two hardware motion engines (optical flow accelerator, video encoder motion estimation):
 // the grey pictures they read, and their vectors turned into MAnalyse's payload (one vector per block: lower median of
 // the cells under the block, rounded to 1/pel, clamped to MAnalyse's search area, SAD against the reference's super
-// frame). Integer math only (the RGB picture: fused multiply-adds as the CUDA build compiles them), bit for bit with the
-// CUDA kernels of the same names (launched by Sources/cuda/mvcuda_nvhw_slang.cu).
+// frame). Integer math only (the RGB picture: fused multiply-adds), launched by Sources/cuda/mvcuda_nvhw_slang.cu.
 //
 // Sample planes come as buffer tables (pl): blocks kernels [0..2] the source's integer-pel planes, [3 + 4 p + sub] the
 // reference's sub-pel planes of plane p; select [0..2] source, [3..5] reference; picture [0..2] the source planes.
-// Flow / vector cells (short2 on CUDA) are uint words: x in the low half, y in the high half, both signed.
+// Flow / vector cells are uint words: x in the low half, y in the high half, both signed.
 // One wave (32 lanes) per block or grid cell, 4 waves per group of 128.
 
 import mvc_common;
@@ -204,7 +203,7 @@ void chan3<T : IPix>(BufTab<T, 4> pl, PicArgs a, int x, int y, out int c[3])
         c[2] = v;
         return;
     }
-    // BT.709 limited range -> R, G, B; the multiply-adds fused as nvcc contracts them (fy * 1 rounded, then fma)
+    // BT.709 limited range -> R, G, B; the multiply-adds fused in a fixed way (fy * 1 rounded, then fma)
     const float fy = 1.16438f * float(yy - 16), fu = float(u) - 128.0f, fv = float(v) - 128.0f;
     c[0] = min(255, max(0, f2i_rn(fma(1.79274f, fv, fy))));
     c[1] = min(255, max(0, f2i_rn(fma(-0.53291f, fv, fma(-0.21325f, fu, fy)))));

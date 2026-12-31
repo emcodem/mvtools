@@ -8,16 +8,10 @@
 
 import mvc_common;
 
-// sign-extended low 16 bits (the CPU's short conversions; one byte-permute on CUDA)
+// sign-extended low 16 bits (the CPU's short conversions)
 int s16(int v)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "((int)(short)($0))";
-    default:
-        return (v << 16) >> 16;
-    }
+    return (v << 16) >> 16;
 }
 
 // ---- SimpleResize --------------------------------------------------------------------------------------------------
@@ -215,8 +209,7 @@ struct Subs1<T : __BuiltinIntegerType> : ISubs
     StructuredBuffer<T> b0;
     int at(int idx, int off) { return __intCast<int>(b0[off]); }
 }
-// 4 or 16 sub-planes: one buffer table per side (the sub-plane index is a run-time value), used as ISubs directly (a
-// wrapper struct holding a copy of the table made the CUDA compiler copy the parameter to local memory)
+// 4 or 16 sub-planes: one buffer table per side (the sub-plane index is a run-time value), used as ISubs directly
 extension<T : __BuiltinIntegerType, let N : int> BufTab<T, N> : ISubs
 {
     int at(int idx, int off) { return __intCast<int>(ld(idx, off)); }

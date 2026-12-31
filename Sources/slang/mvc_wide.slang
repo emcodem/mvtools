@@ -11,7 +11,7 @@
 //   the number of additions: a non-zero sum is never below 2^-149 (so never subnormal in binary64, whose normal range
 //   starts at 2^-1022) and never overflows; the subnormal and overflow branches of SoftFloat are therefore left out;
 // - the accumulator starts at +0, so it is never -0 (x + (-x) is +0 when rounding to nearest);
-// - NaNs and infinities as the CUDA hardware: the float conversion keeps a NaN's payload and sets its quiet bit, a
+// - NaNs and infinities: the float conversion keeps a NaN's payload and sets its quiet bit, a
 //   NaN operand comes out quieted (the second one if both are NaNs), inf + -inf gives the default NaN
 //   0xfff80000_00000000.
 
@@ -234,16 +234,10 @@ public uint2 f64_add_soft(uint2 a, uint2 b)
     return f64_sub_mags(a, b, sa);
 }
 
-// acc + (double)x: the hardware double addition on CUDA, the integer form elsewhere (bit-identical, see the top)
+// acc + (double)x, in the integer form (see the top)
 public uint2 f64_add_f32(uint2 acc, float x)
 {
-    __target_switch
-    {
-    case cuda: // the two __dadd_rn are the same pure expression (computed once)
-        __intrinsic_asm "make_uint2((unsigned)__double2loint(__dadd_rn(__hiloint2double((int)($0).y, (int)($0).x), (double)($1))), (unsigned)__double2hiint(__dadd_rn(__hiloint2double((int)($0).y, (int)($0).x), (double)($1))))";
-    default:
-        return f64_add_soft(acc, f64_of_f32(x));
-    }
+    return f64_add_soft(acc, f64_of_f32(x));
 }
 
 // ---- 64-bit signed values --------------------------------------------------------------------------------------

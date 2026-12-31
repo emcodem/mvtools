@@ -29,28 +29,13 @@ struct RecalcArgs
 };
 
 // the sub-pel planes of the reference, entry p * MAX_SUB + sub, and the source planes Y, U, V: buffer tables
-// (mvc_common BufTab; the host passes them with mvg::Args::tab). On CUDA the checker keeps the entries as buffers and
-// hands them to block_sad (reading through ld on a copy of the table held in the checker made the CUDA compiler copy
-// the whole table at every load: 104 -> 176 registers); the other targets hold the tables themselves (one address
-// each) and read through BufTab.ld(k, i) (block_sad_t).
+// (mvc_common BufTab; the host passes them with mvg::Args::tab). The checker holds the tables themselves (one address
+// each) and reads through BufTab.ld(k, i) (block_sad_t).
 typealias RefPlanes<T> = BufTab<T, 3 * MAX_SUB>;
 
-// sum of absolute differences of a w x h block of src (top-left x0, y0) against the reference block at the sample
-// position (rx, ry) of sub-pel plane rp, both with row stride ew; the lanes of the wave share the samples, every lane
-// gets the sum
-int block_sad<T : IInteger>(StructuredBuffer<T> src, StructuredBuffer<T> rp, int ew, int x0, int y0, int w, int h,
-    int rx, int ry, int lane)
-{
-    int s = 0;
-    for (int i = lane; i < w * h; i += 32)
-    {
-        const int r = i / w, c = i - r * w;
-        s += abs(src[(y0 + r) * ew + x0 + c].toInt() - rp[(ry + r) * ew + rx + c].toInt());
-    }
-    return wave_sum(s);
-}
-
-// the same with the planes as entries of tables (source plane sp of st, reference plane rk of rt)
+// sum of absolute differences of a w x h block of source plane sp of st (top-left x0, y0) against the reference block at
+// the sample position (rx, ry) of sub-pel plane rk of rt, both with row stride ew; the lanes of the wave share the
+// samples, every lane gets the sum
 int block_sad_t<T : IInteger>(BufTab<T, 3> st, int sp, RefPlanes<T> rt, int rk, int ew, int x0, int y0, int w, int h,
     int rx, int ry, int lane)
 {
@@ -71,13 +56,8 @@ struct RecalcChecker<T : IInteger> : ISearchChecker
     int x0[3], y0[3];
     int cw, ch;
     RecalcArgs a;
-#if defined(MVG_TAB_INDIRECT)
     BufTab<T, 3> srct;
     RefPlanes<T> reft;
-#else
-    StructuredBuffer<T> src[3];
-    StructuredBuffer<T> refs[3 * MAX_SUB];
-#endif
 
     [mutating] int best_x() { return bx; }
     [mutating] int best_y() { return by; }
@@ -88,13 +68,8 @@ struct RecalcChecker<T : IInteger> : ISearchChecker
     [mutating] int plane_sad(int p, int ew, int w, int h, int xp, int yp)
     {
         const int sub = (xp & (a.pel - 1)) | ((yp & (a.pel - 1)) << a.log_pel);
-#if defined(MVG_TAB_INDIRECT)
         return block_sad_t<T>(srct, p, reft, p * MAX_SUB + sub, ew, x0[p], y0[p], w, h, xp >> a.log_pel,
             yp >> a.log_pel, lane);
-#else
-        return block_sad<T>(src[p], refs[p * MAX_SUB + sub], ew, x0[p], y0[p], w, h, xp >> a.log_pel,
-            yp >> a.log_pel, lane);
-#endif
     }
     [mutating] int luma(int cx, int cy)
     {
@@ -168,17 +143,8 @@ void recalc_body<T : IInteger>(int idx, int lane, RecalcArgs a, BufTab<T, 3> src
     RecalcChecker<T> ck;
     ck.a = a;
     ck.lane = lane;
-#if defined(MVG_TAB_INDIRECT)
     ck.srct = src;
     ck.reft = refs;
-#else
-    [ForceUnroll]
-    for (int i = 0; i < 3; i++)
-        ck.src[i] = src.p[i];
-    [ForceUnroll]
-    for (int i = 0; i < 3 * MAX_SUB; i++)
-        ck.refs[i] = refs.p[i];
-#endif
 
     const int step_x = a.blk_x - a.ov_x, step_y = a.blk_y - a.ov_y;
     ck.x0[0] = a.hpad0 + blkx * step_x;

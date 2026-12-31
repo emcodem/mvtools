@@ -293,8 +293,7 @@ void ko_op(KobsArgs k, int j, out int kind, out int nv, out bool second)
     nv = i == 0 ? k.n2 : 0;
 }
 
-// 8-bit RemoveGrain 20 of whole words in 16-bit lanes where no packed byte instructions exist (the CUDA build has them:
-// __vmaxu4 / __vminu4 and keeps the sample code)
+// 8-bit RemoveGrain 20 of whole words in 16-bit lanes where no packed byte instructions exist
 bool swar_rg()
 {
     __target_switch

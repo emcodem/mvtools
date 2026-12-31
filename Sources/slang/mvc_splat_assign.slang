@@ -1,6 +1,6 @@
 // The vector assignment (k_assign) of SplatFps, included by splat_hot.slang (fast variant, entry k_assign) and by
-// mvc_splat_kernels.slang for the exact variant (entry k_assign_x; its launcher is compiled without a * b + c
-// contraction, so the sums round as the CPU's). The same arithmetic as k_assign in Sources/cuda/mvcuda_splat_mo.cuh.
+// mvc_splat_kernels.slang for the exact variant (entry k_assign_x, compiled without a * b + c contraction, so the sums
+// round as the CPU's).
 
 static const int MAX_COSTS = 32;
 static const float NO_SIDE_ERROR = 1.0e4f;

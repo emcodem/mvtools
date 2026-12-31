@@ -140,13 +140,9 @@ struct RefsTab : IRefs
     BufTab<uint, DN_REFS> r, s;
     static RoBuf<uint> entry(BufTab<uint, DN_REFS> t, int k)
     {
-#if defined(MVG_BUF_ADDR)
         RoBuf<uint> b;
         b.a = t.p[k];
         return b;
-#else
-        return t.p[k];
-#endif
     }
     RoBuf<uint> ref(int k) { return entry(r, k); }
     RoBuf<uint> sub(int k) { return entry(s, k); }
@@ -522,7 +518,6 @@ void blocks_body<let W16 : bool, let MODE : int, let PEL : int, let L : int, T :
     [ForceUnroll]
     for (int k = 0; k < 4; k++)
         r[k] = a.ov != 0 ? ov_out<W16>(acc[k], a.maxv) : single[k];
-#if defined(MVG_BUF_ADDR)
     // one 32-bit store per word when the plane offset and width keep the group word-aligned (the same for the whole
     // dispatch); the values are in the sample range
     if (((pl.off | pl.w) & (W16 ? 1 : 3)) == 0)
@@ -538,7 +533,6 @@ void blocks_body<let W16 : bool, let MODE : int, let PEL : int, let L : int, T :
             dw[d >> 2] = uint(r[0]) | (uint(r[1]) << 8) | (uint(r[2]) << 16) | (uint(r[3]) << 24);
         return;
     }
-#endif
     [ForceUnroll]
     for (int k = 0; k < 4; k++)
         dst[d + k] = __intCast<T>(r[k]);
@@ -828,8 +822,7 @@ void subpel_body<T : __BuiltinIntegerType>(uint3 gt, uint3 gid, SubArgs a, RoBuf
     if (x >= ew)
         return;
     const int o = y * ew + x;
-    // plane offsets by constant index plus a select on the (uniform) plane: an array index computed at run time from a
-    // small parameter block compiles to a compare chain over all 9 entries on CUDA
+    // plane offsets by constant index plus a select on the (uniform) plane: no array index computed at run time
     const int s0 = p == 0 ? a.sof[0] : (p == 1 ? a.sof[3] : a.sof[6]);
     const int s1 = p == 0 ? a.sof[1] : (p == 1 ? a.sof[4] : a.sof[7]);
     const int s2 = p == 0 ? a.sof[2] : (p == 1 ? a.sof[5] : a.sof[8]);

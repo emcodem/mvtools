@@ -1,7 +1,7 @@
 // CudaConvolution resampler kernels in Slang (launched by Sources/cuda/mvcuda_conv_slang.cu): the horizontal pass into
 // the float intermediate and the vertical pass into the output rows, bit-identical with the plugin's CPU engine
 // (cudaconvolution/src/core/engine_ref.cpp): the only FMAs are the explicit fma_rn per tap, in ascending tap order; the
-// launcher's translation unit is compiled without FMA contraction (SPIR-V: -fp-mode precise). 8-bit (uint8_t) or
+// file is compiled with -fp-mode precise (no FMA contraction). 8-bit (uint8_t) or
 // 16-bit (uint16_t) samples.
 //
 // The kernels (taps, edge kernels) of a preset are tables in two buffers: ints ti[krec ..] = first, n, nl, nr,
@@ -25,13 +25,7 @@ struct Params
 
 float fma_rn(float a, float b, float c)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "__fmaf_rn($0, $1, $2)";
-    default:
-        return fma(a, b, c);
-    }
+    return fma(a, b, c);
 }
 
 // replicate: clamp; mirror without edge repeat: reflect, then clamp (n == 1 gives 0 either way); without branches
@@ -80,7 +74,7 @@ void h_pass<T : ICcPix>(int tid, int x, int r, StructuredBuffer<T> src, int src_
     h_out<T>(x, r, src, src_off, sw, sh, inter, dw, factor, ti, tw, krec, kw, p);
 }
 
-// two intermediate samples per thread (columns 2 xp, 2 xp + 1; block 128 = 256 columns), for targets other than CUDA:
+// two intermediate samples per thread (columns 2 xp, 2 xp + 1; block 128 = 256 columns):
 // the two main-kernel sums run over one pass of the n + factor source samples they cover (each sample loaded and
 // converted once for both: the second sum's tap t - factor), each sum in tap order as h_pass. Edge columns and the
 // last odd column take h_pass's per-column path

@@ -1,5 +1,5 @@
 // CudaBM3D's (and CudaMDegrain3D's) conversions around the BM3D kernel (bm3d2.slang), launched by
-// Sources/cuda/mvcuda_bm3d_io_slang.cu, which is compiled with -fmad=false: every float step below is rounded on its own
+// Sources/cuda/mvcuda_bm3d_io_slang.cu, compiled with -fp-mode precise: every float step below is rounded on its own
 // (explicit fma only where the original has one), so the results equal AviSynth+ ConvertBits(32) before the kernel
 // and ConvertBits(bits) (its AVX2 path) after the aggregation (estimate / weight).
 //

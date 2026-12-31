@@ -1,9 +1,7 @@
 // SplatFps fast-variant kernels in Slang: the bilinear forward splat with vector accumulation (k_splat), the box
 // refinement with a fixed radius of 7 (k_refine_strip7), the vector assignment (k_assign) and the horizontal sliding
 // box sum (k_boxs_h_*), launched by the fast variant's host code (Sources/cuda/mvcuda_splat*.cuh through
-// mvcuda_splat_slang.cu). Written with buffer resources (no pointers) so the file also compiles for SPIR-V, Metal and
-// HLSL; the CUDA build compiles it with slangc -target cuda. Index arithmetic is 32-bit: every buffer here has fewer
-// than 2^32 elements.
+// mvcuda_splat_slang.cu). Index arithmetic is 32-bit: every buffer here has fewer than 2^32 elements.
 
 import mvc_common;
 
@@ -67,8 +65,8 @@ SideSample side_at(StructuredBuffer<float> G, LevelField f, int x, int y)
 
 static const int SPLAT_BH = 8;
 
-// accumulator cell (x, y) += v. CUDA: interleaved cells (4 floats each) and one 4-float atomic. Other targets have
-// scalar float atomics only: planar layout there (AccLay, k_norm's plane form), so the atomics of a wave each go to
+// accumulator cell (x, y) += v. Scalar float atomics only: planar layout (AccLay, k_norm's plane form), so the atomics
+// of a wave each go to
 // consecutive words of one plane; on interleaved cells the 4 components hit the same cache lines 4 times
 // (measured: 4 scalar atomics per interleaved cell cost 2.5x the whole kernel time of 1). Planar layout only: the
 // chroma parts go to the columns the layout holds; wgt false: the weight plane is left out (3 planes); col false:
@@ -334,7 +332,7 @@ groupshared float rs_V[5 * RS_CH * RS_W];
 // the planes of the candidate's inputs in the 3 x 3 strips around the group's (row-major)
 groupshared int rs_rep[9];
 
-// signed indices: the CUDA output indexes group-shared arrays with size_t; a sign extension of no-wrap int math lets
+// signed indices: a sign extension of no-wrap int math lets
 // the compiler split warp-uniform parts (ring slot) from per-thread parts, a zero extension of uint math does not
 int tix(int t, int j, int lx) { return (t * RS_CH + j) * RAW + lx; }
 int hix(int t, int s, int col) { return (t * RS_RING + s) * RS_W + col; }

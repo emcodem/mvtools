@@ -265,7 +265,7 @@ def main():
     exc_re = ([a[10:] for a in sys.argv[6:] if a.startswith('--exclude=')] or [None])[0]
     os.makedirs(work, exist_ok=True)
     name = ([a[8:] for a in sys.argv[6:] if a.startswith('--table=')] or [os.path.splitext(os.path.basename(src))[0]])[0]
-    base = [slangc, src, '-I', inc, '-target', 'spirv', '-DMVG_TAB_INDIRECT', '-DMVG_BUF_ADDR'] + defines
+    base = [slangc, src, '-I', inc, '-target', 'spirv'] + defines
     # the entry points of the file (from the [shader("compute")] attributes): front end and layout only, no code
     # generation (a whole-file SPIR-V compile of a file with many large entry points took up to an hour)
     rc, msg = run(base + ['-O0', '-no-codegen', '-reflection-json', os.path.join(work, 'all.json')])

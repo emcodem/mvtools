@@ -47,13 +47,7 @@ public int scale_chroma(int sad, int scale)
 // without 64-bit types: high and low words of the 32 x 32 multiply
 public int mul_shr8(int p, int s)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "((int)(((long long)($0) * ($1)) >> 8))"; // one wide multiply + funnel shift
-    default:
-        return mul_shr8_w(p, s);
-    }
+    return mul_shr8_w(p, s);
 }
 
 // mul_shr8 from 32-bit words
@@ -64,27 +58,21 @@ int mul_shr8_w(int p, int s)
     return int((lo >> 8) | (uint(hi) << 24));
 }
 
-// signed high word of a 32 x 32 bit multiply (CUDA __mulhi)
+// signed high word of a 32 x 32 bit multiply
 public int mul_hi_i32(int a, int b)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "__mulhi($0, $1)";
-    default:
-        // 16-bit limbs: a = ah * 2^16 + al (al unsigned), same for b
-        const int ah = a >> 16, bh = b >> 16;
-        const uint al = uint(a) & 0xffffu, bl = uint(b) & 0xffffu;
-        const uint ll = al * bl;
-        const int lh = int(al) * bh, hl = ah * int(bl);
-        // middle sum with carries: (ll >> 16) + lh + hl, then >> 16 into the high word
-        const int mid = int(ll >> 16) + (lh & 0xffff) + (hl & 0xffff);
-        return ah * bh + (lh >> 16) + (hl >> 16) + (mid >> 16);
-    }
+    // 16-bit limbs: a = ah * 2^16 + al (al unsigned), same for b
+    const int ah = a >> 16, bh = b >> 16;
+    const uint al = uint(a) & 0xffffu, bl = uint(b) & 0xffffu;
+    const uint ll = al * bl;
+    const int lh = int(al) * bh, hl = ah * int(bl);
+    // middle sum with carries: (ll >> 16) + lh + hl, then >> 16 into the high word
+    const int mid = int(ll >> 16) + (lh & 0xffff) + (hl & 0xffff);
+    return ah * bh + (lh >> 16) + (hl >> 16) + (mid >> 16);
 }
 
 // A candidate checker (PlaneOfBlocks::CheckMV / CheckMV2 / CheckMVdir on one block). Every method is [mutating]:
-// a non-mutating method gets `this` by value, and the CUDA output then copies the whole checker at every call.
+// a non-mutating method gets `this` by value (a copy of the whole checker at every call).
 public interface ISearchChecker
 {
     [mutating] int best_x();
@@ -539,41 +527,23 @@ public void refine<C : ISearchChecker>(inout C c, int type, int param)
 }
 
 // ---- wave reductions and other helpers of the MAnalyse kernels --------------------------------------------------
-// (CUDA paths: Sources/cuda/mvc_slang_prelude_search.h; 32 lanes, all active)
+// (32 lanes, all active)
 
-// sum over the wave (one REDUX instruction on CUDA 8.0+)
+// sum over the wave
 public int wave_add_r(int v)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_wave_add($0)";
-    default:
-        return WaveActiveSum(v); // one subgroup reduction instruction (exact: integers)
-    }
+    return WaveActiveSum(v); // one subgroup reduction instruction (exact: integers)
 }
 
 public int wave_min_ri(int v)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_wave_min_i($0)";
-    default:
-        // one subgroup reduction instruction (exact: integers)
-        return WaveActiveMin(v);
-    }
+    // one subgroup reduction instruction (exact: integers)
+    return WaveActiveMin(v);
 }
 
 public uint wave_min_ru(uint v)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_wave_min_u($0)";
-    default:
-        return WaveActiveMin(v);
-    }
+    return WaveActiveMin(v);
 }
 
 public static const int INT_MAX = 0x7fffffff;
@@ -590,19 +560,13 @@ public int wave_first_min(int cost, int idx, out int m)
     return int(wave_min_ru(cost == mc ? uint(idx) : 0x7fffffffu));
 }
 
-// unsigned high word of a 32 x 32 bit multiply (CUDA __umulhi)
+// unsigned high word of a 32 x 32 bit multiply
 public uint mul_hi_u32(uint a, uint b)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "__umulhi($0, $1)";
-    default:
-        const uint ah = a >> 16, al = a & 0xffffu, bh = b >> 16, bl = b & 0xffffu;
-        const uint ll = al * bl, lh = al * bh, hl = ah * bl;
-        const uint mid = (ll >> 16) + (lh & 0xffffu) + (hl & 0xffffu);
-        return ah * bh + (lh >> 16) + (hl >> 16) + (mid >> 16);
-    }
+    const uint ah = a >> 16, al = a & 0xffffu, bh = b >> 16, bl = b & 0xffffu;
+    const uint ll = al * bl, lh = al * bh, hl = ah * bl;
+    const uint mid = (ll >> 16) + (lh & 0xffffu) + (hl & 0xffffu);
+    return ah * bh + (lh >> 16) + (hl >> 16) + (mid >> 16);
 }
 
 // ---- IEEE double arithmetic (round to nearest, ties to even) on positive finite values, in 32-bit integers: the exact
@@ -837,8 +801,8 @@ public I64 i64_div(I64 x, int d)
 
 // nLambda without fp64: the same IEEE double operations, each correctly rounded, on the magnitudes. lsad / D and the
 // products are positive finite normal doubles (|D| <= 2^31, |nlambda| <= 2^31), the sign of the result is the sign of
-// nlambda (the factor is squared), and the conversion truncates and saturates like the CUDA conversion (D = 0: the
-// factor is infinite, the result saturates).
+// nlambda (the factor is squared), and the conversion truncates and saturates (D = 0: the factor is infinite, the
+// result saturates).
 public int calc_nlambda_int(int lambda_level, int lsad, int pred_sad, int first_row)
 {
     const int nl = first_row != 0 ? 0 : lambda_level;
@@ -866,57 +830,31 @@ public int calc_nlambda_int(int lambda_level, int lsad, int pred_sad, int first_
 // else lambda_level * (lsad / (lsad + pred_sad / 2))^2 in IEEE double, no fused operations
 public int calc_nlambda(int lambda_level, int lsad, int pred_sad, int first_row)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_calc_nlambda($0, $1, $2, $3)";
-    default:
-        return calc_nlambda_int(lambda_level, lsad, pred_sad, first_row);
-    }
+    return calc_nlambda_int(lambda_level, lsad, pred_sad, first_row);
 }
 
-// sum of |a.half[k] - b.half[k]| over the two 16-bit halves (CUDA __vsadu2)
+// sum of |a.half[k] - b.half[k]| over the two 16-bit halves
 public uint sad_u16x2(uint a, uint b)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "__vsadu2($0, $1)";
-    default:
-        const int a0 = int(a & 0xffffu), b0 = int(b & 0xffffu), a1 = int(a >> 16), b1 = int(b >> 16);
-        return uint(abs(a0 - b0) + abs(a1 - b1));
-    }
+    const int a0 = int(a & 0xffffu), b0 = int(b & 0xffffu), a1 = int(a >> 16), b1 = int(b >> 16);
+    return uint(abs(a0 - b0) + abs(a1 - b1));
 }
 
-// load that bypasses the (incoherent) L1 cache: values other groups of the same dispatch wrote (CUDA __ldcg)
+// load that bypasses the (incoherent) L1 cache: values other groups of the same dispatch wrote
 public int ld_cg(RWStructuredBuffer<int> b, int i)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "__ldcg(&(($0)[$1]))";
-    default:
-        return b[i];
-    }
+    return b[i];
 }
-#if defined(MVG_BUF_ADDR)
-// the same for a buffer by device address (on CUDA RwBuf is RWStructuredBuffer itself)
+// the same for a buffer by device address
 public int ld_cg(RwBuf<int> b, int i)
 {
     return b[i];
 }
-#endif
 
 // orders this thread's earlier global writes before its later ones for every other thread of the device
 public void device_fence()
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "__threadfence()";
-    default:
-        DeviceMemoryBarrier();
-    }
+    DeviceMemoryBarrier();
 }
 
 public int median3(int a, int b, int c)
@@ -966,57 +904,32 @@ public Vec clip_mv(int dx_min, int dx_max, int dy_min, int dy_max, int x, int y,
     return v;
 }
 
-// store that bypasses L1 (CUDA __stcg): values another group of the same dispatch reads with ld_cg
+// store that bypasses L1: values another group of the same dispatch reads with ld_cg
 public void st_cg(RWStructuredBuffer<int> b, int i, int v)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "__stcg(&(($0)[$1]), $2)";
-    default:
-        b[i] = v;
-    }
+    b[i] = v;
 }
 
 // acquire load / release store of a progress counter that other groups of the same dispatch poll / publish
 public int ld_acquire(RWStructuredBuffer<int> b, int i)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_ld_acquire(&(($0)[$1]))";
-    default:
-        int v;
-        InterlockedOr(b[i], 0, v);
-        DeviceMemoryBarrier();
-        return v;
-    }
+    int v;
+    InterlockedOr(b[i], 0, v);
+    DeviceMemoryBarrier();
+    return v;
 }
 
 public void st_release(RWStructuredBuffer<int> b, int i, int v)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_st_release(&(($0)[$1]), $2)";
-    default:
-        DeviceMemoryBarrier();
-        int o;
-        InterlockedExchange(b[i], v, o);
-    }
+    DeviceMemoryBarrier();
+    int o;
+    InterlockedExchange(b[i], v, o);
 }
 
 // waits until b[i] >= need (acquire loads) and returns the value read; seen: a value read before or 0
-// short pause in a polling loop (CUDA 7.0+: __nanosleep), so the poller leaves issue slots to the working groups
+// short pause in a polling loop: none is issued here
 public void poll_pause()
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_poll_pause()";
-    default:
-        return;
-    }
 }
 
 public int wait_at_least(RWStructuredBuffer<int> b, int i, int need, int seen)

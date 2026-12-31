@@ -1,59 +1,38 @@
 // NNEDI3 field interpolation in Slang: the prescreener / cubic kernel (k_nn_pre), the predictor (k_nn_pred) and the
 // predictor with the integer dot products on the tensor cores (k_nn_pred_mma), bit for bit with the CPU plugin (the float
-// steps and table lookups are described at the top of Sources/cuda/mvcuda_nnedi3.cu); the launcher is compiled without FMA
-// contraction, every fused multiply-add is an explicit fma_rn.
+// steps and table lookups are described at the top of Sources/cuda/mvcuda_nnedi3.cu); compiled with -fp-mode precise,
+// every fused multiply-add is an explicit fma_rn.
 //
 // Frames: one buffer each (first plane start) plus the plane offsets. The network's buffers come as the views the
 // kernels read (int16 weights as uint / uint4 words, scale / bias as float / float2). The two qualities' buffers are
 // separate parameters (q0 / q1). Group-shared data is kept in words; every word is written by one thread.
-// k_nn_pred_mma: the tensor core product is CUDA-only (mma_s8, an __intrinsic_asm helper); the other targets get the
-// same products from wave shuffles and byte dot products. SPIR-V also has the entry points k_nn_mma_*_cm: the products
-// as cooperative matrices (VK_KHR_cooperative_matrix, int8 16 x 8 x 32), the same int32 sums; the Vulkan backend runs
-// them instead of k_nn_mma_* on devices with that shape.
+// k_nn_pred_mma: the integer products of 16 x 32 x 8 int8 tiles (mma_s8s8 etc.) come from wave shuffles and byte dot
+// products. The entry points k_nn_mma_*_cm: the products as cooperative matrices (VK_KHR_cooperative_matrix, int8
+// 16 x 8 x 32), the same int32 sums; the Vulkan backend runs them instead of k_nn_mma_* on devices with that shape.
 
 import mvc_common;
 import mvc_pipe;
 
-#if defined(MVG_TAB_INDIRECT)
 // cooperative matrices of the _cm entry points (subgroup scope, 32 lanes): A = 16 pixels x 32 taps, B = 32 taps x 8
 // neurons, both int8; accumulator int32
 typealias NnMA = linalg::CoopMat<int8_t, MemoryScope.Subgroup, 16, 32, linalg::CoopMatMatrixUse.MatrixA>;
 typealias NnMB = linalg::CoopMat<int8_t, MemoryScope.Subgroup, 32, 8, linalg::CoopMatMatrixUse.MatrixB>;
 typealias NnMC = linalg::CoopMat<int32_t, MemoryScope.Subgroup, 16, 8, linalg::CoopMatMatrixUse.MatrixAccumulator>;
-#endif
 
 // ---- helpers -------------------------------------------------------------------------------------------------------
 float fma_rn(float a, float b, float c)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "__fmaf_rn($0, $1, $2)";
-    default:
-        return fma(a, b, c);
-    }
+    return fma(a, b, c);
 }
 
 // c + w.lo16 * v.byte0 + w.hi16 * v.byte1 / the same with bytes 2, 3 (int16 weights, unsigned bytes; int32 wrapping)
 int dp2a_lo(uint w, uint v, int c)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_dp2a_lo($0, $1, $2)";
-    default:
-        return c + ((int(w) << 16) >> 16) * int(v & 0xffu) + (int(w) >> 16) * int((v >> 8) & 0xffu);
-    }
+    return c + ((int(w) << 16) >> 16) * int(v & 0xffu) + (int(w) >> 16) * int((v >> 8) & 0xffu);
 }
 int dp2a_hi(uint w, uint v, int c)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_dp2a_hi($0, $1, $2)";
-    default:
-        return c + ((int(w) << 16) >> 16) * int((v >> 16) & 0xffu) + (int(w) >> 16) * int(v >> 24);
-    }
+    return c + ((int(w) << 16) >> 16) * int((v >> 16) & 0xffu) + (int(w) >> 16) * int(v >> 24);
 }
 // c + the 2 int16 products of w and v
 int dot_i16(uint w, uint v, int c)
@@ -109,43 +88,19 @@ int4 mma_emul(int4 c, uint4 a, uint b0, uint b1, bool sa, bool sb)
 }
 int4 mma_u8s8(int4 c, uint4 a, uint b0, uint b1)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_mma_s8<false, true>($0, $1, $2, $3)";
-    default:
-        return mma_emul(c, a, b0, b1, false, true);
-    }
+    return mma_emul(c, a, b0, b1, false, true);
 }
 int4 mma_u8u8(int4 c, uint4 a, uint b0, uint b1)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_mma_s8<false, false>($0, $1, $2, $3)";
-    default:
-        return mma_emul(c, a, b0, b1, false, false);
-    }
+    return mma_emul(c, a, b0, b1, false, false);
 }
 int4 mma_s8s8(int4 c, uint4 a, uint b0, uint b1)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_mma_s8<true, true>($0, $1, $2, $3)";
-    default:
-        return mma_emul(c, a, b0, b1, true, true);
-    }
+    return mma_emul(c, a, b0, b1, true, true);
 }
 int4 mma_s8u8(int4 c, uint4 a, uint b0, uint b1)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "mvc_mma_s8<true, false>($0, $1, $2, $3)";
-    default:
-        return mma_emul(c, a, b0, b1, true, false);
-    }
+    return mma_emul(c, a, b0, b1, true, false);
 }
 
 // the CPU's rcpps for x >= tiny normal positive: the mantissa from the table, the exponent mirrored
@@ -465,8 +420,7 @@ float pred_quality<T : IPix, S : INnSh>(int tid, RoBuf<uint4> w, RoBuf<float> sc
     return quality_end(rcp_tab, lw, lv, sd, mean, acc);
 }
 
-// the qualities in turn. CUDA: one copy of the quality code, the quality's buffers selected per round. Other targets
-// cannot select buffers at run time (SPIR-V): the two calls written out
+// the qualities in turn; buffers cannot be selected at run time: the two calls written out
 float pred_qualities<T : IPix, S : INnSh>(int tid, RoBuf<uint4> w_q0, RoBuf<float> sc_q0,
     RoBuf<float> bi_q0, RoBuf<uint4> w_q1, RoBuf<float> sc_q1, RoBuf<float> bi_q1,
     RoBuf<uint> rcp_tab, NnNet net, float istd, float sd, float mean)
@@ -562,7 +516,6 @@ void nn_pred<T : IPix, S : INnSh>(int tid, int bx, int nblocks, RoBuf<T> src, Rw
 // as the plugin's sums). In the accumulator layout lane (g, t) holds neurons 2t and 2t + 1 of every group of 8 for
 // pixels g and g + 8: the plugin's ymm lanes j & 7, visited in increasing j. W waves per group, each looping over its
 // own queue slices with wave barriers only (every wave has its own window, sized for its sample parts and k steps).
-#if defined(MVG_TAB_INDIRECT)
 interface IShw
 {
     static uint ld(int i);
@@ -598,20 +551,6 @@ struct NAME : IShw \
     static NnMB ldb(int i) { return NnMB.Load<linalg::CoopMatMatrixLayout.ColumnMajor>(NAME##_c, i, 8); } \
     static void stc(int i, NnMC m) { m.Store<linalg::CoopMatMatrixLayout.RowMajor>(NAME##_c, i, 8); } \
 }
-#else
-interface IShw
-{
-    static uint ld(int i);
-    static void st(int i, uint v);
-}
-#define NN_SHW(NAME, WORDS, CM) \
-groupshared uint NAME##_a[WORDS]; \
-struct NAME : IShw \
-{ \
-    static uint ld(int i) { return NAME##_a[i]; } \
-    static void st(int i, uint v) { NAME##_a[i] = v; } \
-}
-#endif
 // 16 rows of (KS * 32 + 16) / 4 words per sample part (16-bit: 4 waves)
 NN_SHW(Shw1_1, 16 * 12, 256)
 NN_SHW(Shw1_2, 16 * 20, 256)
@@ -626,11 +565,10 @@ NN_SHW(Shw2_4, 4 * 32 * 36, 4 * 256)
 NN_SHW(Shw2_6, 4 * 32 * 52, 4 * 256)
 NN_SHW(Shw2_9, 4 * 32 * 76, 4 * 256)
 
-// the byte-part dot products of lane (g, t) for neuron group jt, in the tensor core accumulator layout: ds / de[part][x]
-// for the softmax / elliott neuron of column 2t + (x & 1) and pixel g + 8 (x >> 1); parts: sample low bytes x weight
-// high bytes, low x low, then (16 bit) high x high, high x low. CUDA: m16n8k32 tensor core products of the A fragments
-// a. Other targets: plain byte dot products of the pixel's window rows (wave window at wo) with the weight words of
-// that column; the same int32 sums (wrapping integer adds do not depend on the order)
+// the byte-part dot products of lane (g, t) for neuron group jt, in this accumulator layout: ds / de[part][x] for the
+// softmax / elliott neuron of column 2t + (x & 1) and pixel g + 8 (x >> 1); parts: sample low bytes x weight high
+// bytes, low x low, then (16 bit) high x high, high x low. Plain byte dot products of the pixel's window rows (wave
+// window at wo) with the weight words of that column (wrapping integer adds do not depend on the order)
 void mma_sums<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS], int wo, RoBuf<uint4> wmma,
     int jt, out int4 ds[2 * NP], out int4 de[2 * NP])
 {
@@ -703,7 +641,6 @@ void mma_sums<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS], in
     }
 }
 
-#if defined(MVG_TAB_INDIRECT)
 // mma_sums as cooperative-matrix products (the _cm entry points): the full int32 dot products of neuron group jt
 // (softmax / elliott neuron of column 2t + (x & 1), pixel g + 8 (x >> 1)), the same values as mma_sums put together
 // (wrapping adds). Only signed x signed int8 products: the window holds the low sample bytes l as l' = l - 128 and the
@@ -789,7 +726,6 @@ void mma_sums_cm<let KS : int, let NP : int, S : IShw>(int lane, int wo, RoBuf<u
             ce = v;
     }
 }
-#endif
 
 float mma_quality<let KS : int, let NP : int, S : IShw, let COOP : bool>(int lane, uint4 a[2][KS], int wo,
     RoBuf<uint4> wmma,
@@ -800,22 +736,18 @@ float mma_quality<let KS : int, let NP : int, S : IShw, let COOP : bool>(int lan
     float lw00 = 0.0f, lw01 = 0.0f, lw10 = 0.0f, lw11 = 0.0f; // [pixel][column]
     float lv00 = 0.0f, lv01 = 0.0f, lv10 = 0.0f, lv11 = 0.0f;
     uint4 pf[2] = { uint4(0), uint4(0) }; // _cm: the first tiles
-#if defined(MVG_TAB_INDIRECT)
     if (COOP)
     {
         pf[0] = wmma[cm_tile(nns * 8 * KS, KS, 0, 0, 0, lane)];
         pf[1] = wmma[cm_tile(nns * 8 * KS, KS, 0, 1, 0, lane)];
     }
-#endif
     for (int jt = 0; jt < nns / 8; jt++)
     {
         // the full int32 sums (wrapping) of the softmax / elliott neurons, lane layout as ds / de
         int4 cs, ce;
-#if defined(MVG_TAB_INDIRECT)
         if (COOP)
             mma_sums_cm<KS, NP, S>(lane, wo, wmma, nns, jt, cp0, cp1, pf, cs, ce);
         else
-#endif
         {
             int4 ds[2 * NP], de[2 * NP];
             mma_sums<KS, NP, S>(lane, a, wo, wmma, jt, ds, de);
@@ -978,7 +910,7 @@ void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int, let COOP : bool>
                     cp1, acc);
             }
         default:
-            // no run-time buffer selection on the other targets (SPIR-V): the two calls written out
+            // no run-time buffer selection on SPIR-V: the two calls written out
             acc = mma_quality<KS, NP, S, COOP>(lane, a, wo, m_q0, sc_q0, bi_q0, rcp_tab, nns, istd0, istd1, sd_f, mean_f, cp0,
                 cp1, 0.0f);
             if (net.qual > 1)
@@ -1032,14 +964,10 @@ void NAME(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T>
         net, pl, off, queue, counts, cidx); \
 }
 
-// the entry points with the generic products, and (SPIR-V builds) the same with cooperative-matrix products
-#if defined(MVG_TAB_INDIRECT)
+// the entry points with the generic products, and the same with cooperative-matrix products
 #define NN_MMA_ENTRY(SUF, T, KS, NP, W) \
     NN_MMA_ENTRY_V(SUF, T, KS, NP, W, k_nn_mma_##SUF##_k##KS, false) \
     NN_MMA_ENTRY_V(SUF, T, KS, NP, W, k_nn_mma_##SUF##_k##KS##_cm, true)
-#else
-#define NN_MMA_ENTRY(SUF, T, KS, NP, W) NN_MMA_ENTRY_V(SUF, T, KS, NP, W, k_nn_mma_##SUF##_k##KS, false)
-#endif
 
 NN_PRE_ENTRY(u8, uint8_t)
 NN_PRE_ENTRY(u16, uint16_t)

@@ -5,8 +5,7 @@
 //
 // Launched by the host code of Sources/cuda/mvcuda_splat.cuh, mvcuda_splat_me.cuh, mvcuda_splat_mo.cuh and
 // mvcuda_splat_ctx.cuh (algorithm descriptions there and in splatfps/core). Exact variant:
-// float operations in source order, compiled without a * b + c contraction (the launcher's translation unit), exp
-// through double on CUDA, IEEE division and square root: bit-identical with the exact CPU path. Fast variant:
+// float operations in source order, compiled without a * b + c contraction, IEEE division and square root. Fast variant:
 // contraction, the single-precision exp, atomic splats in any order.
 // Planes are float32 with packed rows; a sub-range of a buffer is the buffer plus an element offset.
 
@@ -549,7 +548,7 @@ void ordered_group<let SM : int>(int j, uint k, StructuredBuffer<float> pic, int
     acc[ki] = s0; acc[an + ki] = s1; acc[2 * an + ki] = s2; acc[3 * an + ki] = s3;
 }
 
-// ---- the stable sort of k_keys' output by cell on the GPU (the Vulkan exact path; cub's radix sort on CUDA): a
+// ---- the stable sort of k_keys' output by cell on the GPU (the exact path): a
 // counting sort. key_out / idx_out get the source pixels grouped by cell in increasing key order and, within a cell,
 // in raster order (idx = the source pixel, as k_keys writes it): the order of a stable sort of (key, raster index).
 //   1. k_sc_count: per-cell counts (atomic) and the flags of the pixels without a cell (key none)
@@ -1830,25 +1829,17 @@ void KN(k_neg)(uint3 t : SV_DispatchThreadID, uniform StructuredBuffer<float> in
         outp[i] = -inp[i];
 }
 
-// fminf(c, v) for c > 0: v when v < c, else c (also for a NaN v); CUDA fminf, written out elsewhere (min() leaves the
-// NaN case open there)
+// fminf(c, v) for c > 0: v when v < c, else c (also for a NaN v); written out (min() leaves the NaN case open)
 float fmin_cap(float c, float v)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "fminf($0, $1)";
-    default:
-        return v < c ? v : c;
-    }
+    return v < c ? v : c;
 }
 
 // ---- pair-statistic sums: per row r of the window [y0, y1) x [x0, x1), the double sums of the capped match errors
 // of the forward field of P (rows[r]) and of the backward field of N (rows[n_rows + r]), added in column order as the
 // CPU does. One thread per sum (2 x n_rows threads: P rows, then N rows): each thread runs one dependent chain of
-// double adds, twice as many threads share the latency. rows holds the binary64 bits (2 words per value). SOFT: the
-// integer double addition also on CUDA (test entry k_tf_rows_s; every target without fp64 takes it anyway,
-// bit-identical, see mvc_wide.slang)
+// double adds, twice as many threads share the latency. rows holds the binary64 bits (2 words per value). The double
+// addition is the integer form of mvc_wide.slang; SOFT: in chunks of 8 columns (test entry k_tf_rows_s)
 uint2 tf_add<let SOFT : bool>(uint2 acc, float v)
 {
     if (SOFT)
@@ -1869,7 +1860,7 @@ void tf_rows_body<let SOFT : bool>(uint3 t, StructuredBuffer<float> fP, Structur
     uint2 acc = uint2(0u, 0u);
     if (!SOFT)
     {
-        // hardware double add: one plain loop (the CUDA compiler unrolls it 8 times with the loads issued together)
+        // one plain loop
         for (int x = x0; x < x1; x++)
             acc = tf_add<SOFT>(acc, fmin_cap(cap, ld_plain(f, o + x)));
     }

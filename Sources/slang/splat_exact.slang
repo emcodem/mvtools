@@ -1,5 +1,5 @@
-// SplatFps exact-variant kernels (entry names k_<name>_x): the shared kernel text with SPLAT_EXACT 1. The launcher's
-// translation unit is compiled without a * b + c contraction (-fmad=false).
+// SplatFps exact-variant kernels (entry names k_<name>_x): the shared kernel text with SPLAT_EXACT 1, compiled without
+// a * b + c contraction (-fp-mode precise).
 import mvc_common;
 
 #define SPLAT_EXACT 1

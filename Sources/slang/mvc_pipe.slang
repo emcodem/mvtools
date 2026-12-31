@@ -3,10 +3,8 @@
 
 import mvc_common;
 
-// PARAM_ARRAY_MIN: kernels take per-plane values as an array of structs indexed by the plane (group z). On CUDA such an
-// array (also an array inside a struct parameter) is read with indexed constant loads only when the parameter has more
-// than 128 bytes; a smaller one is copied to local memory first and selected field by field (several times slower).
-// Such parameters are padded to 144 bytes.
+// PARAM_ARRAY_MIN: kernels take per-plane values as an array of structs indexed by the plane (group z). Such
+// parameters are padded to 144 bytes (the host structs have the same layout).
 
 // a sample type: 8-bit samples (uint8_t) or 16-bit containers (uint16_t); Word4 holds 4 neighbouring samples (uint /
 // uint2), the element of a word view of a plane whose 4-sample groups start on 4-sample boundaries
@@ -158,48 +156,24 @@ uint ge_u8x4(uint a, uint b)
     return (ge >> 7) * 0xffu;
 }
 
-// per-byte / per-halfword unsigned max and min of two words (CUDA __vmaxu4 / __vminu4 / __vmaxu2 / __vminu2)
+// per-byte / per-halfword unsigned max and min of two words
 public uint vmax_u8x4(uint a, uint b)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "__vmaxu4($0, $1)";
-    default:
-        const uint m = ge_u8x4(a, b);
-        return (a & m) | (b & ~m);
-    }
+    const uint m = ge_u8x4(a, b);
+    return (a & m) | (b & ~m);
 }
 public uint vmin_u8x4(uint a, uint b)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "__vminu4($0, $1)";
-    default:
-        const uint m = ge_u8x4(a, b);
-        return (b & m) | (a & ~m);
-    }
+    const uint m = ge_u8x4(a, b);
+    return (b & m) | (a & ~m);
 }
 public uint vmax_u16x2(uint a, uint b)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "__vmaxu2($0, $1)";
-    default:
-        return max(a & 0xffffu, b & 0xffffu) | (max(a >> 16, b >> 16) << 16);
-    }
+    return max(a & 0xffffu, b & 0xffffu) | (max(a >> 16, b >> 16) << 16);
 }
 public uint vmin_u16x2(uint a, uint b)
 {
-    __target_switch
-    {
-    case cuda:
-        __intrinsic_asm "__vminu2($0, $1)";
-    default:
-        return min(a & 0xffffu, b & 0xffffu) | (min(a >> 16, b >> 16) << 16);
-    }
+    return min(a & 0xffffu, b & 0xffffu) | (min(a >> 16, b >> 16) << 16);
 }
 
 // i / n and i % n for 0 <= i < 2^20, n > 0 with rn = 1.0f / n: the float quotient of i + 0.5 is at least 0.5 / n away
@@ -211,13 +185,11 @@ public int div_rc(int i, int n, float rn, out int rem)
     return q;
 }
 
-// float to int, round to nearest even (CUDA __float2int_rn)
+// float to int, round to nearest even
 public int f2i_rn(float x)
 {
     __target_switch
     {
-    case cuda:
-        __intrinsic_asm "__float2int_rn($0)";
     case spirv:
         // RoundEven is exact (a whole number), so the conversion only truncates it
         return int(spirv_asm { result:$$float = OpExtInst glsl450 RoundEven $x });

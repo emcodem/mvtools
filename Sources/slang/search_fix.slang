@@ -39,15 +39,12 @@ struct FixArgs
 };
 
 // the sub-pel planes of the reference as 4-byte / 8-byte words, and the source planes: buffer tables (mvc_common
-// BufTab; the host passes them with mvg::Args::tab), read element by element through .ld(k, i) (on CUDA the same code
-// as a buffer parameter; on the other targets a table holds device addresses only)
+// BufTab; the host passes them with mvg::Args::tab), read element by element through .ld(k, i) (a table holds device
+// addresses only)
 typealias RefTab32<let N : int> = BufTab<uint, N>;
 typealias RefTab64<let N : int> = BufTab<uint2, N>;
 
-// one entry of a table as a buffer handle, taken once and then indexed (TabEntry.ld): on CUDA the entry's device
-// pointer (as before: reading every element through BufTab.ld on a table that a checker struct holds by value made the
-// CUDA compiler copy the whole table to local memory at each load); on the other targets the entry's device address
-#if defined(MVG_TAB_INDIRECT)
+// one entry of a table as a buffer handle, taken once and then indexed (TabEntry.ld): the entry's device address
 struct TabEntry<T>
 {
     T *q;
@@ -60,28 +57,12 @@ TabEntry<T> tab_entry<T, let N : int>(BufTab<T, N> t, int k)
     e.q = bit_cast<T *>(t.p[k]);
     return e;
 }
-#else
-struct TabEntry<T>
-{
-    StructuredBuffer<T> b;
-    T ld(int i) { return b[i]; }
-};
-[ForceInline]
-TabEntry<T> tab_entry<T, let N : int>(BufTab<T, N> t, int k)
-{
-    TabEntry<T> e;
-    e.b = t.p[k];
-    return e;
-}
-#endif
 
 groupshared FixArgs s_lv; // the values of the current level (general plans)
-#if defined(MVG_TAB_INDIRECT)
 groupshared uint2 s_rtab16[16]; // the 16 reference sub-plane addresses of k_sfix16_u8 (fix_kernel)
 // 1: those kernels read the sub-plane address from s_rtab16 and the four words through one base pointer (-2 % on NVIDIA
 // GPUs); 0: from the table in global memory (Intel: +3.5 % with s_rtab16). Set by the backend per vendor.
 [vk::constant_id(1)] const int SFIX_TAB16 = 0;
-#endif
 
 static const int THREADS = 256;    // 8 waves
 static const int NL_MAX = 1024;    // longest row whose nLambda values are computed ahead (s_nl)
@@ -409,7 +390,6 @@ int eval16<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR
     uint sum = 0;
     if (PB == 1)
     {
-#if defined(MVG_TAB_INDIRECT)
         uint w0, w1, w2, w3;
         if (NR == 16 && SFIX_TAB16 != 0)
         {
@@ -424,10 +404,6 @@ int eval16<let PB : int, let NR : int>(FixArgs a, RefTab32<NR> rw32, RefTab64<NR
             const TabEntry<uint> R = tab_entry(rw32, rb + sub);
             w0 = R.ld(b), w1 = R.ld(b + 1), w2 = R.ld(b + sw), w3 = R.ld(b + sw + 1);
         }
-#else
-        const TabEntry<uint> R = tab_entry(rw32, rb + sub);
-        const uint w0 = R.ld(b), w1 = R.ld(b + 1), w2 = R.ld(b + sw), w3 = R.ld(b + sw + 1);
-#endif
         const uint sh = uint(8 * (off & 3));
         const int q = sbase + rg * 4 + cg;
         sum = sad_u8x4(funnel_r(w0, w1, sh), src16_ld<PB>(q));
@@ -467,7 +443,7 @@ int plane_sample<let PB : int>(TabEntry<uint> r, int e)
 }
 
 // sample e of plane k of a table of word views
-[ForceInline] // (a table argument of an out-of-line call is copied to local memory on CUDA)
+[ForceInline]
 int tab_sample<let PB : int, let N : int>(BufTab<uint, N> t, int k, int e)
 {
     if (PB == 1)
@@ -535,7 +511,7 @@ uint src_word_g<let PB : int, let NS : int>(FixArgs a, BufTab<uint, NS> sw, int 
 // word i of the source block of block (bx, by) when every row starts on a word (bs_x and cw multiples of 4 / PB samples):
 // pl / rel = the plane of the word and its sample offset from the block origin in that plane (the same for every block,
 // made once per thread by src_word_place); plane rows 4-byte aligned (async_src): one word load, else from samples
-[ForceInline] // (a table argument of an out-of-line call is copied to local memory on CUDA)
+[ForceInline]
 uint src_word_f<let PB : int, let NS : int>(FixArgs a, BufTab<uint, NS> sw, int sb, int pl, int rel, int bx,
     int by)
 {
@@ -791,7 +767,7 @@ int eval_ev<let EV : int, let PB : int, B : ISrcBuf, let NR : int>(FixArgs a, Re
 }
 
 // word i of the 16x16 source block (bx, by) (plane rows 4-byte aligned: word loads; else assembled from samples)
-[ForceInline] // (a table argument of an out-of-line call is copied to local memory on CUDA)
+[ForceInline]
 uint src_word<T : IInteger, let PB : int, let NS : int>(FixArgs a, BufTab<T, NS> st, BufTab<uint, NS> sw, int sb, int i,
     int bx, int by)
 {
@@ -1172,21 +1148,10 @@ groupshared RefTab64<48> s_gr64;
 [ForceInline]
 void gr_store<let NR : int>(RefTab32<NR> t32, RefTab64<NR> t64)
 {
-#if defined(MVG_TAB_INDIRECT)
     s_gr32.n = t32.n;
     s_gr32.p = t32.p;
     s_gr64.n = t64.n;
     s_gr64.p = t64.p;
-#else
-    s_gr32.n = t32.n;
-    s_gr64.n = t64.n;
-    [ForceUnroll]
-    for (int k = 0; k < 48; k++)
-    {
-        s_gr32.p[k] = t32.p[k < NR ? k : 0];
-        s_gr64.p[k] = t64.p[k < NR ? k : 0];
-    }
-#endif
 }
 
 struct GenChecker<let PB : int, let EV : int, B : ISrcBuf, let NR : int> : ISearchChecker
@@ -3095,7 +3060,6 @@ void fix_kernel<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrc
         }
         GroupMemoryBarrierWithGroupSync();
     }
-#if defined(MVG_TAB_INDIRECT)
     if (PB == 1 && NR == 16 && SFIX_TAB16 != 0)
     {
         // eval16 reads the sub-plane address from group-shared memory instead of with a dependent global load
@@ -3103,7 +3067,6 @@ void fix_kernel<T : IInteger, let PB : int, let WF : int, let EV : int, B : ISrc
             s_rtab16[tid] = rw32.p[tid];
         GroupMemoryBarrierWithGroupSync();
     }
-#endif
     if (WF != 1)
     {
         fix_slice<T, PB, WF, EV, B, NR, G, NS>(tid, slice, a, st, sw, rw32, rw64, pay, glob, freq);
@@ -3153,14 +3116,12 @@ void k_glob_interp_s(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, unif
     pay[a.vec_off + 3 * index + 2] = v.sad;
 }
 
-#if defined(MVG_TAB_INDIRECT)
-// SPIR-V / Metal: unused group-shared memory for k_sfix16_u8. The Vulkan driver of NVIDIA GPUs then gives the kernel
-// 122 instead of 64 registers (as __launch_bounds__(256, 1) does on CUDA): -3.5 % kernel time, same results. Intel
+// unused group-shared memory for k_sfix16_u8. The Vulkan driver of NVIDIA GPUs then gives the kernel
+// 122 instead of 64 registers: -3.5 % kernel time, same results. Intel
 // loses 35 % with it (less shared memory per sub-slice), so the length is a specialization constant that the backend
 // sets per vendor (SFIX_PAD_N words; 1 = no padding).
 [vk::constant_id(0)] const int SFIX_PAD_N = 1;
 groupshared uint s_sfix_pad[SFIX_PAD_N];
-#endif
 // one group of 8 waves per slice (grid = n_slices); rw64: the same planes as rw32 (8-bit: unused)
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -3169,16 +3130,12 @@ void k_sfix16_u8(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
     uniform RefTab64<16> rw64, uniform RWStructuredBuffer<int> pay, uniform RWStructuredBuffer<int> glob,
     uniform RWStructuredBuffer<int> freq)
 {
-#if defined(MVG_TAB_INDIRECT)
     if (gtid.x == 0)
         s_sfix_pad[0] = gtid.x;
-#endif
     fix_kernel<uint, 1, 0, 1, SrcS>(int(gtid.x), int(gid.x), a, src0w, src0w, rw32, rw64, pay, glob,
         freq);
-#if defined(MVG_TAB_INDIRECT)
     if (a.n_slices < 0) // never: keeps the padding alive
         pay[0] = int(s_sfix_pad[SFIX_PAD_N - 1]);
-#endif
 }
 
 [shader("compute")]

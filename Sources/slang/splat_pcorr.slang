@@ -2,8 +2,8 @@
 // blocks, mixed-radix float FFT passes, normalised cross power, inverse transform, highest peaks, per-pixel candidate
 // fields) and the whole-picture correlation, launched by Sources/cuda/mvcuda_splat_mo.cuh (exact variant) through
 // mvcuda_splatpc_slang.cu: the same operations in the same order as splatfps/core/splat_pcorr.cpp, bit-identical with
-// the exact CPU path on CUDA, where the launcher's translation unit is compiled without a * b + c contraction. Both
-// SplatFps variants use these kernels.
+// the exact CPU path (the exact variant is compiled without a * b + c contraction). Both SplatFps variants use these
+// kernels.
 //
 // FFT: radix-8 / 4 / 2 passes (pocketfft's pass structure), one line per group of L lines in group-shared memory,
 // ping-pong between two halves, the work items of a pass spread over the threads.
@@ -297,8 +297,7 @@ void mean_body<let NT : int, let CAP : int>(uint3 gt, uint3 gid, StructuredBuffe
     const int tid = int(gt.x);
     for (int yy = tid; yy < S; yy += NT)
     {
-        // signed indices: nvcc walks both rows with one pointer each and immediate offsets (unsigned ones need a
-        // separate address computation per load); chunks of 16 issue their loads together (the sums stay in order);
+        // signed indices; chunks of 16 issue their loads together (the sums stay in order);
         // plain loads (ld_plain): one thread per row, latency-bound
         const int row = (y0 + yy) * pw + x0;
         const float wy = win[yy];
