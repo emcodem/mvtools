@@ -515,10 +515,19 @@ namespace
     std::mutex mu_;
     std::map<int, MvCudaTokenHeader> tok_; // the device frames of the normal source frames uploaded, so each is made once
 
-    // making an evicted built frame again is not implemented: the consumer reports an error
-    static int regen_built(void *, int, void *, MvCudaTokenHeader *)
+    // the registry asks for a built frame it evicted: output frame k again
+    static int regen_built(void *user, int k, void *env, MvCudaTokenHeader *out)
     {
-      return -2;
+      CudaSplatFps *self = static_cast<CudaSplatFps *>(user);
+      try
+      {
+        std::lock_guard<std::mutex> lock(self->mu_);
+        return self->remake(k, static_cast<IScriptEnvironment *>(env), *out);
+      }
+      catch (...)
+      {
+        return -2;
+      }
     }
 
     // the registry asks for an uploaded source frame it evicted
@@ -633,13 +642,16 @@ namespace
     }
 
     // source picture q into the context: a GPU frame as it is, a normal frame by way of a registered device frame,
-    // which copy frames of q then use
-    void ensure_source(int q, IScriptEnvironment *env)
+    // which copy frames of q then use. direct (regeneration): the frame comes from the child, past the held frames
+    // of the running window, and a normal frame is not registered.
+    void ensure_source(int q, IScriptEnvironment *env, bool direct = false)
     {
       SplatLib &lib = SplatLib::get();
       if (lib.splat_ctx_has_source(ctx_, q))
         return;
-      PVideoFrame f = src_frame(q, env);
+      PVideoFrame f = direct ? child->GetFrame(q, env) : src_frame(q, env);
+      if (direct)
+        check_siting(f, fmt_, q, env, name_);
       MvCudaTokenHeader h;
       if (input_token(f, q, h, env))
       {
@@ -667,20 +679,23 @@ namespace
         const void *ptr[3];
         int pitch[3];
         planes_of(f, ptr, pitch);
-        rc = lib.splat_ctx_source_frame(ctx_, q, ptr, pitch, src_producer_, q, &h);
-        if (!rc)
+        rc = lib.splat_ctx_source_frame(ctx_, q, ptr, pitch, src_producer_, q, direct ? nullptr : &h);
+        if (!rc && !direct)
           keep_token(q, h);
       }
       if (rc)
         env->ThrowError("CudaSplatFps: %s error while uploading source frame %d", dynlib::gpu_lib_name, q);
     }
 
-    // the fields of picture c on the device from the candidate clip (sources c-1 .. c+1 must be there)
-    void cand_fields(int c, IScriptEnvironment *env)
+    // the fields of picture c on the device from the candidate clip, with the sources c-1 .. c+1 they are made from
+    // (a frame made again far from here can have dropped them)
+    void cand_fields(int c, IScriptEnvironment *env, bool direct = false)
     {
       SplatLib &lib = SplatLib::get();
       if (lib.splat_ctx_has_fields(ctx_, c))
         return;
+      for (int q = std::max(0, c - 1); q <= c + 1; q++)
+        ensure_source(q, env, direct);
       PVideoFrame f = vectors_->GetFrame(c, env);
       const CandInfo ci = cand_info(f, c, env);
       if (!ci.fwd)
@@ -724,6 +739,44 @@ namespace
       const int rc = lib.splat_ctx_frame_start(ctx_, e.p, (double)e.dnum / (double)e.dden, strength_, nullptr);
       if (rc)
         env->ThrowError("CudaSplatFps: %s error %d while building frame %d", dynlib::gpu_lib_name, rc, e.k);
+    }
+
+    // output frame k again, on the thread of the consumer that found it evicted: built with its sources straight from
+    // the child, outside the started queue and without moving the held window (the frames started ahead stay and are
+    // finished by the next GetFrame, which brings dropped sources back). A scene cut or copy frame is the source
+    // frame's GPU frame.
+    int remake(int k, IScriptEnvironment *env, MvCudaTokenHeader &out)
+    {
+      if (k < 0 || k >= (int)plan_.size())
+        return -4;
+      SplatLib &lib = SplatLib::get();
+      const PlanEntry &e = plan_[k];
+      int q = copy_source(e);
+      if (q < 0)
+      {
+        for (int s = std::max(0, e.p - 1); s <= e.p + 2; s++)
+          ensure_source(s, env, true);
+        if (vectors_)
+        {
+          cand_fields(e.p, env, true);
+          cand_fields(e.p + 1, env, true);
+        }
+        const int rc = lib.splat_ctx_frame_token(ctx_, e.p, (double)e.dnum / (double)e.dden, strength_, producer_, k, &out);
+        if (gpuin::log_enabled())
+          std::fprintf(stderr, "%s: output frame %d built again, rc=%d\n", lib.who, k, rc);
+        if (rc != 1 && rc != 2)
+          return rc;
+        q = e.p + rc - 1;
+      }
+      const PVideoFrame f = child->GetFrame(q, env);
+      MvCudaTokenHeader h;
+      if (!input_token(f, q, h, env))
+        return gpuin::upload_frame(f, vi, dev_fmt_, src_producer_, q, out);
+      if (lib.token_pin(h.token))
+        return h.producer ? lib.token_remake(h.producer, h.frame, env, env_id_, &out) : MVCUDA_TOKEN_GONE;
+      lib.token_unpin(h.token);
+      out = h;
+      return 0;
     }
 
     std::deque<int> started_; // output frames started on the device and not finished yet, oldest first (at most 2)
