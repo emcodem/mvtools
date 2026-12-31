@@ -1822,6 +1822,39 @@ bool vi_zconvert(const std::vector<AVSValue> &a, VideoInfo &vi, std::string &err
   return true;
 }
 
+// AviSynth+ SeparateFields and Weave (field.cpp)
+bool vi_separate_fields(const std::vector<AVSValue> &a, VideoInfo &vi, std::string &err)
+{
+  vi = a[0].AsClip()->GetVideoInfo();
+  if (vi.IsFieldBased())
+    return err = "SeparateFields: SeparateFields should be applied on frame-based material: use AssumeFrameBased() "
+                 "beforehand",
+           false;
+  if (vi.height & 1)
+    return err = "SeparateFields: height must be even", false;
+  if (vi.Is420() && vi.height & 3)
+    return err = "SeparateFields: YUV420 height must be multiple of 4", false;
+  vi.height >>= 1;
+  vi.MulDivFPS(2, 1);
+  vi.num_frames *= 2;
+  if (vi.num_frames < 0)
+    return err = "SeparateFields: Maximum number of frames exceeded.", false;
+  vi.SetFieldBased(true);
+  return true;
+}
+
+bool vi_weave(const std::vector<AVSValue> &a, VideoInfo &vi, std::string &err)
+{
+  vi = a[0].AsClip()->GetVideoInfo();
+  if (!vi.IsFieldBased())
+    return err = "Weave: Weave should be applied on field-based material: use AssumeFieldBased() beforehand", false;
+  vi.height *= 2;
+  vi.SetFieldBased(false);
+  vi.MulDivFPS(1, 2);
+  vi.num_frames = (vi.num_frames + 1) / 2;
+  return true;
+}
+
 // AviSynth+ resizers (resample.cpp, FilteredResizeH / V): the target size, with their size checks
 bool vi_resize(const std::vector<AVSValue> &a, VideoInfo &vi, std::string &err)
 {
@@ -2148,6 +2181,8 @@ const std::vector<StandInSpec> &stand_in_specs()
         "keep_center", "placement"},
        vi_resize, nullptr, ""},
       {"removegrain", {"clip", "mode", "modeu", "modev", "planar"}, vi_first, nullptr, ""},
+      {"separatefields", {"clip"}, vi_separate_fields, nullptr, ""},
+      {"weave", {"clip"}, vi_weave, nullptr, ""},
       {"nnedi3",
        {"clip", "field", "dh", "y", "u", "v", "nsize", "nns", "qual", "etype", "pscrn", "threads", "opt", "fapprox"},
        vi_nnedi3, nullptr, ""},

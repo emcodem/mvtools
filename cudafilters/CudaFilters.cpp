@@ -244,6 +244,8 @@ AVSValue __cdecl Create_CudaNVOFAnalyse(AVSValue args, void *, IScriptEnvironmen
 AVSValue __cdecl Create_CudaNVOFAvailable(AVSValue args, void *, IScriptEnvironment *env);
 AVSValue __cdecl Create_CudaExtractY(AVSValue args, void *, IScriptEnvironment *env); // CudaPlanes.cpp
 AVSValue __cdecl Create_CudaCombinePlanes(AVSValue args, void *, IScriptEnvironment *env);
+AVSValue __cdecl Create_CudaSeparateFields(AVSValue args, void *, IScriptEnvironment *env); // CudaFields.cpp
+AVSValue __cdecl Create_CudaWeave(AVSValue args, void *, IScriptEnvironment *env);
 
 const AVS_Linkage *AVS_linkage = 0;
 
@@ -278,6 +280,8 @@ extern "C" __declspec(dllexport) const char *__stdcall AvisynthPluginInit3(IScri
   env->AddFunction("CudaNVOFAnalyse", "c[isb]b[delta]i[blksize]i[blksizeV]i[overlap]i[overlapV]i[pel]i[hpad]i[vpad]i[chroma]b[preset]i[sessions]i[session_wait]f", Create_CudaNVOFAnalyse, 0);
   env->AddFunction("CudaNVOFAvailable", "", Create_CudaNVOFAvailable, 0);
   env->AddFunction("CudaExtractY", "c", Create_CudaExtractY, 0);
+  env->AddFunction("CudaSeparateFields", "c", Create_CudaSeparateFields, 0);
+  env->AddFunction("CudaWeave", "c", Create_CudaWeave, 0);
   env->AddFunction("CudaCombinePlanes", "c[clip2]c[clip3]c[planes]s[source_planes]s[pixel_type]s[sample_clip]c", Create_CudaCombinePlanes, 0);
   env->AddFunction("CudaAddBorders", "ciiii[color]i[color_yuv]i[resample]s[param1]f[param2]f[param3]f[r]i", Create_CudaAddBorders, 0);
   env->AddFunction("Cudaz_ConvertFormat", "c[width]i[height]i[pixel_type]s[colorspace_op]s[chromaloc_op]s[interlaced]b"

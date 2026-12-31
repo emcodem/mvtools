@@ -456,6 +456,13 @@ namespace gpuin
       forget_keys();
     }
 
+    // the same for a filter that takes every planar format of the registry (make_any_format: also RGB and float)
+    void set_any(const PClip &c, IScriptEnvironment *env)
+    {
+      set(c, env);
+      fmt_ok = make_any_format(c->GetVideoInfo(), fmt);
+    }
+
     // the same for a clip whose frames hold a picture of width x height inside a border (a super clip: a token frame's
     // header is at the picture's position). chroma false: only the picture's luma is uploaded
     void set_padded(const PClip &c, int width, int height, int hpad, int vpad, bool chroma,

@@ -2,6 +2,7 @@
 // LRU eviction, host upload / download, and the producer table used to make an evicted frame again.
 
 #include "mvcuda_internal.h"
+#include "mvcuda_fields_slang.h"
 
 #include <atomic>
 #include <chrono>
@@ -1798,6 +1799,53 @@ extern "C" int mvcuda_frame_planes(const unsigned long long *in_tokens, int n_in
   mvc::pipe_submit([cp, np](cudaStream_t st) {
     for (int p = 0; p < np; p++)
       cudaMemcpyAsync(cp[p].d, cp[p].s, cp[p].bytes, cudaMemcpyDeviceToDevice, st);
+  });
+  mvc::frame_put(dst, producer, frame, *out);
+  return 0;
+}
+
+extern "C" int mvcuda_frame_fields(const unsigned long long *in_tokens, int n_in, int first_row,
+  const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out)
+{
+  if (!in_tokens || n_in < 1 || n_in > 2 || (first_row != 0 && first_row != 1) || !out_fmt || !out)
+    return -4;
+  if (!mvc::use_device())
+    return -1;
+  std::shared_ptr<mvc::DevFrame> in[2];
+  for (int i = 0; i < n_in; i++)
+  {
+    in[i] = mvc::frame_get(in_tokens[i]);
+    if (!in[i])
+      return MVCUDA_TOKEN_GONE;
+    if (in[i]->f.planes != out_fmt->planes || out_fmt->planes > 3 || in[i]->f.bytes_per_sample != out_fmt->bytes_per_sample
+      || in[i]->f.bits_per_sample != out_fmt->bits_per_sample)
+      return -4;
+  }
+  auto dst = mvc::frame_alloc(*out_fmt);
+  if (!dst)
+    return -4;
+  mvc_slang_fd::FdCopy c[6] = {};
+  int n = 0;
+  unsigned char *const dbase = (unsigned char *)dst->plane[0]; // one buffer for all planes of a frame
+  const unsigned char *const base[2] = { (const unsigned char *)in[0]->plane[0], (const unsigned char *)in[n_in - 1]->plane[0] };
+  for (int p = 0; p < out_fmt->planes; p++)
+  {
+    const int pitch = (int)dst->pitch[p]; // planes are packed: a row is pitch bytes
+    const int d = (int)((unsigned char *)dst->plane[p] - dbase);
+    for (int i = 0; i < n_in; i++)
+    {
+      const mvc::DevFrame &s = *in[i];
+      if (s.pitch[p] != dst->pitch[p] || (n_in == 1 ? s.h[p] != 2 * dst->h[p] : 2 * s.h[p] != dst->h[p]))
+        return -4;
+      const int src = (int)((const unsigned char *)s.plane[p] - base[i]);
+      if (n_in == 1)
+        c[n++] = { d, src + first_row * pitch, pitch, 2 * pitch, pitch, dst->h[p], i, 0 };
+      else
+        c[n++] = { d + (i ^ first_row) * pitch, src, 2 * pitch, pitch, pitch, s.h[p], i, 0 };
+    }
+  }
+  mvc::pipe_submit([=](cudaStream_t st) {
+    mvc_slang_fd::rows(dbase, base[0], base[1], c, n, st); // Sources/slang/fields.slang
   });
   mvc::frame_put(dst, producer, frame, *out);
   return 0;

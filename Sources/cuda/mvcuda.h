@@ -536,6 +536,15 @@ MVCUDA_API int mvcuda_convert_chroma(unsigned long long program, int row_step, u
 // the input was evicted.
 MVCUDA_API int mvcuda_add_borders(unsigned long long in_token, int left, int top, const MvCudaFrameFormat *out_fmt,
   const unsigned fill[3], unsigned long long producer, int frame, MvCudaTokenHeader *out);
+// ---- fields of device frames (API 50): AviSynth+ SeparateFields / Weave -------------------------------------------------
+// A new device frame of format out_fmt from the rows of the frames in_tokens, for every plane (row y, first_row 0 or 1):
+// n_in 1: out row y = row 2 * y + first_row of the frame (one field; out is half as high);
+// n_in 2: out row 2 * y + first_row = row y of in_tokens[0], out row 2 * y + 1 - first_row = row y of in_tokens[1] (two
+// fields woven; out is twice as high).
+// Planar device formats of up to 3 planes; widths, planes, bytes and bits per sample as out_fmt's. One kernel dispatch
+// queued on the pipeline stream (Sources/slang/fields.slang). Returns and token as mvcuda_frame_planes.
+MVCUDA_API int mvcuda_frame_fields(const unsigned long long *in_tokens, int n_in, int first_row,
+  const MvCudaFrameFormat *out_fmt, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 
 // ---- MFlowFps on device frames (see mvcuda_flow.cpp) --------------------------------------------------------------------
 // Renders one interpolated frame (MFlowFps mask=2 path) on the GPU. The left and the right picture are device frames
