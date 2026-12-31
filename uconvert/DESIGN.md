@@ -168,8 +168,9 @@ halfup 42.7 / 49.0 / 46.5 dB, stock 42.6 / 48.6 / 46.5 dB, alch 37.6 / 40.8 / 43
 
 - GPU chain frames: QTGMC (`QTGMC_gpu_out_tokens`, not with alpha), the Cuda resizers and CudaSplatFps keep the
   pictures on the GPU as token frames, and so do the borders (`CudaAddBorders`) and the interlace step (4:2:0 by way of
-  `Cudaz_ConvertFormat`), up to the next stage that reads normal frames: the change of
-  a float clip back to float, the interlace step of 14-bit, float and greyscale clips, the output. There a
+  `Cudaz_ConvertFormat`), up to the next stage that reads normal frames: the scaling
+  of float clips, the interlace step of greyscale and float 4:2:0 clips, the output. 14-bit and float clips change their
+  bit depth with `CudaConvertBits`. There a
   `CudaDownload()` is inserted; with alpha or greyscale the frame-rate conversion starts and ends on normal frames.
 - The GPU chain stops with an error when no usable NVIDIA GPU is found. Single stages without a GPU path for a format
   (e.g. greyscale or alpha in QTGMC) run on the CPU with the same result (`cuda_cpu_fallback`).

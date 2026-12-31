@@ -118,7 +118,7 @@ DTL_COMMENTS_TODO.md.
   MEus's LanczosResize, temporal=true (MAnalyse), pscrn 0 / 1 (NNEDI3).
 - MMask, MFlowBlur, MBlockFps on the GPU (judged not worth it: 3-15 % of CPU time); float samples, `divide`, `dct`,
   `temporal`, `outfile`, fieldShift != 0, other rfilter / sharp values.
-- GPU format conversion: `CudaConvertToYUV420 / 422 / 444` (and `ConvertBits`) on token frames, built on the
+- GPU format conversion: `CudaConvertToYUV420 / 422 / 444` on token frames, built on the
   `Cuda*Resize` kernels (chroma planes only, AviSynth+ default chroma resampler and placement, bit-exact goal). Today
   every format change between GPU filters is a download, the CPU built-in, and an upload.
 - CudaConvolution: interlaced output from 4:2:0 (field chroma siting); not needed for now (user 2026-12-08); today
@@ -158,7 +158,7 @@ Speed steps: todo_performance.md.
   a fixed `MVCUDA_CACHE_MB` of 8100).
 - UConvert, interlaced 4:2:0 input: behind QTGMC the chroma sits about 0.3 frame lines too high in both output frames (measured
   with a vertical chroma ramp; constant, no flicker). QTGMC treats the chroma fields like luma fields.
-- CPU steps left in UConvert's GPU chain: 14-bit and float clips (ConvertBits), greyscale, alpha. QTGMC stages above 10 bit
+- CPU steps left in UConvert's GPU chain: float scaling, float 4:2:0 interlaced output, greyscale, alpha. QTGMC stages above 10 bit
   (CudaNNEDI3, shimmer fix, CudaLutxy, CudaQtgmcSharpLimit, CudaQtgmcAddNoise) run on the CPU.
 - UHD UConvert with `threads=4` collapses in speed: the host frame cache of 40 frames per thread is too small.
 

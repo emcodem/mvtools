@@ -8,10 +8,13 @@ Change log
     reader.
   - Mod: AviSynth+: CudaDownload returns the unchanged source frames of CudaSplatFps without a copy.
   - Add: cudafilters: CudaAddBorders, CudaSeparateFields, CudaWeave (AviSynth+ filters on GPU frames) and Cudaz_ConvertFormat
-    (avsresize's z_ConvertFormat: 4:2:0 <-> 4:2:2, 8 to 16 bit). Same output as the CPU filters.
-  - Mod: UConvert: borders, frame-rate conversion and the interlace step stay on the GPU, with one download at the end (8 to
-    12 and 16 bit without alpha). RTX 5090, 10 bit, fps before -> now: 1440x1080i 4:2:0 to 1920x1080i 181 -> 479,
-    2880x2160i 4:2:0 to 3840x2160i 52 -> 232, 1080i29.97 to 1080i25 121 -> 238, 2160i29.97 to 2160i25 34 -> 101.
+    (avsresize's z_ConvertFormat: 4:2:0 <-> 4:2:2 and bit depth, 8 to 16 bit). Same output as the CPU filters.
+  - Add: cudafilters: CudaConvertBits (AviSynth+ ConvertBits on GPU frames, 8 to 16 bit and float, both ranges, ordered
+    dither). Same output as ConvertBits except the cases listed in Documentation/gpu.md.
+  - Mod: UConvert: borders, frame-rate conversion and the interlace step stay on the GPU, with one download at the end (YUV
+    and RGB without alpha; float only in part). RTX 5090, 10 bit, fps before -> now: 1440x1080i 4:2:0 to 1920x1080i 181 -> 479,
+    2880x2160i 4:2:0 to 3840x2160i 52 -> 232, 1080i29.97 to 1080i25 121 -> 238, 2160i29.97 to 2160i25 34 -> 101. 14 bit, 1080p50
+    to 1080i25: 4:2:0 206 -> 757, 4:2:2 273 -> 574.
   - Fix: UConvert: the chroma of interlaced 4:2:0 output sat about half a frame line too low in the top field and too high in
     the bottom field; it now has the positions of interlaced 4:2:0 video. The output of these conversions changes.
   - Mod: UConvert / UConvertClip: the option frc_8bit is removed. Deinterlacing and frame-rate conversion always run at

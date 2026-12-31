@@ -617,6 +617,7 @@ gpu.set_output()
 | `CudaExtractY(clip)` | `ExtractY` | | planar Y / YUV |
 | `CudaCombinePlanes(clip, clip clip2, clip clip3, string planes, string source_planes, string pixel_type, clip sample_clip)` | `CombinePlanes` | as CombinePlanes; `clip2` / `clip3` optional (pass `planes` and the rest by name) | planar Y / YUV inputs and output, every output plane named in `planes` (e.g. Y of a Y clip + U, V of a YUV clip); no alpha |
 | `CudaAddBorders(clip, int left, int top, int right, int bottom, int color, int color_yuv, string resample, float param1, float param2, float param3, int r)` | `AddBorders` | as AddBorders (`color` 0, `r` 0) | planar Y / YUV / RGB without alpha, also 32-bit float; `r` = 0 |
+| `CudaConvertBits(clip, int bits, bool truerange, int dither, int dither_bits, bool fulls, bool fulld)` | `ConvertBits` | as ConvertBits | planar Y / YUV / RGB without alpha, 8 to 16 bit and 32-bit float, both ranges, ordered dither (`dither` -1, 0); see below |
 | `CudaSeparateFields(clip)`, `CudaWeave(clip)` | `SeparateFields`, `Weave` | | planar Y / YUV / RGB without alpha, also 32-bit float |
 | `CudaGaussResize(clip, int width, int height, float src_left, float src_top, float src_width, float src_height, float p, float b, float s, int force, bool keep_center, string placement)` | `GaussResize` | `src_left`/`src_top` 0, `src_width`/`src_height` = source size, `p` 30, `b` 2, `s` 4, `force` 0, `keep_center` true, `placement` "auto" | any device frame format |
 | `CudaBilinearResize(clip, int width, int height, float src_left, float src_top, float src_width, float src_height, int force, bool keep_center, string placement)` | `BilinearResize` | as CudaGaussResize, without `p` / `b` / `s` | any device frame format |
@@ -647,15 +648,27 @@ CudaAddBorders, CudaSeparateFields and CudaWeave give the frames, frame properti
 AviSynth+ filters. Filters that do not touch pixels (SelectEvery, Trim, AssumeTFF, AssumeFieldBased ...) can stand between
 them: they hand GPU frames on.
 
+CudaConvertBits gives the samples of AviSynth+ 3.7.5's ConvertBits, with these differences:
+
+- limited range 14 to 12, 14 to 10 and 12 to 10 bit: the highest codes stop at the maximum of the new depth. ConvertBits
+  gives maximum + 1 there.
+- `dither=0` with more than 8 bits between source and `dither_bits` and a target depth in between is dithered. ConvertBits
+  3.7.5 leaves the dither out.
+- Without `fulls` the range is read from `_ColorRange` of every frame, not only of the first one.
+- Float to float: a denormal input sample (below 1.2e-38) counts as 0.
+
+`dither=1` (Floyd-Steinberg) and the `truerange=false` calls for which ConvertBits writes no picture have no GPU path.
+
 ### avsresize
 
 #### Cudaz_ConvertFormat(clip, ... the arguments of z_ConvertFormat)
 
-avsresize's `z_ConvertFormat` (`avsresize.dll` must be loaded). On the GPU: 4:2:0 to 4:2:2 and back, 8 to 16 bit integer YUV
-without alpha, at the same size and bit depth, with every `resample_filter` / `resample_filter_uv` and its parameters,
-`interlaced` true (height a multiple of 4) or false. The result is bit-identical to avsresize r25a, the tested version. Any
-other conversion (bit depth, size, float, colour space, `chromaloc_op`, dither, `use_props` other than 0) has no GPU path:
-an error, or the CPU filter with `cuda_cpu_fallback`. Frame properties are not used as input: later avsresize versions read
+avsresize's `z_ConvertFormat` (`avsresize.dll` must be loaded). On the GPU, for 8 to 16 bit integer YUV without
+alpha at the same size: 4:2:0 to 4:2:2 and back, with every `resample_filter` / `resample_filter_uv` and its parameters,
+`interlaced` true (height a multiple of 4) or false; a change of the bit depth (4:2:0, 4:2:2, 4:4:4; limited range, no
+dither); both in one step. The result is bit-identical to avsresize r25a, the tested version. Any other conversion (size,
+float, colour space, `chromaloc_op`, dither, `use_props` other than 0) has no GPU path: an
+error, or the CPU filter with `cuda_cpu_fallback`. Frame properties are not used as input: later avsresize versions read
 `_FieldBased` and `_ChromaLocation` when `use_props` is not given, this function does not.
 
 ### RgTools, MaskTools2 (8 to 16 bit on the GPU, CudaLutxy 8 and 10 bit)

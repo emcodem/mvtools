@@ -16,7 +16,8 @@ pixels (normal frames pass through); the `Cuda*` functions of mvtools2 (`CudaMSu
 return token frames too, apart from the vector clips (see `..\Documentation\gpu.md`). Design: `..\docs\dev\ARCHITECTURE.md`.
 
 Filters: `CudaUpload`, `CudaDownload`, `CudaBob`, `CudaTemporalSoften`, `CudaMerge`, `CudaMergeLuma`, `CudaMergeChroma`, `CudaExtractY`, `CudaCombinePlanes`,
-`CudaAddBorders`, `CudaSeparateFields`, `CudaWeave`, `Cudaz_ConvertFormat` (avsresize's z_ConvertFormat, 4:2:0 <-> 4:2:2),
+`CudaAddBorders`, `CudaSeparateFields`, `CudaWeave`, `CudaConvertBits`,
+`Cudaz_ConvertFormat` (avsresize's z_ConvertFormat: 4:2:0 <-> 4:2:2, bit depth),
 `CudaKeepOnlyBobShimmerFixes`, `CudaRemoveGrain`, the AviSynth+ core resizers (`CudaGaussResize`, `CudaBilinearResize`,
 `CudaPointResize`, `CudaBicubicResize`, `CudaLanczosResize`, `CudaLanczos4Resize`, `CudaBlackmanResize`,
 `CudaSpline16Resize`, `CudaSpline36Resize`, `CudaSpline64Resize`, `CudaSincResize`, `CudaSinPowerResize`,
