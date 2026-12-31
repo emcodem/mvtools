@@ -247,7 +247,11 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
     # (it passes normal frames through, so a stage that returned normal frames after all is fine too)
     tok = false
     if (!passthrough) {
-        c = (i_in || frc == "mc") && wbits != bits ? c.ConvertBits(wbits, dither=-1, fulls=full, fulld=full) : c
+        if ((i_in || frc == "mc") && wbits != bits) {
+            # QTGMC reads normal frames, every GPU step after it takes GPU frames
+            tok = gpu && !i_in && !c.HasAlpha && !c.IsY
+            c = tok ? c.CudaConvertBits(wbits, dither=-1, fulls=full, fulld=full) : c.ConvertBits(wbits, dither=-1, fulls=full, fulld=full)
+        }
         if (i_in) {
             c = uc_Deint(c, scan == "tff", gpu)
             tok = gpu && !c.HasAlpha
@@ -272,10 +276,9 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
             plan = plan + " | frc=drop 1/" + string(round(r / p))
         }
         back = c.BitsPerComponent != bits
-        c = back && tok ? c.CudaDownload() : c
-        tok = tok && !back
-        c = back ? c.ConvertBits(bits, dither=-1, fulls=full, fulld=full) : c
+        c = !back ? c : tok ? c.CudaConvertBits(bits, dither=-1, fulls=full, fulld=full) : c.ConvertBits(bits, dither=-1, fulls=full, fulld=full)
         if (spatial && !pre_scale && !onestep) {
+            c = back && tok ? c.CudaDownload() : c      # float is scaled on the CPU
             c = uc_Scale(c, sc_w, sc_h, s_left, s_top, s_w, s_h, pad_l, pad_t, out_w, out_h, full, was_rgb, gpu, i_out)
             tok = gpu && (uc_GpuBorders(c) || sc_w == out_w && sc_h == out_h)
             plan = plan + scale_plan
@@ -696,11 +699,12 @@ function uc_Interlace(clip c, bool tff, bool "gpu")
     return uc_GpuFields(c, gpu) ? uc_InterlaceTokens(c, tff) : uc_InterlaceFrames(c, tff, gpu)
 }
 
-# Whether the interlace step of clip c stays on the GPU from end to end: the formats CudaConvolution takes, and 4:2:0.
+# Whether the interlace step of clip c stays on the GPU from end to end: the formats CudaConvolution takes, 14 bit and
+# float by way of 16 bit, and 4:2:0 (not float, whose chroma step has no GPU path).
 function uc_GpuFields(clip c, bool "gpu")
 {
     bits = c.BitsPerComponent
-    return Default(gpu, false) && uc_interlace_kernel != "" && !c.HasAlpha && !c.IsY && bits != 14 && bits != 32
+    return Default(gpu, false) && uc_interlace_kernel != "" && !c.HasAlpha && !c.IsY && !(c.Is420 && bits == 32)
 }
 
 # GPU frames in and out. CudaConvolution returns woven frames.
@@ -737,7 +741,7 @@ function uc_FieldsCpu(clip c, bool tff)
 # GPU: CudaConvolution (preset uc_interlace_preset, "" = built-in balanced) filters and takes the fields in one step
 # (same taps; 10-bit arithmetic, so 8-bit results can differ from mt_convolution by one code). Formats it does not
 # take are prepared losslessly where possible: greyscale as 4:4:4, 14 bit / float via 16 bit, alpha as a separate
-# greyscale clip. tokens: return GPU frames (only for clips that need none of these preparations).
+# greyscale clip. tokens: GPU frames from end to end (not for greyscale and alpha).
 function uc_InterlaceGpu(clip c, bool tff, bool "tokens")
 {
     Assert(uc_interlace_kernel == uc_interlace_preset_kernel, "UConvert: uc_interlace_kernel differs from the taps of " +
@@ -747,11 +751,11 @@ function uc_InterlaceGpu(clip c, bool tff, bool "tokens")
     m = c.HasAlpha ? c.RemoveAlphaPlane() : c
     bits = m.BitsPerComponent
     x = m.IsY ? m.ConvertToYUV444() : m
-    x = bits == 14 || bits == 32 ? x.ConvertBits(16) : x
+    x = bits != 14 && bits != 32 ? x : tokens ? x.CudaConvertBits(16) : x.ConvertBits(16)
     w = uc_interlace_preset == "" ? x.CudaConvolution(field_order=tff ? "tff" : "bff", convert=false, token_out=tokens)
     \                             : x.CudaConvolution(preset=uc_interlace_preset, field_order=tff ? "tff" : "bff", convert=false, token_out=tokens)
     w = m.IsY ? w.ExtractY() : w
-    w = w.BitsPerComponent != bits ? w.ConvertBits(bits) : w
+    w = w.BitsPerComponent == bits ? w : tokens ? w.CudaConvertBits(bits) : w.ConvertBits(bits)
     return c.HasAlpha ? w.AddAlphaPlane(uc_InterlaceGpu(c.ExtractA(), tff)) : w
 }
 
