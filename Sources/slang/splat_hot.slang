@@ -73,26 +73,18 @@ static const int SPLAT_BH = 8;
 // the colour planes are left out (a splat whose colour nothing reads, see ColSkip)
 void acc_add(RWStructuredBuffer<float> acc, AccLay l, int x, int y, float4 v, bool col, bool wgt)
 {
-    __target_switch
+    if (col)
     {
-    case cuda:
-        atomic_add4(acc, 4 * uint(l.cell(x, y)), v);
-        return;
-    default:
-        if (col)
+        atomic_addf(acc, uint(l.cell(x, y)), v.x);
+        if (l.has_c(x))
         {
-            atomic_addf(acc, uint(l.cell(x, y)), v.x);
-            if (l.has_c(x))
-            {
-                const int ci = l.chroma(x, y);
-                atomic_addf(acc, uint(ci), v.y);
-                atomic_addf(acc, uint(ci + l.anc), v.z);
-            }
+            const int ci = l.chroma(x, y);
+            atomic_addf(acc, uint(ci), v.y);
+            atomic_addf(acc, uint(ci + l.anc), v.z);
         }
-        if (wgt)
-            atomic_addf(acc, uint(l.weight(x, y)), v.w);
-        return;
     }
+    if (wgt)
+        atomic_addf(acc, uint(l.weight(x, y)), v.w);
 }
 
 // Colour skip of a splat pass whose picture is one build of the two-build blend (finest level): `unused` holds per ME

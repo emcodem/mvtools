@@ -497,17 +497,11 @@ uint sadb(uint acc, uint s, uint r)
 // capability.
 bool bytes_sad()
 {
-    __target_switch
-    {
-    case cuda:
-        return true;
-    default:
 #ifdef MVG_NO_F16
-        return true;
+    return true;
 #else
-        return false;
+    return false;
 #endif
-    }
 }
 
 // 8 bytes of an 8-bit plane (b1: 4-byte words, ns samples) from sample index i0 (any alignment), clamped as load8

@@ -58,17 +58,6 @@ public T ld_plain<T>(StructuredBuffer<T> b, int i)
 }
 
 // ---- atomics -------------------------------------------------------------------------------------------------------
-// atomic add of 4 consecutive floats starting at element i (i % 4 == 0): 4 scalar atomics (float atomics on Vulkan
-// need VK_EXT_shader_atomic_float)
-public void atomic_add4(RWStructuredBuffer<float> acc, uint i, float4 v)
-{
-    float o;
-    InterlockedAdd(acc[i], v.x, o);
-    InterlockedAdd(acc[i + 1], v.y, o);
-    InterlockedAdd(acc[i + 2], v.z, o);
-    InterlockedAdd(acc[i + 3], v.w, o);
-}
-
 public void atomic_addf(RWStructuredBuffer<float> acc, uint i, float v)
 {
     float o;

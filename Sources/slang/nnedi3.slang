@@ -6,8 +6,8 @@
 // Frames: one buffer each (first plane start) plus the plane offsets. The network's buffers come as the views the
 // kernels read (int16 weights as uint / uint4 words, scale / bias as float / float2). The two qualities' buffers are
 // separate parameters (q0 / q1). Group-shared data is kept in words; every word is written by one thread.
-// k_nn_pred_mma: the integer products of 16 x 32 x 8 int8 tiles (mma_s8s8 etc.) come from wave shuffles and byte dot
-// products. The entry points k_nn_mma_*_cm: the products as cooperative matrices (VK_KHR_cooperative_matrix, int8
+// k_nn_pred_mma: the integer products of 16 x 32 x 8 int8 tiles come from plain byte dot products (mma_sums).
+// The entry points k_nn_mma_*_cm: the products as cooperative matrices (VK_KHR_cooperative_matrix, int8
 // 16 x 8 x 32), the same int32 sums; the Vulkan backend runs them instead of k_nn_mma_* on devices with that shape.
 
 import mvc_common;
@@ -40,17 +40,11 @@ int dot_i16(uint w, uint v, int c)
     return c + ((int(w) << 16) >> 16) * ((int(v) << 16) >> 16) + (int(w) >> 16) * (int(v) >> 16);
 }
 
-// packed 2-way int16 x byte products in one instruction (dp2a); elsewhere the 8-bit prescreener splits each weight into
-// bytes for the packed 4-way byte dot product
+// false: there is no packed 2-way int16 x byte product, so the 8-bit prescreener splits each weight into bytes for the
+// packed 4-way byte dot product
 bool has_dp2a()
 {
-    __target_switch
-    {
-    case cuda:
-        return true;
-    default:
-        return false;
-    }
+    return false;
 }
 
 int sx8(uint v, int k) { return (int(v << (24 - k))) >> 24; }
@@ -65,42 +59,6 @@ int dot4_mixed(uint a, uint b, bool sa, bool sb, int c)
         c += x * y;
     }
     return c;
-}
-
-// D = A * B + C of the 8-bit integer m16n8k32 tensor core product for the calling lane (all 32 lanes call it). Lane
-// (g = lane / 4, t = lane % 4): a.x = row g, taps 4t .. 4t + 3, a.y = row g + 8, a.z / a.w the same at taps 16 + 4t;
-// b0 = column g, taps 4t.., b1 = column g, taps 16 + 4t..; d.x / d.y = row g, columns 2t / 2t + 1, d.z / d.w = row g + 8
-int4 mma_emul(int4 c, uint4 a, uint b0, uint b1, bool sa, bool sb)
-{
-    const int lane = wave_lane(), g = lane >> 2, t = lane & 3;
-    [ForceUnroll]
-    for (int u = 0; u < 4; u++)
-    {
-        const int la = g * 4 + u, lb0 = (2 * t) * 4 + u, lb1 = (2 * t + 1) * 4 + u;
-        const uint a0 = wave_read(a.x, la), a1 = wave_read(a.y, la), a2 = wave_read(a.z, la), a3 = wave_read(a.w, la);
-        const uint p0 = wave_read(b0, lb0), p1 = wave_read(b1, lb0), q0 = wave_read(b0, lb1), q1 = wave_read(b1, lb1);
-        c.x = dot4_mixed(a2, p1, sa, sb, dot4_mixed(a0, p0, sa, sb, c.x));
-        c.y = dot4_mixed(a2, q1, sa, sb, dot4_mixed(a0, q0, sa, sb, c.y));
-        c.z = dot4_mixed(a3, p1, sa, sb, dot4_mixed(a1, p0, sa, sb, c.z));
-        c.w = dot4_mixed(a3, q1, sa, sb, dot4_mixed(a1, q0, sa, sb, c.w));
-    }
-    return c;
-}
-int4 mma_u8s8(int4 c, uint4 a, uint b0, uint b1)
-{
-    return mma_emul(c, a, b0, b1, false, true);
-}
-int4 mma_u8u8(int4 c, uint4 a, uint b0, uint b1)
-{
-    return mma_emul(c, a, b0, b1, false, false);
-}
-int4 mma_s8s8(int4 c, uint4 a, uint b0, uint b1)
-{
-    return mma_emul(c, a, b0, b1, true, true);
-}
-int4 mma_s8u8(int4 c, uint4 a, uint b0, uint b1)
-{
-    return mma_emul(c, a, b0, b1, true, false);
 }
 
 // the CPU's rcpps for x >= tiny normal positive: the mantissa from the table, the exponent mirrored
@@ -306,22 +264,9 @@ void nn_pre<T : IPix>(int tid, int bx, int r, int p, RoBuf<T> src, RwBuf<T> dst,
         [ForceUnroll]
         for (int y = 0; y < 4; y++)
         {
-            if (sizeof(T) == 1)
-            {
-                [ForceUnroll]
-                for (int q = 0; q < 4; q++)
-                {
-                    const uint v = nn_tile[y][wb + q];
-                    sj = dp2a_lo(nn_sw[lane][y * 8 + 2 * q], v, sj);
-                    sj = dp2a_hi(nn_sw[lane][y * 8 + 2 * q + 1], v, sj);
-                }
-            }
-            else
-            {
-                [ForceUnroll]
-                for (int q = 0; q < 8; q++)
-                    sj = dot_i16(nn_sw[lane][y * 8 + q], nn_tile[y][wb + q], sj);
-            }
+            [ForceUnroll]
+            for (int q = 0; q < 8; q++)
+                sj = dot_i16(nn_sw[lane][y * 8 + q], nn_tile[y][wb + q], sj);
         }
     }
     const float t = float(sj) * pre_f[lane] + pre_f[4 + lane];
@@ -425,24 +370,10 @@ float pred_qualities<T : IPix, S : INnSh>(int tid, RoBuf<uint4> w_q0, RoBuf<floa
     RoBuf<float> bi_q0, RoBuf<uint4> w_q1, RoBuf<float> sc_q1, RoBuf<float> bi_q1,
     RoBuf<uint> rcp_tab, NnNet net, float istd, float sd, float mean)
 {
-    __target_switch
-    {
-    case cuda:
-        float acc = 0.0f;
-        for (int q = 0; q < net.qual; q++)
-        {
-            const RoBuf<uint4> wq = q != 0 ? w_q1 : w_q0;
-            const RoBuf<float> scq = q != 0 ? sc_q1 : sc_q0;
-            const RoBuf<float> biq = q != 0 ? bi_q1 : bi_q0;
-            acc = pred_quality<T, S>(tid, wq, scq, biq, rcp_tab, net, istd, sd, mean, acc);
-        }
-        return acc;
-    default:
-        float acc = pred_quality<T, S>(tid, w_q0, sc_q0, bi_q0, rcp_tab, net, istd, sd, mean, 0.0f);
-        if (net.qual > 1)
-            acc = pred_quality<T, S>(tid, w_q1, sc_q1, bi_q1, rcp_tab, net, istd, sd, mean, acc);
-        return acc;
-    }
+    float acc = pred_quality<T, S>(tid, w_q0, sc_q0, bi_q0, rcp_tab, net, istd, sd, mean, 0.0f);
+    if (net.qual > 1)
+        acc = pred_quality<T, S>(tid, w_q1, sc_q1, bi_q1, rcp_tab, net, istd, sd, mean, acc);
+    return acc;
 }
 
 void nn_pred<T : IPix, S : INnSh>(int tid, int bx, int nblocks, RoBuf<T> src, RwBuf<T> dst,
@@ -578,66 +509,42 @@ void mma_sums<let KS : int, let NP : int, S : IShw>(int lane, uint4 a[2][KS], in
         ds[u] = int4(0);
         de[u] = int4(0);
     }
-    __target_switch
+    const int g = lane >> 2, t = lane & 3, SW = (KS * 32 + 16) / 4;
+    [ForceUnroll]
+    for (int x = 0; x < 4; x++)
     {
-    case cuda:
-        [ForceUnroll]
+        const int pix = g + 8 * (x >> 1), cn = 2 * t + (x & 1);
+        // [neuron: softmax, elliott][part: low bytes x weight high, low x weight low, high x high, high x low]
+        int d[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
         for (int ks = 0; ks < KS; ks++)
         {
-            const uint4 bs = wmma[((jt * 2 + 0) * KS + ks) * 32 + lane];
-            const uint4 be = wmma[((jt * 2 + 1) * KS + ks) * 32 + lane];
-            ds[0] = mma_u8s8(ds[0], a[0][ks], bs.x, bs.y);
-            ds[1] = mma_u8u8(ds[1], a[0][ks], bs.z, bs.w);
-            de[0] = mma_u8s8(de[0], a[0][ks], be.x, be.y);
-            de[1] = mma_u8u8(de[1], a[0][ks], be.z, be.w);
-            if (NP == 2)
+            for (int tw = 0; tw < 8; tw++)
             {
-                ds[NP] = mma_s8s8(ds[NP], a[NP - 1][ks], bs.x, bs.y);
-                ds[NP + 1] = mma_s8u8(ds[NP + 1], a[NP - 1][ks], bs.z, bs.w);
-                de[NP] = mma_s8s8(de[NP], a[NP - 1][ks], be.x, be.y);
-                de[NP + 1] = mma_s8u8(de[NP + 1], a[NP - 1][ks], be.z, be.w);
-            }
-        }
-        return;
-    default:
-        const int g = lane >> 2, t = lane & 3, SW = (KS * 32 + 16) / 4;
-        [ForceUnroll]
-        for (int x = 0; x < 4; x++)
-        {
-            const int pix = g + 8 * (x >> 1), cn = 2 * t + (x & 1);
-            // [neuron: softmax, elliott][part: low bytes x weight high, low x weight low, high x high, high x low]
-            int d[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
-            for (int ks = 0; ks < KS; ks++)
-            {
-                for (int tw = 0; tw < 8; tw++)
+                // window word ks * 8 + tw (4 taps) of the pixel's rows; the weight words of column cn: lane
+                // cn * 4 + (tw & 3) of the k step, first (x, z) or second (y, w) 16 taps
+                const uint alo = S.ld(wo + pix * SW + ks * 8 + tw);
+                const uint ahi = NP == 2 ? S.ld(wo + (16 + pix) * SW + ks * 8 + tw) : 0u;
+                [ForceUnroll]
+                for (int e = 0; e < 2; e++)
                 {
-                    // window word ks * 8 + tw (4 taps) of the pixel's rows; the weight words of column cn: lane
-                    // cn * 4 + (tw & 3) of the k step, first (x, z) or second (y, w) 16 taps
-                    const uint alo = S.ld(wo + pix * SW + ks * 8 + tw);
-                    const uint ahi = NP == 2 ? S.ld(wo + (16 + pix) * SW + ks * 8 + tw) : 0u;
-                    [ForceUnroll]
-                    for (int e = 0; e < 2; e++)
+                    const uint4 b = wmma[((jt * 2 + e) * KS + ks) * 32 + cn * 4 + (tw & 3)];
+                    const uint bh = tw < 4 ? b.x : b.y, bl = tw < 4 ? b.z : b.w;
+                    d[e][0] = dot4_mixed(alo, bh, false, true, d[e][0]);
+                    d[e][1] = dot4_mixed(alo, bl, false, false, d[e][1]);
+                    if (NP == 2)
                     {
-                        const uint4 b = wmma[((jt * 2 + e) * KS + ks) * 32 + cn * 4 + (tw & 3)];
-                        const uint bh = tw < 4 ? b.x : b.y, bl = tw < 4 ? b.z : b.w;
-                        d[e][0] = dot4_mixed(alo, bh, false, true, d[e][0]);
-                        d[e][1] = dot4_mixed(alo, bl, false, false, d[e][1]);
-                        if (NP == 2)
-                        {
-                            d[e][2] = dot4_mixed(ahi, bh, true, true, d[e][2]);
-                            d[e][3] = dot4_mixed(ahi, bl, true, false, d[e][3]);
-                        }
+                        d[e][2] = dot4_mixed(ahi, bh, true, true, d[e][2]);
+                        d[e][3] = dot4_mixed(ahi, bl, true, false, d[e][3]);
                     }
                 }
             }
-            [ForceUnroll]
-            for (int u = 0; u < 2 * NP; u++)
-            {
-                ds[u][x] = d[0][u];
-                de[u][x] = d[1][u];
-            }
         }
-        return;
+        [ForceUnroll]
+        for (int u = 0; u < 2 * NP; u++)
+        {
+            ds[u][x] = d[0][u];
+            de[u][x] = d[1][u];
+        }
     }
 }
 
@@ -896,27 +803,12 @@ void nn_pred_mma<T : IPix, let KS : int, S : IShw, let W : int, let COOP : bool>
         const bool act_f = t < 2 && base + uint(fp) < n;
 
         float acc;
-        __target_switch
-        {
-        case cuda:
-            // one copy of the quality loop (code size), the quality's buffers selected per round
-            acc = 0.0f;
-            for (int q = 0; q < net.qual; q++)
-            {
-                const RoBuf<uint4> mq = q != 0 ? m_q1 : m_q0;
-                const RoBuf<float2> scq = q != 0 ? sc_q1 : sc_q0;
-                const RoBuf<float2> biq = q != 0 ? bi_q1 : bi_q0;
-                acc = mma_quality<KS, NP, S, COOP>(lane, a, wo, mq, scq, biq, rcp_tab, nns, istd0, istd1, sd_f, mean_f, cp0,
-                    cp1, acc);
-            }
-        default:
-            // no run-time buffer selection on SPIR-V: the two calls written out
-            acc = mma_quality<KS, NP, S, COOP>(lane, a, wo, m_q0, sc_q0, bi_q0, rcp_tab, nns, istd0, istd1, sd_f, mean_f, cp0,
-                cp1, 0.0f);
-            if (net.qual > 1)
-                acc = mma_quality<KS, NP, S, COOP>(lane, a, wo, m_q1, sc_q1, bi_q1, rcp_tab, nns, istd0, istd1, sd_f, mean_f,
-                    cp0, cp1, acc);
-        }
+        // no run-time buffer selection on SPIR-V: the two calls written out
+        acc = mma_quality<KS, NP, S, COOP>(lane, a, wo, m_q0, sc_q0, bi_q0, rcp_tab, nns, istd0, istd1, sd_f, mean_f, cp0,
+            cp1, 0.0f);
+        if (net.qual > 1)
+            acc = mma_quality<KS, NP, S, COOP>(lane, a, wo, m_q1, sc_q1, bi_q1, rcp_tab, nns, istd0, istd1, sd_f, mean_f,
+                cp0, cp1, acc);
         if (act_f)
         {
             const int pf = int(e_f >> 30), rf = int((e_f >> 16) & 0x3fffu), cf = int(e_f & 0xffffu);

@@ -293,18 +293,6 @@ void ko_op(KobsArgs k, int j, out int kind, out int nv, out bool second)
     nv = i == 0 ? k.n2 : 0;
 }
 
-// 8-bit RemoveGrain 20 of whole words in 16-bit lanes where no packed byte instructions exist
-bool swar_rg()
-{
-    __target_switch
-    {
-    case cuda:
-        return false;
-    default:
-        return true;
-    }
-}
-
 // sample e of a buffer word
 int ko_ws<T : IPix>(uint v, int e)
 {
@@ -350,7 +338,7 @@ uint ko_rword<T : IPix, S : IKoSm>(int src, int r, int wd, bool is_max, int c0, 
     }
     const bool rows_in = gy > 0 && gy < h - 1;
     const int cw = wd * spw, gw = gx0 + cw; // first column of the word (buffer, plane)
-    if (sizeof(T) == 1 && swar_rg() && rows_in && wd > 0 && wd < wpr - 1 && cw >= c0 && cw + 3 < c1 && gw > 0 &&
+    if (sizeof(T) == 1 && rows_in && wd > 0 && wd < wpr - 1 && cw >= c0 && cw + 3 < c1 && gw > 0 &&
         gw + 3 < w - 1)
     {
         // all 4 samples inside: the 3 x 3 sums in two 16-bit lanes per word (even samples 0, 2 / odd 1, 3; at most
