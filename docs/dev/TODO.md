@@ -421,6 +421,12 @@ CUDA-only ones (marked) are frozen.
   73af318); a74dcb6 built with its own CMake crashes in `AvisynthPluginInit3` on Linux; ask to reserve bits 1-7 of
   `SuperParams64Bits::param`; CPU `MCompensate(tr > 0, center=false)` reads the wrong vector frame (`compute_src_frame` leaves
   `nvec` at the output frame number; fixed here, 0464288; upstream mvtools-pfmod still has it 2026-12-27; suggested by DTL).
+- Report to AviSynth+ (on hold, post only with the user's OK of the text): two ConvertBits issues, both in 3.7.5 and 3.7.6.
+  (1) Limited range 14 to 12, 14 to 10 and 12 to 10 bit writes maximum + 1 for the highest codes with SSE4.1 / AVX2.
+  (2) Range-changing conversions differ by 1 code with and without AVX2 (fused multiply-add), in 3.7.6 also some to
+  float by up to 1.2e-7: asked as a question. Before posting: build and test the current master (only its source was read).
+  Draft with scripts and source lines: profile\tokchain\quirks\REPORT_DRAFT.md. (`dither=0` left out, Documentation/gpu.md:
+  fixed in 3.7.6, no report.)
 - Classic search frame overlap (analysis lookahead) design, NVOFA padding default, CPU FRC fallback D9 eye test,
   SplatFps field export: see the items above.
 - SplatFps, postponed 2026-11-09: the quality option `speed_change_cost=0.25, splat_err_scale=30` stays a documented
