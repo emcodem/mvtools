@@ -105,7 +105,7 @@ $q = "v.QTGMC(Preset=`"$Preset`").Prefetch($Threads)"
 $stages = @(
   @{ name = '1 decode';                                 script = "v.Prefetch($Threads)" }
   @{ name = "2 + QTGMC -> " + $(if ($Direction -eq '25to2997') { '1080p50' } else { '1080p59.94' }); script = $q }
-  @{ name = "3 + CudaSplatFps -> $($out.name)";         script = "$q.$splat" }
+  @{ name = "3 + CudaSplatFps -> $($out.name)";         script = "$q.$splat.CudaDownload()" }
   @{ name = "4 + CudaConvolution -> $($out.iname) (full chain)"; script = "$q.$splat.CudaConvolution(field_order=`"$FieldOrder`")" }
   # CudaSplatFps and CudaConvolution each in its own thread (Prefetch(1) between them): CudaConvolution no longer waits in series
   @{ name = '5 full chain, pipelined (Prefetch(1))';     script = "$q.$splat.Prefetch(1).CudaConvolution(field_order=`"$FieldOrder`").Prefetch(1)" }

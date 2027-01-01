@@ -162,7 +162,6 @@ Speed steps: todo_performance.md.
   (CudaNNEDI3, shimmer fix, CudaLutxy, CudaQtgmcSharpLimit, CudaQtgmcAddNoise) run on the CPU.
 - Greyscale in UConvert's GPU chain: CudaConvolution has no greyscale on GPU frames. Add it there (one plane, output = the Y
   plane of the same 4:2:0 clip), then let it in at `uc_GpuFields` (uconvert.avsi). Agree it with the work on `cudaconv-align`.
-- `cudaconvolution/tools/bench_chain.ps1` lines 72 to 108: `CudaDownload()` is missing behind CudaSplatFps.
 - UHD UConvert with `threads=4` collapses in speed: the host frame cache of 40 frames per thread is too small.
 
 1. Modular split (D12), left over: the NVOFA raw grid as a vector source; `CudaSplatAnalyse` with token candidate
@@ -228,6 +227,40 @@ Driver resets, findings of 2026-12-27 (reported by those sessions; dumps not ana
 - FFmpeg on our device: needs a queue of its own; a lost device would take both down. Not planned.
 
 Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Next release: put `gpu_api` into the AviSynth+ bundle.
+
+## GPU memory
+
+How can the GPU filters use less GPU memory without losing speed? Measured 2027-01-01 (RTX 5090, Windows, Vulkan, 10-bit
+4:2:2, UConvert with `threads=-1`, output HD 25i unless noted; GPU memory of the whole card above idle; one process per run,
+4 to 5 s; profile\tokchain\mem):
+
+| Case | `MVCUDA_CACHE_MB` | GPU memory | fps |
+|---|---|---|---|
+| 1080i29.97 | automatic | 4.7-4.9 GB | 237 |
+| 1080i29.97 | 1024 | 3.1-3.4 GB | 230-237 |
+| 1080i29.97 | 512 | 3.1-3.3 GB | 216 |
+| 1080i29.97 | 256 | 2.8-2.9 GB | 60-65 |
+| 2160p50 | automatic | 0.7 GB | 118-125 |
+| 2160p59.94 | automatic | 1.8-1.9 GB | 118-128 |
+| 2160i29.97 to 2160i25 (not a realistic case) | automatic | 13.2-13.8 GB | 97 |
+| 2160i29.97 to 2160i25 | 2048 | 9.7-10.1 GB | 53 |
+
+1. **Where does it go?** Not known: most of it is not the frame store (2160i: over 8 GB with a store of 256 MB). First
+   step: count the bytes per owner (frame store, free pipeline / upload buffers, buffers of each filter, sub-pel planes and
+   super pyramids, staging) at the peak, for 1080i29.97 to 25, QTGMC Slower / Placebo HD and CudaSplatFps UHD.
+2. **The automatic budget grows too far at 1080i:** about 1.5 GB more than with 1024 MB, for the same speed. Possible cause
+   (not checked for this case): the next point. Gate for any change: no extra regenerations and no slowdown in QTGMC Slower /
+   Placebo HD and in the UConvert cases above; they collapse when the budget is too small.
+3. Token budget grows on one late hit (`budget_on_hit`, mvcuda_frames.cpp): with Prefetch(4) QTGMC HD swings 506..950 MB
+   run to run (Prefetch(1) is stable at 506 MB), and the budget never shrinks. Grow only after N hits over the 80 % line
+   in one BUDGET_WINDOW (median distance x 1.5, as misses do); gate: no extra regenerations in QTGMC Slower / Placebo HD.
+4. **Free buffers are kept:** the pipeline pool gives its free buffers back only when an allocation fails, and reuses one
+   only for exactly the same size. Ideas: give back what was not used for some time; share between close sizes. Allocating
+   is slow (it synchronises the device), so measure the speed.
+5. Sub-pel planes computed on the fly instead of stored (DTL_COMMENTS_TODO.md item 9).
+6. Fewer frames in flight (`Prefetch` between the GPU stages): memory against speed, not measured.
+
+Cards with 8 GB or less are not tested.
 
 ## VapourSynth / bridge
 
@@ -346,9 +379,6 @@ Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Nex
   `-NoCuda` (no effect).
 
 ## Speed ideas, not planned
-- Token budget grows on one late hit (`budget_on_hit`, mvcuda_frames.cpp): with Prefetch(4) QTGMC HD swings 506..950 MB
-  run to run (Prefetch(1) is stable at 506 MB), and the budget never shrinks. Grow only after N hits over the 80 % line
-  in one BUDGET_WINDOW (median distance x 1.5, as misses do); gate: no extra regenerations in QTGMC Slower / Placebo HD.
 
 Kept so they are not measured twice. Most were found on the CUDA classic search before the Vulkan-first decision;
 CUDA-only ones (marked) are frozen.
@@ -360,8 +390,6 @@ CUDA-only ones (marked) are frozen.
   fuse RemoveGrain + GaussResize + MergeLuma in the QTGMC search clip (~30 driver calls per frame).
 - Copy-engine copies that wait on kernels (recalc / flow / nvof_vec stage copies) may block uploads: check with a
   trace (CudaDownload measured 2026-11-02: no such effect).
-- VRAM: return free buffers (only the transient overshoot); sub-pel planes computed on the fly instead of stored
-  (DTL_COMMENTS_TODO.md item 9).
 - Share analysis results between cloned Prefetch chains; decode floor (ffms2 `threads=`, Prefetch contention on the
   source).
 - Classic search (slice kernel): compute the predictor-independent candidates of the next block while the
