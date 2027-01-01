@@ -25,6 +25,8 @@ Change log
     16 -> 22. At 1080 the chains keep more frames on the GPU (1080i29.97 to 1080i25: 3.2 .. 3.7 -> 5.2 .. 5.7 GB).
   - Fix: UConvert: the chroma of interlaced 4:2:0 output sat about half a frame line too low in the top field and too high in
     the bottom field; it now has the positions of interlaced 4:2:0 video. The output of these conversions changes.
+  - Fix: UConvert: interlaced UHD sources on the GPU were extremely slow with few threads (RTX 5090, 2160i29.97 to 2160i25:
+    threads=1 0.7 -> 55 fps, threads=4 3 -> 97 fps): the frame cache was too small. The default (10 threads) is unchanged.
   - Mod: UConvert / UConvertClip: the option frc_8bit is removed. Deinterlacing and frame-rate conversion always run at
     the source bit depth (32-bit float at 16 bit). A script that passes frc_8bit must drop that argument.
   - Mod: the CUDA reference build of the GPU library (mvtools_cuda) and its switches are removed: the environment

@@ -231,7 +231,7 @@ function UConvertClip(clip c, int out_h, int out_w, string "out_interlace", int 
     \             float(out_rate_nom) / out_rate_den) && scan == (i_out ? oi : "p")
     threads = threads_auto ? (gpu ? (i_in ? uc_gpu_threads : frc == "mc" ? 1 : 0) : 3) : threads
     wbits = bits == 32 ? 16 : bits   # bit depth for deinterlacing and MC frame-rate conversion
-    uc_MemNeed(c, out_w, out_h, threads)
+    uc_MemNeed(c, out_w, out_h, threads, gpu && i_in)
 
     # ---- execute
     gpu = gpu && !passthrough && (i_in || frc == "mc" || (i_out && uc_interlace_kernel != ""))
@@ -788,9 +788,12 @@ function uc_Repeat(clip c, int n)
 # 40 frames of the largest frame size per in-flight thread: measured 28-37 at SD, HD and UHD for the whole chain
 # (deinterlacing included). Each UConvertClip call adds its need (two chains in one script need both) through
 # FrameMemNeed of QTGMC_gpu.avsi, one total with direct GPU QTGMC calls; a larger value set by the user stays.
-function uc_MemNeed(clip c, int w, int h, int threads)
+# Deinterlacing on the GPU holds many frames even with few threads: with less than about 250 frames (1 thread) or 280 (4) a UHD chain makes
+# its frames again and again (RTX 5090, 1 thread: 0.7 instead of 59 fps, 4 threads: 3 instead of 98).
+function uc_MemNeed(clip c, int w, int h, int threads, bool deint)
 {
-    return FrameMemNeed(c, w, h, 40.0 * Max(threads, 1))
+    frames = 40.0 * Max(threads, 1)
+    return FrameMemNeed(c, w, h, deint ? Max(frames, 240 + 16.0 * Max(threads, 1)) : frames)
 }
 
 function uc_ToWork(clip c)
