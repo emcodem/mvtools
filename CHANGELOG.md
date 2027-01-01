@@ -8,7 +8,8 @@ Change log
   - Add: SplatFps and SplatAnalyse read GPU frames (they download them by themselves).
   - Mod: GPU memory: the automatic size of the GPU frame cache grows less: the first read of a frame that waited behind a thread
     pool no longer raises it. Equal lookup tables (QTGMC) are stored once. RTX 5090, 10 bit, whole card: 1080i29.97 to 1080i25
-    about 5.1 -> 3.0 GB, 2160i29.97 to 2160i25 13.4 -> 10.3 .. 11.5 GB, QTGMC Slower HD 4.7 -> 4.0 GB; same speed and output.
+    about 5.1 -> 3.0 GB, 2160i29.97 to 2160i25 13.4 -> 10.3 .. 11.5 GB, QTGMC Slower HD 4.7 -> 4.0 GB. RTX 4060 Ti:
+    1080i29.97 to 1080i25 4.9 -> 3.3 GB, QTGMC Slower HD 5.0 -> 3.0 GB. Same speed and output.
   - Mod: GPU memory: the cache of GPU frames evicts frames that were already read before frames still waiting for their
     reader.
   - Mod: AviSynth+: CudaDownload returns the unchanged source frames of CudaSplatFps without a copy.
@@ -29,7 +30,7 @@ Change log
   - Fix: UConvert: the chroma of interlaced 4:2:0 output sat about half a frame line too low in the top field and too high in
     the bottom field; it now has the positions of interlaced 4:2:0 video. The output of these conversions changes.
   - Fix: UConvert: interlaced UHD sources on the GPU were extremely slow with few threads (RTX 5090, 2160i29.97 to 2160i25:
-    threads=1 0.7 -> 55 fps, threads=4 3 -> 97 fps): the frame cache was too small. The default (10 threads) is unchanged.
+    threads=1 0.7 -> 55 fps, threads=4 3 -> 97 fps; RTX 4060 Ti, threads=1 2 -> 19 fps): the frame cache was too small. The default (10 threads) is unchanged.
   - Mod: UConvert / UConvertClip: the option frc_8bit is removed. Deinterlacing and frame-rate conversion always run at
     the source bit depth (32-bit float at 16 bit). A script that passes frc_8bit must drop that argument.
   - Mod: the CUDA reference build of the GPU library (mvtools_cuda) and its switches are removed: the environment
