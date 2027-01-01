@@ -19,8 +19,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace
 {
@@ -29,6 +31,7 @@ namespace
     void *table = nullptr;  // luma table, then the chroma table (both (1 << bits) x (1 << bits))
     size_t bytes = 0;
     int bits = 8;           // entries: uint8_t for 8 bit, uint16_t above
+    std::vector<unsigned char> host; // the same bytes, to find an equal table
     const void *luma() const { return table; }
     const void *chroma() const { return (const unsigned char *)table + bytes / 2; }
     ~DevLut()
@@ -90,15 +93,25 @@ extern "C" unsigned long long mvcuda_lut2_create_bits(const void *luma, const vo
   l->bits = bits;
   const size_t one = ((size_t)1 << (2 * bits)) * (bits == 8 ? 1 : 2);
   l->bytes = 2 * one;
+  l->host.resize(l->bytes);
+  std::memcpy(l->host.data(), luma, one);
+  std::memcpy(l->host.data() + one, chroma ? chroma : luma, one);
+  const unsigned long long h = g_next_lut.fetch_add(1);
+  // filter instances with the same table share it (QTGMC Slow: 70 instances, 5 tables of 4 MB)
+  std::lock_guard<std::mutex> lk(g_lut_mutex);
+  for (const auto &e : g_luts)
+    if (e.second->bits == bits && e.second->host == l->host)
+    {
+      const std::shared_ptr<DevLut> same = e.second;
+      g_luts[h] = same;
+      return h;
+    }
   l->table = mvc::dev_alloc(l->bytes);
-  if (!l->table || cudaMemcpy(l->table, luma, one, cudaMemcpyHostToDevice) != cudaSuccess
-    || cudaMemcpy((unsigned char *)l->table + one, chroma ? chroma : luma, one, cudaMemcpyHostToDevice) != cudaSuccess)
+  if (!l->table || cudaMemcpy(l->table, l->host.data(), l->bytes, cudaMemcpyHostToDevice) != cudaSuccess)
   {
     cudaGetLastError();
     return 0;
   }
-  const unsigned long long h = g_next_lut.fetch_add(1);
-  std::lock_guard<std::mutex> lk(g_lut_mutex);
   g_luts[h] = l;
   return h;
 }
