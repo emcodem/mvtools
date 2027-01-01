@@ -2,7 +2,9 @@ Change log
 - Unreleased (GPU, review fixes)
   - Mod: CudaSplatFps always returns GPU frames. A script needs CudaDownload() (cudafilters) behind it, also in
     VapourSynth, wherever a filter or program that does not read GPU frames gets its output; without it the first
-    line(s) show garbage and the other pixels are undefined.
+    line(s) show garbage and the other pixels are undefined. It uses more GPU memory (RTX 4060 Ti, 10 bit 4:2:2, whole
+    card: 1080p 1.2 -> 2.4 GB, 2160p 2.9 -> 4.6 GB), and at 2160p without Prefetch it is slower (RTX 4060 Ti 122 -> 111 fps,
+    RTX 5090 352 -> 299 fps).
   - Add: SplatFps and SplatAnalyse read GPU frames (they download them by themselves).
   - Mod: GPU memory: the cache of GPU frames evicts frames that were already read before frames still waiting for their
     reader.
@@ -15,6 +17,8 @@ Change log
     and RGB without alpha; float only in part). RTX 5090, 10 bit, fps before -> now: 1440x1080i 4:2:0 to 1920x1080i 181 -> 479,
     2880x2160i 4:2:0 to 3840x2160i 52 -> 232, 1080i29.97 to 1080i25 121 -> 238, 2160i29.97 to 2160i25 34 -> 101. 14 bit, 1080p50
     to 1080i25: 4:2:0 206 -> 757, 4:2:2 273 -> 574.
+    RTX 4060 Ti, 10 bit: 1440x1080i 4:2:0 to 1920x1080i 169 -> 284, 1080i29.97 to 1080i25 51 -> 66, 2160i29.97 to 2160i25
+    16 -> 22. At 1080 the chains keep more frames on the GPU (1080i29.97 to 1080i25: 3.2 .. 3.7 -> 5.2 .. 5.7 GB).
   - Fix: UConvert: the chroma of interlaced 4:2:0 output sat about half a frame line too low in the top field and too high in
     the bottom field; it now has the positions of interlaced 4:2:0 video. The output of these conversions changes.
   - Mod: UConvert / UConvertClip: the option frc_8bit is removed. Deinterlacing and frame-rate conversion always run at
