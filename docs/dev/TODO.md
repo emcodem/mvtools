@@ -351,7 +351,6 @@ Cards with 8 GB or less are not tested.
   that file is merged).
 - The five `mvcuda_splat_*_host` stage entries (build_part, pyr_reduce, border_weight, blend_error_map, blend_mix) are
   only called by `splatfps/test/check_cuda.py` (through `stage_inputs.py`): remove them together with that test or keep.
-- The kernels `k_fl_mat_vec` / `k_fl_mat_mask` of `flow.slang` are no longer launched.
 - Decide on the predictor-clip fields of classic CudaMAnalyse (`pr_token`, `prz_*`, `bad_range`, `pr_adj` are no longer read by
   the library; `MVCUDA_FEAT_ANALYSE_PRED` is never reported; the plugin side in `MVAnalyse.cpp` is still there).
 - SplatFps fast variant: `band2` is always false there, so a block of `mvcuda_splat_ctx.inl` and two fast kernels are
@@ -360,13 +359,20 @@ Cards with 8 GB or less are not tested.
   operation can read a device super frame without holding it.
 - `mvc::device_select` is declared without a definition; `device_choice().count` may be unread; `cuda_runtime.h` no
   longer needs `<cstring>` itself.
-- `FixArgs` (host and Slang) still has the fields of the removed wavefront search; `search_fix.slang` still has the
-  generic parameter `WF` (always 0), the band walker (`BR` never passed) and the unused wide bad-vector search. Removing
-  them changes the compiled kernels (an earlier removal made `k_sfix_e8_u8` about 5 % slower on the 5090, Dancers UHD,
-  blksize 32 / overlap 16, 2026-12-23): only with SASS / register checks and an A/B.
-- `nnedi3.slang`: `has_dp2a()` returns false always; removing it changed one compiled kernel.
-- About 470 fixed-parameter entry points of `gnsearch1.slang` are never compiled by the build (the general kernels run
-  them), now one line each.
+- **Dead kernel code**: about 900 of the 24,257 lines in `Sources/slang` (4 %, counted 2027-01-01). None of it runs; the
+  gain of removing it is only less code to read. Cheapest first:
+  - Never launched, but compiled into the library: `k_fl_mat_vec` / `k_fl_mat_mask` of `flow.slang` (about 30 lines, 8.5 KB
+    SPIR-V) and the fast `k_band2` (11.8 KB SPIR-V; its source stays for the exact variant, see the SplatFps item above).
+    Removing them leaves the other kernels as they are.
+  - Never compiled: about 460 of the 820 entry points of `gnsearch1.slang` (356 are built; the general kernels run the
+    other parameter sets), one line each. No cost in the library.
+  - Compiled as unreachable branches: the removed wavefront search in `search_fix.slang`, about 400 lines (estimate; the
+    wide bad-vector search alone is 258): the generic parameter `WF` (always 0), the band walker (`BR` never passed), the
+    row waits, the row tickets, and the fields in `FixArgs` (host and Slang). A trial removal changed 72 of 73 modules, the
+    ones looked at were 64 bytes larger, cause not looked for. An earlier removal made `k_sfix_e8_u8` about 5 % slower on
+    the 5090 (Dancers UHD, blksize 32 / overlap 16, 2026-12-23): only with SASS / register checks and a speed A/B.
+  - `nnedi3.slang`: `has_dp2a()` always returns false; removing it changed one compiled kernel (`k_nn_pre_u8`), so the
+    same checks apply.
 - The exchange-layer functions that only `vk_ext_test` uses (`mvg_vk_ext.cpp`).
 - cudafilters: `CudaPlanes` and `CudaMerge` could use the token-filter base class if `GetFrame` could be overridden.
 - Small Slang leftovers: the `G1G_` prefix of `gnsearch1.slang` covers more than the general entry points; its groups of
