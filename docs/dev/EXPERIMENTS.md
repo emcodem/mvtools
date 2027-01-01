@@ -5,6 +5,24 @@ Experiments and dead ends, newest first. Each entry is short: goal, what was tri
 folders stay where they are; this file only points to them. Choices that later work must respect go to
 `DECISIONS.md`; this file keeps the reasons and numbers behind them, and the things that did not work.
 
+## E13. CudaBM3D: the reference's temporal match first (2026-12-30 .. 12-31, merged d88a5ab0, removed the same day)
+
+**Goal.** With thSAD_nl and radius > 0, similar blocks of the centre frame push the reference block's own temporal matches out
+of the group on noisy input. The best match of each neighbour frame then took a place before every non-local block.
+
+**Result.** Before the merge only noise 5 and 10 were measured. The direct comparison with noise 1 to 10 (4 clips, white noise,
+mc_interleaved, radius 1 / 2, group 8, thSAD_nl 1.4 / 2.8 / 5.5 x the noise SAD, each at its best sigma), mean change in dB:
+noise 1 -0.11 / -0.27 / -0.30 (worst case -1.16), 2 -0.07 / -0.15 / -0.18, 3 -0.03 / -0.07 / -0.11, 5 +0.04 / -0.01 / -0.04,
+10 +0.12 / +0.07 / +0.05. GPU time of the kernel +1.3 to +3.3 %. With thSAD_dup > 0 (only the copies lose the priority; built, not
+merged) the same picture: +0.05 at noise 5, -0.21 at noise 1. In no release.
+
+**Not covered.** Real film grain, plain clips at thSAD_dup = 0 below noise 5, final step, chroma, eye test.
+
+**Lesson.** Measure low noise too: a clip that is already denoised is the normal input of CudaBM3D. Check that a "denoised" test
+clip really is denoised (two of them held the noisy clip).
+
+**Where.** profile\night1230\tfirst, profile\dtl1231\tfirst_lownoise and duptfirst (RESULTS.md each).
+
 ## E12. CudaBM3D min_dist: candidate lists that keep the spacing (2026-12-29, built, dropped)
 
 **Goal.** With a high thSAD_nl the 8 x 16 candidates lie in one spot, and a third (min_dist 4) to nine tenths (8) of the

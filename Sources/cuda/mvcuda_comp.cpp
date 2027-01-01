@@ -274,11 +274,10 @@ namespace mvc
     pipe_free(buf, bytes); // stream-ordered reuse, as the frame buffers
   }
 
-  std::shared_ptr<DevSubpel> frame_subpel(const std::shared_ptr<DevFrame> &fr, int hpad, int vpad)
+  static std::shared_ptr<DevSubpel> make_subpel(const std::shared_ptr<DevFrame> &fr, int hpad, int vpad)
   {
-    if (!fr || (fr->f.bytes_per_sample != 1 && fr->f.bytes_per_sample != 2))
-      return nullptr;
     const int bps = fr->f.bytes_per_sample;
+    const NoWait no_wait; // an op may be waiting for the lock (frame_super)
     std::lock_guard<std::mutex> lk(fr->extra_m);
     if (fr->subpel && fr->subpel->hpad == hpad && fr->subpel->vpad == vpad)
       return fr->subpel;
@@ -332,6 +331,16 @@ namespace mvc
     pipe_submit([=](cudaStream_t st) { mvc_slang_comp::subpel(grid, SUBPEL_NT, st, spl); });
     fr->subpel = s;
     frame_account_extra(*fr, total);
+    return s;
+  }
+
+  std::shared_ptr<DevSubpel> frame_subpel(const std::shared_ptr<DevFrame> &fr, int hpad, int vpad)
+  {
+    if (!fr || (fr->f.bytes_per_sample != 1 && fr->f.bytes_per_sample != 2))
+      return nullptr;
+    auto s = make_subpel(fr, hpad, vpad);
+    for (int round = 0; !s && round < 32 && make_room(round); round++)
+      s = make_subpel(fr, hpad, vpad);
     return s;
   }
 }

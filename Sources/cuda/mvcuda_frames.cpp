@@ -95,6 +95,12 @@ namespace mvc
     }
     size_t budget_cap();
     std::atomic<size_t> g_budget{ 0 };
+    // After an allocation failed: what the registry may hold instead, when that is less (make_room lowers it). It rises
+    // slowly again with the frames put (frame_put), as the memory may only have been short for a while.
+    size_t g_pressed = SIZE_MAX; // (under g_mutex)
+    std::atomic<size_t> g_short{ 0 }; // size of the last allocation that did not fit (mvcuda_memory_shortage)
+    std::atomic<bool> g_wanted{ false }; // an allocation failed where nothing could be given back (leased_call does it)
+    thread_local int t_no_wait = 0;      // NoWait
 
     size_t budget()
     {
@@ -469,24 +475,7 @@ namespace mvc
         return p;
       }
     }
-    void *p = nullptr;
-    if (cudaMalloc(&p, bytes) != cudaSuccess)
-    {
-      cudaGetLastError();
-      pipe_flush(); // everything released so far becomes free; give the pooled buffers back to the driver
-      {
-        std::lock_guard<std::mutex> lk(g_up_mutex);
-        for (auto &e : *g_up)
-          cudaFree(e.second);
-        g_up->clear();
-      }
-      if (cudaMalloc(&p, bytes) != cudaSuccess)
-      {
-        cudaGetLastError();
-        return nullptr;
-      }
-    }
-    return p;
+    return new_buffer(bytes);
   }
 
   void up_free(void *p, size_t bytes)
@@ -619,6 +608,7 @@ namespace mvc
       void run()
       {
         use_device();
+        const NoWait no_wait;
         cudaStream_t s = pipeline_stream();
         std::vector<std::function<void(cudaStream_t)>> batch;
         for (;;)
@@ -893,26 +883,7 @@ namespace mvc
         return p;
       }
     }
-    void *p = nullptr;
-    if (cudaMalloc(&p, bytes) != cudaSuccess)
-    {
-      cudaGetLastError();
-      // out of memory: give the free pipeline buffers back (after the queued work that may still use them) and retry
-      pipe_flush();
-      {
-        PipePool &pp = pipe_pool();
-      std::lock_guard<std::mutex> lk(pp.m);
-        for (auto &e : pp.free)
-          cudaFree(e.second);
-        pp.free.clear();
-      }
-      if (cudaMalloc(&p, bytes) != cudaSuccess)
-      {
-        cudaGetLastError();
-        return nullptr;
-      }
-    }
-    return p;
+    return new_buffer(bytes);
   }
 
   void *pipe_scratch(int id, size_t bytes)
@@ -926,7 +897,7 @@ namespace mvc
     if (!buf[id])
     {
       void *p = nullptr;
-      if (!use_device() || cudaMalloc(&p, bytes) != cudaSuccess || cudaMemset(p, 0, bytes) != cudaSuccess
+      if (!use_device() || !(p = new_buffer(bytes)) || cudaMemset(p, 0, bytes) != cudaSuccess
         || cudaDeviceSynchronize() != cudaSuccess)
       {
         cudaGetLastError();
@@ -997,6 +968,8 @@ namespace mvc
         rc = -2;
     }
     event_put(done);
+    if (rc && g_wanted.exchange(false))
+      make_room(1); // the caller's next try has more
     return rc;
   }
 
@@ -1055,29 +1028,15 @@ namespace mvc
     return fr;
   }
 
-  void frame_put(const std::shared_ptr<DevFrame> &fr, unsigned long long producer, int frame, MvCudaTokenHeader &out)
+  namespace
   {
-    const unsigned long long token = g_next_token.fetch_add(1);
-    fr->seq = pipe_last_seq(); // the op just queued by this thread writes the frame
-    fr->token = token;
-    Held &hold = t_held[t_held_pos++ % HOLDS];
-    hold.token = token;
-    hold.fr = fr;
-    std::vector<std::shared_ptr<DevFrame>> evicted;
+    size_t allowance() { return std::min(budget(), g_pressed); } // what the registry may hold (under g_mutex)
+
+    // evicts the least recently used frames while the registry holds more than cap bytes, never the last one put. The
+    // caller holds g_mutex, and calls drop_extras with the frames after it let go of it
+    void evict_to(size_t cap, std::vector<std::shared_ptr<DevFrame>> &evicted)
     {
-      std::lock_guard<std::mutex> lk(g_mutex);
-      g_lru.push_front(token);
-      g_put_bytes += fr->bytes;
-      const unsigned long long key = frame_key(producer, frame);
-      g_frames[token] = Slot{ fr, g_lru.begin(), g_put_bytes, key, 0, false };
-      g_unread_bytes += fr->bytes;
-      if (key)
-        (*g_latest)[key] = token;
-      g_bytes += fr->bytes;
-      budget_on_put(fr->bytes);
-      // evict the least recently used frames over the budget, never the one just added. Referenced frames that were
-      // evicted still take their part of it, but not all: a chain that kept nothing would make every frame again
-      const size_t whole = budget(), cap = std::max(whole / 4, whole - std::min(whole, g_ref_bytes));
+      const size_t whole = allowance();
       while (g_bytes > cap && g_lru.size() > 1)
       {
         // Frames nobody has read yet wait for their reader (behind a thread pool for many frames): the oldest frame that
@@ -1120,15 +1079,122 @@ namespace mvc
         g_stats.evictions++;
       }
     }
+
     // An evicted frame can stay reachable (the holds of the thread that made it, pins, readers in flight), but the data
     // kept with it (super pyramids, sub-pel planes: several times the picture) leaves the budget with it: drop it now,
     // a later reader makes it again. Readers in flight hold their own references.
-    for (const auto &e : evicted)
+    void drop_extras(const std::vector<std::shared_ptr<DevFrame>> &evicted)
     {
-      std::lock_guard<std::mutex> lk(e->extra_m);
-      e->supers.clear();
-      e->subpel.reset();
+      for (const auto &e : evicted)
+      {
+        std::lock_guard<std::mutex> lk(e->extra_m);
+        e->supers.clear();
+        e->subpel.reset();
+      }
     }
+  }
+
+  NoWait::NoWait() { t_no_wait++; }
+  NoWait::~NoWait() { t_no_wait--; }
+
+  bool make_room(int round)
+  {
+    if (round > 0)
+    {
+      std::vector<std::shared_ptr<DevFrame>> evicted;
+      {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        evict_to(g_bytes - g_bytes / 8 - 1, evicted); // (at least one frame)
+        g_pressed = std::max(g_bytes, 16 * g_max_frame_bytes.load()); // (a registry of almost nothing makes every frame again)
+      }
+      if (evicted.empty())
+        return false;
+      drop_extras(evicted);
+    }
+    // The free pipeline buffers may still be used by ops queued before they were freed: taken first, given back after
+    // those ops. The flush also frees the upload buffers whose readers have run.
+    std::unordered_multimap<size_t, void *> pipe;
+    std::multimap<size_t, void *> up;
+    {
+      std::lock_guard<std::mutex> lk(pipe_pool().m);
+      pipe.swap(pipe_pool().free);
+    }
+    pipe_call([](cudaStream_t s) {
+      pin_seal(s);
+      cudaStreamSynchronize(s);
+      pin_reclaim();
+    });
+    if (g_exiting)
+      return false;
+    {
+      std::lock_guard<std::mutex> lk(g_up_mutex);
+      up.swap(*g_up);
+    }
+    for (const auto &e : pipe)
+      cudaFree(e.second);
+    for (const auto &e : up)
+      cudaFree(e.second);
+    pool_trim();
+    return true;
+  }
+
+  void *new_buffer(size_t bytes)
+  {
+    void *p = nullptr;
+    // the error is not left for the thread's next cudaGetLastError
+    const auto failed = [&] {
+      const cudaError_t e = cudaMalloc(&p, bytes);
+      if (e == cudaErrorMemoryAllocation && cudaPeekAtLastError() == e)
+        cudaGetLastError();
+      return e == cudaErrorMemoryAllocation;
+    };
+    if (!failed())
+      return p; // (null after another error, a lost device for example)
+    g_short = bytes;
+    size_t free_b = 0, total_b = 0;
+    if (t_no_wait)
+    {
+      pool_trim();
+      if (!failed())
+        return p;
+      g_wanted = true;
+    }
+    else if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || bytes <= total_b) // (else no room would be enough)
+      for (int round = 0; round < 64 && make_room(round); round++)
+        if (!failed())
+          return p;
+    g_short = bytes; // (not that of another thread)
+    return nullptr;
+  }
+
+  void frame_put(const std::shared_ptr<DevFrame> &fr, unsigned long long producer, int frame, MvCudaTokenHeader &out)
+  {
+    const unsigned long long token = g_next_token.fetch_add(1);
+    fr->seq = pipe_last_seq(); // the op just queued by this thread writes the frame
+    fr->token = token;
+    Held &hold = t_held[t_held_pos++ % HOLDS];
+    hold.token = token;
+    hold.fr = fr;
+    std::vector<std::shared_ptr<DevFrame>> evicted;
+    {
+      std::lock_guard<std::mutex> lk(g_mutex);
+      g_lru.push_front(token);
+      g_put_bytes += fr->bytes;
+      const unsigned long long key = frame_key(producer, frame);
+      g_frames[token] = Slot{ fr, g_lru.begin(), g_put_bytes, key, 0, false };
+      g_unread_bytes += fr->bytes;
+      if (key)
+        (*g_latest)[key] = token;
+      g_bytes += fr->bytes;
+      budget_on_put(fr->bytes);
+      if (g_pressed != SIZE_MAX && (g_pressed += fr->bytes / 256) >= budget())
+        g_pressed = SIZE_MAX;
+      // evict the least recently used frames over the budget, never the one just added. Referenced frames that were
+      // evicted still take their part of it, but not all: a chain that kept nothing would make every frame again
+      const size_t whole = allowance(), cap = std::max(whole / 4, whole - std::min(whole, g_ref_bytes));
+      evict_to(cap, evicted);
+    }
+    drop_extras(evicted);
     std::memset(&out, 0, sizeof(out));
     out.magic = MVCUDA_TOKEN_MAGIC;
     out.layout = MVCUDA_TOKEN_LAYOUT;
@@ -1747,6 +1813,17 @@ extern "C" int mvcuda_token_hold(unsigned long long token)
   return 0;
 }
 
+extern "C" int mvcuda_memory_shortage(unsigned long long out[3])
+{
+  size_t free_b = 0, total_b = 0;
+  if (!out || !mvc::g_short || !mvc::use_device() || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
+    return -4;
+  out[0] = mvc::g_short;
+  out[1] = free_b;
+  out[2] = total_b;
+  return 0;
+}
+
 extern "C" void mvcuda_frame_stats(MvCudaFrameStats *s)
 {
   if (!s)
@@ -1754,7 +1831,7 @@ extern "C" void mvcuda_frame_stats(MvCudaFrameStats *s)
   std::lock_guard<std::mutex> lk(mvc::g_mutex);
   *s = mvc::g_stats;
   s->bytes = mvc::g_bytes + mvc::g_ref_bytes;
-  s->budget = mvc::budget();
+  s->budget = mvc::allowance();
   s->frames = mvc::g_frames.size();
 }
 
@@ -1823,7 +1900,7 @@ extern "C" int mvcuda_frame_fields(const unsigned long long *in_tokens, int n_in
   }
   auto dst = mvc::frame_alloc(*out_fmt);
   if (!dst)
-    return -4;
+    return -2;
   mvc_slang_fd::FdCopy c[6] = {};
   int n = 0;
   unsigned char *const dbase = (unsigned char *)dst->plane[0]; // one buffer for all planes of a frame

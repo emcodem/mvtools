@@ -120,6 +120,7 @@ namespace
       ring_frame_[0].assign(win_, -1);
       ring_frame_[1].assign(win_, -1);
       acc_owner_.assign(win_, -1);
+      p_.own_window = mc_ ? 1 : 0;
       copy_planes_ = false;
       for (int q = 0; q < tf_.planes; ++q)
         if (!(p_.sigma[q] > 0.0f))
@@ -263,7 +264,7 @@ namespace
         env->ThrowError("CudaBM3D: frame %d is a GPU token frame of layout %d, which this mvtools2 cannot read (it knows "
           "layout %d). Use the GPU plugins of one release together.", n, h.layout, MVCUDA_TOKEN_LAYOUT);
       if (f.rc && f.key)
-        env->ThrowError("CudaBM3D: frame %d could not be uploaded to the GPU (code %d).", n, f.rc);
+        env->ThrowError("CudaBM3D: frame %d could not be uploaded to the GPU (code %d)%s.", n, f.rc, gpuin::why_not_read(f.rc));
       if (f.rc)
         env->ThrowError("CudaBM3D: frame %d is a GPU token frame of another format than the clip announces.", n);
       return f;
@@ -277,20 +278,23 @@ namespace
       unsigned long long bytes = 0;
       ctx_ = GpuBackend::instance().bm3d_create(&p_, &tf_, &bytes);
       if (!ctx_)
-        env->ThrowError("CudaBM3D: the GPU buffers could not be allocated (device memory full?).");
+        env->ThrowError("CudaBM3D: the GPU buffers could not be allocated%s.",
+          gpuin::why_not_read(-2));
       if (stats_ && GpuBackend::instance().bm3d_stats(ctx_, nullptr) != 0)
-        env->ThrowError("CudaBM3D: the statistics buffer could not be allocated.");
+        env->ThrowError("CudaBM3D: the statistics buffer could not be allocated%s.",
+          gpuin::why_not_read(-2));
       if (logging())
         std::fprintf(stderr, "CudaBM3D: %.1f MB of buffers\n", bytes / 1048576.0);
     }
 
     void check(int rc, int frame, const char *what, IScriptEnvironment *env)
     {
-      if (rc == MVCUDA_TOKEN_GONE)
+      const char *why = gpuin::why_not_read(rc);
+      if (rc == MVCUDA_TOKEN_GONE && !*why)
         env->ThrowError("CudaBM3D: frame %d (%s): a GPU token frame was evicted and could not be made again. Raise "
           "MVCUDA_CACHE_MB.", frame, what);
       if (rc != 0)
-        env->ThrowError("CudaBM3D: frame %d: the GPU call (%s) failed (code %d)%s.", frame, what, rc, gpuin::why_not_read(rc));
+        env->ThrowError("CudaBM3D: frame %d: the GPU call (%s) failed (code %d)%s.", frame, what, rc, why);
     }
 
     int clampf(int f) const { return std::clamp(f, 0, vi.num_frames - 1); }
@@ -378,7 +382,7 @@ namespace
       GpuFrame src = {};
       if (copy_planes_)
         src = fetch(0, src_index(o), env);
-      const int a = slot(o);
+      const int a = mc_ ? 0 : slot(o);
       const int rc = run_inputs(&src, copy_planes_ ? 1 : 0, env, [&](const unsigned long long *token) {
         return GpuBackend::instance().bm3d_emit(ctx_, a, copy_planes_ ? *token : 0, producer_, o, &h);
       });
@@ -460,7 +464,7 @@ namespace
       {
         if (!remap_ && z != p_.radius)
           continue;
-        acc.push_back(slot(n)); // the accumulator emit() reads
+        acc.push_back(0); // the context has only this one
         zz.push_back(z);
         clear.push_back(acc.size() == 1 ? 1 : 0);
       }

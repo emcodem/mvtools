@@ -413,9 +413,13 @@ CUDA-only ones (marked) are frozen.
 
 ## AMD: open after 2026-12-31
 
-- Random small errors in single frames of 16-bit clips (integrated RDNA2 GPU, several queues, about 1 of 100 frames; once also with one queue).
-  Cause not known. The missing buffer barriers (`freq`, `pay` in search_fix.slang) and the waits between queues (`MVG_VK_HOST_WAITS`)
-  are in; whether they help needs a test on that GPU. Not explained: why 8-bit clips never failed.
-- `CudaMAnalyse` with pel=4 crashes while the driver compiles `k_sgen_e2_u8`. Suspicion: a buffer address kept in group-shared memory.
-  The compile test (profile\amd_fix\compile_test) decides.
+ON HOLD until an AMD card is here (user, 2026-12-31).
+
+- Random small errors in single frames with `CudaMAnalyse` (integrated RDNA2 GPU, 8 and 16 bit, 1080p, 4 queues, 10 runs each): 5 to 9 runs wrong,
+  with `global=false` none; only the first 15 frames of a run. One queue: rare, not gone. The buffer barriers in search_fix.slang and
+  `MVG_VK_HOST_WAITS` do not help. Cause not known. First step: `glob_tail = 0` on AMD (the existing pass `k_glob_interp_s` makes the global
+  vector). Only if that fails: clear, count and read of `freq` in passes of their own, as CudaMAnalyseP does.
+- `CudaMAnalyse` with pel=4 (all `k_sgen*`, `k_sgx*`): the AMD compiler crashes on buffer addresses in group-shared memory (`s_gr32`, `s_gr64`).
+  Modules with the addresses as integers compile; not run yet. First step: store them as `uint2` with `bit_cast`, as `s_rtab16` does, on all
+  GPUs; output and speed on NVIDIA must stay.
 - NNEDI3 with 48x6 windows above 8 bit needs more than 32 KB of group-shared memory: no check at creation.

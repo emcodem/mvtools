@@ -73,6 +73,10 @@ MVCUDA_API unsigned mvcuda_features(void);
 // thread's next call. Optional export; does not make the device
 MVCUDA_API const char *mvcuda_feature_missing(unsigned feat);
 
+// The last allocation of device memory that did not fit (at the first try), in bytes: out[0] its size, out[1] what is free
+// now, out[2] the device's memory. -4 when all did. For error messages. Optional export
+MVCUDA_API int mvcuda_memory_shortage(unsigned long long out[3]);
+
 // ---- GPU MSuper, see mvcuda_super.cpp ------------------------------------------------------------------
 // All planes are packed (no pitch gap) padded planes of 16-bit samples: (w + 2*hpad) x (h + 2*vpad).
 
@@ -912,7 +916,9 @@ typedef struct
   int radius;         // 0..16
   int chroma;         // CBM3D (4:4:4): block matching on luma, all planes in one group
   int final_;         // the reference clip is given (Wiener step)
-  int extractor_exp;  // not used (engine 1's pre-rounding of its sums; the kernel's sums are deterministic)
+  int own_window;     // 1: every centre frame has a window of its own (no frames or estimates shared with the next one):
+                      // the context has one accumulator (0) and needs much less memory. 0: a sliding window. (Always 0
+                      // in earlier builds, where the field had another name and no use)
   int full_range;     // the clip's range for the float conversion
   int engine;         // 2 (the BM3D kernel); create fails with any other value (engine 1 was removed)
   int group;          // members per group, 8 or 16
@@ -935,6 +941,7 @@ typedef struct
                       // and candidates from it. The clip's blocks are filtered. chroma: its Y plane. 0: none
 } MvCudaBm3dParams;
 // a new context for frames of format f (device memory allocated here); nullptr on failure. bytes (or null): its size
+// own_window: mvcuda_bm3d_centre computes in every call and takes accumulator 0 only, cleared by its first entry
 MVCUDA_API void *mvcuda_bm3d_create(const MvCudaBm3dParams *p, const MvCudaFrameFormat *f, unsigned long long *bytes);
 MVCUDA_API void mvcuda_bm3d_free(void *ctx);
 // converts n (1..8) device frames: tokens[i] into float slot slot[i] of the source (ref[i] 0) or reference clip (1)

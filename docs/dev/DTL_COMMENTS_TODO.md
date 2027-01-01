@@ -71,6 +71,12 @@ a GPU item is done in Slang / for both backends, no CUDA-only work.
    for zero vectors) instead of the median in `PlaneOfBlocks::EstimateGlobalMVDoubled`; alternatively
    `NVENCAnalyse(outputglobalmv=true)`. Stage 2: MAnalyse takes the external global vector (+ its super_prglobal) as
    one more candidate next to its own and keeps the cheaper one (his 3-step workflow in #55).
+   2026-12-31 (discussion #3): he asks for a higher priority: `ExtractGlobalMV()` with MDepan's method on finished pel=4 vectors; the vector also as frame
+   properties (`EGMV_globalMV_dx`, `_dy`), passed on by MCompensate / MDegrain for display. First step: measure the gain of the pel-4 vector.
+   Measured the same day (profile\dtl1231\globalmv): he is right that the vector is rounded to whole pixels. A precise compensated clip alone (possible
+   today with MDepan + DePan, script_today.avs) gives +0.00 to +0.07 dB (flat synthetic pans up to +0.2), because MAnalyse still tests that clip at its own rounded vector. With the
+   vector given to MAnalyse as well: up to +0.7 dB on synthetic pans, but 0 to -0.24 dB on two real pans. Not built; needs a real clip that gains
+   (about 200 lines on the CPU, the GPU search extra).
    Info (#54, no action): with zero + global predictor clips more grain stays on flat areas at equal thSAD (more
    stable zero / global vectors, higher SAD); thSCD1 400 is too low for grainy sources, he uses 700.
 
@@ -189,12 +195,18 @@ EXPERIMENTS.md.
    MAnalyse only change the search metric for luma flicker and fades; they do not correct the block. Test case: `ma_pass2.mkv`,
    about 00:08 and 00:12 (shadow in / out). First step if wanted: measure on that clip and one fade how many blocks thSAD
    rejects with and without the mean offset, before any filter work. (b) after the selection work of issue #12.
+   2026-12-31, his test: a still picture with AddGrain and FadeOut over about 1 second (frames = fps), MDegrainN with tr 3 to 6 or more; count
+   how many frame pairs keep their weight and how many run into the scene-change limit, against the same clip without the fade.
+   His result (comment 20950054, 2.7.50 on the CPU, tr 6, thSAD 250, thSCD1 400): from the first frames of the fade the bright areas stay noisy, in
+   the middle single blocks at random, at the end the whole frame, with coloured patches in the difference. A good test case for this item.
 35. MLE denoising filter with a texture library (discussion #13, 2026-12-27), for very noisy sources (SNR below 1). Align many
    candidate blocks to a clean estimate (normalised correlation; shift, lighting, optional rotation and scale), take the
    first principal component, repeat; clean blocks are kept in a library per shot and optionally per film. Research, a new
    filter; the quality claims are not tested. Overlaps with the KLT variants and the mirrored / rotated matches of the
    MDegrain4D plan, and with item 34. First step if wanted: a small offline model of part 1 (one shot, shift + lighting only)
    against CudaBM3D and MDegrainN; library and multi-GPU parts only if that wins.
+   2026-12-31: he means the local SNR (detail of 5 to 10 levels, noise of 3 to 5), not that of the full signal. His test material: a normal clip with
+   the contrast lowered to about 5 % and the same noise added.
 
 ## I. Reported problems (GitHub discussions)
 
@@ -208,6 +220,12 @@ EXPERIMENTS.md.
    Measured 2026-12-30: his tr 12 script needs 14 to 21 GB of host memory on our PC, more than his 16 GB (likely cause, not
    proven). A start-up error of CudaMCompensate with a normal source clip was fixed the same day (evicted frames without a
    usable reference); the script described here has no CudaMCompensate, so it is not the explanation.
+   2026-12-31, HIGH PRIORITY (user): new report (discussion #6, https://github.com/emcodem/mvtools/discussions/6#discussioncomment-20938712): scripts that make bm_ref
+   clips for CudaBM3D (CudaMDegrain3D and others) often stop at the start with a message like "GPU memory too small"; two ways in one script
+   do not fit. Asked for the exact text, a script and Prefetch.
+   His answer: 1080p 16 bit, one CudaMDegrain3D (tr 3 to 6) as bm_ref of two CudaBM3D calls, no Prefetch for the GPU part; no exact text.
+   DONE the same day, not released: CudaBM3D with mc_interleaved needs about half (996 -> 443 MB in the study), memory kept for reuse is given back
+   before an allocation fails, errors name the sizes (profile\dtl1231\memory and memfix). Tested with a simulated limit, not on a 6 GB card.
 
 ## J. Points of his doom9 posts that had no entry (added 2026-12-30, ideas only, not decided by the user)
 

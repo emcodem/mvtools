@@ -33,10 +33,6 @@ Change log
   - Add: CudaMDegrain1..6, CudaMDegrainN and CudaMCompensate take super clips with pel=4 on the GPU. Before, that was an
     error, or ran on the CPU with cuda_cpu_fallback = true. The output is the same as the CPU filters', and the references
     need no more GPU memory than with pel=2.
-  - Mod: CudaBM3D: thSAD_nl with radius > 0 (and thSAD_dup = 0): the reference block's own best temporal match in every
-    neighbour frame now takes a place in the group before every non-local block, when its SAD is below thSAD_nl. Before,
-    similar blocks of the same frame pushed it out on noisy input. The output of such scripts changes (stronger
-    denoising at the same sigma); all other scripts give the same output as before.
   - Add: CudaMDegrain3D: centre_only=true writes back only the filtered reference block, not the estimates of the other
     members of its group. sigma_spatial now works in the final pass (ref) too; before, it was ignored there.
   - Add: MRecalculate: trymany=true searches around the 4 old vectors next to a block too, not only around the
@@ -47,11 +43,19 @@ Change log
   - Add: Vulkan: GPUs without atomic addition of 32-bit floats (AMD RX 5000 / 6000, graphics of Ryzen 7000 desktop
     processors) are no longer refused. All filters run on them except CudaBM3D and CudaMDegrain3D (error at creation).
     Tested on an integrated Radeon (RDNA2) only.
+  - Mod: CudaBM3D: mc_interleaved=true needs about half the GPU memory for its buffers. Same output.
+  - Mod: when the GPU memory is full, all buffers that are kept for reuse and then the oldest stored frames are given back
+    and the allocation is tried again. Before, filters stopped with an error although memory could have been freed.
+  - Mod: CudaBM3D, CudaMDegrain3D: an error for lack of GPU memory says how much was needed, how much is free, and what
+    helps. So do the errors of other filters about frames that could not be read from or sent to the GPU.
+  - Fix: CudaMAnalyseP: two or more calls with different level counts (other blksize, overlap or levels) on one super clip
+    or on super clips of the same picture stopped with "the GPU search of frame ... failed" (with chroma=true or pel=4).
+    Since the release of 2026-12-08.
   - Fix: Vulkan: AMD GPUs: a workaround for wrong results and hangs of the motion search. On one AMD driver 8-bit writes to
     GPU memory were lost and one barrier was observed not to be enough in the step that makes the global vector; the
     kernels now write in another form and use two barriers there. AMD only: nothing changes on other GPUs. Confirmed on
     an integrated Radeon (RDNA2). MVG_VK_AMD_FIX=0 turns it off, =1 turns it on for any GPU (for tests).
-  - Mod: Vulkan: AMD GPUs: one queue by default. With several queues, single frames of 16-bit clips had a small wrong area
+  - Mod: Vulkan: AMD GPUs: one queue by default. With several queues, single frames had a small wrong area
     at random on an integrated Radeon, and many filter threads were often much slower. MVG_VK_QUEUES=n (1 .. 8) overrides.
   - Fix: CudaMAnalyse: two steps of the search read GPU memory that other threads of the same group had just written without
     the memory barrier the Vulkan rules ask for. No wrong output is known to come from it. Same output and speed on NVIDIA.

@@ -675,14 +675,14 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     return a;
   };
   // the parts of level l's arguments that are offsets in the super frames' buffers (chroma, pel 4); an error when the
-  // two supers differ in their layout
+  // two supers differ in the layout of this level (their level counts may differ, see covers in mvcuda_core.cpp)
   auto level_offsets = [&](int l, const mvc::DevSuper *sa, const mvc::DevSuper *sb, G1Args &a) -> cudaError_t {
     if (ch)
     {
       // chroma: the U / V planes of the level are read from the super frames' buffers (every plane of a super in one
       // buffer, the same layout in both supers): sample offsets of the planes' sub-sample planes
       const mvc::DevPlane &pu = sa->pl[l * 3 + 1], &pv = sa->pl[l * 3 + 2];
-      if (!sa->block || !sb->block || sa->block_bytes != sb->block_bytes || pu.d.ew != pv.d.ew || pu.d.eh != pv.d.eh)
+      if (!sa->block || !sb->block || pu.d.ew != pv.d.ew || pu.d.eh != pv.d.eh)
         return cudaErrorInvalidValue;
       a.cpitch = pu.d.ew;
       a.cns = pu.d.ew * pu.d.eh;
@@ -727,7 +727,7 @@ int mvc::gnsearch1_dev(const MvCudaSuperParams *sp, const MvCudaGnParams *gp, co
     if (l == 0 && sp->pel == 4)
     {
       const mvc::DevPlane &py = sa->pl[0];
-      if (!sa->block || !sb->block || sa->block_bytes != sb->block_bytes || py.nsub != 16)
+      if (!sa->block || !sb->block || py.nsub != 16)
         return cudaErrorInvalidValue;
       const ptrdiff_t o0 = (const char *)py.sub[0] - (const char *)sa->block;
       const ptrdiff_t d = (const char *)py.sub[1] - (const char *)py.sub[0];

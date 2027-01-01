@@ -79,14 +79,18 @@ namespace
     bool init();
     size_t bytes() const { return bytes_; }
     int window() const { return 2 * p_.radius + 1; }
+    int accumulators() const { return p_.own_window ? 1 : window(); }
+    // the estimates of the planes that centre() computes at a time: with a window of its own the planes go one after
+    // the other through the same buffers, as no estimate is used again for the next window (chroma: one launch makes all)
+    bool plane_by_plane() const { return p_.own_window && !p_.chroma; }
     const MvCudaFrameFormat &format() const { return f_; }
     bool processed(int q) const { return p_.sigma[q] > 0.0f; }
 
     // the queued work of the calls (stream st)
     int convert(cudaStream_t st, bool ref, int slot, const mvc::DevFrame &fr);
-    int centre(cudaStream_t st, const int *slots);
+    int centre(cudaStream_t st, const int *slots, int q0, int q1); // planes q0 .. q1 - 1 (chroma: always all)
     int clear(cudaStream_t st, int acc);
-    int add(cudaStream_t st, int acc, int z);
+    int add(cudaStream_t st, int acc, int z, int q0, int q1);
     int emit(cudaStream_t st, int acc, const mvc::DevFrame *src, const mvc::DevFrame &out);
     // statistics: collection on; the counters of the last computed centre
     bool stats_on();
@@ -96,25 +100,32 @@ namespace
   private:
     int plane_w(int q) const { return q == 0 ? f_.width : f_.width / f_.x_ratio_uv; }
     int plane_h(int q) const { return q == 0 ? f_.height : f_.height / f_.y_ratio_uv; }
+    int refs() const { return p_.final_ || p_.bm_ref ? 2 : 1; }
+    // bm_ref 1: the kernel reads only the centre frame of the reference clip. A window of its own keeps only that one (a
+    // sliding window needs the others later)
+    bool ref_centre_only() const { return p_.own_window && p_.bm_ref == 1; }
+    int ref_frames() const { return refs() == 1 ? 0 : ref_centre_only() ? 1 : window(); }
 
     MvCudaBm3dParams p_;
     MvCudaFrameFormat f_;
     int stride_ = 0;           // floats per row, every plane
     size_t plane_off_[3] = {}; // float offset of each plane inside a frame slot
     size_t frame_floats_ = 0;  // one frame slot
-    size_t res_off_[3] = {};   // per plane: [window][2][h][stride] (chroma: one block [3][window][2][h][stride] at 0)
+    size_t res_off_[3] = {};   // per plane: [window][2][h][stride] (chroma: one block [3][window][2][h][stride] at 0;
+                               // plane_by_plane: all at 0)
     size_t acc_off_[3] = {};   // per plane inside an accumulator slot: [2][h][stride]
     size_t acc_floats_ = 0;
     Conv to_f_[3] = {}, from_f_[3] = {};
     void *buf_ = nullptr;      // one allocation for the five arrays below
     size_t bytes_ = 0;
-    float *ring_ = nullptr;    // [2 (src, ref)][window][frame_floats]
-    float *win_ = nullptr;     // gather buffer: [(final ? 2 : 1)][planes in the kernel][window][h][stride]
+    float *ring_ = nullptr;    // [window][frame_floats] of the clip, then [ref_frames][frame_floats] of the reference
+    float *win_ = nullptr;     // gather buffer: [planes in the kernel][window][h][stride], then the reference's: the same
+                               // (ref_centre_only: [h][stride] of the plane matched)
     float *res_ = nullptr;     // the coarse parts of the estimates
     float *res_lo_ = nullptr;  // the fine parts, laid out as res_ (both go into acc_ with bm3d2_acc)
     float thr_[3] = {};        // hard threshold on the orthonormal coefficients (float units); final: the Wiener sigma
     float thr0_[3] = {};       // the same for the group-mean slice (sigma_spatial)
-    float *acc_ = nullptr;     // [window][acc_floats]
+    float *acc_ = nullptr;     // [accumulators][acc_floats]
     // statistics: per plane [MVCUDA_BM3D_NSTAT][2] uints (64-bit counters, low word first), each plane's part
     // 256 bytes from the previous one (buffer offsets aligned for every backend)
     static constexpr int stats_plane = 64;
@@ -162,11 +173,10 @@ namespace
 
     // gather buffer and estimates
     size_t win_floats = 0, res_floats = 0, acc_floats = 0;
-    const size_t refs = p_.final_ || p_.bm_ref ? 2 : 1;
     if (p_.chroma)
     {
       const size_t n = static_cast<size_t>(f_.height) * stride_;
-      win_floats = refs * 3 * win * n;
+      win_floats = (3 * win + (ref_centre_only() ? 1 : 3 * ref_frames())) * n;
       for (int q = 0; q < 3; ++q)
       {
         res_off_[q] = static_cast<size_t>(q) * win * 2 * n;
@@ -179,13 +189,13 @@ namespace
     {
       for (int q = 0; q < 3; ++q)
       {
-        res_off_[q] = res_floats;
+        res_off_[q] = plane_by_plane() ? 0 : res_floats;
         acc_off_[q] = acc_floats;
         if (q < f_.planes && processed(q))
         {
           const size_t n = static_cast<size_t>(plane_h(q)) * stride_;
-          win_floats = std::max(win_floats, refs * win * n);
-          res_floats += static_cast<size_t>(win) * 2 * n;
+          win_floats = std::max(win_floats, (win + ref_frames()) * n);
+          res_floats = std::max(res_floats, res_off_[q] + static_cast<size_t>(win) * 2 * n);
           acc_floats += 2 * n;
         }
       }
@@ -205,10 +215,10 @@ namespace
     }
 
     // every part a multiple of 64 floats (256 bytes): each starts aligned
-    const size_t ring_floats = refs * win * frame_floats_;
+    const size_t ring_floats = (win + ref_frames()) * frame_floats_;
     win_floats = std::max<size_t>(win_floats, 64);
     res_floats = std::max<size_t>(res_floats, 64);
-    const size_t acc_total = std::max<size_t>(static_cast<size_t>(win) * acc_floats_, 64);
+    const size_t acc_total = std::max<size_t>(accumulators() * acc_floats_, 64);
     bytes_ = (ring_floats + win_floats + 2 * res_floats + acc_total) * sizeof(float);
     buf_ = mvc::dev_alloc(bytes_);
     if (!buf_)
@@ -223,7 +233,8 @@ namespace
 
   int Bm3dCtx::convert(cudaStream_t st, bool ref, int slot, const mvc::DevFrame &fr)
   {
-    float *dst = ring_ + (static_cast<size_t>(ref ? window() : 0) + slot) * frame_floats_;
+    const int at = !ref ? slot : window() + (ref_centre_only() ? 0 : slot);
+    float *dst = ring_ + at * frame_floats_;
     for (int q = 0; q < f_.planes; ++q)
     {
       if (!p_.chroma && !processed(q))
@@ -237,22 +248,37 @@ namespace
     return 0;
   }
 
-  int Bm3dCtx::centre(cudaStream_t st, const int *slots)
+  int Bm3dCtx::centre(cudaStream_t st, const int *slots, int q0, int q1)
   {
     const int win = window();
-    const int refs = p_.final_ || p_.bm_ref ? 2 : 1;
-    auto frame = [&](int o, int z) { return ring_ + (static_cast<size_t>(o) * win + slots[z]) * frame_floats_; };
-    if (stats_ && cudaMemsetAsync(stats_, 0, stats_bytes, st) != cudaSuccess)
+    // planes a .. b - 1 of the window's frames, n floats each, into win_, then the reference's behind them (at ref)
+    auto gather = [&](int a, int b, size_t n) {
+      float *dst = win_;
+      auto copy = [&](int q, int at) {
+        const bool ok = cudaMemcpyAsync(dst, ring_ + at * frame_floats_ + plane_off_[q], n * sizeof(float),
+          cudaMemcpyDeviceToDevice, st) == cudaSuccess;
+        dst += n;
+        return ok;
+      };
+      for (int o = 0; o < (ref_centre_only() ? 1 : refs()); ++o)
+        for (int q = a; q < b; ++q)
+          for (int z = 0; z < win; ++z)
+            if (!copy(q, o * win + slots[z]))
+              return false;
+      return !ref_centre_only() || copy(a, win);
+    };
+    // where the reference's planes start for the kernel, which counts from the window's first frame (it reads only the
+    // centre frame when only that one is there)
+    auto reference = [&](int planes, size_t n) {
+      return win_ + (static_cast<size_t>(planes) * win - (ref_centre_only() ? p_.radius : 0)) * n;
+    };
+    if (q0 == 0 && stats_ && cudaMemsetAsync(stats_, 0, stats_bytes, st) != cudaSuccess)
       return -2;
     if (p_.chroma)
     {
       const size_t n = static_cast<size_t>(f_.height) * stride_;
-      for (int o = 0; o < refs; ++o)
-        for (int q = 0; q < 3; ++q)
-          for (int z = 0; z < win; ++z)
-            if (cudaMemcpyAsync(win_ + ((static_cast<size_t>(o) * 3 + q) * win + z) * n, frame(o, z) + plane_off_[q],
-                  n * sizeof(float), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
-              return -2;
+      if (!gather(0, 3, n))
+        return -2;
       if (cudaMemsetAsync(res_, 0, 3 * static_cast<size_t>(win) * 2 * n * sizeof(float), st) != cudaSuccess)
         return -2;
       // one launch for the three planes: groups found on Y (matching parameters of Y), every processed plane
@@ -261,23 +287,20 @@ namespace
       if (cudaMemsetAsync(res_lo_, 0, 3 * static_cast<size_t>(win) * 2 * n * sizeof(float), st) != cudaSuccess)
         return -2;
       const float thc[4] = { processed(1) ? thr_[1] : 0.0f, processed(2) ? thr_[2] : 0.0f, thr0_[1], thr0_[2] };
-      const float *msrc = p_.final_ ? win_ + 3 * static_cast<size_t>(win) * n : win_;
+      const float *msrc = p_.final_ ? reference(3, n) : win_;
       return mvc_slang_bm3d::bm3d2(st, res_, res_lo_, msrc, f_.width, f_.height, stride_,
         processed(0) ? thr_[0] : 0.0f, p_.block_step[0], p_.bm_range[0], p_.radius, p_.ps_num[0], p_.ps_range[0],
         p_.group, p_.remap != 0, p_.thsad_nl / 255.0f, stats_, p_.pow2 != 0, p_.athr, thr0_[0], p_.min_dist,
         p_.thsad_dup / 255.0f, p_.final_ ? win_ : nullptr, thc,
-        p_.bm_ref ? win_ + 3 * static_cast<size_t>(win) * n : nullptr, p_.bm_ref); // bm_ref: matched on its Y
+        p_.bm_ref ? reference(3, n) : nullptr, p_.bm_ref); // bm_ref: matched on its Y
     }
-    for (int q = 0; q < f_.planes; ++q)
+    for (int q = q0; q < q1; ++q)
     {
       if (!processed(q))
         continue;
       const size_t n = static_cast<size_t>(plane_h(q)) * stride_;
-      for (int o = 0; o < refs; ++o)
-        for (int z = 0; z < win; ++z)
-          if (cudaMemcpyAsync(win_ + (static_cast<size_t>(o) * win + z) * n, frame(o, z) + plane_off_[q],
-                n * sizeof(float), cudaMemcpyDeviceToDevice, st) != cudaSuccess)
-            return -2;
+      if (!gather(q, q + 1, n))
+        return -2;
       float *res = res_ + res_off_[q];
       if (cudaMemsetAsync(res, 0, static_cast<size_t>(win) * 2 * n * sizeof(float), st) != cudaSuccess)
         return -2;
@@ -287,13 +310,13 @@ namespace
         return -2;
       // final step: the groups are found on the reference clip (the basic estimate, the second half of win_) and
       // the clip's own frames (the first half) are filtered
-      const float *msrc = p_.final_ ? win_ + static_cast<size_t>(win) * n : win_;
+      const float *msrc = p_.final_ ? reference(1, n) : win_;
       if (const int rc = mvc_slang_bm3d::bm3d2(st, res, lo, msrc, plane_w(q), plane_h(q), stride_, thr_[q],
             p_.block_step[q], p_.bm_range[q], p_.radius, p_.ps_num[q], p_.ps_range[q], p_.group, p_.remap != 0,
             p_.thsad_nl / 255.0f, // one 8-bit step is 1/255 in the float units of the converted planes
             stats_ ? stats_ + q * stats_plane : nullptr, p_.pow2 != 0, p_.athr, thr0_[q], p_.min_dist,
             p_.thsad_dup / 255.0f, p_.final_ ? win_ : nullptr, nullptr,
-            p_.bm_ref ? win_ + static_cast<size_t>(win) * n : nullptr, p_.bm_ref))
+            p_.bm_ref ? reference(1, n) : nullptr, p_.bm_ref))
         return rc;
     }
     return 0;
@@ -305,9 +328,9 @@ namespace
         == cudaSuccess ? 0 : -2;
   }
 
-  int Bm3dCtx::add(cudaStream_t st, int acc, int z)
+  int Bm3dCtx::add(cudaStream_t st, int acc, int z, int q0, int q1)
   {
-    for (int q = 0; q < f_.planes; ++q)
+    for (int q = q0; q < q1; ++q)
     {
       if (!processed(q))
         continue;
@@ -425,21 +448,27 @@ extern "C" int mvcuda_bm3d_centre(void *ctx, int compute, const int *slots, int 
     return -1;
   Bm3dCtx &c = *static_cast<Bm3dCtx *>(ctx);
   for (int i = 0; i < n_add; i++)
-    if (add_acc[i] < 0 || add_acc[i] >= c.window() || add_z[i] < 0 || add_z[i] >= c.window())
+    if (add_acc[i] < 0 || add_acc[i] >= c.accumulators() || add_z[i] < 0 || add_z[i] >= c.window())
       return -4;
+  const int planes = c.format().planes, step = c.plane_by_plane() ? 1 : planes;
+  if (step < planes && !compute)
+    return -4; // the estimates of the other planes are gone
   bool ran = false;
   int rc = mvc::leased_call(nullptr, 0, [&](cudaStream_t st) {
     ran = true;
-    if (compute)
-      if (const int r = c.centre(st, slots))
-        return r;
-    for (int i = 0; i < n_add; i++)
+    for (int q = 0; q < planes; q += step)
     {
-      if (add_clear[i])
-        if (const int r = c.clear(st, add_acc[i]))
+      if (compute)
+        if (const int r = c.centre(st, slots, q, q + step))
           return r;
-      if (const int r = c.add(st, add_acc[i], add_z[i]))
-        return r;
+      for (int i = 0; i < n_add; i++)
+      {
+        if (add_clear[i] && q == 0) // (every plane)
+          if (const int r = c.clear(st, add_acc[i]))
+            return r;
+        if (const int r = c.add(st, add_acc[i], add_z[i], q, q + step))
+          return r;
+      }
     }
     return 0;
   });
@@ -454,7 +483,7 @@ extern "C" int mvcuda_bm3d_emit(void *ctx, int acc, unsigned long long src, unsi
   if (!mvc::use_device())
     return -1;
   Bm3dCtx &c = *static_cast<Bm3dCtx *>(ctx);
-  if (acc < 0 || acc >= c.window())
+  if (acc < 0 || acc >= c.accumulators())
     return -4;
   std::shared_ptr<mvc::DevFrame> in;
   const mvc::DevFrame *raw[1] = {};

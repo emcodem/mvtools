@@ -69,15 +69,7 @@ namespace mvc
         return p;
       }
     }
-    void *p = nullptr;
-    if (cudaMalloc(&p, bytes) != cudaSuccess)
-    {
-      // out of memory: give the pooled buffers back and try once more
-      pool_trim();
-      if (cudaMalloc(&p, bytes) != cudaSuccess)
-        return nullptr;
-    }
-    return p;
+    return new_buffer(bytes);
   }
 
   void dev_free(void *p, size_t bytes)
