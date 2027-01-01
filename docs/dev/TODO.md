@@ -45,19 +45,6 @@ NVIDIA-only hardware paths (NVOFA / NVENC) are in mvtools_nvhw. Cleaned up 2026-
 - **Rare md5 flips of DTL's scripts on the BM3D side branch** (also without MC): first check whether the script hashes
   GPU frames without CudaDownload. That was the cause of the run-to-run md5 change of a small CudaMSuper /
   CudaMAnalyse / CudaMDegrain1 chain (2026-12-08): 12 of 12 runs identical with CudaDownload.
-- **Race in the GPU QTGMC chain, exact path**: XDCAM HD Fast, `gpu all` (QTGMC_gpu_out = true), 120 frames,
-  Prefetch 12: about 1 of 6 runs started after the GPU was idle (20 s pause) gives a different frame 43 (186 luma
-  samples in rows 1001..1029, columns 1187..1220, |diff| mostly 1-2, max 14; chroma identical); back-to-back runs
-  always give the CPU result. Not yet seen with `gpu tokens+edi`. 2026-11-15 evening, more often (QTGMC_gpu_on(), 100
-  frames, back to back): Slow 3 runs -> 3 md5 (one = CPU), Slower 3 -> 3. Our CPU path (QTGMC_gpu_off()) also gave
-  two md5 in two HD Slower runs (see "Unexplained": stock QTGMC HD Slower does it too). So check the CPU Slower case
-  first (stock + avstp too?), then bisect the GPU output stages (QTGMC_gpu_out parts). Repro scripts
-  profile\release_tools\rel25: `hd_catch.ps1 -Max 12 -IdleSec 20` (profile\out\tokbench\gpu_all.avs from
-  profile\run_tokbench.ps1 and profile\qtgmc\qtgmc_xdcam_ffms_search.avs.tpl; source
-  C:\dev\mxf.js\media\xdcamhd_1920_25i_16tracks_test_2.mxf through ffms2; stops at the first differing run, keeps raw
-  frames 40-46 in profile\out\hd_catch); `hd_repeat.ps1 -Runs 8 -Preset Slow` lists the distinct md5 sets. Both
-  point at old builds: set the DLL folder to the current build first, run inside the GPU lock. HAGS off is not
-  supported (user 2026-12-05).
 - **GpuDevice / GpuDeviceList** (API 38; VapourSynth tested 2026-12-09, behaves as gpu.md says): not tested on a
   machine with two NVIDIA GPUs (ambiguous names). Optional: a native VapourSynth
   function so GpuDeviceList returns a list (a VSMap cannot hold a list of dicts) and GpuDevice takes a number.
@@ -450,6 +437,10 @@ CUDA-only ones (marked) are frozen.
 ## Unexplained (the CPU does it too)
 
 - Stock QTGMC HD Slower differs run to run on the CPU (2-8 frames); Fast 1 frame in 1 of 6 runs.
+  Not seen any more with our build (2027-01-01, 98e41344, XDCAM HD, Prefetch 12, RTX 5090): Fast / Slow / Slower, CPU and GPU,
+  10 to 40 runs per case, with and without SrcBuffer, all identical; the GPU's classic search equals the CPU in the same
+  slices. The GPU race noted here in November is closed with it (30 Fast runs after a 20 s GPU pause); what fixed it is not
+  known. The stock DLL was not run again. Scripts: profile\qtgmc_race.
 - SD content resized to 768x576 gives two md5 classes run to run (frame 24), release DLL too.
 - Yadifmod2 reads uninitialised memory at row ends (stock Ultra Fast not reproducible; third-party).
 
