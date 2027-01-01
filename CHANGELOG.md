@@ -6,6 +6,9 @@ Change log
     card: 1080p 1.2 -> 2.4 GB, 2160p 2.9 -> 4.6 GB), and at 2160p without Prefetch it is slower (RTX 4060 Ti 122 -> 111 fps,
     RTX 5090 352 -> 299 fps).
   - Add: SplatFps and SplatAnalyse read GPU frames (they download them by themselves).
+  - Mod: GPU memory: the automatic size of the GPU frame cache grows less: the first read of a frame that waited behind a thread
+    pool no longer raises it. Equal lookup tables (QTGMC) are stored once. RTX 5090, 10 bit, whole card: 1080i29.97 to 1080i25
+    about 5.1 -> 3.0 GB, 2160i29.97 to 2160i25 13.4 -> 10.3 .. 11.5 GB, QTGMC Slower HD 4.7 -> 4.0 GB; same speed and output.
   - Mod: GPU memory: the cache of GPU frames evicts frames that were already read before frames still waiting for their
     reader.
   - Mod: AviSynth+: CudaDownload returns the unchanged source frames of CudaSplatFps without a copy.

@@ -201,7 +201,8 @@ namespace mvc
     // A consumer found its frame near the end of the LRU order (reuse distance above 80% of the budget): the working set
     // reaches the budget, so grow to 1.5 times that distance before evictions turn into regenerations. Misses come too
     // late for that (a regeneration storm has begun, and once begun it went on after the budget had grown) and include
-    // the late requests of old frames; hits do not.
+    // the late requests of old frames; hits do not. The first read of a frame does not count: unread frames are protected
+    // from eviction (evict_to), so a long wait for it (behind a thread pool) does not ask for a larger budget.
     void budget_on_hit(unsigned long long dist)
     {
       if (budget_fixed_mb())
@@ -1253,7 +1254,7 @@ namespace mvc
       return nullptr;
     }
     g_lru.splice(g_lru.begin(), g_lru, it->second.lru);
-    if (t_regen_depth == 0)
+    if (t_regen_depth == 0 && it->second.read)
       budget_on_hit(g_put_bytes - it->second.used_at);
     it->second.used_at = g_put_bytes;
     mark_read(it->second);
@@ -1465,7 +1466,7 @@ extern "C" int mvcuda_frame_upload_keyed(const MvCudaFrameFormat *f, const void 
       {
         // a hit counts as a use of the frame (LRU order, budget growth) and stays reachable for this thread
         mvc::g_lru.splice(mvc::g_lru.begin(), mvc::g_lru, it->second.lru);
-        if (mvc::t_regen_depth == 0)
+        if (mvc::t_regen_depth == 0 && it->second.read)
           mvc::budget_on_hit(mvc::g_put_bytes - it->second.used_at);
         it->second.used_at = mvc::g_put_bytes;
         mvc::mark_read(it->second);

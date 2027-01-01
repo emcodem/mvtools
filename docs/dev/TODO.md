@@ -224,15 +224,15 @@ How can the GPU filters use less GPU memory without losing speed? Measured 2027-
 | 2160i29.97 to 2160i25 (not a realistic case) | automatic | 13.2-13.8 GB | 97 |
 | 2160i29.97 to 2160i25 | 2048 | 9.7-10.1 GB | 53 |
 
-1. **Where does it go?** Not known: most of it is not the frame store (2160i: over 8 GB with a store of 256 MB). First
-   step: count the bytes per owner (frame store, free pipeline / upload buffers, buffers of each filter, sub-pel planes and
-   super pyramids, staging) at the peak, for 1080i29.97 to 25, QTGMC Slower / Placebo HD and CudaSplatFps UHD.
-2. **The automatic budget grows too far at 1080i:** about 1.5 GB more than with 1024 MB, for the same speed. Possible cause
-   (not checked for this case): the next point. Gate for any change: no extra regenerations and no slowdown in QTGMC Slower /
-   Placebo HD and in the UConvert cases above; they collapse when the budget is too small.
-3. Token budget grows on one late hit (`budget_on_hit`, mvcuda_frames.cpp): with Prefetch(4) QTGMC HD swings 506..950 MB
-   run to run (Prefetch(1) is stable at 506 MB), and the budget never shrinks. Grow only after N hits over the 80 % line
-   in one BUDGET_WINDOW (median distance x 1.5, as misses do); gate: no extra regenerations in QTGMC Slower / Placebo HD.
+1. **Where does it go?** Counted 2027-01-01 (profile\gpumem\RESULTS.md, with a private build that counts per source line), 1080i29.97
+   before the next point: frame store 3.3 of 4.9 GB, SplatFps working buffers 1.0 GB (the same at HD and UHD input to HD), free
+   buffers 0.3 GB (QTGMC Slow HD 0.9 GB), lookup tables 0.2 GB. Not counted: UHD SplatFps output, Placebo per owner.
+2. DONE 2027-01-01: equal lookup tables are shared; the first read of a frame no longer raises the automatic budget (the
+   table above is from before: 1080i29.97 automatic is now about 3.0 GB).
+3. The budget still differs from run to run (1080i 1.1 .. 1.6 GB, QTGMC Slow HD 1.8 .. 2.8 GB, Placebo HD reaches the 4 GB cap) and never
+   shrinks: what is left are misses at the start of a run and single late re-reads. Comparing re-reads with the room that unread
+   frames leave was tried: no gain. In 1 of 7 Placebo PAL runs frames went on being made again (1,580 in 15 s), without a speed
+   loss. QTGMC Slower HD runs as fast with 1.5 .. 4 GB (fixed sizes).
 4. **Free buffers are kept:** the pipeline pool gives its free buffers back only when an allocation fails, and reuses one
    only for exactly the same size. Ideas: give back what was not used for some time; share between close sizes. Allocating
    is slow (it synchronises the device), so measure the speed.
