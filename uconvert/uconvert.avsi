@@ -72,7 +72,7 @@ global uc_scale_down_v_interlaced = "Spline36Resize"
 # Soft edge between the picture and the black bars: the r of AddBorders (AviSynth+ 3.7.4 or newer; older versions keep the
 # hard edge). 0: hard edge. 1: a short blur over the last pixels of picture and bar, so that a later scaler (player, TV)
 # makes no bright or dark line along the bar.
-global uc_border_soft = 0
+global uc_border_soft = 1
 
 # GPU chain, pictures at the output's field rate (progressive input, or interlaced input after deinterlacing),
 # interlaced output (e.g. UHD 50p -> 1080i25): CudaConvolution scales and interlaces in ONE step with uc_cc_preset

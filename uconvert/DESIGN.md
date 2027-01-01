@@ -132,7 +132,7 @@ https://emcodem.github.io/uconvert_studies/Scaling/Down/study/CudaConvolution_VS
 display aspect comes from input SAR and output SAR; `aspect_mode`:
 
 - `pillar` (default): fit the whole picture, pad with black (pillar- or letterbox);
-  `uc_border_soft` = 1 softens the edge to the bars (the `r` of AddBorders), default 0 = hard edge;
+  `uc_border_soft` (default 1) softens the edge to the bars (the `r` of AddBorders), 0 = hard edge;
 - `crop`: fill the frame, cut the excess (sub-pixel source window);
 - `stretch`: ignore the aspect.
 

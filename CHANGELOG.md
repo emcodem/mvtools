@@ -12,8 +12,9 @@ Change log
   - Add: cudafilters: CudaAddBorders, CudaSeparateFields, CudaWeave (AviSynth+ filters on GPU frames) and Cudaz_ConvertFormat
     (avsresize's z_ConvertFormat: 4:2:0 <-> 4:2:2 and bit depth, 8 to 16 bit). Same output as the CPU filters.
     CudaAddBorders also does the soft edge of AddBorders (r, resample, param1 .. param3; 8 to 16 bit).
-  - Add: UConvert: uc_border_soft (default 0 = off): soft edge between the picture and the black bars, the r of AddBorders
-    (AviSynth+ 3.7.4 or newer), against the line that a later scaler makes along a hard edge.
+  - Mod: UConvert: soft edge between the picture and the black bars (the r of AddBorders, AviSynth+ 3.7.4 or newer), against
+    the line that a later scaler makes along a hard edge. It changes about 2 pixels on each side of the edge.
+    uc_border_soft = 0 gives the hard edge as before.
   - Add: cudafilters: CudaConvertBits (AviSynth+ ConvertBits on GPU frames, 8 to 16 bit and float, both ranges, ordered
     dither). Same output as ConvertBits except the cases listed in Documentation/gpu.md.
   - Mod: UConvert: borders, frame-rate conversion and the interlace step stay on the GPU, with one download at the end (YUV
