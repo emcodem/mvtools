@@ -21,7 +21,7 @@ extern "C"
 {
 #endif
 
-#define MVCUDA_API_VERSION 50
+#define MVCUDA_API_VERSION 51
 
 // version of this interface; the caller must refuse a library that reports another one
 MVCUDA_API int mvcuda_api_version();
@@ -565,8 +565,24 @@ MVCUDA_API int mvcuda_convert_bits(unsigned long long program, unsigned long lon
 // subsampling; left and top fit that subsampling and the picture fits inside out_fmt. fill[p]: the border sample of
 // plane p repeated over 32 bits. Returns 0, -1 no device, -2 device error, -4 bad arguments, MVCUDA_TOKEN_GONE when
 // the input was evicted.
+// flt (API 51; null: none): the filtered transition of AddBorders (r != 0), 8 to 16-bit samples. The samples of each area
+// are filtered from the unfiltered frame with its borders; where areas overlap the last one counts. Areas are in luma
+// samples of the output frame and fit the chroma subsampling. Column x of an area is position col + x of the horizontal
+// program, row y position row + y of the vertical one (col, row in luma samples too); -1: not filtered in that direction;
+// both: horizontal first, rounded and clamped in between. Programs: mvcuda_resample_program_create, [0] for luma, [1] for
+// planes subsampled in that direction; their offsets are positions in the output plane.
+typedef struct MvCudaBorderArea
+{
+  int x, y, w, h;
+  int col, row;
+} MvCudaBorderArea;
+typedef struct MvCudaBorderFilter
+{
+  unsigned long long prog_h[2], prog_v[2]; // 0: not used by any area
+  MvCudaBorderArea area[8];                // unused ones: w = 0
+} MvCudaBorderFilter;
 MVCUDA_API int mvcuda_add_borders(unsigned long long in_token, int left, int top, const MvCudaFrameFormat *out_fmt,
-  const unsigned fill[3], unsigned long long producer, int frame, MvCudaTokenHeader *out);
+  const unsigned fill[3], const MvCudaBorderFilter *flt, unsigned long long producer, int frame, MvCudaTokenHeader *out);
 // ---- fields of device frames (API 50): AviSynth+ SeparateFields / Weave -------------------------------------------------
 // A new device frame of format out_fmt from the rows of the frames in_tokens, for every plane (row y, first_row 0 or 1):
 // n_in 1: out row y = row 2 * y + first_row of the frame (one field; out is half as high);

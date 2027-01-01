@@ -244,8 +244,9 @@ EXPERIMENTS.md.
    CudaMAnalyseP came after that post; his idea was not compared with it.
 41. SplatFps vectors as an MVTools vector clip (#21), to compare them in MDegrain / MCompensate: TODO.md, SplatFps list, open user
    decision.
-42. UConvert: `AddBorders` with its `r` filter (#29), against ringing of a later scaler at the hard edge to black
-   (uconvert.avsi, `uc_Scale`). Small; needs the AviSynth+ version check and the user's eye.
+42. UConvert: `AddBorders` with its `r` filter (#29), against ringing of a later scaler at the hard edge to black. Built in
+   as `uc_border_soft` (default 0), on the GPU through CudaAddBorders `r`. Flat picture, 1920 -> 3840 wide, 8 bit: overshoot
+   at the edge Lanczos4 / Spline36 10 .. 20 -> 0 .. 1, Bicubic 3 .. 5 -> 0. Open: the default (the user's eye).
 43. DONE 2026-12-30 (dtl-step2): `SADadj_przero` / `SADadj_prglobal` for coarse film grain (#36) noted in gpu.md.
 
 No action: motion-adaptive interlacing (#24) is ruled out by DECISIONS.md D22; new filter names with "Ex" and packed predictor

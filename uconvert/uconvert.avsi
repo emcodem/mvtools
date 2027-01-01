@@ -69,6 +69,11 @@ global uc_scale_down_v = "Spline36Resize"
 # vertical downscaling for interlaced output (the interlace step's vertical low-pass filter follows it)
 global uc_scale_down_v_interlaced = "Spline36Resize"
 
+# Soft edge between the picture and the black bars: the r of AddBorders (AviSynth+ 3.7.4 or newer; older versions keep the
+# hard edge). 0: hard edge. 1: a short blur over the last pixels of picture and bar, so that a later scaler (player, TV)
+# makes no bright or dark line along the bar.
+global uc_border_soft = 0
+
 # GPU chain, pictures at the output's field rate (progressive input, or interlaced input after deinterlacing),
 # interlaced output (e.g. UHD 50p -> 1080i25): CudaConvolution scales and interlaces in ONE step with uc_cc_preset
 # (balanced_halfup.json: the balanced preset of CudaConvolution with round_half_up; factor 2 per axis = the measured
@@ -668,9 +673,13 @@ function uc_Scale(clip c, int w, int h, float s_left, float s_top, float s_w, fl
     c = kh == kv ? uc_Resize(c, pre, kh, w, h, s_left, s_top, s_w, s_h)
     \   : uc_Resize(uc_Resize(c, pre, kh, w, c.Height, s_left, 0.0, s_w, float(c.Height)), pre, kv, w, h, 0.0, s_top, float(w), s_h)
     black = rgb ? (full ? $000000 : $101010) : full ? $008080 : $108080
-    return w == out_w && h == out_h ? c
-    \      : gpu && uc_GpuBorders(c) ? c.CudaAddBorders(pad_l, pad_t, out_w - w - pad_l, out_h - h - pad_t, color_yuv=black)
-    \      : (gpu ? c.CudaDownload() : c).AddBorders(pad_l, pad_t, out_w - w - pad_l, out_h - h - pad_t, color_yuv=black)
+    if (w == out_w && h == out_h) {
+        return c
+    }
+    pre = gpu && uc_GpuBorders(c) ? "Cuda" : ""
+    c = gpu && pre == "" ? c.CudaDownload() : c
+    soft = uc_border_soft != 0 && IsVersionOrGreater(3, 7, 4) ? ", r=uc_border_soft" : ""
+    return Eval("c." + pre + "AddBorders(pad_l, pad_t, out_w - w - pad_l, out_h - h - pad_t, color_yuv=black" + soft + ")")
 }
 
 # Whether the borders of clip c are added on the GPU: not with alpha (no GPU path), and not for float, which the

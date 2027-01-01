@@ -56,10 +56,76 @@ extern "C" int mvcuda_merge(unsigned long long a, unsigned long long b, const in
   return 0;
 }
 
+namespace
+{
+  // checks the areas and programs of flt and describes the launch of k_mg_bfilter; grid.x stays 0 when nothing is filtered
+  int border_filter_params(const MvCudaBorderFilter &flt, const mvc::DevFrame &src, const mvc::DevFrame &dst, int left,
+    int top, const unsigned fill[3], mvc_tm::BorderFilterParams &prm, dim3 &grid)
+  {
+    const MvCudaFrameFormat &f = dst.f;
+    const int bps = f.bytes_per_sample;
+    if (bps > 2)
+      return -4;
+    const int rx = f.planes > 1 ? f.x_ratio_uv : 1, ry = f.planes > 1 ? f.y_ratio_uv : 1;
+    mvc::ResampleProgramView prog[4] = {};
+    const unsigned long long h[4] = { flt.prog_h[0], flt.prog_h[1], flt.prog_v[0], flt.prog_v[1] };
+    const int *any_off = nullptr;
+    const short *any_coeff = nullptr;
+    for (int i = 0; i < 4; i++)
+    {
+      if (h[i] && !mvc::resample_program_view(h[i], prog[i]))
+        return -4;
+      any_off = prog[i].offset ? prog[i].offset : any_off;
+      any_coeff = prog[i].coeff ? prog[i].coeff : any_coeff;
+    }
+    int samples = 0;
+    for (int i = 0; i < 8; i++)
+    {
+      const MvCudaBorderArea &a = flt.area[i];
+      if (a.w <= 0 || a.h <= 0)
+        continue; // prm.area[i].w stays 0
+      if (a.x < 0 || a.y < 0 || a.x + a.w > f.width || a.y + a.h > f.height || a.x % rx || a.w % rx || a.y % ry || a.h % ry
+        || (a.col >= 0 && a.col % rx) || (a.row >= 0 && a.row % ry))
+        return -4;
+      for (int k = 0; k < 2; k++) // the programs of luma, and of chroma when subsampled in that direction
+      {
+        if (a.col >= 0 && (k == 0 || rx > 1) && (a.col + a.w) / (k ? rx : 1) > prog[k].target_size)
+          return -4;
+        if (a.row >= 0 && (k == 0 || ry > 1) && (a.row + a.h) / (k ? ry : 1) > prog[2 + k].target_size)
+          return -4;
+      }
+      prm.area[i] = { a.x, a.y, a.w, a.h, a.col, a.row };
+      samples = a.w * a.h > samples ? a.w * a.h : samples;
+    }
+    if (!samples || !any_off)
+      return samples ? -4 : 0;
+    for (int i = 0; i < 4; i++) // unused programs: a valid address that is not read
+    {
+      prm.off[i] = prog[i].offset ? prog[i].offset : any_off;
+      prm.coeff[i] = prog[i].coeff ? prog[i].coeff : any_coeff;
+      prm.taps[i] = prog[i].taps;
+    }
+    prm.src = src.plane[0];
+    prm.dst = dst.plane[0];
+    for (int p = 0; p < f.planes; p++)
+    {
+      const int px = p ? rx : 1, py = p ? ry : 1;
+      prm.p[p] = { (int)(((const char *)src.plane[p] - (const char *)src.plane[0]) / bps),
+        (int)(((const char *)dst.plane[p] - (const char *)dst.plane[0]) / bps), (int)(src.pitch[p] / bps),
+        (int)(dst.pitch[p] / bps), left / px, top / py, src.w[p], src.h[p], px > 1, py > 1,
+        fill[p] & (bps == 1 ? 0xffu : 0xffffu) };
+    }
+    const int groups = (samples + 127) / 128;
+    grid = dim3(groups < 1024 ? groups : 1024, (groups + 1023) / 1024, f.planes * 8);
+    return 0;
+  }
+}
+
 // AviSynth+ AddBorders (planar formats): the source frame at (left, top) of a new frame, the rest one value per plane.
-// One kernel writes the whole output (k_mg_borders); sample sizes 1, 2 and 4 differ only in how fill is made.
+// One kernel writes the whole output (k_mg_borders); sample sizes 1, 2 and 4 differ only in how fill is made. With flt a
+// second one (k_mg_bfilter) writes the filtered samples along the edges, read from the source frame and fill.
 extern "C" int mvcuda_add_borders(unsigned long long in_token, int left, int top, const MvCudaFrameFormat *out_fmt,
-  const unsigned fill[3], unsigned long long producer, int frame, MvCudaTokenHeader *out)
+  const unsigned fill[3], const MvCudaBorderFilter *flt, unsigned long long producer, int frame, MvCudaTokenHeader *out)
 {
   if (!out_fmt || !fill || !out || left < 0 || top < 0 || out_fmt->planes > 3)
     return -4;
@@ -98,8 +164,20 @@ extern "C" int mvcuda_add_borders(unsigned long long in_token, int left, int top
   }
   const dim3 grid(groups < 1024 ? groups : 1024, (groups + 1023) / 1024, f.planes);
   const int np = f.planes;
+  mvc_tm::BorderFilterParams fp = {};
+  dim3 fgrid(0);
+  if (flt)
+  {
+    const int rc = border_filter_params(*flt, *src, *dst, left, top, fill, fp, fgrid);
+    if (rc)
+      return rc;
+  }
+  const bool filtered = fgrid.x > 0;
+  const int bps = f.bytes_per_sample, bits = MVCUDA_FMT_BITS(f.bits_per_sample);
   mvc::pipe_submit([=](cudaStream_t st) { // issued by the pipeline submitter (mvcuda_internal.h)
     mvc_slang_tm::borders(prm, np, grid, st); // Sources/slang/merge.slang
+    if (filtered)
+      mvc_slang_tm::border_filter(fp, bps, bits, fgrid, st);
   });
   mvc::frame_put(dst, producer, frame, *out);
   return 0;

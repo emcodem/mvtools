@@ -306,6 +306,15 @@ extern "C" int mvcuda_qtgmc_backblend(unsigned long long thin, unsigned long lon
   return 0;
 }
 
+bool mvc::resample_program_view(unsigned long long program, ResampleProgramView &v)
+{
+  const std::shared_ptr<DevProgram> p = program_get(program);
+  if (!p)
+    return false;
+  v = { p->target_size, p->taps, p->offset, p->coeff };
+  return true;
+}
+
 extern "C" unsigned long long mvcuda_resample_program_create(int target_size, int taps, const int *offset, const short *coeff)
 {
   if (target_size <= 0 || taps <= 0 || !offset || !coeff || !mvc::use_device())

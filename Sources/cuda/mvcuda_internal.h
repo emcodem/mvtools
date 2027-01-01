@@ -259,6 +259,14 @@ namespace mvc
   int frame_run(const unsigned long long *in_tokens, int n_in, const MvCudaFrameFormat *out_fmt, unsigned long long producer,
     int frame, const std::function<int(cudaStream_t, const DevFrame *const *, const DevFrame *)> &fn, MvCudaTokenHeader *out);
   std::shared_ptr<DevFrame> frame_get(unsigned long long token);            // nullptr when gone
+  // a program of mvcuda_resample_program_create; the device pointers stay valid for work queued before it is freed
+  struct ResampleProgramView
+  {
+    int target_size, taps;
+    const int *offset;
+    const short *coeff;
+  };
+  bool resample_program_view(unsigned long long program, ResampleProgramView &v); // false: unknown program
   // counts bytes of data kept with a frame (its sub-pel planes) in the registry budget while the frame is registered
   void frame_account_extra(DevFrame &fr, size_t bytes);
   // the pel-2 sub-pel planes of fr for a super clip with luma padding hpad / vpad (8 bit), made on first use (queued on

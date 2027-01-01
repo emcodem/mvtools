@@ -131,3 +131,106 @@ void k_mg_borders(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform 
         }
     }
 }
+
+// ---- AddBorders: the filtered transition (r != 0) ------------------------------------------------------------------------
+// Up to 8 areas along the edges between picture and border: every sample is filtered from the unfiltered frame with its
+// borders (read as the source frame inside the picture and fill outside), horizontally, vertically or both (horizontal
+// first, rounded and clamped in between, as two resizer passes). Arithmetic of rs_sum (mvc_pipe.slang).
+
+// one plane, in samples; 3 x 48 bytes (PARAM_ARRAY_MIN in mvc_pipe.slang)
+struct BfPlane
+{
+    int src, dst;             // plane start in the frame buffers
+    int src_pitch, dst_pitch;
+    int left, top, w, h;      // the picture in the output plane
+    int sx, sy;               // log2 of the subsampling
+    uint fill;
+    int pad;
+}
+
+// in luma samples; col / row: first position in the horizontal / vertical program, -1: not filtered in that direction
+struct BfArea { int x, y, w, h, col, row; }
+struct BfAreas { BfArea a[8]; }
+
+int bf_at<T : IPix>(RoBuf<T> s, BfPlane q, int x, int y)
+{
+    x -= q.left;
+    y -= q.top;
+    if (x < 0 || y < 0 || x >= q.w || y >= q.h)
+        return int(q.fill);
+    return T.get(s[q.src + y * q.src_pitch + x]);
+}
+
+// the rounder, signed 16-bit shift, scale and clamp of rs_sum
+int bf_bias<T : IPix>(int bits) { return sizeof(T) == 2 && bits == 16 ? 32768 : 0; }
+int bf_round<T : IPix>(int acc, int bits)
+{
+    if (sizeof(T) == 1)
+        return clampi((acc + (1 << 13)) >> 14, 0, 255);
+    return clampi((acc + (1 << 12) + (bits == 16 ? 32768 << 13 : 0)) >> 13, 0, (1 << bits) - 1);
+}
+
+int bf_h<T : IPix>(RoBuf<T> s, BfPlane q, RoBuf<int> off, RoBuf<int16_t> co, int taps, int i, int y, int bits)
+{
+    const int bias = bf_bias<T>(bits), x0 = off[i];
+    int acc = 0;
+    for (int k = 0; k < taps; k++)
+        acc += (bf_at<T>(s, q, x0 + k, y) - bias) * int(co[i * taps + k]);
+    return bf_round<T>(acc, bits);
+}
+
+// one sample per thread, block 128: group gid.y * 1024 + gid.x, gid.z = plane * 8 + area
+void bf_body<T : IPix>(int n, int z, RoBuf<T> s, RwBuf<T> d, RoBuf<int> oh, RoBuf<int16_t> ch, int th, RoBuf<int> ov,
+    RoBuf<int16_t> cv, int tv, BfPlane q, BfAreas ar, int bits)
+{
+    const BfArea a = ar.a[z & 7];
+    const int w = a.w >> q.sx, h = a.h >> q.sy;
+    if (w == 0 || n >= w * h)
+        return;
+    const int ax = n % w, ay = n / w;
+    const int x = (a.x >> q.sx) + ax, y = (a.y >> q.sy) + ay;
+    // where areas overlap the last one counts
+    const int lx = x << q.sx, ly = y << q.sy;
+    for (int i = (z & 7) + 1; i < 8; i++)
+    {
+        const BfArea b = ar.a[i];
+        if (lx >= b.x && lx < b.x + b.w && ly >= b.y && ly < b.y + b.h)
+            return;
+    }
+    const int ih = (a.col >> q.sx) + ax, iv = (a.row >> q.sy) + ay;
+    int v;
+    if (a.row < 0)
+        v = bf_h<T>(s, q, oh, ch, th, ih, y, bits);
+    else
+    {
+        const int bias = bf_bias<T>(bits), y0 = ov[iv];
+        int acc = 0;
+        for (int k = 0; k < tv; k++)
+        {
+            const int t = a.col < 0 ? bf_at<T>(s, q, x, y0 + k) : bf_h<T>(s, q, oh, ch, th, ih, y0 + k, bits);
+            acc += (t - bias) * int(cv[iv * tv + k]);
+        }
+        v = bf_round<T>(acc, bits);
+    }
+    d[q.dst + y * q.dst_pitch + x] = T.make(v);
+}
+
+// programs 0 / 1: horizontal for luma / subsampled planes, 2 / 3: vertical
+#define BFILTER_ENTRY(SUF, T) \
+[shader("compute")] [numthreads(128, 1, 1)] \
+void k_mg_bfilter_##SUF(uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID, uniform RoBuf<T> s, uniform RwBuf<T> d, \
+    uniform RoBuf<int> o0, uniform RoBuf<int> o1, uniform RoBuf<int> o2, uniform RoBuf<int> o3, \
+    uniform RoBuf<int16_t> c0, uniform RoBuf<int16_t> c1, uniform RoBuf<int16_t> c2, uniform RoBuf<int16_t> c3, \
+    uniform BfPlane pl[3], uniform BfAreas ar, uniform int taps[4], uniform int bits) \
+{ \
+    const int z = int(gid.z); \
+    const BfPlane q = pl[z >> 3]; \
+    const bool hc = q.sx != 0, vc = q.sy != 0; \
+    const RoBuf<int> oh = hc ? o1 : o0, ov = vc ? o3 : o2; \
+    const RoBuf<int16_t> ch = hc ? c1 : c0, cv = vc ? c3 : c2; \
+    bf_body<T>((int(gid.y) * 1024 + int(gid.x)) * 128 + int(tid.x), z, s, d, oh, ch, hc ? taps[1] : taps[0], ov, cv, \
+        vc ? taps[3] : taps[2], q, ar, bits); \
+}
+
+BFILTER_ENTRY(u8, uint8_t)
+BFILTER_ENTRY(u16, uint16_t)

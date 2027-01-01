@@ -28,6 +28,18 @@ namespace mvc_tm
     unsigned fill[3];                // the border sample repeated over 32 bits
   };
 
+  // the filtered transition of AddBorders (k_mg_bfilter)
+  struct BorderFilterParams
+  {
+    const void *src;                 // first plane of the source frame
+    void *dst;                       // first plane of the output frame
+    struct Plane { int src_off, dst_off, src_pitch, dst_pitch, left, top, w, h, sx, sy; unsigned fill; } p[3]; // samples
+    struct Area { int x, y, w, h, col, row; } area[8]; // MvCudaBorderArea
+    const int *off[4];               // programs: horizontal luma, chroma, vertical luma, chroma
+    const short *coeff[4];
+    int taps[4];
+  };
+
   struct MergeParams
   {
     const void *a[3], *b[3];
@@ -48,4 +60,5 @@ namespace mvc_slang_tm
   void merge(const mvc_tm::MergeParams &prm, int planes, int bps, dim3 grid, int weight_i, int invweight_i, int bits,
     cudaStream_t st);
   void borders(const mvc_tm::BordersParams &prm, int planes, dim3 grid, cudaStream_t st);
+  void border_filter(const mvc_tm::BorderFilterParams &prm, int bps, int bits, dim3 grid, cudaStream_t st);
 }

@@ -616,7 +616,7 @@ gpu.set_output()
 | `CudaMergeChroma(clip, clip2, float weight)` | `MergeChroma` | `weight` 1.0 | same format, YUV |
 | `CudaExtractY(clip)` | `ExtractY` | | planar Y / YUV |
 | `CudaCombinePlanes(clip, clip clip2, clip clip3, string planes, string source_planes, string pixel_type, clip sample_clip)` | `CombinePlanes` | as CombinePlanes; `clip2` / `clip3` optional (pass `planes` and the rest by name) | planar Y / YUV inputs and output, every output plane named in `planes` (e.g. Y of a Y clip + U, V of a YUV clip); no alpha |
-| `CudaAddBorders(clip, int left, int top, int right, int bottom, int color, int color_yuv, string resample, float param1, float param2, float param3, int r)` | `AddBorders` | as AddBorders (`color` 0, `r` 0) | planar Y / YUV / RGB without alpha, also 32-bit float; `r` = 0 |
+| `CudaAddBorders(clip, int left, int top, int right, int bottom, int color, int color_yuv, string resample, float param1, float param2, float param3, int r)` | `AddBorders` | as AddBorders (`color` 0, `r` 0) | planar Y / YUV / RGB without alpha; 32-bit float only with `r` = 0 |
 | `CudaConvertBits(clip, int bits, bool truerange, int dither, int dither_bits, bool fulls, bool fulld)` | `ConvertBits` | as ConvertBits | planar Y / YUV / RGB without alpha, 8 to 16 bit and 32-bit float, both ranges, ordered dither (`dither` -1, 0); see below |
 | `CudaSeparateFields(clip)`, `CudaWeave(clip)` | `SeparateFields`, `Weave` | | planar Y / YUV / RGB without alpha, also 32-bit float |
 | `CudaGaussResize(clip, int width, int height, float src_left, float src_top, float src_width, float src_height, float p, float b, float s, int force, bool keep_center, string placement)` | `GaussResize` | `src_left`/`src_top` 0, `src_width`/`src_height` = source size, `p` 30, `b` 2, `s` 4, `force` 0, `keep_center` true, `placement` "auto" | any device frame format |
@@ -643,6 +643,11 @@ filter with `cuda_cpu_fallback`). The Merge
 filters follow the AviSynth+ 3.7.5 arithmetic of its SSE2 / AVX2 code (including its scalar row tails), and return a
 source frame unchanged where the CPU filter does (weight near 0, or near 1 for Merge). The resizers follow the
 AviSynth+ 3.7.5 `FilteredResize` and read `_ChromaLocation` from frame 0 when `placement` is "auto".
+
+`r` other than 0 softens the edge between picture and border as AddBorders does (AviSynth+ 3.7.4 or newer): a filter
+(`resample`, `param1` .. `param3`, default a short Gauss blur) over the samples up to `r` from the edge, on both sides, or
+with a negative `r` only in the border. A later scaler then makes no bright or dark line along the border. `r=1` is enough
+for the default filter.
 
 CudaAddBorders, CudaSeparateFields and CudaWeave give the frames, frame properties, parity, frame rate and errors of the
 AviSynth+ filters. Filters that do not touch pixels (SelectEvery, Trim, AssumeTFF, AssumeFieldBased ...) can stand between
