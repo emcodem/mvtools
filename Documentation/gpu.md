@@ -656,6 +656,8 @@ CudaConvertBits gives the samples of AviSynth+ 3.7.5's ConvertBits, with these d
   3.7.5 leaves the dither out.
 - Without `fulls` the range is read from `_ColorRange` of every frame, not only of the first one.
 - Float to float: a denormal input sample (below 1.2e-38) counts as 0.
+- AviSynth+ 3.7.6 (tested on Linux) rounds some conversions to 32-bit float differently from 3.7.5: samples
+  differ from CudaConvertBits by up to 1.2e-7 (full scale = 1). Conversions to integer depths give the same samples.
 
 `dither=1` (Floyd-Steinberg) and the `truerange=false` calls for which ConvertBits writes no picture have no GPU path.
 

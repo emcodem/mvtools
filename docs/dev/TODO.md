@@ -158,8 +158,11 @@ Speed steps: todo_performance.md.
   a fixed `MVCUDA_CACHE_MB` of 8100).
 - UConvert, interlaced 4:2:0 input: behind QTGMC the chroma sits about 0.3 frame lines too high in both output frames (measured
   with a vertical chroma ramp; constant, no flicker). QTGMC treats the chroma fields like luma fields.
-- CPU steps left in UConvert's GPU chain: float scaling, float 4:2:0 interlaced output, greyscale, alpha. QTGMC stages above 10 bit
+- CPU steps left in UConvert's GPU chain: float scaling, float 4:2:0 interlaced output, greyscale (next point), alpha. QTGMC stages above 10 bit
   (CudaNNEDI3, shimmer fix, CudaLutxy, CudaQtgmcSharpLimit, CudaQtgmcAddNoise) run on the CPU.
+- Greyscale in UConvert's GPU chain: CudaConvolution has no greyscale on GPU frames. Add it there (one plane, output = the Y
+  plane of the same 4:2:0 clip), then let it in at `uc_GpuFields` (uconvert.avsi). Agree it with the work on `cudaconv-align`.
+- `cudaconvolution/tools/bench_chain.ps1` lines 72 to 108: `CudaDownload()` is missing behind CudaSplatFps.
 - UHD UConvert with `threads=4` collapses in speed: the host frame cache of 40 frames per thread is too small.
 
 1. Modular split (D12), left over: the NVOFA raw grid as a vector source; `CudaSplatAnalyse` with token candidate
@@ -335,7 +338,6 @@ Run on the RTX 4060 Ti, Windows and Linux, 2026-12-27: pass. Open here: AMD. Nex
 - cudafilters: `CudaPlanes` and `CudaMerge` could use the token-filter base class if `GetFrame` could be overridden.
 - Small Slang leftovers: the `G1G_` prefix of `gnsearch1.slang` covers more than the general entry points; its groups of
   two entry points could use the `G1K_*` macros too; `MT_COPY_A` (kobs) is unused; `f64_add_soft` has one caller.
-- Not built after the clean-up: Linux (also `build_linux.sh` itself and the VapourSynth entry helper there).
 - Test, bench and packaging scripts that still have options for the removed CUDA library: `splatfps/test/`
   (`check_cuda.py`, `check_motion.py`, `fastcmp.py`, `run_suite.py`, `stage_inputs.py`), `uconvert/build_dist.py`,
   `uconvert/bench/bench_uconvert.ps1` (`-Backend`; `cuda` now runs Vulkan under that label), `vsbridge/test/`
