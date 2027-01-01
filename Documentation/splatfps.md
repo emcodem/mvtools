@@ -118,9 +118,27 @@ reaches about 190 fps):
 | `CudaMAnalyse(..., meander=false)` | ~47 |
 | `MAnalyse` (CPU) | ~24 |
 
-With `CudaDownload()` behind it, compared with the earlier filter that returned normal frames (RTX 5090, 4:2:2 10 bit,
-25 -> 50 fps): UHD without `Prefetch` is about 15 % slower, as the download no longer overlaps the build; with
-`Prefetch` it is not slower.
+**Put `Prefetch(1)` between `CudaSplatFps` and `CudaDownload()`** in AviSynth+. The download then runs while the GPU
+builds the next frames; without it the two wait for each other, which costs most at UHD:
+
+```
+CudaSplatFps(c, 50, 1)
+Prefetch(1)
+CudaDownload()
+Prefetch(1)                                  # optional: a little more at UHD
+```
+
+RTX 5090, 4:2:2 10 bit, 25 -> 50 fps, generated source, output frames per second (two runs each):
+
+| `Prefetch(1)` | 3840 x 2160 | 1920 x 1080 |
+| --- | --- | --- |
+| none | 257-299 | 867-910 |
+| only behind `CudaDownload()` | 260-269 | 917-927 |
+| between the two | 355-360 | 977-1005 |
+| between and behind | 369-377 | 953-964 |
+
+Without any `Prefetch`, UHD is slower than with the earlier filter that returned normal frames (RTX 5090 about 15 %,
+RTX 4060 Ti about 9 %); with it, it is not. `UConvertClip` places its `Prefetch` calls itself (`threads`).
 
 ## SplatAnalyse(clip, ...settings)
 
@@ -151,6 +169,7 @@ LoadPlugin("splatfps.dll")
 LoadPlugin("cudafilters.dll")                # CudaDownload
 c = LWLibavVideoSource("in.mov")             # YUV422P10 1920 x 1080
 CudaSplatFps(c, 60000, 1001)                 # built-in vectors
+Prefetch(1)                                  # download while the next frames are built
 CudaDownload()                               # GPU frames back to normal frames
 ```
 
